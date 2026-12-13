@@ -15,7 +15,9 @@
 //! `bossctl flags set github_repo_admin_guard false` disables enforcement at
 //! runtime with no code change, DB edit, or worker restart. Remote workers
 //! honor the same flag at spawn time via
-//! `LaunchOptions::disable_github_repo_admin_guard`.
+//! `LaunchOptions::disable_github_repo_admin_guard` (toggling the flag does
+//! not reach already-running remote workers; they pick up the new value on
+//! respawn).
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -167,6 +169,22 @@ pub(crate) mod tests {
             (
                 "branch protection attached -XPUT",
                 "gh api -XPUT repos/spinyfin/mono/branches/main/protection",
+            ),
+            (
+                "branch protection short -X=POST",
+                "gh api -X=POST repos/spinyfin/mono/branches/main/protection/enforce_admins",
+            ),
+            (
+                "branch protection short -X=PUT",
+                "gh api -X=PUT repos/spinyfin/mono/branches/main/protection -F enforce_admins=true",
+            ),
+            (
+                "branch protection short -X=PATCH",
+                "gh api -X=PATCH repos/spinyfin/mono/branches/main/protection/required_status_checks -F strict=true",
+            ),
+            (
+                "branch protection short -X=DELETE",
+                "gh api -X=DELETE repos/spinyfin/mono/branches/main/protection",
             ),
             (
                 "branch protection implicit POST -f",
@@ -342,8 +360,20 @@ pub(crate) mod tests {
                 "gh api graphql -f query='mutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }'",
             ),
             (
+                "graphql aliased administrative mutation",
+                "gh api graphql -f query='mutation { myAlias: updateBranchProtectionRule(input: {branchProtectionRuleId: \"X\"}) { branchProtectionRule { id } } }'",
+            ),
+            (
+                "graphql aliased updateRepository without space",
+                "gh api graphql -f query='mutation { r:updateRepository(input: {repositoryId: \"R\", hasWikiEnabled: false}) { repository { id } } }'",
+            ),
+            (
                 "graphql via heredoc stdin",
                 "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { updateBranchProtectionRule(input: {}) { clientMutationId } }\"}\nEOF",
+            ),
+            (
+                "graphql via heredoc stdin aliased",
+                "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { fix: updateRepositoryRuleset(input: {}) { ruleset { id } } }\"}\nEOF",
             ),
             (
                 "graphql via pipe stdin",
@@ -351,6 +381,18 @@ pub(crate) mod tests {
             ),
             // Mutating `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             ("gh repo edit", "gh repo edit spinyfin/mono --allow-update-branch"),
+            (
+                "gh repo edit -h separate homepage",
+                "gh repo edit spinyfin/mono -h https://example.com --enable-auto-merge",
+            ),
+            (
+                "gh repo edit -h attached homepage",
+                "gh repo edit spinyfin/mono -hhttps://example.com",
+            ),
+            (
+                "gh repo edit -h= homepage",
+                "gh repo edit spinyfin/mono -h=https://example.com",
+            ),
             ("gh -R repo edit", "gh -R spinyfin/mono repo edit --enable-auto-merge"),
             ("gh repo delete", "gh repo delete spinyfin/mono --yes"),
             ("gh repo rename", "gh repo rename new-name -R spinyfin/mono"),
@@ -411,6 +453,10 @@ pub(crate) mod tests {
                 "gh api -X GET repos/spinyfin/mono/branches/main/protection",
             ),
             (
+                "GET protection short -X=GET",
+                "gh api -X=GET -f per_page=100 repos/spinyfin/mono/branches/main/protection",
+            ),
+            (
                 "GET protection --method=GET with -f query param",
                 "gh api --method=GET -f per_page=100 repos/spinyfin/mono/rulesets",
             ),
@@ -460,6 +506,22 @@ pub(crate) mod tests {
                 "graphql PR review mutation",
                 "gh api graphql -f query='mutation { addPullRequestReview(input: {pullRequestId: \"PR_1\"}) { pullRequestReview { id } } }'",
             ),
+            (
+                "graphql PR comment mentioning blocked mutation in string literal",
+                "gh api graphql -f query='mutation { addComment(input: {subjectId: \"PR_1\", body: \"Do not call updateRepository or updateBranchProtectionRule\"}) { clientMutationId } }'",
+            ),
+            (
+                "graphql PR comment mentioning blocked mutation in # comment",
+                "gh api graphql -f query='mutation {\n  # Note about updateBranchProtectionRule\n  addComment(input: {subjectId: \"PR_1\", body: \"ok\"}) { clientMutationId }\n}'",
+            ),
+            (
+                "graphql PR comment mentioning blocked mutation in block string",
+                "gh api graphql -f query='mutation { addComment(input: {subjectId: \"PR_1\", body: \"\"\"mentions deleteRepositoryRuleset\"\"\"}) { clientMutationId } }'",
+            ),
+            (
+                "graphql JSON stdin comment mentioning blocked mutation",
+                "echo '{\"query\":\"mutation { addComment(input: {subjectId: \\\"PR_1\\\", body: \\\"updateRepository\\\"}) { clientMutationId } }\",\"variables\":{\"note\":\"updateBranchProtectionRule\"}}' | gh api graphql --input -",
+            ),
             // Read-only `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             (
                 "gh repo view",
@@ -484,6 +546,12 @@ pub(crate) mod tests {
             ("gh release create", "gh release create v1.2.3 --notes 'Release'"),
             // Help flags never mutate.
             ("gh repo edit --help", "gh repo edit --help"),
+            (
+                "gh repo edit with homepage and --help",
+                "gh repo edit spinyfin/mono -h https://example.com --help",
+            ),
+            ("gh repo delete -h", "gh repo delete spinyfin/mono -h"),
+            ("gh repo -h", "gh repo -h"),
             ("gh api --help", "gh api --help"),
             // Non-gh commands mentioning blocked words in prose/arguments.
             (
@@ -535,13 +603,71 @@ pub(crate) mod tests {
             "mutation { updateBranchProtectionRule(input: {branchProtectionRuleId: \"X\"}) { clientMutationId } }",
         )
         .unwrap();
-        let cmd = format!("gh api graphql -F query=@{}", query_file.display());
-        let (decision, _) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
-        assert_eq!(decision, "block");
+        let allowed_file = tmp.path().join("query.graphql");
+        std::fs::write(
+            &allowed_file,
+            "query { repository(owner: \"spinyfin\", name: \"mono\") { name } }",
+        )
+        .unwrap();
+        let payload_json = tmp.path().join("payload.json");
+        std::fs::write(
+            &payload_json,
+            r#"{"query":"mutation { updateBranchProtectionRule(input: {branchProtectionRuleId: \"X\"}) { clientMutationId } }"}"#,
+        )
+        .unwrap();
+        let allowed_json = tmp.path().join("allowed.json");
+        std::fs::write(
+            &allowed_json,
+            r#"{"query":"mutation { addComment(input: {subjectId: \"PR_1\", body: \"mentions updateBranchProtectionRule\"}) { clientMutationId } }"}"#,
+        )
+        .unwrap();
 
-        let inline_write = "cat <<'EOF' > /tmp/q.json\n{\"query\":\"mutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }\"}\nEOF\ngh api graphql --input /tmp/q.json";
-        let (decision, _) = run_guard_with_flags(inline_write, None, Some(tmp.path()));
-        assert_eq!(decision, "block");
+        // `-F query=@file` and `-F=query=@file` (short-flag `=` form).
+        for cmd in [
+            format!("gh api graphql -F query=@{}", query_file.display()),
+            format!("gh api graphql -F=query=@{}", query_file.display()),
+            // Input redirection `< file` with `--input -` and `-F query=@-`.
+            format!("gh api graphql --input - < {}", payload_json.display()),
+            format!("gh api graphql -F query=@- < {}", query_file.display()),
+            // Piped `cat file |` with `--input -` and `-F query=@-`.
+            format!("cat {} | gh api graphql --input -", payload_json.display()),
+            format!("cat {} | gh api graphql -F query=@-", query_file.display()),
+            // Command substitution `$(cat file)` and `$(< file)`.
+            format!("gh api graphql -f query=\"$(cat {})\"", query_file.display()),
+            format!("gh api graphql -f query=\"$(< {})\"", query_file.display()),
+            format!("Q=\"$(cat {})\"; gh api graphql -f query=\"$Q\"", query_file.display()),
+        ] {
+            let (decision, reason) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
+            assert_eq!(decision, "block", "expected block for `{cmd}`, got {reason:?}");
+        }
+
+        // Allowed queries / non-admin comment mutations through the exact same spellings.
+        for cmd in [
+            format!("gh api graphql -F=query=@{}", allowed_file.display()),
+            format!("gh api graphql --input - < {}", allowed_json.display()),
+            format!("gh api graphql -F query=@- < {}", allowed_file.display()),
+            format!("cat {} | gh api graphql --input -", allowed_json.display()),
+            format!("cat {} | gh api graphql -F query=@-", allowed_file.display()),
+            format!("gh api graphql -f query=\"$(cat {})\"", allowed_file.display()),
+            format!("gh api graphql -f query=\"$(< {})\"", allowed_file.display()),
+        ] {
+            let (decision, reason) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
+            assert_eq!(decision, "approve", "expected approve for `{cmd}`, got {reason:?}");
+        }
+
+        // Inline written files followed by `--input`, `< file`, `cat file |`, and `$(cat file)`.
+        for inline_write in [
+            "cat <<'EOF' > /tmp/q.json\n{\"query\":\"mutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }\"}\nEOF\ngh api graphql --input /tmp/q.json",
+            "cat <<'EOF' > /tmp/q.json\n{\"query\":\"mutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }\"}\nEOF\ngh api graphql --input - < /tmp/q.json",
+            "cat <<'EOF' > /tmp/q.json\n{\"query\":\"mutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }\"}\nEOF\ncat /tmp/q.json | gh api graphql --input -",
+            "cat <<'EOF' > /tmp/q.graphql\nmutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }\nEOF\ngh api graphql -f query=\"$(cat /tmp/q.graphql)\"",
+        ] {
+            let (decision, reason) = run_guard_with_flags(inline_write, None, Some(tmp.path()));
+            assert_eq!(
+                decision, "block",
+                "expected block for inline written file `{inline_write}`, got {reason:?}"
+            );
+        }
     }
 
     #[test]

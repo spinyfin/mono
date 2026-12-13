@@ -715,4 +715,46 @@ mod effort_tests {
             Some(&json!("xhigh"))
         );
     }
+
+    #[test]
+    fn coordinator_launch_paths_carry_no_worker_policy_pre_tool_use_hooks() {
+        let guard_marker = boss_engine_driver::github_repo_admin_guard::GUARD_MARKER;
+
+        for effort in [None, Some("default"), Some("high")] {
+            let cmd = coordinator_launch_command("claude", "opus", effort);
+            assert!(
+                !cmd.contains("PreToolUse"),
+                "coordinator terminal launch must not install PreToolUse hooks: {cmd}"
+            );
+            assert!(
+                !cmd.contains(guard_marker),
+                "coordinator terminal launch must not install github_repo_admin_guard: {cmd}"
+            );
+
+            let inline_raw = coordinator_inline_settings_json(None, effort).unwrap();
+            let inline_val: Value = serde_json::from_str(&inline_raw).unwrap();
+            assert!(
+                inline_val.get("hooks").is_none(),
+                "coordinator inline settings must carry no hooks: {inline_raw}"
+            );
+            assert!(
+                !inline_raw.contains("PreToolUse") && !inline_raw.contains(guard_marker),
+                "coordinator inline settings must not carry worker-policy guards: {inline_raw}"
+            );
+
+            for settings_arg in [None, Some(inline_raw.as_str())] {
+                let req =
+                    super::super::chat_backend::build_session_new_request(1, Path::new("/tmp"), settings_arg).unwrap();
+                assert!(
+                    req.pointer("/params/_meta/claudeCode/options/settings/hooks").is_none(),
+                    "coordinator ACP session/new must carry no hooks: {req}"
+                );
+                let serialized = req.to_string();
+                assert!(
+                    !serialized.contains("PreToolUse") && !serialized.contains(guard_marker),
+                    "coordinator ACP session/new must not carry worker-policy guards: {serialized}"
+                );
+            }
+        }
+    }
 }

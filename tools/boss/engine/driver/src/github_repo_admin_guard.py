@@ -55,6 +55,9 @@ SHELL_KEYWORDS = frozenset((
 DECL_BUILTINS = frozenset(("export", "declare", "typeset", "local", "readonly"))
 ASSIGN_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 VAR_REF_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+CMD_SUB_RE = re.compile(r"\$\(([^()]+)\)")
+BACKTICK_SUB_RE = re.compile(r"`([^`]+)`")
+ECHO_FLAG_RE = re.compile(r"^-[neE]+$")
 
 # `gh` top-level global flags that consume the following token.
 GH_GLOBAL_VALUE_FLAGS = frozenset(("-R", "--repo", "--hostname"))
@@ -198,17 +201,59 @@ def is_guard_disabled():
     return False
 
 
-def expand_vars(token, shell_vars):
-    if not shell_vars or "$" not in token:
+def expand_file_substitutions(token, shell_vars, cwd, written_files):
+    """Expand `$(cat file)` / `$(< file)` / `` `cat file` `` substitutions via read_local_file."""
+    if cwd is None or ("$(" not in token and "`" not in token):
         return token
 
-    def replace(match):
-        name = match.group(1) or match.group(2)
-        if name in shell_vars:
-            return shell_vars[name]
-        return match.group(0)
+    def resolve_inner(inner):
+        try:
+            records = command_records(inner)
+        except Exception:
+            return None
+        groups = [g for g in records if g]
+        if len(groups) != 1:
+            return None
+        grp = groups[0]
+        paths = []
+        rest = [expand_vars(t, shell_vars) for t in peel_keywords_and_prefixes(grp)]
+        if not rest:
+            # Bash/zsh `$(< file)` shorthand.
+            paths.extend(expand_vars(t, shell_vars) for t in read_redirection_targets(grp))
+        elif os.path.basename(rest[0]) == "cat":
+            paths.extend(extract_cat_file_args(rest))
+            paths.extend(expand_vars(t, shell_vars) for t in read_redirection_targets(grp))
+        else:
+            return None
+        if not paths:
+            return None
+        parts = [read_local_file(p, cwd, written_files) for p in paths]
+        joined = "\n".join(p for p in parts if p)
+        return joined if joined else None
 
-    return VAR_REF_RE.sub(replace, token)
+    def replace(match):
+        resolved = resolve_inner(match.group(1))
+        return resolved if resolved is not None else match.group(0)
+
+    if "$(" in token:
+        token = CMD_SUB_RE.sub(replace, token)
+    if "`" in token:
+        token = BACKTICK_SUB_RE.sub(replace, token)
+    return token
+
+
+def expand_vars(token, shell_vars, cwd=None, written_files=None):
+    if shell_vars and "$" in token:
+        def replace(match):
+            name = match.group(1) or match.group(2)
+            if name in shell_vars:
+                return shell_vars[name]
+            return match.group(0)
+
+        token = VAR_REF_RE.sub(replace, token)
+    if cwd is not None and ("$(" in token or "`" in token):
+        token = expand_file_substitutions(token, shell_vars, cwd, written_files or {})
+    return token
 
 
 def normalize_api_path(endpoint):
@@ -293,8 +338,56 @@ def read_local_file(path_token, cwd, written_files):
         return ""
 
 
-def collect_stdin_text(group):
-    """Collect heredoc, here-string, or piped upstream command text for `--input -`."""
+def read_redirection_targets(group):
+    """Extract input-redirection file paths (`< file`, `0<file`, `<> file`), skipping heredocs/here-strings."""
+    targets = []
+    index = 0
+    while index < len(group):
+        token = group[index]
+        fd = 0
+        while fd < len(token) and token[fd].isdigit():
+            fd += 1
+        rest = token[fd:]
+        if rest.startswith(("<<", "<&")):
+            index += 1
+            continue
+        op = None
+        if rest.startswith("<>"):
+            op = "<>"
+        elif rest.startswith("<"):
+            op = "<"
+        if op is None:
+            index += 1
+            continue
+        attached = rest[len(op):]
+        if attached:
+            targets.append(attached)
+        elif index + 1 < len(group):
+            targets.append(group[index + 1])
+            index += 1
+        index += 1
+    return targets
+
+
+def extract_cat_file_args(rest):
+    """Return file path arguments when `rest` invokes `cat`."""
+    if not rest or os.path.basename(rest[0]) != "cat":
+        return []
+    files = []
+    after_dd = False
+    for tok in rest[1:]:
+        if not after_dd and tok == "--":
+            after_dd = True
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            continue
+        if tok != "-":
+            files.append(tok)
+    return files
+
+
+def collect_stdin_texts(group, cwd, written_files, shell_vars=None):
+    """Collect heredoc, here-string, input-redirection, and piped upstream texts for stdin."""
     chunks = []
     body = getattr(group, "body", "") or ""
     if body:
@@ -302,6 +395,10 @@ def collect_stdin_text(group):
     here = here_string_body(group)
     if here:
         chunks.append(here)
+    for target in read_redirection_targets(group):
+        content = read_local_file(expand_vars(target, shell_vars), cwd, written_files)
+        if content:
+            chunks.append(content)
     for upstream in getattr(group, "pipe_sources", []):
         up_body = getattr(upstream, "body", "") or ""
         if up_body:
@@ -309,9 +406,101 @@ def collect_stdin_text(group):
         up_here = here_string_body(upstream)
         if up_here:
             chunks.append(up_here)
-        if upstream:
-            chunks.append(" ".join(upstream))
-    return "\n".join(chunks)
+        for target in read_redirection_targets(upstream):
+            content = read_local_file(expand_vars(target, shell_vars), cwd, written_files)
+            if content:
+                chunks.append(content)
+        up_rest = [
+            expand_vars(tok, shell_vars, cwd, written_files)
+            for tok in peel_keywords_and_prefixes(upstream)
+        ]
+        if not up_rest:
+            continue
+        prog = os.path.basename(up_rest[0])
+        if prog == "cat":
+            for path in extract_cat_file_args(up_rest):
+                content = read_local_file(path, cwd, written_files)
+                if content:
+                    chunks.append(content)
+        elif prog == "echo":
+            echo_args = up_rest[1:]
+            idx = 0
+            while idx < len(echo_args) and ECHO_FLAG_RE.match(echo_args[idx]):
+                idx += 1
+            payload = " ".join(echo_args[idx:])
+            if payload:
+                chunks.append(payload)
+        elif prog == "printf":
+            for arg in up_rest[1:]:
+                if arg:
+                    chunks.append(arg)
+            if len(up_rest) > 1:
+                chunks.append(" ".join(up_rest[1:]))
+        else:
+            for arg in up_rest[1:]:
+                if arg:
+                    chunks.append(arg)
+            chunks.append(" ".join(up_rest))
+    return chunks
+
+
+def extract_graphql_documents(text):
+    """Extract GraphQL document string(s) from raw GraphQL text or a JSON `--input` payload."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            pass
+        else:
+            if isinstance(parsed, dict):
+                query = parsed.get("query")
+                return [query] if isinstance(query, str) else []
+    return [text]
+
+
+def strip_graphql_strings_and_comments(doc):
+    """Remove GraphQL string literals (regular and block) and `#` comments."""
+    out = []
+    i = 0
+    n = len(doc)
+    while i < n:
+        ch = doc[i]
+        if ch == "#":
+            while i < n and doc[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == '"':
+            if doc[i:i + 3] == '"""':
+                i += 3
+                while i < n:
+                    if doc[i:i + 4] == '\\"""':
+                        i += 4
+                        continue
+                    if doc[i:i + 3] == '"""':
+                        i += 3
+                        break
+                    i += 1
+                out.append(" ")
+                continue
+            i += 1
+            while i < n:
+                c = doc[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == '"' or c == "\n":
+                    i += 1
+                    break
+                i += 1
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def find_blocked_graphql_mutation(texts):
@@ -319,10 +508,12 @@ def find_blocked_graphql_mutation(texts):
     for text in texts:
         if not text:
             continue
-        if GRAPHQL_MUTATION_KEYWORD_RE.search(text):
-            match = BLOCKED_GRAPHQL_RE.search(text)
-            if match:
-                return match.group(1)
+        for doc in extract_graphql_documents(text):
+            cleaned = strip_graphql_strings_and_comments(doc)
+            if GRAPHQL_MUTATION_KEYWORD_RE.search(cleaned):
+                match = BLOCKED_GRAPHQL_RE.search(cleaned)
+                if match:
+                    return match.group(1)
     return None
 
 
@@ -393,7 +584,7 @@ def parse_gh_api(args):
                 if ch in GH_API_SHORT_VALUE_CHARS:
                     attached = body[pos + 1:]
                     if attached:
-                        val = attached
+                        val = attached[1:] if attached.startswith("=") else attached
                     elif i + 1 < n:
                         val = args[i + 1]
                         consumed_next = True
@@ -421,7 +612,7 @@ def parse_gh_api(args):
     }
 
 
-def check_gh_api(args, group, cwd, written_files):
+def check_gh_api(args, group, cwd, written_files, shell_vars=None):
     parsed = parse_gh_api(args)
     if parsed["has_help"]:
         return None
@@ -453,14 +644,14 @@ def check_gh_api(args, group, cwd, written_files):
             if flag in ("-F", "--field") and val.startswith("@"):
                 source = val[1:]
                 if source == "-":
-                    candidate_texts.append(collect_stdin_text(group))
+                    candidate_texts.extend(collect_stdin_texts(group, cwd, written_files, shell_vars))
                 else:
                     candidate_texts.append(read_local_file(source, cwd, written_files))
             else:
                 candidate_texts.append(val)
         for src in parsed["input_sources"]:
             if src == "-":
-                candidate_texts.append(collect_stdin_text(group))
+                candidate_texts.extend(collect_stdin_texts(group, cwd, written_files, shell_vars))
             else:
                 candidate_texts.append(read_local_file(src, cwd, written_files))
         mutation = find_blocked_graphql_mutation(candidate_texts)
@@ -477,10 +668,16 @@ def check_gh_api(args, group, cwd, written_files):
     return None
 
 
-def extract_gh_subcommands(args, value_flags=GH_GLOBAL_VALUE_FLAGS, short_value_chars=GH_GLOBAL_SHORT_VALUE_CHARS):
-    """Extract positional tokens and whether `--help`/`-h` was given, skipping value flags."""
+def extract_gh_subcommands(
+    args,
+    value_flags=GH_GLOBAL_VALUE_FLAGS,
+    short_value_chars=GH_GLOBAL_SHORT_VALUE_CHARS,
+    short_help=True,
+):
+    """Extract positional tokens and whether help was requested, skipping value flags."""
     positionals = []
     has_help = False
+    allow_short_help = short_help and "h" not in short_value_chars
     i = 0
     n = len(args)
     while i < n:
@@ -488,7 +685,7 @@ def extract_gh_subcommands(args, value_flags=GH_GLOBAL_VALUE_FLAGS, short_value_
         if arg == "--":
             positionals.extend(args[i + 1:])
             break
-        if arg in ("-h", "--help"):
+        if arg == "--help" or (allow_short_help and arg == "-h"):
             has_help = True
             i += 1
             continue
@@ -504,12 +701,12 @@ def extract_gh_subcommands(args, value_flags=GH_GLOBAL_VALUE_FLAGS, short_value_
             body = arg[1:]
             consumed_next = False
             for idx, ch in enumerate(body):
-                if ch == "h":
-                    has_help = True
-                elif ch in short_value_chars:
+                if ch in short_value_chars:
                     if idx + 1 == len(body):
                         consumed_next = True
                     break
+                if allow_short_help and ch == "h":
+                    has_help = True
             i += 2 if consumed_next else 1
             continue
         positionals.append(arg)
@@ -517,7 +714,7 @@ def extract_gh_subcommands(args, value_flags=GH_GLOBAL_VALUE_FLAGS, short_value_
     return positionals, has_help
 
 
-def check_gh_command(rest, group, cwd, written_files):
+def check_gh_command(rest, group, cwd, written_files, shell_vars=None):
     """Return a short refusal detail if `rest` is a blocked `gh` command, else None."""
     if not rest or os.path.basename(rest[0]) != "gh":
         return None
@@ -542,12 +739,12 @@ def check_gh_command(rest, group, cwd, written_files):
             body = arg[1:]
             consumed_next = False
             for idx, ch in enumerate(body):
-                if ch == "h":
-                    return None
                 if ch in GH_GLOBAL_SHORT_VALUE_CHARS:
                     if idx + 1 == len(body):
                         consumed_next = True
                     break
+                if ch == "h":
+                    return None
             i += 2 if consumed_next else 1
             continue
         sub_index = i
@@ -560,25 +757,76 @@ def check_gh_command(rest, group, cwd, written_files):
     sub_args = args[sub_index + 1:]
 
     if sub == "api":
-        return check_gh_api(sub_args, group, cwd, written_files)
+        return check_gh_api(sub_args, group, cwd, written_files, shell_vars)
 
     if sub == "repo":
-        # Flags taking values on `gh repo` subcommands (`-R`/`--repo`, etc.).
-        pos, has_help = extract_gh_subcommands(
-            sub_args,
-            value_flags=GH_GLOBAL_VALUE_FLAGS | frozenset((
-                "--description", "--homepage", "--default-branch", "--visibility",
-                "--title", "--key-prefix", "--url-template",
-            )),
-            short_value_chars=GH_GLOBAL_SHORT_VALUE_CHARS | frozenset(("d", "h", "t")),
-        )
-        if has_help or not pos:
+        # Locate the `repo` subcommand first so help detection is subcommand-aware
+        # (on `gh repo edit`, `-h` is `--homepage URL`, not `--help`).
+        action_index = None
+        j = 0
+        while j < len(sub_args):
+            arg = sub_args[j]
+            if arg == "--":
+                break
+            if arg in ("-h", "--help"):
+                return None
+            if arg in GH_GLOBAL_VALUE_FLAGS:
+                j += 2
+                continue
+            if arg.startswith("--"):
+                j += 1
+                continue
+            if arg.startswith("-") and arg != "-":
+                body = arg[1:]
+                consumed_next = False
+                for idx, ch in enumerate(body):
+                    if ch in GH_GLOBAL_SHORT_VALUE_CHARS:
+                        if idx + 1 == len(body):
+                            consumed_next = True
+                        break
+                    if ch == "h":
+                        return None
+                j += 2 if consumed_next else 1
+                continue
+            action_index = j
+            break
+        if action_index is None:
             return None
-        action = pos[0]
+        action = sub_args[action_index]
+        action_args = sub_args[action_index + 1:]
+        repo_value_flags = GH_GLOBAL_VALUE_FLAGS | frozenset((
+            "--description", "--homepage", "--default-branch", "--visibility",
+            "--title", "--key-prefix", "--url-template",
+        ))
+        if action == "edit":
+            _, has_help = extract_gh_subcommands(
+                action_args,
+                value_flags=repo_value_flags,
+                short_value_chars=GH_GLOBAL_SHORT_VALUE_CHARS | frozenset(("d", "h", "t")),
+                short_help=False,
+            )
+            if has_help:
+                return None
+            return "gh repo edit"
         if action in BLOCKED_GH_REPO_ACTIONS:
+            _, has_help = extract_gh_subcommands(
+                action_args,
+                value_flags=repo_value_flags,
+                short_value_chars=GH_GLOBAL_SHORT_VALUE_CHARS | frozenset(("d", "t")),
+            )
+            if has_help:
+                return None
             return f"gh repo {action}"
-        if action in BLOCKED_GH_REPO_NESTED and len(pos) >= 2 and pos[1] in BLOCKED_GH_REPO_NESTED[action]:
-            return f"gh repo {action} {pos[1]}"
+        if action in BLOCKED_GH_REPO_NESTED:
+            nested_pos, has_help = extract_gh_subcommands(
+                action_args,
+                value_flags=repo_value_flags,
+                short_value_chars=GH_GLOBAL_SHORT_VALUE_CHARS | frozenset(("d", "t")),
+            )
+            if has_help or not nested_pos:
+                return None
+            if nested_pos[0] in BLOCKED_GH_REPO_NESTED[action]:
+                return f"gh repo {action} {nested_pos[0]}"
         return None
 
     if sub == "ruleset":
@@ -683,12 +931,12 @@ def inspect_command(command, cwd, shell_vars=None, written_files=None, depth=0):
         for tok in tokens:
             m = ASSIGN_KV_RE.match(tok)
             if m:
-                shell_vars[m.group(1)] = expand_vars(m.group(2), shell_vars)
+                shell_vars[m.group(1)] = expand_vars(m.group(2), shell_vars, cwd, written_files)
             else:
                 break
 
         rest = peel_keywords_and_prefixes(group)
-        expanded_rest = [expand_vars(tok, shell_vars) for tok in rest]
+        expanded_rest = [expand_vars(tok, shell_vars, cwd, written_files) for tok in rest]
 
         if expanded_rest:
             prog = os.path.basename(expanded_rest[0])
@@ -698,13 +946,13 @@ def inspect_command(command, cwd, shell_vars=None, written_files=None, depth=0):
                         continue
                     m = ASSIGN_KV_RE.match(tok)
                     if m:
-                        shell_vars[m.group(1)] = expand_vars(m.group(2), shell_vars)
+                        shell_vars[m.group(1)] = expand_vars(m.group(2), shell_vars, cwd, written_files)
                 continue
 
         record_written_content(group, expanded_rest, cwd, written_files)
 
         if expanded_rest:
-            detail = check_gh_command(expanded_rest, group, cwd, written_files)
+            detail = check_gh_command(expanded_rest, group, cwd, written_files, shell_vars)
             if detail:
                 return detail
             prog = os.path.basename(expanded_rest[0])
