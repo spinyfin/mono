@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(chores[0].review_section, Some(ReviewSection::Blocked));
         assert_eq!(
             chores[0].review_blocked_reason.as_deref(),
-            Some("Required CI failing — retry or fix the failing checks")
+            Some("Required CI failing — automatic CI repair pending; waiting for passing checks")
         );
     }
 
@@ -673,7 +673,8 @@ mod tests {
             let reason = task.review_blocked_reason.as_deref().unwrap();
             assert!(reason.starts_with("Review the conflict fix before merging"));
             assert_eq!(
-                reason.contains("CI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
+                reason
+                    .contains("CI failing on mac-app-build — automatic CI-fix attempts exhausted; use Merge to retry"),
                 failing
             );
             assert!(!reason.contains("lint"));
@@ -691,9 +692,9 @@ mod tests {
     #[test]
     fn blocked_causes_publish_actions_and_unknown_causes_do_not_block() {
         for (cause, action) in [
-            ("merge_conflict", "resolve the conflict"),
-            ("ci_failure", "retry or fix"),
-            ("ci_failure_exhausted", "grant another attempt or fix"),
+            ("merge_conflict", "use Merge to retry conflict resolution"),
+            ("ci_failure", "automatic CI repair pending"),
+            ("ci_failure_exhausted", "use Merge to retry"),
             ("review_feedback", "address the feedback"),
             ("dependency", "complete the prerequisite"),
         ] {
@@ -702,7 +703,12 @@ mod tests {
             let budget = task.ci_attempt_budget;
             attach_review_card(&mut task, budget);
             assert_eq!(task.review_section, Some(ReviewSection::Blocked));
-            assert!(task.review_blocked_reason.as_deref().unwrap().contains(action));
+            let text = task.review_blocked_reason.as_deref().unwrap();
+            assert!(text.contains(action), "{cause}: {text}");
+            assert!(
+                !text.contains("fix the failing checks") && !text.contains("resolve the conflict"),
+                "owner-facing text must not ask the owner to fix CI or conflicts by hand: {text}"
+            );
         }
         let mut task = ready_card();
         task.blocked_reason = Some("unrecognized_code".into());

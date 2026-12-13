@@ -632,6 +632,46 @@ pub async fn on_conflict_detected_with(
     // sweep. The blocked-parent reconciliation is handled below via the
     // re-arm path; we fall through there when `rearm` says blocked.
     let mut superseded_stale_attempt = retire_dead_superseded_conflict_revisions(work_db, &candidate.work_item_id) > 0;
+    if let Ok(Some(latest)) = work_db.latest_actionable_conflict_resolution(&candidate.work_item_id)
+        && latest.pr_url == candidate.pr_url
+        && work_db.is_retryable_failed_conflict_attempt(&latest)
+        && work_db
+            .active_conflict_resolution_for_work_item(&candidate.work_item_id)
+            .ok()
+            .flatten()
+            .is_none()
+        && !work_db
+            .has_live_conflict_revision_for_pr(&candidate.pr_url)
+            .unwrap_or(true)
+    {
+        let same_head =
+            probe.head_ref_oid.is_some() && probe.head_ref_oid.as_deref() == latest.head_sha_before.as_deref();
+        if same_head {
+            match work_db.evaluate_dead_conflict_revision(&latest.id, probe.effective_base_oid()) {
+                Ok(crate::work::DeadConflictRevisionVerdict::StoppedRepeatedBlocker(updated)) => {
+                    publish_repeated_declared_blocker_stop(publisher, work_db, &updated).await;
+                    return true;
+                }
+                Ok(crate::work::DeadConflictRevisionVerdict::AllowRetry) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        attempt_id = %latest.id,
+                        ?err,
+                        "conflict_watch: failed to evaluate declared blocker on failed conflict revision",
+                    );
+                }
+            }
+        }
+        let _ = work_db.release_retryable_failed_conflict_key(&latest.id);
+        close_superseded_moot_revision(
+            work_db,
+            &candidate.work_item_id,
+            latest.revision_task_id.as_deref(),
+            "superseded by retry after failed merge-conflict revision",
+        );
+        superseded_stale_attempt = true;
+    }
     match work_db.active_conflict_resolution_for_work_item(&candidate.work_item_id) {
         Ok(Some(ref active_crz)) if active_crz.revision_task_id.is_some() => {
             match work_db.rearm_blocked_merge_conflict_signal(&candidate.work_item_id) {
@@ -1114,6 +1154,18 @@ pub async fn on_conflict_detected_with(
                                         attempt_id = ?latest.as_ref().map(|c| c.id.as_str()),
                                         "conflict_watch: base or PR head advanced after repeated declared blocker; inserting a fresh attempt",
                                     );
+                                } else if let Some(latest_row) = latest.as_ref()
+                                    && work_db.is_retryable_failed_conflict_attempt(latest_row)
+                                {
+                                    tracing::info!(
+                                        work_item_id = %candidate.work_item_id,
+                                        pr_url = %candidate.pr_url,
+                                        attempt_id = %latest_row.id,
+                                        failure_reason = ?latest_row.failure_reason,
+                                        "conflict_watch: agent conflict revision failed while PR is still CONFLICTING; \
+                                         freeing slot for churn-guarded retry",
+                                    );
+                                    let _ = work_db.release_retryable_failed_conflict_key(&latest_row.id);
                                 } else if let Some(latest_row) = latest.as_ref()
                                     && work_db
                                         .is_conflict_attempt_waived_by_human_resume(&latest_row.id)
@@ -1803,7 +1855,21 @@ fn supersede_if_stale(
         base_sha_changed,
         "conflict_watch: active crz is stale; superseding and re-detecting",
     );
-    if base_sha_changed {
+    if revision_dead
+        && !head_sha_stale
+        && work_db
+            .conflict_attempt_agent_revision_failed(&active_crz.id)
+            .unwrap_or(false)
+    {
+        if let Err(err) = work_db.mark_conflict_agent_revision_failed_for_retry(&active_crz.id, "dead_revision") {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                attempt_id = %active_crz.id,
+                ?err,
+                "conflict_watch: failed to mark dead agent conflict revision failed; falling through anyway",
+            );
+        }
+    } else if base_sha_changed {
         // Base SHA advanced: plain abandon suffices; the INSERT below uses a
         // new (work_item_id, base_sha) key and will not collide.
         if let Err(err) = work_db.mark_conflict_resolution_abandoned(&active_crz.id, "superseded_stale_head") {

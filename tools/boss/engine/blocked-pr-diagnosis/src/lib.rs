@@ -693,7 +693,7 @@ fn diagnose_ci(f: &BlockedFacts) -> Diagnosis {
         return Diagnosis::human(
             Category::CiFixExhausted,
             format!(
-                "CI auto-fix budget exhausted ({}/{}) on {checks}; fix CI by hand or raise the budget",
+                "CI auto-fix budget exhausted ({}/{}) on {checks}; use Merge to retry",
                 f.ci.attempts_used, f.ci.budget
             ),
         );
@@ -1195,7 +1195,7 @@ mod tests {
         assert_eq!(d.category, Category::CiFixExhausted);
         assert_eq!(
             d.reason,
-            "Needs you: CI auto-fix budget exhausted (3/3) on checks, mac-app-build; fix CI by hand or raise the budget"
+            "Needs you: CI auto-fix budget exhausted (3/3) on checks, mac-app-build; use Merge to retry"
         );
     }
 

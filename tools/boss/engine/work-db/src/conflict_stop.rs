@@ -477,6 +477,10 @@ fn same_declared_blocker(a: &DeclaredConflictBlocker, b: &DeclaredConflictBlocke
     false
 }
 
+pub(crate) fn has_declared_blocker_for_revision_on(conn: &Connection, revision_task_id: &str) -> Result<bool> {
+    Ok(declared_blocker_for_revision_on(conn, revision_task_id)?.is_some())
+}
+
 fn declared_blocker_for_revision_on(
     conn: &Connection,
     revision_task_id: &str,
@@ -836,6 +840,7 @@ pub(crate) fn surface_conflict_stop(conn: &rusqlite::Transaction<'_>, attempt_id
     };
     if !matches!(attempt.status.as_str(), "failed" | "abandoned")
         || (attempt.status == "abandoned" && attempt.failure_reason.as_deref() == Some(CONFLICT_RESTART_ORPHAN_REASON))
+        || crate::remediation_state::is_retryable_failed_conflict_attempt(&attempt)
     {
         return Ok(());
     }
@@ -885,6 +890,7 @@ fn conflict_stop_missing(conn: &rusqlite::Connection, attempt_id: &str) -> Resul
         "SELECT EXISTS(SELECT 1 FROM conflict_resolutions cr JOIN tasks t ON t.id = cr.work_item_id
          WHERE cr.id = ?1 AND cr.status IN ('failed', 'abandoned')
            AND NOT (cr.status = 'abandoned' AND cr.failure_reason IS ?5)
+           AND NOT (cr.status = 'failed' AND COALESCE(cr.failure_reason, '') LIKE ?6 || '%')
            AND t.pr_url = cr.pr_url AND t.deleted_at IS NULL
            AND t.status IN ('in_review', 'blocked')
            AND (((t.status = 'in_review' OR t.blocked_reason = 'merge_conflict')
@@ -913,6 +919,7 @@ fn conflict_stop_missing(conn: &rusqlite::Connection, attempt_id: &str) -> Resul
             LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND,
             CONFLICT_WORKSPACE_FAILURE,
             CONFLICT_RESTART_ORPHAN_REASON,
+            crate::remediation_state::CONFLICT_AGENT_REVISION_FAILED_PREFIX,
         ],
         |row| row.get(0),
     )?)
@@ -964,7 +971,9 @@ fn workspace_failure_candidate(conn: &rusqlite::Connection, attempt_id: &str) ->
              JOIN conflict_resolutions prior ON prior.id = (
                  SELECT p.id FROM conflict_resolutions p
                   WHERE p.work_item_id = current.work_item_id AND p.revision_task_id IS NOT NULL
-                    AND ((current.status IN ('pending', 'running') AND p.id = current.id)
+                    AND (((current.status IN ('pending', 'running')
+                           OR (current.status = 'failed' AND COALESCE(current.failure_reason, '') LIKE ?3 || '%'))
+                          AND p.id = current.id)
                       OR (current.status = 'abandoned' AND current.failure_reason = 'churn_threshold_exceeded'
                           AND p.head_sha_before IS current.head_sha_before))
                   ORDER BY p.created_at DESC, p.id DESC LIMIT 1)
@@ -974,7 +983,11 @@ fn workspace_failure_candidate(conn: &rusqlite::Connection, attempt_id: &str) ->
                AND t.dispatch_failed_error IS NOT NULL
                AND t.archived_reason IS NOT ?2
                AND prior.workspace_failure_consumed = 0",
-            params![attempt_id, WORKSPACE_RECOVERED_ARCHIVE_REASON],
+            params![
+                attempt_id,
+                WORKSPACE_RECOVERED_ARCHIVE_REASON,
+                crate::remediation_state::CONFLICT_AGENT_REVISION_FAILED_PREFIX,
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
@@ -1486,7 +1499,9 @@ impl WorkDb {
             {
                 return Ok(DeadConflictRevisionVerdict::StoppedRepeatedBlocker(Box::new(attempt)));
             }
-            if !matches!(attempt.status.as_str(), "pending" | "running") {
+            if !matches!(attempt.status.as_str(), "pending" | "running")
+                && !crate::remediation_state::is_retryable_failed_conflict_attempt(&attempt)
+            {
                 return Ok(DeadConflictRevisionVerdict::AllowRetry);
             }
             let Some(ref rev_id) = attempt.revision_task_id else {
@@ -1507,7 +1522,9 @@ impl WorkDb {
         if attempt.status == "failed" && attempt.failure_reason.as_deref() == Some(REPEATED_DECLARED_BLOCKER_REASON) {
             return Ok(DeadConflictRevisionVerdict::StoppedRepeatedBlocker(Box::new(attempt)));
         }
-        if !matches!(attempt.status.as_str(), "pending" | "running") {
+        if !matches!(attempt.status.as_str(), "pending" | "running")
+            && !crate::remediation_state::is_retryable_failed_conflict_attempt(&attempt)
+        {
             return Ok(DeadConflictRevisionVerdict::AllowRetry);
         }
         let Some(ref rev_id) = attempt.revision_task_id else {
@@ -1624,8 +1641,14 @@ impl WorkDb {
                     finished_at      = COALESCE(finished_at, ?3),
                     resolved_by_rung = NULL
               WHERE id = ?1
-                AND status IN ('pending', 'running')",
-            params![attempt_id, REPEATED_DECLARED_BLOCKER_REASON, now],
+                AND (status IN ('pending', 'running')
+                     OR (status = 'failed' AND COALESCE(failure_reason, '') LIKE ?4 || '%'))",
+            params![
+                attempt_id,
+                REPEATED_DECLARED_BLOCKER_REASON,
+                now,
+                crate::remediation_state::CONFLICT_AGENT_REVISION_FAILED_PREFIX,
+            ],
         )?;
         crate::conflict_res::retire_superseded_pending_conflict_attempts_in_tx(
             &tx,

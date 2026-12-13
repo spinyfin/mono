@@ -246,11 +246,53 @@ pub(crate) fn clear_resolved_signal_in_tx(
             || crate::conflict_stop::conflict_workspace_failed(a)
     });
     let retire = if ci { attempt.is_some() } else { retire_conflict };
+    let mut conflict_succeeded = false;
     if retire {
         if let Some(conflict) = &conflict {
-            mark_conflict_resolution_succeeded_at_rung_in_tx(conn, &conflict.id, None, RUNG_FULL_WORKER)?;
+            let failed_agent_revision = match conflict.revision_task_id.as_deref() {
+                Some(rev_id) if !crate::conflict_stop::conflict_workspace_failed(conflict) => {
+                    crate::remediation_state::agent_conflict_revision_failed_without_head(conn, &conflict.id, rev_id)?
+                }
+                _ => false,
+            };
+            if failed_agent_revision {
+                let now = now_string();
+                conn.execute(
+                    "UPDATE conflict_resolutions
+                        SET status                    = 'failed',
+                            failure_reason            = ?2,
+                            observed_base_sha         = COALESCE(observed_base_sha, base_sha_at_trigger),
+                            resolved_by_rung          = NULL,
+                            mechanical_rung_in_flight = NULL,
+                            finished_at               = COALESCE(finished_at, ?3)
+                      WHERE id = ?1
+                        AND status IN ('pending', 'running')",
+                    params![
+                        conflict.id,
+                        format!(
+                            "{}no_resulting_head",
+                            crate::remediation_state::CONFLICT_AGENT_REVISION_FAILED_PREFIX
+                        ),
+                        now,
+                    ],
+                )?;
+            } else {
+                let pushed = crate::remediation_state::pushed_head_for_revision_attempt(
+                    conn,
+                    "conflict_resolutions",
+                    &conflict.id,
+                )?;
+                mark_conflict_resolution_succeeded_at_rung_in_tx(
+                    conn,
+                    &conflict.id,
+                    pushed.as_deref(),
+                    RUNG_FULL_WORKER,
+                )?;
+                conflict_succeeded = true;
+            }
         } else {
-            mark_ci_remediation_succeeded_in_tx(conn, &ids[0], None)?;
+            let pushed = crate::remediation_state::pushed_head_for_revision_attempt(conn, "ci_remediations", &ids[0])?;
+            mark_ci_remediation_succeeded_in_tx(conn, &ids[0], pushed.as_deref())?;
         }
         let revision = attempt
             .as_ref()
@@ -340,7 +382,7 @@ pub(crate) fn clear_resolved_signal_in_tx(
             None
         },
         conflict_attempt: match &conflict {
-            Some(conflict) if retire => query_conflict_resolution(conn, &conflict.id)?,
+            Some(conflict) if retire && conflict_succeeded => query_conflict_resolution(conn, &conflict.id)?,
             _ => None,
         },
     })))

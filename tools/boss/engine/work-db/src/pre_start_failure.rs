@@ -337,6 +337,11 @@ impl WorkDb {
                 reason = %error_text,
                 "execution terminalized: pre-start failure exhausted retries",
             );
+            crate::remediation_state::finalize_remediation_attempts_if_revision_dead_in_tx(
+                &tx,
+                &execution.work_item_id,
+                "execution_pre_start_failed",
+            )?;
             stage_execution_terminal(&mut pending, &tx, execution_id, &execution.work_item_id)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;

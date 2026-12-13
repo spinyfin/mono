@@ -390,6 +390,14 @@ impl WorkDb {
         )?;
         if task.kind == TaskKind::Revision {
             crate::conflict_res::copy_revision_produced_commit_onto_ended_attempts(&tx, &task.id, pr_head_after)?;
+            if matches!(target, WorkerPrCompletionTarget::DoneUnmerged) && !stale_merge {
+                crate::remediation_state::finalize_remediation_attempts_for_revision_end_in_tx(
+                    &tx,
+                    &task.id,
+                    "revision_closed_done_unmerged",
+                    false,
+                )?;
+            }
         }
 
         // Cascade after the execution is marked `completed`: `gating_prereqs_for`
@@ -674,6 +682,14 @@ impl WorkDb {
              WHERE id = ?1",
             params![execution_id, now],
         )?;
+        if task.kind == TaskKind::Revision && new_status == TaskStatus::Done {
+            crate::remediation_state::finalize_remediation_attempts_for_revision_end_in_tx(
+                &tx,
+                &task.id,
+                "revision_completed_without_push",
+                confirmed_merged_pr.is_some(),
+            )?;
+        }
 
         if new_status != task.status {
             cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, new_status.as_str(), &now)?;
@@ -1036,6 +1052,11 @@ impl WorkDb {
         let task = query_task(&tx, &work_item_id)?;
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
+        crate::remediation_state::finalize_remediation_attempts_if_revision_dead_in_tx(
+            &tx,
+            &work_item_id,
+            "execution_failed",
+        )?;
         // A same-chain later revision may already be `blocked: dependency`
         // on this row. Once the writer is a dead halt with no live
         // execution, `gating_prereqs_for` no longer treats it as a gate;

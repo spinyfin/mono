@@ -705,11 +705,15 @@ async fn ci_failure_exhausted_behind_base_rebases_and_merges_when_green() {
     }
 }
 
-/// (c) Red CI + branch already up to date with base → refused with a clear
-/// message saying CI is failing on an up-to-date branch; no rebase and no merge.
+/// (c) Red CI + branch already up to date with base:
+/// - non-exhausted (`ci_failure`) refuses without rebasing and without telling
+///   the owner to fix CI by hand;
+/// - exhausted (`ci_failure_exhausted`) grants an extra CI-fix attempt and
+///   records a standing merge request so Merge acts as the retry control.
 #[tokio::test]
-async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
-    for exhausted in [false, true] {
+async fn ci_failure_up_to_date_branch_refuses_when_not_exhausted_and_retries_when_exhausted() {
+    // Non-exhausted: refuses without asking the owner to fix CI by hand.
+    {
         let server = MockServer::start().await;
         let pr_url = "https://github.com/spinyfin/mono/pull/403";
         let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-old"));
@@ -721,7 +725,7 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
             cube.clone(),
             probe.clone(),
         );
-        let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-up-to-date", pr_url, exhausted, false);
+        let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-up-to-date", pr_url, false, false);
         let sink = make_session_sink();
 
         handle_merge_when_ready(
@@ -743,6 +747,10 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
                     message.contains("up to date but its checks are failing"),
                     "unexpected refusal message: {message}"
                 );
+                assert!(
+                    !message.contains("fix them"),
+                    "refusal must not ask the owner to fix CI by hand: {message}"
+                );
                 assert_plain_merge_message(&message);
             }
             other => panic!("expected WorkError refusal, got {other:?}"),
@@ -751,14 +759,54 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
         assert!(direct_executor.calls().is_empty(), "must not arm merge");
         let task = chore_of(&state.work_db, &chore_id);
         assert_eq!(task.status, TaskStatus::Blocked);
-        assert_eq!(
-            task.blocked_reason.as_deref(),
-            Some(if exhausted {
-                "ci_failure_exhausted"
-            } else {
-                "ci_failure"
-            })
+        assert_eq!(task.blocked_reason.as_deref(), Some("ci_failure"));
+    }
+
+    // Exhausted: Merge grants an extra CI-fix attempt and records a standing merge request.
+    {
+        let server = MockServer::start().await;
+        let pr_url = "https://github.com/spinyfin/mono/pull/4030";
+        let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-old"));
+        let cube = RebaseCube::clean_pushed();
+        let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BLOCKED"), false);
+        let (state, _temp) = test_server(
+            trunk_client_for(server.uri()),
+            direct_executor.clone(),
+            cube.clone(),
+            probe.clone(),
         );
+        let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-exhausted-retry", pr_url, true, false);
+        let sink = make_session_sink();
+
+        handle_merge_when_ready(
+            dispatch_ctx(&state, &sink),
+            FrontendRequest::MergeWhenReady {
+                work_item_id: chore_id.clone(),
+                confirmed_revisions: vec![],
+            },
+        )
+        .await;
+
+        let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
+            .await
+            .unwrap()
+            .expect("expected accepted retry");
+        match envelope.payload {
+            FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
+                assert_eq!(action, "merge_requested");
+            }
+            other => panic!("expected MergeWhenReadyAccepted, got {other:?}"),
+        }
+        assert_eq!(cube.rebase_calls(), 0, "must not rebase an up-to-date branch");
+        let task = chore_of(&state.work_db, &chore_id);
+        assert_eq!(task.status, TaskStatus::InReview);
+        assert!(state.work_db.has_in_flight_ci_fix_revision(&chore_id).unwrap());
+        let active_intent = state
+            .work_db
+            .active_merge_intent(&chore_id, pr_url)
+            .unwrap()
+            .expect("standing merge request must remain active across granted CI-fix revision");
+        assert_eq!(active_intent.approved_head_sha.as_deref(), Some("head-old"));
     }
 }
 

@@ -489,8 +489,325 @@ fn restart_in_review_ci_remediation_revision(
         ),
     )?;
     stamp_progression_actor(conn, &revision.id)?;
+    crate::remediation_state::rearm_remediation_attempt_for_restarted_revision_in_tx(conn, &revision.id)?;
     stage_task_board_change(pending, conn, &revision.id)?;
     Ok(execution)
+}
+
+enum RestartRemediationBinding {
+    Conflict(String),
+    Ci(String),
+}
+
+fn prepare_remediation_restart_binding(
+    conn: &Connection,
+    item: &Task,
+    opts: &RestartOpts<'_>,
+) -> Result<Option<(String, RestartRemediationBinding)>> {
+    let latest_rev_prefix: Option<String> = conn
+        .query_row(
+            "SELECT created_via FROM tasks
+              WHERE parent_task_id = ?1
+                AND kind = 'revision'
+              ORDER BY created_at DESC, id DESC
+              LIMIT 1",
+            [&item.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let is_conflict = item.blocked_reason.as_deref() == Some("merge_conflict")
+        || opts.stuck_kind == Some("S5_merge_conflict")
+        || (item
+            .pr_mergeable_state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("conflicting"))
+            && latest_rev_prefix
+                .as_deref()
+                .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)));
+    let is_ci = !is_conflict
+        && (matches!(
+            item.blocked_reason.as_deref(),
+            Some("ci_failure" | "ci_failure_exhausted")
+        ) || opts.stuck_kind == Some("S6_ci_failure")
+            || (item.ci_required_state.as_deref() == Some("fail")
+                && latest_rev_prefix
+                    .as_deref()
+                    .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))));
+    let Some(pr_url) = item.pr_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let pr_head_sha: Option<String> = conn
+        .query_row(
+            "SELECT NULLIF(TRIM(pr_head_sha), '') FROM tasks WHERE id = ?1",
+            [&item.id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let now = now_string();
+
+    if is_conflict {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {}
+               FROM conflict_resolutions
+              WHERE work_item_id = ?1
+                AND status IN ('pending', 'running')
+                AND event_source NOT IN ('speculative_predicted', ?2)
+              ORDER BY created_at DESC, id DESC",
+            crate::mappers::CONFLICT_RESOLUTION_COLUMNS
+        ))?;
+        let active: Vec<ConflictResolution> = stmt
+            .query_map(
+                params![item.id, crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE],
+                crate::mappers::map_conflict_resolution,
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut reusable_id = None;
+        for row in active {
+            match row.revision_task_id.as_deref() {
+                None => {
+                    reusable_id = Some(row.id);
+                    break;
+                }
+                Some(rev_id) => {
+                    crate::remediation_state::finalize_remediation_attempts_for_revision_end_in_tx(
+                        conn,
+                        rev_id,
+                        "superseded_by_progression_restart",
+                        false,
+                    )?;
+                }
+            }
+        }
+        let attempt_id = match reusable_id {
+            Some(id) => id,
+            None => {
+                let latest = crate::conflict_stop::latest_actionable_conflict_resolution_on(conn, &item.id)?;
+                let pr_number = latest.as_ref().map(|r| r.pr_number).unwrap_or(0);
+                let head_branch = latest
+                    .as_ref()
+                    .map(|r| r.head_branch.clone())
+                    .unwrap_or_else(|| "head".to_owned());
+                let base_branch = latest
+                    .as_ref()
+                    .map(|r| r.base_branch.clone())
+                    .unwrap_or_else(|| "main".to_owned());
+                let observed_base_sha: Option<String> = match latest.as_ref() {
+                    Some(r) => conn.query_row(
+                        "SELECT COALESCE(observed_base_sha, base_sha_at_trigger)
+                           FROM conflict_resolutions
+                          WHERE id = ?1",
+                        [&r.id],
+                        |row| row.get(0),
+                    )?,
+                    None => None,
+                };
+                let head_sha_before = pr_head_sha.or_else(|| latest.and_then(|r| r.head_sha_before));
+                let id = next_id("crz");
+                conn.execute(
+                    "INSERT INTO conflict_resolutions
+                        (id, product_id, work_item_id, pr_url, pr_number,
+                         head_branch, base_branch, base_sha_at_trigger, observed_base_sha,
+                         head_sha_before, status, created_at, event_source)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, 'pending', ?10, 'review_watch')",
+                    params![
+                        id,
+                        item.product_id,
+                        item.id,
+                        pr_url,
+                        pr_number,
+                        head_branch,
+                        base_branch,
+                        observed_base_sha,
+                        head_sha_before,
+                        now,
+                    ],
+                )?;
+                id
+            }
+        };
+        return Ok(Some((
+            format!("{}{attempt_id}", boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX),
+            RestartRemediationBinding::Conflict(attempt_id),
+        )));
+    }
+
+    if is_ci {
+        let active = crate::blocking::active_ci_remediations_in_tx(conn, &item.id)?;
+        let mut reusable_id = None;
+        for row in active {
+            match row.revision_task_id.as_deref() {
+                None => {
+                    reusable_id = Some(row.id);
+                    break;
+                }
+                Some(rev_id) => {
+                    crate::remediation_state::finalize_remediation_attempts_for_revision_end_in_tx(
+                        conn,
+                        rev_id,
+                        "superseded_by_progression_restart",
+                        false,
+                    )?;
+                }
+            }
+        }
+        let attempt_id = match reusable_id {
+            Some(id) => id,
+            None => {
+                let latest: Option<(i64, String, String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT pr_number, head_branch, head_sha_at_trigger, failure_kind
+                           FROM ci_remediations
+                          WHERE work_item_id = ?1
+                          ORDER BY created_at DESC, id DESC
+                          LIMIT 1",
+                        [&item.id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                let pr_number = latest.as_ref().map(|r| r.0).unwrap_or(0);
+                let head_branch = latest.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+                let head_sha_at_trigger = pr_head_sha
+                    .or_else(|| latest.as_ref().map(|r| r.2.clone()))
+                    .unwrap_or_else(|| "progression-restart".to_owned());
+                let failure_kind = latest.and_then(|r| r.3).unwrap_or_else(|| "pr_branch_ci".to_owned());
+                let failed_checks = item.ci_required_detail.as_deref().unwrap_or("[]");
+                let id = next_id("cir");
+                let failure_check = format!("progression-restart:{id}");
+                conn.execute(
+                    "INSERT INTO ci_remediations
+                        (id, product_id, work_item_id, pr_url, pr_number,
+                         head_branch, head_sha_at_trigger, attempt_kind,
+                         consumes_budget, failed_checks, status, created_at,
+                         failure_kind, failure_check, failure_detail, human_granted)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'fix', 0, ?8, 'pending', ?9, ?10, ?11,
+                             '{\"ok\":false,\"reason\":\"progression_restart\"}', 0)",
+                    params![
+                        id,
+                        item.product_id,
+                        item.id,
+                        pr_url,
+                        pr_number,
+                        head_branch,
+                        head_sha_at_trigger,
+                        failed_checks,
+                        now,
+                        failure_kind,
+                        failure_check,
+                    ],
+                )?;
+                id
+            }
+        };
+        return Ok(Some((
+            format!("{}{attempt_id}", boss_protocol::CREATED_VIA_CI_FIX_PREFIX),
+            RestartRemediationBinding::Ci(attempt_id),
+        )));
+    }
+
+    Ok(None)
+}
+
+fn restart_in_review_conflict_remediation_revision(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    item: &Task,
+    opts: &RestartOpts<'_>,
+    pr_checker: &dyn PrStateChecker,
+    verb: ProposalKind,
+) -> VerbResult<Option<WorkExecution>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {}
+           FROM conflict_resolutions
+          WHERE work_item_id = ?1
+            AND status IN ('pending', 'running')
+            AND event_source NOT IN ('speculative_predicted', ?2)
+          ORDER BY created_at DESC, id DESC",
+        crate::mappers::CONFLICT_RESOLUTION_COLUMNS
+    ))?;
+    let attempts: Vec<ConflictResolution> = stmt
+        .query_map(
+            params![item.id, crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE],
+            crate::mappers::map_conflict_resolution,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    let mut candidate = None;
+    for attempt in &attempts {
+        let revision = match attempt.revision_task_id.as_deref() {
+            Some(rev_id) => query_task(conn, rev_id)?.filter(|rev| {
+                rev.kind == TaskKind::Revision
+                    && rev.deleted_at.is_none()
+                    && !rev.status.is_terminal()
+                    && rev.status != TaskStatus::InReview
+            }),
+            None => None,
+        };
+        if let Some(revision) = revision {
+            candidate = Some((attempt, revision));
+            break;
+        }
+    }
+    let Some((attempt, revision)) = candidate else {
+        return Ok(None);
+    };
+    refuse_restart_holds(conn, &revision, verb)?;
+    if work_item_is_human_driven(conn, &revision.id)? || parking::unpark_first_refusal(conn, &revision.id)?.is_some() {
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message: format!("conflict-fix revision {} is human-driven or parked", revision.id),
+        }
+        .into());
+    }
+    let pr_url = item
+        .pr_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .unwrap_or(attempt.pr_url.as_str());
+    if pr_url.is_empty() {
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message: format!("{} has no open PR for conflict resolution {}", item.id, attempt.id),
+        }
+        .into());
+    }
+    match via_engine_path(verb, pr_checker.check(pr_url))? {
+        PrOpenState::Open => {}
+        PrOpenState::ClosedUnmerged => {
+            return Err(ProgressionVerbRefusal::PrNotOpen {
+                detail: format!("PR {pr_url} is closed (not merged)"),
+            }
+            .into());
+        }
+        PrOpenState::Merged => {
+            return Err(ProgressionVerbRefusal::PrNotOpen {
+                detail: format!("PR {pr_url} is already merged"),
+            }
+            .into());
+        }
+    }
+    if let Some((execution_id, addendum)) = opts.brief_addendum {
+        append_progression_note(conn, &revision, execution_id, addendum, verb)?;
+    }
+    let execution = via_engine_path(
+        verb,
+        crate::dispatch_helpers::request_execution_in_tx_with_pr_checker(
+            pending,
+            conn,
+            RequestExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .explicit_start(true)
+                .build(),
+            |_| true,
+            PROGRESSION,
+            pr_checker,
+        ),
+    )?;
+    stamp_progression_actor(conn, &revision.id)?;
+    crate::remediation_state::rearm_remediation_attempt_for_restarted_revision_in_tx(conn, &revision.id)?;
+    stage_task_board_change(pending, conn, &revision.id)?;
+    Ok(Some(execution))
 }
 
 pub(super) fn redispatch(
@@ -615,6 +932,11 @@ fn restart_item_inner(
     let execution = if item.status == TaskStatus::InReview {
         if opts.stuck_kind == Some("S6_ci_failure") {
             restart_in_review_ci_remediation_revision(conn, pending, item, opts, pr_checker, verb)?
+        } else if opts.stuck_kind == Some("S5_merge_conflict")
+            && let Some(exec) =
+                restart_in_review_conflict_remediation_revision(conn, pending, item, opts, pr_checker, verb)?
+        {
+            exec
         } else {
             if let Some((execution_id, addendum)) = opts.brief_addendum {
                 append_progression_note(conn, item, execution_id, addendum, verb)?;
@@ -643,6 +965,11 @@ fn restart_item_inner(
             }
             .into());
         }
+        let remediation_binding = prepare_remediation_restart_binding(conn, item, opts)?;
+        let revision_created_via = remediation_binding
+            .as_ref()
+            .map(|(cv, _)| cv.clone())
+            .unwrap_or_else(|| opts.created_via.to_owned());
         let revision = via_engine_path(
             verb,
             assert_parent_revisable_and_insert_as_actor(
@@ -658,7 +985,7 @@ fn restart_item_inner(
                             .context("redispatch item disappeared")?
                             .description,
                     ))
-                    .created_via(opts.created_via.to_owned())
+                    .created_via(revision_created_via)
                     .reasoning(ReasoningMode::Standard)
                     .force_duplicate(true)
                     .build(),
@@ -666,6 +993,21 @@ fn restart_item_inner(
                 PROGRESSION,
             ),
         )?;
+        match remediation_binding {
+            Some((_, RestartRemediationBinding::Conflict(attempt_id))) => {
+                conn.execute(
+                    "UPDATE conflict_resolutions SET revision_task_id = ?2 WHERE id = ?1",
+                    params![attempt_id, revision.id],
+                )?;
+            }
+            Some((_, RestartRemediationBinding::Ci(attempt_id))) => {
+                conn.execute(
+                    "UPDATE ci_remediations SET revision_task_id = ?2 WHERE id = ?1",
+                    params![attempt_id, revision.id],
+                )?;
+            }
+            None => {}
+        }
         stamp_progression_actor(conn, &revision.id)?;
         stage_task_board_change(pending, conn, &revision.id)?;
         crate::dispatch_helpers::query_latest_execution_for_work_item(conn, &revision.id)?
@@ -691,6 +1033,9 @@ fn restart_item_inner(
             ),
         )?;
         stamp_progression_actor(conn, &item.id)?;
+        if item.kind == TaskKind::Revision {
+            crate::remediation_state::rearm_remediation_attempt_for_restarted_revision_in_tx(conn, &item.id)?;
+        }
         execution
     };
     // The churn guard's window and the brief's redispatch allowance count by this
@@ -990,4 +1335,218 @@ pub(super) fn unblock(conn: &Connection, pending: &mut PendingEvents, ctx: &Verb
         signal_retirement: None,
         accounting_item: None,
     })
+}
+
+#[cfg(test)]
+mod remediation_restart_tests {
+    use super::*;
+    use crate::test_support::{create_test_chore_manual, create_test_product};
+    use boss_protocol::{CreateExecutionInput, ExecutionStatus, ProposalState, WorkItem};
+    use serde_json::json;
+
+    fn open_task(db: &WorkDb, id: &str) -> Task {
+        match db.get_work_item(id).unwrap() {
+            WorkItem::Task(t) | WorkItem::Chore(t) => t,
+            other => panic!("{id} is not a task: {other:?}"),
+        }
+    }
+
+    fn apply_progression_redispatch(
+        db: &WorkDb,
+        target_id: &str,
+        stuck_kind: &str,
+        payload: serde_json::Value,
+    ) -> String {
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let run = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(target_id)
+                    .kind(ExecutionKind::Progression)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        db.capture_progression_neighbourhood(&run.id).unwrap();
+        db.record_progression_episode(&run.id, "fp-restart-remediation", stuck_kind)
+            .unwrap();
+        let payload_json = boss_engine_proposal_validation::validate_payload(ProposalKind::Redispatch, &payload)
+            .unwrap()
+            .canonical_json;
+        let outcome = db
+            .submit_progression_verb(
+                SubmitWorkerProposalInput {
+                    execution_id: &run.id,
+                    work_item_id: target_id,
+                    kind: ProposalKind::Redispatch,
+                    payload_json: &payload_json,
+                    idempotency_key: "restart-remediation-1",
+                },
+                &checker,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.proposal.state, ProposalState::Applied);
+        outcome.proposal.applied_ref.unwrap()
+    }
+
+    #[test]
+    fn progression_restart_of_conflict_and_ci_remediation_keeps_remediation_status_and_merge_intent() {
+        // 1. Conflict remediation restart (`S5_merge_conflict` on `blocked: merge_conflict` parent).
+        {
+            let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+            let product = create_test_product(&db).id;
+            let parent = create_test_chore_manual(&db, &product, "Conflicting PR under merge request").id;
+            let pr_url = "https://github.com/spinyfin/mono/pull/4756";
+            db.connect()
+                .unwrap()
+                .execute_batch(&format!(
+                    "UPDATE tasks
+                        SET status = 'blocked',
+                            blocked_reason = 'merge_conflict',
+                            pr_url = '{pr_url}',
+                            pr_head_sha = 'head-approved',
+                            pr_mergeable_state = 'CONFLICTING',
+                            ci_required_state = 'success'
+                      WHERE id = '{parent}';"
+                ))
+                .unwrap();
+            let intent = db.record_merge_intent(&parent, pr_url, Some("head-approved")).unwrap();
+
+            let prior_attempt = db
+                .insert_conflict_resolution(ConflictResolutionInsertInput {
+                    product_id: product.clone(),
+                    work_item_id: parent.clone(),
+                    pr_url: pr_url.to_owned(),
+                    pr_number: 4756,
+                    head_branch: "feature".into(),
+                    base_branch: "main".into(),
+                    base_sha_at_trigger: Some("base-1".into()),
+                    head_sha_before: Some("head-approved".into()),
+                })
+                .unwrap()
+                .unwrap();
+            let dead_rev = create_test_chore_manual(&db, &product, "Resolve merge conflict with main").id;
+            db.connect()
+                .unwrap()
+                .execute_batch(&format!(
+                    "UPDATE tasks
+                        SET kind = 'revision',
+                            parent_task_id = '{parent}',
+                            status = 'todo',
+                            created_via = 'merge-conflict:{attempt}'
+                      WHERE id = '{dead_rev}';
+                     UPDATE conflict_resolutions SET revision_task_id = '{dead_rev}' WHERE id = '{attempt}';",
+                    attempt = prior_attempt.id
+                ))
+                .unwrap();
+            let dead_exec = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&dead_rev)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            db.start_execution_run(&dead_exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+                .unwrap();
+            db.record_worker_failure(&dead_exec.id, "jj git fetch timeout").unwrap();
+            db.close_moot_revision_task(
+                &dead_rev,
+                crate::ArchiveProvenance::new("test_archive", "archived after failure"),
+            )
+            .unwrap();
+            assert_eq!(
+                db.get_conflict_resolution(&prior_attempt.id).unwrap().unwrap().status,
+                "failed"
+            );
+
+            let restart_exec_id = apply_progression_redispatch(
+                &db,
+                &parent,
+                "S5_merge_conflict",
+                json!({"brief_addendum": "Complete the conflict resolution."}),
+            );
+            let restart_exec = db.get_execution(&restart_exec_id).unwrap();
+            let restart_rev = open_task(&db, &restart_exec.work_item_id);
+            assert!(restart_rev.name.starts_with("Restart: "), "{}", restart_rev.name);
+            assert!(
+                restart_rev
+                    .created_via
+                    .starts_with(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX),
+                "progression restart of conflict fix must keep merge-conflict: provenance, got {}",
+                restart_rev.created_via
+            );
+
+            let active_intent = db
+                .active_merge_intent(&parent, pr_url)
+                .unwrap()
+                .expect("standing merge request must survive progression Restart of conflict remediation");
+            assert_eq!(active_intent.id, intent.id);
+            assert!(db.merge_intent_repair_pending(&active_intent).unwrap());
+            assert_eq!(db.progression_create_budget(&parent).unwrap().used, 1);
+
+            db.start_execution_run(&restart_exec_id, "agent-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+                .unwrap();
+            db.record_worker_pr_completion(
+                &restart_exec_id,
+                pr_url,
+                Some("head-resolved"),
+                Some("resolved conflict"),
+                crate::WorkerPrCompletionTarget::InReview,
+                None,
+            )
+            .unwrap();
+            let retired = db.clear_resolved_pr_signal(&parent, pr_url, false).unwrap();
+            assert!(matches!(retired, ClearResolvedSignal::Applied(_)), "{retired:?}");
+            let restart_attempt_id = restart_rev
+                .created_via
+                .strip_prefix(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)
+                .unwrap();
+            let succeeded = db.get_conflict_resolution(restart_attempt_id).unwrap().unwrap();
+            assert_eq!(succeeded.status, "succeeded");
+            assert_eq!(succeeded.head_sha_after.as_deref(), Some("head-resolved"));
+            assert!(db.merge_intent_repaired_head(&active_intent, "head-resolved").unwrap());
+        }
+
+        // 2. CI remediation restart (`S6_ci_failure` on `blocked: ci_failure` parent).
+        {
+            let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+            let product = create_test_product(&db).id;
+            let parent = create_test_chore_manual(&db, &product, "Red CI PR under merge request").id;
+            let pr_url = "https://github.com/spinyfin/mono/pull/4758";
+            db.connect()
+                .unwrap()
+                .execute_batch(&format!(
+                    "UPDATE tasks
+                        SET status = 'blocked',
+                            blocked_reason = 'ci_failure',
+                            pr_url = '{pr_url}',
+                            pr_head_sha = 'head-red',
+                            ci_required_state = 'fail'
+                      WHERE id = '{parent}';"
+                ))
+                .unwrap();
+            let intent = db.record_merge_intent(&parent, pr_url, Some("head-red")).unwrap();
+
+            let restart_exec_id = apply_progression_redispatch(&db, &parent, "S6_ci_failure", json!({}));
+            let restart_exec = db.get_execution(&restart_exec_id).unwrap();
+            let restart_rev = open_task(&db, &restart_exec.work_item_id);
+            assert!(restart_rev.name.starts_with("Restart: "));
+            assert!(
+                restart_rev
+                    .created_via
+                    .starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX),
+                "progression restart of CI fix must keep ci-fix: provenance, got {}",
+                restart_rev.created_via
+            );
+            let active_intent = db
+                .active_merge_intent(&parent, pr_url)
+                .unwrap()
+                .expect("standing merge request must survive progression Restart of CI remediation");
+            assert_eq!(active_intent.id, intent.id);
+            assert_eq!(db.progression_create_budget(&parent).unwrap().used, 1);
+        }
+    }
 }

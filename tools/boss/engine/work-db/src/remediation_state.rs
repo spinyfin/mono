@@ -20,6 +20,322 @@ fn ci_card_state_label(exhausted: bool, failing: bool) -> &'static str {
     }
 }
 
+pub(crate) const CONFLICT_AGENT_REVISION_FAILED_PREFIX: &str = "agent_revision_failed:";
+
+pub(crate) fn is_retryable_failed_conflict_reason(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r.starts_with(CONFLICT_AGENT_REVISION_FAILED_PREFIX))
+}
+
+pub(crate) fn is_retryable_failed_conflict_attempt(attempt: &ConflictResolution) -> bool {
+    attempt.status == "failed" && is_retryable_failed_conflict_reason(attempt.failure_reason.as_deref())
+}
+
+pub(crate) fn pushed_head_for_revision_attempt(
+    conn: &Connection,
+    table: &str,
+    attempt_id: &str,
+) -> Result<Option<String>> {
+    debug_assert!(matches!(table, "ci_remediations" | "conflict_resolutions"));
+    let trigger_col = if table == "ci_remediations" {
+        "head_sha_at_trigger"
+    } else {
+        "head_sha_before"
+    };
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            &format!("SELECT revision_task_id, head_sha_after, {trigger_col} FROM {table} WHERE id = ?1"),
+            [attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(revision), after, trigger_raw)) = row else {
+        return Ok(None);
+    };
+    if let Some(existing) = after.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return Ok(Some(existing));
+    }
+    let trigger_head = trigger_raw.as_deref().map(|raw| {
+        if table == "ci_remediations" {
+            crate::merge_queue_rebounce_pr_head(raw).trim()
+        } else {
+            raw.trim()
+        }
+    });
+    let candidate: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(
+                        CASE
+                            WHEN NULLIF(TRIM(pr_head_after), '') IS NOT NULL
+                             AND (NULLIF(TRIM(pr_head_before), '') IS NULL
+                                  OR TRIM(pr_head_after) != TRIM(pr_head_before))
+                            THEN TRIM(pr_head_after)
+                        END,
+                        CASE
+                            WHEN NULLIF(TRIM(revision_stop_contributed_head), '') IS NOT NULL
+                             AND TRIM(revision_stop_contributed_head) != COALESCE(TRIM(pr_head_before), '')
+                            THEN TRIM(revision_stop_contributed_head)
+                        END
+                    ) AS pushed
+               FROM work_executions
+              WHERE work_item_id = ?1
+                AND ((NULLIF(TRIM(pr_head_after), '') IS NOT NULL
+                      AND (NULLIF(TRIM(pr_head_before), '') IS NULL
+                           OR TRIM(pr_head_after) != TRIM(pr_head_before)))
+                     OR (NULLIF(TRIM(revision_stop_contributed_head), '') IS NOT NULL
+                         AND TRIM(revision_stop_contributed_head) != COALESCE(TRIM(pr_head_before), '')))
+              ORDER BY (NULLIF(TRIM(pr_head_after), '') IS NOT NULL
+                        AND (NULLIF(TRIM(pr_head_before), '') IS NULL
+                             OR TRIM(pr_head_after) != TRIM(pr_head_before))) DESC,
+                       finished_at IS NULL,
+                       CAST(finished_at AS INTEGER) DESC,
+                       id DESC
+              LIMIT 1",
+            [&revision],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(candidate.filter(|pushed| match trigger_head {
+        Some(t) if !t.is_empty() && !t.starts_with("trunk:") => pushed.as_str() != t,
+        _ => true,
+    }))
+}
+
+pub(crate) fn agent_conflict_revision_failed_without_head(
+    conn: &Connection,
+    attempt_id: &str,
+    revision_task_id: &str,
+) -> Result<bool> {
+    if pushed_head_for_revision_attempt(conn, "conflict_resolutions", attempt_id)?.is_some() {
+        return Ok(false);
+    }
+    let Some(rev) = query_task(conn, revision_task_id)? else {
+        return Ok(false);
+    };
+    if rev.status == TaskStatus::InReview {
+        return Ok(false);
+    }
+    if crate::conflict_res::is_conflict_revision_running_or_queued_on(conn, revision_task_id)? {
+        return Ok(false);
+    }
+    let has_failed_execution: bool = conn.query_row(
+        "SELECT EXISTS (
+                    SELECT 1 FROM work_executions
+                     WHERE work_item_id = ?1
+                       AND (status = 'failed' OR pre_start_failure_count > 0)
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM work_executions
+                     WHERE work_item_id = ?1
+                       AND status = 'completed'
+                )",
+        [revision_task_id],
+        |row| row.get(0),
+    )?;
+    if has_failed_execution {
+        return Ok(true);
+    }
+    let non_supersede_archived_or_failed_dispatch: bool = conn.query_row(
+        "SELECT (status = 'archived'
+                 AND COALESCE(archived_by, '') NOT IN (?2, ?3, 'progression_superseded_revision', ?4))
+             OR (deleted_at IS NOT NULL AND status != 'archived')
+             OR dispatch_failed_error IS NOT NULL
+           FROM tasks
+          WHERE id = ?1",
+        params![
+            revision_task_id,
+            crate::ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION,
+            crate::ARCHIVE_MECHANISM_CI_WATCH_SUPERSESSION,
+            crate::conflict_mismatch::ARCHIVE_MECHANISM_CONFLICT_REWRITE_ANSWER,
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(non_supersede_archived_or_failed_dispatch)
+}
+
+pub(crate) fn finalize_remediation_attempts_for_revision_end_in_tx(
+    conn: &Connection,
+    revision_task_id: &str,
+    reason: &str,
+    pr_merged: bool,
+) -> Result<()> {
+    let now = now_string();
+    let ci_ids: Vec<String> = conn
+        .prepare(
+            "SELECT id FROM ci_remediations
+              WHERE revision_task_id = ?1
+                AND status IN ('pending', 'running')",
+        )?
+        .query_map([revision_task_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for attempt_id in ci_ids {
+        let pushed = pushed_head_for_revision_attempt(conn, "ci_remediations", &attempt_id)?;
+        if pr_merged {
+            if pushed.is_some() {
+                crate::blocking::mark_ci_remediation_succeeded_in_tx(conn, &attempt_id, pushed.as_deref())?;
+            } else {
+                conn.execute(
+                    "UPDATE ci_remediations
+                        SET status         = 'abandoned',
+                            failure_reason = 'pr_merged',
+                            finished_at    = COALESCE(finished_at, ?2)
+                      WHERE id = ?1
+                        AND status IN ('pending', 'running')",
+                    params![attempt_id, now],
+                )?;
+                crate::ci_superseded_budget::refund_in_tx(conn, &attempt_id)?;
+            }
+        } else {
+            let ci_reason = if pushed.is_some() && reason == "revision_completed_without_push" {
+                "revision_completed_without_green_ci"
+            } else {
+                reason
+            };
+            conn.execute(
+                "UPDATE ci_remediations
+                    SET status         = 'failed',
+                        failure_reason = ?2,
+                        head_sha_after = COALESCE(?3, head_sha_after),
+                        finished_at    = COALESCE(finished_at, ?4)
+                  WHERE id = ?1
+                    AND status IN ('pending', 'running')",
+                params![attempt_id, ci_reason, pushed.as_deref(), now],
+            )?;
+        }
+    }
+
+    if !pr_merged
+        && reason == "execution_failed"
+        && crate::conflict_stop::has_declared_blocker_for_revision_on(conn, revision_task_id)?
+    {
+        return Ok(());
+    }
+    let conflict_ids: Vec<String> = conn
+        .prepare(
+            "SELECT id FROM conflict_resolutions
+              WHERE revision_task_id = ?1
+                AND status IN ('pending', 'running')",
+        )?
+        .query_map([revision_task_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for attempt_id in conflict_ids {
+        let pushed = pushed_head_for_revision_attempt(conn, "conflict_resolutions", &attempt_id)?;
+        if pr_merged {
+            if pushed.is_some() {
+                crate::conflict_res::mark_conflict_resolution_succeeded_at_rung_in_tx(
+                    conn,
+                    &attempt_id,
+                    pushed.as_deref(),
+                    crate::conflict_res::RUNG_FULL_WORKER,
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE conflict_resolutions
+                        SET status         = 'abandoned',
+                            failure_reason = 'pr_merged',
+                            finished_at    = COALESCE(finished_at, ?2)
+                      WHERE id = ?1
+                        AND status IN ('pending', 'running')",
+                    params![attempt_id, now],
+                )?;
+            }
+        } else {
+            let conflict_reason = if reason.starts_with(CONFLICT_AGENT_REVISION_FAILED_PREFIX) {
+                reason.to_owned()
+            } else {
+                format!("{CONFLICT_AGENT_REVISION_FAILED_PREFIX}{reason}")
+            };
+            conn.execute(
+                "UPDATE conflict_resolutions
+                    SET status            = 'failed',
+                        failure_reason    = ?2,
+                        head_sha_after    = COALESCE(?3, head_sha_after),
+                        observed_base_sha = COALESCE(observed_base_sha, base_sha_at_trigger),
+                        resolved_by_rung  = NULL,
+                        finished_at       = COALESCE(finished_at, ?4)
+                  WHERE id = ?1
+                    AND status IN ('pending', 'running')",
+                params![attempt_id, conflict_reason, pushed.as_deref(), now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn finalize_remediation_attempts_if_revision_dead_in_tx(
+    conn: &Connection,
+    work_item_id: &str,
+    reason: &str,
+) -> Result<()> {
+    let Some(task) = query_task(conn, work_item_id)? else {
+        return Ok(());
+    };
+    if task.kind != TaskKind::Revision {
+        return Ok(());
+    }
+    if crate::conflict_res::is_conflict_revision_running_or_queued_on(conn, work_item_id)? {
+        return Ok(());
+    }
+    finalize_remediation_attempts_for_revision_end_in_tx(conn, work_item_id, reason, false)
+}
+
+pub(crate) fn rearm_remediation_attempt_for_restarted_revision_in_tx(
+    conn: &Connection,
+    revision_task_id: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE ci_remediations
+            SET status         = 'pending',
+                failure_reason = NULL,
+                finished_at    = NULL
+          WHERE id = (
+                SELECT c.id FROM ci_remediations c
+                 WHERE c.revision_task_id = ?1
+                   AND c.status = 'failed'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM ci_remediations newer
+                        WHERE newer.work_item_id = c.work_item_id
+                          AND newer.id != c.id
+                          AND (newer.status IN ('pending', 'running')
+                               OR newer.created_at > c.created_at
+                               OR (newer.created_at = c.created_at AND newer.id > c.id))
+                   )
+                 ORDER BY c.created_at DESC, c.id DESC
+                 LIMIT 1
+          )",
+        [revision_task_id],
+    )?;
+    conn.execute(
+        "UPDATE conflict_resolutions
+            SET status         = 'pending',
+                failure_reason = NULL,
+                finished_at    = NULL
+          WHERE id = (
+                SELECT cr.id FROM conflict_resolutions cr
+                 WHERE cr.revision_task_id = ?1
+                   AND cr.status = 'failed'
+                   AND cr.failure_reason LIKE ?2 || '%'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conflict_resolutions newer
+                        WHERE newer.work_item_id = cr.work_item_id
+                          AND newer.id != cr.id
+                          AND newer.event_source NOT IN ('speculative_predicted', ?3)
+                          AND (newer.status IN ('pending', 'running')
+                               OR newer.created_at > cr.created_at
+                               OR (newer.created_at = cr.created_at AND newer.id > cr.id))
+                   )
+                 ORDER BY cr.created_at DESC, cr.id DESC
+                 LIMIT 1
+          )",
+        params![
+            revision_task_id,
+            CONFLICT_AGENT_REVISION_FAILED_PREFIX,
+            crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
+        ],
+    )?;
+    Ok(())
+}
+
 fn is_superseded_ci_abandon_reason(reason: Option<&str>) -> bool {
     matches!(
         reason.map(str::trim),
@@ -298,5 +614,228 @@ impl WorkDb {
         }
         drop(conn);
         Ok(out.into_iter().map(|row| self.remediation_entry(row)).collect())
+    }
+
+    /// True when `attempt` is a `failed` agent-revision conflict attempt that
+    /// should be retried under the churn guard rather than treated as a
+    /// permanent remediation stop.
+    pub fn is_retryable_failed_conflict_attempt(&self, attempt: &ConflictResolution) -> bool {
+        is_retryable_failed_conflict_attempt(attempt)
+    }
+
+    /// True when `attempt_id` has an agent revision that failed without
+    /// producing a head SHA (as opposed to an engine-restart orphan or
+    /// unstarted/completed stale revision).
+    pub fn conflict_attempt_agent_revision_failed(&self, attempt_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let Some(attempt) = query_conflict_resolution(&conn, attempt_id)? else {
+            return Ok(false);
+        };
+        let Some(rev_id) = attempt.revision_task_id.as_deref() else {
+            return Ok(false);
+        };
+        agent_conflict_revision_failed_without_head(&conn, attempt_id, rev_id)
+    }
+
+    /// Release the `(work_item_id, base_sha_at_trigger, head_sha_before)` UNIQUE
+    /// slot on a retryable `failed` agent-revision conflict attempt (preserving
+    /// `observed_base_sha` and `status = 'failed'`) so `conflict_watch` can
+    /// insert a churn-guarded retry row.
+    pub fn release_retryable_failed_conflict_key(&self, attempt_id: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE conflict_resolutions
+                SET observed_base_sha   = COALESCE(observed_base_sha, base_sha_at_trigger),
+                    base_sha_at_trigger = NULL
+              WHERE id = ?1
+                AND status = 'failed'
+                AND failure_reason LIKE ?2 || '%'
+                AND base_sha_at_trigger IS NOT NULL",
+            params![attempt_id, CONFLICT_AGENT_REVISION_FAILED_PREFIX],
+        )?;
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    /// Mark an active agent-revision conflict attempt `failed` and release its
+    /// UNIQUE trigger key in one transaction so `conflict_watch` can retry per
+    /// the merge flow without marking the attempt `abandoned`.
+    pub fn mark_conflict_agent_revision_failed_for_retry(
+        &self,
+        attempt_id: &str,
+        cause: &str,
+    ) -> Result<Option<ConflictResolution>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let reason = if cause.starts_with(CONFLICT_AGENT_REVISION_FAILED_PREFIX) {
+            cause.to_owned()
+        } else {
+            format!("{CONFLICT_AGENT_REVISION_FAILED_PREFIX}{cause}")
+        };
+        let pushed = pushed_head_for_revision_attempt(&tx, "conflict_resolutions", attempt_id)?;
+        let rows = tx.execute(
+            "UPDATE conflict_resolutions
+                SET status              = 'failed',
+                    failure_reason      = ?2,
+                    head_sha_after      = COALESCE(?3, head_sha_after),
+                    observed_base_sha   = COALESCE(observed_base_sha, base_sha_at_trigger),
+                    base_sha_at_trigger = NULL,
+                    resolved_by_rung    = NULL,
+                    finished_at         = COALESCE(finished_at, ?4)
+              WHERE id = ?1
+                AND status IN ('pending', 'running')",
+            params![attempt_id, reason, pushed.as_deref(), now],
+        )?;
+        let updated = if rows > 0 {
+            query_conflict_resolution(&tx, attempt_id)?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Recover stuck `pending`/`running` `ci_remediations` rows on evaluation
+    /// when their linked revision has finished/died or when CI is now failing
+    /// on a head past `head_sha_at_trigger` after the revision finished.
+    pub fn recover_stuck_ci_remediations(
+        &self,
+        work_item_id: &str,
+        current_failing_head_sha: Option<&str>,
+    ) -> Result<Vec<CiRemediation>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let now_secs: i64 = now.parse().unwrap_or(0);
+        let current_head = current_failing_head_sha.map(str::trim).filter(|s| !s.is_empty());
+        let active_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id
+                   FROM ci_remediations
+                  WHERE work_item_id = ?1
+                    AND status IN ('pending', 'running')
+                  ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([work_item_id], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut active = Vec::with_capacity(active_ids.len());
+        for id in active_ids {
+            if let Some(row) = query_ci_remediation(&tx, &id)? {
+                active.push(row);
+            }
+        }
+        let mut recovered = Vec::new();
+        for attempt in active {
+            if let Some(rev_id) = attempt.revision_task_id.as_deref() {
+                if crate::conflict_res::is_conflict_revision_running_or_queued_on(&tx, rev_id)? {
+                    continue;
+                }
+                let rev = query_task(&tx, rev_id)?;
+                let rev_in_review = rev
+                    .as_ref()
+                    .is_some_and(|t| t.deleted_at.is_none() && t.status == TaskStatus::InReview);
+                let pushed = pushed_head_for_revision_attempt(&tx, "ci_remediations", &attempt.id)?;
+                let is_queue = boss_engine_storage_values::ci_contract::is_queue_side_failure_kind(
+                    attempt.failure_kind.as_deref(),
+                );
+                let trigger_head = crate::merge_queue_rebounce_pr_head(&attempt.head_sha_at_trigger).trim();
+
+                if rev_in_review {
+                    if is_queue {
+                        // A queue-side fix rests in `in_review` awaiting clean-probe retirement
+                        // unless branch CI itself is now failing on the revision's pushed head.
+                        let pushed_head_failed = match (pushed.as_deref(), current_head) {
+                            (Some(p), Some(cur)) => p == cur,
+                            _ => false,
+                        };
+                        if !pushed_head_failed {
+                            continue;
+                        }
+                    } else if pushed.is_some() && current_head.is_none_or(|cur| cur == trigger_head) {
+                        // GitHub probe has not yet caught up to the revision's pushed head.
+                        continue;
+                    }
+                }
+
+                let inferred_head = if pushed.is_none()
+                    && !is_queue
+                    && let Some(cur) = current_head
+                    && cur != trigger_head
+                {
+                    let ran_from_trigger: bool = tx.query_row(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM work_executions
+                             WHERE work_item_id = ?1
+                               AND TRIM(COALESCE(pr_head_before, '')) = ?2
+                        )",
+                        params![rev_id, trigger_head],
+                        |row| row.get(0),
+                    )?;
+                    ran_from_trigger.then(|| cur.to_owned())
+                } else {
+                    None
+                };
+                let final_head = pushed.or(inferred_head);
+                let reason = if rev_in_review && final_head.is_some() {
+                    "pushed_head_ci_failed"
+                } else if final_head.is_some() {
+                    "revision_finished_without_green_ci"
+                } else {
+                    "revision_finished_without_push"
+                };
+                let changed = tx.execute(
+                    "UPDATE ci_remediations
+                        SET status         = 'failed',
+                            failure_reason = ?2,
+                            head_sha_after = COALESCE(?3, head_sha_after),
+                            finished_at    = COALESCE(finished_at, ?4)
+                      WHERE id = ?1
+                        AND status IN ('pending', 'running')",
+                    params![attempt.id, reason, final_head.as_deref(), now],
+                )?;
+                if changed > 0
+                    && let Some(updated) = query_ci_remediation(&tx, &attempt.id)?
+                {
+                    recovered.push(updated);
+                }
+            } else if attempt.attempt_kind == "fix" {
+                let created_secs: i64 = attempt.created_at.parse().unwrap_or(0);
+                let min_age = crate::conflict_res::UNDISPATCHED_REVISION_GRACE_SECS
+                    .max(crate::ci_remediation_insert::GRANT_CI_FIX_GATHER_BUDGET_SECS);
+                let live_bespoke: bool = tx.query_row(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM work_executions
+                         WHERE work_item_id = ?1
+                           AND kind = 'ci_remediation'
+                           AND status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+                    )",
+                    [work_item_id],
+                    |row| row.get(0),
+                )?;
+                if !live_bespoke && now_secs.saturating_sub(created_secs) > min_age {
+                    let changed = tx.execute(
+                        "UPDATE ci_remediations
+                            SET status         = 'abandoned',
+                                failure_reason = 'unstamped_fix_attempt_stale',
+                                finished_at    = COALESCE(finished_at, ?2)
+                          WHERE id = ?1
+                            AND status IN ('pending', 'running')
+                            AND revision_task_id IS NULL",
+                        params![attempt.id, now],
+                    )?;
+                    if changed > 0 {
+                        crate::ci_superseded_budget::refund_in_tx(&tx, &attempt.id)?;
+                        if let Some(updated) = query_ci_remediation(&tx, &attempt.id)? {
+                            recovered.push(updated);
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(recovered)
     }
 }
