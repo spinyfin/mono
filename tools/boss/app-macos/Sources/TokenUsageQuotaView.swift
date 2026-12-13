@@ -29,7 +29,20 @@ struct TokenUsageQuotaView: View {
             calendar: calendar
         )
     }
-    private var domain: ClosedRange<Date> { plot(report.sinceEpochS)...plot(report.untilEpochS) }
+    private var domain: ClosedRange<Date> {
+        let spans = report.quotaBuckets.map { bucket in
+            UsageBucketSpan(
+                start: UsageSeriesGeometry.date(bucket.startEpochS),
+                end: UsageSeriesGeometry.bucketEnd(
+                    startEpochS: bucket.startEpochS, width: report.bucketWidth, bucketSecs: report.bucketSecs
+                )
+            )
+        }
+        return UsageSeriesGeometry.domain(
+            spans: spans, until: UsageSeriesGeometry.date(report.untilEpochS),
+            plot: { UsageSeriesGeometry.plotDate($0, in: calendar) }
+        ) ?? (plot(report.sinceEpochS)...plot(report.untilEpochS))
+    }
     private var tokenClasses: [String] { UsageTokenClass.allCases.map(\.rawValue) }
 
     var body: some View {

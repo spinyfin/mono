@@ -33,8 +33,7 @@ fn empty(
 
 /// Attribute whole observed pairs to the bucket containing their endpoint.
 /// Splitting a pair would invent the timing of quota burn and tokens.
-/// A gap or failed probe is excluded from that bucket's sums; a reset is
-/// excluded from the quota delta and keeps measured tokens. Other intervals
+/// Gaps, failed probes and resets are excluded from all numeric sums. Other intervals
 /// in the same bucket still contribute. `has_gap` / `crossed_reset` mark the
 /// bucket so the card can show those intervals without blanking the rest.
 /// An idle measured interval (`runs_total == 0`, both captures present)
@@ -51,16 +50,8 @@ pub fn build_quota_usage_buckets(
         let start = bucket_start_epoch_s(sample.observed_at_epoch_s, width);
         match &sample.outcome {
             DriverQuotaOutcome::Reading(reading) => {
-                let windows: Vec<_> = if reading.windows.is_empty() {
-                    vec![(None, None, reading.window)]
-                } else {
-                    reading
-                        .windows
-                        .iter()
-                        .map(|w| (Some(w.id.as_str()), Some(w.label.as_str()), w.window))
-                        .collect()
-                };
-                for (id, label, window) in windows {
+                for point in crate::quota_history::series_points(reading) {
+                    let (id, label, window) = (point.limit_id(), point.limit_label(), point.window());
                     buckets
                         .entry(key(&sample.driver, id, window, start))
                         .or_insert_with(|| empty(&sample.driver, id, label, window, start));
@@ -101,7 +92,7 @@ pub fn build_quota_usage_buckets(
             bucket.has_gap |= gap;
             bucket.crossed_reset |= interval.crossed_reset;
         }
-        if gap {
+        if gap || interval.crossed_reset {
             continue;
         }
         let bucket = buckets
@@ -114,13 +105,11 @@ pub fn build_quota_usage_buckets(
             .expect("inserted bucket");
         let first = bucket.observed_seconds == 0;
         bucket.observed_seconds += interval.end_epoch_s - interval.start_epoch_s;
-        if !interval.crossed_reset {
-            let delta = interval.end_used_percent - interval.start_used_percent;
-            if delta.is_finite() {
-                *bucket.used_percent_change.get_or_insert(0.0) += delta;
-            } else {
-                bucket.has_gap = true;
-            }
+        let delta = interval.end_used_percent - interval.start_used_percent;
+        if delta.is_finite() {
+            *bucket.used_percent_change.get_or_insert(0.0) += delta;
+        } else {
+            bucket.has_gap = true;
         }
         let tokens = &interval.tokens;
         let idle = !interval.tokens_unknown && tokens.runs_total == 0;

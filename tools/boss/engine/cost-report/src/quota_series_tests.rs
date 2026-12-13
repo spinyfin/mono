@@ -79,13 +79,14 @@ fn whole_pairs_follow_the_endpoint_bucket_without_prorating() {
 }
 
 #[test]
-fn resets_suppress_delta_but_keep_tokens_and_zero_is_measured() {
+fn resets_exclude_all_numeric_values_and_zero_is_measured() {
     let mut reset = interval(100, 1000, -9.0);
     reset.crossed_reset = true;
     let result = buckets(vec![reset]);
     assert!(result[0].crossed_reset);
     assert_eq!(result[0].used_percent_change, None);
-    assert_eq!(result[0].input_tokens, Some(100));
+    assert_eq!(result[0].input_tokens, None);
+    assert_eq!(result[0].observed_seconds, 0);
     assert_eq!(
         buckets(vec![interval(100, 1000, 0.0)])[0].used_percent_change,
         Some(0.0)
@@ -199,8 +200,8 @@ fn day_buckets_keep_clean_sums_when_a_reset_or_gap_is_also_present() {
     assert!(result[0].crossed_reset);
     assert!(result[0].has_gap);
     assert_eq!(result[0].used_percent_change, Some(2.0));
-    assert_eq!(result[0].input_tokens, Some(200));
-    assert_eq!(result[0].observed_seconds, 1800);
+    assert_eq!(result[0].input_tokens, Some(100));
+    assert_eq!(result[0].observed_seconds, 900);
 }
 
 #[test]
@@ -211,7 +212,8 @@ fn a_day_bucket_with_only_gaps_or_resets_stays_unknown() {
     let only_reset = day_buckets(vec![reset.clone()]);
     assert!(only_reset[0].crossed_reset);
     assert_eq!(only_reset[0].used_percent_change, None);
-    assert_eq!(only_reset[0].input_tokens, Some(100));
+    assert_eq!(only_reset[0].input_tokens, None);
+    assert_eq!(only_reset[0].observed_seconds, 0);
     let only_gap = day_buckets(vec![gap]);
     assert!(only_gap[0].has_gap);
     assert_eq!(only_gap[0].used_percent_change, None);
@@ -230,4 +232,52 @@ fn missing_class_invalidates_only_that_class_across_the_bucket() {
     assert_eq!(result[0].input_tokens, None);
     assert_eq!(result[0].output_tokens, Some(40));
     assert_eq!(result[0].cache_read_tokens, Some(600));
+}
+
+#[test]
+fn sample_markers_and_intervals_share_summary_and_allowance_series() {
+    use boss_engine_storage_values::QuotaSampleRow;
+    use boss_protocol::{DriverQuotaLimit, DriverQuotaReading};
+    for per_window in [false, true] {
+        let samples: Vec<_> = [(1, 100, 10.0), (2, 1000, 12.0)]
+            .into_iter()
+            .map(|(sample_id, at, percent)| {
+                let mut reading = DriverQuotaReading::builder()
+                    .used_percent(percent)
+                    .window(DriverQuotaWindow::Weekly)
+                    .source("test")
+                    .build();
+                if per_window {
+                    reading.windows.push(
+                        DriverQuotaLimit::builder()
+                            .id("session")
+                            .label("Session allowance")
+                            .applies_to_dispatch(true)
+                            .used_percent(percent)
+                            .window(DriverQuotaWindow::Other { minutes: 300 })
+                            .source("test")
+                            .build(),
+                    );
+                }
+                QuotaSampleRow {
+                    sample_id,
+                    entry: DriverQuotaEntry {
+                        driver: "claude".into(),
+                        observed_at_epoch_s: at,
+                        outcome: DriverQuotaOutcome::Reading(reading),
+                    },
+                }
+            })
+            .collect();
+        let history = crate::build_quota_history(&samples, &BTreeMap::new());
+        let result = build_quota_usage_buckets(&history, UsageBucketWidth::Hour, 1800);
+        assert_eq!(result.len(), 1, "sample markers must merge with the interval");
+        assert_eq!(result[0].used_percent_change, Some(2.0));
+        assert_eq!(result[0].limit_id.as_deref(), per_window.then_some("session"));
+        assert_eq!(
+            result[0].limit_label.as_deref(),
+            per_window.then_some("Session allowance")
+        );
+        assert_eq!(result[0].window, history.intervals[0].window);
+    }
 }

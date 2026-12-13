@@ -23,6 +23,33 @@ final class TokenUsageQuotaTests: XCTestCase {
         XCTAssertNil(UsageQuotaMapper(buckets: []).matching(driver: "claude", limitId: nil))
     }
 
+    func testUnalignedRangeIncludesWholeBoundaryBucketsAndTheirMarkers() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let since: Int64 = 2700
+        let until: Int64 = 4500
+        let buckets = [bucket(start: 0), bucket(start: 3600)]
+        let spans = buckets.map {
+            UsageBucketSpan(start: UsageSeriesGeometry.date($0.startEpochS),
+                            end: UsageSeriesGeometry.bucketEnd(startEpochS: $0.startEpochS, width: .hour, bucketSecs: 3600))
+        }
+        let domain = try XCTUnwrap(UsageSeriesGeometry.domain(
+            spans: spans, until: UsageSeriesGeometry.date(until),
+            plot: { UsageSeriesGeometry.plotDate($0, in: calendar) }
+        ))
+        XCTAssertEqual(domain.lowerBound, UsageSeriesGeometry.date(0))
+        XCTAssertLessThan(domain.lowerBound, UsageSeriesGeometry.date(since))
+        XCTAssertEqual(domain.upperBound, UsageSeriesGeometry.date(7200))
+        let firstMid = UsageSeriesGeometry.plotMid(startEpochS: 0, width: .hour, bucketSecs: 3600, calendar: calendar)
+        XCTAssertTrue(domain.contains(firstMid))
+        XCTAssertEqual(firstMid, UsageSeriesGeometry.date(1800))
+        let extended = try XCTUnwrap(UsageSeriesGeometry.domain(
+            spans: spans, until: UsageSeriesGeometry.date(9000),
+            plot: { UsageSeriesGeometry.plotDate($0, in: calendar) }
+        ))
+        XCTAssertEqual(extended.upperBound, UsageSeriesGeometry.date(9000))
+    }
+
     func testFormatterDistinguishesZeroMissingResetAndGap() {
         var value = bucket()
         XCTAssertEqual(UsageQuotaMapper.change(value), "+2.50 pp")

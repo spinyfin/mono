@@ -843,10 +843,13 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             let start = try XCTUnwrap(iso.date(from: startText))
             var value = report(buckets: [(Int64(start.timeIntervalSince1970), [cell()])])
             value.timeZone = zone.identifier
+            value.untilEpochS = Int64(start.timeIntervalSince1970) + Int64(hours * 3600) - 1
             let mapper = UsageSeriesMapper(report: value, plotCalendar: calendar)
             XCTAssertEqual(mapper.spans[0].end.timeIntervalSince(start), Double(hours * 3600))
             XCTAssertEqual(mapper.plotSpans[0].start, start)
             XCTAssertEqual(mapper.plotSpans[0].end, mapper.spans[0].end)
+            XCTAssertEqual(mapper.domain?.lowerBound, start)
+            XCTAssertEqual(mapper.domain?.upperBound, mapper.spans[0].end)
             XCTAssertEqual(UsageSeriesGeometry.bucketLabel(start, width: .day, timeZone: zone), dateText)
         }
     }

@@ -33,6 +33,12 @@ enum TokenUsageQuotaCapture {
                 )
                 if state == "reset", index == 3 {
                     bucket.crossedReset = true
+                    bucket.usedPercentChange = nil
+                    bucket.observedSeconds = 0
+                    bucket.inputTokens = nil
+                    bucket.outputTokens = nil
+                    bucket.cacheCreationTokens = nil
+                    bucket.cacheReadTokens = nil
                 }
                 if state == "gap", index == 2 {
                     bucket.hasGap = true
@@ -57,6 +63,8 @@ enum TokenUsageQuotaCapture {
                 return session
             }
         }
+        // Preset ranges usually start partway through the first UTC bucket.
+        report.sinceEpochS += 2700
         return report
     }
 }

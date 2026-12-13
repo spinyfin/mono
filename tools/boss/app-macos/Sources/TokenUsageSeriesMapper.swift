@@ -294,7 +294,16 @@ enum UsageSeriesGeometry {
     static func plotMid(startEpochS: Int64, width: UsageBucketWidth, bucketSecs: Int64, calendar: Calendar) -> Date {
         let start = plotDate(date(startEpochS), in: calendar)
         let end = plotDate(bucketEnd(startEpochS: startEpochS, width: width, bucketSecs: bucketSecs), in: calendar)
-        return start.addingTimeInterval(end.timeIntervalSince(start) / 2)
+        return UsageBucketSpan(start: start, end: end).mid
+    }
+
+    /// Include complete boundary buckets so partial requested ranges do not
+    /// clip the first bar or its midpoint flags. Shared by all Over time cards.
+    static func domain(
+        spans: [UsageBucketSpan], until: Date, plot: (Date) -> Date
+    ) -> ClosedRange<Date>? {
+        guard let first = spans.map(\.start).min(), let end = spans.map(\.end).max() else { return nil }
+        return plot(first)...plot(max(end, until))
     }
 
     static func bucketLabel(_ start: Date, width: UsageBucketWidth, timeZone: TimeZone? = nil) -> String {
@@ -429,9 +438,9 @@ struct UsageSeriesMapper {
     /// X domain. The lower bound is the first bucket, not the requested
     /// start, because "All" asks from the epoch.
     var domain: ClosedRange<Date>? {
-        guard let first = spans.first, let last = spans.last else { return nil }
-        let until = UsageSeriesGeometry.date(report.untilEpochS)
-        return plot(first.start)...plot(max(last.end, until))
+        UsageSeriesGeometry.domain(
+            spans: spans, until: UsageSeriesGeometry.date(report.untilEpochS), plot: plot
+        )
     }
 
     func shades(includeCompletedTask: Bool) -> [UsageShade] {
