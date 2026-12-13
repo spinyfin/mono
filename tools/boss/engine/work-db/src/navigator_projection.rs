@@ -222,8 +222,8 @@ struct Inputs {
     cycle_decisions: HashSet<String>,
     live: HashMap<String, Vec<LiveExecution>>,
     /// Open typed question and follow-up groups by the task they are
-    /// associated with: `(group id, state, created_at)`.
-    questions: HashMap<String, Vec<(String, nav::AttentionState, i64)>>,
+    /// associated with: `(group id, kind, state, created_at)`.
+    questions: HashMap<String, Vec<(String, String, nav::AttentionState, i64)>>,
     /// Revision ids with a queued or dispatched writer. Their question does
     /// not take the family away from the writer's placement.
     pending_writers: HashSet<String>,
@@ -316,12 +316,12 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
     }
 
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(association_task_id, source_task_id), id, state, created_at FROM attention_groups
+        "SELECT COALESCE(association_task_id, source_task_id), id, kind, state, created_at FROM attention_groups
          WHERE kind IN ('question', 'followup') AND state IN ('open', 'partially_answered')
            AND (association_task_id IN (SELECT value FROM json_each(?1))
                 OR (source_kind = 'task_transcript' AND source_task_id IN (SELECT value FROM json_each(?1))))
          UNION ALL
-         SELECT work_item_id, id, 'cycle_decision', created_at FROM work_attention_items
+         SELECT work_item_id, id, 'cycle_decision', 'open', created_at FROM work_attention_items
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND kind = 'pr_review_cycle_bound' AND status = 'open'
          ORDER BY created_at ASC, id ASC",
@@ -332,11 +332,12 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
     for row in rows {
-        let (task_id, id, state, created_at) = row?;
-        if state == "cycle_decision" {
+        let (task_id, id, kind, state, created_at) = row?;
+        if kind == "cycle_decision" {
             inputs.cycle_decisions.insert(task_id);
             continue;
         }
@@ -349,7 +350,7 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
             .questions
             .entry(task_id)
             .or_default()
-            .push((id, state, epoch(&created_at)));
+            .push((id, kind, state, epoch(&created_at)));
     }
 
     let mut stmt = conn.prepare(
@@ -625,9 +626,9 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
     }
     let mut attentions = Vec::new();
     // A revision's queued or dispatched writer owns the family's placement
-    // until it finishes; only then does its question take the family to
-    // Needs Attention. Both question surfaces — the card's open operator
-    // question and any open question/follow-up attention group — wait with it.
+    // until it finishes; only then does its own question take the family to
+    // Needs Attention. Question-kind attention groups are the same surface;
+    // independent follow-up groups stay visible.
     let writer_pending = task.kind == TaskKind::Revision && inputs.pending_writers.contains(&task.id);
     if !writer_pending {
         if let Some(question) = task.operator_question.as_ref() {
@@ -638,14 +639,17 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
                 actionable_since: epoch(&question.asked_at),
             });
         }
-        for (id, state, created_at) in inputs.questions.get(&task.id).into_iter().flatten() {
-            attentions.push(nav::Attention {
-                id: id.clone(),
-                kind: nav::HumanAction::Question,
-                state: *state,
-                actionable_since: *created_at,
-            });
+    }
+    for (id, kind, state, created_at) in inputs.questions.get(&task.id).into_iter().flatten() {
+        if writer_pending && kind == "question" {
+            continue;
         }
+        attentions.push(nav::Attention {
+            id: id.clone(),
+            kind: nav::HumanAction::Question,
+            state: *state,
+            actionable_since: *created_at,
+        });
     }
     if task.status.is_terminal() {
         return attentions;
