@@ -685,14 +685,7 @@ fn request_execution_clears_ci_failure_block_for_failed_start_ci_remediation() {
     assert!(failed.started_at.is_none());
     assert!(failed.pre_start_failure_count > 0);
 
-    let requeued = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(chore.id.clone())
-                .build(),
-        )
-        .unwrap();
+    let requeued = request_manual_execution(&db, chore.id.clone());
 
     assert_eq!(requeued.id, ci_exec.id, "must reuse the failed-start ci_remediation");
     assert_eq!(requeued.status, ExecutionStatus::Ready);
@@ -1936,14 +1929,7 @@ fn start_execution_run_clears_autostart() {
 fn make_chore_execution_962(db: &WorkDb, label: &str) -> String {
     let product = create_test_product_named(db, &format!("Prod-{label}"));
     let chore = create_test_chore_manual(db, product.id.clone(), format!("Chore-{label}"));
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .explicit_start(true)
-            .work_item_id(chore.id.clone())
-            .build(),
-    )
-    .unwrap()
-    .id
+    request_manual_execution(db, chore.id.clone()).id
 }
 
 /// The mono-agent-003 scenario: a worker started a run, the app

@@ -282,14 +282,7 @@ fn set_task_repo(db: &WorkDb, task_id: &str, value: Option<&str>) {
 fn make_waiting_human_chore(db: &WorkDb, label: &str) -> (String, String, String) {
     let product = create_test_product_with_repo(db, &format!("Prod-{label}"), Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), format!("Chore-{label}"));
-    let exec = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(chore.id.clone())
-                .build(),
-        )
-        .unwrap();
+    let exec = request_manual_execution(db, chore.id.clone());
     let (exec, run) = db
         .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
         .unwrap();

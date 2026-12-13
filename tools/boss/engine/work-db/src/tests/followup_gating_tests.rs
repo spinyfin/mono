@@ -220,14 +220,7 @@ fn link_question(prerequisite: &Task) -> OperatorQuestion {
 
 /// Store the declaration while its asking execution is still running.
 fn store_live_question(db: &WorkDb, asking: &Task, question: &OperatorQuestion) -> String {
-    let execution = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(&asking.id)
-                .build(),
-        )
-        .unwrap();
+    let execution = request_manual_execution(db, &asking.id);
     db.start_execution_run(
         &execution.id,
         "worker-ask",

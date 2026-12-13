@@ -911,14 +911,7 @@ fn request_execution_still_dispatches_a_blocked_declaration() {
     let db = WorkDb::open(temp_db_path("park-explicit-start")).unwrap();
     let (chore_id, exec_id) = parked_active_chore(&db, "explicit-start");
 
-    let minted = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(chore_id.clone())
-                .build(),
-        )
-        .unwrap();
+    let minted = request_manual_execution(&db, chore_id.clone());
     assert_ne!(minted.id, exec_id, "explicit start must mint a fresh execution");
     assert_eq!(minted.status, ExecutionStatus::Ready);
     let executions = db.list_executions(Some(&chore_id)).unwrap();
@@ -1012,13 +1005,7 @@ fn explicit_start_resolves_execution_scoped_park_attention_synchronously() {
         .unwrap();
     }
     assert!(db.dispatch_admission_facts(&chore_id).unwrap().deliberate_parked);
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(chore_id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    request_manual_execution(&db, chore_id);
     let unresolved: i64 = db.connect().unwrap().query_row(
         "SELECT COUNT(*) FROM work_attention_items WHERE execution_id = ?1 AND (status != 'resolved' OR resolved_at IS NULL)",
         [&execution_id], |row| row.get(0),

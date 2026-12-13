@@ -2442,14 +2442,7 @@ fn reconcile_redispatches_when_non_terminal_but_no_live_worker() {
 fn start_run_on_host_for_test(db: &WorkDb, host_id: &str) -> String {
     let product = create_test_product_named(db, "p");
     let chore = create_test_chore_manual(db, product.id.clone(), "c");
-    let execution = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(chore.id.clone())
-                .build(),
-        )
-        .unwrap();
+    let execution = request_manual_execution(db, chore.id.clone());
     db.start_execution_run_on_host(
         &execution.id,
         "worker-1",

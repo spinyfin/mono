@@ -1428,6 +1428,7 @@ fn conflict_resolution_revision_execution_records_transcript_path() {
 
     // Reconcile: attempt is still active → a `revision_implementation`
     // execution is created with status = `ready`.
+    enable_autostart(&db, &revision_id);
     db.reconcile_product_executions(&product_id).unwrap();
     let execs = executions_for(&db, &revision_id);
     assert_eq!(execs.len(), 1, "one execution should be created");
