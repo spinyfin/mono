@@ -1273,8 +1273,6 @@ impl WorkDb {
 
         let mut updated_parent = parent.clone();
         updated_parent.description = description;
-        let unminted_ordinary_task =
-            self.maybe_materialize_unminted_ordinary_findings_in_tx(ctx, &updated_parent, cycle_root_id, proposal_id)?;
         let accepted_scope_task = if !in_scope_findings.is_empty() {
             self.materialize_held_scope_findings(
                 ctx,
@@ -1297,10 +1295,13 @@ impl WorkDb {
                 &follow_up_findings,
             )?;
         }
+        let ordinary_outcome =
+            self.maybe_materialize_unminted_ordinary_findings_in_tx(ctx, &updated_parent, cycle_root_id, proposal_id)?;
         reconcile_verdict_after_scope_answer_in_tx(
             ctx.tx,
             proposal_id,
-            unminted_ordinary_task.as_ref().or(accepted_scope_task.as_ref()),
+            ordinary_outcome,
+            accepted_scope_task.as_ref(),
         )?;
         Ok(())
     }
@@ -1311,18 +1312,19 @@ impl WorkDb {
         origin: &Task,
         cycle_root_id: &str,
         proposal_id: &str,
-    ) -> Result<Option<Task>> {
+    ) -> Result<OrdinaryFindingsMaterialization> {
         struct WarrantedVerdictRow {
             id: String,
             head_sha: Option<String>,
             batch_id: Option<String>,
             revision_task_id: Option<String>,
+            revision_skip_reason: Option<String>,
             held_back_json: String,
         }
         let verdict_row = ctx
             .tx
             .query_row(
-                "SELECT id, head_sha, batch_id, revision_task_id, held_back_finding_ids_json
+                "SELECT id, head_sha, batch_id, revision_task_id, revision_skip_reason, held_back_finding_ids_json
                  FROM pr_review_verdicts
                  WHERE proposal_id = ?1
                    AND revision_warranted = 1
@@ -1334,7 +1336,8 @@ impl WorkDb {
                         head_sha: row.get(1)?,
                         batch_id: row.get(2)?,
                         revision_task_id: row.get(3)?,
-                        held_back_json: row.get(4)?,
+                        revision_skip_reason: row.get(4)?,
+                        held_back_json: row.get(5)?,
                     })
                 },
             )
@@ -1344,39 +1347,69 @@ impl WorkDb {
             head_sha: verdict_head_sha,
             batch_id,
             revision_task_id: existing_revision_id,
+            revision_skip_reason,
             held_back_json,
         }) = verdict_row
         else {
-            return Ok(None);
+            return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);
         };
         if existing_revision_id.is_some() {
-            return Ok(None);
+            return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);
+        }
+        if revision_skip_reason
+            .as_deref()
+            .is_some_and(|reason| !crate::review_verdicts::is_deferred_revision_skip_reason(reason))
+        {
+            // Initial verdict application already evaluated ordinary findings
+            // under the batch's effective severity bar and recorded a non-deferred
+            // skip reason (for example `all qualifying findings held for review
+            // scope decision` when a post-merge high-severity bar excluded lower
+            // ordinary findings). Do not bypass that bar here.
+            return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);
         }
         let Some(proposal) = crate::proposals::find_worker_proposal_by_id(ctx.tx, proposal_id)? else {
-            return Ok(None);
+            return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);
         };
         let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(&proposal.payload_json)?;
         let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
-        let phase = batch_id
+        let (phase, explicit) = batch_id
             .as_deref()
             .and_then(|id| {
                 ctx.tx
-                    .query_row("SELECT phase FROM pr_review_batches WHERE id = ?1", [id], |row| {
-                        row.get::<_, String>(0)
-                    })
+                    .query_row(
+                        "SELECT phase, explicit FROM pr_review_batches WHERE id = ?1",
+                        [id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                    )
                     .optional()
                     .ok()
                     .flatten()
             })
-            .and_then(|raw| raw.parse::<boss_protocol::ReviewBatchPhase>().ok())
-            .unwrap_or(verdict.phase);
+            .map_or((verdict.phase, false), |(raw_phase, explicit)| {
+                (
+                    raw_phase
+                        .parse::<boss_protocol::ReviewBatchPhase>()
+                        .unwrap_or(verdict.phase),
+                    explicit,
+                )
+            });
         let created_via = if phase == boss_protocol::ReviewBatchPhase::PostMerge {
             format!("{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX}{proposal_id}")
         } else {
             format!("{CREATED_VIA_PR_REVIEW_PREFIX}{proposal_id}")
         };
         if let Some(existing) = existing_review_findings_work_item(ctx.tx, &created_via)? {
-            return Ok(Some(existing));
+            return Ok(OrdinaryFindingsMaterialization::Materialized(existing));
+        }
+        if phase == boss_protocol::ReviewBatchPhase::PostMerge {
+            // Post-merge follow-up severity gating depends on the feature-flag
+            // experiment above storage; leave stranded post-merge verdicts for
+            // `recover_unmaterialized_review_verdict`, which resolves the bar.
+            return Ok(OrdinaryFindingsMaterialization::DeferredToRecovery {
+                reason: crate::review_verdicts::format_deferred_revision_skip_reason(
+                    "post-merge findings awaiting recovery sweep to apply severity bar",
+                ),
+            });
         }
         let stored_origin_head: Option<String> = ctx
             .tx
@@ -1402,19 +1435,24 @@ impl WorkDb {
                 "UPDATE pr_review_verdicts SET revision_skip_reason = ?2 WHERE id = ?1 AND revision_task_id IS NULL",
                 params![verdict_id, skip],
             )?;
-            return Ok(None);
+            return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);
         }
         let held_back_ids: Vec<String> = serde_json::from_str(&held_back_json).unwrap_or_default();
+        let bar = if explicit {
+            boss_pr_review::AlwaysOnCategoryBar::Any
+        } else {
+            boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
+        };
         let remaining = remaining_in_scope_findings_for_proposal(
             ctx.tx,
             cycle_root_id,
             proposal_id,
             &verdict,
             &held_back_ids,
-            boss_pr_review::AlwaysOnCategoryBar::Any,
+            bar,
         )?;
         if remaining.findings.is_empty() {
-            return Ok(None);
+            return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);
         }
         let mut ordinary_verdict = verdict.clone();
         ordinary_verdict.findings = remaining.findings;
@@ -1433,29 +1471,6 @@ impl WorkDb {
         closed_instructions.push_str(&previously_rejected_section);
         let open_title = boss_pr_review::render_revision_title(origin_meta, review_result.findings.len());
         let closed_title = boss_pr_review::render_post_merge_followup_title(origin_meta, review_result.findings.len());
-        if phase == boss_protocol::ReviewBatchPhase::PostMerge {
-            let followup = insert_review_findings_followup(
-                ctx.tx,
-                ReviewFindingsFollowupInsert::builder()
-                    .product_id(origin.product_id.clone())
-                    .name(closed_title)
-                    .created_via(created_via)
-                    .description(closed_instructions)
-                    .chain_root_id(cycle_root_id)
-                    .reasoning(ReasoningMode::Standard)
-                    .build(),
-            )?;
-            if task_accepts_execution(&followup) {
-                reconcile_work_item_execution(
-                    ctx.tx,
-                    &mut ExecutionReconcileResult::default(),
-                    &followup.id,
-                    ExecutionKind::ChoreImplementation,
-                    ExecutionStatus::Ready,
-                )?;
-            }
-            return Ok(Some(followup));
-        }
         match materialize_revision_or_closed_followup_in_tx(
             ctx,
             origin,
@@ -1468,7 +1483,7 @@ impl WorkDb {
                 closed_instructions,
             },
         ) {
-            Ok(task) => Ok(Some(task)),
+            Ok(task) => Ok(OrdinaryFindingsMaterialization::Materialized(task)),
             Err(error) => {
                 // Leave the verdict eligible for the periodic recovery sweep if
                 // the live PR-open check fails transiently while recording the
@@ -1479,7 +1494,11 @@ impl WorkDb {
                     ?error,
                     "review_scope_gate: deferred remaining-findings revision creation to recovery sweep",
                 );
-                Ok(None)
+                Ok(OrdinaryFindingsMaterialization::DeferredToRecovery {
+                    reason: crate::review_verdicts::format_deferred_revision_skip_reason(&format!(
+                        "revision creation failed: {error}"
+                    )),
+                })
             }
         }
     }
@@ -1707,19 +1726,59 @@ pub(crate) fn remaining_in_scope_findings_for_proposal(
     })
 }
 
+enum OrdinaryFindingsMaterialization {
+    Materialized(Task),
+    NoRemainingFindings,
+    DeferredToRecovery { reason: String },
+}
+
 fn reconcile_verdict_after_scope_answer_in_tx(
     tx: &rusqlite::Transaction<'_>,
     proposal_id: &str,
-    materialized_task: Option<&Task>,
+    ordinary_outcome: OrdinaryFindingsMaterialization,
+    accepted_scope_task: Option<&Task>,
 ) -> Result<()> {
-    if let Some(task) = materialized_task {
-        tx.execute(
-            "UPDATE pr_review_verdicts
-             SET revision_task_id = ?2, revision_skip_reason = NULL
-             WHERE proposal_id = ?1 AND revision_task_id IS NULL",
-            params![proposal_id, task.id],
-        )?;
-        return Ok(());
+    match ordinary_outcome {
+        OrdinaryFindingsMaterialization::DeferredToRecovery { reason } => {
+            // Keep `revision_task_id` NULL and record a retryable `deferred: `
+            // skip reason so the verdict stays in the recovery sweep index and
+            // is never misclassified as `review_complete`.
+            tx.execute(
+                "UPDATE pr_review_verdicts
+                 SET revision_skip_reason = ?2
+                 WHERE proposal_id = ?1
+                   AND revision_task_id IS NULL
+                   AND (revision_skip_reason IS NULL
+                        OR revision_skip_reason = ?3
+                        OR revision_skip_reason GLOB 'deferred: *')",
+                params![
+                    proposal_id,
+                    reason,
+                    crate::review_verdicts::REVISION_SKIP_HELD_FOR_SCOPE_DECISION,
+                ],
+            )?;
+            return Ok(());
+        }
+        OrdinaryFindingsMaterialization::Materialized(task) => {
+            tx.execute(
+                "UPDATE pr_review_verdicts
+                 SET revision_task_id = ?2, revision_skip_reason = NULL
+                 WHERE proposal_id = ?1 AND revision_task_id IS NULL",
+                params![proposal_id, task.id],
+            )?;
+            return Ok(());
+        }
+        OrdinaryFindingsMaterialization::NoRemainingFindings => {
+            if let Some(task) = accepted_scope_task {
+                tx.execute(
+                    "UPDATE pr_review_verdicts
+                     SET revision_task_id = ?2, revision_skip_reason = NULL
+                     WHERE proposal_id = ?1 AND revision_task_id IS NULL",
+                    params![proposal_id, task.id],
+                )?;
+                return Ok(());
+            }
+        }
     }
     let has_unanswered: bool = tx.query_row(
         "SELECT EXISTS(
@@ -1735,7 +1794,9 @@ fn reconcile_verdict_after_scope_answer_in_tx(
              SET revision_skip_reason = ?2
              WHERE proposal_id = ?1
                AND revision_task_id IS NULL
-               AND (revision_skip_reason IS NULL OR revision_skip_reason = ?3)",
+               AND (revision_skip_reason IS NULL
+                    OR revision_skip_reason = ?3
+                    OR revision_skip_reason GLOB 'deferred: *')",
             params![
                 proposal_id,
                 crate::review_verdicts::REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION,

@@ -687,7 +687,7 @@ pub(crate) fn review_attention_holds_among(
          WHERE v.revision_warranted = 1
            AND v.gate_outcome = 'completed_with_findings'
            AND v.revision_task_id IS NULL
-           AND v.revision_skip_reason IS NULL
+           AND (v.revision_skip_reason IS NULL OR v.revision_skip_reason GLOB 'deferred: *')
            AND v.proposal_id IS NOT NULL
            AND (NULLIF(root.pr_head_sha, '') IS NULL OR v.head_sha = NULLIF(root.pr_head_sha, ''))
          UNION ALL SELECT NULL, '', '', {enabled}",

@@ -20,6 +20,12 @@ pub const REVISION_SKIP_HELD_BACK_STANDING_DISPOSITIONS: &str =
     "all re-raised findings held back by standing dispositions without new evidence";
 pub const REVISION_SKIP_COVERED_BY_PRIOR_SCOPE_DECISIONS: &str =
     "all findings already covered by prior review scope decisions";
+/// Prefix on `pr_review_verdicts.revision_skip_reason` for transient or
+/// retryable recovery deferrals. Verdicts carrying this prefix stay in
+/// `pr_review_verdicts_unmaterialized_warranted_idx` so the recovery sweep
+/// keeps retrying them while `bossctl review show` displays why minting has
+/// not happened yet.
+pub const REVISION_SKIP_DEFERRED_PREFIX: &str = "deferred: ";
 
 pub(crate) fn is_findings_resolved_without_revision_skip_reason(reason: &str) -> bool {
     matches!(
@@ -28,6 +34,24 @@ pub(crate) fn is_findings_resolved_without_revision_skip_reason(reason: &str) ->
             | REVISION_SKIP_HELD_BACK_STANDING_DISPOSITIONS
             | REVISION_SKIP_COVERED_BY_PRIOR_SCOPE_DECISIONS
     )
+}
+
+pub(crate) fn is_deferred_revision_skip_reason(reason: &str) -> bool {
+    reason.starts_with(REVISION_SKIP_DEFERRED_PREFIX)
+}
+
+pub(crate) fn format_deferred_revision_skip_reason(reason: &str) -> String {
+    let single_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = if single_line.len() > 240 {
+        let mut end = 240;
+        while !single_line.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &single_line[..end])
+    } else {
+        single_line
+    };
+    format!("{REVISION_SKIP_DEFERRED_PREFIX}{trimmed}")
 }
 
 pub(crate) fn migrate_held_back_finding_ids(conn: &Connection) -> Result<()> {
@@ -50,7 +74,7 @@ pub(crate) fn migrate_revision_skip_reason(conn: &Connection) -> Result<()> {
              WHERE revision_warranted = 1
                AND gate_outcome = 'completed_with_findings'
                AND revision_task_id IS NULL
-               AND revision_skip_reason IS NULL
+               AND (revision_skip_reason IS NULL OR revision_skip_reason GLOB 'deferred: *')
                AND proposal_id IS NOT NULL;",
         "ANALYZE pr_review_verdicts_unmaterialized_warranted_idx;",
     )
