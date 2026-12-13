@@ -538,7 +538,7 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                the PR.\n\
              - **Tests** (`tests`) — missing or weakened tests for behaviour changed by the \
                PR.\n\
-             {MIRROR_TESTS_RUBRIC}\n\
+             {MIRROR_TESTS_RUBRIC}\
              {KILL_SWITCH_RUBRIC}"
         ),
         (ReviewScope::DocsOnly, true) => format!(
@@ -581,7 +581,7 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                the delta.\n\
              - **Tests** (`tests`) — missing or weakened tests for behaviour changed by the \
                delta.\n\
-             {MIRROR_TESTS_RUBRIC}\n\
+             {MIRROR_TESTS_RUBRIC}\
              {KILL_SWITCH_RUBRIC}"
         ),
         (ReviewScope::DocsOnly, false) => "## Delta review rubric — docs-only PR\n\
@@ -920,8 +920,24 @@ mod tests {
                 .build(),
         );
         assert!(delta_prompt.contains("Runtime kill switches"));
+        assert!(
+            delta_prompt
+                .contains("applies only to changes to the Boss engine that could break or degrade Boss in production")
+        );
+        assert!(
+            !delta_prompt.contains("(`category: \"tests\"`)\n\n- **Runtime kill switches**"),
+            "delta rubric should not insert a blank line between mirror-tests and kill-switch bullets"
+        );
 
         let full_prompt = render_with(&DeltaRereviewContext::builder().history_rewritten(true).build());
         assert!(full_prompt.contains("Runtime kill switches"));
+        assert!(
+            full_prompt
+                .contains("applies only to changes to the Boss engine that could break or degrade Boss in production")
+        );
+        assert!(
+            !full_prompt.contains("(`category: \"tests\"`)\n\n- **Runtime kill switches**"),
+            "full-PR rubric should not insert a blank line between mirror-tests and kill-switch bullets"
+        );
     }
 }

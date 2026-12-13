@@ -1096,21 +1096,24 @@ pub(crate) const MIRROR_TESTS_RUBRIC: &str = "- **Mirror tests** *(first-class, 
                from the same source, not written out by hand. \
                (`category: \"tests\"`)\n";
 
-pub(crate) const KILL_SWITCH_RUBRIC: &str = "- **Runtime kill switches** *(first-class, explicit check)* — any \
-               potentially breaking new behaviour (blocking, gating, rerouting \
-               or refusing work; quota/limit enforcement; admission control; \
-               routing changes; new or changed calls to GitHub or other \
-               external services, including polling, sweeps, watchers and their \
-               rates; new background or periodic activity; or changes to merge, \
-               review, CI or dispatch flow) must ship behind an engine feature \
-               flag that turns the new behaviour off at runtime with no code \
-               change, restart or database edit, restoring the previous \
-               behaviour. Missing a runtime kill switch for such a change is a \
-               `high`-severity finding (`category: \"architecture\"`). For an \
-               ordinary improvement that is not a gated trial and not \
-               explicitly dark-launched in the brief, the flag must default ON \
-               (emergency off switch, not a launch gate); defaulting it OFF is \
-               a `medium`-severity finding (`category: \"architecture\"`).\n";
+pub(crate) const KILL_SWITCH_RUBRIC: &str = "- **Runtime kill switches** *(first-class, explicit check — applies \
+               only to changes to the Boss engine that could break or degrade \
+               Boss in production; skip for other repositories and non-engine \
+               tools)* — any potentially breaking new behaviour in the Boss \
+               engine (blocking, gating, rerouting or refusing work; \
+               quota/limit enforcement; admission control; routing changes; new \
+               or changed calls to GitHub or other external services, including \
+               polling, sweeps, watchers and their rates; new background or \
+               periodic activity; or changes to merge, review, CI or dispatch \
+               flow) must ship behind an engine feature flag that turns the new \
+               behaviour off at runtime with no code change, restart or \
+               database edit, restoring the previous behaviour. Missing a \
+               runtime kill switch for such a change is a `high`-severity \
+               finding (`category: \"architecture\"`). For an ordinary \
+               improvement that is not a gated trial and not explicitly \
+               dark-launched in the brief, the flag must default ON (emergency \
+               off switch, not a launch gate); defaulting it OFF is a \
+               `medium`-severity finding (`category: \"architecture\"`).\n";
 
 pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
     match scope {
@@ -2836,6 +2839,10 @@ mod tests {
             "org/repo",
         );
         assert!(code_prompt.contains("Runtime kill switches"));
+        assert!(
+            code_prompt
+                .contains("applies only to changes to the Boss engine that could break or degrade Boss in production")
+        );
         assert!(code_prompt.contains("`high`-severity finding"));
         assert!(code_prompt.contains("`medium`-severity finding"));
 
