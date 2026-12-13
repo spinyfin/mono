@@ -25,6 +25,15 @@ pub const CHOICE_ACCEPT_PERMANENTLY: &str = "Accept the reduced scope permanentl
 
 const CREATED_VIA_MAJOR_DEFERRED_SCOPE_CONTINUE_PREFIX: &str = "major-deferred-scope-continue:";
 
+/// One countable `N of M` match found in worker prose, with the words that
+/// tagged it as a remainder or a shipped/completed count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CountCandidate {
+    counts: DeferredCounts,
+    is_remainder: bool,
+    is_shipped: bool,
+}
+
 /// Countable scope ratio extracted from a deferred-scope declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeferredCounts {
@@ -67,6 +76,93 @@ pub(crate) struct MajorDeferralDecision {
     pub target_count: Option<u64>,
     pub requirement_revised: bool,
     pub owner_choice: Option<String>,
+    #[builder(default)]
+    pub extra_scopes: Vec<MajorDeferralScope>,
+}
+
+/// One additional major-deferral declaration merged into an existing owner
+/// question. The first declaration lives on the decision row's columns; later
+/// distinct declarations append here so answering still files or resumes
+/// every remaining slice.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct MajorDeferralScope {
+    pub proposal_id: String,
+    pub execution_id: String,
+    pub marker_line: String,
+    pub summary: String,
+    pub reason: String,
+    pub deferred_count: Option<u64>,
+    pub target_count: Option<u64>,
+    pub requirement_revised: bool,
+}
+
+impl MajorDeferralScope {
+    fn from_declaration(
+        proposal_id: &str,
+        execution_id: &str,
+        marker_line: &str,
+        summary: &str,
+        reason: &str,
+        detection: &MajorDeferralDetection,
+    ) -> Self {
+        Self {
+            proposal_id: proposal_id.to_owned(),
+            execution_id: execution_id.to_owned(),
+            marker_line: marker_line.to_owned(),
+            summary: summary.to_owned(),
+            reason: reason.to_owned(),
+            deferred_count: detection.counts.map(|c| c.deferred),
+            target_count: detection.counts.map(|c| c.target),
+            requirement_revised: detection.requirement_revised,
+        }
+    }
+
+    fn counts(&self) -> Option<DeferredCounts> {
+        Some(DeferredCounts {
+            deferred: self.deferred_count?,
+            target: self.target_count?,
+        })
+    }
+
+    fn detection(&self) -> MajorDeferralDetection {
+        MajorDeferralDetection {
+            counts: self.counts(),
+            requirement_revised: self.requirement_revised,
+        }
+    }
+
+    fn normalized_summary(&self) -> String {
+        normalize_summary(&self.summary)
+    }
+}
+
+fn normalize_summary(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+impl MajorDeferralDecision {
+    fn primary_scope(&self) -> MajorDeferralScope {
+        MajorDeferralScope {
+            proposal_id: self.proposal_id.clone(),
+            execution_id: self.execution_id.clone(),
+            marker_line: self.marker_line.clone(),
+            summary: self.summary.clone(),
+            reason: self.reason.clone(),
+            deferred_count: self.deferred_count,
+            target_count: self.target_count,
+            requirement_revised: self.requirement_revised,
+        }
+    }
+
+    fn all_scopes(&self) -> Vec<MajorDeferralScope> {
+        let mut scopes = vec![self.primary_scope()];
+        scopes.extend(self.extra_scopes.iter().cloned());
+        scopes
+    }
 }
 
 /// Side effects returned when the owner answers a major deferred-scope question.
@@ -93,6 +189,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             requirement_revised INTEGER NOT NULL DEFAULT 0,
             owner_choice TEXT,
             followup_task_id TEXT REFERENCES tasks(id),
+            extra_scopes_json TEXT NOT NULL DEFAULT '[]',
             decided_at TEXT,
             created_at TEXT NOT NULL
         );
@@ -110,7 +207,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 /// parseable counts (when not revising/reducing the requirement), preserving
 /// the existing automatic follow-up path.
 pub fn detect_major_deferral(summary: &str, reason: &str) -> Option<MajorDeferralDetection> {
-    let counts = parse_deferred_counts(summary).or_else(|| parse_deferred_counts(reason));
+    let mut candidates = collect_count_candidates(summary);
+    candidates.extend(collect_count_candidates(reason));
+    let counts = select_deferred_counts(&candidates);
     let requirement_revised = detect_requirement_revised(summary) || detect_requirement_revised(reason);
     let major_by_count = counts.is_some_and(DeferredCounts::is_major);
     if major_by_count || requirement_revised {
@@ -127,24 +226,38 @@ pub fn detect_major_deferral(summary: &str, reason: &str) -> Option<MajorDeferra
 /// `N out of M`, etc.) from `text`. Returns `None` when no valid count pair
 /// (`target > 0`, `deferred <= target`) is present.
 pub fn parse_deferred_counts(text: &str) -> Option<DeferredCounts> {
-    let mut candidates: Vec<(DeferredCounts, bool, bool)> = Vec::new();
+    select_deferred_counts(&collect_count_candidates(text))
+}
+
+fn collect_count_candidates(text: &str) -> Vec<CountCandidate> {
+    let mut candidates = Vec::new();
     collect_of_counts(text, &mut candidates);
     collect_slash_counts(text, &mut candidates);
-    if candidates.is_empty() {
-        return None;
+    candidates
+}
+
+/// Pick one ratio from matches in worker prose.
+///
+/// Remainder wording (`97 remaining of 102`) wins over an untagged or
+/// shipped ratio, even when the remainder lives in the other field.
+/// An explicit shipped/completed ratio becomes `deferred = target - shipped`
+/// rather than treating the shipped count as the leftover.
+fn select_deferred_counts(candidates: &[CountCandidate]) -> Option<DeferredCounts> {
+    if let Some(candidate) = candidates.iter().find(|candidate| candidate.is_remainder) {
+        return Some(candidate.counts);
     }
-    // Prefer a match explicitly tagged with a remainder word or not preceded by
-    // a shipped/completed verb (e.g. "shipped 5 of 102; 97 of 102 remaining").
-    if let Some((counts, _, _)) = candidates
-        .iter()
-        .find(|(_, is_remainder, is_shipped)| *is_remainder && !*is_shipped)
-    {
-        return Some(*counts);
+    if let Some(candidate) = candidates.iter().find(|candidate| !candidate.is_shipped) {
+        return Some(candidate.counts);
     }
-    if let Some((counts, _, _)) = candidates.iter().find(|(_, _, is_shipped)| !*is_shipped) {
-        return Some(*counts);
-    }
-    Some(candidates[0].0)
+    candidates.first().and_then(|candidate| {
+        if !candidate.is_shipped {
+            return Some(candidate.counts);
+        }
+        Some(DeferredCounts {
+            deferred: candidate.counts.shipped(),
+            target: candidate.counts.target,
+        })
+    })
 }
 
 fn parse_count_token(raw: &str) -> Option<u64> {
@@ -219,7 +332,7 @@ fn is_of_qualifier(word: &str) -> bool {
         )
 }
 
-fn collect_of_counts(text: &str, out: &mut Vec<(DeferredCounts, bool, bool)>) {
+fn collect_of_counts(text: &str, out: &mut Vec<CountCandidate>) {
     let words: Vec<String> = text
         .split_whitespace()
         .map(|raw| trim_word(raw).to_ascii_lowercase())
@@ -261,12 +374,17 @@ fn collect_of_counts(text: &str, out: &mut Vec<(DeferredCounts, bool, bool)>) {
         }
         let shipped_before = (i > 0 && is_shipped_prefix(&words[i - 1]))
             || (i > 1 && words[i - 1] == "only" && is_shipped_prefix(&words[i - 2]));
-        let remainder_after = (cursor + 1..words.len().min(cursor + 6)).any(|j| is_remainder_word(&words[j]));
-        out.push((
-            DeferredCounts { deferred, target },
-            has_remainder_qualifier || remainder_after,
-            shipped_before,
-        ));
+        let remainder_after = words
+            .get(cursor + 1..words.len().min(cursor + 6))
+            .into_iter()
+            .flatten()
+            .take_while(|word| parse_count_token(word).is_none())
+            .any(|word| is_remainder_word(word));
+        out.push(CountCandidate {
+            counts: DeferredCounts { deferred, target },
+            is_remainder: has_remainder_qualifier || remainder_after,
+            is_shipped: shipped_before,
+        });
     }
 }
 
@@ -274,7 +392,7 @@ fn is_disallowed_slash_neighbor(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'/' | b'.' | b':')
 }
 
-fn collect_slash_counts(text: &str, out: &mut Vec<(DeferredCounts, bool, bool)>) {
+fn collect_slash_counts(text: &str, out: &mut Vec<CountCandidate>) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -310,20 +428,31 @@ fn collect_slash_counts(text: &str, out: &mut Vec<(DeferredCounts, bool, bool)>)
                 && target > 0
                 && deferred <= target
             {
-                let before_word = text[..left_start]
+                let before_words: Vec<String> = text[..left_start]
                     .split_whitespace()
-                    .last()
+                    .rev()
+                    .take(2)
                     .map(|w| trim_word(w).to_ascii_lowercase())
-                    .unwrap_or_default();
+                    .filter(|w| !w.is_empty())
+                    .collect();
                 let after_words: Vec<String> = text[right_end..]
                     .split_whitespace()
                     .take(5)
                     .map(|w| trim_word(w).to_ascii_lowercase())
                     .collect();
-                let shipped_before = is_shipped_prefix(&before_word);
-                let remainder_context =
-                    is_remainder_word(&before_word) || after_words.iter().any(|w| is_remainder_word(w));
-                out.push((DeferredCounts { deferred, target }, remainder_context, shipped_before));
+                let nearest = before_words.first().cloned().unwrap_or_default();
+                let shipped_before = is_shipped_prefix(&nearest)
+                    || (nearest == "only" && before_words.get(1).is_some_and(|word| is_shipped_prefix(word)));
+                let remainder_context = is_remainder_word(&nearest)
+                    || after_words
+                        .iter()
+                        .take_while(|word| parse_count_token(word).is_none() && !word.contains('/'))
+                        .any(|word| is_remainder_word(word));
+                out.push(CountCandidate {
+                    counts: DeferredCounts { deferred, target },
+                    is_remainder: remainder_context,
+                    is_shipped: shipped_before,
+                });
             }
         }
         i += 1;
@@ -480,6 +609,43 @@ pub fn build_owner_question(summary: &str, reason: &str, detection: &MajorDeferr
     build_owner_question_inner(&clean_summary, &clean_reason, detection, true)
 }
 
+fn build_owner_question_for_scopes(scopes: &[MajorDeferralScope]) -> OperatorQuestion {
+    match scopes {
+        [] => build_owner_question(
+            "deferred scope",
+            "No additional detail provided.",
+            &MajorDeferralDetection {
+                counts: None,
+                requirement_revised: true,
+            },
+        ),
+        [single] => build_owner_question(&single.summary, &single.reason, &single.detection()),
+        many => {
+            let mut summary_parts = Vec::new();
+            let mut reason_parts = Vec::new();
+            let mut requirement_revised = false;
+            for (idx, scope) in many.iter().enumerate() {
+                summary_parts.push(format!("{}. {}", idx + 1, scope.summary.trim()));
+                reason_parts.push(format!("{}. {}", idx + 1, scope.reason.trim()));
+                requirement_revised |= scope.requirement_revised;
+            }
+            let summary = summary_parts.join(" ");
+            let reason = reason_parts.join(" ");
+            let counts = many
+                .iter()
+                .find_map(|scope| scope.counts().filter(|counts| counts.is_major()));
+            build_owner_question(
+                &summary,
+                &reason,
+                &MajorDeferralDetection {
+                    counts,
+                    requirement_revised,
+                },
+            )
+        }
+    }
+}
+
 fn build_owner_question_inner(
     clean_summary: &str,
     clean_reason: &str,
@@ -561,36 +727,78 @@ fn build_owner_question_inner(
     }
 }
 
+/// Inputs for routing a major deferred-scope declaration onto the origin.
+#[derive(bon::Builder)]
+pub(crate) struct RouteMajorDeferral<'a> {
+    pub execution_id: &'a str,
+    pub proposal_id: &'a str,
+    pub marker_line: &'a str,
+    pub summary: &'a str,
+    pub reason: &'a str,
+    pub detection: &'a MajorDeferralDetection,
+}
+
+/// Result of attempting to park a major deferral on the originating item.
+pub(crate) enum MajorDeferralRoute {
+    /// Owner question is open (newly created or merged into an existing one).
+    Gated { question_id: String },
+    /// Originating item is deleted or terminal; caller may auto-file a follow-up.
+    OriginUnavailable,
+    /// An unrelated open worker question holds the origin's slot. Do not
+    /// auto-file a follow-up; the proposal is rejected so the declaration
+    /// stays pending until that question is answered.
+    OtherQuestionOpen,
+}
+
 /// Route a major deferred-scope declaration to the repo owner as a question on
 /// the originating item instead of automatically creating a follow-up.
-///
-/// Returns `Ok(Some(question_id))` when the question was opened on the
-/// originating item, or `Ok(None)` when the originating item is already
-/// terminal/deleted (so the caller falls back to the normal follow-up path).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn route_major_deferral_to_owner_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
     preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
-    execution_id: &str,
-    proposal_id: &str,
-    marker_line: &str,
-    summary: &str,
-    reason: &str,
-    detection: &MajorDeferralDetection,
-) -> Result<Option<String>> {
-    let execution =
-        crate::query_execution(tx, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
+    input: &RouteMajorDeferral<'_>,
+) -> Result<MajorDeferralRoute> {
+    let execution = crate::query_execution(tx, input.execution_id)?
+        .with_context(|| format!("unknown execution: {}", input.execution_id))?;
     let source_task = crate::query_task(tx, &execution.work_item_id)?
         .with_context(|| format!("unknown source work item: {}", execution.work_item_id))?;
     let origin_id = crate::chain_helpers::chain_root(tx, &source_task.id)?;
     let origin_task =
         crate::query_task(tx, &origin_id)?.with_context(|| format!("unknown originating work item: {origin_id}"))?;
     if origin_task.deleted_at.is_some() || origin_task.status.is_terminal() {
-        return Ok(None);
+        return Ok(MajorDeferralRoute::OriginUnavailable);
     }
 
-    let question = build_owner_question(summary, reason, detection);
+    let incoming = MajorDeferralScope::from_declaration(
+        input.proposal_id,
+        input.execution_id,
+        input.marker_line,
+        input.summary,
+        input.reason,
+        input.detection,
+    );
+
+    if let Some(mut existing) = open_decision_for_origin(tx, &origin_task.id)? {
+        merge_or_restate_scope(&mut existing, incoming);
+        persist_merged_decision(tx, pending, &origin_task.id, &existing)?;
+        return Ok(MajorDeferralRoute::Gated {
+            question_id: existing.question_id,
+        });
+    }
+
+    let other_open_worker_question: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM operator_questions
+             WHERE work_item_id = ?1 AND status = 'open' AND COALESCE(question_kind, 'worker') = 'worker'
+         )",
+        [&origin_task.id],
+        |row| row.get(0),
+    )?;
+    if other_open_worker_question {
+        return Ok(MajorDeferralRoute::OtherQuestionOpen);
+    }
+
+    let question = build_owner_question(input.summary, input.reason, input.detection);
     question
         .answer_type
         .validate_for_creation()
@@ -601,38 +809,10 @@ pub(crate) fn route_major_deferral_to_owner_in_tx(
     preserved_attentions.extend(crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(
         tx,
         &origin_task.id,
-        Some(execution_id),
+        Some(input.execution_id),
         &now,
     )?);
 
-    // Replace any earlier open major-deferred-scope question on this origin so
-    // the one-open-worker-question index stays valid if a worker submits twice.
-    tx.execute(
-        "UPDATE operator_questions
-         SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_deferred_scope'
-         WHERE work_item_id = ?1
-           AND status = 'open'
-           AND id IN (SELECT question_id FROM deferred_scope_owner_decisions WHERE origin_task_id = ?1)",
-        params![origin_task.id],
-    )?;
-
-    // If an unrelated open worker question already holds the origin's slot,
-    // leave it intact and let the caller fall back rather than violating the
-    // unique index or clobbering another owner question.
-    let other_open_worker_question: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM operator_questions
-             WHERE work_item_id = ?1 AND status = 'open' AND COALESCE(question_kind, 'worker') = 'worker'
-         )",
-        [&origin_task.id],
-        |row| row.get(0),
-    )?;
-    if other_open_worker_question {
-        return Ok(None);
-    }
-
-    // Park the originating item before inserting the open question so
-    // `operator_questions_task_override` does not fire on the new row.
     crate::task_status_audit::execute(
         tx,
         "major_deferred_scope_owner_gate",
@@ -663,8 +843,8 @@ pub(crate) fn route_major_deferral_to_owner_in_tx(
         params![
             question_id,
             origin_task.id,
-            execution_id,
-            proposal_id,
+            input.execution_id,
+            input.proposal_id,
             question_json,
             now,
         ],
@@ -673,26 +853,138 @@ pub(crate) fn route_major_deferral_to_owner_in_tx(
     tx.execute(
         "INSERT INTO deferred_scope_owner_decisions
          (question_id, proposal_id, execution_id, source_task_id, origin_task_id, marker_line,
-          summary, reason, deferred_count, target_count, requirement_revised, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          summary, reason, deferred_count, target_count, requirement_revised, extra_scopes_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '[]', ?12)",
         params![
             question_id,
-            proposal_id,
-            execution_id,
+            input.proposal_id,
+            input.execution_id,
             source_task.id,
             origin_task.id,
-            marker_line,
-            summary,
-            reason,
-            detection.counts.map(|c| c.deferred as i64),
-            detection.counts.map(|c| c.target as i64),
-            i64::from(detection.requirement_revised),
+            input.marker_line,
+            input.summary,
+            input.reason,
+            input.detection.counts.map(|c| c.deferred as i64),
+            input.detection.counts.map(|c| c.target as i64),
+            i64::from(input.detection.requirement_revised),
             now,
         ],
     )?;
 
     crate::stage_task_board_change(pending, tx, &origin_task.id)?;
-    Ok(Some(question_id))
+    Ok(MajorDeferralRoute::Gated { question_id })
+}
+
+fn merge_or_restate_scope(existing: &mut MajorDeferralDecision, incoming: MajorDeferralScope) {
+    let incoming_key = incoming.normalized_summary();
+    if existing.primary_scope().normalized_summary() == incoming_key {
+        existing.proposal_id = incoming.proposal_id;
+        existing.execution_id = incoming.execution_id;
+        existing.marker_line = incoming.marker_line;
+        existing.summary = incoming.summary;
+        existing.reason = incoming.reason;
+        existing.deferred_count = incoming.deferred_count;
+        existing.target_count = incoming.target_count;
+        existing.requirement_revised =
+            incoming.requirement_revised || existing.extra_scopes.iter().any(|scope| scope.requirement_revised);
+        return;
+    }
+    if existing
+        .extra_scopes
+        .iter()
+        .any(|scope| scope.normalized_summary() == incoming_key)
+    {
+        if let Some(extra) = existing
+            .extra_scopes
+            .iter_mut()
+            .find(|scope| scope.normalized_summary() == incoming_key)
+        {
+            *extra = incoming;
+        }
+        existing.requirement_revised = existing.all_scopes().iter().any(|scope| scope.requirement_revised);
+        return;
+    }
+    existing.extra_scopes.push(incoming);
+    existing.requirement_revised = existing.all_scopes().iter().any(|scope| scope.requirement_revised);
+}
+
+fn persist_merged_decision(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    origin_task_id: &str,
+    decision: &MajorDeferralDecision,
+) -> Result<()> {
+    let question = build_owner_question_for_scopes(&decision.all_scopes());
+    question
+        .answer_type
+        .validate_for_creation()
+        .map_err(anyhow::Error::msg)?;
+    question.validate_no_cli_instructions().map_err(anyhow::Error::msg)?;
+    let question_json = serde_json::to_string(&question)?;
+    let extra_json = serde_json::to_string(&decision.extra_scopes)?;
+    let now = crate::now_string();
+    tx.execute(
+        "UPDATE operator_questions
+         SET question_json = ?2
+         WHERE id = ?1 AND status = 'open'",
+        params![decision.question_id, question_json],
+    )?;
+    tx.execute(
+        "UPDATE deferred_scope_owner_decisions
+         SET proposal_id = ?2, execution_id = ?3, marker_line = ?4, summary = ?5, reason = ?6,
+             deferred_count = ?7, target_count = ?8, requirement_revised = ?9, extra_scopes_json = ?10
+         WHERE question_id = ?1",
+        params![
+            decision.question_id,
+            decision.proposal_id,
+            decision.execution_id,
+            decision.marker_line,
+            decision.summary,
+            decision.reason,
+            decision.deferred_count.map(|n| n as i64),
+            decision.target_count.map(|n| n as i64),
+            i64::from(decision.requirement_revised),
+            extra_json,
+        ],
+    )?;
+    crate::task_status_audit::execute(
+        tx,
+        "major_deferred_scope_owner_gate",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        "UPDATE tasks
+         SET blocked_detail = ?2, last_status_actor = ?3, updated_at = ?4
+         WHERE id = ?1 AND deleted_at IS NULL AND status = 'blocked'",
+        params![
+            origin_task_id,
+            question.text,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            now
+        ],
+    )?;
+    crate::stage_task_board_change(pending, tx, origin_task_id)?;
+    Ok(())
+}
+
+fn open_decision_for_origin(conn: &Connection, origin_task_id: &str) -> Result<Option<MajorDeferralDecision>> {
+    let question_id: Option<String> = conn
+        .query_row(
+            "SELECT d.question_id
+             FROM deferred_scope_owner_decisions d
+             JOIN operator_questions q ON q.id = d.question_id
+             WHERE d.origin_task_id = ?1 AND q.status = 'open'
+             LIMIT 1",
+            [origin_task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match question_id {
+        Some(id) => decision_for_question(conn, &id),
+        None => Ok(None),
+    }
+}
+
+fn parse_extra_scopes(raw: String) -> Vec<MajorDeferralScope> {
+    serde_json::from_str(&raw).unwrap_or_default()
 }
 
 /// Look up the durable decision record for `question_id`, if this question was
@@ -700,7 +992,8 @@ pub(crate) fn route_major_deferral_to_owner_in_tx(
 pub(crate) fn decision_for_question(conn: &Connection, question_id: &str) -> Result<Option<MajorDeferralDecision>> {
     conn.query_row(
         "SELECT question_id, proposal_id, execution_id, source_task_id, origin_task_id, marker_line,
-                summary, reason, deferred_count, target_count, requirement_revised, owner_choice
+                summary, reason, deferred_count, target_count, requirement_revised, owner_choice,
+                extra_scopes_json
          FROM deferred_scope_owner_decisions
          WHERE question_id = ?1",
         [question_id],
@@ -718,6 +1011,7 @@ pub(crate) fn decision_for_question(conn: &Connection, question_id: &str) -> Res
                 target_count: row.get::<_, Option<i64>>(9)?.and_then(|v| u64::try_from(v).ok()),
                 requirement_revised: row.get::<_, i64>(10)? != 0,
                 owner_choice: row.get(11)?,
+                extra_scopes: parse_extra_scopes(row.get::<_, String>(12).unwrap_or_else(|_| "[]".to_owned())),
             })
         },
     )
@@ -757,154 +1051,190 @@ impl WorkDb {
     }
 }
 
+/// Inputs for applying the owner's choice on a major deferred-scope question.
+#[derive(bon::Builder)]
+pub(crate) struct AnswerMajorDeferral<'a> {
+    pub task: &'a Task,
+    pub question: &'a OperatorQuestionView,
+    pub decision: &'a MajorDeferralDecision,
+    pub choice: &'a str,
+    pub pr_checker: &'a dyn PrStateChecker,
+    pub answered_at: DateTime<Utc>,
+    pub restart_options: RestartOptions<'a>,
+    pub attribution: crate::task_status_audit::WriteAttribution<'a>,
+}
+
 /// Apply the repo owner's choice on a major deferred-scope question.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer_in_tx(
     pending: &mut PendingEvents,
     tx: &Transaction<'_>,
-    task: &Task,
-    question: &OperatorQuestionView,
-    decision: &MajorDeferralDecision,
-    choice: &str,
-    pr_checker: &dyn PrStateChecker,
-    answered_at: DateTime<Utc>,
-    restart_options: RestartOptions<'_>,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    input: AnswerMajorDeferral<'_>,
 ) -> Result<MajorDeferralAnswerEffect> {
     anyhow::ensure!(
-        attribution.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        input.attribution.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
         "only the owner can answer a major deferred-scope decision"
     );
 
-    let now = restart_options.now;
-    let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let now = input.restart_options.now;
+    let timestamp = input.answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
     let mut effect = MajorDeferralAnswerEffect::default();
-    let has_pr = task.pr_url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty());
+    let has_pr = input
+        .task
+        .pr_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|u| !u.is_empty());
+    let scopes = input.decision.all_scopes();
 
-    match choice {
+    match input.choice {
         CHOICE_DO_THE_REST => {
             tx.execute(
                 "UPDATE deferred_scope_owner_decisions
                  SET owner_choice = ?2, decided_at = ?3
                  WHERE question_id = ?1",
-                params![decision.question_id, choice, now],
+                params![input.decision.question_id, input.choice, now],
             )?;
-            let mut block = crate::proposals::choice_block(question, choice, &timestamp);
+            let mut block = crate::proposals::choice_block(input.question, input.choice, &timestamp);
             block.push_str(
                 "\nOwner instructed the worker to complete the remaining deferred scope in this PR under the same checks and limits.\n",
             );
             if has_pr {
-                let description = format!("{}{block}", task.description);
-                crate::description_guard::validate_description_update(&task.description, &description, false)?;
-                let basis = attribution.basis("major_deferred_scope_do_the_rest");
+                let description = format!("{}{block}", input.task.description);
+                crate::description_guard::validate_description_update(&input.task.description, &description, false)?;
+                let basis = input.attribution.basis("major_deferred_scope_do_the_rest");
                 crate::task_status_audit::execute(
                     tx,
                     &basis,
-                    attribution.actor,
+                    input.attribution.actor,
                     "UPDATE tasks
                      SET description = ?2, status = 'in_review', blocked_reason = NULL,
                          blocked_detail = NULL, autostart = 0, last_status_actor = ?4, updated_at = ?3
                      WHERE id = ?1 AND deleted_at IS NULL",
-                    params![task.id, description, now, attribution.actor],
+                    params![input.task.id, description, now, input.attribution.actor],
                 )?;
+                crate::resolve_attention_kind_in_tx(
+                    tx,
+                    &input.task.id,
+                    crate::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+                )?;
+                let remaining = scopes
+                    .iter()
+                    .map(|scope| {
+                        format!(
+                            "- **Remaining scope:** {summary}\n  **Previous reason for deferring:** {reason}",
+                            summary = scope.summary,
+                            reason = scope.reason,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 let revision_brief = format!(
                     "The repo owner chose **{CHOICE_DO_THE_REST}** instead of deferring most of this deliverable.\n\n\
                      Complete the remaining deferred work in this pull request under the same checks and limits:\n\
-                     - **Remaining scope:** {summary}\n\
-                     - **Previous reason for deferring:** {reason}",
-                    summary = decision.summary,
-                    reason = decision.reason,
+                     {remaining}"
                 );
                 let revision_name = format!(
                     "Finish remaining scope: {}",
-                    crate::workitems::truncate_chars(task.name.trim(), 80)
+                    crate::workitems::truncate_chars(input.task.name.trim(), 80)
                 );
                 let revision = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor_with_provenance(
                     pending,
                     tx,
                     CreateRevisionInput::builder()
-                        .parent_task_id(task.id.clone())
+                        .parent_task_id(input.task.id.clone())
                         .name(revision_name)
                         .description(revision_brief)
-                        .autostart(!restart_options.suppress_start)
+                        .autostart(!input.restart_options.suppress_start)
                         .created_via(format!(
                             "{CREATED_VIA_MAJOR_DEFERRED_SCOPE_CONTINUE_PREFIX}{}",
-                            decision.question_id
+                            input.decision.question_id
                         ))
-                        .maybe_effort_level(task.effort_level)
+                        .maybe_effort_level(input.task.effort_level)
                         .build(),
-                    pr_checker,
-                    attribution.actor,
-                    attribution.provenance,
+                    input.pr_checker,
+                    input.attribution.actor,
+                    input.attribution.provenance,
                 )?;
-                crate::stage_task_board_change(pending, tx, &task.id)?;
+                crate::stage_task_board_change(pending, tx, &input.task.id)?;
                 crate::stage_task_board_change(pending, tx, &revision.id)?;
-                effect.minted_execution = !restart_options.suppress_start;
-                effect.touched_work_item_ids.push(task.id.clone());
+                effect.minted_execution = !input.restart_options.suppress_start;
+                effect.touched_work_item_ids.push(input.task.id.clone());
                 effect.touched_work_item_ids.push(revision.id);
             } else {
                 let restart = crate::pr_flow::question_restart::restart_after_answer_from(
                     pending,
                     tx,
-                    task,
-                    question,
+                    input.task,
+                    input.question,
                     &block,
-                    restart_options,
-                    attribution,
+                    input.restart_options,
+                    input.attribution,
                 )?;
                 effect.minted_execution = restart.minted;
                 effect.dispatch_work_item_id = restart.dispatch_work_item_id;
-                effect.touched_work_item_ids.push(task.id.clone());
+                effect.touched_work_item_ids.push(input.task.id.clone());
             }
         }
         CHOICE_SHIP_AND_FOLLOWUP => {
-            let followup = crate::deferred_scope::create_followup_in_tx(
-                tx,
-                Some(pending),
-                &decision.execution_id,
-                &decision.proposal_id,
-                &decision.marker_line,
-            )?;
+            let mut first_followup_id = None;
+            for scope in &scopes {
+                let followup = crate::deferred_scope::create_followup_in_tx(
+                    tx,
+                    Some(pending),
+                    &scope.execution_id,
+                    &scope.proposal_id,
+                    &scope.marker_line,
+                )?;
+                effect.touched_work_item_ids.push(followup.id.clone());
+                if first_followup_id.is_none() {
+                    first_followup_id = Some(followup.id);
+                }
+            }
             tx.execute(
                 "UPDATE deferred_scope_owner_decisions
                  SET owner_choice = ?2, followup_task_id = ?3, decided_at = ?4
                  WHERE question_id = ?1",
-                params![decision.question_id, choice, followup.id, now],
+                params![input.decision.question_id, input.choice, first_followup_id, now],
             )?;
-            let block = crate::proposals::choice_block(question, choice, &timestamp);
+            let block = crate::proposals::choice_block(input.question, input.choice, &timestamp);
             unblock_origin_after_shipping_choice(
                 pending,
                 tx,
-                task,
-                &block,
-                has_pr,
-                "major_deferred_scope_ship_and_followup",
-                now,
-                attribution,
+                UnblockAfterShipping {
+                    task: input.task,
+                    block: &block,
+                    has_pr,
+                    persist_review_obligation: true,
+                    basis_tag: "major_deferred_scope_ship_and_followup",
+                    now,
+                    attribution: input.attribution,
+                },
             )?;
-            effect.touched_work_item_ids.push(task.id.clone());
-            effect.touched_work_item_ids.push(followup.id);
+            effect.touched_work_item_ids.push(input.task.id.clone());
         }
         CHOICE_ACCEPT_PERMANENTLY => {
             tx.execute(
                 "UPDATE deferred_scope_owner_decisions
                  SET owner_choice = ?2, decided_at = ?3
                  WHERE question_id = ?1",
-                params![decision.question_id, choice, now],
+                params![input.decision.question_id, input.choice, now],
             )?;
-            let mut block = crate::proposals::choice_block(question, choice, &timestamp);
+            let mut block = crate::proposals::choice_block(input.question, input.choice, &timestamp);
             block.push_str("\nReduced scope permanently accepted by the repo owner; no follow-up filed.\n");
             unblock_origin_after_shipping_choice(
                 pending,
                 tx,
-                task,
-                &block,
-                has_pr,
-                "major_deferred_scope_accept_permanently",
-                now,
-                attribution,
+                UnblockAfterShipping {
+                    task: input.task,
+                    block: &block,
+                    has_pr,
+                    persist_review_obligation: true,
+                    basis_tag: "major_deferred_scope_accept_permanently",
+                    now,
+                    attribution: input.attribution,
+                },
             )?;
-            effect.touched_work_item_ids.push(task.id.clone());
+            effect.touched_work_item_ids.push(input.task.id.clone());
         }
         other => anyhow::bail!("unexpected choice `{other}` for major deferred-scope decision"),
     }
@@ -912,43 +1242,64 @@ pub(crate) fn answer_in_tx(
     Ok(effect)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(bon::Builder)]
+struct UnblockAfterShipping<'a> {
+    task: &'a Task,
+    block: &'a str,
+    has_pr: bool,
+    persist_review_obligation: bool,
+    basis_tag: &'a str,
+    now: &'a str,
+    attribution: crate::task_status_audit::WriteAttribution<'a>,
+}
+
 fn unblock_origin_after_shipping_choice(
     pending: &mut PendingEvents,
     tx: &Transaction<'_>,
-    task: &Task,
-    block: &str,
-    has_pr: bool,
-    basis_tag: &str,
-    now: &str,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    input: UnblockAfterShipping<'_>,
 ) -> Result<()> {
-    let description = format!("{}{block}", task.description);
-    crate::description_guard::validate_description_update(&task.description, &description, false)?;
+    let description = format!("{}{}", input.task.description, input.block);
+    crate::description_guard::validate_description_update(&input.task.description, &description, false)?;
     let has_live_execution =
-        crate::query_latest_execution_for_work_item(tx, &task.id)?.is_some_and(|exec| exec.status.is_live());
-    let next_status = if has_pr {
+        crate::query_latest_execution_for_work_item(tx, &input.task.id)?.is_some_and(|exec| exec.status.is_live());
+    let next_status = if input.has_pr {
         "in_review"
     } else if has_live_execution {
         "active"
     } else {
         "todo"
     };
-    let basis = attribution.basis(basis_tag);
+    let basis = input.attribution.basis(input.basis_tag);
     crate::task_status_audit::execute(
         tx,
         &basis,
-        attribution.actor,
+        input.attribution.actor,
         "UPDATE tasks
          SET description = ?2, status = ?5, blocked_reason = NULL,
              blocked_detail = NULL, last_status_actor = ?4, updated_at = ?3
          WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-        params![task.id, description, now, attribution.actor, next_status],
+        params![
+            input.task.id,
+            description,
+            input.now,
+            input.attribution.actor,
+            next_status
+        ],
     )?;
     if next_status == "in_review" {
-        crate::cascade_dependents_after_prereq_status_change(pending, tx, &task.id, next_status, now)?;
+        crate::cascade_dependents_after_prereq_status_change(pending, tx, &input.task.id, next_status, input.now)?;
+        if input.persist_review_obligation
+            && let Some(pr_url) = input
+                .task
+                .pr_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+        {
+            crate::review::review_batches::file_admission_deferred_attention_in_tx(tx, &input.task.id, pr_url)?;
+        }
     }
-    crate::stage_task_board_change(pending, tx, &task.id)?;
+    crate::stage_task_board_change(pending, tx, &input.task.id)?;
     Ok(())
 }
 

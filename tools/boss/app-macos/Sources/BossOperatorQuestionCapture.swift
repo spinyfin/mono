@@ -418,7 +418,9 @@ enum BossOperatorQuestionCapture {
             explanation: """
             Context:
             What is deferred: remaining comparison slots
+
             Worker's reason: revises the two-per-skill coverage requirement
+
             The worker stated that the requirement or target itself was revised or reduced, which is a scope change for you to decide rather than an automatic follow-up.
             Do the rest in this PR:
             Resumes work on this pull request to finish the remaining scope under the same checks and limits.
@@ -441,15 +443,21 @@ enum BossOperatorQuestionCapture {
                 WorkBoardCardOperatorQuestion(slice: .init(presentation: revisedQuestion))
             }
             .frame(width: 340)
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Full question sheet (97 of 102 deferred)").font(.headline)
-                OperatorQuestionFullView(question: countsQuestion)
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Full question sheet (97 of 102 deferred)").font(.headline)
+                    OperatorQuestionFullView(question: countsQuestion)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Full question sheet (requirement revised)").font(.headline)
+                    OperatorQuestionFullView(question: revisedQuestion)
+                }
             }
             .frame(width: 520)
         }
         .padding(24)
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 1480),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.title = "Major deferred scope — owner decision"

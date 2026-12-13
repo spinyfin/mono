@@ -197,6 +197,50 @@ fn mixed_shipped_and_remaining_prefers_remaining_count() {
 }
 
 #[test]
+fn shipped_only_ratio_converts_to_deferred_remainder() {
+    let detected = detect_major_deferral("shipped 5 of 102", "batch size").unwrap();
+    assert_eq!(
+        detected.counts,
+        Some(DeferredCounts {
+            deferred: 97,
+            target: 102,
+        })
+    );
+    assert!(
+        detect_major_deferral("shipped 97 of 102", "batch size").is_none(),
+        "shipping 97 of 102 leaves 5 deferred, which is minor"
+    );
+}
+
+#[test]
+fn shipped_summary_does_not_hide_remaining_count_in_reason() {
+    let detected = detect_major_deferral("shipped 5 of 102", "97 remaining of 102").unwrap();
+    assert_eq!(
+        detected.counts,
+        Some(DeferredCounts {
+            deferred: 97,
+            target: 102,
+        })
+    );
+}
+
+#[test]
+fn shipped_only_slash_count_with_only_is_tagged_as_shipped() {
+    assert!(
+        detect_major_deferral("shipped only 97/102", "batch size").is_none(),
+        "shipped only 97/102 is 5 deferred, which is minor"
+    );
+    let detected = detect_major_deferral("shipped only 5/102", "batch size").unwrap();
+    assert_eq!(
+        detected.counts,
+        Some(DeferredCounts {
+            deferred: 97,
+            target: 102,
+        })
+    );
+}
+
+#[test]
 fn built_owner_question_is_plain_language_with_exact_choices_and_no_internal_ids() {
     let short_id = format!("{}{}", 'T', 420);
     let summary = format!("97 of 102 comparison slots remain unfilled on task_abc exec_123 {short_id}");
@@ -647,5 +691,222 @@ fn non_owner_cannot_answer_major_deferred_scope_decision() {
     assert!(
         err.to_string().contains("only the owner"),
         "expected owner-only refusal, got: {err:#}"
+    );
+}
+
+#[test]
+fn other_open_question_rejects_major_deferral_instead_of_auto_filing() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, stuck_classification, question_kind)
+             VALUES ('oq_other', ?1, ?2, 'prp_other', ?3, 'open', '2026-01-01 00:00:00', 'S8_operator_question', 'worker')",
+            params![
+                chore_id,
+                exec_id,
+                r#"{"text":"Continue with the current plan?","answer_type":{"kind":"yes_no"},"explanation":"Context:\nNeed a decision.\nYes:\nContinue.\nNo:\nStop.\nRecommendation:\nContinue."}"#,
+            ],
+        )
+        .unwrap();
+
+    let outcome = submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "blocked-by-other-question",
+        ProposalApplyFlags::default(),
+    );
+
+    assert_eq!(outcome.proposal.state, ProposalState::Rejected);
+    assert!(
+        outcome
+            .proposal
+            .decision_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("already has an open owner question")),
+        "rejection must be actionable, got {:?}",
+        outcome.proposal.decision_reason
+    );
+    assert!(
+        deferred_scope_followups(&db, &product_id).is_empty(),
+        "a major deferral must not auto-file a follow-up while another question is open"
+    );
+    let questions = db.list_operator_questions(&chore_id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].question.id, "oq_other");
+    assert_eq!(questions[0].status, OperatorQuestionStatus::Open);
+}
+
+#[test]
+fn second_distinct_major_declaration_merges_instead_of_dropping_the_first() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+
+    let first = submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "first-major",
+        ProposalApplyFlags::default(),
+    );
+    let first_question = first
+        .proposal
+        .applied_ref
+        .as_deref()
+        .expect("first declaration must open a question")
+        .to_owned();
+
+    let second = submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "80 of 90 docs remain unwritten",
+        "docs were out of the first batch",
+        "second-major",
+        ProposalApplyFlags::default(),
+    );
+    assert_eq!(second.proposal.state, ProposalState::Applied);
+    assert_eq!(second.proposal.applied_ref.as_deref(), Some(first_question.as_str()));
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+
+    let questions = db.list_operator_questions(&chore_id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, OperatorQuestionStatus::Open);
+    assert!(
+        questions[0].question.text.contains("102") || questions[0].question.explanation.contains("97 of 102"),
+        "merged question must still describe the first deferral: {} / {}",
+        questions[0].question.text,
+        questions[0].question.explanation
+    );
+    assert!(
+        questions[0].question.explanation.contains("80 of 90")
+            || questions[0].question.explanation.contains("docs remain unwritten"),
+        "merged question must describe the second deferral: {}",
+        questions[0].question.explanation
+    );
+
+    db.record_worker_pr_completion(
+        &exec_id,
+        "https://github.com/owner/repo/pull/700",
+        None,
+        None,
+        WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap();
+    db.answer_operator_question_with(
+        &chore_id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_SHIP_AND_FOLLOWUP.to_owned(),
+        },
+        &StubOpenPrChecker,
+    )
+    .unwrap();
+
+    let followups = deferred_scope_followups(&db, &product_id);
+    assert_eq!(
+        followups.len(),
+        2,
+        "shipping a merged decision must file a follow-up for each distinct declaration"
+    );
+}
+
+#[test]
+fn restated_major_declaration_does_not_duplicate_scope() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+    submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "restate-1",
+        ProposalApplyFlags::default(),
+    );
+    submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "still over the batch limit",
+        "restate-2",
+        ProposalApplyFlags::default(),
+    );
+    db.record_worker_pr_completion(
+        &exec_id,
+        "https://github.com/owner/repo/pull/701",
+        None,
+        None,
+        WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap();
+    db.answer_operator_question_with(
+        &chore_id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_SHIP_AND_FOLLOWUP.to_owned(),
+        },
+        &StubOpenPrChecker,
+    )
+    .unwrap();
+    assert_eq!(deferred_scope_followups(&db, &product_id).len(), 1);
+}
+
+#[test]
+fn shipping_after_delivery_admits_pre_merge_review() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (_, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+    submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch limit",
+        "ship-after-delivery",
+        ProposalApplyFlags::default(),
+    );
+    let pr_url = "https://github.com/owner/repo/pull/702";
+    db.record_worker_pr_completion(&exec_id, pr_url, None, None, WorkerPrCompletionTarget::InReview, None)
+        .unwrap();
+
+    db.file_admission_deferred_attention(&chore_id, pr_url).unwrap();
+    assert!(
+        db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty(),
+        "an open major deferred-scope question must hold review admission"
+    );
+
+    db.answer_operator_question_with(
+        &chore_id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_SHIP_AND_FOLLOWUP.to_owned(),
+        },
+        &StubOpenPrChecker,
+    )
+    .unwrap();
+
+    let origin = get_chore(&db, &chore_id);
+    assert_eq!(origin.status, TaskStatus::InReview);
+    let deferred = db.list_tasks_awaiting_pre_merge_review_admission().unwrap();
+    assert_eq!(
+        deferred.iter().map(|row| row.task_id.as_str()).collect::<Vec<_>>(),
+        vec![chore_id.as_str()],
+        "shipping after delivery must leave a persisted review obligation the sweep can admit"
+    );
+    let markers = db
+        .list_open_attention_items_of_kind(crate::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+        .unwrap();
+    assert!(
+        markers
+            .iter()
+            .any(|item| item.work_item_id.as_deref() == Some(chore_id.as_str())),
+        "shipping must persist the review-admission-deferred marker; got {markers:?}"
     );
 }

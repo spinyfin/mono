@@ -959,14 +959,17 @@ pub(super) fn apply_item_answer_in_tx(
             let gate_effect = crate::deferred_scope_owner_gate::answer_in_tx(
                 pending,
                 tx,
-                task,
-                &question.question,
-                decision,
-                value,
-                ctx.pr_checker,
-                ctx.answered_at,
-                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
-                attribution,
+                crate::deferred_scope_owner_gate::AnswerMajorDeferral {
+                    task,
+                    question: &question.question,
+                    decision,
+                    choice: value,
+                    pr_checker: ctx.pr_checker,
+                    answered_at: ctx.answered_at,
+                    restart_options: RestartOptions::new(ctx.now, suppress_start)
+                        .with_background_admission(ctx.background_admission),
+                    attribution,
+                },
             )?;
             effect.minted_execution = gate_effect.minted_execution;
             effect.dispatch_work_item_id = gate_effect.dispatch_work_item_id;

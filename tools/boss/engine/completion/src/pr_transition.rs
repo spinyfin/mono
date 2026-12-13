@@ -759,6 +759,21 @@ impl WorkerCompletionHandler {
                     false
                 }
                 producing
+                    if self
+                        .work_db
+                        .has_open_major_deferred_scope_question(&producing.work_item_id)
+                        .unwrap_or(false) =>
+                {
+                    tracing::info!(
+                        execution_id,
+                        work_item_id = %producing.work_item_id,
+                        trigger = source,
+                        "major deferred-scope question is open: persisting review obligation until the owner answers",
+                    );
+                    file_admission_deferred_attention(&self.work_db, &producing.work_item_id, &pr_url);
+                    false
+                }
+                producing
                     if should_enqueue_reviewer_for_primary(&producing.kind)
                         || (producing.kind == ExecutionKind::RevisionImplementation
                             && self.enable_revision_triggered_reviews) =>

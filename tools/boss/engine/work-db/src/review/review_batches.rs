@@ -850,7 +850,11 @@ fn admission_deferred_attention_text(
     ))
 }
 
-fn file_admission_deferred_attention_in_tx(tx: &Transaction<'_>, work_item_id: &str, pr_url: &str) -> Result<()> {
+pub(crate) fn file_admission_deferred_attention_in_tx(
+    tx: &Transaction<'_>,
+    work_item_id: &str,
+    pr_url: &str,
+) -> Result<()> {
     // Deleted roots and producing tasks no longer need an admission marker.
     if crate::query_task(tx, work_item_id)?.is_none_or(|task| task.deleted_at.is_some()) {
         return Ok(());

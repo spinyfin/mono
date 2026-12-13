@@ -1437,6 +1437,12 @@ impl WorkDb {
                      OR t.updated_at < ?1
                      OR ({needs_readmission} AND t.id = roots.cycle_root_id)
                    )
+               AND NOT EXISTS (
+                     SELECT 1 FROM deferred_scope_owner_decisions d
+                     JOIN operator_questions q ON q.id = d.question_id
+                     WHERE q.status = 'open'
+                       AND d.origin_task_id IN (t.id, roots.cycle_root_id)
+                   )
              ORDER BY t.updated_at ASC",
             walk = walk,
             needs_readmission = needs_readmission,
