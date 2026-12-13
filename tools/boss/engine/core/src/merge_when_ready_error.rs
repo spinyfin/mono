@@ -60,16 +60,24 @@ fn is_merge_method_not_allowed(text: &str) -> bool {
 }
 
 fn is_terminal_without_fallback(err: &MergeFailure) -> bool {
-    matches!(
-        err,
-        MergeFailure::Conflict
-            | MergeFailure::Closed
-            | MergeFailure::Permission
-            | MergeFailure::HeadChanged
-            | MergeFailure::PushRestriction { .. }
-            | MergeFailure::BehindBase
-            | MergeFailure::MergeMethodNotAllowed
-    )
+    is_terminal_without_fallback_guarded(err, boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled())
+}
+
+/// With `guard` on, GitHub not answering (including a rate limit) is
+/// terminal: trying another merge mechanism would only spend more of the
+/// same exhausted mutation budget.
+fn is_terminal_without_fallback_guarded(err: &MergeFailure, guard: bool) -> bool {
+    (guard && matches!(err, MergeFailure::NotAnswered(_)))
+        || matches!(
+            err,
+            MergeFailure::Conflict
+                | MergeFailure::Closed
+                | MergeFailure::Permission
+                | MergeFailure::HeadChanged
+                | MergeFailure::PushRestriction { .. }
+                | MergeFailure::BehindBase
+                | MergeFailure::MergeMethodNotAllowed
+        )
 }
 
 impl MergeFailure {
@@ -374,6 +382,32 @@ mod tests {
             assert_eq!(count, if expected == MergeFailure::Other { 2 } else { 1 });
             assert!(!failure.to_string().contains("GraphQL"));
         }
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_guard_tests {
+    use super::*;
+
+    #[test]
+    fn unanswered_is_terminal_only_with_the_guard_on() {
+        let rate_limited = MergeFailure::NotAnswered("gh pr merge failed: API rate limit already exceeded".into());
+        assert!(is_terminal_without_fallback_guarded(&rate_limited, true));
+        assert!(!is_terminal_without_fallback_guarded(&rate_limited, false));
+        assert!(!is_terminal_without_fallback_guarded(&MergeFailure::Pending, true));
+        assert!(is_terminal_without_fallback_guarded(&MergeFailure::Conflict, false));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_auto_merge_does_not_fall_through_to_direct_merge() {
+        let mut calls = vec![];
+        let result = attempt_merge(false, |mode| {
+            calls.push(mode);
+            std::future::ready(Err(MergeFailure::NotAnswered("API rate limit already exceeded".into())))
+        })
+        .await;
+        assert!(matches!(result, Err(MergeFailure::NotAnswered(_))));
+        assert_eq!(calls, [MergeMode::Auto]);
     }
 }
 

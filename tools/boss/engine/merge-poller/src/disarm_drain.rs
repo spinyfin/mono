@@ -34,6 +34,16 @@ pub(crate) async fn drain_pending_merge_disarms(
     if pending.is_empty() {
         return;
     }
+    // GitHub rate limited or did not answer a recent withdrawal: stand down
+    // until the cooldown ends. The pending disarms stay recorded and are
+    // retried on the first pass after it.
+    if crate::mutation_guard::merge_disarm_cooling_down() {
+        tracing::debug!(
+            pending = pending.len(),
+            "merge poller: pending merge disarms deferred while GitHub merge mutations cool down"
+        );
+        return;
+    }
     let mut urls: Vec<String> = pending.iter().map(|candidate| candidate.pr_url.clone()).collect();
     urls.sort();
     urls.dedup();
@@ -48,6 +58,11 @@ pub(crate) async fn drain_pending_merge_disarms(
             _ => (None, None),
         };
         let Some(terminal) = terminal else {
+            // An earlier withdrawal in this pass was rate limited or
+            // unanswered: leave the rest pending for after the cooldown.
+            if crate::mutation_guard::merge_disarm_cooling_down() {
+                continue;
+            }
             host.disarm_stopped_merge(work_db, publisher, candidate).await;
             continue;
         };

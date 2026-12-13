@@ -370,6 +370,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
+                boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
+            }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
             {
@@ -467,6 +470,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
+            }
+            if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
+                boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
             }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
