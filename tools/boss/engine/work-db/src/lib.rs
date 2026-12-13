@@ -916,7 +916,6 @@ mod preserved_work;
 mod products_design;
 mod progression;
 pub mod project_plans;
-pub use project_plans::ProjectPlanMissing;
 mod project_postmortem;
 mod prompt_confirmation;
 mod proposal_apply;
@@ -1133,6 +1132,7 @@ pub use products_design::{
     parse_pr_doc_artifact_id, project_for_work_item_updated,
 };
 pub use progression::*;
+pub use project_plans::ProjectPlanMissing;
 pub use proposal_apply::*;
 pub use proposals::AppliedEffortEscalation;
 pub use proposals::ProposalApplyFlags;
