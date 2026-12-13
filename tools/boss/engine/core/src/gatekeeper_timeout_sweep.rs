@@ -42,8 +42,10 @@
 //! request. Fail-open of a `deferred_scope` event does not release the hold.
 //! Every pass still files one `deferred_scope_review_stalled` attention for a
 //! hold that has had no review event for the coordinator queue bound, whose
-//! origin finished without a pull request, or whose review retries are
-//! exhausted, so those items are never silent in Backlog.
+//! origin finished without a pull request, whose originating PR stayed
+//! unreadable, or whose review retries are exhausted, so those items are
+//! never silent in Backlog. Counted evaluation stalls and unreadable-origin
+//! stalls retry after a long cool-down; archive the item to stop.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

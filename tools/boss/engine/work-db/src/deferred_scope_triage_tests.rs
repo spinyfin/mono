@@ -2,8 +2,8 @@ use super::*;
 use crate::gatekeeper_guard::GatekeeperBinding;
 use crate::test_support::{create_active_chore, create_execution_started_now, create_product, open_db};
 use boss_protocol::{
-    GatekeeperDisposition, GatekeeperOutcome, GatekeeperResolution, OperatorAnswerType, OperatorQuestion,
-    OperatorQuestionStatus, WorkItemPatch,
+    GatekeeperDisposition, GatekeeperEventState, GatekeeperOutcome, GatekeeperResolution, OperatorAnswerType,
+    OperatorQuestion, OperatorQuestionStatus, WorkItemPatch,
 };
 
 fn fixture() -> (tempfile::TempDir, WorkDb, String, Task) {
@@ -119,14 +119,42 @@ fn event_count(db: &WorkDb, task: &Task) -> i64 {
         .unwrap()
 }
 
-fn age_out_events(db: &WorkDb, task: &Task) {
+/// Just past the one-hour backoff cap, still inside the stall cool-down.
+const BACKOFF_ELAPSED_SECS: i64 = 3601;
+
+fn set_event_age(db: &WorkDb, task: &Task, age_secs: i64) {
     db.connect()
         .unwrap()
         .execute(
-            "UPDATE gatekeeper_events SET resolved_at = '0' WHERE work_item_id = ?1 AND trigger_kind = 'deferred_scope'",
-            [&task.id],
+            "UPDATE gatekeeper_events SET resolved_at = CAST(strftime('%s', 'now') AS INTEGER) - ?2
+             WHERE work_item_id = ?1 AND trigger_kind = 'deferred_scope'",
+            rusqlite::params![task.id, age_secs],
         )
         .unwrap();
+}
+
+fn age_out_events(db: &WorkDb, task: &Task) {
+    set_event_age(db, task, BACKOFF_ELAPSED_SECS);
+}
+
+fn age_past_stall_cooldown(db: &WorkDb, task: &Task) {
+    set_event_age(db, task, STALLED_REVIEW_RETRY_SECS);
+}
+
+fn sweep_file_then_enqueue(db: &WorkDb) {
+    db.file_deferred_scope_review_stalls().unwrap();
+    db.enqueue_deferred_scope_reviews().unwrap();
+}
+
+fn review_event_id(db: &WorkDb, task: &Task) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT event_id FROM deferred_scope_reviews WHERE task_id = ?1",
+            [&task.id],
+            |r| r.get(0),
+        )
+        .unwrap()
 }
 
 fn fail_evaluation(db: &WorkDb, task: &Task) {
@@ -144,8 +172,52 @@ fn fail_evaluation(db: &WorkDb, task: &Task) {
     db.connect()
         .unwrap()
         .execute(
-            "UPDATE gatekeeper_events SET resolved_at = '0' WHERE id = ?1",
-            [&event.id],
+            "UPDATE gatekeeper_events SET resolved_at = CAST(strftime('%s', 'now') AS INTEGER) - ?2 WHERE id = ?1",
+            rusqlite::params![event.id, BACKOFF_ELAPSED_SECS],
+        )
+        .unwrap();
+}
+
+fn fail_queue_timeout(db: &WorkDb, task: &Task) {
+    let event = db.get_active_gatekeeper_event_for_item(&task.id).unwrap().unwrap();
+    assert!(event.started_at.is_none());
+    assert_eq!(event.evaluation_attempts, 0);
+    assert!(
+        db.promote_gatekeeper_event_passthrough(&event.id, GatekeeperDisposition::PassthroughTimeout)
+            .unwrap()
+            .is_some()
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_events SET resolved_at = CAST(strftime('%s', 'now') AS INTEGER) - ?2 WHERE id = ?1",
+            rusqlite::params![event.id, BACKOFF_ELAPSED_SECS],
+        )
+        .unwrap();
+}
+
+fn fail_requeued_timeout(db: &WorkDb, task: &Task) {
+    let event = db.get_active_gatekeeper_event_for_item(&task.id).unwrap().unwrap();
+    assert!(
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("reviewer"))
+            .unwrap()
+            .is_some()
+    );
+    db.requeue_evaluating_gatekeeper_event(&event.id, "session ended")
+        .unwrap();
+    let requeued = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert!(requeued.started_at.is_none());
+    assert!(requeued.evaluation_attempts > 0);
+    assert!(
+        db.promote_gatekeeper_event_passthrough(&event.id, GatekeeperDisposition::PassthroughTimeout)
+            .unwrap()
+            .is_some()
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_events SET resolved_at = CAST(strftime('%s', 'now') AS INTEGER) - ?2 WHERE id = ?1",
+            rusqlite::params![event.id, BACKOFF_ELAPSED_SECS],
         )
         .unwrap();
 }
@@ -547,7 +619,7 @@ fn unavailable_passthroughs_do_not_burn_the_review_cap() {
 }
 
 #[test]
-fn evaluation_failures_stall_then_resume_when_attention_is_resolved() {
+fn evaluation_failures_stall_then_resume_after_cooldown() {
     let (_dir, db, _origin, task) = fixture();
     db.enqueue_deferred_scope_reviews().unwrap();
     for _ in 1..MAX_REVIEW_ATTEMPTS {
@@ -557,15 +629,17 @@ fn evaluation_failures_stall_then_resume_when_attention_is_resolved() {
     assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
     assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
     fail_evaluation(&db, &task);
-    db.enqueue_deferred_scope_reviews().unwrap();
-    db.enqueue_deferred_scope_reviews().unwrap();
+    sweep_file_then_enqueue(&db);
+    sweep_file_then_enqueue(&db);
     assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
     let attentions = db
         .list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
         .unwrap();
     assert_eq!(attentions.len(), 1);
     assert_eq!(attentions[0].work_item_id.as_deref(), Some(task.id.as_str()));
-    assert!(attentions[0].body_markdown.contains("Resolve this attention to retry"));
+    assert!(attentions[0].body_markdown.contains("try again after"));
+    assert!(attentions[0].body_markdown.contains("Archive the item"));
+    assert!(!attentions[0].body_markdown.contains("Resolve this attention"));
     assert!(!current(&db, &task).autostart);
     assert_eq!(
         db.gatekeeper_digest(None, 20).unwrap().owner_pending_count,
@@ -574,7 +648,16 @@ fn evaluation_failures_stall_then_resume_when_attention_is_resolved() {
     );
     db.resolve_work_item_attention_kind(&task.id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
         .unwrap();
-    db.enqueue_deferred_scope_reviews().unwrap();
+    sweep_file_then_enqueue(&db);
+    assert_eq!(
+        event_count(&db, &task),
+        MAX_REVIEW_ATTEMPTS,
+        "resolving stall attention is not a retry trigger"
+    );
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(stalled_attentions(&db).len(), 1);
+    age_past_stall_cooldown(&db, &task);
+    sweep_file_then_enqueue(&db);
     assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS + 1);
     assert_eq!(review_attempts(&db, &task), 1);
     assert!(
@@ -748,4 +831,114 @@ fn stalled_attention_commits_when_review_slots_are_full() {
     assert_eq!(attentions[0].work_item_id.as_deref(), Some(stranded.id.as_str()));
     assert!(attentions[0].title.contains("no pull request"));
     assert!(db.get_active_gatekeeper_event_for_item(&stranded.id).unwrap().is_none());
+}
+
+fn fail_counted_cycle(db: &WorkDb, task: &Task, events: i64) {
+    db.enqueue_deferred_scope_reviews().unwrap();
+    for _ in 1..events {
+        fail_evaluation(db, task);
+        db.enqueue_deferred_scope_reviews().unwrap();
+    }
+}
+
+#[test]
+fn stall_recovery_does_not_clobber_an_active_review_or_reset_twice() {
+    let (_dir, db, _origin, task) = fixture();
+    db.set_bg_coordinator_available(false).unwrap();
+    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS);
+    db.file_deferred_scope_review_stalls().unwrap();
+    assert_eq!(stalled_attentions(&db).len(), 1);
+    assert!(stalled_attentions(&db)[0].title.contains("has not started"));
+    db.set_bg_coordinator_available(true).unwrap();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert!(stalled_attentions(&db).is_empty());
+    assert_eq!(event_count(&db, &task), 1);
+
+    fail_evaluation(&db, &task);
+    fail_counted_cycle(&db, &task, MAX_REVIEW_ATTEMPTS - 1);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
+    fail_evaluation(&db, &task);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(stalled_attentions(&db).len(), 1);
+
+    age_past_stall_cooldown(&db, &task);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS + 1);
+    assert_eq!(review_attempts(&db, &task), 1);
+    fail_evaluation(&db, &task);
+    fail_counted_cycle(&db, &task, MAX_REVIEW_ATTEMPTS - 1);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS * 2);
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
+    let eighth = review_event_id(&db, &task).expect("eighth review of the second cycle");
+    assert_eq!(
+        db.get_gatekeeper_event(&eighth).unwrap().unwrap().state,
+        GatekeeperEventState::Queued
+    );
+    sweep_file_then_enqueue(&db);
+    assert_eq!(review_event_id(&db, &task).as_deref(), Some(eighth.as_str()));
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS * 2);
+    assert!(
+        stalled_attentions(&db).is_empty(),
+        "an in-flight eighth review must not be stalled or rewritten as not started"
+    );
+
+    fail_evaluation(&db, &task);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS * 2);
+    assert_eq!(stalled_attentions(&db).len(), 1);
+    assert!(stalled_attentions(&db)[0].title.contains("keeps failing"));
+}
+
+#[test]
+fn unavailable_passthroughs_past_the_bound_file_exactly_one_attention() {
+    let (_dir, db, _origin, task) = fixture();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    for _ in 1..MAX_UNAVAILABLE_PASSTHROUGHS {
+        age_out_events(&db, &task);
+        db.enqueue_deferred_scope_reviews().unwrap();
+        db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    }
+    assert_eq!(event_count(&db, &task), MAX_UNAVAILABLE_PASSTHROUGHS);
+    assert_eq!(review_attempts(&db, &task), 1);
+    sweep_file_then_enqueue(&db);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(event_count(&db, &task), MAX_UNAVAILABLE_PASSTHROUGHS);
+    let attentions = stalled_attentions(&db);
+    assert_eq!(attentions.len(), 1);
+    assert!(attentions[0].title.contains("unreadable"));
+    assert!(attentions[0].body_markdown.contains("deleted or renamed"));
+    assert_eq!(review_attempts(&db, &task), 1);
+
+    age_past_stall_cooldown(&db, &task);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(event_count(&db, &task), MAX_UNAVAILABLE_PASSTHROUGHS + 1);
+}
+
+#[test]
+fn requeued_evaluation_timeout_counts_toward_the_cap() {
+    let (_dir, db, _origin, task) = fixture();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    fail_requeued_timeout(&db, &task);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert_eq!(event_count(&db, &task), 2);
+    assert_eq!(review_attempts(&db, &task), 2);
+}
+
+#[test]
+fn uncounted_last_event_at_cap_undoes_only_that_increment() {
+    let (_dir, db, _origin, task) = fixture();
+    fail_counted_cycle(&db, &task, MAX_REVIEW_ATTEMPTS - 1);
+    fail_evaluation(&db, &task);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
+    fail_queue_timeout(&db, &task);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS - 1);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS + 1);
+    assert!(review_event_id(&db, &task).is_some());
 }

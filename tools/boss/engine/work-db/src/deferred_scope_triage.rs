@@ -50,12 +50,50 @@ Do not mutate the item separately or use another resolution to release it.
 /// flag-off or missing-PR stall is not silent.
 pub const HELD_WITHOUT_REVIEW_SECS: i64 = crate::gatekeeper::GATEKEEPER_QUEUE_BOUND_SECS;
 
+/// Consecutive `passthrough_unavailable` results after which one stall
+/// attention is filed. Larger than the evaluation-failure cap so a brief
+/// GitHub outage does not look like a missing pull request.
+pub const MAX_UNAVAILABLE_PASSTHROUGHS: i64 = 24;
+
+/// After evaluation retries stop, wait this long before another full review
+/// cycle. The stall attention stays open during the wait; archive the item
+/// to stop.
+pub const STALLED_REVIEW_RETRY_SECS: i64 = 24 * 60 * 60;
+
 /// Passthroughs that do not count toward the review cap: GitHub or coordinator
-/// unavailability, and queued-deadline timeouts that never started evaluating.
+/// unavailability, and queued-deadline timeouts that never started evaluating
+/// (`evaluation_attempts = 0`). A requeued event that later times out still
+/// counts: requeue clears `started_at` but leaves `evaluation_attempts > 0`.
 fn uncounted_passthrough_sql(alias: &str) -> String {
     format!(
         "({alias}.disposition = 'passthrough_unavailable'
-          OR ({alias}.disposition = 'passthrough_timeout' AND {alias}.started_at IS NULL))"
+          OR ({alias}.disposition = 'passthrough_timeout'
+              AND {alias}.started_at IS NULL
+              AND COALESCE({alias}.evaluation_attempts, 0) = 0))"
+    )
+}
+
+/// Trailing `passthrough_unavailable` events for this held item, back to the
+/// latest event that was not unavailable (or the beginning of the feed).
+fn consecutive_unavailable_count_sql(work_item_expr: &str) -> String {
+    format!(
+        "(SELECT COUNT(*) FROM gatekeeper_events u
+          WHERE u.work_item_id = {work_item_expr}
+            AND u.trigger_kind = 'deferred_scope'
+            AND u.disposition = 'passthrough_unavailable'
+            AND u.created_at >= COALESCE(
+              (SELECT MAX(x.created_at) FROM gatekeeper_events x
+               WHERE x.work_item_id = {work_item_expr}
+                 AND x.trigger_kind = 'deferred_scope'
+                 AND IFNULL(x.disposition, '') != 'passthrough_unavailable'),
+              '0'))"
+    )
+}
+
+fn stall_cooldown_elapsed_sql(event_alias: &str) -> String {
+    format!(
+        "(CAST({event_alias}.resolved_at AS INTEGER)
+          <= CAST(strftime('%s', 'now') AS INTEGER) - {STALLED_REVIEW_RETRY_SECS})"
     )
 }
 
@@ -130,9 +168,12 @@ pub(crate) fn hold_in_tx(conn: &Connection, task: &Task, origin_id: &str, marker
 impl WorkDb {
     /// File one owner-visible attention for held deferred-scope items that
     /// cannot be reviewed. Runs even when the background coordinator is off.
+    /// Recovers cooled-down stalls in the same transaction so a later enqueue
+    /// pass cannot re-file attention that would block the retry.
     pub fn file_deferred_scope_review_stalls(&self) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::recover_review_attempts(&tx)?;
         Self::file_stalled_review_attentions(&tx)?;
         tx.commit()?;
         Ok(())
@@ -163,6 +204,8 @@ impl WorkDb {
             tx.commit()?;
             return Ok(());
         }
+        let unavailable_streak = consecutive_unavailable_count_sql("t.id");
+        let stall_cooled = stall_cooldown_elapsed_sql("e");
         let rows = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT r.task_id, r.origin_id, r.marker, origin.pr_url
@@ -176,16 +219,20 @@ impl WorkDb {
                        WHERE active.work_item_id = t.id AND active.state IN ('queued', 'evaluating'))
                    AND (e.id IS NULL OR (e.state IN ('passthrough', 'resolved')
                         AND {REVIEW_RETRY_BACKOFF_ELAPSED_SQL}))
+                   AND NOT ({unavailable_streak} >= ?3 AND NOT {stall_cooled})
                  ORDER BY t.created_at, t.id LIMIT ?1"
             ))?;
-            stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
+            stmt.query_map(
+                params![slots as i64, MAX_REVIEW_ATTEMPTS, MAX_UNAVAILABLE_PASSTHROUGHS],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let uncounted = uncounted_passthrough_sql("prev");
@@ -271,55 +318,65 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Re-open reviews whose attempt cap was burned by uncounted passthroughs,
-    /// or whose stall attention the owner resolved, so the next pass can enqueue.
+    /// Re-open reviews whose attempt cap was burned by an uncounted last
+    /// event, or whose counted stall has cooled down, so the next pass can
+    /// enqueue. Never matches a queued or evaluating event, never clears
+    /// `event_id`, and never uses a historical resolved stall row: one reset
+    /// per stall, authorized by the current terminal event.
     fn recover_review_attempts(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         let uncounted = uncounted_passthrough_sql("e");
-        let recovered: Vec<String> = {
+        let stall_cooled = stall_cooldown_elapsed_sql("e");
+        let recovered: Vec<(String, bool)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT r.task_id FROM deferred_scope_reviews r
-                 LEFT JOIN gatekeeper_events e ON e.id = r.event_id
+                "SELECT r.task_id, {uncounted}
+                 FROM deferred_scope_reviews r
+                 JOIN gatekeeper_events e ON e.id = r.event_id
                  WHERE r.verdict IS NULL AND r.attempts >= ?1
-                   AND (
-                     {uncounted}
-                     OR (
-                       EXISTS (SELECT 1 FROM work_attention_items a
-                           WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'resolved')
-                       AND NOT EXISTS (SELECT 1 FROM work_attention_items a
-                           WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'open')
-                     )
-                   )"
+                   AND e.state IN ('passthrough', 'resolved')
+                   AND ({uncounted} OR {stall_cooled})"
             ))?;
-            stmt.query_map(
-                params![MAX_REVIEW_ATTEMPTS, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND],
-                |r| r.get(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+            stmt.query_map(params![MAX_REVIEW_ATTEMPTS], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for task_id in recovered {
-            tx.execute(
-                "UPDATE deferred_scope_reviews SET attempts = 0, event_id = NULL WHERE task_id = ?1",
-                [&task_id],
-            )?;
-            resolve_attention_kind_in_tx(tx, &task_id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)?;
+        for (task_id, last_uncounted) in recovered {
+            // Uncounted last event: undo only the increment it caused.
+            // Counted stall after the cool-down: start a fresh cycle.
+            // Keep event_id so a later stall pass cannot treat this as
+            // "review has not started".
+            if last_uncounted {
+                tx.execute(
+                    "UPDATE deferred_scope_reviews SET attempts = MAX(attempts - 1, 0) WHERE task_id = ?1",
+                    [&task_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE deferred_scope_reviews SET attempts = 0 WHERE task_id = ?1",
+                    [&task_id],
+                )?;
+            }
         }
         Ok(())
     }
 
     /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` counted evaluations,
-    /// whose origin finished without a PR, or that sat with no review event
-    /// for [`HELD_WITHOUT_REVIEW_SECS`], stop waiting silently; each gets one
-    /// owner-visible attention and stays held. Resolving that attention resets
-    /// attempts so the coordinator can review the item again.
+    /// whose origin finished without a PR, that sat with no review event
+    /// for [`HELD_WITHOUT_REVIEW_SECS`], or whose originating PR stayed
+    /// unreadable for [`MAX_UNAVAILABLE_PASSTHROUGHS`] tries, stop waiting
+    /// silently; each gets one owner-visible attention and stays held.
+    /// Evaluation and unreadable stalls retry after [`STALLED_REVIEW_RETRY_SECS`];
+    /// archive the item to stop.
     fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         let uncounted = uncounted_passthrough_sql("e");
+        let unavailable_streak = consecutive_unavailable_count_sql("r.task_id");
         let stalled = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT r.task_id, r.attempts,
                         origin.pr_url IS NULL AND origin.status IN ('done', 'archived'),
                         r.event_id IS NULL
                           AND CAST(t.created_at AS INTEGER)
-                              <= CAST(strftime('%s', 'now') AS INTEGER) - ?3
+                              <= CAST(strftime('%s', 'now') AS INTEGER) - ?3,
+                        CASE WHEN e.disposition = 'passthrough_unavailable'
+                             THEN {unavailable_streak} ELSE 0 END
                  FROM deferred_scope_reviews r
                  JOIN tasks t ON t.id = r.task_id
                  JOIN tasks origin ON origin.id = r.origin_id
@@ -335,13 +392,16 @@ impl WorkDb {
                      OR (r.event_id IS NULL
                          AND CAST(t.created_at AS INTEGER)
                              <= CAST(strftime('%s', 'now') AS INTEGER) - ?3)
+                     OR (e.disposition = 'passthrough_unavailable'
+                         AND {unavailable_streak} >= ?4)
                    )"
             ))?;
             stmt.query_map(
                 params![
                     MAX_REVIEW_ATTEMPTS,
                     DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND,
-                    HELD_WITHOUT_REVIEW_SECS
+                    HELD_WITHOUT_REVIEW_SECS,
+                    MAX_UNAVAILABLE_PASSTHROUGHS
                 ],
                 |r| {
                     Ok((
@@ -349,12 +409,14 @@ impl WorkDb {
                         r.get::<_, i64>(1)?,
                         r.get::<_, bool>(2)?,
                         r.get::<_, bool>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (task_id, attempts, origin_finished_without_pr, held_without_review_event) in stalled {
+        let retry_hours = STALLED_REVIEW_RETRY_SECS / 3600;
+        for (task_id, attempts, origin_finished_without_pr, held_without_review_event, unavailable_streak) in stalled {
             let (title, body) = if origin_finished_without_pr {
                 (
                     "Deferred-scope origin has no pull request".to_owned(),
@@ -372,13 +434,23 @@ impl WorkDb {
                          a pull request, or you decide what to do with it."
                     ),
                 )
+            } else if unavailable_streak >= MAX_UNAVAILABLE_PASSTHROUGHS {
+                (
+                    "Deferred-scope originating pull request is unreadable".to_owned(),
+                    format!(
+                        "The originating pull request could not be read {unavailable_streak} times in a row. It may \
+                         have been deleted or renamed, the URL may be invalid, or the coordinator may be failing on \
+                         this item. Automatic retries have stopped. The coordinator will try again after \
+                         {retry_hours} hours. Archive the item if it should not run."
+                    ),
+                )
             } else {
                 (
                     "Deferred-scope review keeps failing".to_owned(),
                     format!(
                         "The coordinator review of this held follow-up failed {attempts} times in a row after it was \
-                         evaluated. Automatic retries have stopped. Resolve this attention to retry the review, or \
-                         archive the item if it should not run."
+                         evaluated. Automatic retries have stopped. The coordinator will try again after \
+                         {retry_hours} hours. Archive the item if it should not run."
                     ),
                 )
             };
