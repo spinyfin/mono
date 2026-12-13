@@ -517,7 +517,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             duration_query.until_epoch_s,
             run_predicate.is_some(),
             Some(key),
-            spec.map(|spec| spec.focus.primary_stage),
+            focus.map(|s| s.primary_stage),
             &family_roots,
         ) {
             Ok(pair) => pair,
@@ -578,7 +578,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                 &guardrail_events,
                 boss_engine_runtime::cost_report::duration_outcomes::ExperimentExecutionCohort {
                     experiment: key,
-                    focus: spec.map(|spec| spec.focus),
+                    focus,
                     family_enrolments: &family_enrolments,
                     off_stage_executions,
                 },
