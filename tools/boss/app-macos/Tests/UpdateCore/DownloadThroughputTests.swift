@@ -130,12 +130,13 @@ final class DownloadThroughputTests: XCTestCase {
         defer { server.stop() }
         let log = UpdateLog(directory: directory.appendingPathComponent("log"))
         let downloader = AssetDownloader.resumable(
-            partialDirectory: directory, policy: .init(maxTotalRetries: 0),
+            partialDirectory: directory, policy: .init(maxTotalRetries: 0, maxSlowConnectionRecoveries: 1),
             stallTimeout: 1, log: log, sleep: { _ in })
         let result = try await downloader.download(
             .init(url: server.url(), version: "1.0.28", expectedSize: payload.count), { _ in })
         XCTAssertEqual(try Data(contentsOf: result.fileURL), payload)
-        XCTAssertEqual(server.requests.count, 2, "only one slow recovery, independent of the network retry budget")
+        XCTAssertEqual(server.requests.count, 2,
+                       "once the recovery budget is spent a slow link finishes, independent of the network retry budget")
         XCTAssertGreaterThan(try XCTUnwrap(server.requests.last?.rangeStart), 0)
         XCTAssertEqual(result.wasResumed, !ignoringRange)
         let diagnostic = try XCTUnwrap(log.allRecords().first { $0.event == "slow-connection" })

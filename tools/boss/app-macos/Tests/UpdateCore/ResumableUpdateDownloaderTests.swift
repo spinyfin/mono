@@ -150,6 +150,52 @@ final class ResumableUpdateDownloaderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: partial.file), saved)
     }
 
+    func testCancelDiscardsThePartialAndAFreshAttemptStartsCleanAndStages() async throws {
+        let payload = ResumableDownloadTests.makePayload(400_000, seed: 26)
+        // The first connection is slow enough to cancel mid-body; later ones are fast.
+        let server = try RangeTestServer { request, index in
+            let start = request.rangeStart ?? 0
+            var headers = ["ETag": "\"v1\""]
+            if start > 0 { headers["Content-Range"] = "bytes \(start)-\(payload.count - 1)/\(payload.count)" }
+            return .init(status: start > 0 ? 206 : 200, headers: headers, body: Data(payload.dropFirst(start)),
+                         chunkDelayMicroseconds: index == 0 ? 50_000 : 300)
+        }
+        defer { server.stop() }
+        let extracted = ExtractLog()
+        let downloader = makeDownloader(payload: payload, extracted: extracted)
+        let update = AvailableUpdate(
+            tagName: "boss-v1.0.28", version: VersionTuple.parse("1.0.28")!, assetURL: server.url(),
+            assetSize: payload.count, releaseNotes: "")
+        let receiving = expectation(description: "bytes are arriving")
+        receiving.assertForOverFulfill = false
+
+        let inFlight = Task {
+            await downloader.download(update) { progress in
+                if (progress.fraction ?? 0) > 0 { receiving.fulfill() }
+            }
+        }
+        await fulfillment(of: [receiving], timeout: 10)
+        inFlight.cancel()
+        let cancelled = await inFlight.value
+
+        guard case .failed = cancelled else { return XCTFail("a cancelled download must not stage, got \(cancelled)") }
+        XCTAssertEqual(partialFiles(), ["1.0.28.json", "1.0.28.part"], "cancelling the transfer alone leaves its bytes")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: updatesDir.appendingPathComponent("staging/1.0.28").path))
+
+        await downloader.discardIncompleteDownload(version: update.version)
+
+        XCTAssertEqual(partialFiles(), [], "the cancelled partial is gone")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: updatesDir.appendingPathComponent("staging/1.0.28").path))
+
+        let fresh = await downloader.download(update)
+
+        guard case .ready = fresh else { return XCTFail("expected .ready after a cancel, got \(fresh)") }
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertNil(server.requests.last?.range, "the fresh attempt does not resume anything from the cancelled one")
+        XCTAssertEqual(extracted.zips, [payload])
+        XCTAssertEqual(try Data(contentsOf: updatesDir.appendingPathComponent("1.0.28/Boss-1.0.28.zip")), payload)
+    }
+
     func testFileThatKeepsFailingVerificationIsNeverStaged() async throws {
         let payload = ResumableDownloadTests.makePayload(150_000, seed: 23)
         let host = try FakeReleaseHost(payload: payload, drops: [60_000])

@@ -63,16 +63,21 @@ struct UpdateSettingsView: View {
 
     // MARK: - Download status
 
-    /// The download progress bar, shown only while a download is in flight.
+    /// The download progress bar and its Cancel button, shown only while a download
+    /// is in flight.
     /// Determinate when the server reported a content length, indeterminate
     /// otherwise. `EmptyView` for every other state.
     @ViewBuilder
     private var downloadProgressBar: some View {
         if case .downloading(_, let progress) = model.downloadState {
-            if let fraction = progress.fraction {
-                ProgressView(value: fraction)
-            } else {
-                ProgressView()
+            HStack(spacing: 8) {
+                if let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                } else {
+                    ProgressView()
+                }
+                Button("Cancel") { model.cancelDownload() }
+                    .help("Stop the download and discard the partial download")
             }
         }
     }

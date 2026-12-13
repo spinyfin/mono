@@ -692,6 +692,102 @@ final class UpdateModelTests: XCTestCase {
         let v2Staged = await recorder.v2Staged
         XCTAssertTrue(v2Staged)
     }
+
+    func testCancelDownloadStopsItReturnsToAvailableAndDiscardsAfterItUnwinds() async throws {
+        let events = EventLog()
+        let entered = ProgressGate()
+        let stager = UpdateStager(discard: { version in
+            await events.append("discard \(version)")
+        }) { update, onProgress in
+            await events.append("stage")
+            onProgress(.determinate(0))
+            await entered.release()
+            // Stand in for a stalled transfer: no progress until cancelled.
+            while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+            await events.append("stage saw cancel")
+            return .failed(reason: "cancelled")
+        }
+        let model = makeModel(result: .availableMock, stager: stager)
+        await model.checkNow()
+        model.downloadAvailableUpdate()
+        await entered.waitForRelease()
+
+        model.cancelDownload()
+
+        XCTAssertEqual(model.downloadState, .idle, "Cancel returns to the plain update-available state at once")
+        guard case .available(let update) = model.lastCheckResult else {
+            return XCTFail("the available update must survive a cancel, got \(String(describing: model.lastCheckResult))")
+        }
+        XCTAssertEqual(update.version, Self.mockVersion)
+        await model.awaitStagingForTesting()
+        let recorded = await events.values
+        XCTAssertEqual(recorded, ["stage", "stage saw cancel", "discard 1.0.99"],
+                       "the partial is discarded only after the cancelled download stopped writing")
+        XCTAssertEqual(model.downloadState, .idle, "the cancelled download never reports a result")
+    }
+
+    func testFreshDownloadAfterCancelWaitsForCleanupThenStages() async throws {
+        let events = EventLog()
+        let entered = ProgressGate()
+        let calls = FetchCounter()
+        let stager = UpdateStager(discard: { version in
+            // Slow cleanup: the next download must still wait for it.
+            try? await Task.sleep(for: .milliseconds(50))
+            await events.append("discard \(version)")
+        }) { update, _ in
+            await calls.increment()
+            if await calls.value == 1 {
+                await events.append("first stage")
+                await entered.release()
+                while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+                return .failed(reason: "cancelled")
+            }
+            await events.append("second stage")
+            return .staged(update.version)
+        }
+        let model = makeModel(result: .availableMock, stager: stager)
+        await model.checkNow()
+        model.downloadAvailableUpdate()
+        await entered.waitForRelease()
+
+        model.cancelDownload()
+        model.downloadAvailableUpdate()
+
+        if case .downloading(let version, _) = model.downloadState {
+            XCTAssertEqual(version, Self.mockVersion)
+        } else {
+            XCTFail("Download after Cancel starts a new download, got \(model.downloadState)")
+        }
+        await model.awaitStagingForTesting()
+        XCTAssertEqual(model.downloadState, .readyToInstall(version: Self.mockVersion))
+        let recorded = await events.values
+        XCTAssertEqual(recorded, ["first stage", "discard 1.0.99", "second stage"])
+    }
+
+    func testCancelDownloadIsANoOpWhenNothingIsDownloading() async throws {
+        let events = EventLog()
+        let stager = UpdateStager(discard: { version in
+            await events.append("discard \(version)")
+        }) { update, _ in .staged(update.version) }
+        let model = makeModel(result: .availableMock, stager: stager)
+        await model.checkNow()
+        model.downloadAvailableUpdate()
+        await model.awaitStagingForTesting()
+
+        model.cancelDownload()
+        await model.awaitStagingForTesting()
+
+        XCTAssertEqual(model.downloadState, .readyToInstall(version: Self.mockVersion),
+                       "a finished download is not undone by Cancel")
+        let recorded = await events.values
+        XCTAssertEqual(recorded, [])
+    }
+}
+
+/// Ordered record of what a fake stager was asked to do.
+actor EventLog {
+    private(set) var values: [String] = []
+    func append(_ event: String) { values.append(event) }
 }
 
 // MARK: - Helpers

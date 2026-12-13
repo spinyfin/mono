@@ -29,6 +29,12 @@ final class RangeTestServer: @unchecked Sendable {
         var chunkDelayMicroseconds: UInt32 = 300
         /// Send this prefix at full speed before applying the per-chunk delay.
         var unpacedPrefix = 0
+        /// Send only this many body bytes, then go silent with the connection held
+        /// open until the client gives up on it: the stall a wedged CDN connection
+        /// produces.
+        var stallAfter: Int?
+        /// Accept the request and never send a response at all.
+        var stallBeforeResponse = false
     }
 
     /// Called once per request with the request's 0-based index.
@@ -113,6 +119,10 @@ final class RangeTestServer: @unchecked Sendable {
         lock.unlock()
 
         let response = handler(request, index)
+        if response.stallBeforeResponse {
+            holdOpenUntilClientCloses(client)
+            return
+        }
         var head = "HTTP/1.1 \(response.status) \(Self.reason(response.status))\r\n"
         var headers = response.headers
         if headers["Content-Length"] == nil { headers["Content-Length"] = String(response.body.count) }
@@ -120,7 +130,8 @@ final class RangeTestServer: @unchecked Sendable {
         for (name, value) in headers { head += "\(name): \(value)\r\n" }
         head += "\r\n"
         guard send(head.data(using: .utf8)!, to: client) else { return }
-        let sendable = Data(response.dropAfter.map { response.body.prefix($0) } ?? response.body[...])
+        let limit = response.dropAfter ?? response.stallAfter
+        let sendable = Data(limit.map { response.body.prefix($0) } ?? response.body[...])
         // Paced like a real link rather than one burst: URLSession hands the delegate
         // what it has read so far, so a drop only loses the bytes still in flight.
         var offset = 0
@@ -136,7 +147,17 @@ final class RangeTestServer: @unchecked Sendable {
         // hand the delegate everything already on the wire (it can otherwise discard
         // the unread tail of a body when the connection is reset under it).
         if response.dropAfter != nil { usleep(250_000) }
+        if response.stallAfter != nil { holdOpenUntilClientCloses(client) }
         shutdown(client, SHUT_RDWR)
+    }
+
+    /// Block without sending anything until the client closes the connection (or a
+    /// 60 s safety limit passes, so a broken test cannot pin a thread forever).
+    private func holdOpenUntilClientCloses(_ client: Int32) {
+        var limit = timeval(tv_sec: 60, tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+        var scratch = [UInt8](repeating: 0, count: 1024)
+        while recv(client, &scratch, scratch.count, 0) > 0 {}
     }
 
     private func readRequest(from client: Int32) -> Request? {

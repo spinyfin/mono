@@ -36,6 +36,12 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
     case incompleteBody(expected: Int, received: Int)
     /// Bytes kept arriving too slowly for the inactivity timeout to detect a stall.
     case slowConnection(bytesPerSecond: Int)
+    /// One request received no bytes at all for `seconds` (before or after the
+    /// response headers). Retried on a fresh connection.
+    case noDataReceived(seconds: Int)
+    /// Requests kept stalling with no new bytes in between, so the download gave
+    /// up. The bytes received so far stay on disk.
+    case stalled(seconds: Int, attempts: Int, percentComplete: Int)
     /// The server kept contradicting the partial download (different artifact each
     /// time), so continuing it was abandoned.
     case unstableArtifact(String)
@@ -52,6 +58,12 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
             return "the connection ended after \(received) of \(expected) bytes"
         case .slowConnection(let rate):
             return "the connection slowed to \(rate) bytes/s"
+        case .noDataReceived(let seconds):
+            return "no data arrived for \(seconds) seconds"
+        case .stalled(let seconds, let attempts, let percent):
+            return "the download stalled: no data arrived for \(seconds) seconds, \(attempts) "
+                + "\(attempts == 1 ? "time" : "times") in a row. \(percent)% is saved and "
+                + "retrying continues from there"
         case .unstableArtifact(let detail):
             return "the release file kept changing while it downloaded (\(detail))"
         case .retriesExhausted(let retries, let percent, let lastError):
@@ -86,9 +98,16 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
         guard let downloadError = error as? AssetDownloadError else { return false }
         switch downloadError {
         case .httpStatus(let status): return isRetryableStatus(status)
-        case .incompleteBody, .slowConnection: return true
-        case .unstableArtifact, .retriesExhausted, .storage: return false
+        case .incompleteBody, .slowConnection, .noDataReceived: return true
+        case .unstableArtifact, .retriesExhausted, .stalled, .storage: return false
         }
+    }
+
+    /// Whether `error` means a request went silent: our own no-data watchdog, or
+    /// URLSession's request timeout (the backstop behind it).
+    static func isStall(_ error: any Error) -> Bool {
+        if case AssetDownloadError.noDataReceived = error { return true }
+        return (error as? URLError)?.code == .timedOut
     }
 }
 
@@ -105,6 +124,18 @@ struct DownloadRetryPolicy: Sendable, Equatable {
     /// How many times a run may throw the partial away and restart from zero
     /// because the server contradicted it (artifact changed under us).
     var maxRestarts = 2
+    /// Retries after a request stalls (no bytes for the stall timeout) with no new
+    /// bytes since the previous stall. One more stall ends the run with
+    /// `AssetDownloadError.stalled`, so the user gets an error and Retry after
+    /// roughly `(maxStallRetries + 1) × stallTimeout` instead of a frozen bar.
+    var maxStallRetries = 3
+    /// Fresh-connection recoveries from a connection that keeps delivering bytes
+    /// below the minimum rate. GitHub's release CDN occasionally serves one
+    /// connection at 10–45 KB/s while the next one to the same address runs at
+    /// 25–45 MB/s, so a few reconnects almost always find a healthy connection.
+    /// After this many, a slow connection is allowed to finish: a link that is
+    /// slow on every connection is slow, not broken.
+    var maxSlowConnectionRecoveries = 4
     var baseDelay: TimeInterval = 1
     var maxDelay: TimeInterval = 30
     /// Each delay is scaled by a random factor in `1 ± jitterFraction`.
@@ -350,8 +381,9 @@ enum RangeResponseRules {
 struct ResumableTransfer: Sendable {
     let store: PartialDownloadStore
     let policy: DownloadRetryPolicy
-    /// Inactivity timeout and throughput measurement window for one request. A
-    /// silent connection fails; a slow connection gets one fresh-session recovery.
+    /// No-data (stall) timeout and throughput measurement window for one request.
+    /// A request that receives nothing for this long is abandoned and retried; a
+    /// slow one is moved to a fresh connection a bounded number of times.
     let stallTimeout: TimeInterval
     /// Waits between retries. Injectable so tests don't sleep.
     let sleep: @Sendable (TimeInterval) async throws -> Void
@@ -366,6 +398,7 @@ struct ResumableTransfer: Sendable {
         let initial = try store.prepare(for: request)
         var resumed = initial.offset > 0
         var consecutiveFailures = 0
+        var consecutiveStalls = 0
         var totalRetries = 0
         var restarts = 0
         var slowRecoveries = 0
@@ -385,7 +418,9 @@ struct ResumableTransfer: Sendable {
                 url: request.url, partFile: current.file,
                 offset: partial, expectedSize: request.expectedSize,
                 etag: current.etag, lastModified: current.lastModified, stallTimeout: stallTimeout,
-                minimumBytesPerSecond: slowRecoveries == 0 ? minimumBytesPerSecond : nil, log: log,
+                minimumBytesPerSecond: slowRecoveries < policy.maxSlowConnectionRecoveries
+                    ? minimumBytesPerSecond : nil,
+                log: log,
                 onValidators: { etag, lastModified in
                     store.recordValidators(etag: etag, lastModified: lastModified, for: request)
                 },
@@ -437,26 +472,49 @@ struct ResumableTransfer: Sendable {
                 throw failure
             }
 
-            // A fresh connection that is also slow must be allowed to finish,
-            // including when a server ignores Range and starts the file over.
-            // This recovery does not spend the budget for network failures.
+            // A slow connection is replaced by a fresh one a bounded number of times
+            // (see `maxSlowConnectionRecoveries`); after that the throughput check is
+            // off so a link that is slow everywhere can still finish, including when
+            // a server ignores Range and starts the file over. The no-data stall
+            // check stays on for every request. Recoveries do not spend the budget
+            // for network failures.
             if case AssetDownloadError.slowConnection = failure {
                 slowRecoveries += 1
+                consecutiveStalls = 0
                 onProgress(.retrying(fraction: Self.fraction(store.current(for: request).offset,
                                                            of: request.expectedSize),
-                                     attempt: 1, maxAttempts: 1))
+                                     attempt: slowRecoveries, maxAttempts: policy.maxSlowConnectionRecoveries))
                 try await sleep(policy.delay(forRetry: 1))
                 continue
+            }
+            let saved = store.current(for: request).offset
+            let percentSaved = request.expectedSize > 0 ? saved * 100 / request.expectedSize : 0
+            // A stall that delivered nothing since the previous one counts towards
+            // giving up; a request that made progress before going silent does not.
+            if AssetDownloadError.isStall(failure) {
+                consecutiveStalls = report.bytesReceived > 0 ? 1 : consecutiveStalls + 1
+                log?.record(stage: "download", event: "stall", level: "warning", attempt: nil,
+                            detail: ["error": failure.localizedDescription,
+                                     "stallSeconds": String(Int(stallTimeout)),
+                                     "bytesThisRequest": String(report.bytesReceived),
+                                     "bytesOnDisk": String(saved),
+                                     "consecutiveStalls": String(consecutiveStalls)])
+                guard consecutiveStalls <= policy.maxStallRetries else {
+                    throw AssetDownloadError.stalled(
+                        seconds: Int(stallTimeout.rounded()), attempts: consecutiveStalls,
+                        percentComplete: percentSaved)
+                }
+            } else {
+                consecutiveStalls = 0
             }
             if report.bytesReceived > 0 { consecutiveFailures = 0 }
             consecutiveFailures += 1
             totalRetries += 1
-            let saved = store.current(for: request).offset
             let fraction = Self.fraction(saved, of: request.expectedSize)
             guard consecutiveFailures <= policy.maxConsecutiveFailures, totalRetries <= policy.maxTotalRetries else {
                 throw AssetDownloadError.retriesExhausted(
                     retries: totalRetries - 1,
-                    percentComplete: request.expectedSize > 0 ? saved * 100 / request.expectedSize : 0,
+                    percentComplete: percentSaved,
                     lastError: failure.localizedDescription)
             }
             onProgress(.retrying(fraction: fraction, attempt: consecutiveFailures,

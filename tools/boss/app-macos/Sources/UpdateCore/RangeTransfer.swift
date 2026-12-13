@@ -59,7 +59,9 @@ enum RangeTransfer {
             minimumBytesPerSecond: minimumBytesPerSecond, log: log,
             onValidators: onValidators, onBytes: onBytes)
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = stallTimeout
+        // The delegate's own no-data watchdog fires at `stallTimeout` and reports the
+        // stall by name; URLSession's idle timeout is only a backstop behind it.
+        configuration.timeoutIntervalForRequest = stallTimeout * 2
         configuration.waitsForConnectivity = false
         // Each attempt owns its session; cancelling a degraded connection must not
         // return it to a shared pool for the Range retry to reuse.
@@ -99,6 +101,12 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
     private var continuation: CheckedContinuation<RangeAttemptReport, Never>?
     private var session: URLSession?
     private var watchdog: DispatchSourceTimer?
+    /// When this request last made progress: started, got its response, or
+    /// received bytes. Monotonic (`systemUptime`).
+    private var lastActivity: TimeInterval = 0
+    /// Throughput is measured only once the response is in, so connection setup
+    /// and redirects never count as a slow body.
+    private var responseStarted = false
     private var windowStarted: TimeInterval = 0
     private var windowBytes = 0
 
@@ -128,7 +136,9 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         lock.lock()
         self.continuation = continuation
         self.session = session
+        lastActivity = ProcessInfo.processInfo.systemUptime
         lock.unlock()
+        startWatchdog(task: task)
         task.resume()
     }
 
@@ -174,7 +184,7 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
             completionHandler(.cancel)
             return
         }
-        startWatchdog(task: dataTask)
+        beginThroughputWindow()
         completionHandler(.allow)
     }
 
@@ -188,6 +198,7 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
             let writeStart = ProcessInfo.processInfo.systemUptime
             try handle.write(contentsOf: data)
             writeSeconds += ProcessInfo.processInfo.systemUptime - writeStart
+            lastActivity = ProcessInfo.processInfo.systemUptime
             received += data.count
             let total = base + received
             lock.unlock()
@@ -250,43 +261,66 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
 
     // MARK: Helpers
 
-    /// URLSession's request timeout resets whenever bytes arrive. A connection
-    /// trickling below 64 KiB/s therefore needs a separate, monotonic measurement
-    /// window (30 seconds in production) to trigger a Range retry on a new session.
+    /// One timer per request watches two things:
+    ///
+    /// - **Stall:** no bytes (and no response) for `stallTimeout`, from the moment
+    ///   the request starts. Healthy transfers of the release asset deliver a chunk
+    ///   every few milliseconds (worst gap measured: 0.31 s), and even a degraded
+    ///   CDN connection trickling at 10–45 KB/s never went more than about 7 s
+    ///   without a byte, so 30 s of silence in production is never a slow-but-alive
+    ///   download.
+    /// - **Slow body:** URLSession's idle timeout resets whenever bytes arrive, so a
+    ///   connection trickling below `minimumBytesPerSecond` needs a monotonic
+    ///   measurement window (`stallTimeout` long) to trigger a Range retry on a new
+    ///   session. Skipped when `minimumBytesPerSecond` is `nil`.
     private func startWatchdog(task: URLSessionDataTask) {
-        guard minimumBytesPerSecond != nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + stallTimeout, repeating: stallTimeout)
+        let tick = min(max(stallTimeout / 4, 0.05), 1)
+        timer.schedule(deadline: .now() + tick, repeating: tick)
         timer.setEventHandler { [weak self, weak task] in
             guard let self, let task else { return }
-            self.checkThroughput(task: task)
+            self.checkWatchdog(task: task)
         }
         lock.lock()
-        windowStarted = ProcessInfo.processInfo.systemUptime
-        windowBytes = received
         watchdog = timer
         timer.resume()
         lock.unlock()
     }
 
-    private func checkThroughput(task: URLSessionDataTask) {
+    private func beginThroughputWindow() {
         lock.lock()
-        guard continuation != nil, decidedEnd == nil else { lock.unlock(); return }
         let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = now - windowStarted
-        let rate = Double(received - windowBytes) / max(elapsed, 0.001)
-        let complete = expectedSize > 0 && base + received >= expectedSize
-        let stalled = rate < (minimumBytesPerSecond ?? 0) && !complete
-        if stalled {
-            // Preserve this cause: URLSession reports .cancelled after we cancel,
-            // but the retry loop must distinguish recovery from user cancellation.
-            slowRate = Int(rate)
-            decidedEnd = .failed(AssetDownloadError.slowConnection(bytesPerSecond: Int(rate)))
-        }
+        lastActivity = now
+        responseStarted = true
         windowStarted = now
         windowBytes = received
         lock.unlock()
-        if stalled { task.cancel() }
+    }
+
+    private func checkWatchdog(task: URLSessionDataTask) {
+        lock.lock()
+        guard continuation != nil, decidedEnd == nil else { lock.unlock(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var abandon = false
+        if now - lastActivity >= stallTimeout {
+            // Record the cause before cancelling: URLSession reports .cancelled, but
+            // the retry loop must tell a stall from user cancellation.
+            decidedEnd = .failed(AssetDownloadError.noDataReceived(seconds: Int(stallTimeout.rounded())))
+            abandon = true
+        } else if let minimum = minimumBytesPerSecond, responseStarted, now - windowStarted >= stallTimeout {
+            let elapsed = now - windowStarted
+            let rate = Double(received - windowBytes) / max(elapsed, 0.001)
+            let complete = expectedSize > 0 && base + received >= expectedSize
+            if rate < minimum && !complete {
+                slowRate = Int(rate)
+                decidedEnd = .failed(AssetDownloadError.slowConnection(bytesPerSecond: Int(rate)))
+                abandon = true
+            }
+            windowStarted = now
+            windowBytes = received
+        }
+        lock.unlock()
+        if abandon { task.cancel() }
     }
 
     private func decide(_ end: RangeAttemptReport.End) {

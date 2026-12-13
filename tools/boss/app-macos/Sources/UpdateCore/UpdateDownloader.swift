@@ -153,6 +153,12 @@ struct AssetDownloader: Sendable {
     /// artifact. A network failure retries with backoff, resuming (HTTP `Range`) from
     /// the bytes already received; the partial stays on disk when retries run out or
     /// the app quits, so the next attempt continues instead of restarting.
+    ///
+    /// `stallTimeout` (30 s) is how long a request may go without a single byte
+    /// before it is abandoned and retried. Measured against the live release asset
+    /// (130 MB): healthy URLSession transfers saw the first byte 0.21–0.48 s after
+    /// the request and never more than 0.31 s between chunks; a degraded connection
+    /// trickling at 10–45 KB/s still never went more than 7 s without a byte.
     static func resumable(
         partialDirectory: URL,
         policy: DownloadRetryPolicy = .standard,
@@ -591,7 +597,11 @@ actor UpdateDownloader {
         log?.record(stage: "stage", event: "quarantine-stripped", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["bundle": bundleURL.path])
 
-        // Mark ready, then atomically promote.
+        // Mark ready, then atomically promote. A download the user cancelled while
+        // verification was running is never promoted.
+        guard !Task.isCancelled else {
+            return fail(workDir, &manifest, "cancelled")
+        }
         manifest.state = .ready
         manifest.verifiedAt = ISO8601DateFormatter().string(from: Date())
         manifest.failureReason = nil
@@ -626,6 +636,24 @@ actor UpdateDownloader {
             manifestURL: finalDir.appendingPathComponent("manifest.json"),
             attemptID: attemptID
         ))
+    }
+
+    // MARK: Cancel
+
+    /// Delete everything an abandoned download of `version` left behind: the
+    /// resumable partial (`partial/<version>.part` and its metadata) and the
+    /// `staging/<version>/` work directory. The next attempt then starts from a
+    /// clean, unranged request. Call only after the cancelled download has fully
+    /// returned, so nothing is still writing to these files. A verified
+    /// `Updates/<version>/` bundle is left alone.
+    func discardIncompleteDownload(version: VersionTuple) {
+        let versionStr = version.description
+        partialStore.discard(version: versionStr)
+        try? FileManager.default.removeItem(
+            at: stagingDirectory.appendingPathComponent(versionStr, isDirectory: true))
+        downloaderLog.info("update download: discarded incomplete download of \(versionStr, privacy: .public)")
+        log?.record(stage: "download", event: "discarded", attempt: nil, from: currentVersion, to: version,
+                    detail: ["reason": "cancelled"])
     }
 
     // MARK: Cleanup
