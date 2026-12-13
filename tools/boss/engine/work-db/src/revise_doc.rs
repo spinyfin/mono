@@ -902,6 +902,33 @@ mod tests {
         assert_eq!(reloaded.revise_task_id.as_deref(), Some(task_id.as_str()));
     }
 
+    fn submit_revision_plan(db: &WorkDb, design: &str, execution: &str, revision: &str, pr_url: &str) {
+        let payload = serde_json::json!({
+            "design_task_id": design,
+            "submitted_execution_id": execution,
+            "pr_url": pr_url,
+            "plan": {
+                "entries": [{"title": "Implement document changes", "kind": "project_task",
+                    "deliverables": ["Ship the designed behavior"], "likely_changed_files": ["src/lib.rs"],
+                    "estimated_changed_files": 1, "estimated_changed_lines": 100, "effort": "small",
+                    "reasoning": "One bounded implementation", "description": "Implement the revised design"}],
+                "edges": [], "merge_order_hints": [], "confidence": "high", "notes": "One bounded change"
+            }
+        });
+        let proposal = db
+            .submit_worker_proposal(crate::SubmitWorkerProposalInput {
+                execution_id: execution,
+                work_item_id: revision,
+                kind: boss_protocol::ProposalKind::ProjectPlan,
+                payload_json: &payload.to_string(),
+                idempotency_key: "revision-plan",
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(proposal.state, boss_protocol::ProposalState::Applied, "{proposal:?}");
+    }
+
     #[test]
     fn resolves_comment_when_revision_lands_before_chain_root_merges() {
         let db = mem_db();
@@ -941,6 +968,7 @@ mod tests {
             .unwrap();
         db.start_execution_run(&exec.id, "agent", "repo", "lease", "ws", "/tmp/ws")
             .unwrap();
+        submit_revision_plan(&db, &design.id, &exec.id, &task_id, &pr_url);
         db.record_worker_pr_completion(&exec.id, &pr_url, None, None, WorkerPrCompletionTarget::InReview, None)
             .unwrap()
             .unwrap();
@@ -999,6 +1027,7 @@ mod tests {
             .unwrap();
         db.start_execution_run(&exec.id, "agent", "repo", "lease", "ws", "/tmp/ws")
             .unwrap();
+        submit_revision_plan(&db, &design.id, &exec.id, &task_id, &pr_url);
         db.record_worker_pr_completion(&exec.id, &pr_url, None, None, WorkerPrCompletionTarget::InReview, None)
             .unwrap()
             .unwrap();
