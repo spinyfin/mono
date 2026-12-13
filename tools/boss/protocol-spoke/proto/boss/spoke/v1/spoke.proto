@@ -417,6 +417,7 @@ message WorkerEvent {
   string session_id = 1;
   // Subagent events are progress evidence, never parent turn boundaries.
   bool from_subagent = 2;
+  optional string tool_call_id = 3;
   oneof event {
     SessionStart session_start = 10;
     string user_prompt = 11;

@@ -41,10 +41,12 @@ pub struct Origin {
 }
 
 /// A hook event of one run, in the worker's emission order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct EventObservation {
     pub origin: Origin,
     pub event: WorkerEvent,
+    pub tool_call_id: Option<String>,
     /// The event fired inside a subagent, not in the run's main session.
     pub from_subagent: bool,
     /// The transcript watermark a turn-ending event was recorded with: the
@@ -251,13 +253,15 @@ pub fn reduce(host_id: &str, journal_id: &str, row: &SpokeIngressRow) -> Reducti
                 _ => None,
             };
             match worker_event::from_wire(wire) {
-                Ok(decoded) => Reduction::Observations(vec![Observation::Event(EventObservation {
-                    origin: origin(run),
-                    event: decoded.event,
-                    from_subagent: decoded.from_subagent,
-                    mark,
-                    transcript: None,
-                })]),
+                Ok(decoded) => Reduction::Observations(vec![Observation::Event(
+                    EventObservation::builder()
+                        .origin(origin(run))
+                        .event(decoded.event)
+                        .from_subagent(decoded.from_subagent)
+                        .maybe_tool_call_id(decoded.tool_call_id)
+                        .maybe_mark(mark)
+                        .build(),
+                )]),
                 Err(error) => Reduction::Quarantine(format!("worker event is unreadable: {error}")),
             }
         }

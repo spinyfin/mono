@@ -15,6 +15,18 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Read tool identity from the supported native hook and stdout dialects.
+pub fn hook_tool_call_id(raw: &serde_json::Value) -> Option<String> {
+    ["tool_use_id", "toolUseId", "toolCallId"]
+        .iter()
+        .find_map(|key| raw.get(key).and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/toolCall/id").and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/payload/toolCallId").and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/item/id").and_then(serde_json::Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerEvent {
@@ -145,13 +157,23 @@ pub fn normalize_hook_event(raw: &serde_json::Value) -> Result<WorkerEvent, Norm
         "PreToolUse" => WorkerEvent::PreToolUse {
             session_id,
             tool_name: string_or_empty(obj.get("tool_name")),
-            tool_input: obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null),
+            tool_input: scoped_tool_input(obj),
         },
-        "PostToolUse" => WorkerEvent::PostToolUse {
+        "PostToolBatch" => WorkerEvent::PostToolUse {
+            session_id,
+            tool_name: String::new(),
+            tool_input: scoped_tool_input(obj),
+            tool_response: serde_json::json!({"terminal_hook": "PostToolBatch"}),
+        },
+        "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => WorkerEvent::PostToolUse {
             session_id,
             tool_name: string_or_empty(obj.get("tool_name")),
-            tool_input: obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null),
-            tool_response: obj.get("tool_response").cloned().unwrap_or(serde_json::Value::Null),
+            tool_input: scoped_tool_input(obj),
+            tool_response: if event_name == "PostToolUse" {
+                obj.get("tool_response").cloned().unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::json!({"is_error": true, "error": obj.get("error"), "terminal_hook": event_name})
+            },
         },
         "Stop" => WorkerEvent::Stop {
             session_id,
@@ -168,6 +190,19 @@ pub fn normalize_hook_event(raw: &serde_json::Value) -> Result<WorkerEvent, Norm
         },
         other => return Err(NormalizeError::UnknownEvent(other.to_owned())),
     })
+}
+
+// Retain native agent identity for batch reconciliation without changing the
+// public tool event shape. The reserved key is used only for hook correlation.
+fn scoped_tool_input(obj: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut input = obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null);
+    if let Some(agent) = obj.get("agent_id").and_then(serde_json::Value::as_str) {
+        if !input.is_object() {
+            input = serde_json::json!({});
+        }
+        input["_boss_hook_agent_id"] = agent.into();
+    }
+    input
 }
 
 /// Pulls the session-identity string out of a raw hook payload.
@@ -360,6 +395,33 @@ mod tests {
         assert_eq!(tool_name, "Read");
         assert_eq!(tool_input["file_path"], "/tmp/x");
         assert_eq!(tool_response["content"], "hello");
+    }
+
+    #[test]
+    fn failed_and_denied_hooks_close_as_error_posts() {
+        for name in ["PostToolUseFailure", "PermissionDenied"] {
+            let raw = json!({
+                "session_id": "sess-1",
+                "hook_event_name": name,
+                "tool_name": "Bash",
+                "tool_input": { "command": "false" },
+                "error": "denied",
+            });
+            let WorkerEvent::PostToolUse {
+                session_id,
+                tool_name,
+                tool_input,
+                tool_response,
+            } = normalize_hook_event(&raw).unwrap()
+            else {
+                panic!("expected PostToolUse from {name}");
+            };
+            assert_eq!(session_id, "sess-1");
+            assert_eq!(tool_name, "Bash");
+            assert_eq!(tool_input["command"], "false");
+            assert_eq!(tool_response["is_error"], true);
+            assert_eq!(tool_response["terminal_hook"], name);
+        }
     }
 
     #[test]

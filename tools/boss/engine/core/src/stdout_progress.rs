@@ -318,12 +318,13 @@ where
             // ingress can attribute an anonymous connection to a process.
             // Here the caller owns the process being read, so `run_id` is
             // known outright and there is nothing to attribute.
-            let incoming = IncomingHookEvent::resolve(
+            let incoming = IncomingHookEvent::resolve_call(
                 driver.as_ref(),
                 envelope.event,
                 Some(run_id.to_owned()),
                 envelope.transcript_path,
                 None,
+                envelope.tool_call_id,
             );
             // Snapshotted here, not in `consume`: by the time the dispatch
             // completes the reader may already be several lines further on,

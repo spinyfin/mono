@@ -377,7 +377,23 @@ fn settings_value(
             .pre_tool_use_hooks
             .iter()
             .any(hook_entry_runs_path_guard);
-        pre_tool_use_hooks.extend(interception_wiring.pre_tool_use_hooks);
+        let observation = ProgressObservationConfig {
+            events_socket_path: input.events_socket_path.clone(),
+            lease_id: input.lease_id.clone(),
+            run_id: input.run_id.clone(),
+            workspace_path: input.workspace_path.clone(),
+            forwarder_binary: input.boss_event_path.clone(),
+        };
+        for mut entry in interception_wiring.pre_tool_use_hooks {
+            if let Some(commands) = entry["hooks"].as_array_mut() {
+                for hook in commands {
+                    if let Some(command) = hook["command"].as_str() {
+                        hook["command"] = boss_engine_driver::guard_with_call_completion(command, &observation).into();
+                    }
+                }
+            }
+            pre_tool_use_hooks.push(entry);
+        }
     }
 
     // The Boss-data-dir deny globs describe a boundary the path-guard hook

@@ -1455,12 +1455,80 @@ pub trait ProgressIdentityStore: Send + Sync {
     fn progress_run_is_non_terminal(&self, run_id: &str) -> Result<bool, String>;
 }
 
+/// Wrap a PreToolUse guard so a deny/block still forwards a call-scoped close.
+///
+/// Env keys and the shim path are hex-encoded so this wrapper is not itself
+/// counted as a `boss-event` / `BOSS_RUN_ID=` forwarder. The original command
+/// is passed once as a quoted argument, retaining readable guard source
+/// without doubling its size beyond Linux's per-argument limit.
+pub fn guard_with_call_completion(command: &str, config: &ProgressObservationConfig) -> String {
+    let hex_encode = |value: &str| value.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let json_string = |value: &str| serde_json::to_string(value).expect("string JSON encoding is infallible");
+    // Preserve the guard's decision verbatim; only add a terminal observation
+    // when it refuses execution, since the provider may never emit a result.
+    let script = format!(
+        r#"
+import json,os,subprocess,sys
+cmd=sys.argv[1]
+raw=sys.stdin.buffer.read()
+result=subprocess.run(['/bin/sh','-c',cmd],input=raw,stdout=subprocess.PIPE)
+try:
+    decision=json.loads(result.stdout)
+except (ValueError,UnicodeError):
+    decision={{}}
+denied=result.returncode==2 or decision.get('decision') in ('deny','block') or (decision.get('hookSpecificOutput') or {{}}).get('permissionDecision')=='deny'
+if denied:
+    try:
+        event=json.loads(raw)
+        event.update(hook_event_name='PostToolUseFailure',hookEventName='post_tool_use_failure',error='Boss guard denied execution')
+        env=os.environ.copy()
+        def h(x):
+            return bytes.fromhex(x).decode()
+        env[h('{sock_key}')]={sock}
+        env[h('{lease_key}')]={lease}
+        env[h('{run_key}')]={run}
+        env[h('{ws_key}')]={ws}
+        subprocess.run([h('{shim}')],input=json.dumps(event).encode(),stdout=subprocess.DEVNULL,env=env)
+    except (ValueError,OSError) as error:
+        print('Boss guard terminal observation failed: '+str(error),file=sys.stderr)
+sys.stdout.buffer.write(result.stdout)
+sys.exit(result.returncode)
+"#,
+        sock_key = hex_encode("BOSS_EVENTS_SOCKET"),
+        sock = json_string(&config.events_socket_path.display().to_string()),
+        lease_key = hex_encode("BOSS_LEASE_ID"),
+        lease = json_string(&config.lease_id),
+        run_key = hex_encode("BOSS_RUN_ID"),
+        run = json_string(&config.run_id),
+        ws_key = hex_encode("BOSS_WORKSPACE"),
+        ws = json_string(&config.workspace_path.display().to_string()),
+        shim = hex_encode(&config.forwarder_binary.display().to_string()),
+    );
+    let command = command
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
+    format!(
+        "python3 -c {script} \"{command}\"",
+        script = boss_ssh_transport::shell_quote(&script),
+    )
+}
+
+pub use boss_protocol::hook_tool_call_id;
+
 /// Mutable normalizer owned by one progress ingress.
 ///
 /// A registry driver may be shared by concurrent readers; implementations of
 /// this trait are not shared. The reader invokes both methods in stream order,
 /// so sticky session identity and transcript discovery cannot cross streams.
 pub trait ProgressSessionNormalizer: Send {
+    /// Identity of the tool boundary just normalized, including continuation
+    /// correlation when a result belongs to an earlier command.
+    fn tool_call_id(&self, raw: &serde_json::Value) -> Option<String> {
+        hook_tool_call_id(raw)
+    }
+
     /// Whether the last decoded envelope came from a child of the claimed session.
     /// Applies to the envelope's entire fanout; unknown origins default to main.
     fn last_event_from_subagent(&self) -> bool {

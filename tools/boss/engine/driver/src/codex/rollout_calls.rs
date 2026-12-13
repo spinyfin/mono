@@ -368,6 +368,7 @@ pub(super) struct RolloutCallSnapshot {
 /// Per-reader correlation state. One tracker belongs to one rollout reader;
 /// concurrent Codex runs never share one.
 pub(super) struct RolloutCallTracker {
+    pub(super) last_call_id: Option<String>,
     /// Calls announced but not yet resolved. A yielded cell's originating
     /// call stays here — that is what keeps a still-running command visible
     /// to abandoned-command detection.
@@ -411,6 +412,7 @@ impl RolloutCallTracker {
     /// transcript-rendering correlator, which is never drained per turn.
     pub(super) fn with_capacity(cap: usize, purpose: &'static str) -> Self {
         Self {
+            last_call_id: None,
             calls: BoundedMap::new(cap, purpose),
             cells: BoundedMap::new(cap, purpose),
             sessions: BoundedMap::new(cap, purpose),
@@ -427,8 +429,14 @@ impl RolloutCallTracker {
         call_id: &str,
         call: RolloutToolCall,
     ) -> Result<CallDisposition, CorrelationError> {
+        self.last_call_id = Some(call_id.to_owned());
         if !is_cell_wait_tool(&call.tool_name) {
             let issues_command = call.issues_command;
+            if !issues_command {
+                self.last_call_id = write_stdin_session_id(&call.tool_input)
+                    .and_then(|session| self.sessions.get(&session).cloned())
+                    .or_else(|| Some(call_id.to_owned()));
+            }
             self.calls.insert(call_id.to_owned(), call);
             return if issues_command {
                 Ok(CallDisposition::Announce)
@@ -452,6 +460,7 @@ impl RolloutCallTracker {
                 call.tool_name
             ))
         })?;
+        self.last_call_id = Some(origin.clone());
         self.waits.insert(call_id.to_owned(), WaitBinding { origin, cell_id });
         Ok(CallDisposition::Continuation)
     }
@@ -497,6 +506,7 @@ impl RolloutCallTracker {
             .flatten()
             .or_else(|| binding.as_ref().map(|binding| binding.origin.clone()))
             .unwrap_or_else(|| call_id.to_owned());
+        self.last_call_id = Some(origin.clone());
         if !self.calls.contains_key(&origin) {
             return Err(CorrelationError::UnmatchedOutput(call_id.to_owned()));
         }
@@ -817,6 +827,15 @@ mod tests {
             issues_command: canonical.issues_command,
             open_poll: None,
         }
+    }
+
+    #[test]
+    fn unresolved_poll_keeps_its_own_identity() {
+        let mut tracker = RolloutCallTracker::default();
+        tracker
+            .observe_call("unbound-poll", write_stdin_call("unbound-poll", 9999))
+            .unwrap();
+        assert_eq!(tracker.last_call_id.as_deref(), Some("unbound-poll"));
     }
 
     fn write_stdin_call(call_id: &str, session_id: u32) -> RolloutToolCall {

@@ -102,7 +102,8 @@ const MAX_DELIVERY_LEDGER: usize = 8192;
 /// [`Self::turn_boundary`] instead of matching [`WorkerEvent::Stop`], so
 /// "what counts as a turn ending" is the driver's answer rather than a
 /// Claude-shaped assumption baked into the dispatchers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub struct IncomingHookEvent {
     /// What the socket connection itself told us, independent of the
     /// payload. See [`HookConnection`].
@@ -110,6 +111,7 @@ pub struct IncomingHookEvent {
     pub run_id: Option<String>,
     pub transcript_path: Option<String>,
     pub event: WorkerEvent,
+    pub tool_call_id: Option<String>,
     driver_resolution: DriverHookResolution,
 }
 
@@ -175,6 +177,18 @@ impl IncomingHookEvent {
         transcript_path: Option<String>,
         peer_pid: Option<libc::pid_t>,
     ) -> Self {
+        Self::resolve_call(driver, event, run_id, transcript_path, peer_pid, None)
+    }
+
+    /// Resolve a call with its provider identity before ingress fan-out.
+    pub fn resolve_call(
+        driver: &dyn AgentDriver,
+        event: WorkerEvent,
+        run_id: Option<String>,
+        transcript_path: Option<String>,
+        peer_pid: Option<libc::pid_t>,
+        tool_call_id: Option<String>,
+    ) -> Self {
         let driver_resolution = DriverHookResolution {
             preceding_events: Vec::new(),
             turn_boundary: driver.turn_boundary(&event),
@@ -187,18 +201,17 @@ impl IncomingHookEvent {
             },
             skip_cached_transcript: false,
         };
-        Self {
-            connection: HookConnection {
+        Self::builder()
+            .connection(HookConnection {
                 peer_pid,
-                ingress_seq: None,
-                from_subagent: false,
-                observed_at_ms: None,
-            },
-            run_id,
-            transcript_path,
-            event,
-            driver_resolution,
-        }
+                ..HookConnection::default()
+            })
+            .maybe_run_id(run_id)
+            .maybe_transcript_path(transcript_path)
+            .event(event)
+            .maybe_tool_call_id(tool_call_id)
+            .driver_resolution(driver_resolution)
+            .build()
     }
 
     /// Expand a normalized hook batch in emission order. Internal notifications
@@ -724,8 +737,19 @@ fn decode_incoming_event(
     {
         return Err(NormalizeError::Malformed("hook batch prefixes must be notifications".into()).into());
     }
-    let mut incoming = IncomingHookEvent::resolve(driver.as_ref(), event, run_id, transcript_path, peer_pid_value)
-        .with_subagent_origin(from_subagent);
+    let tool_call_id = session.as_ref().map_or_else(
+        || crate::driver::hook_tool_call_id(&raw),
+        |session| session.tool_call_id(&raw),
+    );
+    let mut incoming = IncomingHookEvent::resolve_call(
+        driver.as_ref(),
+        event,
+        run_id,
+        transcript_path,
+        peer_pid_value,
+        tool_call_id,
+    )
+    .with_subagent_origin(from_subagent);
     incoming.driver_resolution.preceding_events = events;
     Ok(Some(incoming))
 }
