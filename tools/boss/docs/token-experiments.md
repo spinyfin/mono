@@ -453,7 +453,7 @@ Read runs and tokens with `boss cost rows --experiment <key> --group-by experime
 
 ### `revision_gate_bar` (adopted 2026-12-10, retired)
 
-**Adopted, on for all**, 2026-12-10 (about 23:45 CST), by the repo owner. A pre-merge finding in one of the four always-on categories (regression, duplication, deferred scope, agent-isms) now mints a revision only at medium severity or above. Critical and high findings always mint one. Findings below the bar are posted in one PR comment rather than dropped. Post-merge reviews and explicit manual reviews keep the previous gate. See [the adoption readout and caveats](token-experiments-outcomes.md#revision_gate_bar).
+**Adopted, on for all**, 2026-12-10 (about 23:45 CST), by the repo owner. A pre-merge finding in one of the four always-on categories (regression, duplication, deferred scope, agent-isms) now mints a revision only at medium severity or above. Critical and high findings always mint one. Findings below the bar are posted in one PR comment rather than dropped. Post-merge reviews and explicit manual reviews use the any-severity gate (`AlwaysOnCategoryBar::Any`). See [the adoption readout and caveats](token-experiments-outcomes.md#revision_gate_bar).
 
 The flags and control path have been retired. Automatic pre-merge verdicts use the raised bar unconditionally. The key is never reused. Historical arms remain readable with `boss cost experiment revision_gate_bar` and `boss cost rows --experiment revision_gate_bar --group-by experiment_arm,pipeline_stage`. New launches do not enrol in the retired experiment, and it no longer occupies the `pre_merge_review` lane.
 

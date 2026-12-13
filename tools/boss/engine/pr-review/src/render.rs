@@ -1800,7 +1800,7 @@ mod tests {
             "rubric must name the duplication category"
         );
         assert!(
-            prompt.contains("medium severity or above"),
+            prompt.contains("duplication findings force a revision at medium severity or above"),
             "rubric must state duplication findings are revision-required, not advisory"
         );
         let revision_warranted_offset = prompt
@@ -1870,7 +1870,7 @@ mod tests {
             "rubric must name the deferred_scope category"
         );
         assert!(
-            prompt.contains("medium severity or above"),
+            prompt.contains("(`category: \"deferred_scope\"`) On automatic pre-merge reviews, these findings force a revision at medium severity or above"),
             "rubric must state deferred-scope findings are revision-required, not advisory"
         );
         // The fixture's prose-only "## Deferred" section (no [deferred-scope]
@@ -1962,7 +1962,7 @@ mod tests {
             "rubric must name the agent_isms category"
         );
         assert!(
-            prompt.contains("medium severity or above"),
+            prompt.contains("(`category: \"agent_isms\"`) Any confirmed finding in this dimension — whether in a code comment or in the PR title/description — forces a revision at medium severity or above on automatic pre-merge reviews"),
             "rubric must state agent-isms findings are revision-required, not advisory"
         );
         let revision_warranted_offset = prompt
