@@ -222,6 +222,7 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
     Ok(writers)
 }
 
+#[cfg(test)]
 fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
     attach_review_card_for_family(task, ci_budget, false);
 }
