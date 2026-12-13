@@ -7,9 +7,8 @@ pub(super) async fn accept(
     event_bus: &EventBus,
     identity: (&str, &str, &str),
     reply: (&Arc<SessionSink>, &str),
-    (head_sha, confirmation): (&str, &str),
+    (head_sha, confirmation, waiting_for_branch_update): (&str, &str, bool),
     reply_already_sent: bool,
-    waiting_for_branch_update: bool,
 ) {
     let (product_id, work_item_id, pr_url) = identity;
     let (sink, request_id) = reply;

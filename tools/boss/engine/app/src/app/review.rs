@@ -707,9 +707,12 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 &event_bus,
                 (&product_id, &work_item_id, &pr_url),
                 (&sink, &request_id),
-                (head_sha, &confirmation),
+                (
+                    head_sha,
+                    &confirmation,
+                    err.is::<merge_when_ready::WaitingForBranchUpdate>(),
+                ),
                 reply_already_sent,
-                err.is::<merge_when_ready::WaitingForBranchUpdate>(),
             )
             .await;
         }
