@@ -525,7 +525,9 @@ const REPAIR_UNCONFIRMED: &str = "Boss could not confirm that the automatic fix 
 fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     let mut review = boss_protocol::MergeRepairReview::fallback(raw.trim());
     let cause = sanitize_cause(&review.detail);
-    review.primary_concern = Some(cause.clone());
+    review.primary_concern = Some(sanitize_cause(
+        review.primary_concern.as_deref().unwrap_or(&review.summary),
+    ));
     let lead = if cause.is_empty() {
         UNREVIEWED.to_owned()
     } else {
