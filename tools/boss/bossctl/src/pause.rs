@@ -10,7 +10,7 @@ use boss_engine::dispatch_events::DispatchEvent;
 use boss_engine::dispatch_reader;
 use boss_protocol::{
     CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope,
-    EngineHealthIssue, EngineHealthReport, FrontendEvent, FrontendRequest, SpawnFailureStreak,
+    EngineHealthIssue, EngineHealthReport, FailureStreakPhase, FrontendEvent, FrontendRequest, SpawnFailureStreak,
 };
 
 use super::{PauseArg, PauseSystem, connect, resolve_state_root};
@@ -679,10 +679,23 @@ pub(super) fn format_spawn_failure_streak_lines(streaks: &[SpawnFailureStreak]) 
     }
     let mut lines = vec![format!("spawn alerts: {} active", streaks.len())];
     for streak in streaks {
-        lines.push(format!(
-            "            {} {}: {} consecutive pre-start failures, none succeeded",
-            streak.driver, streak.worker_kind, streak.consecutive_failures
-        ));
+        let summary = match streak.phase {
+            FailureStreakPhase::PreStart => format!(
+                "            {} {}: {} consecutive pre-start failures, none succeeded",
+                streak.driver, streak.worker_kind, streak.consecutive_failures
+            ),
+            FailureStreakPhase::PostStart => {
+                let across_items = streak
+                    .distinct_work_items
+                    .map(|items| format!(" across {items} work items"))
+                    .unwrap_or_default();
+                format!(
+                    "            {} {}: {} consecutive post-start failures{across_items}, none succeeded",
+                    streak.driver, streak.worker_kind, streak.consecutive_failures
+                )
+            }
+        };
+        lines.push(summary);
         lines.push(format!(
             "              first failure: epoch {}; latest: epoch {} ({})",
             streak.first_failure_epoch_s, streak.latest_failure_epoch_s, streak.latest_execution_id

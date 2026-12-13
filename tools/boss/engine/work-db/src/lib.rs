@@ -911,6 +911,7 @@ pub mod parking;
 pub mod parking_reconcile;
 pub mod personas;
 mod planner_runs;
+mod post_start_streak;
 mod pr_binding;
 mod pr_flow;
 mod pr_state;

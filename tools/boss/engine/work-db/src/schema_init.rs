@@ -90,6 +90,7 @@ impl WorkDb {
         let known = registry::all();
         migrations::apply(&tx, &known, version)?;
         super::work_dependencies::cycle::rebuild_members(&tx)?;
+        super::post_start_streak::refresh_triggers(&tx)?;
         // Required runtime data, not a historical migration. Capability
         // discovery remains outside DB startup (no processes or network).
         super::host_storage::ensure_local_host(&tx)?;
@@ -1766,6 +1767,10 @@ mod floor_tests {
         steps.push((
             candidate_closures::MIGRATION_ID,
             Box::new(|c| candidate_closures::migrate(c).unwrap()),
+        ));
+        steps.push((
+            "20261130_1958_post_start_streak_state",
+            Box::new(|c| super::super::post_start_streak::migrate(c).unwrap()),
         ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {

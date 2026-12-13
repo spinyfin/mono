@@ -22,8 +22,9 @@ fn seeded(rows: usize) -> (tempfile::TempDir, WorkDb) {
 
 fn reads_of(db: &WorkDb, work: impl FnOnce(&rusqlite::Connection)) -> HoldReads {
     // Load the schema in a separate hold so its size cannot change whether
-    // an indexed query crosses the statement tracking floor. Table pages
-    // remain cold, so scans still measure uncached reads.
+    // an indexed query crosses the statement tracking floor, or turn a
+    // primary-key seek into a tracked table read. Table pages remain cold,
+    // so scans still measure uncached reads.
     let reader = db.reader().unwrap();
     {
         let conn = reader.connect().unwrap();
@@ -75,6 +76,7 @@ fn a_table_walk_is_charged_to_its_statement_and_a_seek_is_not() {
             .unwrap();
         assert_eq!(tag, "tag2000");
     });
+    // With the schema loaded, a seek reads only the index path and row.
     assert!(
         seek.pages * 10 < scan.pages,
         "a primary-key seek reads a fraction of the walk: {seek:?} vs {scan:?}"

@@ -12,6 +12,7 @@ pub mod branch_identity;
 pub mod ci_contract;
 pub mod dispatch_pause;
 pub mod dispatch_wait;
+pub mod driver_failure_streak;
 pub mod environment_failure;
 pub mod merge_mechanism;
 pub mod merge_parent_signoff;
@@ -20,6 +21,7 @@ pub mod pool_policy;
 pub mod postmortem_brief;
 pub mod progression;
 pub mod provider_credits;
+pub mod worker_kind;
 
 mod semantic_progress;
 pub use semantic_progress::{
