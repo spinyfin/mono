@@ -1260,6 +1260,58 @@ fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
 }
 
 #[test]
+fn github_repo_admin_guard_is_armed_through_the_trace_shim_and_honors_kill_switch() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("codex-home");
+    let data_dir = tmp.path().join("boss-data");
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let config = ToolUseInterceptionConfig {
+        data_dir: Some(data_dir.clone()),
+        path_guard_script: None,
+        checkleft_guard_script: None,
+        git_store_guard_script: None,
+        is_revision: false,
+        is_standard_worker: true,
+        is_reviewer: false,
+        is_review_guide: false,
+        run_id: Some("r".into()),
+        workspace_path: Some(workspace.clone()),
+    };
+    let guards = materialize_guards(&home, &config).unwrap();
+    let guard = guards
+        .iter()
+        .find(|guard| guard.command_path.to_string_lossy().contains("github_repo_admin_guard"))
+        .expect("github_repo_admin_guard must be materialised");
+    assert_eq!(guard.matcher, Some("Bash"));
+
+    let (decision, reason) = run_codex_wrapper(
+        &guard.command_path,
+        "gh api --method=PATCH repos/spinyfin/mono/branches/main/protection/required_status_checks -F strict=true",
+        &workspace,
+    );
+    assert_eq!(decision, "block", "{reason}");
+    assert!(reason.contains("repo owner"), "{reason}");
+
+    let (decision, reason) = run_codex_wrapper(
+        &guard.command_path,
+        "gh api repos/spinyfin/mono/branches/main/protection",
+        &workspace,
+    );
+    assert_eq!(decision, "approve", "{reason}");
+
+    fs::write(data_dir.join("feature-flags.toml"), "github_repo_admin_guard = false\n").unwrap();
+    let (decision, reason) = run_codex_wrapper(
+        &guard.command_path,
+        "gh api --method=PATCH repos/spinyfin/mono/branches/main/protection/required_status_checks -F strict=true",
+        &workspace,
+    );
+    assert_eq!(decision, "approve", "{reason}");
+}
+
+#[test]
 fn codex_tool_surface_guard_is_always_armed_on_every_tool() {
     // It is the only guard that sees non-Bash tool names, which is what
     // makes the `mcp__*` route reachable at all — a `matcher = "Bash"`

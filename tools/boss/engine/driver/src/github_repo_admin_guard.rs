@@ -1,0 +1,673 @@
+//! GitHub repository settings & administration write guard (`PreToolUse` hook).
+//!
+//! Refuses worker shell commands that mutate GitHub repository settings or
+//! administration (branch protection, rulesets, repo settings, Actions
+//! permissions/secrets/variables, Dependabot secrets, environments, webhooks,
+//! collaborators, deploy keys, pages, topics, security settings, transfers,
+//! equivalent GraphQL mutations, and mutating `gh repo`/`gh ruleset`/
+//! `gh secret`/`gh variable` subcommands). Read-only inspection and normal PR,
+//! issue, check, and release workflows remain allowed.
+//!
+//! Runtime kill switch: controlled by the `github_repo_admin_guard` feature
+//! flag (default ON). For local workers on every driver (Claude, Codex, Agy,
+//! Grok, Kiro), the hook command receives `BOSS_FEATURE_FLAGS_PATH` pointing
+//! at `<data_dir>/feature-flags.toml`, so flipping the flag off via
+//! `bossctl flags set github_repo_admin_guard false` disables enforcement at
+//! runtime with no code change, DB edit, or worker restart. Remote workers
+//! honor the same flag at spawn time via
+//! `LaunchOptions::disable_github_repo_admin_guard`.
+
+use std::path::Path;
+use std::sync::LazyLock;
+
+use boss_ssh_transport::shell_quote;
+
+/// Environment variable naming the engine's `feature-flags.toml` file so the
+/// guard honors runtime toggles of [`GITHUB_REPO_ADMIN_GUARD_FLAG`].
+pub const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
+
+/// Feature-flag key checked in `feature-flags.toml`. Matches
+/// `boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`.
+pub const GITHUB_REPO_ADMIN_GUARD_FLAG: &str = "github_repo_admin_guard";
+
+/// Filename of the engine's feature-flags override file under `data_dir`.
+/// Matches `boss_feature_flags::FeatureFlagsStore::default_path`.
+const FEATURE_FLAGS_FILENAME: &str = "feature-flags.toml";
+
+/// Stable marker in the rendered guard script so hook-list inspection and
+/// remote launch filtering can recognize this guard unambiguously.
+pub const GUARD_MARKER: &str = "github_repo_admin_guard";
+
+const TEMPLATE: &str = include_str!("github_repo_admin_guard.py");
+const REVIEW_GUIDE_GUARD_PY: &str = crate::render_review_guide_guard!("", "");
+
+static RENDERED_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    crate::guard_python::with_command_tokenizer(
+        &TEMPLATE.replace("# REVIEW_GUIDE_GUARD_FRAGMENT", REVIEW_GUIDE_GUARD_PY),
+    )
+});
+
+/// Full standalone Python script for the GitHub repo-admin write guard.
+pub fn script() -> &'static str {
+    &RENDERED_SCRIPT
+}
+
+/// Shell command installed as a `PreToolUse` hook for Claude, Agy, Grok, and
+/// Kiro. Passes `BOSS_FEATURE_FLAGS_PATH=<data_dir>/feature-flags.toml` when
+/// `data_dir` is known (all local workers).
+pub fn hook_command(data_dir: Option<&Path>) -> String {
+    let py = shell_quote(script());
+    match data_dir {
+        Some(dir) => {
+            let flags_path = dir.join(FEATURE_FLAGS_FILENAME);
+            format!(
+                "{FEATURE_FLAGS_PATH_ENV}={} python3 -c {py}",
+                shell_quote(&flags_path.display().to_string()),
+            )
+        }
+        None => format!("python3 -c {py}"),
+    }
+}
+
+/// Extra environment variable pair for Codex's materialised guard wrapper.
+pub fn codex_extra_env(data_dir: Option<&Path>) -> Vec<(&'static str, String)> {
+    match data_dir {
+        Some(dir) => vec![(
+            FEATURE_FLAGS_PATH_ENV,
+            dir.join(FEATURE_FLAGS_FILENAME).display().to_string(),
+        )],
+        None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    pub(crate) fn run_guard_with_flags(
+        command: &str,
+        flags_path: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> (String, Option<String>) {
+        let mut payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        if let Some(dir) = cwd {
+            payload["cwd"] = serde_json::Value::String(dir.display().to_string());
+        }
+        let mut proc = Command::new("python3");
+        proc.args(["-c", script()])
+            .env_remove(FEATURE_FLAGS_PATH_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(path) = flags_path {
+            proc.env(FEATURE_FLAGS_PATH_ENV, path);
+        }
+        let mut child = proc.spawn().expect("spawn python3 for github_repo_admin_guard");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "guard exited {}: stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid guard JSON ({e}): stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        let decision = parsed["decision"].as_str().unwrap().to_owned();
+        let reason = parsed.get("reason").and_then(|v| v.as_str()).map(str::to_owned);
+        (decision, reason)
+    }
+
+    pub(crate) fn blocked_cases() -> Vec<(&'static str, &'static str)> {
+        vec![
+            // Repo root PATCH / DELETE / PUT / POST.
+            ("repo patch", "gh api -X PATCH repos/spinyfin/mono -f has_wiki=false"),
+            ("repo delete", "gh api --method DELETE repos/spinyfin/mono"),
+            (
+                "repo patch --method=",
+                "gh api --method=PATCH repos/{owner}/{repo} -f default_branch=main",
+            ),
+            (
+                "repo implicit POST via -f",
+                "gh api repos/spinyfin/mono -f allow_squash_merge=true",
+            ),
+            (
+                "repo absolute URL",
+                "gh api -X PATCH https://api.github.com/repos/spinyfin/mono -f archived=true",
+            ),
+            ("repo leading slash", "gh api -X DELETE /repos/spinyfin/mono"),
+            (
+                "repo numeric id alias",
+                "gh api -X PATCH repositories/12345 -f description=x",
+            ),
+            // Branch protection & subpaths.
+            (
+                "branch protection PUT",
+                "gh api -X PUT repos/spinyfin/mono/branches/main/protection --input body.json",
+            ),
+            (
+                "branch protection --method=PUT",
+                "gh api repos/spinyfin/mono/branches/main/protection --method=PUT -F enforce_admins=true",
+            ),
+            (
+                "branch protection attached -XPUT",
+                "gh api -XPUT repos/spinyfin/mono/branches/main/protection",
+            ),
+            (
+                "branch protection implicit POST -f",
+                "gh api repos/spinyfin/mono/branches/main/protection/required_status_checks/contexts -f 'contexts[]=ci'",
+            ),
+            (
+                "branch protection PATCH required_status_checks",
+                "gh api --method=PATCH repos/spinyfin/mono/branches/main/protection/required_status_checks -F strict=true",
+            ),
+            (
+                "branch protection DELETE",
+                "gh api -X DELETE repos/spinyfin/mono/branches/main/protection",
+            ),
+            (
+                "branch protection enforce_admins",
+                "gh api -X POST repos/spinyfin/mono/branches/main/protection/enforce_admins",
+            ),
+            (
+                "branch protection slash branch name",
+                "gh api -X PUT repos/spinyfin/mono/branches/release/v1/protection -F enforce_admins=true",
+            ),
+            (
+                "branch protection encoded slash",
+                "gh api -X PUT repos/spinyfin/mono/branches/release%2Fv1/protection -F enforce_admins=true",
+            ),
+            (
+                "branch protection absolute URL with query",
+                "gh api --method=PUT 'https://api.github.com/repos/spinyfin/mono/branches/main/protection?foo=bar' --input -",
+            ),
+            (
+                "branch protection GHE v3 URL",
+                "gh api -X PUT https://github.example.com/api/v3/repos/o/r/branches/main/protection -F strict=true",
+            ),
+            (
+                "branch protection path traversal",
+                "gh api -X PUT repos/spinyfin/mono/issues/../branches/main/protection -F strict=true",
+            ),
+            // Rulesets.
+            (
+                "rulesets implicit POST -f",
+                "gh api repos/spinyfin/mono/rulesets -f name=protect-main",
+            ),
+            (
+                "rulesets --raw-field=",
+                "gh api /repos/spinyfin/mono/rulesets --raw-field=name=protect-main",
+            ),
+            (
+                "rulesets --field",
+                "gh api repos/spinyfin/mono/rulesets --field enforcement=active",
+            ),
+            (
+                "rulesets PUT specific id",
+                "gh api -X PUT repos/spinyfin/mono/rulesets/42 --input ruleset.json",
+            ),
+            ("rulesets DELETE", "gh api -X DELETE repos/spinyfin/mono/rulesets/42"),
+            (
+                "org rulesets POST",
+                "gh api -X POST orgs/spinyfin/rulesets -f name=org-rule",
+            ),
+            // Actions permissions, secrets, variables.
+            (
+                "actions permissions PUT",
+                "gh api -X PUT repos/spinyfin/mono/actions/permissions -F enabled=true",
+            ),
+            (
+                "actions permissions workflow",
+                "gh api -X PUT repos/spinyfin/mono/actions/permissions/workflow -f default_workflow_permissions=write",
+            ),
+            (
+                "actions secrets PUT",
+                "gh api -X PUT repos/spinyfin/mono/actions/secrets/MY_SECRET -f encrypted_value=abc",
+            ),
+            (
+                "actions secrets DELETE",
+                "gh api -X DELETE repos/spinyfin/mono/actions/secrets/MY_SECRET",
+            ),
+            (
+                "actions variables POST",
+                "gh api repos/spinyfin/mono/actions/variables -f name=FOO -f value=bar",
+            ),
+            (
+                "actions variables PATCH",
+                "gh api -X PATCH repos/spinyfin/mono/actions/variables/FOO -f value=baz",
+            ),
+            // Dependabot secrets.
+            (
+                "dependabot secrets PUT",
+                "gh api -X PUT repos/spinyfin/mono/dependabot/secrets/TOKEN -f encrypted_value=abc",
+            ),
+            // Environments, hooks, collaborators, keys, pages, topics, security, transfer.
+            (
+                "environments PUT",
+                "gh api -X PUT repos/spinyfin/mono/environments/prod",
+            ),
+            (
+                "environments secrets",
+                "gh api -X PUT repos/spinyfin/mono/environments/prod/secrets/S -f encrypted_value=abc",
+            ),
+            ("hooks POST", "gh api repos/spinyfin/mono/hooks -f name=web"),
+            ("hooks DELETE", "gh api -X DELETE repos/spinyfin/mono/hooks/99"),
+            (
+                "collaborators PUT",
+                "gh api -X PUT repos/spinyfin/mono/collaborators/octocat -f permission=admin",
+            ),
+            (
+                "collaborators DELETE",
+                "gh api -X DELETE repos/spinyfin/mono/collaborators/octocat",
+            ),
+            (
+                "deploy keys POST",
+                "gh api repos/spinyfin/mono/keys -f title=k -f key=ssh-ed25519",
+            ),
+            (
+                "pages POST",
+                "gh api -X POST repos/spinyfin/mono/pages -f build_type=workflow",
+            ),
+            (
+                "topics PUT",
+                "gh api -X PUT repos/spinyfin/mono/topics -f 'names[]=rust'",
+            ),
+            (
+                "vulnerability-alerts PUT",
+                "gh api -X PUT repos/spinyfin/mono/vulnerability-alerts",
+            ),
+            (
+                "vulnerability-alerts DELETE",
+                "gh api -X DELETE repos/spinyfin/mono/vulnerability-alerts",
+            ),
+            (
+                "automated-security-fixes PUT",
+                "gh api -X PUT repos/spinyfin/mono/automated-security-fixes",
+            ),
+            (
+                "transfer POST",
+                "gh api -X POST repos/spinyfin/mono/transfer -f new_owner=other",
+            ),
+            // Flag ordering & interleaved flags.
+            (
+                "flags before and after endpoint",
+                "gh api -H 'Accept: application/vnd.github+json' repos/spinyfin/mono/branches/main/protection -q .url --method=PATCH -F strict=true",
+            ),
+            (
+                "double dash before endpoint",
+                "gh api -X DELETE -- repos/spinyfin/mono/branches/main/protection",
+            ),
+            // GraphQL mutations.
+            (
+                "graphql createBranchProtectionRule",
+                "gh api graphql -f query='mutation { createBranchProtectionRule(input: {repositoryId: \"R\"}) { branchProtectionRule { id } } }'",
+            ),
+            (
+                "graphql updateBranchProtectionRule",
+                "gh api graphql -f query='mutation($id: ID!) { updateBranchProtectionRule(input: {branchProtectionRuleId: $id, requiresStrictStatusChecks: true}) { branchProtectionRule { id } } }'",
+            ),
+            (
+                "graphql deleteBranchProtectionRule",
+                "gh api /graphql --raw-field=query='mutation { deleteBranchProtectionRule(input: {branchProtectionRuleId: \"X\"}) { clientMutationId } }'",
+            ),
+            (
+                "graphql updateRepository",
+                "gh api https://api.github.com/graphql -f query='mutation { updateRepository(input: {repositoryId: \"R\", hasWikiEnabled: false}) { repository { id } } }'",
+            ),
+            (
+                "graphql createRepositoryRuleset",
+                "gh api graphql -f query='mutation { createRepositoryRuleset(input: {}) { ruleset { id } } }'",
+            ),
+            (
+                "graphql updateRepositoryRuleset",
+                "gh api graphql -f query='mutation { updateRepositoryRuleset(input: {}) { ruleset { id } } }'",
+            ),
+            (
+                "graphql deleteRepositoryRuleset",
+                "gh api graphql -f query='mutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }'",
+            ),
+            (
+                "graphql via heredoc stdin",
+                "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { updateBranchProtectionRule(input: {}) { clientMutationId } }\"}\nEOF",
+            ),
+            (
+                "graphql via pipe stdin",
+                "echo '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
+            ),
+            // Mutating `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
+            ("gh repo edit", "gh repo edit spinyfin/mono --allow-update-branch"),
+            ("gh -R repo edit", "gh -R spinyfin/mono repo edit --enable-auto-merge"),
+            ("gh repo delete", "gh repo delete spinyfin/mono --yes"),
+            ("gh repo rename", "gh repo rename new-name -R spinyfin/mono"),
+            ("gh repo archive", "gh repo archive spinyfin/mono --yes"),
+            ("gh repo unarchive", "gh repo unarchive spinyfin/mono --yes"),
+            ("gh repo deploy-key add", "gh repo deploy-key add key.pub -t ci"),
+            ("gh repo deploy-key delete", "gh repo deploy-key delete 12345"),
+            ("gh ruleset create", "gh ruleset create --file ruleset.json"),
+            ("gh ruleset edit", "gh ruleset edit 42"),
+            ("gh ruleset delete", "gh ruleset delete 42"),
+            ("gh secret set", "gh secret set MY_SECRET --body val"),
+            ("gh secret delete", "gh secret delete MY_SECRET"),
+            ("gh secret remove", "gh secret remove MY_SECRET"),
+            ("gh variable set", "gh variable set MY_VAR --body val"),
+            ("gh variable delete", "gh variable delete MY_VAR"),
+            // Shell compounds, pipes, wrappers, subshells, variables, nested sh -c.
+            (
+                "shell && compound",
+                "echo checking && gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true",
+            ),
+            (
+                "shell pipe after gh",
+                "gh api -X PATCH repos/spinyfin/mono -f has_wiki=false | jq .",
+            ),
+            (
+                "wrapper env + full path",
+                "GH_TOKEN=tok env /opt/homebrew/bin/gh repo edit --delete-branch-on-merge",
+            ),
+            ("subshell", "(cd /tmp && gh secret set FOO -b bar)"),
+            (
+                "nested bash -c",
+                "bash -c 'gh api --method=DELETE repos/spinyfin/mono/rulesets/1'",
+            ),
+            (
+                "command substitution",
+                "OUT=$(gh api -X PUT repos/spinyfin/mono/topics -f 'names[]=x')",
+            ),
+            (
+                "shell variable endpoint",
+                "EP=repos/spinyfin/mono/branches/main/protection; gh api -X PUT \"$EP\" -F strict=true",
+            ),
+            (
+                "shell variable graphql",
+                "Q='mutation { updateBranchProtectionRule(input: {}) { clientMutationId } }'; gh api graphql -f query=\"$Q\"",
+            ),
+        ]
+    }
+
+    pub(crate) fn allowed_cases() -> Vec<(&'static str, &'static str)> {
+        vec![
+            // Read-only `gh api` calls.
+            (
+                "GET protection implicit",
+                "gh api repos/spinyfin/mono/branches/main/protection",
+            ),
+            (
+                "GET protection explicit -X",
+                "gh api -X GET repos/spinyfin/mono/branches/main/protection",
+            ),
+            (
+                "GET protection --method=GET with -f query param",
+                "gh api --method=GET -f per_page=100 repos/spinyfin/mono/rulesets",
+            ),
+            ("GET repo root", "gh api repos/spinyfin/mono"),
+            (
+                "GET repo absolute URL",
+                "gh api https://api.github.com/repos/spinyfin/mono/rulesets",
+            ),
+            (
+                "GET protection piped to jq",
+                "gh api repos/spinyfin/mono/branches/main/protection | jq .required_status_checks",
+            ),
+            ("HEAD repo", "gh api -X HEAD repos/spinyfin/mono"),
+            // Normal PR / issue / check / release / workflow mutations via `gh api`.
+            (
+                "POST PR comment",
+                "gh api -X POST repos/spinyfin/mono/issues/123/comments -f body=hello",
+            ),
+            (
+                "POST PR review comment",
+                "gh api repos/spinyfin/mono/pulls/123/comments -f body=nit",
+            ),
+            ("PUT PR merge", "gh api -X PUT repos/spinyfin/mono/pulls/123/merge"),
+            (
+                "POST release",
+                "gh api -X POST repos/spinyfin/mono/releases -f tag_name=v1.0.0",
+            ),
+            ("POST check-run", "gh api repos/spinyfin/mono/check-runs -f name=ci"),
+            (
+                "POST workflow dispatch",
+                "gh api -X POST repos/spinyfin/mono/actions/workflows/ci.yml/dispatches -f ref=main",
+            ),
+            (
+                "POST actions run rerun",
+                "gh api -X POST repos/spinyfin/mono/actions/runs/999/rerun",
+            ),
+            // Read-only GraphQL and normal PR GraphQL mutations.
+            (
+                "graphql read branchProtectionRules",
+                "gh api graphql -f query='query { repository(owner: \"spinyfin\", name: \"mono\") { branchProtectionRules(first: 10) { nodes { pattern requiresStrictStatusChecks } } } }'",
+            ),
+            (
+                "graphql PR comment mutation",
+                "gh api graphql -f query='mutation { addComment(input: {subjectId: \"PR_1\", body: \"LGTM\"}) { clientMutationId } }'",
+            ),
+            (
+                "graphql PR review mutation",
+                "gh api graphql -f query='mutation { addPullRequestReview(input: {pullRequestId: \"PR_1\"}) { pullRequestReview { id } } }'",
+            ),
+            // Read-only `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
+            (
+                "gh repo view",
+                "gh repo view spinyfin/mono --json name,defaultBranchRef",
+            ),
+            ("gh repo list", "gh repo list spinyfin"),
+            ("gh repo deploy-key list", "gh repo deploy-key list -R spinyfin/mono"),
+            ("gh ruleset list", "gh ruleset list -R spinyfin/mono"),
+            ("gh ruleset view", "gh ruleset view 42 -R spinyfin/mono"),
+            ("gh ruleset check", "gh ruleset check main -R spinyfin/mono"),
+            ("gh secret list", "gh secret list -R spinyfin/mono"),
+            ("gh variable list", "gh variable list -R spinyfin/mono"),
+            ("gh variable get", "gh variable get MY_VAR -R spinyfin/mono"),
+            // Normal PR, issue, check, release CLI work.
+            ("gh pr create", "gh pr create --title 'Fix' --body-file /tmp/body"),
+            ("gh pr edit", "gh pr edit 42 --title 'Updated'"),
+            ("gh pr comment", "gh pr comment 42 --body 'Done'"),
+            ("gh pr merge", "gh pr merge 42 --squash"),
+            ("gh pr view", "gh pr view 42 -R spinyfin/mono --json headRefOid"),
+            ("gh pr checks", "gh pr checks 42 -R spinyfin/mono"),
+            ("gh issue create", "gh issue create --title 'Bug' --body 'Details'"),
+            ("gh release create", "gh release create v1.2.3 --notes 'Release'"),
+            // Help flags never mutate.
+            ("gh repo edit --help", "gh repo edit --help"),
+            ("gh api --help", "gh api --help"),
+            // Non-gh commands mentioning blocked words in prose/arguments.
+            (
+                "echo prose",
+                "echo 'gh api -X PUT repos/spinyfin/mono/branches/main/protection'",
+            ),
+            (
+                "jj describe mentioning gh",
+                "jj describe -m 'Block gh repo edit and gh api -X PUT repos/o/r/branches/main/protection'",
+            ),
+            ("normal push command", "git status && jj status"),
+        ]
+    }
+
+    #[test]
+    fn table_blocked_commands_are_refused_with_owner_message() {
+        for (label, cmd) in blocked_cases() {
+            let (decision, reason) = run_guard_with_flags(cmd, None, None);
+            assert_eq!(decision, "block", "case {label:?} (`{cmd}`) should be blocked");
+            let reason = reason.unwrap_or_default();
+            assert!(
+                reason.contains("repo owner"),
+                "case {label:?} refusal must direct worker to the repo owner: {reason}"
+            );
+            assert!(
+                reason.contains("question"),
+                "case {label:?} refusal must tell worker to raise as a question: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_allowed_commands_pass() {
+        for (label, cmd) in allowed_cases() {
+            let (decision, reason) = run_guard_with_flags(cmd, None, None);
+            assert_eq!(
+                decision, "approve",
+                "case {label:?} (`{cmd}`) should be allowed, got block: {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn graphql_mutation_in_file_and_written_file_is_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let query_file = tmp.path().join("mutation.graphql");
+        std::fs::write(
+            &query_file,
+            "mutation { updateBranchProtectionRule(input: {branchProtectionRuleId: \"X\"}) { clientMutationId } }",
+        )
+        .unwrap();
+        let cmd = format!("gh api graphql -F query=@{}", query_file.display());
+        let (decision, _) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
+        assert_eq!(decision, "block");
+
+        let inline_write = "cat <<'EOF' > /tmp/q.json\n{\"query\":\"mutation { deleteRepositoryRuleset(input: {}) { clientMutationId } }\"}\nEOF\ngh api graphql --input /tmp/q.json";
+        let (decision, _) = run_guard_with_flags(inline_write, None, Some(tmp.path()));
+        assert_eq!(decision, "block");
+    }
+
+    #[test]
+    fn kill_switch_flag_off_allows_everything_and_re_enabling_blocks_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flags_path = tmp.path().join("feature-flags.toml");
+
+        // Missing file -> default ON -> blocks.
+        let (decision, _) = run_guard_with_flags(
+            "gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true",
+            Some(&flags_path),
+            None,
+        );
+        assert_eq!(decision, "block");
+
+        // Flag explicitly false -> allows every previously blocked form.
+        std::fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
+        for (label, cmd) in blocked_cases() {
+            let (decision, reason) = run_guard_with_flags(cmd, Some(&flags_path), None);
+            assert_eq!(
+                decision, "approve",
+                "with flag off, case {label:?} (`{cmd}`) must pass, got: {reason:?}"
+            );
+        }
+
+        // Flip back to true -> immediately blocks again.
+        std::fs::write(&flags_path, "github_repo_admin_guard = true\n").unwrap();
+        let (decision, _) = run_guard_with_flags(
+            "gh repo edit spinyfin/mono --allow-update-branch",
+            Some(&flags_path),
+            None,
+        );
+        assert_eq!(decision, "block");
+
+        // Corrupt TOML fails closed (default ON).
+        std::fs::write(&flags_path, "not = valid = toml").unwrap();
+        let (decision, _) = run_guard_with_flags("gh repo delete spinyfin/mono --yes", Some(&flags_path), None);
+        assert_eq!(decision, "block");
+    }
+
+    #[test]
+    fn malformed_payload_fails_closed_and_non_bash_tool_approves() {
+        let run_raw = |stdin: &str| -> String {
+            let mut child = Command::new("python3")
+                .args(["-c", script()])
+                .env_remove(FEATURE_FLAGS_PATH_ENV)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            parsed["decision"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(run_raw("not json"), "block");
+        assert_eq!(run_raw(r#"{"tool_name":"Bash","tool_input":{}}"#), "block");
+        assert_eq!(
+            run_raw(r#"{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}"#),
+            "approve"
+        );
+    }
+
+    #[test]
+    fn claude_driver_hook_wiring_refuses_writes_and_honors_kill_switch() {
+        use crate::{AgentDriver, ClaudeDriver, ToolUseInterceptionConfig};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = ToolUseInterceptionConfig {
+            data_dir: Some(tmp.path().to_path_buf()),
+            path_guard_script: None,
+            checkleft_guard_script: None,
+            git_store_guard_script: None,
+            is_revision: false,
+            is_standard_worker: true,
+            is_reviewer: false,
+            is_review_guide: false,
+            run_id: None,
+            workspace_path: None,
+        };
+        let wiring = ClaudeDriver.tool_use_interception_wiring(&config);
+        let hook_cmd = wiring
+            .pre_tool_use_hooks
+            .iter()
+            .filter_map(|e| e["hooks"][0]["command"].as_str())
+            .find(|c| c.contains(GUARD_MARKER))
+            .expect("Claude PreToolUse must include github_repo_admin_guard")
+            .to_owned();
+
+        let decide = |cmd: &str| -> (String, String) {
+            let payload = serde_json::json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+            })
+            .to_string();
+            let mut child = Command::new("sh")
+                .args(["-c", &hook_cmd])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            (
+                parsed["decision"].as_str().unwrap().to_owned(),
+                parsed["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        };
+
+        let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
+        assert_eq!(decision, "block", "{reason}");
+        assert!(reason.contains("repo owner"), "{reason}");
+
+        let (decision, reason) = decide("gh api repos/spinyfin/mono/branches/main/protection");
+        assert_eq!(decision, "approve", "{reason}");
+
+        std::fs::write(
+            tmp.path().join("feature-flags.toml"),
+            "github_repo_admin_guard = false\n",
+        )
+        .unwrap();
+        let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
+        assert_eq!(decision, "approve", "{reason}");
+    }
+}

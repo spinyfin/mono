@@ -1516,6 +1516,16 @@ fn materialize_guards_for(
         extra_env: Vec::new(),
     });
 
+    // 2b. GitHub repository settings & administration write guard — armed for
+    //     all workers; controlled at runtime by `github_repo_admin_guard` via
+    //     `BOSS_FEATURE_FLAGS_PATH`.
+    planned.push(Planned {
+        name: "github_repo_admin_guard",
+        source: GuardSource::Inline(crate::github_repo_admin_guard::script().to_owned()),
+        matcher: "Bash",
+        extra_env: crate::github_repo_admin_guard::codex_extra_env(config.data_dir.as_deref()),
+    });
+
     // 3. Codex tool-surface guard — always on, and `.*` by necessity: it is
     //    the only guard that sees non-`Bash` tool names. Closes the two routes
     //    a command matcher structurally cannot reach — `mcp__*` app tools, and

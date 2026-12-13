@@ -1230,6 +1230,14 @@ impl AgentDriver for ClaudeDriver {
             "hooks": [{"type": "command", "command": BOSS_LAUNCH_GUARD_COMMAND}],
         }));
 
+        // 2b. GitHub repository settings & administration write guard (all
+        //     workers, local and remote). Controlled at runtime by the
+        //     `github_repo_admin_guard` feature flag (default ON).
+        hooks.push(serde_json::json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": crate::github_repo_admin_guard::hook_command(config.data_dir.as_deref())}],
+        }));
+
         // 3. PR redirect guard (Standard workers only, local AND remote). Blocks
         //    bare VCS push and `gh pr create`; redirects to cube pr create/update.
         //    Reviewer and triage workers skip this — their deny rules already block
@@ -1976,12 +1984,12 @@ mod tests {
     #[test]
     fn local_standard_worker_gets_all_five_guards() {
         let wiring = ClaudeDriver.tool_use_interception_wiring(&local_standard_config());
-        // path guard + git store guard + boss-launch guard + PR redirect guard + checkleft guard = 5
+        // path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft guard = 6
         // (no revision guard since is_revision: false)
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
-            5,
-            "local standard non-revision worker must get exactly 5 guards: {:?}",
+            6,
+            "local standard non-revision worker must get exactly 6 guards: {:?}",
             wiring.pre_tool_use_hooks,
         );
     }
@@ -2010,11 +2018,11 @@ mod tests {
         let mut config = local_standard_config();
         config.is_revision = true;
         let wiring = ClaudeDriver.tool_use_interception_wiring(&config);
-        // path guard + git store guard + boss-launch guard + PR redirect guard + checkleft guard + revision guard = 6
+        // path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft guard + revision guard = 7
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
-            6,
-            "local standard revision worker must get exactly 6 guards: {:?}",
+            7,
+            "local standard revision worker must get exactly 7 guards: {:?}",
             wiring.pre_tool_use_hooks,
         );
         let cmds: Vec<&str> = wiring
@@ -2035,11 +2043,11 @@ mod tests {
     #[test]
     fn remote_worker_skips_path_guard_and_checkleft() {
         let wiring = ClaudeDriver.tool_use_interception_wiring(&remote_standard_config());
-        // boss-launch guard + PR redirect guard = 2 (no path guard, no checkleft)
+        // boss-launch guard + github-repo-admin guard + PR redirect guard = 3 (no path guard, no checkleft)
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
-            2,
-            "remote standard worker must get exactly 2 guards (boss-launch + PR redirect): {:?}",
+            3,
+            "remote standard worker must get exactly 3 guards (boss-launch + github-repo-admin + PR redirect): {:?}",
             wiring.pre_tool_use_hooks,
         );
         let cmds: Vec<&str> = wiring
@@ -2234,11 +2242,11 @@ mod tests {
             workspace_path: None,
         };
         let wiring = ClaudeDriver.tool_use_interception_wiring(&config);
-        // path guard + git store guard + boss-launch guard + static-analysis guard (no PR redirect, no checkleft)
+        // path guard + git store guard + boss-launch guard + github-repo-admin guard + static-analysis guard (no PR redirect, no checkleft)
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
-            4,
-            "reviewer worker must get exactly 4 guards: {:?}",
+            5,
+            "reviewer worker must get exactly 5 guards: {:?}",
             wiring.pre_tool_use_hooks,
         );
         let cmds: Vec<&str> = wiring

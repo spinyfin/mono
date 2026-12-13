@@ -456,8 +456,8 @@ fn review_guide_hook_chain_masks_literal_body_and_still_rejects_wrappers() {
         .collect();
     assert_eq!(
         commands.len(),
-        3,
-        "local review-guide worker must get path + launch + review-guide: {commands:?}"
+        4,
+        "local review-guide worker must get path + launch + github-repo-admin + review-guide: {commands:?}"
     );
 
     let body_command = format!(

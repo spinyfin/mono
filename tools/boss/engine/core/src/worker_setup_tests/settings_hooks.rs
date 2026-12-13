@@ -170,10 +170,10 @@ fn claude_settings_json_is_byte_identical_with_worker_settings_destination() {
     }
     let pre = hooks["PreToolUse"].as_array().expect("PreToolUse array");
     // sample_input is a standard local chore: shim + path guard + git store
-    // guard + boss-launch + PR redirect + checkleft push = 6 PreToolUse entries.
+    // guard + boss-launch + github-repo-admin + PR redirect + checkleft push = 7 PreToolUse entries.
     assert_eq!(
         pre.len(),
-        6,
+        7,
         "Claude PreToolUse composition must be unchanged after destination field: {pre:?}",
     );
     assert_eq!(parsed["permissions"]["defaultMode"], "auto");
@@ -460,4 +460,61 @@ fn settings_restrict_bazel_grants_to_auto_worker_kinds() {
             "{kind:?}"
         );
     }
+}
+
+#[test]
+fn github_repo_admin_guard_denials_avoid_internal_vocabulary() {
+    let script = boss_engine_driver::github_repo_admin_guard::script();
+    for name in ["MALFORMED_REASON", "REFUSAL_TEMPLATE"] {
+        let prefix = format!("{name} = (\n");
+        let body = script
+            .split_once(&prefix)
+            .unwrap_or_else(|| panic!("{name} message missing"))
+            .1
+            .split_once("\n)")
+            .unwrap()
+            .0;
+        let mut message = String::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+                message.push_str(&trimmed[1..trimmed.len() - 1]);
+            } else {
+                message.push_str(
+                    &serde_json::from_str::<String>(trimmed).unwrap_or_else(|e| panic!("{name}: {e}: {line}")),
+                );
+            }
+        }
+        crate::prose_vocabulary::assert_no_forbidden_prose(name, &message);
+    }
+}
+
+#[test]
+fn github_repo_admin_guard_kill_switch_omits_hook_in_local_and_remote_settings() {
+    let input = sample_input();
+    let has_guard = |rendered: &str| -> bool {
+        let parsed: serde_json::Value = serde_json::from_str(rendered).unwrap();
+        parsed["hooks"]["PreToolUse"].as_array().unwrap().iter().any(|e| {
+            e["hooks"][0]["command"]
+                .as_str()
+                .is_some_and(|c| c.contains(boss_engine_driver::github_repo_admin_guard::GUARD_MARKER))
+        })
+    };
+    assert!(has_guard(&render_settings_json(&input, &ClaudeDriver)));
+    assert!(has_guard(&render_remote_settings_json(&input, &ClaudeDriver)));
+
+    let disabled = crate::driver::LaunchOptions {
+        disable_github_repo_admin_guard: true,
+        ..crate::driver::LaunchOptions::default()
+    };
+    assert!(!has_guard(&render_settings_json_with_options(
+        &input,
+        &ClaudeDriver,
+        &disabled
+    )));
+    assert!(!has_guard(&render_remote_settings_json_with_options(
+        &input,
+        &ClaudeDriver,
+        &disabled
+    )));
 }

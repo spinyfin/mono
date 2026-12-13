@@ -30,6 +30,7 @@ pub use credentials::DriverCredentialsUnavailable;
 pub mod discovery;
 pub mod experiment_guards;
 pub mod git_store_guard;
+pub mod github_repo_admin_guard;
 pub mod hook_settings;
 pub mod initial_prompt;
 mod investigation_routing;

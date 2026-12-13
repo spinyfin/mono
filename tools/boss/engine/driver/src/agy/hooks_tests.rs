@@ -877,9 +877,57 @@ fn guard_commands_always_includes_boss_launch_guard() {
         workspace_path: Some(PathBuf::from("/tmp/ws")),
     };
     let guards = crate::hook_guards::guard_commands(&config);
-    assert_eq!(guards.len(), 1, "{config:?}");
+    assert_eq!(guards.len(), 2, "{config:?}");
     assert_eq!(guards[0].command, crate::claude::BOSS_LAUNCH_GUARD_COMMAND);
     assert_eq!(guards[0].matcher, "Bash");
+    assert!(
+        guards[1].command.contains(crate::github_repo_admin_guard::GUARD_MARKER),
+        "{}",
+        guards[1].command
+    );
+    assert_eq!(guards[1].matcher, "Bash");
+}
+
+#[test]
+fn github_repo_admin_guard_refuses_writes_and_honors_kill_switch() {
+    assert!(
+        super::python3_available(),
+        "python3 is required for adapter acceptance tests"
+    );
+    let fx = Fixture::new("run-gh-admin-1");
+    fx.install(WorkerKind::Standard);
+
+    // Mutating GitHub repo admin command is refused with the owner message.
+    let (code, body, _) = authorize(
+        &fx.process_home,
+        &run_command_payload("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true"),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(decision(&body), "deny", "{body}");
+    assert!(body["reason"].as_str().unwrap_or("").contains("repo owner"), "{body}");
+
+    // Read-only GET stays allowed.
+    let (code, body, _) = authorize(
+        &fx.process_home,
+        &run_command_payload("gh api repos/spinyfin/mono/branches/main/protection"),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(decision(&body), "auto_approve", "{body}");
+
+    // Flipping the kill switch off in feature-flags.toml allows the command at runtime.
+    let boss_data_dir = fx.tmp.path().join("boss-data");
+    std::fs::create_dir_all(&boss_data_dir).unwrap();
+    std::fs::write(
+        boss_data_dir.join("feature-flags.toml"),
+        "github_repo_admin_guard = false\n",
+    )
+    .unwrap();
+    let (code, body, _) = authorize(
+        &fx.process_home,
+        &run_command_payload("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true"),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(decision(&body), "auto_approve", "{body}");
 }
 
 #[test]

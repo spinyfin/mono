@@ -9,15 +9,15 @@ fn revision_implementation_adds_gh_pr_create_guard_to_pre_tool_use() {
     let pre = parsed["hooks"]["PreToolUse"]
         .as_array()
         .expect("PreToolUse must be an array");
-    // Must have 7 entries: the shim, the deterministic path guard, the
-    // shared-source-store guard,
-    // always-on boss-launch guard, the PR redirect guard (all standard workers),
+    // Must have 8 entries: the shim, the deterministic path guard, the
+    // shared-source-store guard, always-on boss-launch guard,
+    // github-repo-admin guard, the PR redirect guard (all standard workers),
     // the checkleft push guard (local standard worker), and the revision-only
     // gh-pr-create guard.
     assert_eq!(
         pre.len(),
-        7,
-        "revision_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + PR redirect guard + checkleft push guard + revision pr guard, got {pre:?}",
+        8,
+        "revision_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft push guard + revision pr guard, got {pre:?}",
     );
     // The revision pr-guard is the Bash-matcher entry whose command inspects
     // `cube pr ensure`; both the PR redirect guard and the boss-launch guard are
@@ -155,12 +155,12 @@ fn chore_implementation_has_pr_redirect_guard_but_no_revision_guard() {
         .as_array()
         .expect("PreToolUse must be an array");
     // chore: [boss-event shim, deterministic path guard, git store guard, boss-launch guard,
-    // PR redirect guard (all standard workers), checkleft push guard].
+    // github-repo-admin guard, PR redirect guard (all standard workers), checkleft push guard].
     // The revision-only `gh pr create` guard (which blocks `cube pr ensure`) must NOT be present.
     assert_eq!(
         pre.len(),
-        6,
-        "chore_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + PR redirect guard + checkleft push guard, got {pre:?}",
+        7,
+        "chore_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft push guard, got {pre:?}",
     );
     assert_eq!(
         pre[0]["matcher"],
@@ -291,14 +291,14 @@ fn revision_task_kind_adds_gh_pr_create_guard_even_with_wrong_execution_kind() {
         .as_array()
         .expect("PreToolUse must be an array");
 
-    // shim + path guard + git store guard + boss-launch guard + PR redirect guard
-    // (all standard) + checkleft push guard + revision-specific pr guard = 7 total
+    // shim + path guard + git store guard + boss-launch guard + github-repo-admin guard
+    // + PR redirect guard (all standard) + checkleft push guard + revision-specific pr guard = 8 total
     assert_eq!(
         pre.len(),
-        7,
+        8,
         "revision task_kind must add the revision pr guard on top of the PR redirect guard \
-         (shim + path guard + git store guard + boss-launch guard + PR redirect guard + \
-         checkleft push guard + revision pr guard) even when execution_kind is wrong, got {pre:?}",
+         (shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + \
+         PR redirect guard + checkleft push guard + revision pr guard) even when execution_kind is wrong, got {pre:?}",
     );
     // The revision-specific guard blocks `cube pr ensure` — find it by that token.
     let revision_pr_guard = pre
@@ -338,7 +338,7 @@ fn matchers_and_commands(pre: &[serde_json::Value]) -> Vec<(String, String)> {
 fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched() {
     let input = sample_input();
     let baseline = pre_tool_use_for(&input, &crate::driver::LaunchOptions::default());
-    assert_eq!(baseline.len(), 6, "default options keep today's chore composition");
+    assert_eq!(baseline.len(), 7, "default options keep today's chore composition");
 
     let both = crate::driver::LaunchOptions {
         ranged_reads: true,
@@ -378,7 +378,7 @@ fn each_experiment_guard_is_added_alone_by_its_own_option() {
             ..crate::driver::LaunchOptions::default()
         },
     );
-    assert_eq!(reads.len(), 7);
+    assert_eq!(reads.len(), 8);
     let ci = pre_tool_use_for(
         &input,
         &crate::driver::LaunchOptions {
@@ -386,7 +386,7 @@ fn each_experiment_guard_is_added_alone_by_its_own_option() {
             ..crate::driver::LaunchOptions::default()
         },
     );
-    assert_eq!(ci.len(), 7);
+    assert_eq!(ci.len(), 8);
 }
 
 #[test]
@@ -400,8 +400,8 @@ fn experiment_guards_compose_with_the_revision_guards() {
     };
     assert_eq!(
         pre_tool_use_for(&input, &both).len(),
-        9,
-        "7 revision hooks + the two experiment guards"
+        10,
+        "8 revision hooks + the two experiment guards"
     );
 }
 
