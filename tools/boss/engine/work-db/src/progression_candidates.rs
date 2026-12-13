@@ -1519,6 +1519,9 @@ impl WorkDb {
                  workspace_path = ?2,
                  host_id = 'local',
                  started_at = COALESCE(started_at, ?3),
+                 dispatch_wait_reason = NULL,
+                 dispatch_wait_since = NULL,
+                 dispatch_wait_blocker_id = NULL,
                  finished_at = NULL,
                  last_error = NULL
              WHERE id = ?1

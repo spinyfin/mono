@@ -228,9 +228,15 @@ pub(crate) fn update_execution_status(
     // snapshot read and this write must win. An unconditional `WHERE id`
     // write is what let `reconcile_product_executions` clobber an
     // in-flight spawn to `waiting_dependency`.
+    // When promoting to `ready`, clear any prior wait reason/blocker so a
+    // stale `waiting_dependency` or capacity sentence does not linger on the
+    // ready row.
     let updated = conn.execute(
         "UPDATE work_executions
-         SET status = ?2
+         SET status = ?2,
+             dispatch_wait_reason = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_reason END,
+             dispatch_wait_since = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_since END,
+             dispatch_wait_blocker_id = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_blocker_id END
          WHERE id = ?1
            AND status IN ('queued', 'ready', 'waiting_dependency')",
         params![execution_id, status.as_str()],

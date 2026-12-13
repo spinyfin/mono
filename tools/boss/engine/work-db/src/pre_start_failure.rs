@@ -267,6 +267,9 @@ impl WorkDb {
             tx.execute(
                 "UPDATE work_executions
                  SET status = 'failed',
+                     dispatch_wait_reason = NULL,
+                     dispatch_wait_since = NULL,
+                     dispatch_wait_blocker_id = NULL,
                      pre_start_failure_count = ?2,
                      cube_repo_id = COALESCE(?3, cube_repo_id),
                      finished_at = ?4,

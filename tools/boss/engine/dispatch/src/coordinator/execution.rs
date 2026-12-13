@@ -489,6 +489,12 @@ impl ExecutionCoordinator {
                     "failed to release dispatch claim after progression-unavailable hold"
                 );
             }
+            if let Some(updated) =
+                self.record_dispatch_wait_reason(execution, DISPATCH_WAIT_REASON_PROGRESSION_UNAVAILABLE, None)
+            {
+                self.publish_dispatch_runtime_changed(&[updated], "progression_unavailable")
+                    .await;
+            }
             return Err(anyhow!(
                 "execution {} is a progression run and the engine cannot spawn progression agents yet; \
                  it stays `ready`",
@@ -537,6 +543,12 @@ impl ExecutionCoordinator {
                     "failed to release dispatch claim after pause hold"
                 );
             }
+            if let Some(updated) =
+                self.record_dispatch_wait_reason(execution, DISPATCH_WAIT_REASON_DISPATCH_PAUSED, None)
+            {
+                self.publish_dispatch_runtime_changed(&[updated], "dispatch_paused")
+                    .await;
+            }
             return Err(anyhow!("{hold}"));
         }
         // Durable spawn-window claim. The drain loop usually already won
@@ -554,6 +566,19 @@ impl ExecutionCoordinator {
                     .map(|e| e.status.to_string())
                     .unwrap_or_else(|_| "unknown".to_owned());
                 if status == ExecutionStatus::WaitingDependency.as_str() {
+                    let gating_prereqs = self
+                        .work_db
+                        .gating_prereqs_for(&execution.work_item_id)
+                        .unwrap_or_default();
+                    if let Some(blocker_id) = gating_prereqs.first().map(String::as_str) {
+                        self.record_dispatch_wait_reason(
+                            execution,
+                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WAITING_DEPENDENCY,
+                            Some(blocker_id),
+                        );
+                    }
+                    self.publish_dispatch_runtime_changed(std::slice::from_ref(execution), "gating_prereqs_blocked")
+                        .await;
                     // The claim transaction rejects gated rows, so emit the
                     // terminal timeline event here to keep the claim from being
                     // reported as a stalled launch.
@@ -562,7 +587,10 @@ impl ExecutionCoordinator {
                             DispatchEvent::new(Stage::HostSelected, DispatchOutcome::Error, &execution.id)
                                 .with_work_item(&execution.work_item_id)
                                 .with_worker(worker_id)
-                                .with_details(serde_json::json!({"reason": "gating_prereqs_blocked"})),
+                                .with_details(serde_json::json!({
+                                    "reason": "gating_prereqs_blocked",
+                                    "gating_prereqs": gating_prereqs,
+                                })),
                         )
                         .await;
                 }
@@ -790,7 +818,9 @@ impl ExecutionCoordinator {
         // ever actually dispatching).
         match self.resolve_chain_hold(execution).await {
             Ok(ChainHold::Blocked {
-                sibling, review_held, ..
+                sibling,
+                review_held,
+                queue_len,
             }) => {
                 tracing::warn!(
                     execution_id = %execution.id,
@@ -832,6 +862,13 @@ impl ExecutionCoordinator {
                         ?err,
                         "failed to release dispatch claim after chain-serialization backstop"
                     );
+                }
+                let wait_reason = self.chain_serialized_wait_reason(&sibling, review_held, queue_len);
+                if let Some(updated) =
+                    self.record_dispatch_wait_reason(execution, &wait_reason, Some(&sibling.work_item_id))
+                {
+                    self.publish_dispatch_runtime_changed(&[updated], "chain_serialized")
+                        .await;
                 }
                 return Err(anyhow::anyhow!(
                     "serialized: execution {} for work_item {} deferred behind live chain sibling {} (work_item {})",
@@ -884,25 +921,32 @@ impl ExecutionCoordinator {
         match self.work_db.gating_prereqs_for(&execution.work_item_id) {
             Ok(prereqs) if !prereqs.is_empty() => {
                 let names = prereqs.join(", ");
+                let primary_blocker = prereqs.first().map(String::as_str);
                 tracing::warn!(
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,
                     gating_prereqs = %names,
                     "spawn_attempt: execution for gated work item — downgrading to waiting_dependency and skipping dispatch",
                 );
-                if let Err(err) = self.work_db.downgrade_ready_to_waiting_dependency(&execution.id) {
+                if let Err(err) = self
+                    .work_db
+                    .downgrade_ready_to_waiting_dependency_with_blocker(&execution.id, primary_blocker)
+                {
                     tracing::error!(
                         execution_id = %execution.id,
                         ?err,
                         "spawn_attempt: failed to downgrade gated execution",
                     );
                 }
+                self.publish_dispatch_runtime_changed(std::slice::from_ref(execution), "gating_prereqs_blocked")
+                    .await;
                 // Emit a terminal event so the dispatch timeline advances
                 // past `worker_claimed/ok` immediately and the stall
                 // watchdog doesn't misattribute the hold to worker claim.
-                // The execution is downgraded to `waiting_dependency` (not
-                // failed); on gate clearance `dep_unblock_sweep` re-promotes
-                // it to `ready` and the next kick re-dispatches.
+                // The execution is downgraded to `waiting_dependency` with
+                // the gating prerequisite recorded as its blocker; when that
+                // prerequisite reaches a satisfied status, the cascade
+                // re-queues this execution to `ready` for the next drain pass.
                 self.dispatch_events
                     .emit(
                         DispatchEvent::new(Stage::HostSelected, DispatchOutcome::Error, &execution.id)
@@ -1554,7 +1598,9 @@ impl ExecutionCoordinator {
         // spawn step.
         match self.resolve_chain_hold(execution).await {
             Ok(ChainHold::Blocked {
-                sibling, review_held, ..
+                sibling,
+                review_held,
+                queue_len,
             }) => {
                 tracing::error!(
                     execution_id = %execution.id,
@@ -1595,6 +1641,13 @@ impl ExecutionCoordinator {
                         ?err,
                         "failed to release dispatch claim after post-lease chain-sibling refusal"
                     );
+                }
+                let wait_reason = self.chain_serialized_wait_reason(&sibling, review_held, queue_len);
+                if let Some(updated) =
+                    self.record_dispatch_wait_reason(execution, &wait_reason, Some(&sibling.work_item_id))
+                {
+                    self.publish_dispatch_runtime_changed(&[updated], "chain_serialized")
+                        .await;
                 }
                 return Err(anyhow!(
                     "serialized: execution {} for work_item {} refused after lease — chain sibling {} (work_item {}) went live",

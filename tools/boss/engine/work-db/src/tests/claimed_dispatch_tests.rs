@@ -359,3 +359,255 @@ fn board_restore_does_not_take_a_drains_claim() {
         ExecutionStatus::Claimed
     );
 }
+
+#[test]
+fn gating_demotion_records_waiting_dependency_and_blocker_overwriting_dispatching() {
+    let db = WorkDb::open(temp_db_path("gating-demote-wait-reason")).unwrap();
+    let product = create_test_product(&db);
+    let prereq = create_test_chore(&db, product.id.clone(), "Prerequisite PR");
+    let dependent = create_test_chore_manual(&db, product.id.clone(), "Dependent PR");
+    db.add_dependency(AddDependencyInput {
+        dependent: dependent.id.clone(),
+        prerequisite: prereq.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    // Case 1: Host selection demotion after `dispatching` was already stamped.
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(dependent.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Claimed)
+                .build(),
+        )
+        .unwrap();
+    db.set_dispatch_wait_reason(&exec.id, "dispatching").unwrap();
+    assert!(
+        db.downgrade_ready_to_waiting_dependency_with_blocker(&exec.id, Some(&prereq.id))
+            .unwrap()
+    );
+    let after = db.get_execution(&exec.id).unwrap();
+    assert_eq!(after.status, ExecutionStatus::WaitingDependency);
+    let snap = db.dispatch_wait_snapshot(&exec.id).unwrap();
+    assert_eq!(snap.reason.as_deref(), Some("waiting_dependency"));
+    assert_eq!(snap.blocker_id.as_deref(), Some(prereq.id.as_str()));
+    assert!(snap.since.is_some());
+    let runtime = db.get_task_runtime(&dependent.id).unwrap();
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("waiting_dependency"));
+    assert_eq!(
+        runtime.dispatch_wait_blocker.as_ref().map(|b| b.work_item_id.as_str()),
+        Some(prereq.id.as_str())
+    );
+    assert!(
+        runtime
+            .dispatch_wait_label
+            .as_deref()
+            .is_some_and(|label| label.contains("Prerequisite PR")),
+        "expected label naming prerequisite, got {:?}",
+        runtime.dispatch_wait_label
+    );
+
+    // Case 2: Claim-time demotion (`claim_execution_for_dispatch`) also records wait + blocker.
+    let exec2 = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(dependent.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.set_dispatch_wait_reason(&exec2.id, "pool_exhausted").unwrap();
+    assert_eq!(
+        db.claim_execution_for_dispatch(&exec2.id).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    let after2 = db.get_execution(&exec2.id).unwrap();
+    assert_eq!(after2.status, ExecutionStatus::WaitingDependency);
+    let snap2 = db.dispatch_wait_snapshot(&exec2.id).unwrap();
+    assert_eq!(snap2.reason.as_deref(), Some("waiting_dependency"));
+    assert_eq!(snap2.blocker_id.as_deref(), Some(prereq.id.as_str()));
+    assert!(snap2.since.is_some());
+}
+
+fn review_batch_input(cycle_root_id: String, pr_url: &str, pr_number: i64, target_sha: &str) -> ReviewBatchCreateInput {
+    use boss_protocol::{ReviewClassification, ReviewLanguageBucket, ReviewProfile};
+    let classification = ReviewClassification::builder()
+        .changed_files(vec![
+            "tools/boss/engine/dispatch/src/coordinator/execution.rs".to_owned(),
+        ])
+        .complexity_flags(vec![])
+        .has_production_code(true)
+        .metadata_missing(vec![])
+        .production_languages(vec![ReviewLanguageBucket::Rust])
+        .profile(ReviewProfile::Standard)
+        .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+        .additions(12)
+        .deletions(3)
+        .build();
+    ReviewBatchCreateInput::builder()
+        .cycle_root_id(cycle_root_id)
+        .base_sha("base-sha")
+        .classification(classification)
+        .phase(ReviewBatchPhase::PreMerge)
+        .pr_number(pr_number)
+        .pr_url(pr_url)
+        .target_sha(target_sha)
+        .build()
+}
+
+#[tokio::test]
+async fn prereq_done_requeues_parked_review_batch_members_and_emits_dispatch_ready() {
+    let db = WorkDb::open(temp_db_path("prereq-wakes-review-batch")).unwrap();
+    let product = create_test_product(&db);
+    let prereq = create_test_chore(&db, product.id.clone(), "Prerequisite PR");
+    let dependent = create_test_chore_manual(&db, product.id.clone(), "Reviewed PR");
+    let pr_url = "https://github.com/example/repo/pull/4329";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', autostart = 0, pr_url = ?2 WHERE id = ?1",
+            params![dependent.id, pr_url],
+        )
+        .unwrap();
+
+    // Create a pre-merge review batch with both Claude and Codex reviewers.
+    let ReviewBatchDispatch::Created { executions, .. } = db
+        .create_pre_merge_review_batch(
+            review_batch_input(dependent.id.clone(), pr_url, 4329, "cee113c"),
+            "https://github.com/example/repo",
+        )
+        .unwrap()
+    else {
+        panic!("expected new pre-merge review batch");
+    };
+    assert_eq!(executions.len(), 2);
+
+    // Wire the blocking prerequisite and park both reviewers as host selection does.
+    db.add_dependency(AddDependencyInput {
+        dependent: dependent.id.clone(),
+        prerequisite: prereq.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    for exec in &executions {
+        db.set_dispatch_wait_reason(&exec.id, "dispatching").unwrap();
+        assert!(
+            db.downgrade_ready_to_waiting_dependency_with_blocker(&exec.id, Some(&prereq.id))
+                .unwrap()
+        );
+    }
+
+    let mut sub = db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::DispatchReady,
+    ));
+
+    // Mark the prerequisite done — both review-batch members must immediately
+    // re-queue to `ready` with cleared wait state and emit DispatchReady.
+    db.update_work_item(
+        &prereq.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+
+    for exec in &executions {
+        let after = db.get_execution(&exec.id).unwrap();
+        assert_eq!(
+            after.status,
+            ExecutionStatus::Ready,
+            "review batch member {} must re-queue immediately when prereq completes",
+            exec.id
+        );
+        let snap = db.dispatch_wait_snapshot(&exec.id).unwrap();
+        assert_eq!(snap.reason, None, "wait reason must clear on re-queue");
+        assert_eq!(snap.blocker_id, None, "blocker_id must clear on re-queue");
+        assert_eq!(snap.since, None, "wait_since must clear on re-queue");
+    }
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), sub.recv())
+            .await
+            .expect("DispatchReady must be published promptly"),
+        Some(boss_event_bus::Event::DispatchReady),
+        "re-queuing parked executions must publish Event::DispatchReady for the next drain pass"
+    );
+}
+
+#[test]
+fn multiple_prereqs_refreshes_blocker_then_wakes_on_final_prereq_completion() {
+    let db = WorkDb::open(temp_db_path("multi-prereq-refresh")).unwrap();
+    let product = create_test_product(&db);
+    let prereq_a = create_test_chore(&db, product.id.clone(), "Prereq A");
+    let prereq_b = create_test_chore(&db, product.id.clone(), "Prereq B");
+    let dependent = create_test_chore_manual(&db, product.id.clone(), "Reviewed PR");
+    let pr_url = "https://github.com/example/repo/pull/4330";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', autostart = 0, pr_url = ?2 WHERE id = ?1",
+            params![dependent.id, pr_url],
+        )
+        .unwrap();
+    let ReviewBatchDispatch::Created { executions, .. } = db
+        .create_pre_merge_review_batch(
+            review_batch_input(dependent.id.clone(), pr_url, 4330, "abc1234"),
+            "https://github.com/example/repo",
+        )
+        .unwrap()
+    else {
+        panic!("expected new pre-merge review batch");
+    };
+    for prereq in [&prereq_a, &prereq_b] {
+        db.add_dependency(AddDependencyInput {
+            dependent: dependent.id.clone(),
+            prerequisite: prereq.id.clone(),
+            relation: None,
+        })
+        .unwrap();
+    }
+    for exec in &executions {
+        assert!(
+            db.downgrade_ready_to_waiting_dependency_with_blocker(&exec.id, Some(&prereq_a.id))
+                .unwrap()
+        );
+    }
+
+    // First prerequisite finishes: executions stay waiting_dependency, blocker refreshes to B.
+    db.update_work_item(
+        &prereq_a.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    for exec in &executions {
+        assert_eq!(
+            db.get_execution(&exec.id).unwrap().status,
+            ExecutionStatus::WaitingDependency
+        );
+        let snap = db.dispatch_wait_snapshot(&exec.id).unwrap();
+        assert_eq!(snap.reason.as_deref(), Some("waiting_dependency"));
+        assert_eq!(snap.blocker_id.as_deref(), Some(prereq_b.id.as_str()));
+    }
+
+    // Final prerequisite finishes: both executions re-queue to Ready immediately.
+    db.update_work_item(
+        &prereq_b.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    for exec in &executions {
+        assert_eq!(db.get_execution(&exec.id).unwrap().status, ExecutionStatus::Ready);
+        let snap = db.dispatch_wait_snapshot(&exec.id).unwrap();
+        assert_eq!(snap.reason, None);
+        assert_eq!(snap.blocker_id, None);
+    }
+}

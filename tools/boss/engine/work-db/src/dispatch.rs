@@ -2319,6 +2319,9 @@ impl WorkDb {
                 "UPDATE work_executions
                  SET status = 'abandoned',
                      finished_at = COALESCE(finished_at, ?2),
+                     dispatch_wait_reason = NULL,
+                     dispatch_wait_since = NULL,
+                     dispatch_wait_blocker_id = NULL,
                      cancel_source = ?3,
                      cancel_actor = ?4,
                      cancel_reason = ?5
@@ -2374,15 +2377,47 @@ impl WorkDb {
     /// have been promoted or settled by a concurrent path. Returns `true`
     /// when the row was actually updated.
     pub fn downgrade_ready_to_waiting_dependency(&self, execution_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let affected = conn.execute(
-            "UPDATE work_executions
-             SET status = 'waiting_dependency'
-             WHERE id = ?1
-               AND status IN ('ready', 'claimed')",
-            rusqlite::params![execution_id],
+        self.downgrade_ready_to_waiting_dependency_with_blocker(execution_id, None)
+    }
+
+    /// Like [`Self::downgrade_ready_to_waiting_dependency`], and persists the
+    /// gating prerequisite as `dispatch_wait_reason = 'waiting_dependency'` /
+    /// `dispatch_wait_blocker_id = <prereq>` (falling back to the first live
+    /// gating prerequisite on the work item when `blocker_id` is `None`).
+    /// Clears stale startup phases (`dispatching`, etc.) even when no blocker
+    /// is present, and publishes `ExecutionStatusChanged` after commit.
+    pub fn downgrade_ready_to_waiting_dependency_with_blocker(
+        &self,
+        execution_id: &str,
+        blocker_id: Option<&str>,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(existing) = query_execution(&tx, execution_id)? else {
+            return Ok(false);
+        };
+        if !matches!(existing.status, ExecutionStatus::Ready | ExecutionStatus::Claimed) {
+            return Ok(false);
+        }
+        let resolved_blocker = match blocker_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => Some(id.to_owned()),
+            None => deps::gating_prereqs_for(&tx, &existing.work_item_id)?
+                .into_iter()
+                .next(),
+        };
+        let affected = super::dispatch_claim::demote_execution_to_waiting_dependency_on(
+            &tx,
+            execution_id,
+            resolved_blocker.as_deref(),
         )?;
-        Ok(affected > 0)
+        if !affected {
+            return Ok(false);
+        }
+        let mut pending = PendingEvents::new();
+        let demoted = query_execution(&tx, execution_id).require("execution", execution_id)?;
+        stage_execution_status_changed(&mut pending, &demoted);
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(true)
     }
 
     /// Restore a refused board launch only while it is still queued. A
@@ -2483,7 +2518,10 @@ impl WorkDb {
             crate::task_status_audit::abandon_cause::STALE_REVISION_RETIRED,
             "UPDATE work_executions
              SET status = 'abandoned',
-                 finished_at = COALESCE(finished_at, ?2)
+                 finished_at = COALESCE(finished_at, ?2),
+                 dispatch_wait_reason = NULL,
+                 dispatch_wait_since = NULL,
+                 dispatch_wait_blocker_id = NULL
              WHERE id = ?1
                AND status IN ('ready', 'claimed')",
             params![execution_id, now],
