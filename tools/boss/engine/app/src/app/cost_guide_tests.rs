@@ -246,6 +246,7 @@ async fn usage_rows_list_review_guide_executions_under_their_owning_task() {
     let (state, _dir) = seeded_state();
     let request = |group_by: Vec<UsageDimension>| {
         FrontendRequest::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+            time_zone: None,
             since_epoch_s: SINCE,
             until_epoch_s: UNTIL,
             filters: Vec::new(),
@@ -626,6 +627,7 @@ async fn usage_rows_handler_reports_duration_across_real_dispatch_resume_and_fin
         &state,
         handle_get_token_usage_rows,
         FrontendRequest::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+            time_zone: None,
             since_epoch_s: first_started - 10,
             until_epoch_s: final_finished + 10,
             filters: vec![boss_protocol::UsageFilter {

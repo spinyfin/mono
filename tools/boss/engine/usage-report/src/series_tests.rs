@@ -1457,3 +1457,46 @@ fn dollar_normalizers_without_denominators_or_prices_are_gaps() {
     assert_eq!(ratios.usd_per_completed_task, None);
     assert_eq!(ratios.usd_per_pr, None);
 }
+
+#[test]
+fn local_days_bucket_every_fact_across_midnight_and_dst() {
+    use chrono::DateTime;
+    let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+    // Each pair straddles local midnight, including the spring/fall DST day.
+    for (evening, midnight, start) in [
+        ("2026-12-12T05:30:00Z", "2026-12-12T06:00:00Z", "2026-12-11T06:00:00Z"),
+        ("2026-03-09T04:30:00Z", "2026-03-09T05:00:00Z", "2026-03-08T06:00:00Z"),
+        ("2026-11-02T05:30:00Z", "2026-11-02T06:00:00Z", "2026-11-01T05:00:00Z"),
+    ] {
+        let start = ts(start);
+        let evening = ts(evening);
+        let midnight = ts(midnight);
+        let query = UsageSeriesQuery {
+            time_zone: Some("America/Chicago".into()),
+            bucket: Some(UsageBucketWidth::Day),
+            ..series_query(start, midnight + 1)
+        };
+        let mut execution = exec("e", "t", "completed", evening);
+        execution.execution_pr_url = Some("https://github.com/example/repo/pull/1".into());
+        let records = UsageSeriesRecords {
+            runs: vec![with_tokens(
+                run("r", "e", "t", evening),
+                Some(100),
+                Some(50),
+                Some(0),
+                Some(0),
+                None,
+            )],
+            finished_executions: vec![execution, exec("next", "t", "completed", midnight)],
+            tasks: vec![task("t", "t", Some(evening))],
+        };
+        let report = build_usage_series_report(&query, &records, None);
+        assert_eq!(report.buckets[0].start_epoch_s, start);
+        assert_eq!(report.buckets[1].start_epoch_s, midnight);
+        let cell = &report.buckets[0].cells[0];
+        assert_eq!(cell.measurement.total_tokens, 150);
+        assert_eq!(cell.distinct_prs, 1);
+        assert_eq!(cell.executions_completed, 1);
+        assert_eq!(cell.tasks_completed, 1);
+    }
+}
