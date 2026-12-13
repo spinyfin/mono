@@ -630,9 +630,7 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
     // Needs Attention. Question-kind attention groups are the same surface;
     // independent follow-up groups stay visible.
     let writer_pending = task.kind == TaskKind::Revision && inputs.pending_writers.contains(&task.id);
-    if !writer_pending
-        && let Some(question) = task.operator_question.as_ref()
-    {
+    if !writer_pending && let Some(question) = task.operator_question.as_ref() {
         attentions.push(nav::Attention {
             id: question.id.clone(),
             kind: nav::HumanAction::Question,
