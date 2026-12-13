@@ -187,6 +187,266 @@ fn ended_undelivered_conflict_revision_in_review_is_retired_without_hiding_deliv
     }
 }
 
+#[test]
+fn trigger_ended_merge_request_clears_conflict_dequeue_without_new_head() {
+    // 1. Trigger via `merge_intents_follow_task` (parking the item) with no new head.
+    let db = test_db();
+    let (product, id) = seed_review_chore(&db, "trigger-ended-park");
+    rejected(&db, &id, Some("original"));
+    assert_eq!(
+        get_chore(&db, &product, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some("queue_rejected_conflict")
+    );
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET parked_at = '10' WHERE id = ?1", [&id])
+        .unwrap();
+
+    let conn = db.connect().unwrap();
+    let (task_reason, intent_status, watermark): (Option<String>, String, Option<i64>) = conn
+        .query_row(
+            "SELECT t.github_dequeue_reason, mi.status, mi.last_dequeue_at
+             FROM tasks t JOIN merge_intents mi ON mi.work_item_id = t.id WHERE t.id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(task_reason, None);
+    assert_eq!(intent_status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(watermark, Some(2), "replay watermark must be preserved");
+    drop(conn);
+
+    let after = get_chore(&db, &product, &id);
+    assert_ne!(
+        after.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some("queue_rejected_conflict")
+    );
+
+    // 2. Trigger via `merge_intents_end_on_revision` (non-remediation revision) with no new head.
+    let db = test_db();
+    let (product, id) = seed_review_chore(&db, "trigger-ended-revision");
+    rejected(&db, &id, Some("original"));
+    db.create_revision(
+        boss_protocol::CreateRevisionInput::builder()
+            .parent_task_id(&id)
+            .description("Address review feedback")
+            .created_via("human")
+            .build(),
+        &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+    )
+    .unwrap();
+    let conn = db.connect().unwrap();
+    let (task_reason, intent_status, watermark): (Option<String>, String, Option<i64>) = conn
+        .query_row(
+            "SELECT t.github_dequeue_reason, mi.status, mi.last_dequeue_at
+             FROM tasks t JOIN merge_intents mi ON mi.work_item_id = t.id WHERE t.id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(task_reason, None);
+    assert_eq!(intent_status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(watermark, Some(2));
+    drop(conn);
+    assert_ne!(
+        get_chore(&db, &product, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some("queue_rejected_conflict")
+    );
+}
+
+#[test]
+fn clear_dequeue_migration_backfills_ended_rows_and_reconcile_clears_orphan_intent_reason() {
+    // Pre-existing row already in ended state before migration runs.
+    let db = test_db();
+    let (_product, id) = seed_review_chore(&db, "backfill-ended-dequeue");
+    rejected(&db, &id, Some("original"));
+    let conn = db.connect().unwrap();
+    conn.execute_batch("DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end;")
+        .unwrap();
+    conn.execute(
+        "UPDATE merge_intents SET status = 'invalidated', ended_at = '5' WHERE work_item_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    let before_reason: Option<String> = conn
+        .query_row("SELECT github_dequeue_reason FROM tasks WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(before_reason.as_deref(), Some("merge_conflict"));
+
+    crate::merge_intent::migrate_clear_dequeue_on_end(&conn).unwrap();
+    let (after_reason, watermark): (Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT t.github_dequeue_reason, mi.last_dequeue_at
+             FROM tasks t JOIN merge_intents mi ON mi.work_item_id = t.id WHERE t.id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after_reason, None);
+    assert_eq!(watermark, Some(2));
+    drop(conn);
+
+    // Orphan intent.last_dequeue_reason when tasks.github_dequeue_reason is already NULL.
+    let db = test_db();
+    let (product, id) = seed_review_chore(&db, "orphan-intent-reason");
+    rejected(&db, &id, Some("original"));
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET github_dequeue_reason = NULL, github_dequeue_pr_url = NULL,
+                              github_dequeue_at = NULL, github_dequeue_head_sha = NULL
+             WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    poll(&db, &id, "success", "replacement");
+    let intent_reason: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT last_dequeue_reason FROM merge_intents WHERE work_item_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(intent_reason, None);
+    assert!(get_chore(&db, &product, &id).merge_blocking_state.is_none());
+}
+
+#[test]
+fn deferred_conflict_with_lapsed_or_invalidated_intent_agrees_between_subtitle_and_popover() {
+    for status in [
+        boss_protocol::MERGE_INTENT_LAPSED,
+        boss_protocol::MERGE_INTENT_INVALIDATED,
+    ] {
+        let mut task = Task::builder()
+            .id("card")
+            .product_id("product")
+            .name("PR with deferred conflict")
+            .description("")
+            .created_at("1")
+            .updated_at("1")
+            .kind(TaskKind::Chore)
+            .status(TaskStatus::InReview)
+            .pr_url(PR)
+            .pr_mergeable_state("conflicting")
+            .conflict_resolution_deferred(true)
+            .merge_intent(
+                boss_protocol::MergeIntent::builder()
+                    .id("intent-1")
+                    .work_item_id("card")
+                    .pr_url(PR)
+                    .status(status)
+                    .reason(boss_protocol::MERGE_INTENT_REASON_ATTEMPT_ENDED)
+                    .detail("Merge request ended. Merge again to retry.")
+                    .requested_at("1")
+                    .build(),
+            )
+            .build();
+        let signals = MergeBlockingSignals {
+            pr_head_sha: Some("head-1".to_owned()),
+            ..MergeBlockingSignals::default()
+        };
+        crate::merge_blocking::project(&mut task, Some(&signals));
+        let subtitle = task
+            .merge_blocking_state
+            .as_deref()
+            .expect("deferred conflict should project a blocking state");
+        let popover = crate::merge_popover::resolve(&task, None);
+        assert_eq!(subtitle.kind, "conflict", "status={status}");
+        assert_eq!(
+            subtitle.status_line, "Pull request has merge conflicts; resolution waits for a merge request",
+            "status={status}"
+        );
+        assert_eq!(
+            popover.summary, "Merge: waiting to resolve conflicts",
+            "status={status}"
+        );
+        assert_eq!(popover.tone, "neutral", "status={status}");
+    }
+
+    // By contrast, a pending owner decision (`needs_review`) still outranks
+    // a deferred conflict in both projections.
+    let mut needs_review = Task::builder()
+        .id("card")
+        .product_id("product")
+        .name("PR needing review")
+        .description("")
+        .created_at("1")
+        .updated_at("1")
+        .kind(TaskKind::Chore)
+        .status(TaskStatus::InReview)
+        .pr_url(PR)
+        .pr_mergeable_state("conflicting")
+        .conflict_resolution_deferred(true)
+        .merge_intent(
+            boss_protocol::MergeIntent::builder()
+                .id("intent-2")
+                .work_item_id("card")
+                .pr_url(PR)
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .reason(boss_protocol::MERGE_INTENT_REASON_CI_FIX_DECLINED)
+                .detail("Review the fix before merging.")
+                .requested_at("1")
+                .build(),
+        )
+        .build();
+    crate::merge_blocking::project(&mut needs_review, Some(&MergeBlockingSignals::default()));
+    let subtitle = needs_review.merge_blocking_state.as_deref().unwrap();
+    let popover = crate::merge_popover::resolve(&needs_review, None);
+    assert_eq!(subtitle.kind, "merge_blocked");
+    assert_eq!(popover.summary, "Merge: review needed");
+    assert_eq!(popover.tone, "attention");
+}
+
+#[test]
+fn auto_merge_card_without_active_intent_gets_pending_review_admission_lookup() {
+    let db = test_db();
+    let (product, id) = seed_review_chore(&db, "auto-merge-admission");
+    db.update_task_pr_poll_state(
+        &id,
+        crate::PrPollStateInput {
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("head-auto"),
+            merge_queue_state: Some("auto_merge_enabled"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_batches
+             (id, cycle_root_id, base_sha, classification_json, created_at, phase, pr_number, pr_url, status, target_sha, updated_at, generation)
+             VALUES ('batch-failed', ?1, 'base-main', '{}', '1', 'pre_merge', 2143, ?2, 'failed', 'head-auto', '1', 1)",
+            rusqlite::params![id, PR],
+        )
+        .unwrap();
+
+    let card = get_chore(&db, &product, &id);
+    assert!(card.merge_intent.is_none());
+    assert_eq!(card.merge_queue_state.as_deref(), Some("auto_merge_enabled"));
+    let popover = card.merge_popover_status.expect("popover should be attached");
+    assert_eq!(popover.next_actor.as_deref(), Some("boss"));
+    assert!(
+        popover.detail.contains("review admission") || popover.detail.contains("scheduling AI review"),
+        "unexpected popover detail: {} / {}",
+        popover.summary,
+        popover.detail
+    );
+}
+
 fn capture(name: &str, task: &Task, revisions: &[Task]) {
     if let Ok(output) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
         let path = std::path::Path::new(&output).join(format!("{name}.json"));

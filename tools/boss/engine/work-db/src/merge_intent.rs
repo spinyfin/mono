@@ -272,6 +272,61 @@ pub(super) fn migrate_review_fix_hold(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) const CLEAR_DEQUEUE_ON_END_MIGRATION_ID: &str = "20261213_0345_merge_intent_clear_dequeue_on_end";
+
+/// Retire a task's stored GitHub queue departure whenever its active standing
+/// merge request transitions to any terminal state (including trigger-driven
+/// `invalidated`, `withdrawn`, and `closed` transitions), while keeping the
+/// intent's `last_dequeue_at` replay watermark intact. Also clears rows that
+/// already ended before this trigger existed.
+pub(super) fn migrate_clear_dequeue_on_end(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "merge_intents")?
+        || !table_exists(conn, "tasks")?
+        || !crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_reason")?
+    {
+        return Ok(());
+    }
+    let clear_head_sql = if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
+        ", github_dequeue_head_sha = NULL"
+    } else {
+        ""
+    };
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end;
+         CREATE TRIGGER merge_intents_clear_dequeue_on_end
+         AFTER UPDATE OF status ON merge_intents
+         WHEN OLD.status = '{MERGE_INTENT_ACTIVE}' AND NEW.status != '{MERGE_INTENT_ACTIVE}'
+         BEGIN
+             UPDATE tasks
+             SET github_dequeue_reason = NULL,
+                 github_dequeue_pr_url = NULL,
+                 github_dequeue_at = NULL{clear_head_sql}
+             WHERE id = NEW.work_item_id
+               AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = NEW.pr_url);
+         END;
+         UPDATE tasks
+         SET github_dequeue_reason = NULL,
+             github_dequeue_pr_url = NULL,
+             github_dequeue_at = NULL{clear_head_sql}
+         WHERE github_dequeue_reason = 'merge_conflict'
+           AND NOT EXISTS (
+               SELECT 1 FROM merge_intents mi
+               WHERE mi.work_item_id = tasks.id
+                 AND mi.status = '{MERGE_INTENT_ACTIVE}'
+                 AND (tasks.github_dequeue_pr_url IS NULL OR mi.pr_url = tasks.github_dequeue_pr_url)
+           )
+           AND EXISTS (
+               SELECT 1 FROM merge_intents mi
+               WHERE mi.work_item_id = tasks.id
+                 AND mi.status != '{MERGE_INTENT_ACTIVE}'
+                 AND (tasks.github_dequeue_pr_url IS NULL OR mi.pr_url = tasks.github_dequeue_pr_url)
+                 AND (tasks.github_dequeue_at IS NULL
+                      OR (mi.ended_at IS NOT NULL AND CAST(mi.ended_at AS INTEGER) >= tasks.github_dequeue_at))
+           );"
+    ))?;
+    Ok(())
+}
+
 /// Whether `created_via` names an automatic pre-merge PR review-finding
 /// revision (excluding scope-gate decisions/revisions and post-merge follow-ups).
 pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool {

@@ -457,7 +457,13 @@ extension ChatViewModel {
         // including review-phase blocks that have no standalone card.
         let revisions = (inReviewRevisions(forParentTaskID: task.id) + doneRevisions(forParentTaskID: task.id))
             .sorted { ($0.revisionSeq ?? 0) < ($1.revisionSeq ?? 0) }
-            .map(WorkCardRevisionRollup.init(revision:))
+            .map { revision in
+                WorkCardRevisionRollup(
+                    revision: revision,
+                    runtime: taskRuntime(for: revision.id),
+                    liveState: workerLiveState(forTaskID: revision.id)
+                )
+            }
         return WorkCardStatusInputs(
             runtime: runtime,
             inReviewRevisions: revisions,

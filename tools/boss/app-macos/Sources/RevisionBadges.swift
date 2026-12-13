@@ -85,23 +85,33 @@ struct EngineRevisionBadge: View {
 }
 
 /// One rollup line in a Review-lane parent card or Navigator detail header for
-/// a revision. Shows `⟳ R<n>  <description truncated>  ↗`, either selecting the
-/// revision in-app (when `onSelect` is supplied) or linking to the parent PR.
+/// a revision. Shows `⟳ R<n>` in accent color when an execution is live or
+/// queued, and a settled `R<n>` in secondary style once finished.
 /// Consumes [[WorkCardRevisionRollup]] so callers never need a full `WorkTask`.
 struct RevisionRollupLine: View {
     let revision: WorkCardRevisionRollup
     var onSelect: (() -> Void)? = nil
 
+    static func seqLabel(for revision: WorkCardRevisionRollup) -> String? {
+        guard let seq = revision.revisionSeq else { return nil }
+        let short = ShortIDLabel.revision(seq)
+        return revision.isLive ? "⟳ " + short : short
+    }
+
     private var helpText: String {
         "Revision \(revision.revisionSeq.map { "R\($0)" } ?? ""): \(revision.name)"
     }
 
+    private var indicatorColor: Color {
+        revision.isLive ? Color.accentColor : .secondary
+    }
+
     private var rowContent: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if let seq = revision.revisionSeq {
-                Text("⟳ " + ShortIDLabel.revision(seq))
-                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
+            if let label = Self.seqLabel(for: revision) {
+                Text(label)
+                    .font(.system(.caption2, design: .monospaced).weight(revision.isLive ? .semibold : .medium))
+                    .foregroundStyle(indicatorColor)
                     .fixedSize()
             }
             if let reason = revision.blockedReason {
@@ -119,13 +129,13 @@ struct RevisionRollupLine: View {
             if onSelect != nil {
                 Image(systemName: "arrow.up.right")
                     .font(.caption2)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(indicatorColor)
             } else if let prURL = revision.revisionParentPrUrl,
                       let url = URL(string: prURL) {
                 Link(destination: url) {
                     Image(systemName: "arrow.up.right")
                         .font(.caption2)
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(indicatorColor)
                 }
                 .buttonStyle(.plain)
                 .help(helpText)

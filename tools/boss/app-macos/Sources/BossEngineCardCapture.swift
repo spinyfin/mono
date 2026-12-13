@@ -16,7 +16,8 @@ enum BossEngineCardCapture {
                 throw CocoaError(.fileReadCorruptFile)
             }
             let revisions = (payload?["revisions"] as? [[String: Any]] ?? [])
-                .compactMap(parser.parseTask).map(WorkCardRevisionRollup.init(revision:))
+                .compactMap(parser.parseTask)
+                .map { WorkCardRevisionRollup(revision: $0) }
             let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
                 column: .review, inReviewRevisions: revisions, showsMergeWhenReady: true
             ))

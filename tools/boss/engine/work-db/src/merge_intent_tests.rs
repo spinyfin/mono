@@ -895,11 +895,12 @@ fn upgrading_to_lasting_endings_keeps_sentences_and_marks_history_traced() {
             "board_changes_merge_intents_DELETE",
             "board_changes_merge_intents_INSERT",
             "board_changes_merge_intents_UPDATE",
+            "merge_intents_clear_dequeue_on_end",
             "merge_intents_end_automatic_on_head_move",
             "merge_intents_end_on_revision",
             "merge_intents_follow_task",
         ],
-        "the card-clearing head-move trigger is gone and the board journal is whole"
+        "the card-clearing head-move trigger is gone, dequeue-clear remains, and the board journal is whole"
     );
     let journaled_after: i64 = conn
         .query_row("SELECT COUNT(*) FROM board_changes", [], |row| row.get(0))

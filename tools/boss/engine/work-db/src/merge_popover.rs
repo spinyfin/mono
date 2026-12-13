@@ -222,7 +222,12 @@ pub(crate) fn attach(
     let ids: Vec<_> = tasks
         .iter()
         .chain(chores.iter())
-        .filter(|card| card.merge_intent.as_ref().is_some_and(|intent| intent.is_active()))
+        .filter(|card| {
+            !card.status.is_terminal()
+                && card.pr_url.is_some()
+                && crate::merge_blocking::has_requested_merge(card)
+                && matches!(card.ai_review_state.as_deref(), Some("stale" | "not_reviewed"))
+        })
         .map(|card| card.id.as_str())
         .collect();
     let admissions = if ids.is_empty() {
@@ -688,15 +693,16 @@ fn resolve_with_admission(
     let clean = task.pr_mergeable_state.as_deref() == Some("mergeable");
     let blocking = blocking.filter(|state| !(clean && state.kind == "conflict"));
     let kind = blocking.map(|state| state.kind.as_str());
-    if task.pr_mergeable_state.as_deref() == Some("conflicting")
-        || (!clean
-            && (task.blocked_reason.as_deref() == Some("merge_conflict")
-                || matches!(kind, Some("conflict" | "queue_rejected_conflict"))))
-    {
-        if task.conflict_resolution_deferred
-            && task.blocked_reason.as_deref() != Some("merge_conflict")
+    let conflict_state = crate::merge_blocking::current_conflict_over_ended_intent(
+        task,
+        false,
+        ended_intent,
+        revision_in_flight,
+        rereview_pending,
+    );
+    if conflict_state.is_some() || (!clean && matches!(kind, Some("conflict" | "queue_rejected_conflict"))) {
+        if conflict_state == Some(crate::merge_blocking::ConflictResolutionState::Deferred)
             && kind != Some("queue_rejected_conflict")
-            && task.merge_intent.as_ref().is_none_or(|i| !i.is_active())
         {
             return unrequested(
                 task,
@@ -778,8 +784,7 @@ fn resolve_with_admission(
             next,
         );
     }
-    let requested = task.merge_intent.as_ref().is_some_and(|i| i.is_active())
-        || matches!(queue, Some("queued" | "auto_merge_enabled"));
+    let requested = crate::merge_blocking::has_requested_merge(task);
     if task.ci_required_state.as_deref() == Some("fail") {
         let auto_retry = task.ci_failure_classifications.iter().enumerate().any(|(index, c)| {
             c.is_auto_retry()
