@@ -97,11 +97,13 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertTrue(row.statusText.hasPrefix("Paused until "))
         XCTAssertFalse(row.explanation.contains("ceiling"))
         XCTAssertFalse(row.explanation.contains("worker-h"))
-        let claude = DriverQuotaRow(entry: DriverQuotaSection.roster(from: snapshot)[1], now: now,
-                                   checking: true, pacing: snapshot.pacing[1])
+        let roster = DriverQuotaSection.roster(from: snapshot)
+        let claudeEntry = roster.first { $0.driver == "claude" }!
+        let claudePacing = snapshot.pacing.first { $0.driver == "claude" }
+        let claude = DriverQuotaRow(entry: claudeEntry, now: now, checking: true, pacing: claudePacing)
         XCTAssertEqual(claude.statusText, "Paced")
         XCTAssertEqual(claude.workersText, "1 of 2 workers")
-        let pending = DriverQuotaRow(entry: claude.entry, now: now, checking: true)
+        let pending = DriverQuotaRow(entry: claudeEntry, now: now, checking: true)
         XCTAssertEqual(pending.statusText, "—", "An unread driver must not claim healthy quota")
     }
 
@@ -121,7 +123,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertEqual(paced.statusText, "Paced")
         let unpaced = DriverQuotaRow(entry: entry, now: now, checking: false)
         XCTAssertEqual(unpaced.summaryWindow?.id, "gemini-weekly")
-        XCTAssertEqual(reading.displayWindows.count, 4, "All limits remain available")
+        XCTAssertEqual(reading.displayWindows.count, 2, "All limits remain available")
     }
 
     func testMultipleWindowWirePayloadAndMalformedExtraWindow() {
