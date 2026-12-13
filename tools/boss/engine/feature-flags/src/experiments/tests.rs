@@ -811,20 +811,32 @@ fn the_store_ships_every_experiment_inert() {
 
 #[test]
 fn the_store_resolves_coordinator_arms_from_the_live_flags() {
-    assert!(
-        EXPERIMENT_REGISTRY
-            .iter()
-            .all(|spec| spec.lane != Some(ExperimentLane::CoordinatorContext)),
-        "no coordinator-lane experiment is registered yet"
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut flags = crate::test_support::splitting_experiment_flags("laneless", "laneless_ab_split");
+    flags.extend([
+        crate::test_support::experiment_switch("coordinator"),
+        crate::test_support::experiment_split("coordinator_ab_split"),
+    ]);
+    let store = FeatureFlagsStore::with_registries(
+        tmp.path().join("flags.toml"),
+        flags,
+        vec![
+            experiment("laneless", None),
+            experiment("coordinator", Some(ExperimentLane::CoordinatorContext)),
+        ],
     );
-    let laneless = experiment("laneless", None);
-    let on = |name: &str| name == TOKEN_EXPERIMENTS_FLAG || name == laneless.key || name == "laneless_ab_split";
-    assert!(
-        resolve_coordinator_arms(&[laneless], &on).is_empty(),
-        "laneless experiments do not appear on the coordinator arm set"
-    );
-    let on_all = |name: &str| name == TOKEN_EXPERIMENTS_FLAG || name == laneless.key;
-    assert_eq!(resolve_coordinator_arms(&[laneless], &on_all).encode(), "{}");
+    store.set("laneless", true).unwrap();
+    assert!(store.resolve_coordinator_experiment_arms().is_empty());
+    store.set("laneless_ab_split", false).unwrap();
+    assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
+
+    store.set("coordinator", true).unwrap();
+    store.set("coordinator_ab_split", false).unwrap();
+    let arms = store.resolve_coordinator_experiment_arms();
+    assert!(arms.is_treated("coordinator"));
+    assert!(arms.get("laneless").is_none());
+    store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+    assert!(store.resolve_coordinator_experiment_arms().is_empty());
 }
 
 #[test]

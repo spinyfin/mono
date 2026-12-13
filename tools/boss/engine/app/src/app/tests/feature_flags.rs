@@ -246,13 +246,27 @@ async fn setting_or_unsetting_an_unknown_flag_is_refused_without_changing_anythi
 
 #[tokio::test]
 async fn the_pane_listing_names_the_experiment_holding_a_lane() {
-    use boss_feature_flags::{BLOCKING_WAITS_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG};
+    use boss_feature_flags::{ExperimentLane, TOKEN_EXPERIMENTS_FLAG};
 
-    let (state, _dir) = test_server_state();
+    const HOLDER: &str = "local_holder";
+    const HELD: &str = "local_held";
+
+    let mut flags = test_support::splitting_experiment_flags(HOLDER, "local_holder_ab_split");
+    flags.extend([
+        test_support::experiment_switch(HELD),
+        test_support::experiment_split("local_held_ab_split"),
+    ]);
+    let (state, _dir) = test_server_state_with_flag_registries(
+        flags,
+        vec![
+            experiment(HOLDER, Some(ExperimentLane::WorkerPrompt)),
+            experiment(HELD, Some(ExperimentLane::WorkerPrompt)),
+        ],
+    );
     let sink = make_session_sink();
     set(&state, &sink, "master", TOKEN_EXPERIMENTS_FLAG, true, None).await;
-    set(&state, &sink, "holder", BLOCKING_WAITS_EXPERIMENT, true, None).await;
-    set(&state, &sink, "held", CI_FIX_DETAILED_BRIEF_EXPERIMENT, true, None).await;
+    set(&state, &sink, "holder", HOLDER, true, None).await;
+    set(&state, &sink, "held", HELD, true, None).await;
 
     crate::app::engine_meta::handle_list_feature_flags(
         dispatch(&state, &sink, "list"),
@@ -263,11 +277,11 @@ async fn the_pane_listing_names_the_experiment_holding_a_lane() {
         FrontendEvent::FeatureFlagsList { experiments, .. } => {
             let held = experiments
                 .iter()
-                .find(|entry| entry.key == CI_FIX_DETAILED_BRIEF_EXPERIMENT)
-                .expect("ci_fix_detailed_brief is listed");
+                .find(|entry| entry.key == HELD)
+                .expect("local held experiment is listed");
             assert_eq!(held.state, "held");
-            assert_eq!(held.held_by.as_deref(), Some(BLOCKING_WAITS_EXPERIMENT));
-            assert_eq!(held.state_label(), format!("held by {BLOCKING_WAITS_EXPERIMENT}"));
+            assert_eq!(held.held_by.as_deref(), Some(HOLDER));
+            assert_eq!(held.state_label(), format!("held by {HOLDER}"));
         }
         other => panic!("expected feature_flags_list, got {other:?}"),
     }

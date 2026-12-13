@@ -326,7 +326,9 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
         format!("review_guide_source_capture = true\nreview_guide_generation = false\nreview_batch_fanout = true\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\nrevision_gate_bar = true\nrevision_gate_bar_ab_split = false\n{LOCAL_FLAG} = false\n"),
     )
     .unwrap();
-    let store = FeatureFlagsStore::with_registries(path.clone(), vec![test_support::flag(LOCAL_FLAG, true)], vec![]);
+    let mut flags = REGISTRY.clone();
+    flags.push(test_support::flag(LOCAL_FLAG, true));
+    let store = FeatureFlagsStore::with_registries(path.clone(), flags, EXPERIMENT_REGISTRY.clone());
     store.load().expect("stale override entries must not fail load");
     assert!(store.get("review_guide_source_capture").is_none());
     assert!(store.get("review_guide_generation").is_none());

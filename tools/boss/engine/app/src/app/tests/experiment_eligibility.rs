@@ -4,9 +4,12 @@
 
 use super::*;
 use boss_feature_flags::{
-    BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
-    TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+    ExperimentLane, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+    test_support::{self, experiment},
 };
+
+const LOCAL_EXPERIMENT: &str = "local_publisher";
+const LOCAL_SPLIT: &str = "local_publisher_ab_split";
 
 fn publisher_for(state: &Arc<ServerState>) -> BrokerExecutionPublisher {
     BrokerExecutionPublisher::builder()
@@ -38,16 +41,19 @@ fn family_in_arm(key: &str, treated: bool) -> String {
 fn an_unwired_publisher_and_the_noop_publisher_report_control() {
     let (state, _dir) = test_server_state();
     let publisher = publisher_for(&state);
-    assert!(!publisher.experiment_treated(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, "task_a"));
+    assert!(!publisher.experiment_treated(LOCAL_EXPERIMENT, "task_a"));
     assert!(!boss_engine_dispatch::coordinator::NoopExecutionPublisher.experiment_treated("anything", "task_a"));
 }
 
 #[test]
 fn a_wired_publisher_defaults_off_and_matches_the_store_for_treated_control_and_master_off() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = test_server_state_with_flag_registries(
+        test_support::splitting_experiment_flags(LOCAL_EXPERIMENT, LOCAL_SPLIT),
+        vec![experiment(LOCAL_EXPERIMENT, None)],
+    );
     let publisher = publisher_for(&state);
     publisher.set_feature_flags(state.feature_flags.clone());
-    let key = CI_FIX_STANDARD_TIER_V2_EXPERIMENT;
+    let key = LOCAL_EXPERIMENT;
     let treated = family_in_arm(key, true);
     let control = family_in_arm(key, false);
 
@@ -65,10 +71,7 @@ fn a_wired_publisher_defaults_off_and_matches_the_store_for_treated_control_and_
     }
 
     // With the split off every family is treated.
-    state
-        .feature_flags
-        .set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, false)
-        .unwrap();
+    state.feature_flags.set(LOCAL_SPLIT, false).unwrap();
     assert!(publisher.experiment_treated(key, &control));
 
     // The master switch stops it for everyone.
@@ -83,15 +86,25 @@ fn a_wired_publisher_defaults_off_and_matches_the_store_for_treated_control_and_
 
 #[test]
 fn a_family_whose_lane_is_held_by_another_experiment_is_not_treated() {
-    let (state, _dir) = test_server_state();
+    const HOLDER: &str = "local_holder";
+    const HELD: &str = "local_held";
+    let mut flags = test_support::splitting_experiment_flags(HOLDER, "local_holder_ab_split");
+    flags.extend([
+        test_support::experiment_switch(HELD),
+        test_support::experiment_split("local_held_ab_split"),
+    ]);
+    let (state, _dir) = test_server_state_with_flag_registries(
+        flags,
+        vec![
+            experiment(HOLDER, Some(ExperimentLane::WorkerPrompt)),
+            experiment(HELD, Some(ExperimentLane::WorkerPrompt)),
+        ],
+    );
     let publisher = publisher_for(&state);
     publisher.set_feature_flags(state.feature_flags.clone());
-    state.feature_flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-    state
-        .feature_flags
-        .set(boss_feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT, true)
-        .unwrap();
-    let held = boss_feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT;
+    state.feature_flags.set(HOLDER, true).unwrap();
+    state.feature_flags.set(HELD, true).unwrap();
+    let held = HELD;
     for n in 0..50 {
         let family = format!("task_family_{n}");
         assert!(!publisher.experiment_treated(held, &family), "{family}");
@@ -101,8 +114,8 @@ fn a_family_whose_lane_is_held_by_another_experiment_is_not_treated() {
         );
     }
     // The holder itself still runs for families in its treatment bucket.
-    let holder_treated = family_in_arm(BLOCKING_WAITS_EXPERIMENT, true);
-    assert!(publisher.experiment_treated(BLOCKING_WAITS_EXPERIMENT, &holder_treated));
+    let holder_treated = family_in_arm(HOLDER, true);
+    assert!(publisher.experiment_treated(HOLDER, &holder_treated));
 }
 
 async fn rpc_round_trip(
