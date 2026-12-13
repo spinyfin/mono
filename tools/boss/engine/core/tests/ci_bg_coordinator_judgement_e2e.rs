@@ -819,9 +819,12 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
     let spawn_token = db.bg_coordinator_record()?.expect("bg record").spawn_token;
     match bg
         .send_request(&FrontendRequest::WriteGatekeeperNotes {
-            event_id: event_id.clone(),
-            spawn_token,
-            body: "unauthorized note".into(),
+            input: boss_protocol::WriteGatekeeperNotesInput {
+                event_id: event_id.clone(),
+                spawn_token,
+                body: "unauthorized note".into(),
+                session: false,
+            },
         })
         .await?
     {
