@@ -2551,6 +2551,18 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
                 settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
                 assert_eq!(f.open_decision_chores().len(), 1);
             }
+            Decision::NeedsOwnerJudgement(escalation) => {
+                assert!(f.github.merges().is_empty());
+                let held = f
+                    .standing()
+                    .expect("owner judgement hold must keep the intent and ask the owner");
+                assert_eq!(
+                    held.reason.as_deref(),
+                    Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+                );
+                assert!(held.detail.unwrap().contains(&escalation.summary));
+                assert_eq!(f.open_decision_chores().len(), 1);
+            }
             Decision::NeedsReview(detail) => {
                 assert!(f.github.merges().is_empty());
                 let held = f

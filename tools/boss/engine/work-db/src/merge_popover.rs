@@ -378,7 +378,7 @@ fn load_reviews(
          JOIN merge_intents i ON i.id = json_extract(wanted.value, '$.id')
              AND i.decided_head_sha = json_extract(wanted.value, '$.head')
          JOIN merge_intent_review_attempts r ON r.intent_id = i.id AND r.head_sha = i.decided_head_sha
-         WHERE r.error_class IS NULL",
+         WHERE (r.error_class IS NULL OR r.error_class = 'owner_judgement_required')",
     )?;
     let rows = statement.query_map([serde_json::to_string(&ids)?], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
@@ -919,6 +919,16 @@ fn resolve_with_admission(
             );
         }
         _ => {}
+    }
+    if task.merge_intent.as_ref().is_some_and(|i| {
+        i.is_active() && i.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    }) {
+        return status(
+            "Merge: reviewing automatic fix",
+            "Boss is running an automatic AI review on the automatic fix before continuing the merge. You do not need to do anything yet.",
+            "progress",
+            MergeStep::Boss,
+        );
     }
     if let Some(blocking) = blocking {
         if blocking.next_actor.as_deref() == Some("boss") {

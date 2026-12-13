@@ -945,6 +945,20 @@ impl WorkDb {
             require_gate_passing_verdict,
         )?;
 
+        if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+            && !stale_head
+            && input.gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
+            && remediating_task_id.is_none()
+        {
+            let _ = crate::merge_intent_continuation::approve_merge_intent_after_delta_review_in_tx(
+                &tx,
+                &mut pending,
+                &batch.cycle_root_id,
+                &batch.pr_url,
+                &batch.target_sha,
+            )?;
+        }
+
         // A clean pass can leave every row in the same status. Publish the
         // changed projection after commit rather than relying on a later
         // worker-stop or PR-poll event to happen to refresh the card.

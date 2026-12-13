@@ -52,11 +52,38 @@ const MALFORMED_REPLY_RETRIES: usize = 2;
 /// context leaves ample room for the prompt, tool schema and 2,000-token reply.
 pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 
+/// Extra item-level context for a merge-intent repair check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairReviewContext {
+    /// Recorded explicit owner decisions on this work item (answered operator
+    /// questions, accepted/rejected scope decisions). Used only to detect when
+    /// an automatic fix reverses an explicit owner decision.
+    pub owner_decisions: Vec<String>,
+}
+
+/// Concrete explanation when an automatic repair genuinely needs owner
+/// judgement rather than automated delta AI review (for example, it touches
+/// files outside the PR's original scope beyond what conflict resolution
+/// requires, or reverses an explicit owner decision recorded on the item).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerJudgementEscalation {
+    /// One-line plain summary for the card and popover.
+    pub summary: String,
+    /// Concrete plain-language context explaining what changed and why it needs
+    /// the owner's call.
+    pub reason: String,
+    /// Detailed breakdown (affected files / reversed decision).
+    pub detail: String,
+    /// Optional structured review for popover rendering.
+    pub review: Option<MergeRepairReview>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Equivalent(String),
     NeedsReview(String),
     StructuredNeedsReview(MergeRepairReview),
+    NeedsOwnerJudgement(OwnerJudgementEscalation),
 }
 
 /// A transport or rate-limit failure. Retrying can succeed; this never
@@ -75,6 +102,21 @@ impl std::error::Error for TransientFailure {}
 #[async_trait]
 pub trait RepairReview: Send + Sync {
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure>;
+
+    /// Like [`Self::assess`], with recorded item-level context so changes that
+    /// genuinely need owner judgement (reversing a recorded owner decision, or
+    /// touching files outside the PR's original scope beyond what conflict
+    /// resolution requires) are returned as [`Decision::NeedsOwnerJudgement`].
+    async fn assess_for_merge_intent(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        let _ = context;
+        self.assess(pr_url, approved, repaired).await
+    }
 
     async fn assess_review_fix(
         &self,
@@ -159,6 +201,30 @@ impl LiveRepairReview {
             Err(err) => from_source_error(err),
         }
     }
+
+    /// Same dispatch as [`RepairReview::assess_for_merge_intent`] with an
+    /// injected comparison fetcher so tests can exercise owner-judgement
+    /// escalation detection.
+    pub async fn assess_for_merge_intent_with(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        match self.repair_comparison_with(fetcher, pr_url, approved, repaired).await {
+            Ok(comparison) => {
+                assess_comparison_with_context(
+                    &comparison,
+                    &ModelReviewer(boss_engine_utility_model::provider()),
+                    context,
+                )
+                .await
+            }
+            Err(err) => from_source_error(err),
+        }
+    }
     async fn repair_comparison_with(
         &self,
         fetcher: &dyn SourceFetcher,
@@ -215,6 +281,17 @@ impl Default for LiveRepairReview {
 impl RepairReview for LiveRepairReview {
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
         self.assess_with(&source::GithubFetcher, pr_url, approved, repaired)
+            .await
+    }
+
+    async fn assess_for_merge_intent(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        self.assess_for_merge_intent_with(&source::GithubFetcher, pr_url, approved, repaired, context)
             .await
     }
 
@@ -283,6 +360,7 @@ fn repair_review_schema() -> Value {
                                 "changed_test",
                                 "reverted_docs",
                                 "behavior_change",
+                                "reversed_owner_decision",
                                 "other"
                             ]
                         },
@@ -318,13 +396,116 @@ async fn assess_comparison(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
-    let decision = assess_comparison_inner(comparison, reviewer).await?;
+    let decision = assess_comparison_inner(comparison, reviewer, &[]).await?;
     Ok(binary::record_changes(decision, comparison))
+}
+
+async fn assess_comparison_with_context(
+    comparison: &RangeDiff,
+    reviewer: &dyn SemanticReviewer,
+    context: &RepairReviewContext,
+) -> Result<Decision, TransientFailure> {
+    let decision = assess_comparison_inner(comparison, reviewer, &context.owner_decisions).await?;
+    let decision = binary::record_changes(decision, comparison);
+    Ok(maybe_escalate_out_of_scope(decision, comparison))
+}
+
+/// Authored non-lockfile files present in the repaired PR diff that were not
+/// part of the originally approved PR diff and (when rebased onto a newer base
+/// with `current_main` available) were not touched by `main` either.
+pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
+    let rebased = comparison.before.merge_base != comparison.after.merge_base;
+    if rebased && comparison.current_main.is_none() {
+        return Vec::new();
+    }
+    let original_paths: HashSet<&str> = comparison
+        .before
+        .files
+        .iter()
+        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
+        .chain(comparison.verified_lockfiles.iter().map(String::as_str))
+        .collect();
+    let main_paths: HashSet<&str> = comparison
+        .current_main
+        .as_ref()
+        .into_iter()
+        .flat_map(|main| main.files.iter())
+        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
+        .collect();
+    let mut out_of_scope = BTreeSet::new();
+    for file in &comparison.after.files {
+        if patch::is_generated_lockfile(&file.path) {
+            continue;
+        }
+        let in_original = original_paths.contains(file.path.as_str())
+            || file
+                .previous_path
+                .as_deref()
+                .is_some_and(|prev| original_paths.contains(prev));
+        if in_original {
+            continue;
+        }
+        let explained_by_main = rebased
+            && (main_paths.contains(file.path.as_str())
+                || file
+                    .previous_path
+                    .as_deref()
+                    .is_some_and(|prev| main_paths.contains(prev)));
+        if !explained_by_main {
+            out_of_scope.insert(file.path.clone());
+        }
+    }
+    out_of_scope.into_iter().collect()
+}
+
+fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff) -> Decision {
+    if matches!(decision, Decision::Equivalent(_) | Decision::NeedsOwnerJudgement(_)) {
+        return decision;
+    }
+    let out_of_scope = out_of_scope_repair_files(comparison);
+    if out_of_scope.is_empty() {
+        return decision;
+    }
+    let files_list = out_of_scope
+        .iter()
+        .map(|path| format!("`{path}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = format!(
+        "An automatic fix modified files outside the pull request's original scope beyond what conflict resolution requires: {files_list}. Confirm whether these out-of-scope edits belong in this pull request."
+    );
+    let summary = if out_of_scope.len() == 1 {
+        format!(
+            "Automatic fix touched out-of-scope file `{}` outside the approved PR.",
+            out_of_scope[0]
+        )
+    } else {
+        format!(
+            "Automatic fix touched {} files outside the approved PR's original scope.",
+            out_of_scope.len()
+        )
+    };
+    match decision {
+        Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            summary,
+            reason,
+            detail: format!("Out-of-scope files: {files_list}\n\n{}", review.detail),
+            review: Some(review),
+        }),
+        Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            summary,
+            reason,
+            detail: format!("Out-of-scope files: {files_list}\n\n{detail}"),
+            review: None,
+        }),
+        other => other,
+    }
 }
 
 async fn assess_comparison_inner(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
+    owner_decisions: &[String],
 ) -> Result<Decision, TransientFailure> {
     // Blob identity cannot establish file mode equivalence without a patch.
     if comparison
@@ -357,7 +538,7 @@ async fn assess_comparison_inner(
         ));
     }
     let changed_files = authored_file_changes(comparison);
-    run_comparison(
+    run_comparison_with_owner_decisions(
         comparison,
         reviewer,
         if comparison.current_main.is_some() {
@@ -367,6 +548,7 @@ async fn assess_comparison_inner(
         },
         &changed_files,
         ComparisonKind::Repair,
+        owner_decisions,
     )
     .await
 }
@@ -409,6 +591,17 @@ pub(crate) async fn run_comparison(
     changed_files: &[String],
     kind: ComparisonKind,
 ) -> Result<Decision, TransientFailure> {
+    run_comparison_with_owner_decisions(comparison, reviewer, serialized, changed_files, kind, &[]).await
+}
+
+async fn run_comparison_with_owner_decisions(
+    comparison: &RangeDiff,
+    reviewer: &dyn SemanticReviewer,
+    serialized: Result<String, serde_json::Error>,
+    changed_files: &[String],
+    kind: ComparisonKind,
+    owner_decisions: &[String],
+) -> Result<Decision, TransientFailure> {
     let serialized = match serialized {
         Ok(json) => json,
         Err(err) => {
@@ -430,8 +623,10 @@ pub(crate) async fn run_comparison(
         ));
     }
     let original_prompt = match kind {
-        ComparisonKind::Repair if comparison.current_main.is_some() => prompts::main_aware_review_prompt(&serialized),
-        ComparisonKind::Repair => review_prompt(&serialized),
+        ComparisonKind::Repair if comparison.current_main.is_some() => {
+            prompts::with_owner_decisions(prompts::main_aware_review_prompt(&serialized), owner_decisions)
+        }
+        ComparisonKind::Repair => prompts::with_owner_decisions(review_prompt(&serialized), owner_decisions),
         ComparisonKind::ReviewFix => review_fix::review_fix_prompt(&serialized),
     };
     let mut prompt = original_prompt.clone();
@@ -439,7 +634,13 @@ pub(crate) async fn run_comparison(
     for attempt in 0..=MALFORMED_REPLY_RETRIES {
         let error = match reviewer.review(prompt).await {
             StructuredCallOutcome::Success(reply) => match kind.parse(&reply, comparison) {
-                Ok(decision) => return Ok(decision),
+                Ok(decision) => {
+                    return Ok(maybe_escalate_reversed_owner_decision(
+                        decision,
+                        &reply,
+                        owner_decisions,
+                    ));
+                }
                 Err(error) => {
                     last_reply = Some(reply);
                     error
@@ -629,7 +830,52 @@ pub(crate) enum DifferenceKind {
     ChangedTest,
     RevertedDocs,
     BehaviorChange,
+    ReversedOwnerDecision,
     Other,
+}
+
+fn maybe_escalate_reversed_owner_decision(decision: Decision, reply: &Reply, owner_decisions: &[String]) -> Decision {
+    if owner_decisions.is_empty() {
+        return decision;
+    }
+    let reversed: Vec<&Difference> = reply
+        .differences
+        .iter()
+        .filter(|diff| matches!(diff.kind, DifferenceKind::ReversedOwnerDecision))
+        .collect();
+    if reversed.is_empty() {
+        return decision;
+    }
+    let concern = reply.primary_concern.trim();
+    let changes = reversed
+        .iter()
+        .map(|diff| format!("`{}`: {}", diff.file, diff.detail.trim()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let reason = if concern.is_empty() {
+        format!(
+            "An automatic fix appears to reverse an explicit owner decision recorded on this item ({changes}). Confirm whether to accept this change."
+        )
+    } else {
+        format!(
+            "An automatic fix appears to reverse an explicit owner decision recorded on this item: {concern} ({changes})."
+        )
+    };
+    match decision {
+        Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            summary: review.summary.clone(),
+            reason,
+            detail: review.detail.clone(),
+            review: Some(review),
+        }),
+        Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            summary: reply.verdict.trim().to_owned(),
+            reason,
+            detail,
+            review: None,
+        }),
+        other => other,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

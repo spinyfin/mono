@@ -76,6 +76,131 @@ fn review_request_forces_the_typed_tool_schema() {
 }
 
 #[tokio::test]
+async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
+    let comparison = RangeDiff::new(
+        source::parse_diff(
+            &files_diff("base", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
+            "approved",
+        )
+        .unwrap(),
+        source::parse_diff(
+            &files_diff(
+                "base",
+                &[
+                    ("src/feature.rs", "@@ -1 +1 @@\n-a\n+c"),
+                    ("src/unrelated.rs", "@@ -1 +1 @@\n-x\n+y"),
+                ],
+            ),
+            "repaired",
+        )
+        .unwrap(),
+    );
+    let model = reviewer_with_differences(
+        "needs_review",
+        "The fix changed behavior and touched an extra file.",
+        vec![
+            difference(DifferenceKind::BehaviorChange, "Changed feature logic"),
+            Difference {
+                file: "src/unrelated.rs".into(),
+                kind: DifferenceKind::BehaviorChange,
+                detail: "Edited unrelated module".into(),
+            },
+        ],
+        "The fix modified an unrelated module.",
+        &["src/feature.rs", "src/unrelated.rs"],
+    );
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
+        .await
+        .unwrap();
+    let Decision::NeedsOwnerJudgement(escalation) = decision else {
+        panic!("expected owner judgement escalation, got {decision:?}");
+    };
+    assert!(escalation.reason.contains("src/unrelated.rs"));
+    assert!(escalation.summary.contains("src/unrelated.rs"));
+}
+
+#[tokio::test]
+async fn rebased_file_touched_by_main_is_not_flagged_out_of_scope() {
+    let mut comparison = RangeDiff::new(
+        source::parse_diff(
+            &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
+            "approved",
+        )
+        .unwrap(),
+        source::parse_diff(
+            &files_diff(
+                "base-new",
+                &[
+                    ("src/feature.rs", "@@ -1 +1 @@\n-a\n+c"),
+                    ("src/caller.rs", "@@ -1 +1 @@\n-call_old()\n+call_new()"),
+                ],
+            ),
+            "repaired",
+        )
+        .unwrap(),
+    );
+    comparison.current_main = Some(
+        source::parse_diff(
+            &files_diff("base-old", &[("src/caller.rs", "@@ -1 +1 @@\n-x\n+call_old()")]),
+            "base-new",
+        )
+        .unwrap(),
+    );
+    let model = reviewer_with_differences(
+        "needs_review",
+        "The fix adjusted feature logic.",
+        vec![difference(DifferenceKind::BehaviorChange, "Adjusted feature logic")],
+        "Feature logic changed during conflict resolution.",
+        &["src/feature.rs", "src/caller.rs"],
+    );
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(decision, Decision::StructuredNeedsReview(_)),
+        "file touched by main for conflict reconciliation must stay StructuredNeedsReview, got {decision:?}"
+    );
+}
+
+#[tokio::test]
+async fn reversed_owner_decision_escalates_to_owner_judgement() {
+    let comparison = RangeDiff::new(
+        source::parse_diff(
+            &files_diff("base", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
+            "approved",
+        )
+        .unwrap(),
+        source::parse_diff(
+            &files_diff("base", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+c")]),
+            "repaired",
+        )
+        .unwrap(),
+    );
+    let model = reviewer_with_differences(
+        "needs_review",
+        "The fix switched back to linear backoff.",
+        vec![difference(
+            DifferenceKind::ReversedOwnerDecision,
+            "Reverted exponential backoff chosen by owner",
+        )],
+        "Reverses the recorded owner decision to keep exponential backoff.",
+        &["src/feature.rs"],
+    );
+    let ctx = RepairReviewContext {
+        owner_decisions: vec!["Question: Keep exponential backoff? -> Owner answered: Yes".into()],
+    };
+    let decision = assess_comparison_with_context(&comparison, &model, &ctx).await.unwrap();
+    let Decision::NeedsOwnerJudgement(escalation) = decision else {
+        panic!("expected owner judgement escalation, got {decision:?}");
+    };
+    assert!(escalation.reason.contains("exponential backoff"));
+    assert!(
+        model.prompts.lock().unwrap()[0].contains("RECORDED OWNER DECISIONS"),
+        "prompt must include recorded owner decisions"
+    );
+}
+
+#[tokio::test]
 async fn pure_rebase_compares_each_pr_patch_and_does_not_review_main_changes() {
     let comparison = RangeDiff::new(
         source::parse_diff(

@@ -1126,7 +1126,7 @@ pub use merge_intent::{
     MERGE_QUEUE_ENGINE_FIXABLE_REASONS, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm,
     MergeIntentRemediation, MergeIntentReviewClearance, MergeQueueDeparture, merge_queue_reason_keeps_request,
 };
-pub use merge_intent_continuation::MergeIntentReviewFixContext;
+pub use merge_intent_continuation::{MergeIntentDeltaReviewStatus, MergeIntentReviewFixContext};
 pub use origin_gaps::{BlockerKind, OriginGap, OriginGapIntake, OriginGapIntakeOutcome, OriginGapKindCount};
 pub use output_types::AutomationDedupSuppression;
 pub use output_types::AutomationSiblingTask;

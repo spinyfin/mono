@@ -841,6 +841,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_intent::migrate_clear_dequeue_on_end,
         },
         Migration {
+            id: merge_intent::DELTA_REVIEW_HOLD_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: merge_intent::migrate_delta_review_hold,
+        },
+        Migration {
             id: "20261120_0657_merge_intent_dequeues".into(),
             legacy_version: None,
             apply: merge_intent::migrate_dequeue_tracking,

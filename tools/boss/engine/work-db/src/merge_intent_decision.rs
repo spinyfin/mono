@@ -15,8 +15,9 @@ use crate::board_notifications::stage_task_board_change;
 use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx};
 use boss_protocol::{
     ChoiceDisposition, CreateChoreInput, CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_INTENT_ACTIVE,
-    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_OWNER_DECLINED,
-    OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionError, TaskStatus, WorkItemPatch,
+    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+    MERGE_INTENT_REASON_OWNER_DECLINED, MergeIntent, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
+    OperatorQuestionError, TaskStatus, WorkItemPatch,
 };
 
 /// `created_via` prefix for merge-intent owner decision chores.
@@ -27,6 +28,12 @@ pub const CREATED_VIA_PREFIX: &str = "merge_intent:decision:";
 /// merging `decided_head_sha` via a merge-intent decision card. Cleared when
 /// `record_merge_intent_rearm` records the resulting GitHub submission.
 pub const OWNER_APPROVED_REMERGE_REASON: &str = "owner_approved";
+
+/// `merge_intent_review_attempts.error_class` marker for an owner question
+/// raised specifically because the repair genuinely needs owner judgement
+/// (e.g. out-of-scope files or reversed owner decision) rather than a routine
+/// diff-check flag. Recovery skips rows with this error class.
+pub const OWNER_JUDGEMENT_ERROR_CLASS: &str = "owner_judgement_required";
 
 pub const CHOICE_MERGE_PR: &str = "Merge this pull request";
 pub const CHOICE_LEAVE_IN_REVIEW: &str = "Leave in review without merging";
@@ -105,13 +112,13 @@ fn plain_context_for_detail(raw_detail: &str) -> &'static str {
     }
 }
 
-fn build_explanation(
+fn build_explanation_with_context(
+    context: &str,
     raw_detail: &str,
     pr_url: &str,
     approved_head: Option<&str>,
     current_head: Option<&str>,
 ) -> String {
-    let context = plain_context_for_detail(raw_detail);
     let mut details = vec![format!("Summary: {}", raw_detail.trim())];
     if !pr_url.trim().is_empty() {
         details.push(format!("Pull request: {}", pr_url.trim()));
@@ -141,13 +148,31 @@ pub(crate) fn build_question(
     approved_head: Option<&str>,
     current_head: Option<&str>,
 ) -> OperatorQuestion {
+    build_question_with_context(
+        pr_number,
+        plain_context_for_detail(raw_detail),
+        raw_detail,
+        pr_url,
+        approved_head,
+        current_head,
+    )
+}
+
+fn build_question_with_context(
+    pr_number: Option<i64>,
+    context: &str,
+    raw_detail: &str,
+    pr_url: &str,
+    approved_head: Option<&str>,
+    current_head: Option<&str>,
+) -> OperatorQuestion {
     OperatorQuestion {
         text: question_text(pr_number),
         answer_type: OperatorAnswerType::multiple_choice(vec![
             OperatorChoiceOption::resume(CHOICE_MERGE_PR),
             OperatorChoiceOption::archive(CHOICE_LEAVE_IN_REVIEW),
         ]),
-        explanation: build_explanation(raw_detail, pr_url, approved_head, current_head),
+        explanation: build_explanation_with_context(context, raw_detail, pr_url, approved_head, current_head),
     }
 }
 
@@ -344,7 +369,7 @@ pub(crate) fn reconcile_head_move_in_tx(
     Ok(progressed)
 }
 
-fn try_resubmit_trunk_on_owner_approval(conn: &Connection, parent: &Task, pr_url: &str) -> Result<bool> {
+pub(crate) fn try_resubmit_trunk_on_approval(conn: &Connection, parent: &Task, pr_url: &str) -> Result<bool> {
     let mechanism: Option<String> = conn
         .query_row(
             "SELECT merge_mechanism FROM products WHERE id = ?1",
@@ -390,6 +415,7 @@ pub(crate) enum ReviewAttemptUpdate<'a> {
     None,
     AwaitingDecision(&'a str),
     StructuredReviewJson(&'a str),
+    OwnerJudgement { detail: &'a str },
 }
 
 pub(crate) fn hold_merge_intent_for_owner_decision_with_attempt(
@@ -397,6 +423,18 @@ pub(crate) fn hold_merge_intent_for_owner_decision_with_attempt(
     intent_id: &str,
     head_sha: Option<&str>,
     raw_detail: &str,
+    attempt_update: ReviewAttemptUpdate<'_>,
+) -> Result<bool> {
+    hold_merge_intent_for_owner_decision_inner(db, intent_id, head_sha, None, raw_detail, raw_detail, attempt_update)
+}
+
+fn hold_merge_intent_for_owner_decision_inner(
+    db: &WorkDb,
+    intent_id: &str,
+    head_sha: Option<&str>,
+    explicit_context: Option<&str>,
+    card_summary: &str,
+    question_detail: &str,
     attempt_update: ReviewAttemptUpdate<'_>,
 ) -> Result<bool> {
     let mut conn = db.connect()?;
@@ -441,10 +479,19 @@ pub(crate) fn hold_merge_intent_for_owner_decision_with_attempt(
                     params![intent_id, head, detail],
                 )?;
             }
+            ReviewAttemptUpdate::OwnerJudgement { detail } => {
+                tx.execute(
+                    "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
+                     VALUES (?1, ?2, 1, unixepoch(), ?3, ?4)
+                     ON CONFLICT(intent_id, head_sha) DO UPDATE
+                     SET error_class = ?3, detail = ?4, last_attempt = unixepoch()",
+                    params![intent_id, head, OWNER_JUDGEMENT_ERROR_CLASS, detail],
+                )?;
+            }
         }
     }
 
-    let card_detail = format_card_review_detail(raw_detail);
+    let card_detail = format_card_review_detail(card_summary);
     let updated = tx.execute(
         "UPDATE merge_intents
          SET reason = ?2,
@@ -477,7 +524,23 @@ pub(crate) fn hold_merge_intent_for_owner_decision_with_attempt(
         let pr_number = stored_pr_number(&pr_url).or(owner.origin_pr_number);
         let pr_title = recorded_pr_title(&tx, &work_item_id)?;
         let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
-        let question = build_question(pr_number, raw_detail, &pr_url, approved_head.as_deref(), clean_head);
+        let question = match explicit_context {
+            Some(context) => build_question_with_context(
+                pr_number,
+                context,
+                question_detail,
+                &pr_url,
+                approved_head.as_deref(),
+                clean_head,
+            ),
+            None => build_question(
+                pr_number,
+                question_detail,
+                &pr_url,
+                approved_head.as_deref(),
+                clean_head,
+            ),
+        };
         question
             .answer_type
             .validate_for_creation()
@@ -614,6 +677,164 @@ impl WorkDb {
         hold_merge_intent_for_owner_decision_with_attempt(self, intent_id, head_sha, raw_detail, attempt_update)
     }
 
+    /// Hold `intent_id` awaiting owner judgement with a concrete explanation of
+    /// what changed and why it needs the owner's call (e.g. out-of-scope files
+    /// beyond conflict resolution, or reversing a recorded owner decision).
+    /// Marked `owner_judgement_required` so delta-review recovery leaves it for
+    /// the owner.
+    pub fn hold_merge_intent_for_owner_judgement(
+        &self,
+        intent_id: &str,
+        head_sha: &str,
+        summary: &str,
+        concrete_context: &str,
+        detail: &str,
+        structured_review: Option<&boss_protocol::MergeRepairReview>,
+    ) -> Result<bool> {
+        let attempt_detail = match structured_review {
+            Some(review) => {
+                anyhow::ensure!(review.is_valid(), "invalid compact repair review");
+                serde_json::to_string(review)?
+            }
+            None => detail.to_owned(),
+        };
+        hold_merge_intent_for_owner_decision_inner(
+            self,
+            intent_id,
+            Some(head_sha),
+            Some(concrete_context),
+            summary,
+            detail,
+            ReviewAttemptUpdate::OwnerJudgement {
+                detail: &attempt_detail,
+            },
+        )
+    }
+
+    /// True when `intent` is parked on a legacy diff-check owner question for
+    /// `current_head` that should be recovered into an automatic delta AI
+    /// review (e.g. items parked before delta AI review rolled out).
+    ///
+    /// Returns `false` for non-repair holds (missing baseline head, no CI fix
+    /// started) and for explicit `owner_judgement_required` escalations.
+    pub fn is_merge_intent_recoverable_diff_check_hold(
+        &self,
+        intent: &MergeIntent,
+        current_head: Option<&str>,
+    ) -> Result<bool> {
+        if !intent.is_active() || intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION) {
+            return Ok(false);
+        }
+        let Some(current) = current_head.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        if intent.decided_head_sha.as_deref() != Some(current) {
+            return Ok(false);
+        }
+        let Some(approved) = intent
+            .approved_head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+        if approved == current {
+            return Ok(false);
+        }
+        let detail_lower = intent.detail.as_deref().unwrap_or("").to_ascii_lowercase();
+        if detail_lower.contains("no ci fix was started") || detail_lower.contains("could not be confirmed unchanged") {
+            return Ok(false);
+        }
+        let conn = self.connect()?;
+        let error_class: Option<Option<String>> = conn
+            .query_row(
+                "SELECT error_class FROM merge_intent_review_attempts
+                 WHERE intent_id = ?1 AND head_sha = ?2",
+                params![intent.id, current],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if error_class.flatten().as_deref() == Some(OWNER_JUDGEMENT_ERROR_CLASS) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Atomically retire the stale diff-check owner decision chore for
+    /// `intent_id` and transition the standing merge request to
+    /// `reason = 'awaiting_delta_review'` so the next step dispatches the
+    /// normal AI reviewer pair on the delta.
+    pub fn recover_owner_decision_to_delta_review(&self, intent_id: &str, head_sha: &str) -> Result<bool> {
+        let head = head_sha.trim();
+        if head.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+
+        let Some(work_item_id): Option<String> = tx
+            .query_row(
+                "SELECT work_item_id FROM merge_intents
+                 WHERE id = ?1 AND status = ?2 AND reason = ?3 AND decided_head_sha = ?4",
+                params![
+                    intent_id,
+                    MERGE_INTENT_ACTIVE,
+                    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+                    head,
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+
+        let _ = retire_decisions_for_item_in_tx(
+            &tx,
+            Some(&mut pending),
+            &work_item_id,
+            None,
+            "superseded by automatic delta AI review",
+        )?;
+
+        let updated = tx.execute(
+            "UPDATE merge_intents
+             SET reason = ?2,
+                 detail = 'Merge requested: running AI review on automatic fix',
+                 decided_head_sha = ?3,
+                 fix_owed_since = NULL
+             WHERE id = ?1 AND status = ?4 AND reason = ?5",
+            params![
+                intent_id,
+                MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+                head,
+                MERGE_INTENT_ACTIVE,
+                MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+            ],
+        )?;
+        if updated == 0 {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
+             VALUES (?1, ?2, 0, unixepoch(), ?3, '')
+             ON CONFLICT(intent_id, head_sha) DO UPDATE
+             SET attempts = 0, last_attempt = unixepoch(), error_class = ?3, detail = ''",
+            params![
+                intent_id,
+                head,
+                crate::merge_intent_continuation::DELTA_REVIEW_ERROR_CLASS,
+            ],
+        )?;
+
+        stage_task_board_change(&mut pending, &tx, &work_item_id)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(true)
+    }
+
     pub(crate) fn answer_merge_intent_decision_in_tx(
         &self,
         pending: &mut PendingEvents,
@@ -668,7 +889,7 @@ impl WorkDb {
                     None => return Ok(touched),
                 };
                 let trunk_resubmitted = if !pr_url.is_empty() {
-                    try_resubmit_trunk_on_owner_approval(tx, &parent, &pr_url)?
+                    try_resubmit_trunk_on_approval(tx, &parent, &pr_url)?
                 } else {
                     false
                 };

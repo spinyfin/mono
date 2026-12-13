@@ -67,11 +67,12 @@ use super::*;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_CLOSED, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_MERGED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_CI_FIX_DECLINED,
-    MERGE_INTENT_REASON_MERGED, MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW, MERGE_INTENT_REASON_NEW_REQUEST,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_PR_REBOUND,
-    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_TASK_DELETED, MERGE_INTENT_REASON_TASK_FINISHED,
-    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_INTENT_SUPERSEDED, MERGE_INTENT_WITHDRAWN, MergeIntent,
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGES_REQUESTED,
+    MERGE_INTENT_REASON_CI_FIX_DECLINED, MERGE_INTENT_REASON_MERGED, MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW,
+    MERGE_INTENT_REASON_NEW_REQUEST, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
+    MERGE_INTENT_REASON_PR_REBOUND, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_TASK_DELETED,
+    MERGE_INTENT_REASON_TASK_FINISHED, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_INTENT_SUPERSEDED,
+    MERGE_INTENT_WITHDRAWN, MergeIntent,
 };
 
 pub(super) const MIGRATION_ID: &str = "20261118_2035_merge_intents";
@@ -327,6 +328,45 @@ pub(super) fn migrate_clear_dequeue_on_end(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) const DELTA_REVIEW_HOLD_MIGRATION_ID: &str = "20261213_2100_merge_intent_delta_review_hold";
+
+/// Allow an active standing merge request held in `reason = 'awaiting_delta_review'`
+/// (automatic AI review on a post-merge-request repair delta) to survive
+/// automatic pre-merge PR review-finding revision insertion alongside
+/// `waiting_for_review_fix`.
+pub(super) fn migrate_delta_review_hold(conn: &Connection) -> Result<()> {
+    let original = lasting_revision_trigger();
+    let cause_needle = " Review the result, then merge again.'";
+    let hold_needle = format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';");
+    anyhow::ensure!(
+        original.matches(cause_needle).count() == 2,
+        "revision cause SQL changed"
+    );
+    anyhow::ensure!(original.matches(&hold_needle).count() == 1, "revision hold SQL changed");
+    let trigger = original
+        .replace(
+            " Review the result, then merge again.'",
+            " The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",
+        )
+        .replace(
+            &format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';"),
+            &format!(
+                "WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}'
+                  AND NOT (
+                      NEW.created_via LIKE '{CREATED_VIA_PR_REVIEW_PREFIX}%'
+                      AND NEW.created_via NOT LIKE 'pr_review:scope%'
+                      AND NEW.created_via NOT LIKE '{post_merge}%'
+                      AND COALESCE(reason, '') IN ('{MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX}', '{MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW}')
+                  );",
+                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            ),
+        );
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
+    ))?;
+    Ok(())
+}
+
 /// Whether `created_via` names an automatic pre-merge PR review-finding
 /// revision (excluding scope-gate decisions/revisions and post-merge follow-ups).
 pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool {
@@ -371,6 +411,35 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
     })?;
     if origin == MERGE_INTENT_ORIGIN_AUTOMATIC {
         return Ok(false);
+    }
+    if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
+        conn.execute(
+            &format!(
+                "UPDATE merge_intents
+                 SET detail = 'Merge requested: fixing issues found by automatic AI review'
+                 WHERE id = ?1 AND status = '{MERGE_INTENT_ACTIVE}' AND reason = ?2"
+            ),
+            params![intent.id, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW],
+        )?;
+        let disarmed = conn.execute(
+            "UPDATE github_merge_intents SET status = 'disarm_pending'
+             WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+            params![root_id, pr_url],
+        )?;
+        if disarmed > 0 {
+            let detail = serde_json::json!({
+                "source": "review_fix",
+                "status_label": "Merge requested: fixing issues found by automatic AI review",
+                "paused_label": "Merge requested: fixing issues found by automatic AI review",
+            })
+            .to_string();
+            conn.execute(
+                "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = ?3
+                 WHERE id = ?1 AND pr_url = ?2",
+                params![root_id, pr_url, detail],
+            )?;
+        }
+        return Ok(true);
     }
     if !hold_enabled {
         if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {

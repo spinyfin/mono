@@ -50,9 +50,11 @@ pub struct CoreSweepHost {
     feature_flags: Option<Arc<FeatureFlagsStore>>,
 }
 
+#[derive(bon::Builder)]
 struct MergeServices {
     executor: Arc<dyn crate::merge_when_ready::DirectMergeExecutor>,
     review: Arc<dyn boss_engine_merge_intent_review::RepairReview>,
+    delta_review: Arc<dyn crate::merge_intent::DeltaReviewDispatcher>,
     live: Option<Arc<boss_engine_merge_intent_review::LiveRepairReview>>,
     lockfile_verifier: Option<Arc<dyn boss_engine_merge_intent_review::LockfileVerifier>>,
     custom_review: bool,
@@ -346,6 +348,9 @@ impl CoreSweepHost {
             merge: MergeServices {
                 executor: Arc::new(crate::merge_when_ready::CommandDirectMergeExecutor),
                 review: Arc::new(boss_engine_merge_intent_review::LiveRepairReview::new()),
+                delta_review: Arc::new(crate::merge_intent::LiveDeltaReviewDispatcher::new(
+                    boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
+                )),
                 live: None,
                 lockfile_verifier: None,
                 custom_review: false,
@@ -366,6 +371,23 @@ impl CoreSweepHost {
         self.merge.review = review;
         self.merge.live = None;
         self.merge.custom_review = true;
+        self
+    }
+
+    /// Size of the review pool used when merge-intent settlement dispatches a
+    /// delta AI review batch with the normal reviewer pair.
+    pub fn with_review_pool_size(mut self, review_pool_size: usize) -> Self {
+        self.merge.delta_review = Arc::new(crate::merge_intent::LiveDeltaReviewDispatcher::new(review_pool_size));
+        self
+    }
+
+    /// Supply a delta AI review dispatcher for merge-intent settlement tests.
+    #[cfg(test)]
+    pub(crate) fn with_delta_review_dispatcher(
+        mut self,
+        dispatcher: Arc<dyn crate::merge_intent::DeltaReviewDispatcher>,
+    ) -> Self {
+        self.merge.delta_review = dispatcher;
         self
     }
 
@@ -485,13 +507,21 @@ impl ConflictHandling for CoreSweepHost {
             .feature_flags
             .as_deref()
             .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG));
-        crate::merge_intent::settle_after_clean_probe_with_review_fix(
+        let delta_ai_review = self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG));
+        crate::merge_intent::settle_after_clean_probe_with_options(
             work_db,
             publisher,
             candidate,
             self.merge.executor.as_ref(),
             self.merge.review.as_ref(),
-            keep_minor_review_fix,
+            Some(self.merge.delta_review.as_ref()),
+            crate::merge_intent::SettleOptions {
+                keep_minor_review_fix,
+                delta_ai_review,
+            },
         )
         .await;
     }

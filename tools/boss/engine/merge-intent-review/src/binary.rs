@@ -32,6 +32,18 @@ pub(super) fn record_changes(mut decision: Decision, comparison: &RangeDiff) -> 
                     });
                 }
             }
+            Decision::NeedsOwnerJudgement(escalation) => {
+                escalation.detail.push_str(&format!("\n- `{path}`: {description}"));
+                if let Some(review) = escalation.review.as_mut() {
+                    review.detail.push_str(&format!("\n- `{path}`: {description}"));
+                    if !review.items.iter().any(|item| item.file == *path) {
+                        review.items.push(MergeRepairReviewItem {
+                            file: path.clone(),
+                            description,
+                        });
+                    }
+                }
+            }
         }
     }
     decision

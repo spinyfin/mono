@@ -20,10 +20,10 @@ use std::sync::{LazyLock, Mutex};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
     MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_REMERGE_LIMIT,
-    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task,
-    WorkItem,
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED,
+    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task, WorkItem,
 };
 
 use crate::merge_mechanism::MergeMechanism;
@@ -31,7 +31,80 @@ use crate::merge_when_ready::{
     DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
     merge_transient_retry_enabled, schedule_merge_retry,
 };
-use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb};
+use crate::work::{
+    MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb,
+};
+
+/// Maximum number of failed delta AI review batches on one head before asking
+/// the owner concretely instead of retrying indefinitely.
+const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
+
+/// Runtime options controlling kill-switched merge-intent continuation paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettleOptions {
+    /// Whether `merge_intent_keep_minor_review_fix` is enabled.
+    pub keep_minor_review_fix: bool,
+    /// Whether `merge_intent_delta_ai_review` is enabled.
+    pub delta_ai_review: bool,
+}
+
+/// Dispatches a pre-merge AI review batch with the normal reviewer pair on a
+/// repaired PR head whose diff check flagged changes.
+#[async_trait::async_trait]
+pub trait DeltaReviewDispatcher: Send + Sync {
+    async fn dispatch_delta_review(
+        &self,
+        db: &WorkDb,
+        work_item_id: &str,
+        pr_url: &str,
+        expected_head: &str,
+    ) -> anyhow::Result<boss_work_db::ReviewBatchDispatch>;
+}
+
+/// Production delta review dispatcher: fetches live PR metadata, verifies the
+/// PR is open at `expected_head`, and enqueues the normal reviewer pair
+/// (`single_reviewer_light = false`) via `request_pre_merge_review_batch_for_pool`.
+pub struct LiveDeltaReviewDispatcher {
+    review_pool_size: usize,
+}
+
+impl LiveDeltaReviewDispatcher {
+    pub fn new(review_pool_size: usize) -> Self {
+        Self { review_pool_size }
+    }
+}
+
+#[async_trait::async_trait]
+impl DeltaReviewDispatcher for LiveDeltaReviewDispatcher {
+    async fn dispatch_delta_review(
+        &self,
+        db: &WorkDb,
+        work_item_id: &str,
+        pr_url: &str,
+        expected_head: &str,
+    ) -> anyhow::Result<boss_work_db::ReviewBatchDispatch> {
+        db.refuse_if_parked(work_item_id)?;
+        let metadata = boss_engine_completion::review_admission::fetch_review_admission_metadata(pr_url.to_owned())
+            .await
+            .map_err(|err| anyhow::anyhow!("cannot start delta review batch: PR metadata unavailable: {err}"))?;
+        match metadata.get("state").and_then(serde_json::Value::as_str) {
+            Some("OPEN") => {}
+            Some(state) => anyhow::bail!("cannot start delta review batch: PR is {state}"),
+            None => anyhow::bail!("cannot start delta review batch: PR metadata omitted open state"),
+        }
+        let live_head = metadata
+            .get("headRefOid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if live_head != expected_head {
+            anyhow::bail!("cannot start delta review batch: PR head moved from {expected_head} to {live_head}");
+        }
+        let mut input = boss_engine_completion::review_batch_input_from_metadata(db, work_item_id, pr_url, metadata)?;
+        // Always use the normal reviewer pair for merge-intent delta reviews.
+        input.single_reviewer_light = false;
+        db.request_pre_merge_review_batch_for_pool(input, self.review_pool_size)
+    }
+}
 
 /// How many times the engine resubmits the same head before asking for review.
 /// A newly verified, semantically equivalent repair resets this count.
@@ -358,7 +431,16 @@ pub async fn settle_after_clean_probe(
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
 ) {
-    settle_after_clean_probe_with_review_fix(db, publisher, candidate, executor, review, false).await;
+    settle_after_clean_probe_with_options(
+        db,
+        publisher,
+        candidate,
+        executor,
+        review,
+        None,
+        SettleOptions::default(),
+    )
+    .await;
 }
 
 /// Like [`settle_after_clean_probe`], passing the live `merge_intent_keep_minor_review_fix`
@@ -372,7 +454,34 @@ pub async fn settle_after_clean_probe_with_review_fix(
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     keep_minor_review_fix: bool,
 ) {
-    match settle_with_options(db, candidate, executor, review, keep_minor_review_fix).await {
+    settle_after_clean_probe_with_options(
+        db,
+        publisher,
+        candidate,
+        executor,
+        review,
+        None,
+        SettleOptions {
+            keep_minor_review_fix,
+            delta_ai_review: false,
+        },
+    )
+    .await;
+}
+
+/// Like [`settle_after_clean_probe`], passing live kill-switch options and the
+/// delta AI review dispatcher so flagged automatic repairs can dispatch the
+/// normal AI reviewer pair on the delta instead of asking the owner.
+pub async fn settle_after_clean_probe_with_options(
+    db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    review: &dyn boss_engine_merge_intent_review::RepairReview,
+    delta_review: Option<&dyn DeltaReviewDispatcher>,
+    options: SettleOptions,
+) {
+    match settle_with_delta_options(db, candidate, executor, review, delta_review, options).await {
         Ok(Some(Settled::Ended(end))) => {
             // Logged where every ending is, at once, so one made here and one
             // a trigger made read the same in the engine log.
@@ -451,7 +560,29 @@ async fn settle(
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
 ) -> anyhow::Result<Option<Settled>> {
-    settle_with_options(db, candidate, executor, review, false).await
+    settle_with_delta_options(db, candidate, executor, review, None, SettleOptions::default()).await
+}
+
+#[cfg(test)]
+async fn settle_with_options(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    review: &dyn boss_engine_merge_intent_review::RepairReview,
+    keep_minor_review_fix: bool,
+) -> anyhow::Result<Option<Settled>> {
+    settle_with_delta_options(
+        db,
+        candidate,
+        executor,
+        review,
+        None,
+        SettleOptions {
+            keep_minor_review_fix,
+            delta_ai_review: false,
+        },
+    )
+    .await
 }
 
 /// Settle a human's standing merge request after a clean probe.
@@ -459,12 +590,13 @@ async fn settle(
 /// Auto-merge-intent consistency: once `merge_intents` carries provenance,
 /// `origin = 'automatic'` rows must never enter repair or review-fix
 /// continuation here; every head move revokes automatic authorization.
-async fn settle_with_options(
+async fn settle_with_delta_options(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
-    keep_minor_review_fix: bool,
+    delta_review: Option<&dyn DeltaReviewDispatcher>,
+    options: SettleOptions,
 ) -> anyhow::Result<Option<Settled>> {
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
@@ -607,11 +739,106 @@ async fn settle_with_options(
         };
         intent = refreshed;
     }
+    if options.delta_ai_review
+        && let Some(dispatcher) = delta_review
+        && db.is_merge_intent_recoverable_diff_check_hold(&intent, current_head.as_deref())?
+    {
+        let head = current_head
+            .as_deref()
+            .expect("recoverable diff-check hold verified current head");
+        let head_accounted = db.merge_intent_repaired_head(&intent, head)?
+            || db.merge_intent_review_fix_head_accounted(&intent, head)?;
+        if head_accounted && db.recover_owner_decision_to_delta_review(&intent.id, head)? {
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                intent_id = %intent.id,
+                head_sha = %head,
+                "merge intent: recovered parked diff-check owner question into automatic delta AI review",
+            );
+            let _ = continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher).await?;
+            return Ok(Some(Settled::ReviewProgress));
+        }
+    }
     if db.is_merge_intent_awaiting_owner_decision(&intent.id, current_head.as_deref())? {
         return Ok(None);
     }
     if db.merge_intent_repair_pending(&intent)? {
         return Ok(None);
+    }
+    if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
+        if let Some(head) = current_head.as_deref() {
+            match db.merge_intent_delta_review_status(&intent, head)? {
+                MergeIntentDeltaReviewStatus::InFlight { .. } => {
+                    observe_wait(db, &candidate.work_item_id, "waiting_for_review");
+                    return Ok(None);
+                }
+                MergeIntentDeltaReviewStatus::CompletedClean { .. } => {
+                    if db.approve_merge_intent_after_delta_review(&intent.id, head)? {
+                        let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+                        else {
+                            return Ok(Some(Settled::ReviewProgress));
+                        };
+                        intent = refreshed;
+                    }
+                }
+                MergeIntentDeltaReviewStatus::CompletedWithFindings { batch_id } => {
+                    if intent.decided_head_sha.as_deref() == Some(head) {
+                        let context = "The automatic AI review on the repair found blocking issues, and no new commit resolved them on this pull request head.";
+                        let detail = format!(
+                            "Delta AI review batch {batch_id} reported findings on commit {head} that remain unresolved."
+                        );
+                        let held = db.hold_merge_intent_for_owner_judgement(
+                            &intent.id,
+                            head,
+                            "Automatic AI review found unresolved issues on the repair commit.",
+                            context,
+                            &detail,
+                            None,
+                        )?;
+                        return Ok(held.then_some(Settled::ReviewProgress));
+                    }
+                }
+                MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
+                    if options.delta_ai_review
+                        && let Some(dispatcher) = delta_review
+                    {
+                        if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
+                            let context = "The automatic AI review on the repair failed repeatedly and could not complete. Confirm whether to merge or leave the pull request in review.";
+                            let detail = format!(
+                                "Delta AI review batch {batch_id} failed after {attempts} attempts on commit {head}."
+                            );
+                            let held = db.hold_merge_intent_for_owner_judgement(
+                                &intent.id,
+                                head,
+                                "Automatic AI review on the repair failed repeatedly.",
+                                context,
+                                &detail,
+                                None,
+                            )?;
+                            return Ok(held.then_some(Settled::ReviewProgress));
+                        }
+                        let _ = continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher).await?;
+                        return Ok(Some(Settled::ReviewProgress));
+                    }
+                }
+                MergeIntentDeltaReviewStatus::NotDispatched => {
+                    if options.delta_ai_review
+                        && let Some(dispatcher) = delta_review
+                    {
+                        let head_accounted = db.merge_intent_repaired_head(&intent, head)?
+                            || db.merge_intent_review_fix_head_accounted(&intent, head)?;
+                        if head_accounted {
+                            let _ = continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher).await?;
+                            return Ok(Some(Settled::ReviewProgress));
+                        }
+                    }
+                }
+            }
+        } else {
+            observe_wait(db, &candidate.work_item_id, "waiting_for_review");
+            return Ok(None);
+        }
     }
     let revision_generation = db.merge_intent_revision_generation(&intent.work_item_id)?;
     let facts = Facts {
@@ -624,7 +851,7 @@ async fn settle_with_options(
             None => false,
         },
         can_remerge: merges_directly(db, &candidate.product_id),
-        keep_minor_review_fix,
+        keep_minor_review_fix: options.keep_minor_review_fix,
     };
     match decide(&intent, current_head.as_deref(), facts) {
         Outcome::Wait => {
@@ -661,7 +888,14 @@ async fn settle_with_options(
                 let assessment = match basis {
                     RemergeBasis::ReviewFix => continuation::assess_review_fix(db, &intent, &head, review).await?,
                     RemergeBasis::Repair | RemergeBasis::Unchanged => {
-                        continuation::assess(db, &intent, &head, review).await?
+                        continuation::assess(
+                            db,
+                            &intent,
+                            &head,
+                            review,
+                            options.delta_ai_review.then_some(delta_review).flatten(),
+                        )
+                        .await?
                     }
                 };
                 match assessment {
@@ -901,3 +1135,7 @@ mod tests;
 #[cfg(test)]
 #[path = "merge_intent_review_fix_tests.rs"]
 mod review_fix_tests;
+
+#[cfg(test)]
+#[path = "merge_intent_delta_review_tests.rs"]
+mod delta_review_tests;
