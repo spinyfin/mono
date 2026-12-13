@@ -1,5 +1,5 @@
 use super::*;
-use crate::merge_queue::{TEST_DEQUEUE_RUNNER, TEST_QUEUE_FAILURES};
+use crate::merge_queue::{TEST_DEQUEUE_EVENTS, TEST_DEQUEUE_RUNNER, TEST_QUEUE_FAILURES};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Mutex as StdMutex;
 
@@ -318,6 +318,106 @@ fn github(calls: Arc<StdMutex<Vec<Vec<u64>>>>, reason: &str) -> crate::probe::Te
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+enum QueueExitMergeEvidence {
+    /// The PR is still open; the successful dequeue reason is not enough.
+    Open,
+    /// GitHub reports the PR itself as merged.
+    MergedState,
+    /// GitHub's lifecycle state lags, but the landed merge commit is present.
+    MergeCommitOnly,
+}
+
+/// One queue-exit response with both the timeline and the lifecycle
+/// projection the dequeue query now requests.
+fn github_queue_exit_with_lifecycle(reason: &str, evidence: QueueExitMergeEvidence) -> crate::probe::TestProbeRunner {
+    let reason = reason.to_owned();
+    Arc::new(move |args| {
+        let prs = queried(&args);
+        let nodes: serde_json::Map<_, _> = prs
+            .into_iter()
+            .map(|(alias, number)| {
+                let mut node = timeline(number, &reason);
+                let (state, merged_at, merge_state_status) = match evidence {
+                    QueueExitMergeEvidence::Open => ("OPEN", None, "CLEAN"),
+                    QueueExitMergeEvidence::MergedState => ("MERGED", Some("2026-12-03T17:52:30Z"), "UNKNOWN"),
+                    QueueExitMergeEvidence::MergeCommitOnly => ("OPEN", None, "CLEAN"),
+                };
+                let merge_commit = match evidence {
+                    QueueExitMergeEvidence::Open => None,
+                    QueueExitMergeEvidence::MergedState | QueueExitMergeEvidence::MergeCommitOnly => {
+                        Some(format!("merge-{number}"))
+                    }
+                };
+                node["state"] = serde_json::json!(state);
+                node["mergedAt"] = merged_at
+                    .map(|at| serde_json::json!(at))
+                    .unwrap_or(serde_json::Value::Null);
+                node["closedAt"] = serde_json::Value::Null;
+                node["mergeable"] = serde_json::json!("MERGEABLE");
+                node["mergeStateStatus"] = serde_json::json!(merge_state_status);
+                node["baseRefOid"] = serde_json::json!("base-sha");
+                node["headRefOid"] = serde_json::json!(format!("head-{number}"));
+                node["headRefName"] = serde_json::json!("feature");
+                node["baseRefName"] = serde_json::json!("main");
+                node["repository"] = serde_json::json!({"defaultBranchRef": {"name": "main"}});
+                node["mergeCommit"] = match merge_commit {
+                    Some(oid) => serde_json::json!({"oid": oid}),
+                    None => serde_json::Value::Null,
+                };
+                (alias, node)
+            })
+            .collect();
+        Box::pin(async move { output(true, serde_json::json!({"data": {"repo0": nodes}})) })
+    })
+}
+
+fn arm_merging_candidate(db: &WorkDb, task: &str, pr: &str, head: &str) {
+    db.set_task_merge_queue_state(task, Some("queued"), Some("{}")).unwrap();
+    db.record_github_merge_intent(
+        crate::work::GithubMergeIntentInsertInput::builder()
+            .work_item_id(task.to_owned())
+            .pr_url(pr.to_owned())
+            .head_sha(head)
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    db.record_merge_intent(task, pr, Some(head)).unwrap();
+    for table in ["github_merge_intents", "merge_intents"] {
+        db.connect()
+            .unwrap()
+            .execute(
+                &format!("UPDATE {table} SET created_at = '100' WHERE work_item_id = ?1"),
+                [task],
+            )
+            .unwrap();
+    }
+}
+
+fn queue_probe(pr: &str, state: PrLifecycleState, head: &str) -> PrLifecycleProbe {
+    PrLifecycleProbe::builder()
+        .url(pr.to_owned())
+        .state(state)
+        .base_ref_oid("base-sha")
+        .head_ref_oid(head)
+        .head_ref_name("feature")
+        .base_ref_name("main")
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .build()
+}
+
+async fn merged_event_count(publisher: &RecordingPublisher, task: &str) -> usize {
+    publisher
+        .events
+        .lock()
+        .await
+        .iter()
+        .filter(|(_, item_id, reason)| item_id == task && reason == "pr_merged")
+        .count()
+}
+
 #[tokio::test]
 async fn dequeue_batches_retain_late_events_and_deduplicate_urls() {
     let mut urls: Vec<_> = (1..=94).map(|n| format!("{PR_BASE}/{n}")).collect();
@@ -527,4 +627,252 @@ async fn batched_github_dequeue_leaves_merging_and_routes_failure_or_withdrawal(
             assert!(ended.detail.is_some(), "the card must explain the departure");
         }
     }
+}
+
+#[tokio::test]
+async fn successful_queue_exit_completes_merged_transition_in_same_pass() {
+    for reason in MERGE_QUEUE_SUCCESS_REASONS {
+        for evidence in [
+            QueueExitMergeEvidence::MergedState,
+            QueueExitMergeEvidence::MergeCommitOnly,
+        ] {
+            let (_dir, db) = open_db();
+            let pr = format!("{PR_BASE}/94");
+            let (product_id, task) = make_chore_in_review(&db, "Queue merge", &pr);
+            let candidate = PendingMergeCheck {
+                work_item_id: task.clone(),
+                product_id,
+                pr_url: pr.clone(),
+            };
+            arm_merging_candidate(&db, &task, &pr, "head-94");
+            // A CI remediation that was active while the PR merged must be
+            // abandoned by the canonical post-merge cleanup, proving the queue
+            // exit used the poller's full on-merged path.
+            db.insert_ci_remediation(crate::work::CiRemediationInsertInput {
+                product_id: candidate.product_id.clone(),
+                work_item_id: task.clone(),
+                pr_url: pr.clone(),
+                pr_number: 94,
+                head_branch: "feature".to_owned(),
+                head_sha_at_trigger: "mq:head-94".to_owned(),
+                attempt_kind: "fix".to_owned(),
+                consumes_budget: 1,
+                failed_checks: "[]".to_owned(),
+                failure_kind: "merge_queue_rebounce".to_owned(),
+                before_commit_sha: Some("queue-94".to_owned()),
+            })
+            .unwrap()
+            .expect("queue remediation fixture");
+            let publisher = Arc::new(RecordingPublisher::default());
+            let mut outcome = SweepOutcome::default();
+            let runner = github_queue_exit_with_lifecycle(reason, evidence);
+            TEST_DEQUEUE_RUNNER
+                .scope(runner, async {
+                    run_merge_queue_rebounce_pass(
+                        &db,
+                        publisher.as_ref(),
+                        std::slice::from_ref(&candidate),
+                        &[],
+                        None,
+                        &mut outcome,
+                    )
+                    .await;
+                })
+                .await;
+
+            assert_eq!(outcome.merged, 1, "{reason} {evidence:?}");
+            let current = card(&db, &task);
+            assert_eq!(current.status, TaskStatus::Done, "{reason} {evidence:?}");
+            assert_eq!(current.merge_queue_state, None, "{reason} {evidence:?}");
+            assert!(
+                db.get_active_github_merge_intent(&task, &pr).unwrap().is_none(),
+                "{reason} {evidence:?}"
+            );
+            assert!(
+                db.active_merge_intent(&task, &pr).unwrap().is_none(),
+                "{reason} {evidence:?}"
+            );
+            assert!(
+                db.active_ci_remediation_for_work_item(&task).unwrap().is_none(),
+                "{reason} {evidence:?}: the canonical post-merge cleanup must run"
+            );
+            let events = publisher.events.lock().await;
+            assert!(
+                events
+                    .iter()
+                    .any(|(_, item_id, event)| item_id == &task && event == "pr_merged"),
+                "{reason} {evidence:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|(_, _, event)| event != "github_merge_intent_dequeued"),
+                "{reason} {evidence:?}: a successful queue exit must not alarm as a removal"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_exit_with_unknown_merge_stays_merging_then_completes_on_later_poll() {
+    let (_dir, db) = open_db();
+    let pr = format!("{PR_BASE}/94");
+    let (product_id, task) = make_chore_in_review(&db, "Queue merge", &pr);
+    let candidate = PendingMergeCheck {
+        work_item_id: task.clone(),
+        product_id,
+        pr_url: pr.clone(),
+    };
+    arm_merging_candidate(&db, &task, &pr, "head-94");
+    let publisher = Arc::new(RecordingPublisher::default());
+    let mut outcome = SweepOutcome::default();
+    let runner = github_queue_exit_with_lifecycle("merged", QueueExitMergeEvidence::Open);
+    TEST_DEQUEUE_RUNNER
+        .scope(runner, async {
+            run_merge_queue_rebounce_pass(
+                &db,
+                publisher.as_ref(),
+                std::slice::from_ref(&candidate),
+                &[],
+                None,
+                &mut outcome,
+            )
+            .await;
+        })
+        .await;
+
+    let current = card(&db, &task);
+    assert_eq!(outcome.merged, 0);
+    assert_eq!(current.status, TaskStatus::InReview);
+    assert_eq!(
+        current.merge_queue_state.as_deref(),
+        Some("queued"),
+        "an unresolved successful exit must preserve the neutral Merging lane"
+    );
+    assert!(db.get_active_github_merge_intent(&task, &pr).unwrap().is_some());
+    assert!(db.active_merge_intent(&task, &pr).unwrap().is_some());
+    assert!(
+        publisher
+            .events
+            .lock()
+            .await
+            .iter()
+            .all(|(_, _, reason)| reason != "github_merge_intent_dequeued")
+    );
+
+    // The merge arrives on the next lifecycle poll; the existing poller path
+    // completes it, and the queue-exit handler must not have queued a removal.
+    let mut merged = queue_probe(&pr, PrLifecycleState::Merged, "head-94");
+    merged.merge_commit_oid = Some("merge-94".to_owned());
+    let probe = StubProbe::new();
+    probe.set_probe(&pr, merged);
+    let no_queue_events: HashMap<String, Vec<MergeQueueDequeueEvent>> = HashMap::new();
+    let later = TEST_DEQUEUE_EVENTS
+        .scope(
+            no_queue_events,
+            run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None),
+        )
+        .await;
+    assert_eq!(later.merged, 1);
+    let current = card(&db, &task);
+    assert_eq!(current.status, TaskStatus::Done);
+    assert_eq!(current.merge_queue_state, None);
+}
+
+#[tokio::test]
+async fn genuine_queue_removal_still_leaves_merging_with_alarm() {
+    let (_dir, db) = open_db();
+    let pr = format!("{PR_BASE}/94");
+    let (product_id, task) = make_chore_in_review(&db, "Queue departure", &pr);
+    let candidate = PendingMergeCheck {
+        work_item_id: task.clone(),
+        product_id,
+        pr_url: pr.clone(),
+    };
+    arm_merging_candidate(&db, &task, &pr, "head-94");
+    let publisher = Arc::new(RecordingPublisher::default());
+    let mut open = queue_probe(&pr, PrLifecycleState::Open(OpenPrStatus::clean()), "head-94");
+    open.in_merge_queue = true;
+    update_pr_poll_state(&db, publisher.as_ref(), &candidate, &open, None, "test").await;
+    assert_eq!(card(&db, &task).merge_queue_state.as_deref(), Some("queued"));
+
+    let mut outcome = SweepOutcome::default();
+    let runner = github_queue_exit_with_lifecycle("manual_removal", QueueExitMergeEvidence::Open);
+    TEST_DEQUEUE_RUNNER
+        .scope(runner, async {
+            run_merge_queue_rebounce_pass(
+                &db,
+                publisher.as_ref(),
+                std::slice::from_ref(&candidate),
+                &[],
+                None,
+                &mut outcome,
+            )
+            .await;
+        })
+        .await;
+
+    assert_eq!(outcome.merged, 0);
+    let current = card(&db, &task);
+    assert_eq!(current.status, TaskStatus::InReview);
+    assert_eq!(current.merge_queue_state, None);
+    assert!(db.get_active_github_merge_intent(&task, &pr).unwrap().is_none());
+    assert!(db.active_merge_intent(&task, &pr).unwrap().is_none());
+    let ended = current.merge_intent.unwrap();
+    assert_eq!(ended.status, "lapsed");
+    assert_eq!(ended.reason.as_deref(), Some("removed_from_merge_queue"));
+    assert!(ended.detail.unwrap().contains("manual_removal"));
+    assert!(
+        publisher
+            .events
+            .lock()
+            .await
+            .iter()
+            .any(|(_, _, reason)| reason == "github_merge_intent_dequeued"),
+        "a genuine removal must keep the dequeue alarm"
+    );
+}
+
+#[tokio::test]
+async fn merged_queue_exit_is_idempotent_when_poller_later_sees_same_merge() {
+    let (_dir, db) = open_db();
+    let pr = format!("{PR_BASE}/94");
+    let (product_id, task) = make_chore_in_review(&db, "Queue merge", &pr);
+    let candidate = PendingMergeCheck {
+        work_item_id: task.clone(),
+        product_id,
+        pr_url: pr.clone(),
+    };
+    arm_merging_candidate(&db, &task, &pr, "head-94");
+    let publisher = Arc::new(RecordingPublisher::default());
+    let mut outcome = SweepOutcome::default();
+    let runner = github_queue_exit_with_lifecycle("merged", QueueExitMergeEvidence::MergedState);
+    TEST_DEQUEUE_RUNNER
+        .scope(runner, async {
+            for _ in 0..2 {
+                run_merge_queue_rebounce_pass(
+                    &db,
+                    publisher.as_ref(),
+                    std::slice::from_ref(&candidate),
+                    &[],
+                    None,
+                    &mut outcome,
+                )
+                .await;
+            }
+        })
+        .await;
+    assert_eq!(outcome.merged, 1, "replaying the queue exit must not double-count");
+    assert_eq!(merged_event_count(publisher.as_ref(), &task).await, 1);
+
+    // A later lifecycle poll sees the same merge. The row is already done, so
+    // the poller must not run a second merged transition.
+    let mut merged = queue_probe(&pr, PrLifecycleState::Merged, "head-94");
+    merged.merge_commit_oid = Some("merge-94".to_owned());
+    let probe = StubProbe::new();
+    probe.set_probe(&pr, merged);
+    let later = run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    assert_eq!(later.merged, 0);
+    assert_eq!(merged_event_count(publisher.as_ref(), &task).await, 1);
+    assert_eq!(card(&db, &task).status, TaskStatus::Done);
 }

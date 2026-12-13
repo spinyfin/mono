@@ -5,6 +5,10 @@ tokio::task_local! {
     pub(crate) static TEST_DEQUEUE_RUNNER: crate::probe::TestProbeRunner;
     pub(crate) static TEST_QUEUE_FAILURES: Vec<RequiredCheckFailure>;
     pub(crate) static TEST_DEQUEUE_EVENTS: HashMap<String, Vec<MergeQueueDequeueEvent>>;
+    /// Lifecycle evidence returned alongside a test's dequeue events, so the
+    /// queue-exit path can resolve a merge exactly as the production dequeue
+    /// query does.
+    pub(crate) static TEST_DEQUEUE_PROBES: HashMap<String, PrLifecycleProbe>;
     pub(crate) static TEST_REBOUNCE_CONFIRMATIONS: Mutex<Vec<String>>;
 }
 
@@ -15,13 +19,30 @@ tokio::task_local! {
 /// tested; the synthetic squash-mode queue commit is not a descendant of
 /// the PR head and therefore cannot establish that relationship through
 /// Git ancestry.
+///
+/// The same PR node also carries the merge evidence that can resolve a
+/// successful queue exit in this very pass: lifecycle state, merge commit,
+/// and the base/default-branch metadata the canonical merge path needs.
+/// Fetching it here avoids a second round trip and lets the queue-exit
+/// handler use the same on-merged cascade as the lifecycle poller.
 pub(crate) const DEQUEUE_EVENTS_FIELDS: &str = concat!(
+    "repository { defaultBranchRef { name } } ",
+    "state mergedAt closedAt mergeable mergeStateStatus ",
+    "baseRefOid headRefOid headRefName baseRefName mergeCommit { oid } ",
     "timelineItems(itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, ",
     "REMOVED_FROM_MERGE_QUEUE_EVENT], last: 20) { nodes { __typename ",
     "... on PullRequestCommit { commit { oid } } ",
     "... on HeadRefForcePushedEvent { afterCommit { oid } } ",
     "... on RemovedFromMergeQueueEvent { reason createdAt beforeCommit { oid parents(first: 1) { nodes { oid } } } } } }",
 );
+
+/// The dequeue events observed for one PR plus the lifecycle evidence read
+/// from the same GraphQL PR node.
+#[derive(Debug, Clone)]
+pub(crate) struct MergeQueueDequeueObservation {
+    pub(crate) events: Vec<MergeQueueDequeueEvent>,
+    pub(crate) probe: Option<PrLifecycleProbe>,
+}
 
 /// Keep timeline queries small: GitHub can silently omit dequeue nodes in
 /// large batches even when it returns HTTP success and no GraphQL errors.
@@ -30,11 +51,13 @@ pub(crate) const DEQUEUE_EVENTS_FIELDS: &str = concat!(
 pub(crate) const DEQUEUE_CHUNK_SIZE: usize = 25;
 
 /// `RemovedFromMergeQueueEvent.reason` values that mean the PR left the
-/// merge queue because it merged. These are successes, not rejections: the
-/// card stays in Merging until the lifecycle poll observes the merge.
-/// GitHub's `reason` is a free-form string; `already_merged` is accepted as
-/// the same outcome so a success under that spelling never raises a removal
-/// alarm.
+/// merge queue because it merged. These are successes, not rejections: they
+/// never raise a removal alarm. When the same observation also carries PR
+/// merged state or a merge commit, queue-exit handling runs the canonical
+/// on-merged transition immediately. Until that evidence arrives, the card
+/// stays in Merging. GitHub's `reason` is a free-form string; `already_merged`
+/// is accepted as the same outcome so a success under that spelling never
+/// raises a removal alarm.
 ///
 /// Every other reason is a genuine departure. WorkDb's
 /// `note_merge_intent_left_queue_at_head` keeps the standing request only for
@@ -60,9 +83,39 @@ pub(crate) fn is_successful_merge_queue_exit(reason: &str) -> bool {
 pub(crate) async fn fetch_merge_queue_dequeue_events_batch(
     pr_urls: &[String],
 ) -> HashMap<String, Vec<MergeQueueDequeueEvent>> {
+    fetch_merge_queue_dequeue_observations_batch(pr_urls)
+        .await
+        .into_iter()
+        .map(|(url, observation)| (url, observation.events))
+        .collect()
+}
+
+/// Like [`fetch_merge_queue_dequeue_events_batch`], but retains the lifecycle
+/// evidence carried by the same PR node. Queue-exit handling needs both: the
+/// timeline says why the PR left, and the PR state/merge commit says whether
+/// that exit can complete the merged transition immediately.
+pub(crate) async fn fetch_merge_queue_dequeue_observations_batch(
+    pr_urls: &[String],
+) -> HashMap<String, MergeQueueDequeueObservation> {
     #[cfg(test)]
-    if let Ok(events) = TEST_DEQUEUE_EVENTS.try_with(Clone::clone) {
-        return events;
+    {
+        let events = TEST_DEQUEUE_EVENTS.try_with(Clone::clone).ok();
+        let probes = TEST_DEQUEUE_PROBES.try_with(Clone::clone).ok();
+        if events.is_some() || probes.is_some() {
+            let events = events.unwrap_or_default();
+            let probes = probes.unwrap_or_default();
+            let urls: std::collections::HashSet<String> = events.keys().chain(probes.keys()).cloned().collect();
+            return urls
+                .into_iter()
+                .map(|url| {
+                    let observation = MergeQueueDequeueObservation {
+                        events: events.get(&url).cloned().unwrap_or_default(),
+                        probe: probes.get(&url).cloned(),
+                    };
+                    (url, observation)
+                })
+                .collect();
+        }
     }
     let mut out = HashMap::new();
     let mut parsed: HashMap<String, (String, String, u64)> = HashMap::new();
@@ -84,7 +137,7 @@ pub(crate) async fn fetch_merge_queue_dequeue_events_batch(
         let (query, alias_map) = build_batch_query(chunk, &parsed, DEQUEUE_EVENTS_FIELDS);
         let output = gh_scope(callers::MERGE_POLLER_MERGE_QUEUE, dequeue_output(&query)).await;
         match parse_dequeue_output(output, &alias_map) {
-            Ok(events) => out.extend(events),
+            Ok(observations) => out.extend(observations),
             Err(()) => break,
         }
     }
@@ -101,12 +154,22 @@ async fn dequeue_output(query: &str) -> std::io::Result<std::process::Output> {
     gh_output(&args).await
 }
 
+/// Parse the lifecycle evidence carried beside the timeline. The dequeue
+/// query requests the same scalar fields as the shallow lifecycle probe, so
+/// the canonical parser supplies the merge/base semantics without a second
+/// implementation here.
+fn parse_dequeue_probe(url: &str, pr_node: &serde_json::Value) -> Option<PrLifecycleProbe> {
+    let flattened = crate::probe::flatten_batched_pr_node(pr_node);
+    let body = serde_json::to_string(&flattened).ok()?;
+    crate::probe::parse_probe_json(url, &body, None).ok()
+}
+
 /// A rate-limit rejection stops the batch walk. Other failures leave only
 /// their affected URLs unobserved, for the next pass to retry.
 fn parse_dequeue_output(
     output: std::io::Result<std::process::Output>,
     alias_map: &BatchAliasMap,
-) -> std::result::Result<HashMap<String, Vec<MergeQueueDequeueEvent>>, ()> {
+) -> std::result::Result<HashMap<String, MergeQueueDequeueObservation>, ()> {
     let mut out = HashMap::new();
     let output = match output {
         Ok(output) => output,
@@ -148,9 +211,15 @@ fn parse_dequeue_output(
         if matches!(&scope, crate::probe::BatchErrorScope::Urls(urls) if urls.contains(&url)) {
             continue;
         }
-        if let Some(nodes) = pr_node.and_then(|node| node["timelineItems"]["nodes"].as_array()) {
-            out.insert(url, parse_dequeue_event_nodes(nodes));
-        }
+        let Some(pr_node) = pr_node else {
+            continue;
+        };
+        let events = pr_node["timelineItems"]["nodes"]
+            .as_array()
+            .map(|nodes| parse_dequeue_event_nodes(nodes))
+            .unwrap_or_default();
+        let probe = parse_dequeue_probe(&url, pr_node);
+        out.insert(url, MergeQueueDequeueObservation { events, probe });
     }
     Ok(out)
 }
@@ -209,13 +278,44 @@ pub(crate) fn parse_dequeue_event_nodes(nodes: &[serde_json::Value]) -> Vec<Merg
 /// Shared by [`run_one_pass`] and [`reconcile_one`]: dedup `in_review` and
 /// `blocked_ci` by `work_item_id`, drop `trunk_queue` products (see
 /// [`is_trunk_queue_product`]), batch-fetch merge-queue dequeue events for
-/// the remaining candidates, and run [`check_merge_queue_rebounce`] on each.
+/// the remaining candidates, resolve successful exits whose PR evidence is
+/// already merged, and run [`check_merge_queue_rebounce`] for the rest.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct QueueExitContext<'a> {
+    pub(crate) completion_handler: Option<&'a dyn CompletionRequests>,
+    pub(crate) host: Option<&'a dyn SweepHost>,
+}
+
+/// Compatibility entry point for callers that only need the queue-side
+/// bookkeeping and no post-merge host/completion services.
+#[cfg(test)]
 pub(crate) async fn run_merge_queue_rebounce_pass(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     in_review: &[PendingMergeCheck],
     blocked_ci: &[PendingMergeCheck],
     parked_ids: Option<&std::collections::HashSet<String>>,
+    outcome: &mut SweepOutcome,
+) {
+    run_merge_queue_rebounce_pass_with_context(
+        work_db,
+        publisher,
+        in_review,
+        blocked_ci,
+        parked_ids,
+        QueueExitContext::default(),
+        outcome,
+    )
+    .await;
+}
+
+pub(crate) async fn run_merge_queue_rebounce_pass_with_context(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    in_review: &[PendingMergeCheck],
+    blocked_ci: &[PendingMergeCheck],
+    parked_ids: Option<&std::collections::HashSet<String>>,
+    queue_context: QueueExitContext<'_>,
     outcome: &mut SweepOutcome,
 ) {
     let mut rebounce_seen = std::collections::HashSet::new();
@@ -232,17 +332,46 @@ pub(crate) async fn run_merge_queue_rebounce_pass(
         .filter(|candidate| !is_trunk_queue_product(work_db, &candidate.product_id))
         .collect();
     let rebounce_urls: Vec<String> = rebounce_candidates.iter().map(|c| c.pr_url.clone()).collect();
-    let dequeue_events = fetch_merge_queue_dequeue_events_batch(&rebounce_urls).await;
+    let observations = fetch_merge_queue_dequeue_observations_batch(&rebounce_urls).await;
+    // The CI-rebounce path only needs timeline events; keep its map shape.
+    let dequeue_events: HashMap<String, Vec<MergeQueueDequeueEvent>> = observations
+        .iter()
+        .map(|(url, observation)| (url.clone(), observation.events.clone()))
+        .collect();
     for candidate in &rebounce_candidates {
+        let Some(observation) = observations.get(&candidate.pr_url) else {
+            continue;
+        };
+        let resolved_merge = resolved_queue_exit_merge_probe(observation);
         // Both steps below are no-ops without a dequeue event, so the
         // per-row parked confirmation (the batched set can be a walk stale)
-        // is only paid for candidates that have one.
-        if !has_dequeue_events(&dequeue_events, &candidate.pr_url) {
+        // is only paid for candidates that have one. A resolved merge is the
+        // exception: it must complete even when the timeline window no longer
+        // carries the event that proves the queue exit.
+        if !has_dequeue_events(&dequeue_events, &candidate.pr_url) && resolved_merge.is_none() {
             continue;
         }
         #[cfg(test)]
         let _ = TEST_REBOUNCE_CONFIRMATIONS.try_with(|ids| ids.lock().unwrap().push(candidate.work_item_id.clone()));
         if work_db.is_parked_or_assume_not(&candidate.work_item_id, "merge_queue rebounce") {
+            continue;
+        }
+        if let Some(mut probe) = resolved_merge {
+            // The queue exit is definitive; make the lifecycle state agree so
+            // the shared cascade sees exactly what the merge poller sees.
+            probe.state = PrLifecycleState::Merged;
+            probe.in_merge_queue = false;
+            probe.auto_merge_enabled = false;
+            complete_merged_transition(
+                work_db,
+                publisher,
+                queue_context.completion_handler,
+                queue_context.host,
+                candidate,
+                &probe,
+                outcome,
+            )
+            .await;
             continue;
         }
         clear_github_merge_intent_on_observed_dequeue(work_db, publisher, candidate, &dequeue_events).await;
@@ -260,6 +389,22 @@ pub(crate) async fn run_merge_queue_rebounce_pass(
     }
 }
 
+/// A queue exit resolves as merged when the lifecycle evidence fetched with
+/// the dequeue event says the PR is merged or carries a merge commit. The
+/// dequeue reason alone is not enough: #4626 intentionally leaves the card
+/// neutral while the PR's merge state is still unknown, and the next
+/// lifecycle poll completes it.
+///
+/// Only evidence from this dequeue observation is used. An earlier sweep's
+/// probe may be stale, and if it had already shown the merge the canonical
+/// lifecycle walk would have completed the transition.
+fn resolved_queue_exit_merge_probe(observation: &MergeQueueDequeueObservation) -> Option<PrLifecycleProbe> {
+    let probe = observation.probe.as_ref()?;
+    let merged = matches!(probe.state, PrLifecycleState::Merged)
+        || probe.merge_commit_oid.as_deref().is_some_and(|oid| !oid.is_empty());
+    merged.then(|| probe.clone())
+}
+
 /// Clear a GitHub-native merge intent only on timeline evidence that its
 /// exact submitted head left the merge queue. An empty lifecycle probe is not
 /// evidence: it is the expected transient immediately after `gh pr merge`.
@@ -272,6 +417,15 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
     let Some(events) = dequeue_events.get(&candidate.pr_url) else {
         return;
     };
+    apply_observed_dequeue_events(work_db, publisher, candidate, events).await;
+}
+
+async fn apply_observed_dequeue_events(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    events: &[MergeQueueDequeueEvent],
+) {
     // A withdrawal must be applied before a later same-head rebounce.
     let mut ordered_events: Vec<_> = events.iter().collect();
     ordered_events.sort_by_key(|event| {
@@ -285,9 +439,9 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
         // GitHub also emits RemovedFromMergeQueueEvent with reason `merged`
         // before the lifecycle probe observes the merge (mono#4620). A
         // successful exit must not retire the submission as a rejection:
-        // leave it in Merging for the lifecycle poll to settle. Every other
-        // reason is a genuine removal — including one this engine does not
-        // know — so retire the intent and persist the removal state now
+        // leave it in Merging until the lifecycle evidence resolves. Every
+        // other reason is a genuine removal — including one this engine does
+        // not know — so retire the intent and persist the removal state now
         // rather than leaving the card in Merging with no alarm.
         if is_successful_merge_queue_exit(&event.reason) {
             continue;
