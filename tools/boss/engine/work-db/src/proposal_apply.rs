@@ -243,9 +243,15 @@ pub(super) fn apply_in_transaction(
             ctx.flags.background_coordinator,
         )
         .map(ApplyDecision::Applied),
-        ProposalKind::DeferredScope => {
-            apply_deferred_scope(tx, execution_id, proposal_id, payload_json).map(ApplyDecision::Applied)
-        }
+        ProposalKind::DeferredScope => apply_deferred_scope(
+            tx,
+            execution_id,
+            proposal_id,
+            payload_json,
+            ctx.flags.major_deferred_scope_owner_gate,
+            ctx.preserved_attentions,
+        )
+        .map(ApplyDecision::Applied),
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
         ProposalKind::PrCreated => {
             apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
@@ -1077,6 +1083,8 @@ fn apply_deferred_scope(
     execution_id: &str,
     proposal_id: &str,
     payload_json: &str,
+    major_owner_gate_enabled: bool,
+    preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 ) -> Result<ApplyOutcome> {
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
@@ -1085,6 +1093,39 @@ fn apply_deferred_scope(
         None => crate::deferred_scope::marker_line(&payload.summary, &payload.reason),
     };
     let mut pending_events = PendingEvents::new();
+    let item = crate::deferred_scope::DeferredScopeItem {
+        marker_line: marker_line.clone(),
+        parse_warning: None,
+    };
+    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+    let audit_line = crate::deferred_scope::render_audit_line(epoch, &item);
+
+    if major_owner_gate_enabled
+        && payload.finding.is_none()
+        && let Some(detection) =
+            crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
+        && let Some(question_id) = crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
+            tx,
+            &mut pending_events,
+            preserved_attentions,
+            execution_id,
+            proposal_id,
+            &marker_line,
+            &payload.summary,
+            &payload.reason,
+            &detection,
+        )?
+    {
+        return Ok(ApplyOutcome::builder()
+            .applied_ref(question_id)
+            .decision_reason(
+                "Major deferred scope routed to the repo owner as a question on the originating item instead of filing an automatic follow-up.",
+            )
+            .post_commit_audit_line(audit_line)
+            .pending_events(pending_events)
+            .build());
+    }
+
     let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
         Some(existing) => existing,
         None => {
@@ -1099,14 +1140,9 @@ fn apply_deferred_scope(
         }
     };
 
-    let item = crate::deferred_scope::DeferredScopeItem {
-        marker_line,
-        parse_warning: None,
-    };
-    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     Ok(ApplyOutcome::builder()
         .applied_ref(followup_id)
-        .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
+        .post_commit_audit_line(audit_line)
         .pending_events(pending_events)
         .build())
 }

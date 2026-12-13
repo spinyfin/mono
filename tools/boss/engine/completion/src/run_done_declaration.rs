@@ -1177,8 +1177,11 @@ async fn run_declared_delivery_post_effects(
     repo_remote_url: &str,
     pr_url: &str,
 ) {
-    let reviewer_triggering = should_enqueue_reviewer_for_primary(&execution_kind)
-        || (execution_kind == ExecutionKind::RevisionImplementation && enable_revision_triggered_reviews);
+    let reviewer_triggering = (should_enqueue_reviewer_for_primary(&execution_kind)
+        || (execution_kind == ExecutionKind::RevisionImplementation && enable_revision_triggered_reviews))
+        && !work_db
+            .has_open_major_deferred_scope_question(work_item_id)
+            .unwrap_or(false);
     if reviewer_triggering {
         maybe_enqueue_declared_delivery_reviewer(
             work_db,

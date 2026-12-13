@@ -299,12 +299,23 @@ impl WorkDb {
                 .is_some_and(|bound| !merge_evidence::same_binding(bound, pr_url));
 
         let now = now_string();
+        // An open major deferred-scope owner decision holds the originating
+        // item in `blocked` / `awaiting_operator_answer` across PR delivery so
+        // the PR binds cleanly without withdrawing the owner's question.
+        let held_by_major_deferred_scope = !stale_merge
+            && matches!(
+                target,
+                WorkerPrCompletionTarget::InReview | WorkerPrCompletionTarget::PendingReview
+            )
+            && !task.status.is_terminal()
+            && crate::deferred_scope_owner_gate::has_open_question_for_item(&tx, &task.id)?;
         // Compute the new status. The chore can only advance — if it
         // is already past the target column (`done` / `archived`), we
         // keep the existing status. `PendingReview` holds the task in
         // its current status so the reviewer pass runs before human Review.
         let new_status = match target {
             _ if stale_merge => task.status.clone(),
+            _ if held_by_major_deferred_scope => TaskStatus::Blocked,
             _ if task.status == TaskStatus::Done || task.status == TaskStatus::Archived => task.status.clone(),
             WorkerPrCompletionTarget::InReview if task.status == TaskStatus::InReview => task.status.clone(),
             WorkerPrCompletionTarget::InReview => TaskStatus::InReview,
@@ -325,8 +336,10 @@ impl WorkDb {
         };
         // Deletion-signoff halt stamps `blocked_reason` instead of clearing it;
         // no attempt id (there is no auto-clearing signal — a human moves the
-        // task out of `blocked`). Every other target clears the blocked columns.
+        // task out of `blocked`). A major deferred-scope owner hold preserves
+        // `awaiting_operator_answer`. Every other target clears the blocked columns.
         let blocked_reason_for_task: Option<&str> = match target {
+            _ if held_by_major_deferred_scope => Some("awaiting_operator_answer"),
             WorkerPrCompletionTarget::BlockedDeletionSignoff => Some(DELETION_SIGNOFF_BLOCKED_REASON),
             _ => None,
         };

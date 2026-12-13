@@ -824,6 +824,7 @@ pub mod db_diagnostics;
 mod decision_terminal;
 mod decisions;
 pub mod deferred_scope;
+pub mod deferred_scope_owner_gate;
 pub mod deferred_scope_triage;
 mod dep_helpers;
 mod description_guard;
