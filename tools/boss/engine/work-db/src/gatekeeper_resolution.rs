@@ -301,6 +301,21 @@ pub(crate) fn publish_card(conn: &Connection, item: &str, text: &str, now: &str)
     Ok(())
 }
 
+fn item_is_closed_for_worker_card(conn: &Connection, item: &str) -> Result<bool> {
+    Ok(query_task(conn, item)?
+        .is_none_or(|task| task.deleted_at.is_some() || matches!(task.status, TaskStatus::Done | TaskStatus::Archived)))
+}
+
+fn withdraw_card_for_closed_item(conn: &Connection, question_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE operator_questions
+         SET status = 'withdrawn', withdrawn_reason = 'item_closed'
+         WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+        [question_id],
+    )?;
+    Ok(())
+}
+
 fn continuation_view(event: &boss_protocol::GatekeeperEvent, now: &str) -> boss_protocol::OperatorQuestionView {
     boss_protocol::OperatorQuestionView::builder()
         .id(format!("gk-continuation-{}", event.id))
@@ -1022,12 +1037,17 @@ impl WorkDb {
                         }
                     }
                     let question = OperatorQuestion { text, explanation, answer_type };
-                    // Patch text, explanation, and refreshed answer_type while keeping
-                    // option keys, dispositions, proposal id, and on-answer actions intact.
-                    tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
-                        params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
-                    publish_card(tx, &event.work_item_id, &question.text, &now)?;
-                    (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
+                    if item_is_closed_for_worker_card(tx, &event.work_item_id)? {
+                        withdraw_card_for_closed_item(tx, &record.question.id)?;
+                        (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, event.work_item_id.clone())
+                    } else {
+                        // Patch text, explanation, and refreshed answer_type while keeping
+                        // option keys, dispositions, proposal id, and on-answer actions intact.
+                        tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                            params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
+                        publish_card(tx, &event.work_item_id, &question.text, &now)?;
+                        (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
+                    }
                 }
                 GatekeeperResolution::RaiseCard { on_item, question, complete_item_on_yes } => {
                     let id = crate::revision_helpers::resolve_task_id_from_selector(tx, &on_item)?;
@@ -1036,6 +1056,12 @@ impl WorkDb {
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }) {
                         return Err(refuse(Refusal::InvalidResolution, "A new card must ask a yes/no or multiple-choice decision."));
                     }
+                    if item_is_closed_for_worker_card(tx, &id)? {
+                        if let Some(pending_id) = event.operator_question_id.as_deref() {
+                            withdraw_card_for_closed_item(tx, pending_id)?;
+                        }
+                        (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, id)
+                    } else {
                     withdraw_unbound_question(tx, event)?;
                     if id != event.work_item_id {
                         check_autostart(tx, event, &id)?;
@@ -1055,6 +1081,7 @@ impl WorkDb {
                         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes])?;
                     publish_card(tx, &id, &question.text, &now)?;
                     (Disposition::RaisedCard, Some(question_id), Kind::RaiseCard, id)
+                    }
                 }
                 GatekeeperResolution::Answer { answer: None } => {
                     let linked: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM work_item_dependencies d

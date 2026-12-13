@@ -266,3 +266,221 @@ fn merge_completes_active_held_design_and_raises_plan_card_without_live_writer()
         "an active-held design merged with an unapproved plan must still get a route forward"
     );
 }
+
+#[test]
+fn escalated_revision_plan_survives_design_merge_with_open_owner_card() {
+    let (_dir, db, design, execution) = fixture();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
+        .unwrap();
+    let revision = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(task(&db, &design).product_id)
+                .project_id(task(&db, &design).project_id.unwrap())
+                .name("Revise design plan")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'active' WHERE id = ?1",
+            params![revision.id, design],
+        )
+        .unwrap();
+    let rev_exec = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    submit_with_bg(&db, &design, &rev_exec.id, &plan("Escalated revision"), "rev-plan-1");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Revision plan needs owner call."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Escalate,
+            findings: vec!["Confirm the split.".into()],
+            question: Some(Box::new(OperatorQuestion {
+                text: "Approve revision plan?".into(),
+                explanation: "Context:\nRevision bundled transport and CLI.\nYes:\nApprove.\nNo:\nReturn to revision worker.\nRecommendation:\nI recommend No.".into(),
+                answer_type: OperatorAnswerType::YesNo,
+            })),
+        },
+    )
+    .unwrap();
+    let prior_question_id = db
+        .project_plan_for_design_task(&design)
+        .unwrap()
+        .unwrap()
+        .review
+        .escalation_question_id
+        .expect("escalation must raise a card on the revision");
+    assert_eq!(task(&db, &revision.id).status, TaskStatus::Blocked);
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id IN (?1, ?2)",
+            params![execution, rev_exec.id],
+        )
+        .unwrap();
+
+    let observation = db
+        .observe_chore_pr_merged_with_plan_gate(&design, "https://github.com/o/r/pull/7", true)
+        .unwrap();
+    assert!(observation.completed_task.is_some());
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Escalated);
+    let question_id = stored
+        .review
+        .escalation_question_id
+        .clone()
+        .expect("merge must re-raise an owner card after the revision card is withdrawn");
+    assert_ne!(
+        question_id, prior_question_id,
+        "the withdrawn revision card must not be treated as still live"
+    );
+    let questions = db.list_operator_questions(&design).unwrap();
+    assert!(
+        questions
+            .iter()
+            .any(|q| q.question.id == question_id && q.status == boss_protocol::OperatorQuestionStatus::Open),
+        "the recovered card must be open on the merged design"
+    );
+
+    db.answer_operator_question_from(
+        &question_id,
+        boss_protocol::OperatorAnswer::YesNo { value: true },
+        db.pr_state_checker.as_ref(),
+        "human",
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
+        ProjectPlanReviewStatus::Approved
+    );
+}
+
+#[test]
+fn enqueue_recovers_escalated_plan_after_owner_card_is_withdrawn() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Needs owner call"), "plan-1");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Escalate to the owner."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Escalate,
+            findings: vec!["Confirm the split.".into()],
+            question: Some(Box::new(OperatorQuestion {
+                text: "Approve this plan?".into(),
+                explanation: "Context:\nThe plan needs an owner call.\nYes:\nApprove it.\nNo:\nReturn it for revision.\nRecommendation:\nI recommend Yes.".into(),
+                answer_type: OperatorAnswerType::YesNo,
+            })),
+        },
+    )
+    .unwrap();
+    let prior_question_id = db
+        .project_plan_for_design_task(&design)
+        .unwrap()
+        .unwrap()
+        .review
+        .escalation_question_id
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design])
+        .unwrap();
+    let withdrawn = db
+        .list_operator_questions(&design)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == prior_question_id)
+        .expect("the original card still exists");
+    assert_eq!(withdrawn.status, boss_protocol::OperatorQuestionStatus::Withdrawn);
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
+        ProjectPlanReviewStatus::Escalated
+    );
+
+    db.enqueue_project_plan_reviews().unwrap();
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Escalated);
+    let question_id = stored
+        .review
+        .escalation_question_id
+        .clone()
+        .expect("the catch-up sweep must re-raise an owner card");
+    assert_ne!(question_id, prior_question_id);
+    let questions = db.list_operator_questions(&design).unwrap();
+    assert!(
+        questions
+            .iter()
+            .any(|q| q.question.id == question_id && q.status == boss_protocol::OperatorQuestionStatus::Open)
+    );
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+}
+
+#[test]
+fn merged_design_plan_card_can_be_dismissed_without_touching_done_row() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Held active"), "plan-1");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.observe_chore_pr_merged_with_plan_gate(&design, "https://github.com/o/r/pull/7", true)
+        .unwrap();
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+    let question_id = db
+        .project_plan_for_design_task(&design)
+        .unwrap()
+        .unwrap()
+        .review
+        .escalation_question_id
+        .expect("merge must raise an owner card");
+
+    db.dismiss_operator_question_from(&design, Some(&question_id), Some("leave unapproved"), "human", None)
+        .unwrap();
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::ChangesRequested);
+    assert!(stored.review.escalation_question_id.is_none());
+    let design_after = task(&db, &design);
+    assert_eq!(design_after.status, TaskStatus::Done);
+    assert!(design_after.blocked_reason.is_none());
+    assert!(
+        stored
+            .review
+            .summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("leave unapproved")
+    );
+}

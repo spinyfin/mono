@@ -465,6 +465,35 @@ fn build_merged_design_plan_question(design_name: &str) -> OperatorQuestion {
     }
 }
 
+fn build_recovered_escalation_question(design_name: &str) -> OperatorQuestion {
+    let clean_name = sanitize_card_text(design_name);
+    let clean_name = if clean_name.is_empty() {
+        "this design".to_owned()
+    } else {
+        clean_name
+    };
+    let mut text =
+        format!("Approve the implementation plan for {clean_name}? The previous owner decision is no longer open.");
+    if text.chars().count() > 500 {
+        text = "Approve the submitted implementation plan? The previous owner decision is no longer open.".to_owned();
+    }
+    let explanation = format!(
+        "Context:\n\
+         The owner decision card for the implementation plan of {clean_name} was withdrawn without an answer, so the plan is still waiting for that decision.\n\
+         Yes:\n\
+         Approve the stored plan as-is so the engine can materialise the implementation tasks.\n\
+         No:\n\
+         Return the stored plan for revision. A design worker is re-dispatched when one is not already running.\n\
+         Recommendation:\n\
+         I recommend Yes when the stored plan is acceptable."
+    );
+    OperatorQuestion {
+        text,
+        explanation,
+        answer_type: OperatorAnswerType::YesNo,
+    }
+}
+
 fn build_stalled_review_question(design_name: &str, attempts: i64) -> OperatorQuestion {
     let clean_name = sanitize_card_text(design_name);
     let clean_name = if clean_name.is_empty() {
@@ -534,12 +563,107 @@ fn mark_plan_escalated_in_tx(
     Ok(())
 }
 
+fn reattach_plan_escalation_question_in_tx(
+    tx: &Connection,
+    design_task_id: &str,
+    question_id: &str,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE project_plan_proposals
+         SET escalation_question_id = ?2,
+             updated_at = ?3
+         WHERE design_task_id = ?1 AND review_status = 'escalated'",
+        params![design_task_id, question_id, now],
+    )?;
+    Ok(())
+}
+
+fn supersede_active_plan_reviews_after_merge_in_tx(tx: &Connection, design_task_id: &str, now: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE gatekeeper_events
+         SET state = 'resolved',
+             disposition = 'superseded_by_newer_event',
+             decision_summary = 'superseded by owner decision after design PR merged',
+             resolved_at = ?2
+         WHERE work_item_id = ?1
+           AND trigger_kind = 'project_plan_review'
+           AND state IN ('queued', 'evaluating')",
+        params![design_task_id, now],
+    )?;
+    Ok(())
+}
+
+fn escalated_plan_has_live_owner_card(tx: &Connection, stored: &ProjectPlanRecord) -> Result<bool> {
+    let Some(question_id) = stored.review.escalation_question_id.as_deref() else {
+        return Ok(false);
+    };
+    is_open_plan_escalation_question(tx, question_id)
+}
+
+/// Re-raise an owner card for an escalated plan whose previous card was
+/// withdrawn (status edit, delete, or parent-close archival) without an
+/// answer. Called from the editorial-review catch-up sweep so a stranded
+/// plan is not stuck forever as `escalated` with no open card.
+fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut PendingEvents, now: &str) -> Result<()> {
+    let design_task_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT p.design_task_id
+             FROM project_plan_proposals p
+             JOIN tasks t ON t.id = p.design_task_id
+             LEFT JOIN operator_questions q ON q.id = p.escalation_question_id
+             WHERE p.review_status = 'escalated'
+               AND t.deleted_at IS NULL
+               AND (
+                   p.escalation_question_id IS NULL
+                   OR q.id IS NULL
+                   OR q.status NOT IN ('open', 'answered')
+               )
+             ORDER BY p.updated_at, p.design_task_id",
+        )?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for design_task_id in design_task_ids {
+        let Some(stored) = load_project_plan_in_tx(tx, &design_task_id)? else {
+            continue;
+        };
+        if stored.review.status != ProjectPlanReviewStatus::Escalated {
+            continue;
+        }
+        if escalated_plan_has_live_owner_card(tx, &stored)? {
+            continue;
+        }
+        let Some(design) = query_task(tx, &design_task_id)?.filter(|task| task.deleted_at.is_none()) else {
+            continue;
+        };
+        let target = plan_escalation_target_in_tx(tx, &stored)?;
+        let card = if matches!(design.status, TaskStatus::Done | TaskStatus::Archived) {
+            build_merged_design_plan_question(&design.name)
+        } else {
+            build_recovered_escalation_question(&design.name)
+        };
+        let Some(question_id) = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)? else {
+            continue;
+        };
+        reattach_plan_escalation_question_in_tx(tx, &design_task_id, &question_id, now)?;
+        if target != design_task_id {
+            stage_task_board_change(pending, tx, &design_task_id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Ensure a design that just merged with an unapproved stored plan has a
 /// route forward. The merge poller cannot probe a worker after the PR is
 /// merged and `block_pending_revisions_on_parent_close` retires any revision
 /// that could have revised the plan, so raise the same owner decision card
 /// the round-cap path raises. The card is status-neutral for the now-`done`
 /// design; approval later re-triggers deterministic population.
+///
+/// An already-escalated plan whose card was withdrawn by that parent-close
+/// archival (or by the design itself moving to `done`) is treated as having
+/// no card: the stale `escalation_question_id` is not enough to skip.
 pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
@@ -559,7 +683,7 @@ pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     if !project_plan_requires_editorial_approval_in_tx(tx, &stored, background_coordinator_enabled)? {
         return Ok(());
     }
-    if stored.review.status == ProjectPlanReviewStatus::Escalated && stored.review.escalation_question_id.is_some() {
+    if stored.review.status == ProjectPlanReviewStatus::Escalated && escalated_plan_has_live_owner_card(tx, &stored)? {
         return Ok(());
     }
     let card = build_merged_design_plan_question(&task.name);
@@ -568,19 +692,13 @@ pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     };
     // The coordinator must not resolve a review against a plan that is now
     // owned by the owner decision card.
-    tx.execute(
-        "UPDATE gatekeeper_events
-         SET state = 'resolved',
-             disposition = 'superseded_by_newer_event',
-             decision_summary = 'superseded by owner decision after design PR merged',
-             resolved_at = ?2
-         WHERE work_item_id = ?1
-           AND trigger_kind = 'project_plan_review'
-           AND state IN ('queued', 'evaluating')",
-        params![design_task_id, now],
-    )?;
-    let summary = "Design PR merged while the stored plan was still awaiting editorial approval.";
-    mark_plan_escalated_in_tx(tx, &stored, &question_id, summary, now)?;
+    supersede_active_plan_reviews_after_merge_in_tx(tx, design_task_id, now)?;
+    if stored.review.status == ProjectPlanReviewStatus::Escalated {
+        reattach_plan_escalation_question_in_tx(tx, design_task_id, &question_id, now)?;
+    } else {
+        let summary = "Design PR merged while the stored plan was still awaiting editorial approval.";
+        mark_plan_escalated_in_tx(tx, &stored, &question_id, summary, now)?;
+    }
     stage_task_board_change(pending, tx, design_task_id)?;
     Ok(())
 }
@@ -1008,15 +1126,18 @@ impl WorkDb {
     /// Sweep catch-up: enqueue `project_plan_review` events for pending stored
     /// plans that do not currently have an active gatekeeper event (for
     /// example when the background coordinator was restarting or an earlier
-    /// evaluation timed out / failed open).
+    /// evaluation timed out / failed open). Also re-raises owner cards for
+    /// escalated plans whose previous card was withdrawn without an answer.
     pub fn enqueue_project_plan_reviews(&self) -> Result<Vec<String>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let now = now_string();
+        recover_stranded_escalated_plans_in_tx(&tx, &mut pending, &now)?;
         if crate::bg_coordinator::unavailable(&tx)? {
-            tx.commit()?;
+            commit_and_publish(tx, pending, &self.event_bus)?;
             return Ok(Vec::new());
         }
-        let mut pending = PendingEvents::new();
         let pending_rows: Vec<PendingPlanReviewRow> = {
             let mut stmt = tx.prepare(
                 "SELECT p.design_task_id, p.proposal_id, p.submitted_execution_id,
@@ -1048,7 +1169,6 @@ impl WorkDb {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let now = now_string();
         let now_epoch = now.parse::<i64>().unwrap_or(0);
         let mut enqueued = Vec::new();
         for (
