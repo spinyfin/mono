@@ -232,4 +232,29 @@ final class MergeRepairReviewTests: XCTestCase {
         XCTAssertFalse(merge.detail.localizedCaseInsensitiveContains("changes above"), merge.detail)
         XCTAssertTrue(merge.detail.contains("changed files"), merge.detail)
     }
+
+    func testDetailBodyRendersMarkdownWithoutLiteralBackticksOrDashBullets() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let review = WorkMergeRepairReview(
+                summary: "Summary",
+                items: [],
+                detail: """
+                    Check `coordinator_tmux/version.rs` for re-export changes.
+
+                    Differences:
+                    - `version.rs` — Replaced implementation with `pub use`
+                    """,
+                primaryConcern: "Concern"
+            )
+            let window = MergeRepairReviewWindow.makeWindow(review: review)
+            defer { window.close() }
+            let view = try XCTUnwrap(window.contentView)
+            view.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let rendered = accessibilityText(in: view)
+            XCTAssertTrue(rendered.contains("coordinator_tmux/version.rs"), rendered)
+            XCTAssertFalse(rendered.contains("`coordinator_tmux/version.rs`"), rendered)
+            XCTAssertFalse(rendered.contains("- `version.rs`"), rendered)
+        }
+    }
 }

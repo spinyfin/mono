@@ -307,7 +307,18 @@ enum BossMergeRepairCapture {
         return WorkMergeRepairReview(
             summary: "The conflict fix retained structured repair reviews.",
             items: zip(paths, descriptions).map { .init(file: $0.0, description: $0.1) },
-            detail: "Check whether retaining this field and its rendering is intended before accepting the conflict fix.",
+            detail: """
+                Check whether retaining `repair_review` on `MergePopoverStatus` and its rendering in `WorkCardStatus.swift` is intended before accepting the conflict fix.
+
+                Differences:
+                - `tools/boss/protocol/src/types/task.rs` — Retains `repair_review` on `MergePopoverStatus`
+                - `tools/boss/app-macos/Sources/WorkCardStatus.swift` — Keeps structured review presentation on merge icons
+
+                Files:
+                - `tools/boss/protocol/src/types/task.rs`
+                - `tools/boss/app-macos/Sources/Models.swift`
+                - `tools/boss/app-macos/Sources/WorkCardStatus.swift`
+                """,
             primaryConcern: "The conflict fix kept main’s repair review field and rendering, which this PR removed."
         )
     }
