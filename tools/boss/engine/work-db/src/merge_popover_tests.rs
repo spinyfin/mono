@@ -1381,21 +1381,8 @@ fn skipped_noop_review_baseline_never_suppresses_current_head_repair_review() {
     db.hold_merge_intent_after_structured_review(&request.id, "repaired999", &review)
         .unwrap();
 
-    // Keep intent prose deliberately different from the persisted per-file review.
-    // The board must attach that review before deriving its compact summary.
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE merge_intents SET detail = 'Review before merging: generic explanation' WHERE id = ?1",
-            [&request.id],
-        )
-        .unwrap();
     let tree = db.get_work_tree(&product.id).unwrap();
     let projected = tree.chores.iter().find(|c| c.id == chore.id).unwrap();
-    assert_eq!(
-        projected.review_card_summary.as_deref(),
-        Some("Review before merging: check changes in 2 files")
-    );
     assert_eq!(projected.ai_review_state.as_deref(), Some("reviewed_all_clear"));
     assert_eq!(projected.last_reviewed_sha.as_deref(), Some("approved000"));
     let blocking = projected.merge_blocking_state.as_ref().unwrap();
@@ -1408,6 +1395,23 @@ fn skipped_noop_review_baseline_never_suppresses_current_head_repair_review() {
     let attached_review = popover.repair_review.as_ref().unwrap();
     assert_eq!(attached_review.items.len(), 2);
     assert_eq!(attached_review.items[0].file, "tools/boss/engine/core/src/admission.rs");
+
+    // Also cover persisted needs_review intents from before standing merge holds.
+    // The summary must read the stored per-file review before using intent prose.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET status = 'needs_review',
+         detail = 'Review before merging: generic explanation' WHERE id = ?1",
+            [&request.id],
+        )
+        .unwrap();
+    let tree = db.get_work_tree(&product.id).unwrap();
+    let projected = tree.chores.iter().find(|c| c.id == chore.id).unwrap();
+    assert_eq!(
+        projected.review_card_summary.as_deref(),
+        Some("Review before merging: check changes in 2 files")
+    );
 }
 
 #[test]
