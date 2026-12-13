@@ -767,6 +767,15 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
     assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
     let runs = db.list_planner_runs_for_project(&project_id).unwrap();
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
+    let attention = populate_attention_member(&db, &product_id, &design_id);
+    assert!(
+        attention
+            .proposed_description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("boss propose project-plan"),
+        "stored-plan graph rejection should direct the operator to the proposal verb"
+    );
 
     // Now corrupt with an oversized footprint (over 25 files).
     let mut oversized = plan_entry("Too big");
@@ -800,4 +809,16 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN);
     let item = db.get_work_item(&design_id).unwrap();
     assert!(matches!(item, WorkItem::Task(_)));
+    let groups = db
+        .list_attention_groups(&product_id, None, Some(&design_id), Some("followup"), None)
+        .unwrap();
+    let members = db.list_attentions_for_group(&groups[0].id).unwrap();
+    let body = members
+        .last()
+        .and_then(|attention| attention.proposed_description.as_deref())
+        .unwrap_or_default();
+    assert!(
+        body.contains("boss propose project-plan"),
+        "stored-plan breakdown rejection should direct the operator to the proposal verb"
+    );
 }
