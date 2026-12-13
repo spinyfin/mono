@@ -35,7 +35,6 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(snapshot.operatorQuestion?.runSummary, "Prepared the migration; awaiting permission to expand its scope.")
         XCTAssertNotEqual(snapshot.operatorQuestion?.runSummary, question.explanation)
-        XCTAssertTrue(task.isAwaitingOperatorAnswer)
     }
 
     func testParsePerItemQuestionKeepsItemFileDetailAndSubject() throws {
@@ -184,7 +183,6 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         let task = try XCTUnwrap(client.parseTask(basePayload()))
         XCTAssertNil(task.operatorQuestion)
-        XCTAssertFalse(task.isAwaitingOperatorAnswer)
     }
 
     /// The card can only answer the kinds it has buttons for, so a question it
@@ -235,7 +233,6 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         let question = try XCTUnwrap(task.operatorQuestion)
         XCTAssertEqual(question.answerType, .multipleChoice)
         XCTAssertEqual(question.choices, ["Gradual", "All at once", "Behind a flag"])
-        XCTAssertTrue(task.isAwaitingOperatorAnswer)
         XCTAssertEqual(task.boardColumn, .review, "same Needs Attention routing as the Yes/No question")
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(snapshot.operatorQuestion?.choices, question.choices)
@@ -292,7 +289,6 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(question.answerType, .createPrerequisiteTask)
         XCTAssertEqual(question.prerequisiteTask?.name, "Fix fixture race")
         XCTAssertEqual(question.prerequisiteTask?.brief, "The shared fixture races retention cleanup. Fix it on main.")
-        XCTAssertTrue(task.isAwaitingOperatorAnswer)
         XCTAssertEqual(task.boardColumn, .review, "same Needs Attention routing as the Yes/No question")
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(snapshot.operatorQuestion?.text, question.text)
@@ -329,7 +325,6 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(question.prerequisiteTask?.brief, "")
         XCTAssertEqual(question.prerequisiteTask?.pullRequest, "https://github.com/acme/widget/pull/9")
         XCTAssertEqual(question.prerequisiteTask?.existing, true)
-        XCTAssertTrue(task.isAwaitingOperatorAnswer)
         XCTAssertEqual(task.boardColumn, .review)
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(snapshot.operatorQuestion?.prerequisiteTask, question.prerequisiteTask)
@@ -407,26 +402,22 @@ final class OperatorQuestionKanbanTests: XCTestCase {
 
     func testBlockedAwaitingAnswerWithQuestionRoutesToReview() {
         let task = makeTask(status: "blocked", reason: "awaiting_operator_answer", question: makeQuestion())
-        XCTAssertTrue(task.isAwaitingOperatorAnswer)
         XCTAssertEqual(task.boardColumn, .review)
     }
 
     func testBlockedAwaitingAnswerReasonWithoutQuestionDoesNotRouteToDoing() {
         let task = makeTask(status: "blocked", reason: "awaiting_operator_answer", question: nil)
-        XCTAssertFalse(task.isAwaitingOperatorAnswer)
         XCTAssertEqual(task.boardColumn, .backlog)
     }
 
     /// An open question can accompany any stored task status.
     func testOpenQuestionOnTodoTaskUsesEngineReviewPlacement() {
         let task = makeTask(status: "todo", reason: "awaiting_operator_answer", question: makeQuestion())
-        XCTAssertFalse(task.isAwaitingOperatorAnswer)
         XCTAssertEqual(task.boardColumn, .review)
     }
 
     func testOpenQuestionWithOtherBlockedReasonUsesEngineReviewPlacement() {
         let task = makeTask(status: "blocked", reason: "worker_failed", question: makeQuestion())
-        XCTAssertFalse(task.isAwaitingOperatorAnswer)
         XCTAssertEqual(task.boardColumn, .review)
     }
 
@@ -581,7 +572,6 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         dismissed.reviewSection = nil
         model.applyEventForTest(.workItemUpdated(item: .chore(dismissed)))
         XCTAssertNil(model.operatorAnswerInFlightByTaskID[task.id])
-        XCTAssertFalse(dismissed.isAwaitingOperatorAnswer)
         XCTAssertEqual(WorkBlockedBadge.label(forReason: dismissed.blockedReason!), "Question Dismissed")
     }
 
@@ -938,8 +928,6 @@ final class OperatorQuestionKanbanTests: XCTestCase {
             originalQuestion: nil
         )
         let active = makeTask(id: "task_origin", status: "active", reason: nil, question: question)
-        XCTAssertFalse(active.isAwaitingOperatorAnswer)
-        XCTAssertTrue(active.showsOperatorQuestionWithoutHold)
         XCTAssertEqual(active.boardColumn, .review)
         XCTAssertEqual(active.status, "active")
         let doing = WorkCardSnapshot.build(task: active, context: WorkCardSnapshotContext(column: .review))
@@ -966,10 +954,8 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertNil(parsed?.provenance)
 
         let active = makeTask(id: "task_gap_origin", status: "active", reason: nil, question: parsed)
-        XCTAssertFalse(active.isAwaitingOperatorAnswer)
-        XCTAssertTrue(active.showsOperatorQuestionWithoutHold)
-        XCTAssertEqual(active.boardColumn, .doing)
-        let doing = WorkCardSnapshot.build(task: active, context: WorkCardSnapshotContext(column: .doing))
+        XCTAssertEqual(active.boardColumn, .review)
+        let doing = WorkCardSnapshot.build(task: active, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(doing.operatorQuestion?.questionID, "oq_gap_1")
         XCTAssertNotNil(WorkBoardCardOperatorQuestionSlice(snapshot: doing))
 
@@ -981,8 +967,8 @@ final class OperatorQuestionKanbanTests: XCTestCase {
 
         var done = active
         done.status = "done"
-        XCTAssertEqual(done.boardColumn, .done)
-        let doneSnapshot = WorkCardSnapshot.build(task: done, context: WorkCardSnapshotContext(column: .done))
+        XCTAssertEqual(done.boardColumn, .review)
+        let doneSnapshot = WorkCardSnapshot.build(task: done, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(doneSnapshot.operatorQuestion?.questionID, "oq_gap_1")
         XCTAssertNotNil(WorkBoardCardOperatorQuestionSlice(snapshot: doneSnapshot))
     }

@@ -300,7 +300,11 @@ struct WorkCardSnapshot: Equatable {
             && task.aiReviewing
             && task.status == "active"
 
-        let activityState: AgentActivityState? = column == .doing
+        // A question card lives in Review even while its worker is still
+        // attached; keep its activity indicator and slot visible there.
+        let showsLiveWorker = column == .doing
+            || (column == .review && task.operatorQuestion != nil && context.liveState != nil)
+        let activityState: AgentActivityState? = showsLiveWorker
             ? .forDoingCard(
                 runtime: context.runtime,
                 liveState: context.liveState,
@@ -311,7 +315,7 @@ struct WorkCardSnapshot: Equatable {
                 aiReviewStage: task.aiReviewStage)
             : nil
 
-        let assignedSlotId: Int? = column == .doing ? context.liveState?.slotId : nil
+        let assignedSlotId: Int? = showsLiveWorker ? context.liveState?.slotId : nil
 
         // Live-status subtitle is pre-resolved by the caller (may include
         // time-relative phrasing). Activity / last-event fall back to the

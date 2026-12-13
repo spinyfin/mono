@@ -177,6 +177,62 @@ final class NavigatorSelectionTests: XCTestCase {
         XCTAssertEqual(model.navigator.tab, .history)
     }
 
+    func testRevisionQuestionMovesFamilyToNeedsAttentionUntilAnswered() {
+        var root = NavigatorTestFixture.task("root", section: "ready")
+        root.status = "in_review"
+        root.reviewSection = .ready
+        root.reviewSectionReported = true
+        func project(section: String, actions: [[String: Any]]) {
+            let wire: [String: Any] = [
+                "version": 1,
+                "root_task_id": "root",
+                "root": [
+                    "section": section,
+                    "sort_key": "0",
+                    "default_detail": section == "needs_attention" ? "attention" : "review",
+                    "reason": ["type": "active", "activity": "revising"],
+                    "reason_label": "Revising",
+                    "revisions": ["open": 1, "total": 1, "current_task_id": "revision"],
+                    "actions": actions,
+                    "commands": [] as [[String: Any]],
+                ] as [String: Any],
+            ]
+            root.navigator = NavigatorProjection.parse(wire)
+        }
+        project(
+            section: "needs_attention",
+            actions: [["type": "attention", "kind": "question", "attention_id": "oq_1", "task_id": "revision"]]
+        )
+        var revision = NavigatorTestFixture.task("revision", rootID: root.id)
+        revision.status = "blocked"
+        revision.blockedReason = "awaiting_operator_answer"
+        revision.operatorQuestion = OperatorQuestion(
+            id: "oq_1",
+            text: "Proceed?",
+            answerType: .yesNo,
+            explanation: "",
+            askedAt: "2026-12-09T12:00:00Z",
+            executionID: "exec_1"
+        )
+
+        let model = NavigatorTestFixture.model([root, revision])
+        XCTAssertEqual(
+            model.navigatorSections.first { $0.section == .needsAttention }?.rows.map(\.id),
+            ["root"]
+        )
+
+        // Once the question is answered the engine returns the family to the
+        // root's own review placement.
+        project(section: "ready", actions: [])
+        var answered = revision
+        answered.operatorQuestion = nil
+        answered.status = "in_review"
+        answered.blockedReason = nil
+        NavigatorTestFixture.snapshot(model, [root, answered])
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .ready }?.rows.map(\.id), ["root"])
+        XCTAssertTrue(model.navigatorSections.first { $0.section == .needsAttention }?.rows.isEmpty == true)
+    }
+
     func testEngineOrderCountsAndRevisionSearchIgnoreKanbanFilters() {
         let root = NavigatorTestFixture.task(order: "z", project: "alpha")
         let other = NavigatorTestFixture.task("other", order: "a", project: "alpha")

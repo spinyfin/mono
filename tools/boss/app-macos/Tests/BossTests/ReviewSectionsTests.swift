@@ -99,6 +99,46 @@ final class ReviewSectionsTests: XCTestCase {
         }
     }
 
+    func testQuestionCardWithLiveWorkerRendersWithoutOpeningAWindow() throws {
+        var question = BossReviewSectionCapture.fixtures()[6]
+        question.status = "blocked"
+        question.blockedReason = "awaiting_operator_answer"
+        let live = WorkerLiveState(
+            slotId: 2,
+            runId: "exec_split",
+            model: "claude-opus-4-7",
+            shellPid: 1,
+            lastEventAt: "2026-06-01T00:00:00Z",
+            currentTool: nil,
+            lastToolEndedAt: nil,
+            activity: .working,
+            liveStatus: "Editing",
+            liveStatusAt: "2026-06-01T00:00:00Z",
+            recoveryStatus: nil,
+            tmuxHosted: nil
+        )
+        let snapshot = WorkCardSnapshot.build(
+            task: question,
+            context: WorkCardSnapshotContext(column: .review, liveState: live)
+        )
+        XCTAssertEqual(snapshot.assignedSlotId, 2)
+        XCTAssertEqual(snapshot.activityState, .active)
+        let host = NSHostingView(rootView: WorkBoardCardView(
+            snapshot: snapshot, onFocusAgent: { _ in }, onOpenTerminal: {}
+        ))
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(x: 0, y: 0, width: 360, height: 260)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertNil(host.window)
+        let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+        if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+            try png.write(to: URL(fileURLWithPath: output).appendingPathComponent("review-question-live-worker.png"))
+        }
+    }
+
     func testNeedsReviewStaysReadyEvenWhenChecksFail() {
         let model = makeModel()
         var card = makeReviewItem(id: "owner-review", section: .ready)

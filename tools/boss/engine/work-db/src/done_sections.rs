@@ -149,11 +149,16 @@ struct LightRow {
     parent_task_id: Option<String>,
     state: LightRowState,
     queue_detail: Option<String>,
+    /// Open owner questions outrank Done bucketing and revision folding: a
+    /// collapsed Done origin or a folded revision must still surface in
+    /// Review ▸ Needs Attention.
+    has_open_question: bool,
 }
 
 const LIGHT_ROW_COLUMNS: &str = "id, project_id, kind, status, parent_task_id, completed_at, updated_at,
     merge_queue_state, blocked_reason, parked_at, pr_url, pr_mergeable_state,
-    EXISTS(SELECT 1 FROM merge_intents mi WHERE mi.work_item_id = tasks.id AND mi.on_card = 1 AND mi.status = 'active') AS has_active_merge_intent, merge_queue_detail";
+    EXISTS(SELECT 1 FROM merge_intents mi WHERE mi.work_item_id = tasks.id AND mi.on_card = 1 AND mi.status = 'active') AS has_active_merge_intent, merge_queue_detail,
+    EXISTS(SELECT 1 FROM open_operator_questions oq WHERE oq.work_item_id = tasks.id) AS has_open_question";
 
 fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
     let kind_raw: String = row.get(2)?;
@@ -164,6 +169,7 @@ fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
         kind: parse_text_column::<TaskKind>(2, &kind_raw)?,
         parent_task_id: row.get(4)?,
         queue_detail: row.get(13)?,
+        has_open_question: row.get(14)?,
         state: LightRowState {
             status: parse_text_column::<TaskStatus>(3, &status_raw)?,
             completed_at: row.get(5)?,
@@ -200,6 +206,15 @@ fn classify_light_row(
 ) -> Result<IndexedRow> {
     let state = &row.state;
     let merging = &state.merging;
+    if row.has_open_question {
+        return Ok(IndexedRow {
+            project_id: row.project_id.clone(),
+            kind: row.kind.clone(),
+            parent_task_id: row.parent_task_id.clone(),
+            placement: RowPlacement::Open,
+            queue_notice: None,
+        });
+    }
     if is_board_folded_revision(&row.kind, &state.status, merging.blocked_reason.as_deref()) {
         return Ok(IndexedRow {
             project_id: row.project_id.clone(),
@@ -1192,5 +1207,123 @@ mod tests {
 
         let ref_ids: Vec<&str> = tree.dependency_refs.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ref_ids, vec![hidden_live.id.as_str()]);
+    }
+
+    fn insert_open_question(conn: &Connection, task_id: &str, id: &str) {
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at)
+             VALUES (?1, ?2, '{\"text\":\"Proceed?\",\"answer_type\":{\"kind\":\"yes_no\"},\"explanation\":\"\"}', 'open', '1')",
+            params![id, task_id],
+        )
+        .unwrap();
+    }
+
+    fn bucket_total(index: &SelectiveIndex, bucket: &str) -> usize {
+        index
+            .done_sections
+            .iter()
+            .find(|summary| summary.id == bucket)
+            .unwrap()
+            .total_count
+    }
+
+    fn place_done_with_folded_revision(
+        db: &WorkDb,
+        product_id: &str,
+        root_name: &str,
+        revision_name: &str,
+    ) -> (Task, Task) {
+        let root = create_test_chore(db, product_id, root_name);
+        let revision = create_test_revision(db, product_id, &root.id, revision_name, "manual");
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'done', completed_at = '2026-02-01T12:00:00Z',
+                    updated_at = '2026-02-01T12:00:00Z' WHERE id = ?1",
+            [&root.id],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision.id])
+            .unwrap();
+        (root, revision)
+    }
+
+    #[test]
+    fn cold_load_surfaces_open_questions_before_done_bucketing_and_revision_folding() {
+        let (_dir, db) = open_test_db();
+        let product = create_test_product(&db, "Question cold load");
+        let (root, revision) = place_done_with_folded_revision(&db, &product.id, "Done root", "Folded revision");
+        let selection = DoneSectionSelection::for_local_day(TEST_NOW, 0, 1, []);
+        let conn = db.connect().unwrap();
+
+        let baseline = classify_board(&conn, &product.id, &HashSet::new(), &selection).unwrap();
+        assert!(!baseline.visible_ids.contains(&root.id));
+        assert!(!baseline.visible_ids.contains(&revision.id));
+        assert_eq!(bucket_total(&baseline, DONE_BUCKET_EARLIER), 1);
+
+        insert_open_question(&conn, &root.id, "oq-cold-root");
+        insert_open_question(&conn, &revision.id, "oq-cold-revision");
+        let loaded = classify_board(&conn, &product.id, &HashSet::new(), &selection).unwrap();
+        assert!(loaded.visible_ids.contains(&root.id));
+        assert!(loaded.visible_ids.contains(&revision.id));
+        assert_eq!(bucket_total(&loaded, DONE_BUCKET_EARLIER), 0);
+    }
+
+    #[test]
+    fn incremental_reclassification_tracks_open_questions_and_bucket_counts() {
+        let (_dir, db) = open_test_db();
+        let product = create_test_product(&db, "Question incremental");
+        let (root, revision) = place_done_with_folded_revision(&db, &product.id, "Done root", "Folded revision");
+        let selection = DoneSectionSelection::for_local_day(TEST_NOW, 0, 1, []);
+        let conn = db.connect().unwrap();
+        let mut index = classify_board(&conn, &product.id, &HashSet::new(), &selection).unwrap();
+        assert_eq!(bucket_total(&index, DONE_BUCKET_EARLIER), 1);
+
+        insert_open_question(&conn, &root.id, "oq-inc-root");
+        let affected = BTreeSet::from([root.id.clone()]);
+        assert!(
+            index
+                .apply_affected(&conn, &product.id, &HashSet::new(), &selection, &affected)
+                .unwrap()
+        );
+        assert!(index.visible_ids.contains(&root.id));
+        assert_eq!(bucket_total(&index, DONE_BUCKET_EARLIER), 0);
+
+        conn.execute(
+            "UPDATE operator_questions SET status = 'answered' WHERE id = 'oq-inc-root'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            index
+                .apply_affected(&conn, &product.id, &HashSet::new(), &selection, &affected)
+                .unwrap()
+        );
+        assert!(!index.visible_ids.contains(&root.id));
+        assert_eq!(bucket_total(&index, DONE_BUCKET_EARLIER), 1);
+
+        // A question-bearing folded revision under a collapsed root is loaded
+        // on its own; answering hides it again behind the root.
+        insert_open_question(&conn, &revision.id, "oq-inc-revision");
+        let affected_revision = BTreeSet::from([revision.id.clone()]);
+        assert!(
+            index
+                .apply_affected(&conn, &product.id, &HashSet::new(), &selection, &affected_revision)
+                .unwrap()
+        );
+        assert!(index.visible_ids.contains(&revision.id));
+        assert!(!index.visible_ids.contains(&root.id));
+
+        conn.execute(
+            "UPDATE operator_questions SET status = 'answered' WHERE id = 'oq-inc-revision'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            index
+                .apply_affected(&conn, &product.id, &HashSet::new(), &selection, &affected_revision)
+                .unwrap()
+        );
+        assert!(!index.visible_ids.contains(&revision.id));
+        assert_eq!(bucket_total(&index, DONE_BUCKET_EARLIER), 1);
     }
 }

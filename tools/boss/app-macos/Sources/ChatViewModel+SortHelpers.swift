@@ -79,10 +79,24 @@ func doneDateSort(lhsDate: Date, lhsID: String, rhsDate: Date, rhsID: String) ->
 }
 
 extension ChatViewModel {
-    /// Placement consumes the same column and section builders as the board.
-    /// The navigator projection supplies family/detail data, never placement.
+    /// Placement starts from the same column and section builders as the
+    /// board. The navigator projection supplies family/detail data plus the
+    /// one fact board state cannot see: a question on a revision. The engine's
+    /// family projection puts such a row in Needs Attention, and the app
+    /// consumes that placement (a live/queued/dispatched writer suppresses
+    /// the question action there, keeping the family in its writer-driven
+    /// section).
     func navigatorSection(for task: WorkTask) -> NavigatorSection {
-        task.navigatorSection(column: effectiveBoardColumn(for: task), doingMembership: doingSectionsByID)
+        let boardSection = task.navigatorSection(
+            column: effectiveBoardColumn(for: task),
+            doingMembership: doingSectionsByID
+        )
+        if let root = task.navigator?.root,
+           root.knownSection == .needsAttention,
+           root.actions.contains(where: { $0.kind == "question" }) {
+            return .needsAttention
+        }
+        return boardSection
     }
 
     /// Use the board's section builders as well as its within-section order.

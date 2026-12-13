@@ -6,3 +6,4 @@ workspace = "../../../.."
 
 [dependencies]
 boss-protocol = { path = "../../protocol" }
+bon = { workspace = true }

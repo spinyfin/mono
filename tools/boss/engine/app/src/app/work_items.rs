@@ -906,7 +906,7 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
     }
 }
 
-/// Read the five columns board layout is derived from. Products and projects
+/// Read the six columns board layout is derived from. Products and projects
 /// have no board position — they are not cards — so a drop naming one is an
 /// error rather than a silently ignored no-op. Any revision the engine projects
 /// as folded (including review-phase blocks) has no standalone board position.
@@ -921,6 +921,7 @@ fn board_row_for_id(work_db: &WorkDb, id: &str) -> Result<BoardRow> {
             deferred: task.deferred,
             blocked_reason: task.blocked_reason,
             merge_queue_state: task.merge_queue_state,
+            has_open_question: task.operator_question.is_some(),
         }),
         WorkItem::Product(_) | WorkItem::Project(_) => {
             bail!("{id} is not a work-board card: only tasks and chores have a board position")

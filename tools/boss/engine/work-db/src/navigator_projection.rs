@@ -224,6 +224,9 @@ struct Inputs {
     /// Open typed question and follow-up groups by the task they are
     /// associated with: `(group id, state, created_at)`.
     questions: HashMap<String, Vec<(String, nav::AttentionState, i64)>>,
+    /// Revision ids with a queued or dispatched writer. Their question does
+    /// not take the family away from the writer's placement.
+    pending_writers: HashSet<String>,
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.
     evidence: HashMap<String, Vec<(String, String)>>,
 }
@@ -260,7 +263,7 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
                 (SELECT r.status FROM work_runs r WHERE r.execution_id = e.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
          FROM work_executions e
          WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
-           AND e.status IN ('running', 'waiting_human')
+           AND e.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')
          ORDER BY e.created_at ASC, e.id ASC",
     )?;
     let rows = stmt.query_map([&open_members], |row| {
@@ -286,6 +289,18 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
         let (Ok(kind), Ok(status)) = (kind.parse::<ExecutionKind>(), status.parse::<ExecutionStatus>()) else {
             continue;
         };
+        if matches!(
+            status,
+            ExecutionStatus::Queued
+                | ExecutionStatus::Ready
+                | ExecutionStatus::WaitingDependency
+                | ExecutionStatus::Claimed
+        ) {
+            if kind == ExecutionKind::RevisionImplementation {
+                inputs.pending_writers.insert(work_item_id);
+            }
+            continue;
+        }
         let created = epoch(&created_at);
         inputs.live.entry(work_item_id).or_default().push(
             LiveExecution::builder()
@@ -609,22 +624,28 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
         return Vec::new();
     }
     let mut attentions = Vec::new();
-    if super::review_section::has_open_owner_question(task) {
-        let question = task.operator_question.as_ref().expect("open owner question");
-        attentions.push(nav::Attention {
-            id: question.id.clone(),
-            kind: nav::HumanAction::Question,
-            state: nav::AttentionState::Open,
-            actionable_since: epoch(&question.asked_at),
-        });
-    }
-    for (id, state, created_at) in inputs.questions.get(&task.id).into_iter().flatten() {
-        attentions.push(nav::Attention {
-            id: id.clone(),
-            kind: nav::HumanAction::Question,
-            state: *state,
-            actionable_since: *created_at,
-        });
+    // A revision's queued or dispatched writer owns the family's placement
+    // until it finishes; only then does its question take the family to
+    // Needs Attention. Both question surfaces — the card's open operator
+    // question and any open question/follow-up attention group — wait with it.
+    let writer_pending = task.kind == TaskKind::Revision && inputs.pending_writers.contains(&task.id);
+    if !writer_pending {
+        if let Some(question) = task.operator_question.as_ref() {
+            attentions.push(nav::Attention {
+                id: question.id.clone(),
+                kind: nav::HumanAction::Question,
+                state: nav::AttentionState::Open,
+                actionable_since: epoch(&question.asked_at),
+            });
+        }
+        for (id, state, created_at) in inputs.questions.get(&task.id).into_iter().flatten() {
+            attentions.push(nav::Attention {
+                id: id.clone(),
+                kind: nav::HumanAction::Question,
+                state: *state,
+                actionable_since: *created_at,
+            });
+        }
     }
     if task.status.is_terminal() {
         return attentions;
@@ -696,15 +717,15 @@ fn review_attention(root: &Task) -> Option<nav::Attention> {
             .merge_intent
             .as_ref()
             .is_some_and(|intent| intent.status == MERGE_INTENT_NEEDS_REVIEW);
-    let owner_review = needs_merge_review;
-    if !owner_review && root.review_section != Some(ReviewSection::Ready) {
+    if !needs_merge_review && root.review_section != Some(ReviewSection::Ready) {
         return None;
     }
-    if !owner_review && (root.conflict_resolution_deferred || root.pr_mergeable_state.as_deref() == Some("conflicting"))
+    if !needs_merge_review
+        && (root.conflict_resolution_deferred || root.pr_mergeable_state.as_deref() == Some("conflicting"))
     {
         return None;
     }
-    let (kind, label) = if !owner_review && root.review_required_state.as_deref() == Some("approved") {
+    let (kind, label) = if !needs_merge_review && root.review_required_state.as_deref() == Some("approved") {
         (nav::HumanAction::Merge, "merge")
     } else {
         (nav::HumanAction::Review, "review")

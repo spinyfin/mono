@@ -662,22 +662,6 @@ extension WorkTask {
         }
     }
 
-    /// Whether the task is held for an owner answer. Lane placement uses the
-    /// engine's review section; questions without a hold also live in Review.
-    var isAwaitingOperatorAnswer: Bool {
-        status == "blocked" && blockedReason == "awaiting_operator_answer" && operatorQuestion != nil
-    }
-
-    /// A candidate-raise or origin-gap decision on this origin. The origin is
-    /// not parked; its Review card (or whichever column it occupies when no
-    /// review section is assigned, including Done when an origin completes with
-    /// an open gap decision) still shows the answer options.
-    var showsOperatorQuestionWithoutHold: Bool {
-        operatorQuestion != nil
-            && !isAwaitingOperatorAnswer
-            && (operatorQuestion?.provenance?.origin == .raisedByCoordinator
-                || operatorQuestion?.questionKind == "origin_gap")
-    }
 
     /// `true` when the task's PR is either in GitHub's merge queue or has
     /// Merge When Ready armed (`mergeQueueState == "queued"` or

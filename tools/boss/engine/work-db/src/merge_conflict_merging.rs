@@ -1384,7 +1384,8 @@ mod tests {
                     autostart: task.autostart,
                     deferred: task.deferred,
                     blocked_reason: task.blocked_reason,
-                    merge_queue_state: task.merge_queue_state
+                    merge_queue_state: task.merge_queue_state,
+                    has_open_question: task.operator_question.is_some(),
                 }
                 .position()
                 .group,
@@ -2320,6 +2321,7 @@ mod tests {
             deferred: task.deferred,
             blocked_reason: task.blocked_reason.clone(),
             merge_queue_state: task.merge_queue_state.clone(),
+            has_open_question: task.operator_question.is_some(),
         }
         .position()
         .group

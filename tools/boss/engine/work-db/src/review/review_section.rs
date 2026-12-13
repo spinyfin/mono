@@ -50,6 +50,7 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         deferred: task.deferred,
         blocked_reason: task.blocked_reason.clone(),
         merge_queue_state: task.merge_queue_state.clone(),
+        has_open_question: has_open_owner_question(task),
     }
     .position();
     if position.column != BoardColumn::Review || position.group.is_some() {

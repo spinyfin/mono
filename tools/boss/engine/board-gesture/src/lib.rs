@@ -2,8 +2,9 @@
 //!
 //! The work board is a rendering of engine state, not a store of it. A row's
 //! column and — in the Done column — its group are both derived from
-//! `status`, `deferred`, `autostart`, `blocked_reason` and `merge_queue_state`; nothing
-//! about the layout is written down anywhere. So a drop cannot be turned into
+//! `status`, `deferred`, `autostart`, `blocked_reason`, `merge_queue_state`
+//! and the open-question fact; nothing about the layout is written down
+//! anywhere. So a drop cannot be turned into
 //! a status by looking at the drop target alone: the *same* drop target is a
 //! reorder for a card that was already there and a transition for one that
 //! arrived from somewhere else.
@@ -34,9 +35,10 @@ use boss_protocol::{BoardColumn, BoardDropTarget, BoardGroup, TaskStatus};
 
 /// The board-relevant slice of a work item. Deliberately a value type over
 /// primitive fields rather than a `&Task`: the derivation depends on exactly
-/// these five columns, and naming them keeps it obvious when a future field
+/// these six columns, and naming them keeps it obvious when a future field
 /// starts affecting board layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BoardRow {
     pub status: TaskStatus,
     /// `true` for a row queued to dispatch as soon as a slot frees. Such a
@@ -54,6 +56,11 @@ pub struct BoardRow {
     /// (recording an accepted request) and conflict-resolution merging
     /// (`resolving_conflicts`) write it.
     pub merge_queue_state: Option<String>,
+    /// `true` when the card has an open owner question. Such a card renders
+    /// in Review's Needs Attention section regardless of its stored lane;
+    /// the same fact must drive drop resolution so a gesture cannot withdraw
+    /// a question the owner has not answered.
+    pub has_open_question: bool,
 }
 
 /// Whether a blocked reason belongs to the PR review phase.
@@ -94,6 +101,9 @@ impl BoardRow {
     /// out cards without a round trip; this one is the authority for deciding
     /// what a gesture meant. Any change to one is a change to both.
     pub fn position(&self) -> BoardPosition {
+        if self.has_open_question {
+            return BoardPosition::column(BoardColumn::Review);
+        }
         if self.deferred {
             return BoardPosition::column(BoardColumn::Backlog);
         }
@@ -186,7 +196,12 @@ pub enum ReorderReason {
 /// 3. **Merging → Review** → refused. Both are `in_review`, so there is no
 ///    status to change; the gesture reads as "take this out of the merge
 ///    queue", which is a merge-queue operation, not a board move.
-/// 4. **Everything else** → the target position's status, except the one
+/// 4. **Open-question card** → only Done is a meaningful move. Doing and
+///    Backlog are refused because a status edit would either withdraw the
+///    unanswered question or leave the card in Needs Attention while
+///    pretending the move applied. Done is returned explicitly so it cannot
+///    fall into the `ClearAutostart` arm.
+/// 5. **Everything else** → the target position's status, except the one
 ///    case where the target's status equals the row's own
 ///    ([`DropResolution::ClearAutostart`]).
 ///
@@ -239,6 +254,27 @@ pub fn resolve_drop(row: &BoardRow, target: BoardDropTarget) -> DropResolution {
         };
     }
 
+    // A card with an open owner question lives in Review's Needs Attention
+    // regardless of its stored lane. Only Done is a meaningful move: it
+    // records that the work is finished while the question (when the engine
+    // keeps it) remains visible. Doing and Backlog would either withdraw the
+    // question as a side effect of a status edit or leave the card in Needs
+    // Attention while pretending the move applied, so answer it first.
+    if row.has_open_question {
+        return match target.column {
+            BoardColumn::Done => DropResolution::SetStatus(TaskStatus::Done),
+            BoardColumn::Doing | BoardColumn::Backlog => DropResolution::Refused {
+                message: "this card is waiting on an answer to its open question, so it stays in \
+                          Review ▸ Needs Attention. Answer the question before moving it to Doing \
+                          or Backlog."
+                    .to_owned(),
+            },
+            BoardColumn::Review => DropResolution::Reorder {
+                reason: ReorderReason::SameColumnUnqualified,
+            },
+        };
+    }
+
     let target_status = status_for_column(target.column);
     if row.deferred && target.column == BoardColumn::Doing {
         return DropResolution::SetStatus(TaskStatus::Active);
@@ -282,6 +318,7 @@ mod tests {
             deferred: false,
             blocked_reason: None,
             merge_queue_state: None,
+            has_open_question: false,
         }
     }
 
@@ -418,6 +455,84 @@ mod tests {
                 DropResolution::Reorder { .. }
             ));
         }
+    }
+
+    fn question_row(status: TaskStatus) -> BoardRow {
+        BoardRow {
+            has_open_question: true,
+            ..row(status)
+        }
+    }
+
+    #[test]
+    fn open_question_rows_render_in_review_regardless_of_stored_lane() {
+        for status in [
+            TaskStatus::Todo,
+            TaskStatus::Active,
+            TaskStatus::Blocked,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            assert_eq!(
+                question_row(status).position(),
+                BoardPosition::column(BoardColumn::Review)
+            );
+        }
+        // Deferred and merge-queue facts do not hide an open question either.
+        let mut question = question_row(TaskStatus::Done);
+        question.deferred = true;
+        question.merge_queue_state = Some("queued".to_owned());
+        assert_eq!(question.position(), BoardPosition::column(BoardColumn::Review));
+    }
+
+    #[test]
+    fn question_drop_to_doing_or_backlog_requires_an_answer_first() {
+        for status in [
+            TaskStatus::Todo,
+            TaskStatus::Active,
+            TaskStatus::Blocked,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            let question = question_row(status.clone());
+            assert!(
+                matches!(
+                    resolve_drop(&question, target(BoardColumn::Doing, None)),
+                    DropResolution::Refused { .. }
+                ),
+                "Doing must be refused for {status:?}"
+            );
+            assert!(
+                matches!(
+                    resolve_drop(&question, target(BoardColumn::Backlog, None)),
+                    DropResolution::Refused { .. }
+                ),
+                "Backlog must be refused for {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn question_drop_to_done_is_deliberate_even_when_already_done() {
+        for status in [
+            TaskStatus::Todo,
+            TaskStatus::Active,
+            TaskStatus::Blocked,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            assert_eq!(
+                resolve_drop(&question_row(status.clone()), target(BoardColumn::Done, None)),
+                DropResolution::SetStatus(TaskStatus::Done),
+                "Done must not fall through to the ClearAutostart arm for {status:?}"
+            );
+        }
+        let mut merging = question_row(TaskStatus::InReview);
+        merging.merge_queue_state = Some("queued".to_owned());
+        assert!(matches!(
+            resolve_drop(&merging, target(BoardColumn::Done, Some(BoardGroup::Merging))),
+            DropResolution::Refused { .. }
+        ));
     }
 
     // ── the defect this crate exists for ────────────────────────────────

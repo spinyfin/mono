@@ -159,19 +159,165 @@ fn reviewed_clean_pr(db: &WorkDb, root: &str) {
     .unwrap();
 }
 
-fn ask(db: &WorkDb, task: &str, execution: &str) {
+fn ask_with_id(db: &WorkDb, task: &str, execution: &str, id: &str) {
     db.connect()
         .unwrap()
         .execute(
             "INSERT INTO operator_questions(id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
-             VALUES ('oq-navigator', ?1, ?2, 'prop', ?3, 'open', '50')",
+             VALUES (?1, ?2, ?3, 'prop', ?4, 'open', '50')",
             params![
+                id,
                 task,
                 execution,
                 r#"{"text":"Which channel?","answer_type":{"kind":"yes_no"},"explanation":"why"}"#
             ],
         )
         .unwrap();
+}
+
+fn ask(db: &WorkDb, task: &str, execution: &str) {
+    ask_with_id(db, task, execution, "oq-navigator");
+}
+
+#[test]
+fn finished_revision_question_places_family_in_needs_attention() {
+    let db = WorkDb::open(temp_db_path("navigator-revision-question")).unwrap();
+    let product = make_revision_product(&db, "navigator-revision-question");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    let revision = insert_revision_row(&db, &product, &root);
+    let repair = exec(
+        &db,
+        &revision,
+        ExecutionKind::RevisionImplementation,
+        "completed",
+        Some("completed"),
+    );
+    update(
+        &db,
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        &revision,
+    );
+    ask(&db, &revision, &repair);
+    let mut model = None;
+    step(&db, &product, &mut model);
+
+    assert_eq!(
+        card(&model, &revision).review_section,
+        Some(ReviewSection::NeedsAttention)
+    );
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert_eq!(
+        actions(&model, &root),
+        [(NavigatorHumanAction::Question, revision.clone())]
+    );
+
+    // Answering hands the family back to the root's own review placement.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'answered' WHERE id = 'oq-navigator'",
+            [],
+        )
+        .unwrap();
+    update(
+        &db,
+        "UPDATE tasks SET status = 'in_review', blocked_reason = NULL WHERE id = ?1",
+        &revision,
+    );
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
+
+    // The same rule reaches a descendant revision, not only a direct child.
+    let nested = insert_revision_row(&db, &product, &revision);
+    let nested_repair = exec(
+        &db,
+        &nested,
+        ExecutionKind::RevisionImplementation,
+        "completed",
+        Some("completed"),
+    );
+    update(
+        &db,
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        &nested,
+    );
+    ask_with_id(&db, &nested, &nested_repair, "oq-navigator-nested");
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert_eq!(
+        actions(&model, &root),
+        [(NavigatorHumanAction::Question, nested.clone())]
+    );
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'answered' WHERE id = 'oq-navigator-nested'",
+            [],
+        )
+        .unwrap();
+    update(
+        &db,
+        "UPDATE tasks SET status = 'in_review', blocked_reason = NULL WHERE id = ?1",
+        &nested,
+    );
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
+
+    // A queued writer keeps the family out of Needs Attention until it
+    // finishes; the question takes over only once no writer is in flight.
+    let queued = insert_revision_row(&db, &product, &root);
+    let queued_writer = exec(&db, &queued, ExecutionKind::RevisionImplementation, "queued", None);
+    ask_with_id(&db, &queued, &queued_writer, "oq-navigator-queued");
+    step(&db, &product, &mut model);
+    assert_ne!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert!(actions(&model, &root).is_empty());
+
+    set_exec(&db, &queued_writer, "completed");
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert_eq!(
+        actions(&model, &root),
+        [(NavigatorHumanAction::Question, queued.clone())]
+    );
+}
+
+#[test]
+fn queued_revision_writer_suppresses_attention_group_question_until_finished() {
+    let db = WorkDb::open(temp_db_path("navigator-revision-group-question")).unwrap();
+    let product = make_revision_product(&db, "navigator-revision-group-question");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    let revision = insert_revision_row(&db, &product, &root);
+    let writer = exec(&db, &revision, ExecutionKind::RevisionImplementation, "queued", None);
+    // The worker-question fallback and gatekeeper-preserved questions can
+    // surface through an open attention group rather than the card's
+    // `operator_question` projection. The writer rule must cover that surface
+    // too, or a queued writer would still yield to Needs Attention.
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO attention_groups
+             (id, product_id, kind, association_task_id, source_kind, source_task_id,
+              grouping_key, generation, state, created_at)
+             VALUES ('ag-revision-question', ?1, 'question', ?2, 'task_transcript', ?2,
+                     'worker_question|test|ag-revision-question', 0, 'open', '50')",
+            params![product, revision],
+        )
+        .unwrap();
+    let mut model = None;
+    step(&db, &product, &mut model);
+    assert_ne!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert!(actions(&model, &root).is_empty());
+
+    set_exec(&db, &writer, "completed");
+    step(&db, &product, &mut model);
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert_eq!(
+        actions(&model, &root),
+        [(NavigatorHumanAction::Question, revision.clone())]
+    );
 }
 
 #[test]
