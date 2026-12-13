@@ -334,6 +334,33 @@ fn parse_findings_from_description(description: &str) -> (Vec<String>, Vec<Strin
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Like [`WorkDb::record_merge_intent`], but stamps the request with a
+    /// caller-captured `requested_at` epoch-seconds timestamp so an attempt
+    /// created while fulfilling the click (for example a granted CI-fix
+    /// attempt) is credited to the request even if creation crosses a second
+    /// boundary.
+    pub fn record_merge_intent_at(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        approved_head_sha: Option<&str>,
+        requested_at: &str,
+    ) -> Result<MergeIntent> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let recorded = crate::merge_intent::record_merge_intent_in_tx(&tx, work_item_id, pr_url, approved_head_sha)?;
+        if !requested_at.is_empty() {
+            tx.execute(
+                "UPDATE merge_intents SET created_at = ?2 WHERE id = ?1",
+                params![recorded.id, requested_at],
+            )?;
+        }
+        let intent = crate::merge_intent::query_intent(&tx, "id = ?1", [&recorded.id])?
+            .context("merge intent vanished after insert")?;
+        tx.commit()?;
+        Ok(intent)
+    }
+
     /// Claim one assessment per head and backoff window, including across restarts.
     pub fn claim_merge_repair_review(&self, intent_id: &str, head: &str) -> Result<Option<i64>> {
         let mut conn = self.connect()?;
@@ -695,7 +722,7 @@ impl WorkDb {
                     "SELECT EXISTS(SELECT 1 FROM {table} a
                      WHERE a.work_item_id = ?1 AND a.pr_url = ?2
                        AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
-                       AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted', 'failed')
+                       AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted')
                        AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?6
                            AND mi.last_dequeue_at IS NOT NULL
                            AND (a.finished_at IS NULL OR CAST(a.finished_at AS INTEGER) < mi.last_dequeue_at))

@@ -506,6 +506,20 @@ pub fn archive_revision_task_as_actor(
             attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED,
             now,
         )?;
+        if !matches!(
+            provenance.mechanism,
+            "progression_superseded_revision"
+                | crate::conflict_mismatch::ARCHIVE_MECHANISM_CONFLICT_REWRITE_ANSWER
+                | ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION
+                | ARCHIVE_MECHANISM_CI_WATCH_SUPERSESSION
+        ) {
+            crate::remediation_state::finalize_remediation_attempts_for_revision_end_in_tx(
+                conn,
+                rev_id,
+                "revision_archived",
+                false,
+            )?;
+        }
     }
     Ok(rows_changed)
 }

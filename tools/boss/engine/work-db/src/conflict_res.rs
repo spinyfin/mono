@@ -19,7 +19,7 @@ pub(crate) const RUNG_DETERMINISTIC_RESOLVER: i64 = 0;
 
 /// How long a conflict revision that has no execution yet still counts as
 /// queued for its first dispatch.
-const UNDISPATCHED_REVISION_GRACE_SECS: i64 = 30 * 60;
+pub(crate) const UNDISPATCHED_REVISION_GRACE_SECS: i64 = 30 * 60;
 
 #[cfg(test)]
 type AfterStalePendingSelectionHook = Box<dyn FnMut(&rusqlite::Transaction<'_>)>;
@@ -511,25 +511,35 @@ impl WorkDb {
             {
                 continue;
             }
+            let agent_failed = match attempt.revision_task_id.as_deref() {
+                Some(revision) => {
+                    crate::remediation_state::agent_conflict_revision_failed_without_head(&tx, &attempt.id, revision)?
+                }
+                None => false,
+            };
             let superseded = later_terminal_conflict_attempt_exists_on(&tx, &attempt)?;
-            let reason = if superseded {
-                "superseded_by_newer_attempt"
+            let (new_status, reason) = if agent_failed {
+                ("failed", "agent_revision_failed:stale_dead_revision")
+            } else if superseded {
+                ("abandoned", "superseded_by_newer_attempt")
             } else if pr_is_mergeable {
-                "pr_mergeable_attempt_stale"
+                ("abandoned", "pr_mergeable_attempt_stale")
             } else {
                 continue;
             };
             let rows = tx.execute(
                 "UPDATE conflict_resolutions
-                    SET status              = 'abandoned',
+                    SET status              = ?5,
                         failure_reason      = ?2,
+                        observed_base_sha   = COALESCE(observed_base_sha, base_sha_at_trigger),
                         base_sha_at_trigger = NULL,
+                        resolved_by_rung    = CASE WHEN ?5 = 'failed' THEN NULL ELSE resolved_by_rung END,
                         finished_at         = COALESCE(finished_at, ?3)
                   WHERE id = ?1
                     AND status = 'pending'
                     AND mechanical_rung_in_flight IS NULL
                     AND revision_task_id IS ?4",
-                params![attempt.id, reason, now, attempt.revision_task_id.as_deref()],
+                params![attempt.id, reason, now, attempt.revision_task_id.as_deref(), new_status],
             )?;
             if rows > 0 {
                 retired += 1;
@@ -1937,7 +1947,7 @@ pub(crate) fn mark_conflict_resolution_succeeded_at_rung_in_tx(
 /// Same liveness rules as [`WorkDb::is_conflict_revision_running_or_queued`],
 /// evaluated on an already-open connection so a caller holding an IMMEDIATE
 /// transaction sees a consistent snapshot.
-fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id: &str) -> Result<bool> {
+pub(crate) fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id: &str) -> Result<bool> {
     let row: Option<(String, Option<String>, String)> = conn
         .query_row(
             "SELECT status, blocked_reason, created_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
@@ -1969,9 +1979,10 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
     // execution is likewise queued to run once its prerequisite clears.
     if status == "blocked"
         && ((blocked_reason.as_deref() == Some("dependency") && queued)
+            || blocked_reason.as_deref() == Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
             || super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
             || conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
+                "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper'))
                      OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
                 [revision_task_id],
                 |row| row.get(0),

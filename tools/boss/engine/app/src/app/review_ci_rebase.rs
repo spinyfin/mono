@@ -220,6 +220,132 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 .await;
                 return;
             }
+            if blocked_reason == "ci_failure_exhausted" {
+                let candidate = boss_work_db::PendingMergeCheck {
+                    work_item_id: work_item_id.clone(),
+                    product_id: product_id.clone(),
+                    pr_url: pr_url.clone(),
+                };
+                boss_engine_merge_poller::update_pr_poll_state(
+                    &work_db,
+                    publisher.as_ref(),
+                    &candidate,
+                    &probe,
+                    None,
+                    "ci_merge_retry",
+                )
+                .await;
+                let confirmation =
+                    match work_db.remember_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmed_revisions) {
+                        Ok(confirmation) => confirmation,
+                        Err(err) => {
+                            refuse_merge_when_ready(
+                                &sink,
+                                &request_id,
+                                &work_item_id,
+                                merge_error(
+                                    &work_item_id,
+                                    Some(&pr_url),
+                                    "This merge request could not be saved; try again.",
+                                    &err,
+                                ),
+                            );
+                            return;
+                        }
+                    };
+                struct ProbedOpenChecker {
+                    head_sha: Option<String>,
+                    head_ref_name: Option<String>,
+                }
+                impl boss_work_db::PrStateChecker for ProbedOpenChecker {
+                    fn check(&self, _pr_url: &str) -> anyhow::Result<boss_work_db::PrOpenState> {
+                        Ok(boss_work_db::PrOpenState::Open)
+                    }
+                    fn inspect(&self, _pr_url: &str) -> anyhow::Result<boss_work_db::PrInspect> {
+                        Ok(boss_work_db::PrInspect {
+                            open_state: boss_work_db::PrOpenState::Open,
+                            head_sha: self.head_sha.clone(),
+                            head_ref_name: self.head_ref_name.clone(),
+                        })
+                    }
+                }
+                let checker = ProbedOpenChecker {
+                    head_sha: probe.head_ref_oid.clone(),
+                    head_ref_name: probe.head_ref_name.clone(),
+                };
+                let requested_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
+                match boss_engine_merge_poller::ci_watch::grant_ci_fix_attempt(
+                    &work_db,
+                    publisher.as_ref(),
+                    &checker,
+                    &work_item_id,
+                )
+                .await
+                {
+                    Ok(granted) => {
+                        let requested_at = match (
+                            requested_at.parse::<i64>().ok(),
+                            granted.attempt.created_at.parse::<i64>().ok(),
+                        ) {
+                            (Some(captured), Some(attempt_ts)) if attempt_ts < captured => {
+                                granted.attempt.created_at.as_str()
+                            }
+                            _ => requested_at.as_str(),
+                        };
+                        let intent_recorded = match work_db.record_merge_intent_at(
+                            &work_item_id,
+                            &pr_url,
+                            probe.head_ref_oid.as_deref(),
+                            requested_at,
+                        ) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    %work_item_id,
+                                    %pr_url,
+                                    ?err,
+                                    "merge_when_ready: could not record the standing merge request"
+                                );
+                                false
+                            }
+                        };
+                        let kept = intent_recorded
+                            && work_db
+                                .attach_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmation)
+                                .unwrap_or(false);
+                        if !kept {
+                            let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+                        }
+                        publisher
+                            .publish_work_item_changed(&product_id, &work_item_id, "ci_fix_attempt_granted")
+                            .await;
+                        super::send_response(
+                            &sink,
+                            &request_id,
+                            FrontendEvent::MergeWhenReadyAccepted {
+                                work_item_id,
+                                pr_url,
+                                action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+                        refuse_merge_when_ready(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            merge_error(
+                                &work_item_id,
+                                Some(&pr_url),
+                                "Could not start another automatic CI-fix attempt; try again.",
+                                &err,
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
             refuse_merge_when_ready(
                 &sink,
                 &request_id,
@@ -227,7 +353,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 merge_error(
                     &work_item_id,
                     Some(&pr_url),
-                    "This PR is up to date but its checks are failing; fix them before merging.",
+                    "This PR is up to date but its checks are failing; automatic CI repair is still available.",
                     &blocked_reason,
                 ),
             );
@@ -238,7 +364,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 &sink,
                 &request_id,
                 &work_item_id,
-                "This PR needs an update before merging; rebase it manually and try again.".to_owned(),
+                "This PR needs an update before merging; automatic rebase is turned off.".to_owned(),
             );
             return;
         }
@@ -516,7 +642,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 let detail = merge_error(
                     &work_item_id,
                     Some(&pr_url),
-                    "This PR's lockfile could not be updated; resolve it manually and try merging again.",
+                    "This PR's lockfile could not be updated; use Merge to retry.",
                     &diagnostic,
                 );
                 if work_db

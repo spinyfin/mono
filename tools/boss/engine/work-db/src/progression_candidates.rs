@@ -727,7 +727,10 @@ pub(crate) fn create_budget_used_sql(a: &str, window: &str) -> String {
         "SELECT COUNT(*) FROM (
               SELECT created.id FROM tasks created
               WHERE created.parent_task_id = {a}.id
-                AND created.created_via LIKE 'progression:%'
+                AND (created.created_via LIKE 'progression:%'
+                     OR COALESCE((SELECT e.created_via FROM work_executions e
+                                   WHERE e.work_item_id = created.id
+                                   ORDER BY e.created_at ASC, e.id ASC LIMIT 1), '') LIKE 'progression:%')
                 AND created.deleted_at IS NULL
                 AND CAST(created.created_at AS INTEGER) > {NOW} - ({window})
               UNION

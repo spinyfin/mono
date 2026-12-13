@@ -1060,15 +1060,11 @@ fn a_request_stopped_by_spent_ci_repairs_sends_the_person_to_the_failing_checks(
             "{reason}"
         );
         assert_eq!(stopped.summary, "Merge: paused", "{reason}");
-        assert_eq!(
-            stopped.detail,
-            format!("{cause}\nFix the failing checks, then request the merge again."),
-            "{reason}"
-        );
+        assert_eq!(stopped.detail, format!("{cause}\nUse Merge to retry."), "{reason}");
         assert_eq!(stopped.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN), "{reason}");
         assert_eq!(
             stopped.action.as_deref(),
-            Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST),
+            Some(MERGE_POPOVER_ACTION_REQUEST_MERGE),
             "{reason}"
         );
         assert_someone_acts_next(&task, None, &stopped);

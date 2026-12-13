@@ -87,7 +87,7 @@ fn current_conflict_wins_over_historical_resolution_and_review() {
     assert_eq!(actual.summary, "Merge: conflict needs attention");
     assert_eq!(
         actual.detail,
-        "The pull request conflicts with its base branch.\nOpen the pull request’s conflict list and compare both versions of each listed file. Resolve the conflicts, then request the merge again."
+        "The pull request conflicts with its base branch.\nAutomatic conflict resolution needs a retry. Open the pull request’s conflict list to inspect the conflicting files if needed, or use Merge to retry."
     );
     assert!(!actual.detail.contains("0610e17"));
     assert!(!actual.detail.contains("cleared"));
@@ -410,14 +410,14 @@ fn green_pr_checks_with_queue_rejected_ci_and_no_or_lapsed_intent_reports_queue_
         "queue_rejected_ci",
         "human",
         "Merge queue rejected due to failing checks",
-        "Your action: fix the failing checks and merge again.",
+        "Your action: use Merge to retry.",
     );
 
     let no_intent = resolve(&task, None);
     assert_eq!(no_intent.summary, "Merge: needs attention");
     assert_eq!(no_intent.tone, "attention");
     assert!(no_intent.detail.contains("Merge queue rejected due to failing checks"));
-    assert!(no_intent.detail.contains("Fix the failing checks and merge again."));
+    assert!(no_intent.detail.contains("Use Merge to retry."));
 
     intent_with(
         &mut task,
@@ -430,7 +430,7 @@ fn green_pr_checks_with_queue_rejected_ci_and_no_or_lapsed_intent_reports_queue_
     assert_eq!(lapsed.summary, "Merge: needs attention");
     assert_eq!(lapsed.tone, "attention");
     assert!(lapsed.detail.contains("Merge queue rejected due to failing checks"));
-    assert!(lapsed.detail.contains("Fix the failing checks and merge again."));
+    assert!(lapsed.detail.contains("Use Merge to retry."));
 }
 
 #[test]

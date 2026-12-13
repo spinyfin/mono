@@ -1191,8 +1191,7 @@ fn resolve_ended_merge_intent(
 
     let (popover_title, status_line, next_step) = if intent.status == MERGE_INTENT_NEEDS_REVIEW {
         let next_step = if intent.is_ci_budget_exhausted() {
-            "Your action: fix the failing checks or grant another CI-fix attempt, then request the merge again."
-                .to_owned()
+            "Your action: automatic CI-fix attempts are exhausted; use Merge to retry.".to_owned()
         } else {
             "Your action: open the merge status details or pull request to inspect the changes, then accept them and request the merge again or request a revision."
                 .to_owned()
@@ -1315,7 +1314,7 @@ fn stopped_conflict(task: &Task) -> MergeBlockingState {
         status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
         tooltip,
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: resolve the merge conflict manually, then merge again.".to_owned()),
+        next_step: Some("Your action: use Merge to retry conflict resolution.".to_owned()),
         popover_title: None,
     }
 }
@@ -1547,7 +1546,7 @@ fn conflict() -> MergeBlockingState {
         status_line: "Pull request has merge conflicts".to_owned(),
         tooltip: "This pull request has merge conflicts with its base branch.".to_owned(),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
+        next_step: Some("Your action: use Merge to retry conflict resolution.".to_owned()),
         popover_title: None,
     }
 }
@@ -1585,7 +1584,7 @@ fn queue_rejected_conflict() -> MergeBlockingState {
         status_line: "Merge queue rejected due to a merge conflict".to_owned(),
         tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
+        next_step: Some("Your action: use Merge to retry conflict resolution.".to_owned()),
         popover_title: None,
     }
 }
@@ -1597,7 +1596,7 @@ fn queue_rejected_ci() -> MergeBlockingState {
         status_line: "Merge queue rejected due to failing checks".to_owned(),
         tooltip: "The merge queue evicted this pull request because required checks failed.".to_owned(),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: fix the failing checks and merge again.".to_owned()),
+        next_step: Some("Your action: use Merge to retry.".to_owned()),
         popover_title: None,
     }
 }

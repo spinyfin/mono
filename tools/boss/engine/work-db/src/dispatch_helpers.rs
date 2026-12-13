@@ -1390,11 +1390,11 @@ pub const BLOCKED_REASON_SPAWNING_ATTEMPT_RETIRED: &str = "spawning_attempt_reti
 ///
 /// Returns the attempt as it was *before* re-opening (for logging), or
 /// `Ok(None)` when there was nothing to re-open — not engine-spawned, the
-/// attempt row is missing, or it is still active. Only `status`,
-/// `failure_reason` and `finished_at` are touched; the attempt's provenance
-/// (trigger SHA, failed checks, budget accounting) and the revision's
-/// `created_via` link are preserved, so this is a resume of the same
-/// attempt, not a new one.
+/// attempt row is missing, or it is still active. `status`, `failure_reason`,
+/// `finished_at`, and `head_sha_after` are cleared so a later run's push is
+/// not hidden by the first head; the attempt's provenance (trigger SHA,
+/// failed checks, budget accounting) and the revision's `created_via` link
+/// are preserved, so this is a resume of the same attempt, not a new one.
 pub(crate) fn reopen_retired_spawning_attempt(
     conn: &Connection,
     task: &Task,
@@ -1408,7 +1408,8 @@ pub(crate) fn reopen_retired_spawning_attempt(
             "UPDATE {table}
                 SET status         = 'pending',
                     failure_reason = NULL,
-                    finished_at    = NULL
+                    finished_at    = NULL,
+                    head_sha_after = NULL
               WHERE id = ?1
                 AND status NOT IN ('pending', 'running')"
         ),

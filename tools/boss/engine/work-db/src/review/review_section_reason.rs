@@ -53,9 +53,9 @@ pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
         let action = if task.has_in_progress_ci_fix_revision {
             "CI repair running; waiting for passing checks"
         } else if exhausted {
-            "CI-fix budget used; grant another attempt or fix"
+            "automatic CI-fix attempts exhausted; use Merge to retry"
         } else {
-            "retry or fix the failing checks"
+            "automatic CI repair pending; waiting for passing checks"
         };
         reasons.push(format!("{subject} — {action}"));
     }
@@ -89,11 +89,9 @@ pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
             .and_then(|summary| nonempty(Some(&summary.summary)));
         let reason = match task.blocked_reason.as_deref() {
             Some("ci_failure" | "ci_failure_exhausted") if !reasons.is_empty() => None,
-            Some("ci_failure") => Some("CI failure — retry or fix the failing checks"),
-            Some("ci_failure_exhausted") => {
-                Some("CI-fix budget used — grant another attempt or fix the failing checks")
-            }
-            Some("merge_conflict") => Some("Merge conflict — resolve the conflict, then merge again"),
+            Some("ci_failure") => Some("CI failure — automatic CI repair pending; waiting for passing checks"),
+            Some("ci_failure_exhausted") => Some("Automatic CI-fix attempts exhausted — use Merge to retry"),
+            Some("merge_conflict") => Some("Merge conflict — use Merge to retry conflict resolution"),
             Some("review_feedback") => Some("Reviewer requested changes — address the feedback, then request review"),
             Some("dependency") => Some("Waiting on dependency — complete the prerequisite to continue"),
             _ => None,

@@ -319,3 +319,171 @@ async fn retire_tolerates_lease_release_failure() {
     assert_eq!(status, TaskStatus::InReview);
     assert!(reason.is_none());
 }
+
+/// Regression test for `spinyfin/mono#4756` (Sequence 2):
+/// 1) Agent conflict-fix revision fails pre-start and post-start (`jj git fetch` timeout)
+///    and is archived without pushing a head -> attempt row must be recorded as `failed`
+///    with `head_sha_after == None`, and a subsequent clean `on_resolved` retire must NEVER
+///    overwrite it to `succeeded` without a resulting head.
+/// 2) When the PR remains `CONFLICTING` after an agent conflict-fix revision fails, the next
+///    `on_conflict_detected` evaluation retries per the merge flow while keeping the standing
+///    `merge_intent` active.
+#[tokio::test]
+async fn failed_agent_conflict_fix_stays_failed_without_head_and_retries_when_still_conflicting() {
+    use std::time::Duration;
+
+    // Part A: clean retire after agent revision failure + archival never marks `succeeded` without head.
+    {
+        let dir = tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let pr = "https://github.com/foo/bar/pull/4756";
+        let (product, chore) = make_in_review(&db, "C-failed-agent-clean", pr);
+        let intent = db.record_merge_intent(&chore, pr, Some("head-initial")).unwrap();
+        let pub_ = Arc::new(RecordingPublisher::default());
+
+        assert!(
+            on_conflict_detected(
+                &db,
+                pub_.as_ref(),
+                None,
+                &open_checker(),
+                &candidate(&product, &chore, pr),
+                &probe_with_head(
+                    pr,
+                    PrLifecycleState::Open(OpenPrStatus::conflict_only()),
+                    "head-initial",
+                ),
+            )
+            .await
+        );
+        let attempt = db
+            .active_conflict_resolution_for_work_item(&chore)
+            .unwrap()
+            .expect("conflict attempt created");
+        let rev_id = attempt.revision_task_id.clone().expect("agent revision spawned");
+        let exec = db
+            .list_executions(Some(&rev_id))
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("initial revision execution");
+
+        // Fail 4 times pre-start (with 4 retry slots so the 4th still retries), then start and fail on fetch timeout.
+        let delays = [Duration::from_secs(1); 4];
+        for i in 0..4 {
+            db.record_pre_start_failure(&exec.id, "agent-1", None, &format!("pre-start failure {i}"), &delays)
+                .unwrap();
+        }
+        db.start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        db.record_worker_failure(&exec.id, "jj git fetch timed out contacting github.com")
+            .unwrap();
+        db.close_moot_revision_task(
+            &rev_id,
+            crate::work::ArchiveProvenance::new("test_archive", "archived after fetch timeout"),
+        )
+        .unwrap();
+
+        let after_fail = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
+        assert_eq!(after_fail.status, "failed");
+        assert!(after_fail.head_sha_after.is_none());
+
+        // Even if an existing DB row had still been `pending` when `on_resolved` ran on a clean probe,
+        // `on_resolved` must record it as `failed` (never `succeeded` without `head_sha_after`) while
+        // lifting the conflict signal and preserving the standing merge intent.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET status = 'pending', failure_reason = NULL, finished_at = NULL WHERE id = ?1",
+                rusqlite::params![attempt.id],
+            )
+            .unwrap();
+        assert!(on_resolved(&db, pub_.as_ref(), None, &candidate(&product, &chore, pr), &[], "", "").await);
+
+        let after_resolve = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
+        assert_eq!(
+            after_resolve.status, "failed",
+            "failed agent conflict fix must never be marked succeeded without a resulting head"
+        );
+        assert!(after_resolve.head_sha_after.is_none());
+        assert!(after_resolve.resolved_by_rung.is_none());
+        let active_intent = db
+            .active_merge_intent(&chore, pr)
+            .unwrap()
+            .expect("standing merge request must remain active");
+        assert_eq!(active_intent.id, intent.id);
+    }
+
+    // Part B: when the PR is still CONFLICTING after an agent conflict-fix revision fails
+    // (including permanent pre-start failure), the next conflict sweep retries per the merge flow.
+    {
+        let dir = tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let pr = "https://github.com/foo/bar/pull/4757";
+        let (product, chore) = make_in_review(&db, "C-failed-agent-retry", pr);
+        let intent = db
+            .record_merge_intent(&chore, pr, Some("head-still-conflicting"))
+            .unwrap();
+        let pub_ = Arc::new(RecordingPublisher::default());
+        let conflicting_probe = probe_with_head(
+            pr,
+            PrLifecycleState::Open(OpenPrStatus::conflict_only()),
+            "head-still-conflicting",
+        );
+
+        assert!(
+            on_conflict_detected(
+                &db,
+                pub_.as_ref(),
+                None,
+                &open_checker(),
+                &candidate(&product, &chore, pr),
+                &conflicting_probe,
+            )
+            .await
+        );
+        let attempt_1 = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+        let rev_1 = attempt_1.revision_task_id.clone().unwrap();
+        let exec_1 = db.list_executions(Some(&rev_1)).unwrap().into_iter().next().unwrap();
+
+        // Exhaust pre-start retries -> PermanentFail marks attempt_1 `failed`.
+        let (_, _, outcome) = db
+            .record_pre_start_failure(&exec_1.id, "agent-1", None, "github.com timeout", &[])
+            .unwrap();
+        assert_eq!(outcome, crate::work::PreStartFailureOutcome::PermanentFail);
+        let failed_1 = db.get_conflict_resolution(&attempt_1.id).unwrap().unwrap();
+        assert_eq!(failed_1.status, "failed");
+        assert!(failed_1.head_sha_after.is_none());
+
+        // Next conflict detection retries per the merge flow, spawning attempt_2 + rev_2 and keeping merge_intent active.
+        assert!(
+            on_conflict_detected(
+                &db,
+                pub_.as_ref(),
+                None,
+                &open_checker(),
+                &candidate(&product, &chore, pr),
+                &conflicting_probe,
+            )
+            .await,
+            "still-conflicting PR must retry after failed agent conflict fix"
+        );
+        let attempt_2 = db
+            .active_conflict_resolution_for_work_item(&chore)
+            .unwrap()
+            .expect("retry attempt must be spawned");
+        assert_ne!(attempt_2.id, attempt_1.id);
+        assert!(attempt_2.revision_task_id.is_some());
+        assert_ne!(attempt_2.revision_task_id, Some(rev_1));
+        assert_eq!(
+            db.get_conflict_resolution(&attempt_1.id).unwrap().unwrap().status,
+            "failed",
+            "first failed attempt row must stay failed in the ledger"
+        );
+        let active_intent = db
+            .active_merge_intent(&chore, pr)
+            .unwrap()
+            .expect("standing merge request must survive the conflict retry");
+        assert_eq!(active_intent.id, intent.id);
+    }
+}

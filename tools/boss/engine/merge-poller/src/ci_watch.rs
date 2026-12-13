@@ -328,8 +328,7 @@ pub(crate) async fn emit_exhausted_attention(
     };
     let body = format!(
         "Auto-CI remediation exhausted its attempt budget ({used}/{budget}) on PR {pr_url} \
-         and will not spawn further fix revisions. Manual intervention is required to \
-         resolve the failing checks and re-queue the PR.{checks_detail}"
+         and will not spawn further automatic fix revisions. Use Merge to retry.{checks_detail}"
     );
     let title = format!("Auto-CI remediation exhausted ({used}/{budget} attempts)");
     match work_db.create_attention_item(CreateAttentionItemInput {
@@ -538,6 +537,12 @@ pub async fn on_ci_failure_detected(
     // Re-arm the side-table signal and either reconcile a still-`blocked` parent
     // back to `in_review` or no-op for an already-`in_review` parent, without
     // churning the flip / insert / budget path on every sweep.
+    if let Ok(recovered) = work_db.recover_stuck_ci_remediations(&candidate.work_item_id, probe.head_ref_oid.as_deref())
+    {
+        for attempt in &recovered {
+            crate::remediation_push::publish_ci_attempt(work_db, publisher, attempt).await;
+        }
+    }
     if let Ok(Some(active)) = work_db.active_ci_remediation_for_work_item(&candidate.work_item_id)
         && active.revision_task_id.is_some()
     {

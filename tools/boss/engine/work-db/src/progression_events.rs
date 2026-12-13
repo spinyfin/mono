@@ -36,7 +36,10 @@ pub(crate) fn run_ended_early_sql(run: &str, item: &str) -> String {
                      WHERE l.work_item_id = {item}.id AND l.execution_id = {run}.id AND l.status = 'answered')
           OR EXISTS (SELECT 1 FROM tasks filed
                      JOIN work_executions filer ON (filed.created_via = '{prefix}' || filer.id
-                          OR filed.created_via = '{rebase}' || filer.id)
+                          OR filed.created_via = '{rebase}' || filer.id
+                          OR (SELECT e.created_via FROM work_executions e
+                               WHERE e.work_item_id = filed.id
+                               ORDER BY e.created_at ASC, e.id ASC LIMIT 1) = '{prefix}' || filer.id)
                      WHERE filer.work_item_id = {item}.id AND filer.kind = 'progression'
                        AND (filer.id = {run}.id OR
                             MAX(COALESCE(CAST(filed.deleted_at AS INTEGER), 0),

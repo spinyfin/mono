@@ -353,6 +353,36 @@ fn revise_is_refused_on_a_repeat_one_open_revision_and_past_the_budget() {
     );
 }
 
+#[test]
+fn revise_treats_a_remediation_restart_revision_as_already_open() {
+    let fx = fx();
+    let item = fx.pr_item("Red PR", "fail");
+    let revision = fx.revision_of(&item, "Restart: Red PR", "todo");
+    fx.sql(&format!(
+        "UPDATE tasks SET created_via = 'ci-fix:cir_restart' WHERE id = '{revision}'"
+    ));
+    let execution = fx
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    fx.sql(&format!(
+        "UPDATE work_executions SET created_via = 'progression:run_1' WHERE id = '{}'",
+        execution.id
+    ));
+    let run = fx.run(&item, FINGERPRINT, "S6_ci_failure");
+    let open = fx.refused(&run, ProposalKind::Revise, json!({"brief": "Another fix"}));
+    assert!(
+        open.contains(&revision) && open.contains("open progression revision"),
+        "{open}"
+    );
+}
+
 // ── precursor ────────────────────────────────────────────────────────────────
 
 #[test]

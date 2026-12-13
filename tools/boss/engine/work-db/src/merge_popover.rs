@@ -609,7 +609,7 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
                     field("paused_label").unwrap_or("Automatic conflict resolution stopped."),
                     conflict_detail
                 ),
-                "Open the conflict revision and read its failure explanation and affected files. Resolve the remaining conflicts, then request the merge again.",
+                "Open the conflict revision to inspect its failure explanation and affected files, then use Merge to retry conflict resolution.",
             )
         };
         return status("Merge: paused", &detail, "attention", ASK_AGAIN);
@@ -656,7 +656,7 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
             "Merge: conflict needs attention",
             &with_action(
                 &format!("The pull request conflicts with its base branch. {}", conflict_detail),
-                "Open the pull request’s conflict list and compare both versions of each listed file. Resolve the conflicts, then request the merge again.",
+                "Automatic conflict resolution needs a retry. Open the pull request’s conflict list to inspect the conflicting files if needed, or use Merge to retry.",
             ),
             "attention",
             ASK_AGAIN,
@@ -735,6 +735,9 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
                 "progress",
                 MergeStep::Boss,
             );
+        }
+        if task.blocked_reason.as_deref() == Some("ci_failure_exhausted") {
+            return status("Merge: paused", CI_REPAIRS_SPENT, "attention", ASK_AGAIN);
         }
         return status(
             "Merge: checks failed",
@@ -1033,10 +1036,11 @@ fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> Me
 }
 /// Required checks fail on the pull request and Boss will not start another
 /// automatic repair.
-const CI_REPAIRS_SPENT: &str = "Automatic CI repairs reached their limit and required checks still fail.\nFix the failing checks, then request the merge again.";
+const CI_REPAIRS_SPENT: &str =
+    "Automatic CI repairs reached their limit and required checks still fail.\nUse Merge to retry.";
 /// The merge queue dropped the pull request on failed checks and Boss will
 /// not start another automatic repair.
-const QUEUE_CI_REPAIRS_SPENT: &str = "The automatic CI-fix limit was reached, so the failed merge will not be retried automatically.\nFix the failing checks, then request the merge again.";
+const QUEUE_CI_REPAIRS_SPENT: &str = "The automatic CI-fix limit was reached, so the failed merge will not be retried automatically.\nUse Merge to retry.";
 
 pub(crate) fn resolve_ended_intent(
     task: &Task,
@@ -1050,15 +1054,10 @@ pub(crate) fn resolve_ended_intent(
     // the sentence on a row written before the reason existed), so the
     // status does not hang on how the stored sentence is worded.
     if intent.is_branch_ci_budget_exhausted() {
-        return status("Merge: paused", CI_REPAIRS_SPENT.into(), "attention", ON_PULL_REQUEST);
+        return status("Merge: paused", CI_REPAIRS_SPENT.into(), "attention", ASK_AGAIN);
     }
     if intent.is_queue_ci_budget_exhausted() {
-        return status(
-            "Merge: paused",
-            QUEUE_CI_REPAIRS_SPENT.into(),
-            "attention",
-            ON_PULL_REQUEST,
-        );
+        return status("Merge: paused", QUEUE_CI_REPAIRS_SPENT.into(), "attention", ASK_AGAIN);
     }
     match intent.reason.as_deref() {
         Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION) => {
@@ -1305,14 +1304,13 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
             );
         }
         if lower.contains("ci-fix budget is spent") || lower.contains("reached their attempt limit") {
-            return status_for("Merge: paused", CI_REPAIRS_SPENT.into(), ON_PULL_REQUEST);
+            return status_for("Merge: paused", CI_REPAIRS_SPENT.into(), ASK_AGAIN);
         }
         if lower.contains("automatic ci repairs were stopped") {
             return status_for(
                 "Merge: paused",
-                "Automatic CI repairs were stopped for this pull request.\nFix the failing checks, then request the merge again."
-                    .into(),
-                ON_PULL_REQUEST,
+                "Automatic CI repairs were stopped for this pull request.\nUse Merge to retry.".into(),
+                ASK_AGAIN,
             );
         }
         if lower.contains("automatic pr repairs are disabled") {

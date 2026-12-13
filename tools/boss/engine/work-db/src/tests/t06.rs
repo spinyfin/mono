@@ -2349,6 +2349,13 @@ fn review_section_is_attached_on_tree_and_single_row_reads() {
             .review_blocked_reason
             .as_deref()
             .unwrap()
+            .contains("automatic CI repair pending")
+    );
+    assert!(
+        !from_item
+            .review_blocked_reason
+            .as_deref()
+            .unwrap()
             .contains("retry or fix")
     );
 
@@ -2368,7 +2375,7 @@ fn review_section_is_attached_on_tree_and_single_row_reads() {
             .review_blocked_reason
             .as_deref()
             .unwrap()
-            .contains("CI-fix budget used")
+            .contains("automatic CI-fix attempts exhausted; use Merge to retry")
     );
     db.set_ci_attempt_budget(&chore_id, Some(3)).unwrap();
     let WorkItem::Chore(rearmed) = db.get_work_item(&chore_id).unwrap() else {
@@ -2379,7 +2386,7 @@ fn review_section_is_attached_on_tree_and_single_row_reads() {
             .review_blocked_reason
             .as_deref()
             .unwrap()
-            .contains("CI-fix budget used")
+            .contains("automatic CI-fix attempts exhausted")
     );
 }
 
