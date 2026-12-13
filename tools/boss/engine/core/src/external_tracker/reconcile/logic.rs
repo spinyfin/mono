@@ -161,6 +161,13 @@ pub(super) async fn process_product(
             return;
         }
         Err(ref e @ TrackerError::Transient(ref msg)) => {
+            if boss_github::is_github_paused_message(msg) {
+                tracing::debug!(
+                    product_id,
+                    "skipping external tracker fetch while GitHub traffic is paused"
+                );
+                return;
+            }
             FETCH_FAILED.inc(metrics);
             warn!(product_id, error = %e,
                 "fetch_items transient error; skipping product this tick");

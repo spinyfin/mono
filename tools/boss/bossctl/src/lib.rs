@@ -243,6 +243,11 @@ enum Command {
         #[command(subcommand)]
         action: AutomationAction,
     },
+    /// Pause, resume, and inspect engine-originated GitHub API traffic (`github_api_traffic`).
+    Github {
+        #[command(subcommand)]
+        action: pause::GithubAction,
+    },
     /// Query and manage engine counter / gauge metrics.
     ///
     /// Every subcommand goes through the running engine's client API and
@@ -1616,6 +1621,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Automation {
             action: AutomationAction::State,
         } => pause::automation_state(&cli.socket_path, cli.json).await,
+        Command::Github { action } => pause::run_github(&cli.socket_path, cli.json, action).await,
         Command::Metrics {
             action: MetricsAction::List { prefix, state_root },
         } => metrics_list(&cli.socket_path, cli.json, state_root, prefix.as_deref()).await,

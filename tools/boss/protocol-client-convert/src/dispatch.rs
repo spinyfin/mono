@@ -69,6 +69,7 @@ proto_enum!(
         BedrockBudgetHeld,
         OpenRouterBudgetNearLimit,
         OpenRouterBudgetHeld,
+        GithubTrafficPaused,
     ]
 );
 proto_enum!(
