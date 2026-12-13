@@ -83,6 +83,26 @@ pub(crate) fn restart_after_answer_from(
     crate::description_guard::validate_description_update(&task.description, &description, false)?;
     let actor = attribution.actor;
     let basis = attribution.basis("restart_after_answer");
+    if crate::question_lookup::item_has_open_operator_question(tx, &task.id)? {
+        let remaining_detail = crate::question_lookup::open_question_blocked_detail(tx, &task.id)?;
+        crate::task_status_audit::execute(
+            tx,
+            &basis,
+            actor,
+            "UPDATE tasks
+             SET description = ?2,
+                 status = 'blocked',
+                 blocked_reason = 'awaiting_operator_answer',
+                 blocked_detail = COALESCE(?5, blocked_detail),
+                 autostart = 0,
+                 last_status_actor = ?4,
+                 updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
+            params![task.id, description, now, actor, remaining_detail],
+        )?;
+        stage_task_board_change(pending, tx, &task.id)?;
+        return Ok(RestartAfterAnswer::none());
+    }
     // Progression consumes its own policy answers; ordinary dispatch must not
     // replace it unless the chosen disposition is an owner-executable "do this,
     // then start" or the owner explicitly selected a `resume` disposition on an

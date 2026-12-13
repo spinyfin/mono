@@ -120,22 +120,23 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
         }
         _ => unreachable!(),
     };
-    let resolved = if id.starts_with("oq_") {
-        Ok(id)
+    let id = if id.starts_with("oq_") {
+        id
     } else {
-        server_state.resolve_work_item_id(&id).await
-    };
-    let id = match resolved {
-        Ok(id) => id,
-        Err(_) => {
-            send_response(
-                &sink,
-                &request_id,
-                FrontendEvent::OperatorQuestionError {
-                    error: boss_protocol::OperatorQuestionError::NotFound,
-                },
-            );
-            return;
+        match server_state.resolve_work_item_id(&id).await {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let msg = err.to_string();
+                let pass_through_to_question_lookup = msg.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER)
+                    && !msg.contains(super::selected_product::SELECTED_PRODUCT_NOT_FOUND_MARKER)
+                    && !boss_protocol::is_friendly_work_item_selector(&id);
+                if pass_through_to_question_lookup {
+                    id
+                } else {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+            }
         }
     };
     if answer.is_none() && dismissal.is_none() {

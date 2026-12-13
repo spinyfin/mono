@@ -817,7 +817,17 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
         TaskCommand::ByPr(args) => run_by_pr(&mut client, ctx, args).await,
         TaskCommand::ByExec(args) => run_by_exec(&mut client, ctx, args).await,
         TaskCommand::Executions(args) => run_task_executions(&mut client, ctx, args).await,
-        TaskCommand::DismissQuestion(TaskDismissQuestionArgs { id, question, note }) => {
+        TaskCommand::DismissQuestion(TaskDismissQuestionArgs {
+            id,
+            product,
+            question,
+            note,
+        }) => {
+            let id = if id.trim().starts_with("oq_") {
+                id
+            } else {
+                resolve_selector_to_primary_id(&mut client, ctx, &id, product).await?
+            };
             let response = client
                 .send_request(&FrontendRequest::DismissOperatorQuestion {
                     id,
@@ -835,7 +845,10 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
                 other => Err(unexpected_event("task dismiss-question", &other)),
             }
         }
-        TaskCommand::Answer(args) => {
+        TaskCommand::Answer(mut args) => {
+            if !args.id.trim().starts_with("oq_") {
+                args.id = resolve_selector_to_primary_id(&mut client, ctx, &args.id, args.product.clone()).await?;
+            }
             let questions = if args.choice.is_some() {
                 match client
                     .send_request(&FrontendRequest::ListOperatorQuestions { id: args.id.clone() })
@@ -2388,10 +2401,9 @@ fn parse_choice_answer(value: String) -> boss_protocol::OperatorAnswer {
     boss_protocol::OperatorAnswer::MultipleChoice { value }
 }
 
-/// Select the same question `answer_operator_question` targets: open worker
-/// first, then an open candidate Raise, else the latest question by
-/// `(asked_at, id)`. Matched by question id when `selector` is an `oq_` id
-/// or by work-item id otherwise.
+/// Select a unique open worker question, then an open candidate Raise, else
+/// the latest question by `(asked_at, id)`. Multiple open worker questions
+/// defer to the engine's ambiguity error. A question id selects that exact card.
 fn select_target_question<'a>(
     selector: &str,
     questions: &'a [boss_protocol::OperatorQuestionRecord],
@@ -2406,11 +2418,27 @@ fn select_target_question<'a>(
             .iter()
             .filter(|record| record.work_item_id == selector)
             .collect();
-        if exact.is_empty() {
+        let mut scoped: Vec<_> = if exact.is_empty() {
             questions.iter().collect()
         } else {
             exact
+        };
+        if scoped
+            .iter()
+            .any(|r| r.status == boss_protocol::OperatorQuestionStatus::Open && !r.question.execution_id.is_empty())
+        {
+            scoped.retain(|r| {
+                r.status != boss_protocol::OperatorQuestionStatus::Open || !r.question.execution_id.is_empty()
+            });
         }
+        let open_count = scoped
+            .iter()
+            .filter(|record| record.status == boss_protocol::OperatorQuestionStatus::Open)
+            .count();
+        if open_count > 1 {
+            return None;
+        }
+        scoped
     };
     matching.into_iter().max_by(|a, b| {
         let a_open = a.status == boss_protocol::OperatorQuestionStatus::Open;
@@ -2583,6 +2611,7 @@ mod scope_choice_tests {
     fn choice_args(id: &str, choice: &str) -> TaskAnswerArgs {
         TaskAnswerArgs {
             id: id.into(),
+            product: None,
             yes: false,
             no: false,
             choice: Some(choice.into()),
