@@ -61,14 +61,12 @@ struct UpdatePrimaryActionButton: View {
         } else {
             switch updateModel.downloadState {
             case .downloading(let v, _) where v == update.version:
-                Button {
-                } label: {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Downloading…")
-                    }
+                // The status line and progress bar above show the download itself;
+                // this is the way out of one that is stuck or unwanted.
+                Button("Cancel Download") {
+                    updateModel.cancelDownload()
                 }
-                .disabled(true)
+                .help("Stop downloading Boss \(v.description) and discard the partial download")
 
             case .installFailed(let v, _) where v == update.version:
                 Button("Install Failed") {}

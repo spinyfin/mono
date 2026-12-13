@@ -89,6 +89,22 @@ struct UpdateStager: Sendable {
         _ onProgress: @Sendable @escaping (DownloadProgress) -> Void
     ) async -> Outcome
 
+    /// Delete what a cancelled download of a version left on disk (partial bytes,
+    /// staging work directory), so the next attempt starts clean. Called only after
+    /// the cancelled `stage` call has returned.
+    let discard: @Sendable (_ version: VersionTuple) async -> Void
+
+    init(
+        discard: @escaping @Sendable (_ version: VersionTuple) async -> Void = { _ in },
+        stage: @escaping @Sendable (
+            _ update: AvailableUpdate,
+            _ onProgress: @Sendable @escaping (DownloadProgress) -> Void
+        ) async -> Outcome
+    ) {
+        self.stage = stage
+        self.discard = discard
+    }
+
     /// Never stages. Used by placeholder/preview models and non-bundle launches.
     static let noop = UpdateStager { _, _ in .failed(reason: "Updates are not available in this build") }
 
@@ -97,18 +113,24 @@ struct UpdateStager: Sendable {
     /// resolved once and cached.
     static func live(currentVersion: VersionTuple) -> UpdateStager {
         let teamID = RunningTeamIDCache()
-        return UpdateStager { update, onProgress in
-            let downloader = UpdateDownloader.live(
-                currentVersion: currentVersion,
-                runningTeamID: await teamID.resolve()
-            )
-            switch await downloader.download(update, onProgress: onProgress) {
-            case .ready(let staged), .alreadyStaged(let staged):
-                return .staged(staged.version)
-            case .failed(let reason):
-                return .failed(reason: reason)
-            }
-        }
+        return UpdateStager(
+            discard: { version in
+                // Discarding never compares Team IDs, so there is no need to resolve one.
+                await UpdateDownloader.live(currentVersion: currentVersion, runningTeamID: nil)
+                    .discardIncompleteDownload(version: version)
+            },
+            stage: { update, onProgress in
+                let downloader = UpdateDownloader.live(
+                    currentVersion: currentVersion,
+                    runningTeamID: await teamID.resolve()
+                )
+                switch await downloader.download(update, onProgress: onProgress) {
+                case .ready(let staged), .alreadyStaged(let staged):
+                    return .staged(staged.version)
+                case .failed(let reason):
+                    return .failed(reason: reason)
+                }
+            })
     }
 }
 
@@ -260,6 +282,18 @@ public final class UpdateModel: ObservableObject {
                 fetcher: .noop
             )
         )
+    }
+
+    /// A model frozen in one download state for `update`, for SwiftUI previews and
+    /// offscreen render tests of the update UI. Never polls and never downloads;
+    /// its buttons act on the frozen state only.
+    public static func preview(update: AvailableUpdate, downloadState: UpdateDownloadState) -> UpdateModel {
+        let model = UpdateModel(
+            checker: UpdateChecker(currentVersionString: "1.0.0", fullVersionString: "1.0.0", fetcher: .noop),
+            defaults: UserDefaults(suiteName: "boss.update.preview.\(UUID().uuidString)") ?? .standard)
+        model.lastCheckResult = .available(update)
+        model.downloadState = downloadState
+        return model
     }
 
     /// Designated initializer. `defaults`, `jitterRange`, `stager`, `blocklist` and
@@ -634,13 +668,18 @@ public final class UpdateModel: ObservableObject {
         case .installedPendingRelaunch(let v, _) where v == version: return
         default: break
         }
-        stagingTask?.cancel()
+        let previous = stagingTask
+        previous?.cancel()
         downloadState = .downloading(version: version, progress: .determinate(0))
         modelLog.info("update download: staging version=\(version.description, privacy: .public)")
         log?.record(stage: "stage", event: "begin", attempt: update.attemptID, from: checker.currentVersion, to: version,
                     detail: ["mode": mode.rawValue])
         stagingTask = Task { [weak self] in
-            guard let self else { return }
+            // A superseded or cancelled download keeps writing until URLSession
+            // delivers its cancellation, and a cancel's cleanup deletes the partial
+            // files; both must finish before this download opens the same files.
+            await previous?.value
+            guard let self, !Task.isCancelled else { return }
             let staged = await self.stager.stage(update) { [weak self] progress in
                 Task { @MainActor in
                     guard let self else { return }
@@ -659,6 +698,28 @@ public final class UpdateModel: ObservableObject {
                 modelLog.error("update download: staging failed version=\(version.description, privacy: .public) reason=\(reason, privacy: .public)")
                 self.downloadState = .failed(version: version, reason: Self.userFacingFailure(reason))
             }
+        }
+    }
+
+    /// The user pressed Cancel Download: stop the in-flight download, return to the
+    /// plain "update available" state (the sheet offers Download again), and delete
+    /// the partial bytes and staging directory once the download has unwound, so a
+    /// stalled or half-written transfer cannot leak into the next attempt. No-op
+    /// unless a download is in flight.
+    public func cancelDownload() {
+        guard case .downloading(let version, _) = downloadState else { return }
+        let inFlight = stagingTask
+        inFlight?.cancel()
+        downloadState = .idle
+        modelLog.info("update download: cancelled by user version=\(version.description, privacy: .public)")
+        log?.record(stage: "download", event: "cancelled", attempt: attemptID(for: version),
+                    from: checker.currentVersion, to: version, detail: ["source": "user"])
+        let stager = self.stager
+        // Chained like a staging task, so a new download started right after the
+        // cancel waits for this cleanup before it opens the partial files.
+        stagingTask = Task {
+            await inFlight?.value
+            await stager.discard(version)
         }
     }
 
