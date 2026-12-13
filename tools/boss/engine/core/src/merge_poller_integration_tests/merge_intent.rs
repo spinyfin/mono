@@ -439,11 +439,19 @@ async fn conflict_cleared_automatically_and_head_advances_leaves_resolving_confl
         resolved_at: None,
     })
     .unwrap();
-    probe.set_with_base_head(
+    probe.set_probe(
         pr,
-        PrLifecycleState::Open(OpenPrStatus::clean()),
-        "base-2",
-        "0873dc4710000",
+        PrLifecycleProbe::builder()
+            .url(pr)
+            .state(PrLifecycleState::Open(OpenPrStatus::clean()))
+            .base_ref_oid("base-2")
+            .head_ref_oid("0873dc4710000")
+            .head_ref_name("feature-branch")
+            .base_ref_name("main")
+            .github_merge_queue_available(true)
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build(),
     );
     let out2 = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
     assert_eq!(out2.conflict_cleared, 1);

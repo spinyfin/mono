@@ -580,7 +580,7 @@ fn verdict_metric_uses_finished_family_totals_except_for_post_merge_stages() {
         ExperimentPrimaryMetric::TokensPerRun
     );
 
-    // Metric selection depends on the stage, not the lifetime of a registered experiment.
+    // Metric selection depends on the stage, not a registered experiment.
     let revision_focus = ExperimentFocus {
         primary_stage: "review_finding_revision",
         ..COORD_ALPHA.focus

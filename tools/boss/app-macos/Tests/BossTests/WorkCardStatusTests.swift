@@ -935,6 +935,19 @@ final class WorkCardStatusTests: XCTestCase {
         }
     }
 
+    func testMergeRequestWithoutVerifiedQueueURLShowsOnlyPullRequest() {
+        for queueState: String? in [nil, "auto_merge_enabled", "queued"] {
+            var directMerge = task()
+            directMerge.mergeIntent = WorkMergeIntent(status: "active")
+            directMerge.mergeQueueState = queueState
+            directMerge.mergeQueueDetail = #"{"source":"github","queue_url":null}"#
+            let merge = status(directMerge, .merge)
+            XCTAssertEqual(merge.link?.absoluteString, directMerge.prURL)
+            XCTAssertNil(merge.secondaryLink)
+            XCTAssertNil(merge.secondaryLinkTitle)
+        }
+    }
+
     func testMergeQueueLinkShownWhenQueuedOrPendingForGitHubAndTrunk() {
         var githubQueued = task()
         githubQueued.mergeQueueState = "queued"

@@ -2115,8 +2115,7 @@ pub async fn update_pr_poll_state(
     // (or the Trunk queue poller, once it lands) left them.
     let preserve_trunk_merge_queue_state = is_trunk_queue_product(work_db, &candidate.product_id);
     let github_queue_url = if !preserve_trunk_merge_queue_state {
-        crate::merge_queue::github_merge_queue_url(&probe.url, probe.base_ref_name.as_deref())
-            .or_else(|| crate::merge_queue::github_merge_queue_url(&candidate.pr_url, probe.base_ref_name.as_deref()))
+        crate::merge_queue::verified_github_merge_queue_url(probe)
     } else {
         None
     };
@@ -2288,13 +2287,13 @@ pub async fn update_pr_poll_state(
         );
     }
 
-    if preserve_github_merge_queue_state && let Some(queue_url) = github_queue_url.as_deref() {
+    if preserve_github_merge_queue_state {
         attach_github_queue_url(
             work_db,
             publisher,
             &candidate.product_id,
             &candidate.work_item_id,
-            queue_url,
+            github_queue_url.as_deref(),
         )
         .await;
     }

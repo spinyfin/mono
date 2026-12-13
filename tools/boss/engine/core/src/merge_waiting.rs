@@ -230,10 +230,7 @@ async fn resume(
                 db.record_unrecorded_merge_disarm(&candidate.work_item_id, &candidate.pr_url, &success.head_sha, None)?;
                 return Ok(ResumeOutcome::Progressed);
             }
-            let queue_url = boss_engine_merge_poller::github_merge_queue_url(
-                &candidate.pr_url,
-                probe.base_ref_name.as_deref(),
-            );
+            let queue_url = boss_engine_merge_poller::verified_github_merge_queue_url(probe);
             let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
                 queue_url.as_deref(),
             );

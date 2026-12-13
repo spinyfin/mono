@@ -573,12 +573,9 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             // absence, not a dequeue; the per-row intent keeps it from
             // clobbering this state until the timeline or terminal probe says
             // otherwise.
-            let queue_url = after_rebase
-                .as_ref()
-                .and_then(|after| boss_engine_merge_poller::github_merge_queue_url(&pr_url, Some(&after.base_branch)));
-            let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
-                queue_url.as_deref(),
-            );
+            // Queue support is not established by accepting auto-merge. The poller
+            // supplies a verified repo/branch URL on its next observation.
+            let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(None);
             let record = work_db.record_github_merge_intent(
                 boss_work_db::GithubMergeIntentInsertInput::builder()
                     .work_item_id(work_item_id.clone())
@@ -680,12 +677,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 &work_db,
                 publisher.as_ref(),
                 &event_bus,
-                (
-                    &product_id,
-                    &work_item_id,
-                    &pr_url,
-                    after_rebase.as_ref().map(|after| after.base_branch.as_str()),
-                ),
+                (&product_id, &work_item_id, &pr_url),
                 (&sink, &request_id),
                 (head_sha, &confirmation),
                 reply_already_sent,

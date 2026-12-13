@@ -18,9 +18,10 @@ pub struct CommandMergeProbe {
     /// quota — instead of re-fetching and re-parsing an unchanged
     /// resource (doc: `github-event-detection-webhooks-vs-polling`, §9.2).
     commit_status_cache: Mutex<HashMap<String, CachedCommitStatus>>,
+    pub(super) merge_queue_cache: Mutex<crate::queue_capability::CapabilityCache>,
 }
 
-tokio::task_local! { static RATE_LIMIT_REJECTED: std::cell::Cell<bool>; }
+tokio::task_local! { pub(super) static RATE_LIMIT_REJECTED: std::cell::Cell<bool>; }
 
 type BoxedBatchProbe<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = HashMap<String, std::result::Result<PrLifecycleProbe, String>>> + Send + 'a>,
@@ -39,7 +40,7 @@ impl std::fmt::Debug for CommandMergeProbe {
 }
 
 impl CommandMergeProbe {
-    async fn output(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+    pub(super) async fn output(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
         #[cfg(test)]
         if let Some(runner) = &self.test_runner {
             return runner(args.iter().map(|s| (*s).to_owned()).collect()).await;
@@ -454,7 +455,10 @@ impl CommandMergeProbe {
                                 context.order.lock().unwrap().observation.record_chunk(chunk, started);
                             });
                             measurement.attempt();
-                            let chunk_out = self.probe_batch_with_deadline(chunk, deadline, depth).await;
+                            let mut chunk_out = self.probe_batch_with_deadline(chunk, deadline, depth).await;
+                            if matches!(depth, ProbeDepth::Full) {
+                                self.enrich_queue_capabilities(&mut chunk_out, deadline).await;
+                            }
                             if chunk.iter().all(|url| matches!(chunk_out.get(url), Some(Ok(_)))) {
                                 measurement.complete();
                             } else {
@@ -1384,6 +1388,7 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         )
         .err(),
         base_ref_name,
+        github_merge_queue_available: None,
         labels,
         review,
         in_merge_queue,
