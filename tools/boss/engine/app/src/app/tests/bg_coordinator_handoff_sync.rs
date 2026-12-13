@@ -718,17 +718,23 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
         );
         let notes = reply["payload"]["digest"]["notes"].as_str().unwrap();
         let scratchpad = notes.split("\n\n## Engine-recorded event outcomes\n").next().unwrap();
-        assert_eq!(scratchpad, if index == 0 { "Cross-cutting session observation" } else { "" });
+        assert_eq!(
+            scratchpad,
+            if index == 0 {
+                "Cross-cutting session observation"
+            } else {
+                ""
+            }
+        );
         if index < 3 {
-            assert!(notes.ends_with(&format!("- gk_sync ({}): answered\n", asking.id)), "{notes}");
+            assert!(
+                notes.ends_with(&format!("- gk_sync ({}): answered\n", asking.id)),
+                "{notes}"
+            );
         } else {
             assert!(notes.is_empty());
         }
     }
-    assert_eq!(
-        interactive_reads[0]["payload"]["digest"]["notes"],
-        "Cross-cutting session observation"
-    );
     let item_note = "Two workers hit missing Bazel rule in shared_lib";
     assert!(interactive_reads[0].to_string().contains(item_note));
     assert!(interactive_reads[1].to_string().contains(item_note));

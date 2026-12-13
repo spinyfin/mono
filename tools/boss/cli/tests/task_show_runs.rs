@@ -570,7 +570,12 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
         task_json["background_activity"]["events"].as_array().map(Vec::len),
         Some(1)
     );
-    assert!(task_json["background_activity"]["notes"].as_str().unwrap().ends_with(&format!("- gk_cli_1 ({}): re_briefed\n", chore.id)));
+    assert!(
+        task_json["background_activity"]["notes"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("- gk_cli_1 ({}): re_briefed\n", chore.id))
+    );
     assert!(task_json.to_string().contains("Build command details for this chore"));
     assert!(!task_json.to_string().contains("Shared test fixture needs refresh"));
     assert!(!task_json.to_string().contains("Legacy mixed-item notes"));
