@@ -162,8 +162,6 @@ private struct EngineConfigPane: View {
             AmazonBedrockSettingsSection(
                 tokenDraft: $bedrockTokenDraft,
                 hasStoredToken: hasStoredBedrockToken,
-                enginePresent: chatModel.engineBedrockTokenPresent,
-                isRestarting: chatModel.isRestartingEngine,
                 error: bedrockTokenError,
                 status: bedrockTokenStatus,
                 onSave: saveBedrockToken,
@@ -291,7 +289,7 @@ private struct EngineConfigPane: View {
     private func saveBedrockToken() {
         let trimmed = bedrockTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            bedrockTokenError = "Token cannot be empty."
+            bedrockTokenError = "Bedrock token cannot be empty."
             bedrockTokenStatus = nil
             return
         }
@@ -300,8 +298,7 @@ private struct EngineConfigPane: View {
             bedrockTokenDraft = ""
             hasStoredBedrockToken = true
             bedrockTokenError = nil
-            bedrockTokenStatus = "Saved. Restarting engine to apply…"
-            chatModel.restartEngine()
+            bedrockTokenStatus = "Saved. The next Bedrock worker will use it."
         } catch {
             bedrockTokenError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
@@ -314,8 +311,7 @@ private struct EngineConfigPane: View {
             try APIKeyStore.clearBedrockBearerToken()
             hasStoredBedrockToken = false
             bedrockTokenError = nil
-            bedrockTokenStatus = "Cleared. Restarting engine so Bedrock falls back to env / unset."
-            chatModel.restartEngine()
+            bedrockTokenStatus = "Cleared. The next Bedrock worker will have no stored token."
         } catch {
             bedrockTokenError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
@@ -324,47 +320,32 @@ private struct EngineConfigPane: View {
     }
 }
 
-/// Presence line for the Amazon Bedrock Settings section. `enginePresent`
-/// is `nil` when the running engine omits `bedrock_token_present` (an
-/// older build, or a health reply that has not arrived yet).
+/// Presence line for the Amazon Bedrock Settings section. The value is
+/// read from the app's own secret store, so it stays accurate without
+/// asking the engine (which does not receive the token at all).
 enum BedrockTokenPresence {
-    static func statusLabel(stored: Bool, enginePresent: Bool?) -> String {
-        switch enginePresent {
-        case .some(true):
-            return stored ? "Detected (from Settings)" : "Detected"
-        case .some(false):
-            return stored ? "Stored — restart engine to apply" : "Not set"
-        case .none:
-            return stored ? "Stored — engine status unknown" : "Unknown"
-        }
+    static func statusLabel(stored: Bool) -> String {
+        stored ? "Stored" : "Not set"
     }
 
-    static func statusSymbol(enginePresent: Bool?) -> String {
-        switch enginePresent {
-        case .some(true): return "checkmark.circle.fill"
-        case .some(false): return "exclamationmark.triangle.fill"
-        case .none: return "questionmark.circle"
-        }
+    static func statusSymbol(stored: Bool) -> String {
+        stored ? "checkmark.circle.fill" : "circle"
     }
 
-    static func statusColor(enginePresent: Bool?) -> Color {
-        switch enginePresent {
-        case .some(true): return .green
-        case .some(false): return .orange
-        case .none: return .secondary
-        }
+    static func statusColor(stored: Bool) -> Color {
+        stored ? .green : .secondary
     }
 }
 
 /// Amazon Bedrock bearer-token controls in Settings → Engine.
 ///
 /// The stored value is never shown after save: the SecureField is a
-/// write-only draft, and the status line is driven by presence bits.
+/// write-only draft, and the status line is driven by the store's own
+/// presence bit. The engine reads the same store when it launches each
+/// Bedrock worker, so no engine restart is involved.
 struct AmazonBedrockSettingsSection: View {
     @Binding var tokenDraft: String
     let hasStoredToken: Bool
-    let enginePresent: Bool?
-    let isRestarting: Bool
     let error: String?
     let status: String?
     let onSave: () -> Void
@@ -373,40 +354,30 @@ struct AmazonBedrockSettingsSection: View {
     var body: some View {
         Section {
             HStack(spacing: 6) {
-                Image(systemName: BedrockTokenPresence.statusSymbol(enginePresent: enginePresent))
-                    .foregroundStyle(BedrockTokenPresence.statusColor(enginePresent: enginePresent))
+                Image(systemName: BedrockTokenPresence.statusSymbol(stored: hasStoredToken))
+                    .foregroundStyle(BedrockTokenPresence.statusColor(stored: hasStoredToken))
                 Text("BOSS_BEDROCK_BEARER_TOKEN")
                     .font(.body.weight(.medium))
                 Spacer()
-                Text(BedrockTokenPresence.statusLabel(stored: hasStoredToken, enginePresent: enginePresent))
+                Text(BedrockTokenPresence.statusLabel(stored: hasStoredToken))
                     .foregroundStyle(.secondary)
             }
 
             VStack(alignment: .leading, spacing: 8) {
                 SecureField("Bedrock bearer token", text: $tokenDraft)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(isRestarting)
                 HStack(spacing: 8) {
-                    Button(hasStoredToken ? "Save & restart engine" : "Save") {
+                    Button("Save") {
                         onSave()
                     }
-                    .disabled(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || isRestarting)
+                    .disabled(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if hasStoredToken {
                         Button("Clear stored token") {
                             onClear()
                         }
-                        .disabled(isRestarting)
-                    }
-                    if isRestarting {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Restarting engine…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
                 }
-                Text("Used by the Bedrock worker driver. Saving stores the token and restarts the engine, overriding any BOSS_BEDROCK_BEARER_TOKEN already in its environment. The token is never shown again after save.")
+                Text("Used by the Bedrock worker driver. The token is read from the secret store when each Bedrock worker starts, so saving or clearing it needs no engine restart. The token is never shown again after save.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

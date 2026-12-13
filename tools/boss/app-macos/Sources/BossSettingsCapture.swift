@@ -7,10 +7,10 @@ enum BossSettingsCapture {
         BossCaptureArgs.shared.isCaptureMode && CommandLine.arguments.contains("--capture-settings")
     }
 
-    /// `--capture-bedrock-state=empty|present|absent|unknown` seeds the
-    /// Amazon Bedrock Settings section for quiet screenshots. The stored
-    /// token is a dummy file-backend value, never a real credential, and
-    /// is never shown in the UI after save.
+    /// `--capture-bedrock-state=stored|empty` seeds the Amazon Bedrock
+    /// Settings section for quiet screenshots. The stored token is a dummy
+    /// file-backend value, never a real credential, and is never shown in
+    /// the UI after save.
     nonisolated static func parseBedrockState(from arguments: [String]) -> String? {
         var i = 1
         while i < arguments.count {
@@ -57,7 +57,7 @@ enum BossSettingsCapture {
             exit(1)
         }
         let model = ChatViewModel(paths: BossEnginePaths.production())
-        seedBedrockCaptureState(on: model)
+        seedBedrockCaptureState()
         model.startIfNeeded()
         let controller = delegate.settingsWindow(chatModel: model)
         let tab = parseTab(from: CommandLine.arguments) ?? .flags
@@ -77,8 +77,8 @@ enum BossSettingsCapture {
                     grok: 10, claude: 40, codex: 20, agy: 10, agy3p: 20
                 )
                 // Re-apply after refreshEngineHealth so an isolated capture
-                // without a live engine keeps the fixture presence bit.
-                seedBedrockCaptureState(on: model)
+                // without a live engine keeps the fixture store state.
+                seedBedrockCaptureState()
             }
             window.contentView?.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -103,23 +103,13 @@ enum BossSettingsCapture {
     /// Point the Bedrock file backend at a temp path and optionally write
     /// a dummy token so the Settings section can render stored vs empty
     /// without touching the user's real secret store.
-    private static func seedBedrockCaptureState(on model: ChatViewModel) {
+    private static func seedBedrockCaptureState() {
         guard let state = parseBedrockState(from: CommandLine.arguments) else { return }
         let path = NSTemporaryDirectory() + "boss-capture-bedrock-token-\(UUID().uuidString)"
         setenv(APIKeyStore.bedrockFileOverrideEnvVar, path, 1)
         try? FileManager.default.removeItem(atPath: path)
-        switch state {
-        case "present":
+        if state == "stored" {
             try? APIKeyStore.saveBedrockBearerToken("test-token-not-real")
-            model.engineBedrockTokenPresent = true
-        case "absent":
-            try? APIKeyStore.saveBedrockBearerToken("test-token-not-real")
-            model.engineBedrockTokenPresent = false
-        case "unknown":
-            model.engineBedrockTokenPresent = nil
-        default:
-            // empty: no stored token, engine reports absent
-            model.engineBedrockTokenPresent = false
         }
     }
 }

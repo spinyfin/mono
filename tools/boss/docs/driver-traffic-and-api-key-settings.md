@@ -266,16 +266,53 @@ Saving a key in Settings stores it and restarts the engine so the new
 value takes effect; the Settings value overrides any `ANTHROPIC_API_KEY`
 already present in the engine's inherited environment.
 
-Where it's stored depends on the build:
+Where it's stored depends on whether the running build holds the
+`keychain-access-groups` entitlement:
 
-- **Signed release builds** store the key in the macOS Keychain.
-- **Ad-hoc dev builds** store it in a private file under Application
-  Support instead (Keychain access control does not work reliably for
-  unsigned/ad-hoc-signed binaries).
+- **Current builds** — no build ships that entitlement, so both ad-hoc
+  bazel builds and the Developer ID release store the key in a private
+  `0600` file under Application Support. (Keychain access control does
+  not work reliably for ad-hoc-signed binaries, and the entitlement is
+  restricted by Apple.)
+- **A future build with the entitlement** would store it in the macOS
+  data-protection Keychain instead.
 
 Either way the entry is keyed by `APIKeyStore.service` — check that
 service identifier first when debugging where a key actually went (e.g.
 inspecting Keychain Access, or finding the Application Support file).
+
+## Bedrock bearer-token store (engine-readable contract)
+
+The Amazon Bedrock bearer token uses the same `APIKeyStore`, but it is
+**not** injected into the engine environment and saving or clearing it
+does not restart the engine. The engine reads the store itself when it
+launches each Bedrock worker, so a change applies to the next worker.
+
+The account is `APIKeyStore.bedrockBearerTokenAccount`
+(`BOSS_BEDROCK_BEARER_TOKEN`) under `APIKeyStore.service`
+(`dev.spinyfin.bossmacapp.secrets`). No build currently holds the
+`keychain-access-groups` entitlement, so every build uses the file
+backend with this stable contract:
+
+- **Path:** `$HOME/Library/Application Support/Boss/bedrock-bearer-token`,
+  i.e. `APIKeyStore.bedrockBearerTokenFileRelativePath` appended to the
+  user's home directory. The engine mirrors that constant rather than
+  inventing its own path.
+- **Format:** one UTF-8 bearer token, written atomically with no trailing
+  newline. Readers trim leading/trailing whitespace and newlines and
+  treat an empty result as absent.
+- **Permissions:** the containing directory is created `0700` and the
+  file is forced to `0600` after the atomic rename.
+
+`BOSS_BEDROCK_TOKEN_FILE` overrides the path for tests and screenshot
+captures; it is a test affordance, not part of the production contract.
+
+If a future build gains the `keychain-access-groups` entitlement, this
+account moves to the data-protection keychain and the file is no longer
+written or read. The engine reader must then query the same keychain
+access group — app and engine signed with the same team and group — and
+must not silently fall back to the old file. There is no automatic
+migration between the two backends.
 
 ## Kiro setup and zero-allocation rollout
 

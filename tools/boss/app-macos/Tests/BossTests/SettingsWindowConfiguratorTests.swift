@@ -60,12 +60,12 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
 
     func testSettingsCaptureBedrockStateFlag() {
         XCTAssertEqual(
-            BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-bedrock-state=present"]),
-            "present"
+            BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-bedrock-state=stored"]),
+            "stored"
         )
         XCTAssertEqual(
-            BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-bedrock-state", "unknown"]),
-            "unknown"
+            BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-bedrock-state", "empty"]),
+            "empty"
         )
         XCTAssertNil(BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-settings"]))
     }

@@ -570,9 +570,6 @@ pub(super) fn build_live_status_debug_report(
         engine_process_started_at: boss_engine_runtime::build_info::process_started_at().to_owned(),
         dispatcher_stats,
         anthropic_api_key_present: server_state.anthropic_api_key.is_some(),
-        // Optional so engines that do not yet report Bedrock presence
-        // omit the field; the app then shows "unknown".
-        bedrock_token_present: None,
         tracked_slot_count: active_slots.len(),
         disabled_slot_count: disabled_set.len(),
         review_guide_reenqueue: server_state.review_guide_reenqueue_summary(),

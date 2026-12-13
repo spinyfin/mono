@@ -62,11 +62,6 @@ pub struct LiveStatusDebugReport {
     /// failure mode used to be indistinguishable from a 429 or a
     /// redaction-strips-everything tick.
     pub anthropic_api_key_present: bool,
-    /// True iff `BOSS_BEDROCK_BEARER_TOKEN` was present in the engine's
-    /// environment at startup. `None` when the running engine omits the
-    /// field (an older build that predates the Bedrock driver).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bedrock_token_present: Option<bool>,
     /// Total number of slots the live-status manager currently has
     /// a per-slot task spawned for.
     pub tracked_slot_count: usize,
@@ -255,7 +250,6 @@ mod tests {
             engine_binary_fingerprint: "ffeedd00".into(),
             engine_process_started_at: "2026-05-12T06:45:38Z".into(),
             anthropic_api_key_present: true,
-            bedrock_token_present: None,
             tracked_slot_count: 2,
             disabled_slot_count: 1,
             review_guide_reenqueue: None,
@@ -297,44 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_bedrock_token_present_deserializes_as_none() {
-        let report = LiveStatusDebugReport {
-            engine_version: "1.0.4-dev-deadbeef".into(),
-            engine_build_sha: "deadbeef".into(),
-            engine_build_dirty: false,
-            engine_build_time: "2026-05-11T20:00:00Z".into(),
-            engine_binary_fingerprint: "cafebabe".into(),
-            engine_process_started_at: "2026-05-11T20:00:00Z".into(),
-            anthropic_api_key_present: true,
-            bedrock_token_present: None,
-            tracked_slot_count: 0,
-            disabled_slot_count: 0,
-            review_guide_reenqueue: None,
-            dispatcher_stats: DispatcherStatsReport::default(),
-            slots: vec![],
-        };
-        let text = serde_json::to_string(&report).unwrap();
-        assert!(
-            !text.contains("bedrock_token_present"),
-            "None must be omitted so older consumers keep working: {text}"
-        );
-        let parsed: LiveStatusDebugReport = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed.bedrock_token_present, None);
-
-        let with_token = LiveStatusDebugReport {
-            bedrock_token_present: Some(true),
-            ..report
-        };
-        let present_text = serde_json::to_string(&with_token).unwrap();
-        assert!(
-            present_text.contains("\"bedrock_token_present\":true"),
-            "{present_text}"
-        );
-        let parsed_present: LiveStatusDebugReport = serde_json::from_str(&present_text).unwrap();
-        assert_eq!(parsed_present.bedrock_token_present, Some(true));
-    }
-
-    #[test]
     fn report_json_carries_engine_identity_at_top_level() {
         // The chore explicitly wants the engine build SHA + API-key
         // presence to be top-level so `bossctl live-status debug --json
@@ -349,7 +305,6 @@ mod tests {
             engine_binary_fingerprint: "cafebabe".into(),
             engine_process_started_at: "2026-05-11T20:00:00Z".into(),
             anthropic_api_key_present: false,
-            bedrock_token_present: None,
             tracked_slot_count: 0,
             disabled_slot_count: 0,
             review_guide_reenqueue: None,
@@ -420,7 +375,6 @@ mod tests {
             engine_binary_fingerprint: "cafebabe".into(),
             engine_process_started_at: "2026-05-12T20:00:00Z".into(),
             anthropic_api_key_present: false,
-            bedrock_token_present: None,
             tracked_slot_count: 0,
             disabled_slot_count: 0,
             review_guide_reenqueue: None,

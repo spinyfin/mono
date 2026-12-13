@@ -1,18 +1,26 @@
 import Foundation
 import Security
 
-/// Storage for user-supplied secrets the app injects into the engine
-/// subprocess environment (`ANTHROPIC_API_KEY`, `BOSS_BEDROCK_BEARER_TOKEN`).
+/// Storage for user-supplied secrets: the Anthropic API key the app injects
+/// into the engine subprocess environment, and the Amazon Bedrock bearer
+/// token the engine reads for itself at each Bedrock worker launch.
 ///
 /// Persists each secret so it is not readable from a plain `defaults read`
 /// dump and benefits from OS-level protections. Before this store existed
 /// the only way to feed a key to the engine was a shell `export`, which
 /// doesn't survive launching Boss from Finder/Spotlight.
 ///
-/// Resolution at engine-launch time: when this store has a value for an
-/// account, `EngineProcessController` injects it into the engine subprocess
-/// env, overriding any inherited value for that variable. With no stored
-/// value the engine inherits whatever the user exported in their shell.
+/// The two accounts deliberately have different delivery contracts:
+///
+///   - `ANTHROPIC_API_KEY` is still injected into the engine environment by
+///     `EngineProcessController`, overriding any inherited value; saving or
+///     clearing it restarts the engine so the new value takes effect.
+///   - The Bedrock bearer token is never passed through the engine
+///     environment and saving or clearing it never restarts the engine. The
+///     engine reads this store directly when it launches a Bedrock worker,
+///     so the change applies to the next worker. The on-disk contract for
+///     that reader is documented in
+///     `tools/boss/docs/driver-traffic-and-api-key-settings.md`.
 ///
 /// ## Storage backend (issue #784)
 ///
@@ -66,9 +74,18 @@ enum APIKeyStore {
     /// name to keep in sync.
     static let anthropicApiKeyAccount = "ANTHROPIC_API_KEY"
 
-    /// Account name for the Bedrock bearer token. Matches the env var
-    /// the engine reads (`BOSS_BEDROCK_BEARER_TOKEN`).
+    /// Account name for the Bedrock bearer token. Kept as the historical
+    /// `BOSS_BEDROCK_BEARER_TOKEN` identifier so the app and the engine's
+    /// per-worker reader agree on one account.
     static let bedrockBearerTokenAccount = "BOSS_BEDROCK_BEARER_TOKEN"
+
+    /// Stable on-disk location of the Bedrock token, relative to the user's
+    /// home directory. This is part of the engine-readable store contract:
+    /// the engine mirrors this path when it reads the token at Bedrock
+    /// worker launch. See
+    /// `tools/boss/docs/driver-traffic-and-api-key-settings.md`.
+    static let bedrockBearerTokenFileRelativePath =
+        "Library/Application Support/Boss/bedrock-bearer-token"
 
     /// Env var that forces the Anthropic file backend at an explicit path.
     /// Set by tests so they never read or clobber the real user's stored key
@@ -136,16 +153,16 @@ enum APIKeyStore {
     private static func save(_ value: String, account: String) throws {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            throw APIKeyStoreError.empty
+            throw APIKeyStoreError.empty(account: account)
         }
         guard let data = trimmed.data(using: .utf8) else {
-            throw APIKeyStoreError.encodingFailed
+            throw APIKeyStoreError.encodingFailed(account: account)
         }
         switch backend(for: account) {
         case .keychain:
             try keychainSave(data, account: account)
         case .file(let path):
-            try fileSave(data, at: path)
+            try fileSave(data, at: path, account: account)
         }
     }
 
@@ -154,7 +171,7 @@ enum APIKeyStore {
         case .keychain:
             try keychainClear(account: account)
         case .file(let path):
-            try fileClear(path)
+            try fileClear(path, account: account)
         }
     }
 
@@ -209,12 +226,15 @@ enum APIKeyStore {
     /// `Boss` Application Support directory (the same dir the engine
     /// control token lives in — see `BossEnginePaths`). Each account
     /// owns its own filename so two secrets never share a file.
+    ///
+    /// The Bedrock filename is the stable engine-readable contract
+    /// (`bedrockBearerTokenFileRelativePath`).
     private static func defaultFilePath(for account: String) -> String {
         let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
-        let filename = account == bedrockBearerTokenAccount
-            ? "bedrock-bearer-token"
-            : "anthropic-api-key"
-        return "\(home)/Library/Application Support/Boss/\(filename)"
+        if account == bedrockBearerTokenAccount {
+            return "\(home)/\(bedrockBearerTokenFileRelativePath)"
+        }
+        return "\(home)/Library/Application Support/Boss/anthropic-api-key"
     }
 
     // MARK: - Keychain backend (Developer ID release)
@@ -297,7 +317,7 @@ enum APIKeyStore {
         return value
     }
 
-    private static func fileSave(_ data: Data, at path: String) throws {
+    private static func fileSave(_ data: Data, at path: String, account: String) throws {
         let url = URL(fileURLWithPath: path)
         let fileManager = FileManager.default
         // Create the parent dir 0700 so even the brief atomic-write temp
@@ -315,11 +335,11 @@ enum APIKeyStore {
             // inherits umask perms — force 0600 explicitly.
             try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
         } catch {
-            throw APIKeyStoreError.fileError(error)
+            throw APIKeyStoreError.fileError(account: account, error)
         }
     }
 
-    private static func fileClear(_ path: String) throws {
+    private static func fileClear(_ path: String, account: String) throws {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: path) else {
             return
@@ -327,28 +347,34 @@ enum APIKeyStore {
         do {
             try fileManager.removeItem(atPath: path)
         } catch {
-            throw APIKeyStoreError.fileError(error)
+            throw APIKeyStoreError.fileError(account: account, error)
         }
     }
 }
 
 enum APIKeyStoreError: Error, LocalizedError {
-    case empty
-    case encodingFailed
+    case empty(account: String)
+    case encodingFailed(account: String)
     case keychainStatus(OSStatus)
-    case fileError(Error)
+    case fileError(account: String, Error)
 
     var errorDescription: String? {
         switch self {
-        case .empty:
-            return "API key cannot be empty."
-        case .encodingFailed:
-            return "Could not encode API key as UTF-8."
+        case .empty(let account):
+            return "\(Self.subject(for: account)) cannot be empty."
+        case .encodingFailed(let account):
+            return "Could not encode \(Self.subject(for: account)) as UTF-8."
         case .keychainStatus(let status):
             let message = SecCopyErrorMessageString(status, nil) as String?
             return "Keychain error \(status): \(message ?? "unknown")"
-        case .fileError(let error):
-            return "Could not access API key file: \(error.localizedDescription)"
+        case .fileError(let account, let error):
+            return "Could not access \(Self.subject(for: account)) file: \(error.localizedDescription)"
         }
+    }
+
+    /// Human-facing name of the stored secret. Kept in one place so a
+    /// Bedrock failure can never say "API key" (review finding C3).
+    private static func subject(for account: String) -> String {
+        account == APIKeyStore.bedrockBearerTokenAccount ? "Bedrock token" : "API key"
     }
 }

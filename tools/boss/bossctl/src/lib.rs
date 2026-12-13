@@ -2836,14 +2836,6 @@ fn print_live_status_debug_human(report: &LiveStatusDebugReport) {
             "NO (summarizer cannot succeed)"
         },
     );
-    println!(
-        "  bedrock_token_present:      {}",
-        match report.bedrock_token_present {
-            Some(true) => "yes",
-            Some(false) => "no",
-            None => "unknown",
-        },
-    );
     println!("  tracked_slots:              {}", report.tracked_slot_count);
     println!("  disabled_slots:             {}", report.disabled_slot_count);
     if let Some(reenqueue) = &report.review_guide_reenqueue {

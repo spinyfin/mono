@@ -63,15 +63,16 @@ final class APIKeyStoreTests: XCTestCase {
 
     func testSaveRejectsEmptyValue() {
         XCTAssertThrowsError(try APIKeyStore.saveAnthropicApiKey("")) { error in
-            guard case APIKeyStoreError.empty = error else {
+            guard case APIKeyStoreError.empty(let account) = error else {
                 return XCTFail("expected .empty, got \(error)")
             }
+            XCTAssertEqual(account, APIKeyStore.anthropicApiKeyAccount)
         }
     }
 
     func testSaveRejectsWhitespaceOnlyValue() {
         XCTAssertThrowsError(try APIKeyStore.saveAnthropicApiKey("   \n\t")) { error in
-            guard case APIKeyStoreError.empty = error else {
+            guard case APIKeyStoreError.empty(_) = error else {
                 return XCTFail("expected .empty, got \(error)")
             }
         }
@@ -117,9 +118,37 @@ final class APIKeyStoreTests: XCTestCase {
 
     func testBedrockSaveRejectsEmptyValue() {
         XCTAssertThrowsError(try APIKeyStore.saveBedrockBearerToken("")) { error in
-            guard case APIKeyStoreError.empty = error else {
+            guard case APIKeyStoreError.empty(_) = error else {
                 return XCTFail("expected .empty, got \(error)")
             }
+        }
+    }
+
+    func testBedrockEmptyErrorNamesBedrockToken() {
+        XCTAssertThrowsError(try APIKeyStore.saveBedrockBearerToken("   \n")) { error in
+            XCTAssertEqual(
+                (error as? LocalizedError)?.errorDescription,
+                "Bedrock token cannot be empty."
+            )
+        }
+    }
+
+    func testBedrockFileErrorNamesBedrockToken() {
+        let error = APIKeyStoreError.fileError(
+            account: APIKeyStore.bedrockBearerTokenAccount,
+            NSError(domain: "test", code: 1)
+        )
+        let message = error.errorDescription ?? ""
+        XCTAssertTrue(message.contains("Bedrock token"), message)
+        XCTAssertFalse(message.contains("API key"), message)
+    }
+
+    func testAnthropicEmptyErrorStillNamesAPIKey() {
+        XCTAssertThrowsError(try APIKeyStore.saveAnthropicApiKey("")) { error in
+            XCTAssertEqual(
+                (error as? LocalizedError)?.errorDescription,
+                "API key cannot be empty."
+            )
         }
     }
 

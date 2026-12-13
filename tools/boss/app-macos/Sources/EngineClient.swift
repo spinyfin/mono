@@ -80,18 +80,18 @@ final class EngineClient: @unchecked Sendable {
     }
 
     /// Decode an optional JSON bool that an older engine may omit.
-    /// Missing, null, or a non-bool value all yield `nil` ("unknown").
-    /// Accepts both `NSNumber` (JSONSerialization) and Swift `Bool`
-    /// (hand-built test dictionaries).
+    /// Missing, null, or any non-boolean value (including JSON numbers
+    /// such as `1`) yields `nil` ("unknown"). `JSONSerialization` hands
+    /// back booleans as `NSNumber`, so a plain `as? Bool` is not enough:
+    /// it accepts `NSNumber(1)` as `true`. The CFBoolean type check is
+    /// what keeps numbers out.
     static func optionalBool(from report: [String: Any], key: String) -> Bool? {
-        switch report[key] {
-        case let number as NSNumber:
-            return number.boolValue
-        case let flag as Bool:
-            return flag
-        default:
+        guard let number = report[key] as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID()
+        else {
             return nil
         }
+        return number.boolValue
     }
     private var buffer = Data()
     /// Connection whose read loop is suspended by decode backpressure.
@@ -1595,8 +1595,7 @@ final class EngineClient: @unchecked Sendable {
                 apiKeyPresent: apiKeyPresent,
                 issues: issues,
                 conditions: conditions,
-                conditionsEnabled: report["conditions_enabled"] as? Bool ?? false,
-                bedrockTokenPresent: Self.optionalBool(from: report, key: "bedrock_token_present")
+                conditionsEnabled: Self.optionalBool(from: report, key: "conditions_enabled") ?? false
             ))
         case "driver_traffic_split_result":
             let raw = payload["split"] as? [String: Any] ?? [:]
