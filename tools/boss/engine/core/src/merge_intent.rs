@@ -35,8 +35,7 @@ use crate::work::{
     MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb,
 };
 
-/// Maximum number of failed delta AI review batches on one head before asking
-/// the owner concretely instead of retrying indefinitely.
+/// Maximum failed delta review batches before reporting an operational failure.
 const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
 
 /// Runtime options controlling kill-switched merge-intent continuation paths.
@@ -63,7 +62,7 @@ pub trait DeltaReviewDispatcher: Send + Sync {
 
 /// Production delta review dispatcher: fetches live PR metadata, verifies the
 /// PR is open at `expected_head`, and enqueues the normal reviewer pair
-/// (`single_reviewer_light = false`) via `request_pre_merge_review_batch_for_pool`.
+/// (`single_reviewer_light = false`) via `request_delta_review_batch_for_pool`.
 pub struct LiveDeltaReviewDispatcher {
     review_pool_size: usize,
 }
@@ -102,7 +101,7 @@ impl DeltaReviewDispatcher for LiveDeltaReviewDispatcher {
         let mut input = boss_engine_completion::review_batch_input_from_metadata(db, work_item_id, pr_url, metadata)?;
         // Always use the normal reviewer pair for merge-intent delta reviews.
         input.single_reviewer_light = false;
-        db.request_pre_merge_review_batch_for_pool(input, self.review_pool_size)
+        db.request_delta_review_batch_for_pool(input, self.review_pool_size)
     }
 }
 
@@ -768,69 +767,66 @@ async fn settle_with_delta_options(
     }
     if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         if let Some(head) = current_head.as_deref() {
-            match db.merge_intent_delta_review_status(&intent, head)? {
-                MergeIntentDeltaReviewStatus::InFlight { .. } => {
-                    observe_wait(db, &candidate.work_item_id, "waiting_for_review");
-                    return Ok(None);
-                }
-                MergeIntentDeltaReviewStatus::CompletedClean { .. } => {
-                    if db.approve_merge_intent_after_delta_review(&intent.id, head)? {
-                        let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
-                        else {
-                            return Ok(Some(Settled::ReviewProgress));
-                        };
-                        intent = refreshed;
+            let already_assessed =
+                intent.decided_head_sha.as_deref() == Some(head) && db.merge_intent_repaired_head(&intent, head)?;
+            let findings_head = db.merge_intent_review_fix_head_accounted(&intent, head)?;
+            if already_assessed || findings_head {
+                match db.merge_intent_delta_review_status(&intent, head)? {
+                    MergeIntentDeltaReviewStatus::InFlight { .. } => {
+                        observe_wait(db, &candidate.work_item_id, "waiting_for_review");
+                        return Ok(None);
                     }
-                }
-                MergeIntentDeltaReviewStatus::CompletedWithFindings { batch_id } => {
-                    if intent.decided_head_sha.as_deref() == Some(head) {
-                        let context = "The automatic AI review on the repair found blocking issues, and no new commit resolved them on this pull request head.";
-                        let detail = format!(
-                            "Delta AI review batch {batch_id} reported findings on commit {head} that remain unresolved."
-                        );
-                        let held = db.hold_merge_intent_for_owner_judgement(
-                            &intent.id,
-                            head,
-                            "Automatic AI review found unresolved issues on the repair commit.",
-                            context,
-                            &detail,
-                            None,
-                        )?;
-                        return Ok(held.then_some(Settled::ReviewProgress));
-                    }
-                }
-                MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
-                    if options.delta_ai_review
-                        && let Some(dispatcher) = delta_review
-                    {
-                        if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
-                            let context = "The automatic AI review on the repair failed repeatedly and could not complete. Confirm whether to merge or leave the pull request in review.";
-                            let detail = format!(
-                                "Delta AI review batch {batch_id} failed after {attempts} attempts on commit {head}."
-                            );
-                            let held = db.hold_merge_intent_for_owner_judgement(
-                                &intent.id,
-                                head,
-                                "Automatic AI review on the repair failed repeatedly.",
-                                context,
-                                &detail,
-                                None,
-                            )?;
-                            return Ok(held.then_some(Settled::ReviewProgress));
+                    MergeIntentDeltaReviewStatus::CompletedClean { .. } => {
+                        if db.approve_merge_intent_after_delta_review(&intent.id, head)? {
+                            let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+                            else {
+                                return Ok(Some(Settled::ReviewProgress));
+                            };
+                            intent = refreshed;
                         }
-                        let _ = continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher).await?;
-                        return Ok(Some(Settled::ReviewProgress));
                     }
-                }
-                MergeIntentDeltaReviewStatus::NotDispatched => {
-                    if options.delta_ai_review
-                        && let Some(dispatcher) = delta_review
-                    {
-                        let head_accounted = db.merge_intent_repaired_head(&intent, head)?
-                            || db.merge_intent_review_fix_head_accounted(&intent, head)?;
-                        if head_accounted {
-                            let _ = continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher).await?;
-                            return Ok(Some(Settled::ReviewProgress));
+                    MergeIntentDeltaReviewStatus::CompletedWithFindings { .. } => {
+                        // Verdict application owns findings revisions and scope decisions.
+                        // A same-head finding is never permission to merge unchecked code.
+                        observe_wait(db, &candidate.work_item_id, "waiting_for_review_findings_remediation");
+                        return Ok(None);
+                    }
+                    MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
+                        if options.delta_ai_review
+                            && let Some(dispatcher) = delta_review
+                        {
+                            if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
+                                db.report_merge_intent_delta_review_failure(&intent.id, &format!(
+                                "Automatic repair review failed after {attempts} batches on commit {head}; last batch: {batch_id}. Restore review after resolving the review failure."
+                            ))?;
+                                return Ok(None);
+                            }
+                            return Ok(
+                                match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
+                                    .await?
+                                {
+                                    continuation::Assessment::Unchanged => None,
+                                    _ => Some(Settled::ReviewProgress),
+                                },
+                            );
+                        }
+                    }
+                    MergeIntentDeltaReviewStatus::NotDispatched => {
+                        if options.delta_ai_review
+                            && let Some(dispatcher) = delta_review
+                        {
+                            let head_accounted = db.merge_intent_repaired_head(&intent, head)?
+                                || db.merge_intent_review_fix_head_accounted(&intent, head)?;
+                            if head_accounted {
+                                return Ok(
+                                    match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
+                                        .await?
+                                    {
+                                        continuation::Assessment::Unchanged => None,
+                                        _ => Some(Settled::ReviewProgress),
+                                    },
+                                );
+                            }
                         }
                     }
                 }

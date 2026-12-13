@@ -551,31 +551,7 @@ impl WorkDb {
     /// since `intent.requested_at` recorded `head` as its pushed head
     /// (`work_executions.pr_head_after`).
     pub fn merge_intent_review_fix_head_accounted(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        Ok(conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM tasks t
-                 JOIN work_executions e ON e.work_item_id = t.id
-                 WHERE t.parent_task_id = ?1
-                   AND t.kind = 'revision'
-                   AND t.deleted_at IS NULL
-                   AND t.archived_at IS NULL
-                   AND t.created_via LIKE '{pr_review}%'
-                   AND t.created_via NOT LIKE 'pr_review:scope%'
-                   AND t.created_via NOT LIKE '{post_merge}%'
-                   AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
-                   AND e.kind = 'revision_implementation'
-                   AND e.status = 'completed'
-                   AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
-                       AND mi.last_dequeue_at IS NOT NULL
-                       AND (e.finished_at IS NULL OR CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at))
-                   AND NULLIF(TRIM(e.pr_head_after), '') = ?3)",
-                pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
-                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
-            ),
-            params![intent.work_item_id, intent.requested_at, head, intent.id],
-            |row| row.get::<_, bool>(0),
-        )?)
+        merge_intent_review_fix_head_accounted_in(&*self.connect()?, intent, head)
     }
 
     /// Load finding file scope and summaries for all automatic pre-merge
@@ -706,33 +682,7 @@ impl WorkDb {
     /// since approval. Publication completion copies the confirmed commit onto
     /// an attempt even when the poller retired it before the revision finished.
     pub fn merge_intent_repaired_head(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let mut repaired = false;
-        for table in ["conflict_resolutions", "ci_remediations"] {
-            repaired |= conn.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM {table} a
-                     WHERE a.work_item_id = ?1 AND a.pr_url = ?2
-                       AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
-                       AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted', 'failed')
-                       AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?6
-                           AND mi.last_dequeue_at IS NOT NULL
-                           AND (a.finished_at IS NULL OR CAST(a.finished_at AS INTEGER) < mi.last_dequeue_at))
-                       AND ((a.status = 'succeeded' AND ?4 = ?5)
-                           OR NULLIF(a.head_sha_after, '') = ?4))"
-                ),
-                params![
-                    intent.work_item_id,
-                    intent.pr_url,
-                    intent.requested_at,
-                    head,
-                    intent.approved_head_sha,
-                    intent.id
-                ],
-                |row| row.get::<_, bool>(0),
-            )?;
-        }
-        Ok(repaired)
+        merge_intent_repaired_head_in(&*self.connect()?, intent, head)
     }
 
     /// Remember a semantic decision for this exact repaired head. A check wait
@@ -821,15 +771,62 @@ impl WorkDb {
             "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
              VALUES (?1, ?2, 0, unixepoch(), ?3, '')
              ON CONFLICT(intent_id, head_sha) DO UPDATE
-             SET attempts = CASE WHEN error_class = ?3 THEN attempts ELSE 0 END,
-                 last_attempt = unixepoch(),
-                 error_class = ?3,
+             SET attempts = CASE WHEN error_class IN (?3, 'delta_dispatch_error') THEN attempts ELSE 0 END,
+                 last_attempt = CASE WHEN error_class IN (?3, 'delta_dispatch_error') THEN last_attempt ELSE unixepoch() END,
+                 error_class = CASE WHEN error_class = 'delta_dispatch_error' THEN error_class ELSE ?3 END,
                  detail = CASE WHEN error_class = ?3 THEN detail ELSE '' END",
             params![intent_id, head, DELTA_REVIEW_ERROR_CLASS],
         )?;
         crate::board_notifications::stage_task_board_change(&mut pending, &tx, &work_item_id)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(true)
+    }
+
+    /// Real dispatch failures are durable and backed off; admission deferrals spend no attempts.
+    pub fn merge_intent_delta_dispatch_due(&self, intent_id: &str, head: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM merge_intent_review_attempts
+             WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'delta_dispatch_error'
+               AND (attempts >= 3 OR last_attempt > unixepoch() - 60 * attempts))",
+            params![intent_id, head],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn record_merge_intent_delta_dispatch_error(&self, intent_id: &str, head: &str, detail: &str) -> Result<i64> {
+        Ok(self.connect()?.query_row(
+            "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
+             VALUES (?1, ?2, 1, unixepoch(), 'delta_dispatch_error', ?3)
+             ON CONFLICT(intent_id, head_sha) DO UPDATE
+             SET attempts = attempts + 1, last_attempt = unixepoch(), error_class = 'delta_dispatch_error', detail = ?3
+             RETURNING attempts",
+            params![intent_id, head, detail],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Report infrastructure exhaustion without turning it into permission to merge unchecked code.
+    pub fn report_merge_intent_delta_review_failure(&self, intent_id: &str, detail: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(intent) = crate::merge_intent::query_intent(&tx, "id = ?1 AND status = 'active'", [intent_id])? {
+            if intent.detail.as_deref() == Some(detail) {
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE merge_intents SET detail = ?2 WHERE id = ?1",
+                params![intent_id, detail],
+            )?;
+            crate::workitems::upsert_refreshing_work_item_attention_in_tx(
+                &tx,
+                &intent.work_item_id,
+                boss_engine_storage_values::attention_kinds::PR_REVIEW_QUORUM_FAILED_ATTENTION_KIND,
+                "Automatic repair review could not complete",
+                detail,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record the pre-merge review batch id dispatched for an active
@@ -842,7 +839,7 @@ impl WorkDb {
              ON CONFLICT(intent_id, head_sha) DO UPDATE
              SET attempts = CASE
                      WHEN error_class = ?3 AND detail = ?4 THEN attempts
-                     WHEN error_class = ?3 THEN attempts + 1
+                     WHEN error_class IN (?3, 'delta_dispatch_error') THEN attempts + 1
                      ELSE 1
                  END,
                  last_attempt = unixepoch(),
@@ -1081,6 +1078,15 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     else {
         return Ok(false);
     };
+    let intent = crate::merge_intent::query_intent(tx, "id = ?1", [&intent_id])?
+        .expect("active intent selected in this transaction");
+    let findings_head = merge_intent_review_fix_head_accounted_in(tx, &intent, head)?;
+    let repair_head = merge_intent_repaired_head_in(tx, &intent, head)?;
+    // A new repair must first pass the scope/owner-decision comparison.
+    // Completed findings revisions are already scoped by their originating verdict.
+    if !(findings_head || (repair_head && intent.decided_head_sha.as_deref() == Some(head))) {
+        return Ok(false);
+    }
     let has_open_revision: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks
          WHERE parent_task_id = ?1
@@ -1114,14 +1120,70 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     }
     tx.execute(
         "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
-         VALUES (?1, ?2, 1, unixepoch(), ?3, 'Passed automatic delta AI review')
+         VALUES (?1, ?2, 1, unixepoch(), ?3, json_object('cleared_revisions', json((SELECT json_group_array(id) FROM tasks WHERE parent_task_id = ?4 AND kind = 'revision'))))
          ON CONFLICT(intent_id, head_sha) DO UPDATE
-         SET error_class = ?3, detail = 'Passed automatic delta AI review', last_attempt = unixepoch()",
-        params![intent_id, head, DELTA_REVIEW_APPROVED_ERROR_CLASS],
+         SET error_class = ?3, detail = excluded.detail, last_attempt = unixepoch()",
+        params![intent_id, head, DELTA_REVIEW_APPROVED_ERROR_CLASS, work_item_id],
     )?;
     if let Some(parent) = query_task(tx, work_item_id)?.filter(|t| t.deleted_at.is_none() && !t.status.is_terminal()) {
         let _ = crate::merge_intent_decision::try_resubmit_trunk_on_approval(tx, &parent, pr_url)?;
     }
     crate::board_notifications::stage_task_board_change(pending, tx, work_item_id)?;
     Ok(true)
+}
+
+fn merge_intent_review_fix_head_accounted_in(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM tasks t
+                 JOIN work_executions e ON e.work_item_id = t.id
+                 WHERE t.parent_task_id = ?1
+                   AND t.kind = 'revision'
+                   AND t.deleted_at IS NULL
+                   AND t.archived_at IS NULL
+                   AND t.created_via LIKE '{pr_review}%'
+                   AND t.created_via NOT LIKE 'pr_review:scope%'
+                   AND t.created_via NOT LIKE '{post_merge}%'
+                   AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+                   AND e.kind = 'revision_implementation'
+                   AND e.status = 'completed'
+                   AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
+                       AND mi.last_dequeue_at IS NOT NULL
+                       AND (e.finished_at IS NULL OR CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at))
+                   AND NULLIF(TRIM(e.pr_head_after), '') = ?3)",
+            pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+            post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+        ),
+        params![intent.work_item_id, intent.requested_at, head, intent.id],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+fn merge_intent_repaired_head_in(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
+    let mut repaired = false;
+    for table in ["conflict_resolutions", "ci_remediations"] {
+        repaired |= conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} a
+                     WHERE a.work_item_id = ?1 AND a.pr_url = ?2
+                       AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
+                       AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted', 'failed')
+                       AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?6
+                           AND mi.last_dequeue_at IS NOT NULL
+                           AND (a.finished_at IS NULL OR CAST(a.finished_at AS INTEGER) < mi.last_dequeue_at))
+                       AND ((a.status = 'succeeded' AND ?4 = ?5)
+                           OR NULLIF(a.head_sha_after, '') = ?4))"
+            ),
+            params![
+                intent.work_item_id,
+                intent.pr_url,
+                intent.requested_at,
+                head,
+                intent.approved_head_sha,
+                intent.id
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+    }
+    Ok(repaired)
 }

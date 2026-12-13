@@ -44,14 +44,24 @@ pub(super) async fn dispatch_delta_review_for_head(
     head: &str,
     dispatcher: &dyn DeltaReviewDispatcher,
 ) -> anyhow::Result<Assessment> {
-    if !db.hold_merge_intent_for_delta_review(&intent.id, head)? {
+    if !db.merge_intent_delta_dispatch_due(&intent.id, head)? {
+        return Ok(Assessment::Unchanged);
+    }
+    if !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+        && intent.decided_head_sha.as_deref() == Some(head))
+        && !db.hold_merge_intent_for_delta_review(&intent.id, head)?
+    {
         return Ok(Assessment::Unchanged);
     }
     match dispatcher
         .dispatch_delta_review(db, &intent.work_item_id, &intent.pr_url, head)
         .await
     {
-        Ok(ReviewBatchDispatch::Created { batch, .. }) | Ok(ReviewBatchDispatch::ExistingBatch { batch, .. }) => {
+        Ok(ReviewBatchDispatch::ExistingBatch { batch, .. }) => {
+            db.record_merge_intent_delta_review_batch(&intent.id, head, &batch.id)?;
+            return Ok(Assessment::Unchanged);
+        }
+        Ok(ReviewBatchDispatch::Created { batch, .. }) => {
             db.record_merge_intent_delta_review_batch(&intent.id, head, &batch.id)?;
             tracing::info!(
                 work_item_id = %intent.work_item_id,
@@ -62,30 +72,36 @@ pub(super) async fn dispatch_delta_review_for_head(
                 "merge intent: dispatched AI delta review on automatic fix",
             );
         }
-        Ok(ReviewBatchDispatch::AdmissionDeferred) => {
-            tracing::debug!(
-                work_item_id = %intent.work_item_id,
-                intent_id = %intent.id,
-                head_sha = %head,
-                "merge intent: AI delta review admission deferred; will retry on next probe",
-            );
+        Ok(ReviewBatchDispatch::AdmissionDeferred | ReviewBatchDispatch::LegacyExecution(_)) => {
+            return Ok(Assessment::Unchanged);
         }
-        Ok(ReviewBatchDispatch::AlreadyReviewed | ReviewBatchDispatch::LegacyExecution(_)) => {
-            tracing::debug!(
-                work_item_id = %intent.work_item_id,
-                intent_id = %intent.id,
-                head_sha = %head,
-                "merge intent: AI delta review returned non-batch dispatch state",
-            );
+        Ok(ReviewBatchDispatch::AlreadyReviewed) => {
+            let attempts = db.record_merge_intent_delta_dispatch_error(
+                &intent.id,
+                head,
+                "Delta review unexpectedly reported AlreadyReviewed",
+            )?;
+            if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
+                db.report_merge_intent_delta_review_failure(
+                    &intent.id,
+                    "Automatic repair review could not start: head reported already reviewed without a delta batch.",
+                )?;
+            }
+            return Ok(Assessment::Progress);
         }
         Err(err) => {
+            let attempts = db.record_merge_intent_delta_dispatch_error(&intent.id, head, &err.to_string())?;
+            if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
+                db.report_merge_intent_delta_review_failure(
+                    &intent.id,
+                    &format!("Automatic repair review could not start after {attempts} attempts: {err}"),
+                )?;
+            }
             tracing::warn!(
                 work_item_id = %intent.work_item_id,
-                pr_url = %intent.pr_url,
                 intent_id = %intent.id,
                 head_sha = %head,
-                ?err,
-                "merge intent: failed to dispatch AI delta review; will retry on next probe",
+                "merge intent: AI delta review dispatch failed",
             );
         }
     }
@@ -146,12 +162,14 @@ async fn assess_comparison(
                 .recorded_owner_decisions_for_work_item(&intent.work_item_id)
                 .unwrap_or_default();
             let ctx = RepairReviewContext { owner_decisions };
-            (
+            let result = if delta_review.is_some() {
                 review
                     .assess_for_merge_intent(&intent.pr_url, approved, head, &ctx)
-                    .await,
-                None,
-            )
+                    .await
+            } else {
+                review.assess(&intent.pr_url, approved, head).await
+            };
+            (result, None)
         }
         ReviewKind::ReviewFix => {
             let revision_count = db.merge_intent_revision_generation(&intent.work_item_id)?;
@@ -186,6 +204,13 @@ async fn assess_comparison(
         Ok(Decision::NeedsOwnerJudgement(escalation)) => {
             match kind {
                 ReviewKind::Repair => {
+                    if delta_review.is_none() {
+                        let fallback = escalation
+                            .review
+                            .unwrap_or_else(|| boss_protocol::MergeRepairReview::fallback(escalation.detail));
+                        db.hold_merge_intent_after_structured_review(&intent.id, head, &fallback)?;
+                        return Ok(Assessment::Progress);
+                    }
                     let _ = db.hold_merge_intent_for_owner_judgement(
                         &intent.id,
                         head,

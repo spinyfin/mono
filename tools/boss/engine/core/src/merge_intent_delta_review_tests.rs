@@ -104,10 +104,11 @@ impl RepairReview for FixedDecisionReview {
 
 /// Stub delta review dispatcher that mirrors [`LiveDeltaReviewDispatcher`]:
 /// creates a real pre-merge batch in `WorkDb` with `single_reviewer_light = false`
-/// (normal reviewer pair) using `request_pre_merge_review_batch_for_pool`.
+/// (normal reviewer pair) using `request_delta_review_batch_for_pool`.
 struct StubDeltaReviewDispatcher {
     base_sha: String,
     dispatched_heads: Mutex<Vec<String>>,
+    pool_size: usize,
 }
 
 impl StubDeltaReviewDispatcher {
@@ -115,6 +116,7 @@ impl StubDeltaReviewDispatcher {
         Self {
             base_sha: base_sha.to_owned(),
             dispatched_heads: Mutex::new(Vec::new()),
+            pool_size: 16,
         }
     }
 
@@ -143,7 +145,7 @@ impl DeltaReviewDispatcher for StubDeltaReviewDispatcher {
         });
         let mut input = boss_engine_completion::review_batch_input_from_metadata(db, work_item_id, pr_url, metadata)?;
         input.single_reviewer_light = false;
-        db.request_pre_merge_review_batch_for_pool(input, 16)
+        db.request_delta_review_batch_for_pool(input, self.pool_size)
     }
 }
 
@@ -244,6 +246,29 @@ impl DeltaReviewScene {
         };
         scene.probe_with_prior_review(head_repaired, "success");
         scene
+    }
+
+    fn complete_further_ci_repair(&self, before: &str, after: &str) {
+        let repair = self
+            .db
+            .insert_ci_remediation(
+                CiRemediationInsertInput::builder()
+                    .product_id(&self.candidate.product_id)
+                    .work_item_id(&self.candidate.work_item_id)
+                    .pr_url(PR)
+                    .pr_number(4652)
+                    .head_branch("fix")
+                    .head_sha_at_trigger(before)
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks("[\"test\"]")
+                    .failure_kind("ci_failure")
+                    .before_commit_sha(before)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        self.db.mark_ci_remediation_succeeded(&repair.id, Some(after)).unwrap();
     }
 
     fn observe(&self, head_sha: &str, ci_state: &str) {
@@ -478,7 +503,13 @@ fn apply_batch_verdict(
         )
         .unwrap();
     }
-    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(target_sha);
+    let observed_head = db.get_pr_status_snapshot(root_id).unwrap().unwrap().head_sha.unwrap();
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(&observed_head);
+    let freshness = if observed_head == target_sha {
+        crate::work::PreMergeTargetFreshness::Current
+    } else {
+        crate::work::PreMergeTargetFreshness::SupersededBy(observed_head)
+    };
     let inputs = db.review_verdict_comparison(&proposal.id).unwrap();
     let head_observation_generation = db.pr_head_observation_generation(root_id).unwrap();
     let applied = db
@@ -488,7 +519,7 @@ fn apply_batch_verdict(
             ReviewVerdictObservation {
                 inputs,
                 head_observation_generation,
-                freshness: Some(crate::work::PreMergeTargetFreshness::Current),
+                freshness: Some(freshness),
                 deletions: Some(vec![]),
                 severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
             },
@@ -542,6 +573,10 @@ async fn flagged_automatic_fix_dispatches_normal_pair_delta_review_and_merges_wh
             .unwrap()
             .expect("delta review batch must exist");
     assert!(!batch.single_reviewer, "must dispatch the normal reviewer pair");
+    assert!(
+        !batch.explicit,
+        "background delta review must not become an explicit user launch"
+    );
     let members = f.db.review_batch_members(&batch.id).unwrap();
     let leaf_count = members
         .iter()
@@ -628,19 +663,40 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     f.observe(REVISED, "success");
 
     // 4. Clean review on REVISED re-approves REVISED.
-    let _ = dispatcher.dispatch_delta_review(&f.db, id, PR, REVISED).await.unwrap();
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(dispatcher.dispatched(), vec![FIXED.to_owned(), REVISED.to_owned()]);
     let second_rev = apply_batch_verdict(&f.db, id, PR, REVISED, false);
     assert!(second_rev.is_none());
     let reapproved = f.standing().expect("merge request must remain standing");
     assert_eq!(reapproved.approved_head_sha.as_deref(), Some(REVISED));
     assert_eq!(reapproved.reason, None);
 
-    // 5. Next clean probe with passing CI merges REVISED automatically!
-    f.observe(REVISED, "success");
+    // A later repair is compared as a repair, not against the cleared findings.
+    assert_eq!(
+        f.db.merge_intent_remediation(&reapproved).unwrap().review_fix_revisions,
+        0
+    );
+    let later = "dddd4444dddd4444dddd4444dddd4444dddd4444";
+    f.complete_further_ci_repair(REVISED, later);
+    f.probe_with_prior_review(later, "success");
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
         .unwrap();
-    assert_eq!(f.github.merges(), vec![REVISED.to_owned()]);
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert_eq!(dispatcher.dispatched().last().map(String::as_str), Some(later));
+    apply_batch_verdict(&f.db, id, PR, later, false);
+
+    // 5. Next clean probe with passing CI merges the latest reviewed repair automatically!
+    f.observe(later, "success");
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(f.github.merges(), vec![later.to_owned()]);
     assert!(f.open_decision_chores().is_empty());
 }
 
@@ -821,4 +877,338 @@ async fn core_sweep_host_honors_live_merge_intent_delta_ai_review_flag() {
         .await;
     assert!(dispatcher_off.dispatched().is_empty());
     assert_eq!(f_off.open_decision_chores().len(), 1);
+}
+
+#[tokio::test]
+async fn clean_unrelated_push_cannot_approve_or_submit_held_request() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let options = SettleOptions {
+        keep_minor_review_fix: false,
+        delta_ai_review: true,
+    };
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    f.observe(REVISED, "success");
+    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
+    // An ordinary clean review of an unrelated push must not inherit the held authorization.
+    dispatcher
+        .dispatch_delta_review(&f.db, &f.candidate.work_item_id, PR, REVISED)
+        .await
+        .unwrap();
+    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, REVISED, false);
+    let held = f.standing().unwrap();
+    assert_eq!(held.approved_head_sha.as_deref(), Some(APPROVED));
+    assert_eq!(held.decided_head_sha.as_deref(), Some(FIXED));
+    assert!(!f.db.approve_merge_intent_after_delta_review(&held.id, REVISED).unwrap());
+    assert!(
+        f.db.get_active_github_merge_intent(&f.candidate.work_item_id, PR)
+            .unwrap()
+            .is_none()
+    );
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert!(f.github.merges().is_empty());
+    assert!(f.standing().is_none());
+}
+
+#[tokio::test]
+async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let options = SettleOptions {
+        keep_minor_review_fix: false,
+        delta_ai_review: true,
+    };
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    f.complete_further_ci_repair(FIXED, REVISED);
+    f.observe(REVISED, "success");
+    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
+    dispatcher
+        .dispatch_delta_review(&f.db, &f.candidate.work_item_id, PR, REVISED)
+        .await
+        .unwrap();
+    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, REVISED, false);
+    assert_eq!(f.standing().unwrap().approved_head_sha.as_deref(), Some(APPROVED));
+    let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        summary: "Repair changed src/unrelated.rs".into(),
+        reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
+        detail: "src/unrelated.rs is outside the approved scope.".into(),
+        review: None,
+    }));
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &judgement, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(judgement.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.open_decision_chores().len(), 1);
+    assert!(f.github.merges().is_empty());
+}
+
+struct UnavailableDispatcher {
+    calls: AtomicUsize,
+    defer: bool,
+}
+
+#[async_trait::async_trait]
+impl DeltaReviewDispatcher for UnavailableDispatcher {
+    async fn dispatch_delta_review(
+        &self,
+        _: &WorkDb,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<ReviewBatchDispatch> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.defer {
+            Ok(ReviewBatchDispatch::AdmissionDeferred)
+        } else {
+            anyhow::bail!("PR metadata unavailable")
+        }
+    }
+}
+
+#[tokio::test]
+async fn dispatch_errors_back_off_and_exhaust_without_owner_merge_question() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
+    let dispatcher = UnavailableDispatcher {
+        calls: AtomicUsize::new(0),
+        defer: false,
+    };
+    let options = SettleOptions {
+        keep_minor_review_fix: false,
+        delta_ai_review: true,
+    };
+    for attempt in 1..=3 {
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            .await
+            .unwrap();
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), attempt);
+        assert!(
+            settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        f.db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
+                [],
+            )
+            .unwrap();
+    }
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 3);
+    assert!(
+        f.standing()
+            .unwrap()
+            .detail
+            .unwrap()
+            .contains("PR metadata unavailable")
+    );
+    assert!(f.open_decision_chores().is_empty());
+    assert!(f.github.merges().is_empty());
+}
+
+#[tokio::test]
+async fn admission_deferral_does_not_report_progress_or_spend_attempts() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let intent = f.standing().unwrap();
+    f.db.hold_merge_intent_for_delta_review(&intent.id, FIXED).unwrap();
+    let dispatcher = UnavailableDispatcher {
+        calls: AtomicUsize::new(0),
+        defer: true,
+    };
+    assert_eq!(
+        continuation::dispatch_delta_review_for_head(&f.db, &f.standing().unwrap(), FIXED, &dispatcher)
+            .await
+            .unwrap(),
+        continuation::Assessment::Unchanged
+    );
+    let attempts: i64 =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT attempts FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
+                rusqlite::params![intent.id, FIXED],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(attempts, 0);
+    assert!(f.open_decision_chores().is_empty());
+}
+
+#[tokio::test]
+async fn failed_batches_exhaust_as_operational_failure() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let options = SettleOptions {
+        keep_minor_review_fix: false,
+        delta_ai_review: true,
+    };
+    for _ in 0..3 {
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            .await
+            .unwrap();
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'failed' WHERE kind = 'pr_review'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
+            .unwrap();
+    }
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(dispatcher.dispatched().len(), 3);
+    assert!(f.standing().unwrap().detail.unwrap().contains("failed after 3 batches"));
+    assert!(f.open_decision_chores().is_empty());
+    assert!(f.github.merges().is_empty());
+}
+
+#[tokio::test]
+async fn same_head_findings_wait_for_remediation_without_merge_question() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let options = SettleOptions {
+        keep_minor_review_fix: false,
+        delta_ai_review: true,
+    };
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    let revision = apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, true).unwrap();
+    // A completed revision which published no new head leaves the findings unresolved.
+    let conn = f.db.connect().unwrap();
+    conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision])
+        .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', pr_head_after = ?2 WHERE work_item_id = ?1",
+        rusqlite::params![revision, FIXED],
+    )
+    .unwrap();
+    drop(conn);
+    f.observe(FIXED, "success");
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert!(f.open_decision_chores().is_empty());
+    assert!(f.github.merges().is_empty());
+}
+
+#[tokio::test]
+async fn owner_judgement_uses_legacy_hold_when_delta_flag_is_off() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        summary: "Repair changed an unrelated file".into(),
+        reason: "The unrelated file needs an owner decision.".into(),
+        detail: "Changed src/unrelated.rs".into(),
+        review: None,
+    }));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &review,
+        Some(&dispatcher),
+        SettleOptions {
+            keep_minor_review_fix: false,
+            delta_ai_review: false,
+        },
+    )
+    .await
+    .unwrap();
+    let held = f.standing().unwrap();
+    assert!(
+        f.db.is_merge_intent_recoverable_diff_check_hold(&held, Some(FIXED))
+            .unwrap()
+    );
+    assert_eq!(f.open_decision_chores().len(), 1);
+    assert!(dispatcher.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn background_delta_admission_defers_for_capacity_and_live_work() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let mut dispatcher = StubDeltaReviewDispatcher::new("base111");
+    // The pool has a minimum capacity of one reviewer pair; fill that reservation first.
+    dispatcher.pool_size = 0;
+    assert!(matches!(
+        dispatcher
+            .dispatch_delta_review(&f.db, &f.candidate.work_item_id, PR, FIXED)
+            .await
+            .unwrap(),
+        ReviewBatchDispatch::Created { .. }
+    ));
+    let waiting =
+        f.db.create_chore(
+            CreateChoreInput::builder()
+                .product_id(&f.candidate.product_id)
+                .name("Waiting PR")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    f.db.update_work_item(
+        &waiting.id,
+        WorkItemPatch {
+            pr_url: Some(PR.into()),
+            status: Some("in_review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        dispatcher
+            .dispatch_delta_review(&f.db, &waiting.id, PR, FIXED)
+            .await
+            .unwrap(),
+        ReviewBatchDispatch::AdmissionDeferred
+    ));
+    assert!(
+        f.db.review_batch_for_target(&waiting.id, ReviewBatchPhase::PreMerge, FIXED)
+            .unwrap()
+            .is_none()
+    );
+
+    let g = DeltaReviewScene::new(APPROVED, FIXED);
+    dispatcher.pool_size = 16;
+    g.db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&g.candidate.work_item_id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Ready)
+            .build(),
+    )
+    .unwrap();
+    assert!(matches!(
+        dispatcher
+            .dispatch_delta_review(&g.db, &g.candidate.work_item_id, PR, FIXED)
+            .await
+            .unwrap(),
+        ReviewBatchDispatch::AdmissionDeferred
+    ));
+    assert!(
+        g.db.review_batch_for_target(&g.candidate.work_item_id, ReviewBatchPhase::PreMerge, FIXED)
+            .unwrap()
+            .is_none()
+    );
 }

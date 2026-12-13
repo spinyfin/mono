@@ -1841,7 +1841,14 @@ impl WorkDb {
                AND created_via LIKE '{CREATED_VIA_PR_REVIEW_PREFIX}%'
                AND created_via NOT LIKE 'pr_review:scope%'
                AND created_via NOT LIKE '{post_merge}%'
-               AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
+               AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+               AND id NOT IN (
+                   SELECT cleared.value
+                   FROM merge_intent_review_attempts a JOIN merge_intents mi ON mi.id = a.intent_id,
+                        json_each(CASE WHEN json_valid(a.detail) THEN a.detail ELSE '{{}}' END, '$.cleared_revisions') cleared
+                   WHERE mi.work_item_id = ?1 AND mi.status = 'active'
+                     AND a.head_sha = mi.approved_head_sha AND a.error_class = 'delta_review_approved'
+               )",
             post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
         ))?;
         let (fix_owed, fix_owed_age_secs) = fix_owed_on(&conn, intent)?;
