@@ -804,6 +804,28 @@ fn apply_effort_escalation(
 ) -> Result<ApplyDecision> {
     let payload: EffortEscalationProposalPayload =
         serde_json::from_str(payload_json).context("effort_escalation proposal payload_json did not deserialize")?;
+
+    let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
+    let task = query_task(tx, &execution.work_item_id)?;
+    let is_generic_successor_kind =
+        crate::effort_escalation_release::mints_generic_effort_escalation_successor(&execution.kind);
+    let current_level = if is_generic_successor_kind {
+        execution.effort_level.or_else(|| {
+            task.as_ref()
+                .map(|t| t.effort_level.unwrap_or(boss_protocol::EffortLevel::Small))
+        })
+    } else {
+        execution.effort_level
+    };
+    if let Some(current_level) = current_level
+        && payload.requested_level <= current_level
+    {
+        return Ok(ApplyDecision::Rejected(format!(
+            "cannot escalate effort to `{requested}`: this execution is already running at `{current_level}`; continue the work",
+            requested = payload.requested_level,
+        )));
+    }
+
     if !auto_apply_effort_escalation_enabled {
         return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
             tx,
@@ -815,13 +837,12 @@ fn apply_effort_escalation(
         )?));
     }
 
-    let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
     // Only implementation-style kinds read `tasks.effort_level` on their next
     // dispatch. Reviewers, guides, conflict-resolution and CI-remediation runs
     // are retried at their own persisted level, so rewriting the parent task's
     // effort (and cancelling the run) would have no effect for them. Route
     // those to the coordinator-visible attention path instead.
-    if !crate::effort_escalation_release::mints_generic_effort_escalation_successor(&execution.kind) {
+    if !is_generic_successor_kind {
         return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
             tx,
             execution_id,
@@ -831,7 +852,7 @@ fn apply_effort_escalation(
             background_coordinator_enabled,
         )?));
     }
-    let Some(task) = query_task(tx, &execution.work_item_id)? else {
+    let Some(task) = task else {
         // Product/project design, automation triage, and similar non-task
         // work items have no `tasks.effort_level` to update. File the same
         // coordinator-visible attention the flag-off path files rather than

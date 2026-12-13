@@ -61,7 +61,7 @@ pub enum BranchNaming {
 /// heuristic never emits it; humans set it via `--effort max` when
 /// they want Claude's maximum reasoning depth regardless of what
 /// the scope markers suggest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EffortLevel {
     Trivial,
