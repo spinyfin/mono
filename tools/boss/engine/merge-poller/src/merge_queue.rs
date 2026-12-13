@@ -182,19 +182,27 @@ fn parse_dequeue_output(
         }
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() && is_rate_limit_error(&stderr) {
+    let parsed_body = serde_json::from_slice::<serde_json::Value>(&output.stdout);
+    if let Ok(ref body) = parsed_body {
+        record_rate_limit(body);
+    }
+    if (!output.status.success() && is_rate_limit_error(&stderr))
+        || parsed_body
+            .as_ref()
+            .ok()
+            .is_some_and(crate::probe::body_has_rate_limit_error)
+    {
         tracing::warn!(stderr = %stderr.trim(), "merge poller: dequeue-events rate limited; stopping batch walk");
         record_rate_limit_remaining(0, "dequeue_rate_limit_rejection");
         return Err(());
     }
-    let body: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+    let body: serde_json::Value = match parsed_body {
         Ok(body) => body,
         Err(err) => {
             tracing::warn!(?err, stderr = %stderr.trim(), "merge poller: invalid dequeue-events response; retrying next pass");
             return Ok(out);
         }
     };
-    record_rate_limit(&body);
     let scope = crate::probe::batch_error_scope(&body, alias_map);
     if scope == crate::probe::BatchErrorScope::Whole
         || (!output.status.success() && scope == crate::probe::BatchErrorScope::Clean)
@@ -304,6 +312,34 @@ pub(crate) fn parse_dequeue_event_nodes(nodes: &[serde_json::Value]) -> Vec<Merg
 pub(crate) struct QueueExitContext<'a> {
     pub(crate) completion_handler: Option<&'a dyn CompletionRequests>,
     pub(crate) host: Option<&'a dyn SweepHost>,
+    pub(crate) probe_results: Option<&'a HashMap<String, std::result::Result<PrLifecycleProbe, String>>>,
+    pub(crate) merge_in_flight: Option<&'a std::collections::HashSet<String>>,
+}
+
+/// Whether a candidate warrants a GitHub merge-queue timeline query given its
+/// current lifecycle probe and active merge state.
+pub(crate) fn candidate_needs_dequeue_probe(
+    candidate: &PendingMergeCheck,
+    probe_results: Option<&HashMap<String, std::result::Result<PrLifecycleProbe, String>>>,
+    merge_in_flight: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    let Some(results) = probe_results else {
+        return true;
+    };
+    let Some(result) = results.get(&candidate.pr_url) else {
+        return true;
+    };
+    let Ok(probe) = result else {
+        return false;
+    };
+    if !matches!(probe.state, PrLifecycleState::Open(_)) {
+        return false;
+    }
+    let merging = merge_in_flight.is_none_or(|ids| ids.contains(&candidate.work_item_id)) || probe.in_merge_queue;
+    if probe.github_merge_queue_available == Some(false) && !merging {
+        return false;
+    }
+    true
 }
 
 /// Compatibility entry point for callers that only need the queue-side
@@ -337,7 +373,7 @@ pub(crate) async fn run_merge_queue_rebounce_pass_with_context(
     parked_ids: Option<&std::collections::HashSet<String>>,
     queue_context: QueueExitContext<'_>,
     outcome: &mut SweepOutcome,
-) {
+) -> std::collections::HashSet<String> {
     let mut rebounce_seen = std::collections::HashSet::new();
     let rebounce_candidates: Vec<&PendingMergeCheck> = in_review
         .iter()
@@ -350,9 +386,13 @@ pub(crate) async fn run_merge_queue_rebounce_pass_with_context(
             None => work_db.is_parked_or_assume_not(&candidate.work_item_id, "merge_queue rebounce"),
         })
         .filter(|candidate| !is_trunk_queue_product(work_db, &candidate.product_id))
+        .filter(|candidate| {
+            candidate_needs_dequeue_probe(candidate, queue_context.probe_results, queue_context.merge_in_flight)
+        })
         .collect();
     let rebounce_urls: Vec<String> = rebounce_candidates.iter().map(|c| c.pr_url.clone()).collect();
     let observations = fetch_merge_queue_dequeue_observations_batch(&rebounce_urls).await;
+    let observed_urls: std::collections::HashSet<String> = observations.keys().cloned().collect();
     // The CI-rebounce path only needs timeline events; keep its map shape.
     let dequeue_events: HashMap<String, Vec<MergeQueueDequeueEvent>> = observations
         .iter()
@@ -407,6 +447,7 @@ pub(crate) async fn run_merge_queue_rebounce_pass_with_context(
         )
         .await;
     }
+    observed_urls
 }
 
 /// A queue exit resolves as merged when the lifecycle evidence fetched with

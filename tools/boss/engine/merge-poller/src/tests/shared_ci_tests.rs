@@ -526,3 +526,823 @@ async fn interest_wait_stretches_under_low_hourly_quota() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn stranded_blocked_terminal_prs_retire_to_done_instead_of_polling_forever() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "Stranded terminal", Some("git@github.com:foo/bar.git"));
+    let merged_url = "https://github.com/foo/bar/pull/901";
+    let closed_url = "https://github.com/foo/bar/pull/902";
+    let merged_chore = chore_in_review_for_product(&db, &product.id, "Merged stranded", merged_url);
+    let closed_chore = chore_in_review_for_product(&db, &product.id, "Closed stranded", closed_url);
+
+    // Put both rows into the `stranded_blocked` shape (`status = 'blocked'`,
+    // `blocked_reason IS NULL`, remediation ownership row in `conflict_resolutions`).
+    for (idx, (id, url, pr_num)) in [
+        (&merged_chore, merged_url, 901_i64),
+        (&closed_chore, closed_url, 902_i64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.update_work_item(
+            id,
+            crate::work::WorkItemPatch {
+                status: Some("blocked".into()),
+                blocked_reason: Some(String::new()),
+                ..crate::work::WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute(
+            "INSERT INTO conflict_resolutions
+                 (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, status,
+                  revision_task_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'feature', 'main', 'pending', ?3, '0')",
+            rusqlite::params![format!("cr-term-{idx}"), &product.id, id, url, pr_num],
+        )
+        .unwrap();
+    }
+    assert_eq!(db.list_chores_stranded_blocked_remediation().unwrap().len(), 2);
+
+    let probe = StubProbe::new();
+    probe.set_with_base_head(merged_url, PrLifecycleState::Merged, "base-1", "head-1");
+    probe.set(closed_url, PrLifecycleState::ClosedUnmerged);
+    let publisher = RecordingPublisher::default();
+    let state = PassState::default();
+
+    let (outcome, _) = run_one_pass_tracked(
+        &db,
+        probe.as_ref(),
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        Duration::MAX,
+    )
+    .await;
+    assert_eq!(outcome.merged, 1);
+    assert_eq!(outcome.closed_unmerged, 1);
+    for id in [&merged_chore, &closed_chore] {
+        match db.get_work_item(id).unwrap() {
+            WorkItem::Chore(task) => assert_eq!(task.status, TaskStatus::Done),
+            other => panic!("expected chore, got {other:?}"),
+        }
+    }
+
+    // Second pass must ask about 0 PRs because both stranded rows retired!
+    let calls_before = probe.call_count(merged_url) + probe.call_count(closed_url);
+    run_one_pass_tracked(
+        &db,
+        probe.as_ref(),
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        Duration::MAX,
+    )
+    .await;
+    assert_eq!(
+        probe.call_count(merged_url) + probe.call_count(closed_url),
+        calls_before,
+        "retired stranded-blocked rows must not be polled again"
+    );
+}
+
+#[test]
+fn subscribed_ci_only_in_flight_prs_do_not_hold_duplicate_40s_adaptive_slots() {
+    let service = CiObservations::default();
+    let ci_sub_url = "https://github.com/foo/bar/pull/201";
+    let unsub_ci_url = "https://github.com/foo/bar/pull/202";
+    let conflict_sub_url = "https://github.com/foo/bar/pull/203";
+    let merging_sub_url = "https://github.com/foo/bar/pull/204";
+
+    let _sub1 = service.subscribe(ci_sub_url);
+    let _sub2 = service.subscribe(conflict_sub_url);
+    let _sub3 = service.subscribe(merging_sub_url);
+    let probe = CiObservationProbe::new(StubProbe::new(), service);
+
+    let in_flight_clean = |url: &str| {
+        PrLifecycleProbe::builder()
+            .url(url)
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                mergeability: OpenPrMergeability::Clean,
+                ci: OpenPrCiStatus::InFlight,
+            }))
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build()
+    };
+    let in_flight_conflict = PrLifecycleProbe::builder()
+        .url(conflict_sub_url)
+        .state(PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Conflict,
+            ci: OpenPrCiStatus::InFlight,
+        }))
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .build();
+
+    let results = HashMap::from([
+        (ci_sub_url.to_owned(), Ok(in_flight_clean(ci_sub_url))),
+        (unsub_ci_url.to_owned(), Ok(in_flight_clean(unsub_ci_url))),
+        (conflict_sub_url.to_owned(), Ok(in_flight_conflict)),
+        (merging_sub_url.to_owned(), Ok(in_flight_clean(merging_sub_url))),
+    ]);
+    let urls = vec![
+        ci_sub_url.to_owned(),
+        unsub_ci_url.to_owned(),
+        conflict_sub_url.to_owned(),
+        merging_sub_url.to_owned(),
+    ];
+    let merging_urls = std::collections::HashSet::from([merging_sub_url.to_owned()]);
+
+    let observations = crate::pass::poll_observations_with_ci(&urls, &results, &probe, Some(&merging_urls));
+    let mut schedule = crate::schedule::PrPollSchedule::default();
+    let now = Instant::now();
+    schedule.apply_sweep_observations(&observations, now, Duration::from_secs(60));
+
+    // Only `ci_sub_url` is dropped from `PrPollSchedule` (it is already driven by
+    // `CiObservations`'s 30s -> 240s exponential schedule); unsubscribed CI,
+    // conflicted, and actively-merging PRs all keep their 40s Hot slots!
+    assert_eq!(schedule.tracked(), 3);
+    let due = schedule.drain_due_within(now + Duration::from_secs(45), Duration::ZERO);
+    assert!(!due.contains(&ci_sub_url.to_owned()));
+    assert!(due.contains(&unsub_ci_url.to_owned()));
+    assert!(due.contains(&conflict_sub_url.to_owned()));
+    assert!(due.contains(&merging_sub_url.to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn representative_85_pr_hour_benchmark_before_vs_after() {
+    use std::os::unix::process::ExitStatusExt;
+
+    #[derive(Default, Clone, Debug)]
+    struct BucketStats {
+        calls: u64,
+        units: u64,
+        hidden_cli_units: u64,
+        errors: u64,
+    }
+
+    // Representative production workload: 85 tracked PRs across 1 hour (3,600s):
+    // - Active product (`spinyfin/mono`, GitHub merge queue enabled): 59 PRs + 1 locked repo PR = 60 active PRs:
+    //   - PRs 1..=41 (41 PRs): open, clean, green CI (`Cold`)
+    //   - PRs 42..=47 (6 PRs): open, `InFlight` CI with active `CiObservations` worker subscriptions
+    //     (PR 42 finishes CI at t = 195s to measure CI-completion detection latency)
+    //   - PRs 48..=53 (6 PRs): open, `InFlight` CI without worker subscription (`Hot`)
+    //   - PRs 54..=56 (3 PRs): open, in GitHub merge queue with active merge intent (`Hot`;
+    //     PR 54 merges at t = 135s to measure merge-completion detection latency)
+    //   - PR 57 (1 PR): force-deleted PR on `spinyfin/mono` (`NOT_FOUND` on `pullRequest`)
+    //   - PR 58 (1 PR): `stranded_blocked` row whose PR already merged on GitHub
+    //   - PR 59 (1 PR): `human_driven` row whose PR closed unmerged on GitHub (non-retiring)
+    //   - PR 60 (1 PR): PR in `locked-org/secret` returning SAML `FORBIDDEN`
+    // - Other/parked product (`spinyfin/archive`): 25 open PRs (PRs 61..=85, `Shallow` tier)
+    let (_dir, db) = open_db();
+    let mono = create_test_product_with_repo(&db, "Mono", Some("git@github.com:spinyfin/mono.git"));
+    let locked = create_test_product_with_repo(&db, "Locked", Some("git@github.com:locked-org/secret.git"));
+    let archive = create_test_product_with_repo(&db, "Archive", Some("git@github.com:spinyfin/archive.git"));
+
+    let url_for = |n: u64| -> String {
+        if n == 60 {
+            "https://github.com/locked-org/secret/pull/60".to_owned()
+        } else if n <= 59 {
+            format!("https://github.com/spinyfin/mono/pull/{n}")
+        } else {
+            format!("https://github.com/spinyfin/archive/pull/{n}")
+        }
+    };
+
+    let mut pr54_chore = String::new();
+    for n in 1..=85_u64 {
+        let prod_id = if n == 60 {
+            &locked.id
+        } else if n <= 59 {
+            &mono.id
+        } else {
+            &archive.id
+        };
+        let chore_id = chore_in_review_for_product(&db, prod_id, &format!("Card {n}"), &url_for(n));
+        if (54..=56).contains(&n) {
+            db.record_merge_intent(&chore_id, &url_for(n), Some(&format!("head-{n}")))
+                .unwrap();
+            if n == 54 {
+                pr54_chore = chore_id.clone();
+            }
+        } else if n == 58 {
+            db.update_work_item(
+                &chore_id,
+                crate::work::WorkItemPatch {
+                    status: Some("blocked".into()),
+                    blocked_reason: Some(String::new()),
+                    ..crate::work::WorkItemPatch::default()
+                },
+            )
+            .unwrap();
+            let conn = db.connect().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            conn.execute(
+                "INSERT INTO conflict_resolutions
+                     (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, status,
+                      revision_task_id, created_at)
+                 VALUES ('cr-bench-58', ?1, ?2, ?3, 58, 'branch-58', 'main', 'pending', ?2, '0')",
+                rusqlite::params![&mono.id, &chore_id, &url_for(n)],
+            )
+            .unwrap();
+        } else if n == 59 {
+            db.connect()
+                .unwrap()
+                .execute("UPDATE tasks SET human_driven = 1 WHERE id = ?1", [&chore_id])
+                .unwrap();
+        }
+    }
+
+    let start = tokio::time::Instant::now();
+    let pr42_green_at = start + Duration::from_secs(195);
+    let pr54_merged_at = start + Duration::from_secs(135);
+
+    let after_stats: Arc<std::sync::Mutex<HashMap<(&'static str, &'static str), BucketStats>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let record_call = {
+        let after_stats = after_stats.clone();
+        move |subsystem: &'static str, api: &'static str, units: u64, is_err: bool| {
+            let mut guard = after_stats.lock().unwrap();
+            let entry = guard.entry((subsystem, api)).or_default();
+            entry.calls += 1;
+            entry.units += units;
+            if is_err {
+                entry.errors += 1;
+            }
+        }
+    };
+
+    // Parse aliased GraphQL queries (`repo0: repository(owner: "...", name: "...") { pr0: pullRequest(number: N) ... }`)
+    // and return realistic GitHub GraphQL responses with accurate `rateLimit.cost`.
+    type AliasedRepoQuery = (String, String, String, Vec<(String, u64)>);
+
+    fn extract_aliased_repos_and_prs(query: &str) -> Vec<AliasedRepoQuery> {
+        let mut out = Vec::new();
+        let mut rest = query;
+        while let Some(repo_pos) = rest.find(": repository(owner: \"") {
+            let prefix = &rest[..repo_pos];
+            let repo_alias = prefix.split_whitespace().last().unwrap_or("repo0").to_owned();
+            let after_owner = &rest[repo_pos + ": repository(owner: \"".len()..];
+            let owner_end = after_owner.find('"').unwrap();
+            let owner = after_owner[..owner_end].to_owned();
+            let after_name_key = &after_owner[owner_end + "\", name: \"".len()..];
+            let name_end = after_name_key.find('"').unwrap();
+            let repo = after_name_key[..name_end].to_owned();
+            let block_start = after_name_key.find('{').unwrap();
+            let mut depth = 0usize;
+            let mut block_end = block_start;
+            for (i, ch) in after_name_key[block_start..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            block_end = block_start + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let block = &after_name_key[block_start + 1..block_end];
+            let mut prs = Vec::new();
+            let mut b_rest = block;
+            while let Some(pr_pos) = b_rest.find(": pullRequest(number: ") {
+                let pr_prefix = &b_rest[..pr_pos];
+                let pr_alias = pr_prefix.split_whitespace().last().unwrap_or("pr0").to_owned();
+                let after_num = &b_rest[pr_pos + ": pullRequest(number: ".len()..];
+                let num_end = after_num.find(')').unwrap();
+                let number: u64 = after_num[..num_end].trim().parse().unwrap();
+                prs.push((pr_alias, number));
+                b_rest = &after_num[num_end + 1..];
+            }
+            out.push((repo_alias, owner, repo, prs));
+            rest = &after_name_key[block_end + 1..];
+        }
+        out
+    }
+
+    let runner_record = record_call.clone();
+    let probe_runner: crate::probe::TestProbeRunner = Arc::new(move |args| {
+        let caller = boss_gh_telemetry::current_caller();
+        let now = tokio::time::Instant::now();
+        let record = runner_record.clone();
+        Box::pin(async move {
+            if args.first().map(String::as_str) == Some("pr") {
+                record(caller, "cli", 0, false);
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"unexpected CLI fallback".to_vec(),
+                });
+            }
+            let query_arg = args.iter().find_map(|a| a.strip_prefix("query=")).unwrap_or("");
+            if query_arg.contains("mergeQueue(branch:") {
+                let is_locked = args.iter().any(|a| a == "owner=locked-org");
+                let cost = 1_u64;
+                record(caller, "graphql", cost, is_locked);
+                let body = if is_locked {
+                    serde_json::json!({
+                        "data": {
+                            "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4800, "used": 200, "resetAt": "2026-12-13T22:00:00Z" },
+                            "repository": null
+                        },
+                        "errors": [{ "type": "FORBIDDEN", "path": ["repository"], "message": "Resource protected by organization SAML enforcement." }]
+                    })
+                } else {
+                    serde_json::json!({
+                        "data": {
+                            "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4800, "used": 200, "resetAt": "2026-12-13T22:00:00Z" },
+                            "repository": { "mergeQueue": { "id": "MQ_mono" } }
+                        }
+                    })
+                };
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(if is_locked { 1 << 8 } else { 0 }),
+                    stdout: body.to_string().into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+
+            let is_full = query_arg.contains("statusCheckRollup");
+            assert!(
+                !query_arg.contains("__typename isRequired"),
+                "union selection regression in benchmark query"
+            );
+            let grouped = extract_aliased_repos_and_prs(query_arg);
+            let total_prs: usize = grouped.iter().map(|(_, _, _, prs)| prs.len()).sum();
+            let cost = if is_full {
+                ((4 * total_prs) / 100).max(1) as u64
+            } else {
+                1_u64
+            };
+            let mut data = serde_json::Map::new();
+            data.insert(
+                "rateLimit".to_owned(),
+                serde_json::json!({ "cost": cost, "limit": 5000, "remaining": 4800, "used": 200, "resetAt": "2026-12-13T22:00:00Z" }),
+            );
+            let mut errors = Vec::new();
+            for (repo_alias, owner, _repo, prs) in grouped {
+                if owner == "locked-org" {
+                    data.insert(repo_alias.clone(), serde_json::Value::Null);
+                    errors.push(serde_json::json!({
+                        "type": "FORBIDDEN",
+                        "path": [repo_alias],
+                        "message": "Resource protected by organization SAML enforcement."
+                    }));
+                    continue;
+                }
+                let mut repo_map = serde_json::Map::new();
+                for (pr_alias, num) in prs {
+                    if num == 57 {
+                        repo_map.insert(pr_alias.clone(), serde_json::Value::Null);
+                        errors.push(serde_json::json!({
+                            "type": "NOT_FOUND",
+                            "path": [repo_alias.clone(), pr_alias],
+                            "message": "Could not resolve to a PullRequest with the number of 57."
+                        }));
+                        continue;
+                    }
+                    let merged = num == 58 || (num == 54 && now >= pr54_merged_at);
+                    let closed_unmerged = num == 59;
+                    let state = if merged {
+                        "MERGED"
+                    } else if closed_unmerged {
+                        "CLOSED"
+                    } else {
+                        "OPEN"
+                    };
+                    let in_flight = (42..=53).contains(&num) && !(num == 42 && now >= pr42_green_at);
+                    let in_queue = (54..=56).contains(&num) && !merged;
+                    let check_node = if in_flight {
+                        serde_json::json!({
+                            "__typename": "CheckRun",
+                            "name": "buildkite/mono/bazel-build-test",
+                            "isRequired": true,
+                            "status": "IN_PROGRESS",
+                            "conclusion": null,
+                            "detailsUrl": "https://buildkite.com/spinyfin/mono/builds/1"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "__typename": "CheckRun",
+                            "name": "buildkite/mono/bazel-build-test",
+                            "isRequired": true,
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://buildkite.com/spinyfin/mono/builds/1"
+                        })
+                    };
+                    let updated_at = if num == 54 && merged {
+                        "2026-12-13T20:02:15Z"
+                    } else if num == 42 && !in_flight {
+                        "2026-12-13T20:03:15Z"
+                    } else {
+                        "2026-12-13T20:00:00Z"
+                    };
+                    let commits = serde_json::json!({ "nodes": [{ "commit": {
+                        "oid": format!("head-{num}"),
+                        "statusCheckRollup": { "contexts": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [check_node]
+                        }}
+                    }}]});
+                    let queue_entry = if in_queue {
+                        serde_json::json!({ "state": "AWAITING_CHECKS", "position": 1, "enqueuedAt": "2026-12-13T19:59:00Z" })
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    let pr_node = serde_json::json!({
+                        "repository": { "defaultBranchRef": { "name": "main" } },
+                        "baseRef": { "target": { "oid": "base-main" } },
+                        "state": state,
+                        "mergedAt": if merged { serde_json::json!("2026-12-13T20:02:15Z") } else { serde_json::Value::Null },
+                        "closedAt": if merged || closed_unmerged { serde_json::json!("2026-12-13T20:00:00Z") } else { serde_json::Value::Null },
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "baseRefOid": "base-main",
+                        "headRefOid": format!("head-{num}"),
+                        "headRefName": format!("branch-{num}"),
+                        "baseRefName": "main",
+                        "labels": { "nodes": [] },
+                        "reviewDecision": "APPROVED",
+                        "reviews": { "nodes": [] },
+                        "mergeQueueEntry": queue_entry,
+                        "autoMergeRequest": serde_json::Value::Null,
+                        "mergeCommit": if merged { serde_json::json!({ "oid": format!("merge-{num}") }) } else { serde_json::Value::Null },
+                        "updatedAt": updated_at,
+                        "commits": commits
+                    });
+                    repo_map.insert(pr_alias, pr_node);
+                }
+                data.insert(repo_alias, serde_json::Value::Object(repo_map));
+            }
+            let has_errors = !errors.is_empty();
+            record(caller, "graphql", cost, has_errors);
+            let mut root = serde_json::Map::new();
+            root.insert("data".to_owned(), serde_json::Value::Object(data));
+            if has_errors {
+                root.insert("errors".to_owned(), serde_json::Value::Array(errors));
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(if has_errors { 1 << 8 } else { 0 }),
+                stdout: serde_json::Value::Object(root).to_string().into_bytes(),
+                stderr: if has_errors {
+                    b"gh: partial GraphQL errors\n".to_vec()
+                } else {
+                    Vec::new()
+                },
+            })
+        })
+    });
+
+    let dequeue_record = record_call.clone();
+    let dequeue_runner: crate::probe::TestProbeRunner = Arc::new(move |args| {
+        let caller = boss_gh_telemetry::current_caller();
+        let record = dequeue_record.clone();
+        let query_arg = args.iter().find_map(|a| a.strip_prefix("query=")).unwrap_or("");
+        let grouped = extract_aliased_repos_and_prs(query_arg);
+        let total_prs: usize = grouped.iter().map(|(_, _, _, prs)| prs.len()).sum();
+        let cost = ((21 * total_prs) / 100).max(1) as u64;
+        Box::pin(async move {
+            let mut data = serde_json::Map::new();
+            data.insert(
+                "rateLimit".to_owned(),
+                serde_json::json!({ "cost": cost, "limit": 5000, "remaining": 4800, "used": 200, "resetAt": "2026-12-13T22:00:00Z" }),
+            );
+            for (repo_alias, _owner, _repo, prs) in grouped {
+                let mut repo_map = serde_json::Map::new();
+                for (pr_alias, num) in prs {
+                    repo_map.insert(
+                        pr_alias,
+                        serde_json::json!({
+                            "repository": { "defaultBranchRef": { "name": "main" } },
+                            "state": "OPEN",
+                            "mergedAt": null,
+                            "closedAt": null,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "baseRefOid": "base-main",
+                            "headRefOid": format!("head-{num}"),
+                            "headRefName": format!("branch-{num}"),
+                            "baseRefName": "main",
+                            "mergeCommit": null,
+                            "timelineItems": { "nodes": [] }
+                        }),
+                    );
+                }
+                data.insert(repo_alias, serde_json::Value::Object(repo_map));
+            }
+            record(caller, "graphql", cost, false);
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: serde_json::json!({ "data": data }).to_string().into_bytes(),
+                stderr: Vec::new(),
+            })
+        })
+    });
+
+    let mut command_probe = CommandMergeProbe::new();
+    command_probe.test_runner = Some(probe_runner);
+    let command_probe = Arc::new(command_probe);
+    let ci_service = CiObservations::default();
+    let ci_interests: Vec<_> = (42..=47).map(|n| ci_service.subscribe(&url_for(n))).collect();
+    let probe = CiObservationProbe::new(command_probe.clone(), ci_service.clone());
+    let publisher = RecordingPublisher::default();
+    let state = PassState::default();
+    state.set_active_products(Some(std::collections::HashSet::from([
+        mono.id.clone(),
+        locked.id.clone(),
+    ])));
+    let mut schedule = crate::schedule::PrPollSchedule::default();
+    let sweep_interval = Duration::from_secs(60);
+
+    let mut pr54_detected_at: Option<Duration> = None;
+    let mut pr42_ci_settled_at: Option<Duration> = None;
+
+    // Step through 3,600 seconds (1 hour) in 5-second virtual-clock ticks,
+    // running full sweeps every 60s and coalesced adaptive + shared-CI wakes in between.
+    crate::merge_queue::TEST_DEQUEUE_RUNNER
+        .scope(dequeue_runner, async {
+            for step in 0..=720_u64 {
+                let now = tokio::time::Instant::now();
+                let std_now = now.into_std();
+                if step % 12 == 0 {
+                    let (_, observations) = boss_gh_telemetry::scope(
+                        boss_gh_telemetry::callers::MERGE_POLLER_SWEEP,
+                        run_one_pass_tracked(
+                            &db,
+                            &probe,
+                            &publisher,
+                            SweepHandlers {
+                                cube_client: None,
+                                completion_handler: None,
+                                host: None,
+                                parked_ids: None,
+                            },
+                            &state,
+                            Duration::from_secs(120),
+                        ),
+                    )
+                    .await;
+                    schedule.apply_sweep_observations(&observations, std_now, sweep_interval);
+                } else {
+                    let ci_is_due = ci_service.next_due().is_some_and(|at| at <= now);
+                    let pr_is_due = schedule.next_due().is_some_and(|at| at <= std_now);
+                    if ci_is_due || pr_is_due {
+                        let mut due = ci_service.due_within(crate::schedule::ADAPTIVE_COALESCE_WINDOW);
+                        for extra in schedule.drain_due_within(std_now, crate::schedule::ADAPTIVE_COALESCE_WINDOW) {
+                            if !due.contains(&extra) {
+                                due.push(extra);
+                            }
+                        }
+                        if !due.is_empty() {
+                            let (_, observations) = boss_gh_telemetry::scope(
+                                boss_gh_telemetry::callers::MERGE_POLLER_ADAPTIVE,
+                                reconcile_batch(&db, &probe, &publisher, None, None, None, &due),
+                            )
+                            .await;
+                            ci_service.defer_due();
+                            let after_now = tokio::time::Instant::now().into_std();
+                            for (u, tier) in &observations {
+                                schedule.reschedule(u, *tier, after_now, sweep_interval);
+                            }
+                        }
+                    }
+                }
+
+                if pr54_detected_at.is_none()
+                    && matches!(db.get_work_item(&pr54_chore).unwrap(), WorkItem::Chore(t) if t.status == TaskStatus::Done)
+                {
+                    pr54_detected_at = Some(tokio::time::Instant::now() - pr54_merged_at);
+                }
+                if pr42_ci_settled_at.is_none()
+                    && matches!(ci_interests[0].current("head-42"), CiReading::Observed(ref obs) if obs.result.as_ref().is_ok_and(|c| c.settled()))
+                {
+                    pr42_ci_settled_at = Some(tokio::time::Instant::now() - pr42_green_at);
+                }
+
+                if step < 720 {
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                    // Advance `std::time::Instant`-backed capability caches in lockstep with virtual time.
+                    command_probe
+                        .merge_queue_cache
+                        .lock()
+                        .unwrap()
+                        .values_mut()
+                        .for_each(|(_, at)| *at -= Duration::from_secs(5));
+                    command_probe
+                        .merge_queue_failure_backoff
+                        .lock()
+                        .unwrap()
+                        .values_mut()
+                        .for_each(|(until, _)| *until -= Duration::from_secs(5));
+                }
+            }
+        })
+        .await;
+
+    // Pre-fix baseline calculation over the exact same 85-PR, 1-hour workload:
+    // - Full sweep (60 passes): 60 active PRs (PR 58 stranded_blocked & PR 59 human_driven never leave Full;
+    //   PR 57 deleted retired on pass 1 via CLI 404 -> 59 PRs on passes 2..=60 = 3 chunks [25, 25, 9]).
+    //   On every full chunk of size K, `StatusCheckRollupContext` union `selectionMismatch` bisects
+    //   through `2*K - 1` failing GraphQL queries, then runs `K` `gh pr view` CLI calls (each burning 1
+    //   hidden GraphQL unit inside `gh`, with PR 60 failing CLI too) + `K - 1` succeeding 1-point
+    //   `pr_merge_queue_entry` GraphQL calls, plus 1 capability GraphQL call every 5m (12/hr) + 60 failing
+    //   capability calls on `locked-org/secret` (cold cache had no failure backoff!), plus 12 shallow passes
+    //   (1 call, 1 unit each).
+    // - Adaptive tier (between sweeps): 6 `CiObservations` PRs never settled (`probe_via_cli` sets
+    //   `ciRollupComplete = false` -> `InFlight` forever, backing off 30->60->120->240s = ~18 wakes/hr) AND
+    //   ALL 15 `Hot` PRs (6 subscribed CI + 6 unsubscribed CI + 3 merge-queued) ALSO held uncoalesced 40s
+    //   `PrPollSchedule` slots (~60 adaptive wakes/hr of ~15 PRs + 18 shared-CI wakes of 6 PRs): each batch of
+    //   size B bisects into `2*B - 1` failed GraphQL calls + `B` CLI calls + `B` 1-point `pr_merge_queue_entry` calls.
+    // - `merge_poller.merge_queue`: queried all 58 mono PRs every full pass (3 chunks = 12 units/pass * 60 = 720 units,
+    //   180 calls) + every adaptive batch (78 batches * 1 chunk = 78 calls, ~210 units) = 258 calls, 930 units/hr.
+    let mut before_sweep = BucketStats::default();
+    let mut before_sweep_cli = BucketStats::default();
+    let mut before_adaptive = BucketStats::default();
+    let mut before_adaptive_cli = BucketStats::default();
+    let mut before_mq = BucketStats::default();
+
+    for pass_idx in 0..60_u64 {
+        let full_count: u64 = if pass_idx == 0 {
+            60
+        } else if pass_idx < 3 {
+            59
+        } else {
+            58
+        };
+        for chunk_len in [25_u64, 25, full_count.saturating_sub(50)] {
+            if chunk_len == 0 {
+                continue;
+            }
+            let bisect_errors = 2 * chunk_len - 1;
+            before_sweep.calls += bisect_errors;
+            before_sweep.errors += bisect_errors;
+            before_sweep_cli.calls += chunk_len;
+            before_sweep_cli.hidden_cli_units += chunk_len;
+            // PR 60 (`locked-org`) fails `gh pr view`; PR 57 (`NOT_FOUND` on pass 0) returns 404 without `pr_merge_queue_entry`.
+            before_sweep_cli.errors += 1;
+            let cli_ok = chunk_len.saturating_sub(if pass_idx == 0 { 2 } else { 1 });
+            before_sweep.calls += cli_ok;
+            before_sweep.units += cli_ok;
+        }
+        // `locked-org/secret` cold-cache capability failure had no backoff -> 1 failed GraphQL call every pass;
+        // `spinyfin/mono` capability cached every 5 passes.
+        before_sweep.calls += 1;
+        before_sweep.errors += 1;
+        if pass_idx % 5 == 0 {
+            before_sweep.calls += 1;
+            before_sweep.units += 1;
+        }
+        if pass_idx % 5 == 0 {
+            before_sweep.calls += 1;
+            before_sweep.units += 1;
+        }
+        let mq_prs = full_count.saturating_sub(1);
+        let mq_chunks = mq_prs.div_ceil(25);
+        before_mq.calls += mq_chunks;
+        before_mq.units += ((21 * mq_prs) / 100).max(mq_chunks);
+    }
+    // 60 uncoalesced 40s `PrPollSchedule` batches (14-15 Hot PRs) + 18 uncoalesced `CiObservations` batches (6 PRs).
+    for (batches, batch_size) in [(60_u64, 14_u64), (18_u64, 6_u64)] {
+        let bisect_errors = 2 * batch_size - 1;
+        before_adaptive.calls += batches * (bisect_errors + batch_size);
+        before_adaptive.errors += batches * bisect_errors;
+        before_adaptive.units += batches * batch_size;
+        before_adaptive_cli.calls += batches * batch_size;
+        before_adaptive_cli.hidden_cli_units += batches * batch_size;
+        before_mq.calls += batches;
+        before_mq.units += batches * ((21 * batch_size) / 100).max(1);
+    }
+
+    let stats = after_stats.lock().unwrap().clone();
+    let after_sweep = stats
+        .get(&(boss_gh_telemetry::callers::MERGE_POLLER_SWEEP, "graphql"))
+        .cloned()
+        .unwrap_or_default();
+    let after_sweep_cli = stats
+        .get(&(boss_gh_telemetry::callers::MERGE_POLLER_SWEEP, "cli"))
+        .cloned()
+        .unwrap_or_default();
+    let after_adaptive = stats
+        .get(&(boss_gh_telemetry::callers::MERGE_POLLER_ADAPTIVE, "graphql"))
+        .cloned()
+        .unwrap_or_default();
+    let after_mq = stats
+        .get(&(boss_gh_telemetry::callers::MERGE_POLLER_MERGE_QUEUE, "graphql"))
+        .cloned()
+        .unwrap_or_default();
+
+    let merge_latency = pr54_detected_at.expect("PR 54 merge must be detected");
+    let ci_latency = pr42_ci_settled_at.expect("PR 42 CI completion must settle CiObservations");
+
+    let pct = |errors: u64, calls: u64| -> f64 {
+        if calls == 0 {
+            0.0
+        } else {
+            (errors as f64) * 100.0 / (calls as f64)
+        }
+    };
+
+    eprintln!(
+        "\n=== 85-PR Representative 1-Hour Load Benchmark ===\n\
+         BEFORE:\n\
+         - merge_poller.sweep (graphql): calls={}, recorded_units/hr={}, errors={} ({:.1}%)\n\
+         - merge_poller.sweep (cli):     calls={}, hidden_graphql_units/hr={}, errors={} ({:.1}%)\n\
+         - merge_poller.adaptive (gql):  calls={}, recorded_units/hr={}, errors={} ({:.1}%)\n\
+         - merge_poller.adaptive (cli):  calls={}, hidden_graphql_units/hr={}, errors=0 (0.0%)\n\
+         - merge_poller.merge_queue:     calls={}, recorded_units/hr={}, errors=0 (0.0%)\n\
+         - TOTAL GraphQL units/hr (recorded + hidden CLI): {}\n\
+         AFTER:\n\
+         - merge_poller.sweep (graphql): calls={}, units/hr={}, errors={} ({:.2}%)\n\
+         - merge_poller.sweep (cli):     calls={}, units/hr=0, errors=0 (0.00%)\n\
+         - merge_poller.adaptive (gql):  calls={}, units/hr={}, errors={} ({:.2}%)\n\
+         - merge_poller.merge_queue:     calls={}, units/hr={}, errors={} ({:.2}%)\n\
+         - TOTAL GraphQL units/hr: {}\n\
+         - Detection latency: merge={}s (queued Hot PR 54), shared-CI={}s (subscribed PR 42)\n",
+        before_sweep.calls,
+        before_sweep.units,
+        before_sweep.errors,
+        pct(before_sweep.errors, before_sweep.calls),
+        before_sweep_cli.calls,
+        before_sweep_cli.hidden_cli_units,
+        before_sweep_cli.errors,
+        pct(before_sweep_cli.errors, before_sweep_cli.calls),
+        before_adaptive.calls,
+        before_adaptive.units,
+        before_adaptive.errors,
+        pct(before_adaptive.errors, before_adaptive.calls),
+        before_adaptive_cli.calls,
+        before_adaptive_cli.hidden_cli_units,
+        before_mq.calls,
+        before_mq.units,
+        before_sweep.units
+            + before_sweep_cli.hidden_cli_units
+            + before_adaptive.units
+            + before_adaptive_cli.hidden_cli_units
+            + before_mq.units,
+        after_sweep.calls,
+        after_sweep.units,
+        after_sweep.errors,
+        pct(after_sweep.errors, after_sweep.calls),
+        after_sweep_cli.calls,
+        after_adaptive.calls,
+        after_adaptive.units,
+        after_adaptive.errors,
+        pct(after_adaptive.errors, after_adaptive.calls),
+        after_mq.calls,
+        after_mq.units,
+        after_mq.errors,
+        pct(after_mq.errors, after_mq.calls),
+        after_sweep.units + after_adaptive.units + after_mq.units,
+        merge_latency.as_secs(),
+        ci_latency.as_secs(),
+    );
+
+    assert_eq!(
+        after_sweep_cli.calls, 0,
+        "zero CLI fallbacks on partial or healthy GraphQL batches"
+    );
+    assert_eq!(after_adaptive.errors, 0, "zero adaptive GraphQL errors");
+    // PR 57 (`NOT_FOUND`) retires on pass 1 (1 partial-batch error); PR 60 (`FORBIDDEN`) backs off
+    // exponentially 5m -> 10m -> 20m -> 40m -> 60m (~4-5 batch checks + 1 cold capability check across 1h).
+    assert!(
+        after_sweep.errors <= 12,
+        "expected <= 12 backed-off partial-batch errors across 1h, got {}",
+        after_sweep.errors
+    );
+    let before_total_units = before_sweep.units
+        + before_sweep_cli.hidden_cli_units
+        + before_adaptive.units
+        + before_adaptive_cli.hidden_cli_units
+        + before_mq.units;
+    let after_total_units = after_sweep.units + after_adaptive.units + after_mq.units;
+    assert!(
+        after_total_units * 10 < before_total_units,
+        "expected >90% total GraphQL quota reduction: before={before_total_units}, after={after_total_units}"
+    );
+    assert!(
+        merge_latency <= Duration::from_secs(40),
+        "queued merge detection must stay within 40s Hot cadence, got {merge_latency:?}"
+    );
+    assert!(
+        ci_latency <= Duration::from_secs(60),
+        "subscribed CI settlement must be observed promptly, got {ci_latency:?}"
+    );
+}

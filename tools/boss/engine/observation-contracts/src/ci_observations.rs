@@ -460,7 +460,7 @@ impl CiFetch {
             _ => false,
         };
         let settled = result.as_ref().is_ok_and(CiChecks::settled);
-        entry.interval = if unchanged && !settled {
+        entry.interval = if unchanged && (!settled || terminal) {
             (entry.interval * 2).min(MAX_CI_INTERVAL)
         } else {
             MIN_CI_INTERVAL

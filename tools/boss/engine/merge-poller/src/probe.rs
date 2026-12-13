@@ -19,9 +19,22 @@ pub struct CommandMergeProbe {
     /// resource (doc: `github-event-detection-webhooks-vs-polling`, §9.2).
     commit_status_cache: Mutex<HashMap<String, CachedCommitStatus>>,
     pub(super) merge_queue_cache: Mutex<crate::queue_capability::CapabilityCache>,
+    pub(super) merge_queue_failure_backoff: Mutex<crate::queue_capability::CapabilityFailureBackoff>,
 }
 
 tokio::task_local! { pub(super) static RATE_LIMIT_REJECTED: std::cell::Cell<bool>; }
+tokio::task_local! { pub(super) static NON_RETRYABLE_REJECTED: std::cell::Cell<bool>; }
+
+pub(crate) const INACCESSIBLE_PROBE_ERROR_PREFIX: &str = "inaccessible GitHub resource:";
+pub(crate) const NON_RETRYABLE_QUERY_ERROR_PREFIX: &str = "non-retryable GitHub GraphQL error:";
+
+pub(crate) fn is_inaccessible_probe_error(err: &str) -> bool {
+    err.starts_with(INACCESSIBLE_PROBE_ERROR_PREFIX)
+}
+
+pub(crate) fn is_non_retryable_query_error(err: &str) -> bool {
+    err.starts_with(NON_RETRYABLE_QUERY_ERROR_PREFIX) || err.starts_with(crate::query_rejection::QUERY_REJECTED)
+}
 
 type BoxedBatchProbe<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = HashMap<String, std::result::Result<PrLifecycleProbe, String>>> + Send + 'a>,
@@ -111,12 +124,32 @@ impl CommandMergeProbe {
         .await
         .with_context(|| format!("failed to spawn `gh pr view {pr_url}`"))?;
         if !output.status.success() {
-            let stderr_lower = String::from_utf8_lossy(&output.stderr).to_lowercase();
-            // "could not resolve to a Resource" / 404 means the PR
-            // doesn't exist any more (force-deleted, transferred). We
-            // can't decide it's merged just because we can't see it,
-            // so treat as closed-unmerged (a no-op for the sweep) and
-            // leave the chore where it was.
+            let stderr_raw = String::from_utf8_lossy(&output.stderr);
+            let stderr_lower = stderr_raw.to_lowercase();
+            if is_rate_limit_error(&stderr_raw) {
+                record_rate_limit_remaining(0, "rate_limit_rejection");
+                let _ = RATE_LIMIT_REJECTED.try_with(|flag| flag.set(true));
+                return Err(anyhow!(
+                    "`gh pr view {pr_url}` rejected: GitHub API rate limit exceeded"
+                ));
+            }
+            if stderr_lower.contains("could not resolve to a repository")
+                || stderr_lower.contains("saml")
+                || stderr_lower.contains("forbidden")
+                || stderr_lower.contains("resource not accessible")
+                || stderr_lower.contains("http 403")
+                || stderr_lower.contains("ip allow list")
+                || stderr_lower.contains("oauth app access restrictions")
+            {
+                return Err(anyhow!(
+                    "{INACCESSIBLE_PROBE_ERROR_PREFIX} `gh pr view {pr_url}` failed: {}",
+                    stderr_raw.trim()
+                ));
+            }
+            // "could not resolve to a PullRequest" / "could not resolve to a
+            // Resource" / 404 means the PR itself doesn't exist any more
+            // (force-deleted, transferred). We can't decide it's merged just
+            // because we can't see it, so treat as closed-unmerged.
             if stderr_lower.contains("could not resolve")
                 || stderr_lower.contains("404")
                 || stderr_lower.contains("not found")
@@ -128,10 +161,7 @@ impl CommandMergeProbe {
                     .review(PrReviewState::Unknown)
                     .build());
             }
-            return Err(anyhow!(
-                "`gh pr view {pr_url}` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            return Err(anyhow!("`gh pr view {pr_url}` failed: {}", stderr_raw.trim()));
         }
         let (owner, repo, _) = parse_pr_url_parts(pr_url).context("invalid GitHub PR URL")?;
         let default_branch = boss_github::trees::fetch_default_branch_cached(owner, repo).await?;
@@ -469,44 +499,55 @@ impl CommandMergeProbe {
                 let _report = crate::probe_budget::FallbackReport;
                 RATE_LIMIT_REJECTED
                     .scope(std::cell::Cell::new(false), async {
-                        let mut out = HashMap::new();
-                        for chunk in chunks {
-                            let deadline = crate::probe_budget::deadline();
-                            if RATE_LIMIT_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
-                                let msg = "GitHub API rate limit exceeded; retrying next pass".to_owned();
-                                out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
-                                continue;
-                            }
-                            if tokio::time::Instant::now() >= deadline {
-                                let msg = crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned();
-                                out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
-                                continue;
-                            }
-                            let started = tokio::time::Instant::now();
-                            let _ = crate::probe_budget::CONTEXT.try_with(|context| {
-                                context.order.lock().unwrap().observation.record_chunk(chunk, started);
-                            });
-                            measurement.attempt();
-                            let mut chunk_out = self.probe_batch_with_deadline(chunk, deadline, depth).await;
-                            if matches!(depth, ProbeDepth::Full) {
-                                self.enrich_queue_capabilities(&mut chunk_out, deadline).await;
-                            }
-                            if chunk.iter().all(|url| matches!(chunk_out.get(url), Some(Ok(_)))) {
-                                measurement.complete();
-                            } else {
-                                tracing::warn!(
-                                    depth = ?depth,
-                                    chunk_size = chunk.len(),
-                                    unobserved = chunk
-                                        .iter()
-                                        .filter(|url| !matches!(chunk_out.get(*url), Some(Ok(_))))
-                                        .count(),
-                                    "merge poller: probe chunk left PRs unobserved; they are retried first next pass",
-                                );
-                            }
-                            out.extend(chunk_out);
-                        }
-                        out
+                        NON_RETRYABLE_REJECTED
+                            .scope(std::cell::Cell::new(false), async {
+                                let mut out = HashMap::new();
+                                for chunk in chunks {
+                                    let deadline = crate::probe_budget::deadline();
+                                    if RATE_LIMIT_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
+                                        let msg = "GitHub API rate limit exceeded; retrying next pass".to_owned();
+                                        out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
+                                        continue;
+                                    }
+                                    if NON_RETRYABLE_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
+                                        let msg = format!(
+                                            "{NON_RETRYABLE_QUERY_ERROR_PREFIX} batched query rejected earlier in pass"
+                                        );
+                                        out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
+                                        continue;
+                                    }
+                                    if tokio::time::Instant::now() >= deadline {
+                                        let msg = crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned();
+                                        out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
+                                        continue;
+                                    }
+                                    let started = tokio::time::Instant::now();
+                                    let _ = crate::probe_budget::CONTEXT.try_with(|context| {
+                                        context.order.lock().unwrap().observation.record_chunk(chunk, started);
+                                    });
+                                    measurement.attempt();
+                                    let mut chunk_out = self.probe_batch_with_deadline(chunk, deadline, depth).await;
+                                    if matches!(depth, ProbeDepth::Full) {
+                                        self.enrich_queue_capabilities(&mut chunk_out, deadline).await;
+                                    }
+                                    if chunk.iter().all(|url| matches!(chunk_out.get(url), Some(Ok(_)))) {
+                                        measurement.complete();
+                                    } else {
+                                        tracing::warn!(
+                                            depth = ?depth,
+                                            chunk_size = chunk.len(),
+                                            unobserved = chunk
+                                                .iter()
+                                                .filter(|url| !matches!(chunk_out.get(*url), Some(Ok(_))))
+                                                .count(),
+                                            "merge poller: probe chunk left PRs unobserved; they are retried first next pass",
+                                        );
+                                    }
+                                    out.extend(chunk_out);
+                                }
+                                out
+                            })
+                            .await
                     })
                     .await
             })
@@ -611,18 +652,6 @@ impl CommandMergeProbe {
             }
         };
         let body: serde_json::Value = match output {
-            Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
-                Ok(v) if let Some(messages) = crate::query_rejection::request_error_messages(&v) => {
-                    out.extend(crate::query_rejection::reject("probe", &messages, &order));
-                    return out;
-                }
-                Ok(v) => v,
-                Err(err) => {
-                    tracing::warn!(%err, "merge poller: invalid batched probe response; retrying in halves");
-                    out.extend(self.probe_batch_bisect(&order, deadline, depth).await);
-                    return out;
-                }
-            },
             // A non-zero exit here isn't necessarily a transport failure: `gh
             // api graphql` also exits non-zero whenever the response carries a
             // top-level `errors` array, which GitHub returns (alongside HTTP
@@ -639,34 +668,16 @@ impl CommandMergeProbe {
             // names are re-probed individually — see [`batch_error_scope`].
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr);
-                if is_rate_limit_error(&stderr) {
-                    // Do NOT fall back to per-PR probing here: that would
-                    // turn one failed batch request into `order.len()`
-                    // additional requests, every one of which is also
-                    // going to be rejected while the quota is exhausted —
-                    // exactly the "widen the retry loop" amplification
-                    // that burns the remaining budget faster and starves
-                    // every other GitHub consumer sharing this token.
-                    // Fail the whole batch gracefully instead; the next
-                    // pass (stretched by `rate_limit_throttle_factor` once
-                    // a successful call reports the low reading) retries.
+                let parsed_json = serde_json::from_slice::<serde_json::Value>(&o.stdout);
+                if let Ok(ref v) = parsed_json {
+                    record_rate_limit(v);
+                }
+                if is_rate_limit_error(&stderr) || parsed_json.as_ref().ok().is_some_and(body_has_rate_limit_error) {
                     tracing::warn!(
                         stderr = %stderr.trim(),
                         pr_count = order.len(),
                         "merge poller: batched probe graphql call rejected — GitHub API rate limit exceeded; not retrying per-PR this pass",
                     );
-                    // A rejected call carries no `rateLimit` body to read a
-                    // real number from — force the budget to empty so
-                    // `rate_limit_throttle_factor` maxes out immediately
-                    // rather than waiting for a future successful call to
-                    // report a low `remaining` reading.
-                    //
-                    // Routed through `record_rate_limit_remaining` rather
-                    // than storing into `RATE_LIMIT_REMAINING` directly: a
-                    // bare store pins the throttle multiplier at 8.0 while
-                    // emitting no threshold-crossing line, so the trace's
-                    // `throttle_factor` readings stop being a faithful record
-                    // of the multiplier actually in force.
                     record_rate_limit_remaining(0, "rate_limit_rejection");
                     let _ = RATE_LIMIT_REJECTED.try_with(|flag| flag.set(true));
                     let msg = "gh api graphql rejected: GitHub API rate limit exceeded".to_owned();
@@ -675,27 +686,59 @@ impl CommandMergeProbe {
                     }
                     return out;
                 }
-                match serde_json::from_slice::<serde_json::Value>(&o.stdout) {
-                    // A query GitHub rejects as invalid fails the same way at
-                    // every size: halving it or probing each PR alone only
-                    // multiplies the failed calls.
-                    Ok(v) if let Some(messages) = crate::query_rejection::request_error_messages(&v) => {
-                        out.extend(crate::query_rejection::reject("probe", &messages, &order));
-                        return out;
+                // A query GitHub rejects as invalid fails the same way at
+                // every size: halving it or probing each PR alone only
+                // multiplies the failed calls.
+                if let Ok(ref v) = parsed_json
+                    && let Some(messages) = crate::query_rejection::request_error_messages(v)
+                {
+                    let _ = NON_RETRYABLE_REJECTED.try_with(|flag| flag.set(true));
+                    out.extend(crate::query_rejection::reject("probe", &messages, &order));
+                    return out;
+                }
+                if let Some((detail, abort_pass)) =
+                    classify_whole_batch_non_retryable(&stderr, parsed_json.as_ref().ok(), &alias_map)
+                {
+                    tracing::warn!(
+                        detail = %detail,
+                        abort_pass,
+                        pr_count = order.len(),
+                        "merge poller: batched probe graphql call failed with non-retryable query/auth error; skipping bisection and CLI fallback",
+                    );
+                    if abort_pass {
+                        let _ = NON_RETRYABLE_REJECTED.try_with(|flag| flag.set(true));
                     }
-                    Ok(v) if v.get("data").is_some_and(|data| data.is_object()) => v,
-                    _ => {
-                        // No usable body identifies affected PRs. Retry in
-                        // halves, reaching individual probes only at leaves,
-                        // with every await bounded by the shared deadline.
-                        tracing::warn!(
-                            stderr = %stderr.trim(),
-                            pr_count = order.len(),
-                            "merge poller: batched probe graphql call failed with no usable response — \
-                             retrying in halves",
-                        );
-                        out.extend(self.probe_batch_bisect(&order, deadline, depth).await);
-                        return out;
+                    let msg = format!("{NON_RETRYABLE_QUERY_ERROR_PREFIX} {detail}");
+                    for url in &order {
+                        out.insert(url.clone(), Err(msg.clone()));
+                    }
+                    return out;
+                }
+                if o.status.success() {
+                    match parsed_json {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(%err, "merge poller: invalid batched probe response; retrying in halves");
+                            out.extend(self.probe_batch_bisect(&order, deadline, depth).await);
+                            return out;
+                        }
+                    }
+                } else {
+                    match parsed_json {
+                        Ok(v) if v.get("data").is_some_and(|data| data.is_object()) => v,
+                        _ => {
+                            // No usable body identifies affected PRs. Retry in
+                            // halves, reaching individual probes only at leaves,
+                            // with every await bounded by the shared deadline.
+                            tracing::warn!(
+                                stderr = %stderr.trim(),
+                                pr_count = order.len(),
+                                "merge poller: batched probe graphql call failed with no usable response — \
+                                 retrying in halves",
+                            );
+                            out.extend(self.probe_batch_bisect(&order, deadline, depth).await);
+                            return out;
+                        }
                     }
                 }
             }
@@ -708,23 +751,28 @@ impl CommandMergeProbe {
             }
         };
 
-        record_rate_limit(&body);
-
         // A response can carry a top-level `errors` array alongside partial
         // `data` (one PR or repo alias doesn't resolve, the rest do). Only the
         // PRs an error names are untrusted; the others are read from this
-        // response as usual. Re-probing every PR individually would cost two
-        // or three serial `gh` calls per tracked PR, so only the named PRs
-        // are re-probed.
+        // response as usual. Deterministic scoped outcomes (`NOT_FOUND` on a
+        // deleted PR, `FORBIDDEN`/SAML or repo `NOT_FOUND`, and scoped
+        // `UNPROCESSABLE`) resolve directly from the batch body without
+        // spawning per-PR `gh pr view` calls.
+        let mut scoped_actions: HashMap<String, ScopedUrlAction> = HashMap::new();
         let untrusted: std::collections::HashSet<String> = match batch_error_scope(&body, &alias_map) {
             BatchErrorScope::Clean => Default::default(),
             BatchErrorScope::Urls(urls) => {
+                scoped_actions = classify_scoped_url_errors(&body, &alias_map);
+                let cli_fallbacks = urls
+                    .iter()
+                    .filter(|url| matches!(scoped_actions.get(*url), None | Some(ScopedUrlAction::FallbackCli)))
+                    .count();
                 tracing::info!(
                     errors = %body["errors"],
                     affected = urls.len(),
+                    cli_fallbacks,
                     pr_count = order.len(),
-                    "merge poller: batched probe graphql response carried errors for some PRs — \
-                     probing only those individually",
+                    "merge poller: batched probe graphql response carried scoped errors",
                 );
                 urls
             }
@@ -751,7 +799,29 @@ impl CommandMergeProbe {
         for url in &order {
             let pr_node = nodes.get(url).copied().flatten();
             if untrusted.contains(url) {
-                pending.insert(url.clone(), None);
+                match scoped_actions.get(url) {
+                    Some(ScopedUrlAction::PrNotFound) => {
+                        crate::probe_budget::completed(url);
+                        out.insert(
+                            url.clone(),
+                            Ok(PrLifecycleProbe::builder()
+                                .url(url.clone())
+                                .state(PrLifecycleState::ClosedUnmerged)
+                                .labels(Vec::new())
+                                .review(PrReviewState::Unknown)
+                                .build()),
+                        );
+                    }
+                    Some(ScopedUrlAction::Inaccessible(reason)) => {
+                        out.insert(url.clone(), Err(format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {reason}")));
+                    }
+                    Some(ScopedUrlAction::MalformedOrAuth(reason)) => {
+                        out.insert(url.clone(), Err(format!("{NON_RETRYABLE_QUERY_ERROR_PREFIX} {reason}")));
+                    }
+                    Some(ScopedUrlAction::FallbackCli) | None => {
+                        pending.insert(url.clone(), None);
+                    }
+                }
                 continue;
             }
             let Some(pr_node) = pr_node else {
@@ -893,6 +963,11 @@ impl CommandMergeProbe {
                 break;
             }
             record_rate_limit(&body);
+            if body_has_rate_limit_error(&body) {
+                record_rate_limit_remaining(0, "rate_limit_rejection");
+                let _ = RATE_LIMIT_REJECTED.try_with(|flag| flag.set(true));
+                break;
+            }
             let page_nodes = walk_batch_response(&body, &alias_map);
             let mut next = HashMap::new();
             for (url, node) in page_nodes {
@@ -911,7 +986,7 @@ impl CommandMergeProbe {
     }
 }
 
-fn build_context_page_query(
+pub(crate) fn build_context_page_query(
     order: &[String],
     parsed: &HashMap<String, (String, String, u64)>,
     cursors: &HashMap<String, String>,
@@ -933,9 +1008,9 @@ fn build_context_page_query(
             let number = parsed[url.as_str()].2;
             let cursor = cursors[url.as_str()].replace('\\', "\\\\").replace('"', "\\\"");
             let pr_alias = format!("pr{pr_idx}");
+            let node_fields = rollup_context_node_fields!().replace(PR_NUMBER_PLACEHOLDER, &number.to_string());
             query.push_str(&format!(
-                " {pr_alias}: pullRequest(number: {number}) {{ commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {ROLLUP_CONTEXT_PAGE_SIZE}, after: \"{cursor}\") {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {} }} }} }} }} }} }} }}",
-                rollup_context_node_fields!().replace(PR_NUMBER_PLACEHOLDER, &number.to_string())
+                " {pr_alias}: pullRequest(number: {number}) {{ commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {ROLLUP_CONTEXT_PAGE_SIZE}, after: \"{cursor}\") {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {node_fields} }} }} }} }} }} }} }}",
             ));
             pr_aliases.push((pr_alias, (*url).clone()));
         }
@@ -983,11 +1058,7 @@ pub(crate) fn batch_error_scope(body: &serde_json::Value, alias_map: &BatchAlias
     };
     let mut urls = std::collections::HashSet::new();
     for error in errors {
-        let path: Vec<&str> = error
-            .get("path")
-            .and_then(|p| p.as_array())
-            .map(|segments| segments.iter().filter_map(|segment| segment.as_str()).collect())
-            .unwrap_or_default();
+        let path = normalize_error_path(error);
         let Some((_, pr_aliases)) = path
             .first()
             .and_then(|repo| alias_map.iter().find(|(repo_alias, _)| repo_alias == repo))
@@ -1007,6 +1078,242 @@ pub(crate) fn batch_error_scope(body: &serde_json::Value, alias_map: &BatchAlias
         }
     }
     BatchErrorScope::Urls(urls)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphqlErrorClass {
+    /// Primary or secondary GitHub API rate limit (HTTP 403/429, stderr text,
+    /// or HTTP-200 GraphQL `type: "RATE_LIMITED"`).
+    RateLimited,
+    /// Deterministic query or auth rejection (`selectionMismatch`, parse/type
+    /// validation error, `BAD_REQUEST`, `UNPROCESSABLE`, `INSUFFICIENT_SCOPES`,
+    /// HTTP 401). Re-running on smaller halves produces the same error.
+    MalformedOrAuth,
+    /// Pull-request-scoped `NOT_FOUND` (`Could not resolve to a PullRequest`).
+    PrNotFound,
+    /// Repository-scoped `NOT_FOUND`, `FORBIDDEN`, SAML enforcement, or IP/OAuth
+    /// access block.
+    Inaccessible,
+    /// Server-side timeout, 5xx, transport failure, or untyped transient error.
+    Transient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopedUrlAction {
+    PrNotFound,
+    Inaccessible(String),
+    MalformedOrAuth(String),
+    FallbackCli,
+}
+
+fn normalize_error_path(error: &serde_json::Value) -> Vec<&str> {
+    let mut segments: Vec<&str> = error
+        .get("path")
+        .and_then(|p| p.as_array())
+        .map(|arr| arr.iter().filter_map(|segment| segment.as_str()).collect())
+        .unwrap_or_default();
+    if segments.first() == Some(&"query") && segments.get(1).is_some_and(|next| next.starts_with("repo")) {
+        segments.remove(0);
+    }
+    segments
+}
+
+pub(crate) fn classify_graphql_error_entry(error: &serde_json::Value, alias_map: &BatchAliasMap) -> GraphqlErrorClass {
+    let error_type = error.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let ext_code = error
+        .get("extensions")
+        .and_then(|ext| ext.get("code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    let msg_lower = message.to_ascii_lowercase();
+    let path = normalize_error_path(error);
+
+    if error_type.eq_ignore_ascii_case("RATE_LIMITED")
+        || ext_code.eq_ignore_ascii_case("RATE_LIMITED")
+        || is_rate_limit_error(message)
+    {
+        return GraphqlErrorClass::RateLimited;
+    }
+
+    let is_static_validation = matches!(
+        ext_code,
+        "selectionMismatch"
+            | "undefinedField"
+            | "missingRequiredArguments"
+            | "argumentLiteralsIncompatible"
+            | "parseError"
+            | "variableMismatch"
+            | "typeMismatch"
+            | "unknownDirective"
+            | "fieldsConflict"
+    ) || (!ext_code.is_empty() && error_type.is_empty() && path.is_empty());
+
+    if is_static_validation
+        || matches!(error_type, "BAD_REQUEST" | "INSUFFICIENT_SCOPES" | "UNPROCESSABLE")
+        || msg_lower.contains("selections can't be made directly on unions")
+        || msg_lower.contains("parse error on")
+        || (msg_lower.contains("field '") && msg_lower.contains("doesn't exist on type"))
+        || msg_lower.contains("bad credentials")
+        || msg_lower.contains("requires authentication")
+        || msg_lower.contains("pull request id or pull request number is required")
+    {
+        return GraphqlErrorClass::MalformedOrAuth;
+    }
+
+    let matches_repo_alias = path
+        .first()
+        .and_then(|repo| alias_map.iter().find(|(repo_alias, _)| repo_alias == repo));
+    let matches_pr_alias = matches_repo_alias.and_then(|(_, pr_aliases)| {
+        path.get(1)
+            .and_then(|pr| pr_aliases.iter().find(|(pr_alias, _)| pr_alias == pr))
+    });
+
+    if error_type == "NOT_FOUND"
+        || msg_lower.contains("could not resolve to a pullrequest")
+        || msg_lower.contains("could not resolve to a repository")
+    {
+        if msg_lower.contains("could not resolve to a pullrequest")
+            || (error_type == "NOT_FOUND" && path.len() == 2 && matches_pr_alias.is_some())
+        {
+            return GraphqlErrorClass::PrNotFound;
+        }
+        if msg_lower.contains("could not resolve to a repository")
+            || (error_type == "NOT_FOUND" && path.len() == 1 && matches_repo_alias.is_some())
+        {
+            return GraphqlErrorClass::Inaccessible;
+        }
+    }
+
+    if error_type == "FORBIDDEN"
+        || msg_lower.contains("resource not accessible")
+        || msg_lower.contains("saml")
+        || msg_lower.contains("ip allow list")
+        || msg_lower.contains("oauth app access restrictions")
+    {
+        return GraphqlErrorClass::Inaccessible;
+    }
+
+    GraphqlErrorClass::Transient
+}
+
+pub(crate) fn body_has_rate_limit_error(body: &serde_json::Value) -> bool {
+    let empty_map = Vec::new();
+    body.get("errors").and_then(|e| e.as_array()).is_some_and(|errors| {
+        errors
+            .iter()
+            .any(|err| classify_graphql_error_entry(err, &empty_map) == GraphqlErrorClass::RateLimited)
+    })
+}
+
+fn classify_whole_batch_non_retryable(
+    stderr: &str,
+    body: Option<&serde_json::Value>,
+    alias_map: &BatchAliasMap,
+) -> Option<(String, bool)> {
+    let stderr_lower = stderr.to_ascii_lowercase();
+    if stderr_lower.contains("http 401")
+        || stderr_lower.contains("bad credentials")
+        || stderr_lower.contains("authentication token")
+        || stderr_lower.contains("gh auth login")
+    {
+        return Some((stderr.trim().to_owned(), true));
+    }
+    let body = body?;
+    let errors = body.get("errors").and_then(|e| e.as_array())?;
+    let has_data = body.get("data").is_some_and(|data| data.is_object());
+    let whole_scope = !has_data || matches!(batch_error_scope(body, alias_map), BatchErrorScope::Whole);
+    if !whole_scope {
+        return None;
+    }
+    for error in errors {
+        if classify_graphql_error_entry(error, alias_map) == GraphqlErrorClass::MalformedOrAuth {
+            let ext_code = error
+                .get("extensions")
+                .and_then(|ext| ext.get("code"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let error_type = error.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let message = error
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GraphQL query rejected");
+            let abort_pass = !ext_code.is_empty()
+                || matches!(error_type, "BAD_REQUEST" | "INSUFFICIENT_SCOPES")
+                || message.to_ascii_lowercase().contains("bad credentials");
+            let label = if !ext_code.is_empty() {
+                format!("{ext_code}: {message}")
+            } else if !error_type.is_empty() {
+                format!("{error_type}: {message}")
+            } else {
+                message.to_owned()
+            };
+            return Some((label, abort_pass));
+        }
+    }
+    None
+}
+
+fn classify_scoped_url_errors(body: &serde_json::Value, alias_map: &BatchAliasMap) -> HashMap<String, ScopedUrlAction> {
+    let mut out: HashMap<String, ScopedUrlAction> = HashMap::new();
+    let Some(errors) = body.get("errors").and_then(|e| e.as_array()) else {
+        return out;
+    };
+    for error in errors {
+        let path = normalize_error_path(error);
+        let Some((repo_alias, pr_aliases)) = path
+            .first()
+            .and_then(|repo| alias_map.iter().find(|(repo_alias, _)| repo_alias == repo))
+        else {
+            continue;
+        };
+        let class = classify_graphql_error_entry(error, alias_map);
+        let message = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GraphQL field error")
+            .to_owned();
+        let affected: Vec<(&str, &String)> = match path
+            .get(1)
+            .and_then(|pr| pr_aliases.iter().find(|(pr_alias, _)| pr_alias == pr))
+        {
+            Some((pr_alias, url)) => vec![(pr_alias.as_str(), url)],
+            None => pr_aliases
+                .iter()
+                .map(|(pr_alias, url)| (pr_alias.as_str(), url))
+                .collect(),
+        };
+        let repo_obj = body.get("data").and_then(|d| d.get(repo_alias.as_str()));
+        for (pr_alias, url) in affected {
+            let pr_is_null = repo_obj
+                .filter(|r| r.is_object())
+                .and_then(|r| r.get(pr_alias))
+                .is_some_and(serde_json::Value::is_null);
+            let next = match class {
+                GraphqlErrorClass::PrNotFound if pr_is_null => ScopedUrlAction::PrNotFound,
+                GraphqlErrorClass::Inaccessible => ScopedUrlAction::Inaccessible(message.clone()),
+                GraphqlErrorClass::MalformedOrAuth => ScopedUrlAction::MalformedOrAuth(message.clone()),
+                GraphqlErrorClass::RateLimited | GraphqlErrorClass::PrNotFound | GraphqlErrorClass::Transient => {
+                    ScopedUrlAction::FallbackCli
+                }
+            };
+            out.entry(url.clone())
+                .and_modify(|existing| {
+                    *existing = match (&*existing, &next) {
+                        (ScopedUrlAction::Inaccessible(_), _) => return,
+                        (_, ScopedUrlAction::Inaccessible(_)) => next.clone(),
+                        (ScopedUrlAction::MalformedOrAuth(_), _) => return,
+                        (_, ScopedUrlAction::MalformedOrAuth(_)) => next.clone(),
+                        (_, ScopedUrlAction::FallbackCli) | (ScopedUrlAction::FallbackCli, _) => {
+                            ScopedUrlAction::FallbackCli
+                        }
+                        (ScopedUrlAction::PrNotFound, ScopedUrlAction::PrNotFound) => ScopedUrlAction::PrNotFound,
+                    };
+                })
+                .or_insert(next);
+        }
+    }
+    out
 }
 
 /// repo_alias -> [(pr_alias, url)] — the aliases [`build_batch_query`] used
@@ -1059,8 +1366,12 @@ pub(crate) fn build_batch_query(
         for (pr_idx, url) in urls.iter().enumerate() {
             let number = parsed[url.as_str()].2;
             let pr_alias = format!("pr{pr_idx}");
-            let fields = fields.replace(PR_NUMBER_PLACEHOLDER, &number.to_string());
-            query.push_str(&format!(" {pr_alias}: pullRequest(number: {number}) {{ {fields} }}"));
+            let pr_fields: std::borrow::Cow<'_, str> = if fields.contains(PR_NUMBER_PLACEHOLDER) {
+                std::borrow::Cow::Owned(fields.replace(PR_NUMBER_PLACEHOLDER, &number.to_string()))
+            } else {
+                std::borrow::Cow::Borrowed(fields)
+            };
+            query.push_str(&format!(" {pr_alias}: pullRequest(number: {number}) {{ {pr_fields} }}"));
             pr_aliases.push((pr_alias, (*url).clone()));
         }
         query.push_str(" }");

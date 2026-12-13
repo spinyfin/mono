@@ -490,6 +490,7 @@ pub async fn run_one_pass_tracked(
         pass_end: clock.yield_at,
     };
     let probe: &dyn MergeProbe = &pass_probe;
+    let merge_in_flight = load_merge_in_flight_ids(work_db);
     trace.enter(PassPhase::ListCandidates, 0);
     let in_review = match work_db.list_chores_pending_merge_check() {
         Ok(items) => items,
@@ -703,25 +704,6 @@ pub async fn run_one_pass_tracked(
     // report every probed URL as unfinished even on a healthy pass.
     trace.enter(PassPhase::Probe, 1);
     let in_review_parked = parked_ids_for_pass(work_db, in_review.iter());
-    let merge_in_flight = match work_db.list_work_item_ids_with_pending_merge() {
-        Ok(mut ids) => {
-            match work_db.list_work_item_ids_in_merge_queue() {
-                Ok(queued) => ids.extend(queued),
-                Err(err) => tracing::warn!(
-                    ?err,
-                    "merge poller: could not read durable merge-queue membership; using merge requests only",
-                ),
-            }
-            Some(ids)
-        }
-        Err(err) => {
-            tracing::warn!(
-                ?err,
-                "merge poller: could not read merges in flight; probing every in-review PR in full",
-            );
-            None
-        }
-    };
     let active_products = state.tiering().active_products.clone();
     let awaiting_ci = work_db.list_reviewed_heads_awaiting_ci().unwrap_or_else(|err| {
         tracing::warn!(?err, "merge poller: failed to list reviewed heads awaiting CI");
@@ -1027,6 +1009,7 @@ pub async fn run_one_pass_tracked(
                                     work_db,
                                     &snapshot.results,
                                     publisher,
+                                    completion_handler,
                                     host,
                                     candidate,
                                     &mut outcome,
@@ -1044,13 +1027,40 @@ pub async fn run_one_pass_tracked(
                                 parked_ids = parked_ids_for_pass(work_db, parked_scope.iter().copied());
                                 // Rebounce acts on queued PRs, which are all in the full
                                 // tier; a PR watched only for merge or close has no
-                                // queue entry this poller is responsible for.
-                                let rebounce_in_review: Vec<PendingMergeCheck> = in_review
-                                    .iter()
-                                    .filter(|candidate| !unwalked.contains(&candidate.pr_url))
-                                    .cloned()
-                                    .collect();
-                                run_merge_queue_rebounce_pass_with_context(
+                                // queue entry this poller is responsible for. Idle
+                                // in-review PRs with no merge in flight and unchanged
+                                // `(head_ref_oid, updated_at)` re-check on the shallow
+                                // interval rather than every 60 s pass.
+                                let now = tokio::time::Instant::now();
+                                let rebounce_in_review: Vec<PendingMergeCheck> = {
+                                    let tiering = state.tiering();
+                                    in_review
+                                        .iter()
+                                        .filter(|candidate| !unwalked.contains(&candidate.pr_url))
+                                        .filter(|candidate| {
+                                            let merging = merge_in_flight
+                                                .as_ref()
+                                                .is_none_or(|ids| ids.contains(&candidate.work_item_id));
+                                            if merging {
+                                                return true;
+                                            }
+                                            let Some(Ok(probed)) = snapshot.results.get(&candidate.pr_url) else {
+                                                return false;
+                                            };
+                                            if probed.in_merge_queue || probed.auto_merge_enabled {
+                                                return true;
+                                            }
+                                            tiering.memory.should_check_dequeue(
+                                                &candidate.pr_url,
+                                                probed.head_ref_oid.as_deref(),
+                                                probed.updated_at.as_deref(),
+                                                now,
+                                            )
+                                        })
+                                        .cloned()
+                                        .collect()
+                                };
+                                let observed_dequeue_urls = run_merge_queue_rebounce_pass_with_context(
                                     work_db,
                                     publisher,
                                     &rebounce_in_review,
@@ -1059,10 +1069,26 @@ pub async fn run_one_pass_tracked(
                                     crate::merge_queue::QueueExitContext {
                                         completion_handler,
                                         host,
+                                        probe_results: Some(&snapshot.results),
+                                        merge_in_flight: merge_in_flight.as_ref(),
                                     },
                                     &mut outcome,
                                 )
                                 .await;
+                                if !observed_dequeue_urls.is_empty() {
+                                    let checked_at = tokio::time::Instant::now();
+                                    let mut tiering = state.tiering();
+                                    for url in &observed_dequeue_urls {
+                                        if let Some(Ok(probed)) = snapshot.results.get(url) {
+                                            tiering.memory.record_dequeue_checked(
+                                                url,
+                                                probed.head_ref_oid.as_deref(),
+                                                probed.updated_at.as_deref(),
+                                                checked_at,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         // Reviewer-fallback: tasks held in `active` (PendingReview)
@@ -1285,25 +1311,86 @@ pub async fn run_one_pass_tracked(
     sample_review_pool_gauges(work_db, &mut outcome);
     trace.end();
 
-    let observations = poll_observations(&probe_urls, &snapshot.results);
+    let merging_urls = urls_for_ids(
+        in_review
+            .iter()
+            .chain(blocked_conflict.iter())
+            .chain(blocked_ci.iter())
+            .chain(blocked_other.iter())
+            .chain(stranded_blocked.iter()),
+        merge_in_flight.as_ref(),
+    );
+    let observations = poll_observations_with_ci(&probe_urls, &snapshot.results, probe, Some(&merging_urls));
     (outcome, observations)
 }
 
+pub(crate) fn load_merge_in_flight_ids(work_db: &WorkDb) -> Option<std::collections::HashSet<String>> {
+    match work_db.list_work_item_ids_with_pending_merge() {
+        Ok(mut ids) => {
+            match work_db.list_work_item_ids_in_merge_queue() {
+                Ok(queued) => ids.extend(queued),
+                Err(err) => tracing::warn!(
+                    ?err,
+                    "merge poller: could not read durable merge-queue membership; using merge requests only",
+                ),
+            }
+            Some(ids)
+        }
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "merge poller: could not read merges in flight; probing every in-review PR in full",
+            );
+            None
+        }
+    }
+}
+
+pub(crate) fn urls_for_ids<'a>(
+    candidates: impl IntoIterator<Item = &'a PendingMergeCheck>,
+    ids: Option<&std::collections::HashSet<String>>,
+) -> std::collections::HashSet<String> {
+    let Some(ids) = ids else {
+        return std::collections::HashSet::new();
+    };
+    candidates
+        .into_iter()
+        .filter(|c| ids.contains(&c.work_item_id))
+        .map(|c| c.pr_url.clone())
+        .collect()
+}
+
 /// Classify each probed URL into the tier that should drive its adaptive
-/// polling. Shared by the full sweep and the batched adaptive reconcile so
-/// both feed [`PrPollSchedule`] through identical rules: a URL whose probe
-/// failed yields `None` (no adaptive slot — the full sweep re-probes it).
-pub(crate) fn poll_observations(
+/// polling, demoting CI-only `Hot` PRs (`clean` mergeability, not queued, no
+/// merge request in flight) to `Cold` while `CiObservations` already holds an
+/// active interest on them so `PrPollSchedule` does not duplicate
+/// `CiObservations`'s `30s -> 240s` polling schedule.
+pub(crate) fn poll_observations_with_ci(
     pr_urls: &[String],
     results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
+    probe: &dyn MergeProbe,
+    merging_urls: Option<&std::collections::HashSet<String>>,
 ) -> Vec<PollObservation> {
+    let ci_subscribed: std::collections::HashSet<String> =
+        crate::shared_ci::interested_urls(probe).into_iter().collect();
     pr_urls
         .iter()
         .map(|url| {
-            let tier = results
-                .get(url)
-                .and_then(|r| r.as_ref().ok())
-                .and_then(poll_tier_for_probe);
+            let tier = results.get(url).and_then(|r| r.as_ref().ok()).and_then(|pr_probe| {
+                let raw = poll_tier_for_probe(pr_probe)?;
+                if raw == PollTier::Hot
+                    && ci_subscribed.contains(url)
+                    && !merging_urls.is_some_and(|urls| urls.contains(url))
+                    && let PrLifecycleState::Open(open) = &pr_probe.state
+                    && !pr_probe.in_merge_queue
+                    && !pr_probe.auto_merge_enabled
+                    && open.mergeability == OpenPrMergeability::Clean
+                    && matches!(open.ci, OpenPrCiStatus::InFlight)
+                {
+                    return Some(PollTier::Cold);
+                }
+                Some(raw)
+            });
             (url.clone(), tier)
         })
         .collect()

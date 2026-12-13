@@ -117,13 +117,23 @@ impl GhCallTimer {
         match result {
             Err(_) => self.finish(GhOutcome::Error, None),
             Ok(output) if !output.status.success() => {
+                // `gh api graphql` exits non-zero whenever a GraphQL HTTP 200
+                // response carries a top-level `errors` array, while still
+                // printing the JSON response body (including `data.rateLimit`)
+                // to stdout. Parse `body` so partial-batch errors still report
+                // their true GraphQL point cost while keeping `GhOutcome::Error`.
+                let body: Option<serde_json::Value> = serde_json::from_slice(&output.stdout).ok();
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let outcome = if classify::is_rate_limited(&stderr) {
+                let body_rate_limited = body
+                    .as_ref()
+                    .and_then(|b| b.get("errors"))
+                    .is_some_and(|errors| classify::is_rate_limited(&errors.to_string()));
+                let outcome = if classify::is_rate_limited(&stderr) || body_rate_limited {
                     GhOutcome::RateLimited
                 } else {
                     GhOutcome::Error
                 };
-                self.finish(outcome, None);
+                self.finish(outcome, body.as_ref());
             }
             Ok(output) => {
                 let body: Option<serde_json::Value> = serde_json::from_slice(&output.stdout).ok();
@@ -326,5 +336,24 @@ mod tests {
         });
         assert_eq!(samples[0].outcome, GhOutcome::Ok);
         assert_eq!(samples[0].points(), 0);
+    }
+
+    #[test]
+    fn nonzero_graphql_exit_with_partial_body_keeps_error_and_records_cost() {
+        let samples = capture(|| {
+            GhCallTimer::start_args(&["api", "graphql", "-f", "query={}"]).finish_process(&output(
+                1,
+                r#"{"data":{"rateLimit":{"cost":3,"limit":5000,"remaining":4200,"used":800,"resetAt":"2026-07-24T17:00:00Z"},"repo0":{"pr0":null}},"errors":[{"type":"NOT_FOUND","path":["repo0","pr0"],"message":"Could not resolve to a PullRequest."}]}"#,
+                "gh: Could not resolve to a PullRequest.",
+            ));
+            GhCallTimer::start_args(&["api", "graphql", "-f", "query={}"]).finish_process(&output(
+                1,
+                r#"{"errors":[{"type":"RATE_LIMITED","message":"quota exhausted"}]}"#,
+                "gh: GraphQL error",
+            ));
+        });
+        assert_eq!(samples[0].outcome, GhOutcome::Error);
+        assert_eq!(samples[0].points(), 3);
+        assert_eq!(samples[1].outcome, GhOutcome::RateLimited);
     }
 }
