@@ -14,7 +14,9 @@
 //! This module takes only plain review inputs and never sees an experiment key.
 
 use crate::brief::ReviewBriefPacket;
-use crate::render::{MIRROR_TESTS_RUBRIC, ReviewerReportDestination, render_merged_parent_deletion_block};
+use crate::render::{
+    KILL_SWITCH_RUBRIC, MIRROR_TESTS_RUBRIC, ReviewerReportDestination, render_merged_parent_deletion_block,
+};
 use crate::types::{PrReviewContext, ReviewFindingCategory, ReviewFindingSeverity, ReviewScope};
 
 /// One finding from the immediately preceding pre-merge review round.
@@ -536,7 +538,8 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                the PR.\n\
              - **Tests** (`tests`) — missing or weakened tests for behaviour changed by the \
                PR.\n\
-             {MIRROR_TESTS_RUBRIC}"
+             {MIRROR_TESTS_RUBRIC}\n\
+             {KILL_SWITCH_RUBRIC}"
         ),
         (ReviewScope::DocsOnly, true) => format!(
             "## Full-PR re-review rubric — docs-only PR\n\
@@ -578,7 +581,8 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                the delta.\n\
              - **Tests** (`tests`) — missing or weakened tests for behaviour changed by the \
                delta.\n\
-             {MIRROR_TESTS_RUBRIC}"
+             {MIRROR_TESTS_RUBRIC}\n\
+             {KILL_SWITCH_RUBRIC}"
         ),
         (ReviewScope::DocsOnly, false) => "## Delta review rubric — docs-only PR\n\
              \n\
@@ -905,5 +909,19 @@ mod tests {
         );
         assert!(prompt.contains("## Delta diff"));
         assert!(prompt.contains("came in from the base branch"));
+    }
+
+    #[test]
+    fn delta_and_full_code_rubrics_include_runtime_kill_switch_rule() {
+        let delta_prompt = render_with(
+            &DeltaRereviewContext::builder()
+                .prior_round(sample_prior_round())
+                .delta_diff_content("diff --git a/src/a.rs b/src/a.rs\n+x();\n")
+                .build(),
+        );
+        assert!(delta_prompt.contains("Runtime kill switches"));
+
+        let full_prompt = render_with(&DeltaRereviewContext::builder().history_rewritten(true).build());
+        assert!(full_prompt.contains("Runtime kill switches"));
     }
 }

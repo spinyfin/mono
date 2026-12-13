@@ -1096,6 +1096,22 @@ pub(crate) const MIRROR_TESTS_RUBRIC: &str = "- **Mirror tests** *(first-class, 
                from the same source, not written out by hand. \
                (`category: \"tests\"`)\n";
 
+pub(crate) const KILL_SWITCH_RUBRIC: &str = "- **Runtime kill switches** *(first-class, explicit check)* — any \
+               potentially breaking new behaviour (blocking, gating, rerouting \
+               or refusing work; quota/limit enforcement; admission control; \
+               routing changes; new or changed calls to GitHub or other \
+               external services, including polling, sweeps, watchers and their \
+               rates; new background or periodic activity; or changes to merge, \
+               review, CI or dispatch flow) must ship behind an engine feature \
+               flag that turns the new behaviour off at runtime with no code \
+               change, restart or database edit, restoring the previous \
+               behaviour. Missing a runtime kill switch for such a change is a \
+               `high`-severity finding (`category: \"architecture\"`). For an \
+               ordinary improvement that is not a gated trial and not \
+               explicitly dark-launched in the brief, the flag must default ON \
+               (emergency off switch, not a launch gate); defaulting it OFF is \
+               a `medium`-severity finding (`category: \"architecture\"`).\n";
+
 pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
     match scope {
         ReviewScope::Code => ["## Review rubric — code PR\n\
@@ -1250,6 +1266,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                edge-case tests. (`category: \"tests\"`)\n\
 ",
             MIRROR_TESTS_RUBRIC,
+            KILL_SWITCH_RUBRIC,
             "- **Edge cases/gotchas** — boundary conditions, nullability, \
                concurrency, failure modes. (`category: \"edgecase\"`)\n\
              \n\
@@ -2805,5 +2822,32 @@ mod tests {
             instructions.contains("planner.rs") && instructions.contains("magic_wand.rs"),
             "instructions must name the existing modules to reuse"
         );
+    }
+
+    #[test]
+    fn code_rubric_includes_runtime_kill_switch_rule_and_docs_rubric_omits_it() {
+        let code_prompt = render_reviewer_initial_prompt(
+            "Add poller",
+            "Poll GitHub more often.",
+            "https://github.com/org/repo/pull/99",
+            "/tmp/out.json",
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(code_prompt.contains("Runtime kill switches"));
+        assert!(code_prompt.contains("`high`-severity finding"));
+        assert!(code_prompt.contains("`medium`-severity finding"));
+
+        let docs_prompt = render_reviewer_initial_prompt(
+            "Update docs",
+            "Edit README.",
+            "https://github.com/org/repo/pull/100",
+            "/tmp/out.json",
+            ReviewScope::DocsOnly,
+            None,
+            "org/repo",
+        );
+        assert!(!docs_prompt.contains("Runtime kill switches"));
     }
 }
