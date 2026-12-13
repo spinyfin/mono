@@ -10,3 +10,8 @@ MODULE.bazel.lock
 
 # Node dependencies
 node_modules/
+
+# Vendored GitHub GraphQL schema: upstream's document, rewritten one
+# definition per line by //tools/boss/github-graphql-schema:compact_schema so a
+# refresh diffs per type. Its layout is owned by that tool, like a lockfile's.
+tools/boss/github-graphql-schema/schema/github.graphql

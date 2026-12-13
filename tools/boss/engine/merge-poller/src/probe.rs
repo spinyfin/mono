@@ -331,20 +331,33 @@ impl ProbeDepth {
 /// Together these cut a typical probe from ~300 requested nodes to ~51 —
 /// roughly a 6x GraphQL-cost reduction with no behavioural loss for any
 /// realistically-shaped PR.
+///
+/// `isRequired` is a field of the two `StatusCheckRollupContext` union
+/// members (`CheckRun`, `StatusContext`), not of the union, so it is selected
+/// inside each member's fragment; GitHub rejects a selection made directly on
+/// the union and fails the whole query. It answers "required for *which* PR",
+/// so it takes that PR's number: [`build_batch_query`] substitutes
+/// [`PR_NUMBER_PLACEHOLDER`] with each aliased PR's own number.
 macro_rules! rollup_context_node_fields {
     () => {
         concat!(
-            "__typename isRequired ",
+            "__typename ",
             // `completedAt` is requested for one reader only: it is the episode
             // discriminator `trunk_queue_adopt` keys adoption on (a head sha is not
             // one — a PR can be queued twice on an unchanged head) and the only
             // datum that says how old an eviction is. It is a scalar on a node
             // already being fetched, so it costs no extra GraphQL nodes.
-            "... on CheckRun { name status conclusion detailsUrl startedAt completedAt } ",
-            "... on StatusContext { context state targetUrl createdAt }"
+            "... on CheckRun { name status conclusion detailsUrl startedAt completedAt ",
+            "isRequired(pullRequestNumber: <pr-number>) } ",
+            "... on StatusContext { context state targetUrl createdAt ",
+            "isRequired(pullRequestNumber: <pr-number>) }"
         )
     };
 }
+
+/// Stands in for the aliased PR's number in a per-PR selection set (see
+/// [`rollup_context_node_fields`]); [`build_batch_query`] replaces it.
+pub(crate) const PR_NUMBER_PLACEHOLDER: &str = "<pr-number>";
 
 pub(crate) const PR_PROBE_FIELDS: &str = concat!(
     "repository { defaultBranchRef { name } } ",
@@ -599,6 +612,10 @@ impl CommandMergeProbe {
         };
         let body: serde_json::Value = match output {
             Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
+                Ok(v) if let Some(messages) = crate::query_rejection::request_error_messages(&v) => {
+                    out.extend(crate::query_rejection::reject("probe", &messages, &order));
+                    return out;
+                }
                 Ok(v) => v,
                 Err(err) => {
                     tracing::warn!(%err, "merge poller: invalid batched probe response; retrying in halves");
@@ -659,6 +676,13 @@ impl CommandMergeProbe {
                     return out;
                 }
                 match serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                    // A query GitHub rejects as invalid fails the same way at
+                    // every size: halving it or probing each PR alone only
+                    // multiplies the failed calls.
+                    Ok(v) if let Some(messages) = crate::query_rejection::request_error_messages(&v) => {
+                        out.extend(crate::query_rejection::reject("probe", &messages, &order));
+                        return out;
+                    }
                     Ok(v) if v.get("data").is_some_and(|data| data.is_object()) => v,
                     _ => {
                         // No usable body identifies affected PRs. Retry in
@@ -864,6 +888,10 @@ impl CommandMergeProbe {
                     break;
                 }
             };
+            if let Some(messages) = crate::query_rejection::request_error_messages(&body) {
+                crate::query_rejection::record("rollup_context_page", &messages, order.len());
+                break;
+            }
             record_rate_limit(&body);
             let page_nodes = walk_batch_response(&body, &alias_map);
             let mut next = HashMap::new();
@@ -907,7 +935,7 @@ fn build_context_page_query(
             let pr_alias = format!("pr{pr_idx}");
             query.push_str(&format!(
                 " {pr_alias}: pullRequest(number: {number}) {{ commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {ROLLUP_CONTEXT_PAGE_SIZE}, after: \"{cursor}\") {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {} }} }} }} }} }} }} }}",
-                rollup_context_node_fields!()
+                rollup_context_node_fields!().replace(PR_NUMBER_PLACEHOLDER, &number.to_string())
             ));
             pr_aliases.push((pr_alias, (*url).clone()));
         }
@@ -992,6 +1020,7 @@ pub(crate) type BatchAliasMap = Vec<(String, Vec<(String, String)>)>;
 /// `pullRequest(...)` block's selection set (callers pass [`PR_PROBE_FIELDS`]
 /// for lifecycle probing or [`DEQUEUE_EVENTS_FIELDS`] for merge-queue
 /// dequeue-event polling — same aliasing/grouping logic, different payload).
+/// Every [`PR_NUMBER_PLACEHOLDER`] in `fields` becomes that block's PR number.
 /// Also requests [`boss_gh_telemetry::RATE_LIMIT_SELECTION`] at the query's
 /// top level so every batched call doubles as a quota reading, at zero extra
 /// cost (querying `rateLimit` itself doesn't consume quota).
@@ -1030,6 +1059,7 @@ pub(crate) fn build_batch_query(
         for (pr_idx, url) in urls.iter().enumerate() {
             let number = parsed[url.as_str()].2;
             let pr_alias = format!("pr{pr_idx}");
+            let fields = fields.replace(PR_NUMBER_PLACEHOLDER, &number.to_string());
             query.push_str(&format!(" {pr_alias}: pullRequest(number: {number}) {{ {fields} }}"));
             pr_aliases.push((pr_alias, (*url).clone()));
         }

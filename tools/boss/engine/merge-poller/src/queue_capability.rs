@@ -65,7 +65,7 @@ impl CommandMergeProbe {
         let available = if probe.in_merge_queue {
             true
         } else {
-            let query = "query($owner:String!,$repo:String!,$branch:String!) { repository(owner:$owner,name:$repo) { mergeQueue(branch:$branch) { id } } }";
+            let query = MERGE_QUEUE_CAPABILITY_QUERY;
             let output = self
                 .output(&[
                     "api",
@@ -100,6 +100,9 @@ impl CommandMergeProbe {
         Some(available)
     }
 }
+
+/// Whether `$branch` of `$owner/$repo` has a GitHub merge queue.
+pub(crate) const MERGE_QUEUE_CAPABILITY_QUERY: &str = "query($owner:String!,$repo:String!,$branch:String!) { repository(owner:$owner,name:$repo) { mergeQueue(branch:$branch) { id } } }";
 
 pub(crate) fn parse_capability(body: &serde_json::Value) -> Option<bool> {
     if body

@@ -1,0 +1,8 @@
+[package]
+name = "boss-github-graphql-schema"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[dependencies]
+apollo-compiler = { workspace = true }

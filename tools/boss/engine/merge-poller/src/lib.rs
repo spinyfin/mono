@@ -112,6 +112,7 @@ mod probe;
 mod probe_budget;
 mod probe_ci;
 mod probe_tier;
+mod query_rejection;
 mod queue_capability;
 mod schedule;
 mod shared_ci;

@@ -186,6 +186,7 @@ mod tests {
                 "merge_poller.passes",
                 "merge_poller.pr_recheck_recovered",
                 "merge_poller.pr_recheck_unresolved",
+                "merge_poller.probe_query_rejected",
                 "merge_poller.revision_invalidated",
                 "merge_poller.trunk_episodes_adopted",
                 "merge_poller.worker_stopped_on_review",

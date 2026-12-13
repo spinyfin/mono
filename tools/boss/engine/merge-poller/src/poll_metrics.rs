@@ -327,6 +327,7 @@ pub fn init(registry: &Registry) {
     registry.register_counter(&REVIEW_ADMISSION_RECOVERED);
     registry.register_counter(&REVIEW_BATCH_REAPED);
     crate::pass_trace::register_pass_metrics(registry);
+    crate::query_rejection::register(registry);
 }
 
 // ── GitHub API quota budget ─────────────────────────────────────────────
@@ -496,7 +497,7 @@ pub(crate) fn record_rate_limit_remaining(remaining: i64, source: &str) {
 /// the budget unchanged (see [`record_rate_limit`]), exactly like a batched
 /// response that never carried the field.
 pub(crate) async fn refresh_rate_limit_budget() {
-    let query = format!("query={{ {} }}", boss_gh_telemetry::RATE_LIMIT_SELECTION);
+    let query = format!("query={}", rate_limit_refresh_query());
     let Ok(output) = gh_output(&["api", "graphql", "-f", &query]).await else {
         return;
     };
@@ -506,6 +507,11 @@ pub(crate) async fn refresh_rate_limit_budget() {
     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
         record_rate_limit(&body);
     }
+}
+
+/// The quota-only query [`refresh_rate_limit_budget`] sends.
+pub(crate) fn rate_limit_refresh_query() -> String {
+    format!("{{ {} }}", boss_gh_telemetry::RATE_LIMIT_SELECTION)
 }
 
 /// Whether a `gh` failure's stderr indicates the request was itself

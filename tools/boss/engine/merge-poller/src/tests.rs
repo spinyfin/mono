@@ -669,6 +669,8 @@ mod deferred_review_admission_tests;
 #[cfg(test)]
 mod dequeue_batch_tests;
 #[cfg(test)]
+mod graphql_query_tests;
+#[cfg(test)]
 mod host_tests;
 #[cfg(test)]
 mod merge_queue_tests;

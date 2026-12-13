@@ -126,7 +126,9 @@ rust_test(
         proc_macro_dev = True,
     ),
     shard_count = 4,
-    deps = [d for d in POLLER_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + all_crate_deps(
+    deps = [d for d in POLLER_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + [
+        "//tools/boss/github-graphql-schema",
+    ] + all_crate_deps(
         normal = True,
         normal_dev = True,
     ),
