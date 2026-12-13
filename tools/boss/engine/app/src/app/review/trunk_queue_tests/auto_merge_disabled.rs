@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 struct AutoMergeDisabledExecutor {
     calls: std::sync::atomic::AtomicUsize,
+    behind: bool,
 }
 
 #[async_trait::async_trait]
@@ -13,6 +14,12 @@ impl merge_when_ready::DirectMergeExecutor for AutoMergeDisabledExecutor {
 
     async fn execute(&self, _pr_url: &str) -> anyhow::Result<merge_when_ready::DirectMergeSuccess> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.behind {
+            return Err(merge_when_ready::WaitingForBranchUpdate {
+                head_sha: "head-1".to_owned(),
+            }
+            .into());
+        }
         Err(merge_when_ready::WaitingForChecks {
             head_sha: "head-1".to_owned(),
         }
@@ -21,10 +28,13 @@ impl merge_when_ready::DirectMergeExecutor for AutoMergeDisabledExecutor {
 }
 
 #[tokio::test]
-async fn disabled_auto_merge_accepts_a_durable_waiting_request() {
-    for deferred_conflict in [false, true] {
+async fn disabled_auto_merge_and_behind_accept_durable_waiting_requests() {
+    for (deferred_conflict, behind) in [(false, false), (true, false), (false, true), (true, true)] {
         let server = MockServer::start().await;
-        let executor = Arc::new(AutoMergeDisabledExecutor::default());
+        let executor = Arc::new(AutoMergeDisabledExecutor {
+            behind,
+            ..Default::default()
+        });
         let (state, _temp) =
             test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(executor.clone()));
         let product = create_test_product_with_repo(&state.work_db, "widget", Some("git@github.com:acme/widget.git"));
@@ -80,8 +90,16 @@ async fn disabled_auto_merge_accepts_a_durable_waiting_request() {
         let intent = task.merge_intent.expect("accepted request is durable");
         assert!(intent.is_active());
         assert_eq!(intent.approved_head_sha.as_deref(), Some("head-1"));
-        assert_eq!(intent.reason.as_deref(), Some("waiting_for_checks"));
-        assert_eq!(intent.detail.as_deref(), Some("Will merge when checks pass"));
+        if behind {
+            assert_eq!(intent.reason.as_deref(), Some("waiting_for_branch_update"));
+            assert_eq!(
+                intent.detail.as_deref(),
+                Some("The approved branch needs an update from its base before merging.")
+            );
+        } else {
+            assert_eq!(intent.reason.as_deref(), Some("waiting_for_checks"));
+            assert_eq!(intent.detail.as_deref(), Some("Will merge when checks pass"));
+        }
         assert_eq!(
             state.work_db.open_conflict_deferral(&chore.id).unwrap().is_some(),
             deferred_conflict

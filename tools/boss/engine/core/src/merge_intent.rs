@@ -26,9 +26,7 @@ use boss_protocol::{
 };
 
 use crate::merge_mechanism::MergeMechanism;
-use crate::merge_when_ready::{
-    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
-};
+use crate::merge_when_ready::{DirectMergeExecutor, MergeFailure, MergeNotAnswered};
 use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb};
 
 /// How many times the engine resubmits the same head before asking for review.
@@ -508,7 +506,10 @@ async fn settle_with_options(
         return Ok(None);
     };
     // The waiting continuation owns this request until it submits or pauses it.
-    if intent.reason.as_deref() == Some("waiting_for_checks") {
+    if matches!(
+        intent.reason.as_deref(),
+        Some("waiting_for_checks" | "waiting_for_branch_update" | "updating_branch" | "branch_update_ci")
+    ) {
         return Ok(None);
     }
     if db.is_parked_or_assume_not(&candidate.work_item_id, "settle merge intent") {
@@ -818,6 +819,11 @@ async fn remerge(
     }
     let accepted = match result {
         Ok(accepted) => accepted,
+        Err(err) if err.is::<crate::merge_when_ready::WaitingForBranchUpdate>() => {
+            forget_unanswered_remerges(&intent.id);
+            db.wait_for_merge_branch_update(&intent.id, &head)?;
+            return Ok(None);
+        }
         Err(err) if resolving && matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
             forget_unanswered_remerges(&intent.id);
             crate::merge_when_ready::note_conflict_continuation_refusal(
@@ -827,7 +833,7 @@ async fn remerge(
             );
             return Ok(None);
         }
-        Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
+        Err(err) if resolving && crate::merge_when_ready::waiting_head(&err).is_some() => {
             forget_unanswered_remerges(&intent.id);
             return Ok(None);
         }

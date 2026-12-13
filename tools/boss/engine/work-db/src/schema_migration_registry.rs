@@ -764,6 +764,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_blocking::migrate,
         },
         Migration {
+            id: crate::merge_branch_updates::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::merge_branch_updates::migrate,
+        },
+        Migration {
             id: merge_conflict_merging::CONFIRMED_REVISIONS_MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_conflict_merging::migrate_confirmed_revisions,

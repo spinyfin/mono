@@ -544,18 +544,47 @@ enum BossCardStatusCapture {
         }
     }
 
+    private enum MergeFixtureError: Error {
+        case malformed
+    }
+
     static func startMergePopover(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let blockerState = CommandLine.arguments.first { $0.hasPrefix("--capture-ended-blocker=") }
             .map { String($0.dropFirst("--capture-ended-blocker=".count)) }
         let capabilityState = CommandLine.arguments.first { $0.hasPrefix("--capture-queue-capability=") }
             .map { String($0.dropFirst("--capture-queue-capability=".count)) }
-        let fixtures = capabilityState.map { queueCapabilityFixtures(legacy: $0 == "before") } ?? mergePopoverFixtures()
+        let fixturePath = CommandLine.arguments.first { $0.hasPrefix("--capture-merge-fixture=") }
+            .map { String($0.dropFirst("--capture-merge-fixture=".count)) }
+        let fixtures: [(String, WorkCardSnapshot)]
+        if let fixturePath {
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
+                guard let payloads = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                    throw MergeFixtureError.malformed
+                }
+                let tasks = payloads.compactMap { EngineClient.parseTask($0) }
+                precondition(tasks.count == payloads.count, "Every capture task must parse")
+                let context = WorkCardSnapshotContext(
+                    column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
+                )
+                fixtures = tasks.enumerated().map { index, task in
+                    ("State \(index + 1)", WorkCardSnapshot.build(task: task, context: context))
+                }
+            } catch {
+                fputs("Merge fixture capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        } else {
+            fixtures = capabilityState.map { queueCapabilityFixtures(legacy: $0 == "before") } ?? mergePopoverFixtures()
+        }
         let items = fixtures.filter { heading, _ in
             guard let blockerState else { return true }
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
-        let captureHeight: CGFloat = capabilityState != nil ? 620 : blockerState == nil ? 3800 : 430
+        let captureHeight: CGFloat = fixturePath != nil
+            ? CGFloat(items.count * 310 + 100)
+            : capabilityState != nil ? 620 : blockerState == nil ? 3800 : 430
         let mergeActions = WorkMergeActionHandlers(startReview: {}, requestMerge: {})
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())

@@ -191,6 +191,10 @@ extension EngineClient {
     }
 
     func parseTask(_ payload: [String: Any]) -> WorkTask? {
+        Self.parseTask(payload)
+    }
+
+    static func parseTask(_ payload: [String: Any]) -> WorkTask? {
         guard let id = payload["id"] as? String,
               let productId = payload["product_id"] as? String,
               let kind = payload["kind"] as? String,
@@ -249,7 +253,7 @@ extension EngineClient {
             prMergeableState: payload["pr_mergeable_state"] as? String,
             conflictResolutionDeferred: payload["conflict_resolution_deferred"] as? Bool ?? false,
             autoStopNotice: AutoStopNotice.parse(payload["auto_stop_notice"]),
-            externalRef: parseExternalRef(payload["external_ref"]),
+            externalRef: Self.parseExternalRef(payload["external_ref"]),
             parentTaskId: payload["parent_task_id"] as? String,
             revisionSeq: (payload["revision_seq"] as? NSNumber)?.intValue,
             revisionParentPrUrl: payload["revision_parent_pr_url"] as? String,
@@ -284,7 +288,7 @@ extension EngineClient {
             prUpdatedAt: payload["pr_updated_at"] as? String,
             reviewBlockedReason: payload["review_blocked_reason"] as? String,
             reviewBlockedCategory: payload["review_blocked_category"] as? String,
-            docLinkState: parseDocLinkState(payload["doc_link_state"]),
+            docLinkState: Self.parseDocLinkState(payload["doc_link_state"]),
             reviewGuideLifecycle: payload["review_guide_lifecycle"] as? String,
             reviewGuideReadableVersionId: payload["review_guide_readable_version_id"] as? String,
             reviewGuideSelectedComparisonId: payload["review_guide_selected_comparison_id"] as? String,
@@ -297,7 +301,7 @@ extension EngineClient {
             dispatchFailedReason: payload["dispatch_failed_reason"] as? String,
             dispatchFailedError: payload["dispatch_failed_error"] as? String,
             dispatchFailedAt: payload["dispatch_failed_at"] as? String,
-            tags: parseWorkItemTags(payload["tags"]),
+            tags: Self.parseWorkItemTags(payload["tags"]),
             operatorQuestion: OperatorQuestion.parse(payload["operator_question"]),
             navigator: NavigatorProjection.parse(payload["navigator"])
         )
@@ -307,6 +311,10 @@ extension EngineClient {
     /// → `[]` so pre-feature engines and zero-tag rows collapse the UI row.
     /// Non-string entries are dropped rather than failing the whole task.
     func parseWorkItemTags(_ value: Any?) -> [String] {
+        Self.parseWorkItemTags(value)
+    }
+
+    static func parseWorkItemTags(_ value: Any?) -> [String] {
         guard let raw = value as? [Any] else { return [] }
         return raw.compactMap { entry in
             guard let s = entry as? String else { return nil }
@@ -321,6 +329,10 @@ extension EngineClient {
     /// `ProjectDesignDocState` Codable decoder so the resolved/broken/
     /// not_set shapes stay in lockstep with the project RPC path.
     func parseDocLinkState(_ value: Any?) -> ProjectDesignDocState? {
+        Self.parseDocLinkState(value)
+    }
+
+    static func parseDocLinkState(_ value: Any?) -> ProjectDesignDocState? {
         guard let value, !(value is NSNull),
               let data = try? JSONSerialization.data(withJSONObject: value)
         else { return nil }
@@ -328,6 +340,10 @@ extension EngineClient {
     }
 
     func parseExternalRef(_ value: Any?) -> WorkItemExternalRef? {
+        Self.parseExternalRef(value)
+    }
+
+    static func parseExternalRef(_ value: Any?) -> WorkItemExternalRef? {
         guard let dict = value as? [String: Any],
               let kind = dict["kind"] as? String,
               let canonicalID = dict["canonical_id"] as? String,

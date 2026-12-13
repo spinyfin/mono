@@ -459,6 +459,20 @@ impl ConflictHandling for CoreSweepHost {
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
     ) -> bool {
+        if crate::merge_branch_update::reconcile(
+            work_db,
+            publisher,
+            candidate,
+            probe,
+            self.merge.executor.as_ref(),
+            self.feature_flags
+                .as_deref()
+                .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_BEHIND_UPDATE_FLAG)),
+        )
+        .await
+        {
+            return true;
+        }
         crate::merge_when_ready::resume_waiting_merge(
             work_db,
             publisher,

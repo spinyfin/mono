@@ -15,7 +15,7 @@ use boss_gh_telemetry::{callers, scope as gh_scope};
 mod command_error;
 
 use command_error::MergeMode;
-pub use command_error::{MergeFailure, MergeabilityUnsettled, WaitingForChecks};
+pub use command_error::{MergeFailure, MergeabilityUnsettled, WaitingForBranchUpdate, WaitingForChecks, waiting_head};
 
 #[path = "merge_waiting.rs"]
 mod waiting;
@@ -167,6 +167,11 @@ pub async fn gh_disarm_auto_merge(pr_url: &str) -> Result<()> {
 pub trait DirectMergeExecutor: Send + Sync {
     async fn execute(&self, pr_url: &str) -> Result<DirectMergeSuccess>;
 
+    /// Merge the base through GitHub's expected-head guarded update operation.
+    async fn update_branch(&self, _pr_url: &str, _head: &str) -> Result<String> {
+        Err(anyhow!("this executor cannot update branches"))
+    }
+
     /// Like [`Self::execute`], but when `expected_head_sha` is `Some`, pins
     /// `--match-head-commit` directly to that SHA, regardless of the probe head.
     async fn execute_matching_head(&self, pr_url: &str, expected_head_sha: Option<&str>) -> Result<DirectMergeSuccess> {
@@ -206,7 +211,7 @@ async fn execute_observed(
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis);
     let result = executor.execute(&candidate.pr_url).await;
     if let Err(err) = &result
-        && !err.is::<WaitingForChecks>()
+        && waiting_head(err).is_none()
     {
         db.observe_merge_lifecycle_detail(
             &candidate.work_item_id,
@@ -255,12 +260,8 @@ pub async fn disarm_stopped_merge(
                             let _ = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
                             Ok(None)
                         }
-                        Err(err) if err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>() => {
-                            let head_sha = err
-                                .downcast_ref::<WaitingForChecks>()
-                                .map(|w| w.head_sha.as_str())
-                                .or_else(|| err.downcast_ref::<MergeabilityUnsettled>().map(|u| u.head_sha.as_str()))
-                                .expect("typed waiting or unsettled result");
+                        Err(err) if waiting_head(&err).is_some() => {
+                            let head_sha = waiting_head(&err).expect("typed waiting result");
                             db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
                             db.record_waiting_merge_rearm(&candidate.work_item_id, &candidate.pr_url, head_sha, &rearmed.id)?;
                             Ok(Some("merge_waiting_for_checks"))
@@ -558,12 +559,8 @@ pub async fn resume_after_conflict(
                     }
                 }
             }
-            Err(err) if err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>() => {
-                let head_sha = err
-                    .downcast_ref::<WaitingForChecks>()
-                    .map(|w| w.head_sha.as_str())
-                    .or_else(|| err.downcast_ref::<MergeabilityUnsettled>().map(|u| u.head_sha.as_str()))
-                    .expect("typed waiting or unsettled result");
+            Err(err) if waiting_head(&err).is_some() => {
+                let head_sha = waiting_head(&err).expect("typed waiting result");
                 if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
                     db.hold_merge_intent_after_conflict(&intent)?;
                 } else if !db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
@@ -613,6 +610,10 @@ pub async fn resume_after_conflict(
 
 #[async_trait]
 impl DirectMergeExecutor for CommandDirectMergeExecutor {
+    async fn update_branch(&self, pr_url: &str, head: &str) -> Result<String> {
+        crate::merge_branch_update::update_on_github(&boss_github::gh_runner::CommandGhRunner, pr_url, head).await
+    }
+
     async fn execute(&self, pr_url: &str) -> Result<DirectMergeSuccess> {
         gh_merge_when_ready(pr_url).await
     }

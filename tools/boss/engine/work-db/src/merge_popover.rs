@@ -713,6 +713,32 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
     }
     let requested = task.merge_intent.as_ref().is_some_and(|i| i.is_active())
         || matches!(queue, Some("queued" | "auto_merge_enabled"));
+    if let Some(intent) = task.merge_intent.as_ref().filter(|i| i.is_active())
+        && intent.reason.as_deref() == Some("waiting_for_branch_update")
+    {
+        return status(
+            "Merge: branch needs update",
+            intent
+                .detail
+                .as_deref()
+                .unwrap_or(crate::merge_branch_updates::WAITING_FOR_BRANCH_UPDATE_DETAIL),
+            "progress",
+            MergeStep::Boss,
+        );
+    }
+    if let Some(intent) = task.merge_intent.as_ref().filter(|i| i.is_active())
+        && intent.reason.as_deref() == Some("updating_branch")
+    {
+        return status(
+            "Merge: updating branch",
+            intent
+                .detail
+                .as_deref()
+                .unwrap_or("Updating branch with its base before merging."),
+            "progress",
+            MergeStep::Boss,
+        );
+    }
     if task.ci_required_state.as_deref() == Some("fail") {
         let auto_retry = task.ci_failure_classifications.iter().enumerate().any(|(index, c)| {
             c.is_auto_retry()
@@ -918,6 +944,27 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
         .filter(|i| i.is_active())
         .and_then(|i| i.detail.as_deref())
         .filter(|d| d.starts_with(MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX));
+    if task
+        .merge_intent
+        .as_ref()
+        .is_some_and(|i| i.is_active() && i.reason.as_deref() == Some("branch_update_ci"))
+    {
+        return if task.ci_required_state.as_deref() == Some("success") {
+            status(
+                "Merge: branch updated",
+                "The branch was updated. Waiting for required checks on the updated branch and for GitHub to finish merging.",
+                "progress",
+                MergeStep::External("GitHub"),
+            )
+        } else {
+            status(
+                "Merge: waiting for CI after update",
+                "The branch was updated. Waiting for CI on the updated head before merging.",
+                "progress",
+                MergeStep::External("required checks"),
+            )
+        };
+    }
     if queue == Some("queued") {
         let detail = match continued_review_fix_detail {
             Some(continued) => format!(
@@ -1061,6 +1108,14 @@ pub(crate) fn resolve_ended_intent(
         );
     }
     match intent.reason.as_deref() {
+        Some("branch_update_stopped") => {
+            return status(
+                "Merge: branch update needs attention",
+                raw.into(),
+                "attention",
+                ON_PULL_REQUEST,
+            );
+        }
         Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION) => {
             let cause = if raw.contains("automatic fixes account for") {
                 "The pull request changed beyond what automatic fixes account for."
@@ -1679,3 +1734,7 @@ mod tests;
 #[cfg(test)]
 #[path = "merge_popover_invariant_tests.rs"]
 mod invariant_tests;
+
+#[cfg(test)]
+#[path = "merge_branch_update_popover_tests.rs"]
+mod branch_update_tests;

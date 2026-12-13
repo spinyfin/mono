@@ -37,6 +37,9 @@ pub(super) async fn orchestrate(
         .unwrap_or(&probe.head_ref_oid)
         .to_owned();
     validate_probe(&probe, &head_sha)?;
+    if probe.merge_state_status == "BEHIND" {
+        return Err(WaitingForBranchUpdate { head_sha }.into());
+    }
     if !ready(&probe) {
         // Do not arm auto-merge over known failed required checks.
         if let Ok(checks) = client.checks(pr_url).await {

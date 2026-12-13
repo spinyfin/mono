@@ -699,25 +699,19 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
             tracing::info!(request_id = %request_id, elapsed_ms = publication_started.elapsed().as_secs_f64() * 1000.0, "merge request board publication completed");
         }
-        Err(err)
-            if err.is::<merge_when_ready::WaitingForChecks>()
-                || err.is::<merge_when_ready::MergeabilityUnsettled>() =>
-        {
-            let head_sha = err
-                .downcast_ref::<merge_when_ready::WaitingForChecks>()
-                .map(|w| w.head_sha.as_str())
-                .or_else(|| {
-                    err.downcast_ref::<merge_when_ready::MergeabilityUnsettled>()
-                        .map(|u| u.head_sha.as_str())
-                })
-                .expect("typed waiting or unsettled result");
+        Err(err) if merge_when_ready::waiting_head(&err).is_some() => {
+            let head_sha = merge_when_ready::waiting_head(&err).expect("typed waiting result");
             waiting::accept(
                 &work_db,
                 publisher.as_ref(),
                 &event_bus,
                 (&product_id, &work_item_id, &pr_url),
                 (&sink, &request_id),
-                (head_sha, &confirmation),
+                (
+                    head_sha,
+                    &confirmation,
+                    err.is::<merge_when_ready::WaitingForBranchUpdate>(),
+                ),
                 reply_already_sent,
             )
             .await;

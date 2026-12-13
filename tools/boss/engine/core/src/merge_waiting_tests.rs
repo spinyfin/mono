@@ -159,6 +159,33 @@ async fn merge_lifecycle_records_head_change_retry_enqueue_and_merge_across_rest
     );
 }
 
+#[tokio::test]
+async fn waiting_for_branch_update_keeps_the_request_on_unknown_or_blocked() {
+    let (_dir, db, candidate, executor) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    db.wait_for_merge_branch_update(&intent.id, "reviewed-repair").unwrap();
+    for (open, status) in [
+        (OpenPrStatus::unknown_mergeability(), "UNKNOWN"),
+        (OpenPrStatus::clean(), "BLOCKED"),
+    ] {
+        let mut observed = probe(&candidate, open);
+        observed.head_ref_oid = Some("reviewed-repair".into());
+        observed.raw_merge_state_status = status.into();
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+        let standing = db
+            .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .expect("request stays active");
+        assert_eq!(standing.id, intent.id);
+        assert_eq!(standing.reason.as_deref(), Some("waiting_for_branch_update"));
+        assert!(standing.is_active());
+    }
+    assert!(executor.heads.lock().unwrap().is_empty());
+}
+
 fn probe(candidate: &PendingMergeCheck, open: OpenPrStatus) -> PrLifecycleProbe {
     PrLifecycleProbe::builder()
         .url(&candidate.pr_url)

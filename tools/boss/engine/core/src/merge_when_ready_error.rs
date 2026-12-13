@@ -233,6 +233,35 @@ impl std::fmt::Display for WaitingForChecks {
 }
 impl std::error::Error for WaitingForChecks {}
 
+/// The owner requested a merge that first needs the branch brought up to date.
+#[derive(Debug)]
+pub struct WaitingForBranchUpdate {
+    pub head_sha: String,
+}
+impl std::fmt::Display for WaitingForBranchUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for the branch to be updated before merging")
+    }
+}
+impl std::error::Error for WaitingForBranchUpdate {}
+
+/// The exact approved head for an engine-owned merge continuation.
+pub fn waiting_head(error: &anyhow::Error) -> Option<&str> {
+    error
+        .downcast_ref::<WaitingForChecks>()
+        .map(|wait| wait.head_sha.as_str())
+        .or_else(|| {
+            error
+                .downcast_ref::<MergeabilityUnsettled>()
+                .map(|wait| wait.head_sha.as_str())
+        })
+        .or_else(|| {
+            error
+                .downcast_ref::<WaitingForBranchUpdate>()
+                .map(|wait| wait.head_sha.as_str())
+        })
+}
+
 /// GitHub refused a merge with an unclassified error and a fresh probe still
 /// reads `mergeable == UNKNOWN`. The caller holds the request standing while
 /// GitHub finishes computing mergeability so a subsequent `CONFLICTING` probe
