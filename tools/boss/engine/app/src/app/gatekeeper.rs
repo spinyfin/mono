@@ -572,13 +572,13 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         message,
         &format!("event:{} status:{review_status} round:{review_round}", detail.event.id),
     );
-    if !probed && review_status == "changes_requested" {
-        if let Ok(true) =
+    if !probed
+        && review_status == "changes_requested"
+        && let Ok(true) =
             ctx.work_db
                 .requeue_work_item_for_project_plan_findings(target_work_item_id, summary, &raw_findings)
-        {
-            ctx.server_state.publisher.kick_scheduler();
-        }
+    {
+        ctx.server_state.publisher.kick_scheduler();
     }
     if review_status == "approved" {
         maybe_enqueue_population_for_approved_design(&ctx.work_db, &detail.event.work_item_id);
