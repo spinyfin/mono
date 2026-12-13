@@ -833,6 +833,9 @@ pub(crate) enum AgyModelsProbeOutcome {
         /// failure; callers that provision a home still treat it as unusable
         /// credentials.
         credentials_unavailable: bool,
+        /// Whether the underlying error was marked inconclusive for CLI
+        /// admission (e.g. a transient non-zero exit without a sign-out marker).
+        admission_inconclusive: bool,
     },
 }
 
@@ -847,6 +850,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
         Err(err) => {
             return AgyModelsProbeOutcome::ExecutionFailure {
                 credentials_unavailable: false,
+                admission_inconclusive: false,
                 message: format!("resolving agy models probe environment: {err:#}"),
             };
         }
@@ -858,6 +862,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
     {
         return AgyModelsProbeOutcome::ExecutionFailure {
             credentials_unavailable: false,
+            admission_inconclusive: false,
             message: format!("preparing agy models probe log: {err:#}"),
         };
     }
@@ -869,6 +874,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
         Err(err) => {
             return AgyModelsProbeOutcome::ExecutionFailure {
                 credentials_unavailable: false,
+                admission_inconclusive: false,
                 message: format!("agy models probe did not complete: {err:#}"),
             };
         }
@@ -878,6 +884,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
     {
         return AgyModelsProbeOutcome::ExecutionFailure {
             credentials_unavailable: false,
+            admission_inconclusive: false,
             message: format!("writing agy models probe evidence: {err:#}"),
         };
     }
@@ -900,8 +907,9 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
                 AgyModelsProbeOutcome::Unauthenticated(failure)
             } else {
                 AgyModelsProbeOutcome::ExecutionFailure {
-                    message: err.to_string(),
+                    message: format!("{err:#}"),
                     credentials_unavailable: err.is::<crate::DriverCredentialsUnavailable>(),
+                    admission_inconclusive: err.is::<super::credentials::AdmissionInconclusive>(),
                 }
             }
         }
@@ -917,7 +925,15 @@ pub(super) fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::R
         AgyModelsProbeOutcome::ExecutionFailure {
             message,
             credentials_unavailable: true,
-        } => bail!(crate::DriverCredentialsUnavailable::new("agy", message)),
+            admission_inconclusive,
+        } => {
+            let err = anyhow::Error::new(crate::DriverCredentialsUnavailable::new("agy", message));
+            if admission_inconclusive {
+                Err(err.context(super::credentials::AdmissionInconclusive))
+            } else {
+                Err(err)
+            }
+        }
         AgyModelsProbeOutcome::ExecutionFailure { message, .. } => bail!("{message}"),
     }
 }

@@ -2935,25 +2935,7 @@ pub trait AgentDriver: Send + Sync {
     fn structured_output_fallback(&self, kind: StructuredOutputKind, text: &str) -> Vec<FallbackCandidate>;
 }
 
-/// Shared head of every driver's agent-rules preamble template. `{checkleft}`
-/// is a placeholder each driver's `agent_rules_preamble` fills in from
-/// [`checkleft_preamble_sentence`].
-macro_rules! agent_rules_preamble {
-    ($observation:literal, $extra:literal) => {
-        concat!(
-            "You are running inside a managed worker session. The engine\n\
-     spawned you in a leased cube workspace and observes this session\n\
-     ",
-            $observation,
-            "\n\
-     {checkleft}\n\
-     Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run`\n\
-     in a shell `timeout`.",
-            $extra
-        )
-    };
-}
-
+#[macro_use]
 mod checkleft_preamble;
 pub use checkleft_preamble::{
     CHECKLEFT_PUSH_GUARD_SCRIPT, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE,

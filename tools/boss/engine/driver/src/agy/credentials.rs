@@ -128,7 +128,7 @@ pub(crate) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Res
 
 /// Marks launch credential failures that do not establish an admission refusal.
 #[derive(Debug)]
-struct AdmissionInconclusive;
+pub(super) struct AdmissionInconclusive;
 
 impl std::fmt::Display for AdmissionInconclusive {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

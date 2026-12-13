@@ -1,5 +1,24 @@
 //! Shared checkleft pre-push preamble sentences and PreToolUse guard constants.
 
+/// Shared head of every driver's agent-rules preamble template. `{checkleft}`
+/// is a placeholder each driver's `agent_rules_preamble` fills in from
+/// [`checkleft_preamble_sentence`].
+macro_rules! agent_rules_preamble {
+    ($observation:literal, $extra:literal) => {
+        concat!(
+            "You are running inside a managed worker session. The engine\n\
+     spawned you in a leased cube workspace and observes this session\n\
+     ",
+            $observation,
+            "\n\
+     {checkleft}\n\
+     Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run`\n\
+     in a shell `timeout`.",
+            $extra
+        )
+    };
+}
+
 /// Environment variable set on treated `ci_as_checkleft` worker runs to tell
 /// `cube`'s push path to skip its pre-push checkleft gate for that run only.
 /// Kept in lockstep with `SKIP_CHECKLEFT_GATE_ENV` in
