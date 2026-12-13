@@ -1,7 +1,8 @@
 //! Review-pool driver availability, quota/refusal batch parking, reservation
 //! release, and re-admission.
 //!
-//! Review-pool members keep their configured driver. With `review_quota_hold`
+//! Review-pool members keep their configured driver, except unstarted solo
+//! reviews may use the light agy quota fallback. With `review_quota_hold`
 //! enabled, they honor the same quota snapshots as mainline allocation.
 //! With the kill switch off, only actual driver refusals hold reviews.
 //!
@@ -135,7 +136,9 @@ const ADMISSION_PARK_SUFFIX: &str = "; CLI admission pending";
 /// only thing the card queries read, so the cause travels in its structured
 /// suffix.
 pub(crate) fn parked_wait_code(reason: &str) -> &'static str {
-    if reason.ends_with(ADMISSION_PARK_SUFFIX) {
+    if reason.ends_with("; waiting for review-pool reservation") {
+        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_REVIEW_RESERVATION
+    } else if reason.ends_with(ADMISSION_PARK_SUFFIX) {
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
     } else {
         DISPATCH_WAIT_REASON_DRIVER_QUOTA
@@ -158,6 +161,7 @@ fn batch_reservation_units(batch: &ReviewBatch) -> i64 {
 }
 
 fn combine_driver_refusals(
+    credentials: &BTreeMap<String, crate::driver_credentials::DriverCredentialFailure>,
     entries: &BTreeMap<String, DriverExhaustion>,
     waits: &[DriverAllocationWait],
 ) -> Option<ParkPlan> {
@@ -177,6 +181,12 @@ fn combine_driver_refusals(
         }
         for driver in &wait.drivers {
             let reason = match &wait.admission {
+                _ if credentials.contains_key(crate::driver_credentials::credential_owner(driver)) => {
+                    format!(
+                        "credentials unavailable: {}",
+                        credentials[crate::driver_credentials::credential_owner(driver)].reason
+                    )
+                }
                 Some(hold) if hold.drivers.contains(driver) => {
                     any_admission = true;
                     format!("CLI admission refused: {}", hold.refusal)
@@ -253,7 +263,7 @@ pub(crate) fn park_batch_for_waits_in_tx(
     pending: &mut PendingEvents,
 ) -> Result<Option<ParkPlan>> {
     let entries = load_exhaustion(tx)?;
-    let Some(mut plan) = combine_driver_refusals(&entries, waits) else {
+    let Some(mut plan) = combine_driver_refusals(&crate::driver_credentials::active(tx)?, &entries, waits) else {
         return Ok(None);
     };
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -383,10 +393,10 @@ fn reconcile_unparked_batch_in_tx(
         ) && exec.status == ExecutionStatus::Orphaned
             && (member.attempt < 2
                 || member.role == ReviewBatchMemberRole::Supervisor
-                || (batch.single_reviewer && member.role == ReviewBatchMemberRole::ClaudeReviewer))
+                || (batch.single_reviewer && member.role.leaf_driver_slug().is_some()))
             && !members
                 .iter()
-                .any(|other| other.role == member.role && other.attempt > member.attempt)
+                .any(|other| (batch.single_reviewer || other.role == member.role) && other.attempt > member.attempt)
             && let Err(err) = available_drivers_for_review_pool(tx, &[member.requested_driver.as_str()], Some(exec_id))
             && let Some(wait) = err.downcast_ref::<DriverAllocationWait>()
         {
@@ -455,7 +465,7 @@ fn try_readmit_parked_batch_in_tx(
             continue;
         }
         ready_members.push(exec_id.to_owned());
-        match available_drivers_for_review_pool(tx, &[member.requested_driver.as_str()], Some(exec_id)) {
+        match super::light_review_fallback::resolve(tx, member, exec_id) {
             Ok(_) => runnable = true,
             Err(err) => {
                 waits.push(err.downcast::<DriverAllocationWait>()?);
@@ -470,6 +480,36 @@ fn try_readmit_parked_batch_in_tx(
 
     let units_needed = batch_reservation_units(batch);
     if !can_admit_review_batch_for_units_in_tx(tx, batch.phase, units_needed, capacity)? {
+        // The fallback is now available, but cannot consume a reservation yet.
+        // Do not leave the card claiming that it is still waiting for Claude.
+        if batch.single_reviewer
+            && let Some(member) = review_batch_members_in(tx, &batch.id)?.into_iter().find(|member| {
+                member.requested_driver == "agy"
+                    && member
+                        .execution_id
+                        .as_ref()
+                        .is_some_and(|id| ready_members.contains(id))
+            })
+        {
+            let reason = format!(
+                "Light review queued with agy ({}); Claude quota fallback; waiting for review-pool reservation",
+                member.resolved_model
+            );
+            tx.execute(
+                "UPDATE pr_review_batches SET quota_parked_reason=?2, updated_at=?3 WHERE id=?1 AND quota_parked_reason != ?2",
+                params![batch.id, reason, now_string()],
+            )?;
+            let plan = ParkPlan {
+                until: batch
+                    .quota_parked_until
+                    .unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs),
+                reason,
+                cause: ParkCause::Quota,
+            };
+            for id in &ready_members {
+                stamp_parked_member_in_tx(tx, id, &plan, pending)?;
+            }
+        }
         return Ok(false);
     }
 

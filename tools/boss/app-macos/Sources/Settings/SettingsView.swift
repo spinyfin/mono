@@ -440,7 +440,7 @@ struct CodeReviewDriversSection: View {
         } header: {
             Text("Code Review Drivers")
         } footer: {
-            Text("Two distinct drivers for pre-merge code reviews, independent of the traffic split. Changing this affects reviews dispatched afterwards; running reviews keep their assigned drivers. Light single-reviewer batches always use Claude.")
+            Text("Two distinct drivers for pre-merge code reviews, independent of the traffic split. Changing this affects reviews dispatched afterwards; running reviews keep their assigned drivers. Light single-reviewer batches use Claude, falling back to agy when Claude quota is exhausted and the fallback is enabled.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

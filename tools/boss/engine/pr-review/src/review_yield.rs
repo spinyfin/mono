@@ -140,10 +140,8 @@ impl YieldBatch {
     pub fn submits_verdict(&self, role: ReviewBatchMemberRole) -> bool {
         match role {
             ReviewBatchMemberRole::Supervisor | ReviewBatchMemberRole::PostMergeReviewer => true,
-            ReviewBatchMemberRole::ClaudeReviewer => self.single_reviewer,
-            ReviewBatchMemberRole::AgyReviewer
-            | ReviewBatchMemberRole::CodexReviewer
-            | ReviewBatchMemberRole::GrokReviewer => false,
+            ReviewBatchMemberRole::ClaudeReviewer | ReviewBatchMemberRole::AgyReviewer => self.single_reviewer,
+            ReviewBatchMemberRole::CodexReviewer | ReviewBatchMemberRole::GrokReviewer => false,
         }
     }
 }
@@ -1030,7 +1028,7 @@ mod tests {
             .members(vec![reported(ReviewBatchMemberRole::ClaudeReviewer, vec![])])
             .build();
         assert!(solo.submits_verdict(ReviewBatchMemberRole::ClaudeReviewer));
-        assert!(!solo.submits_verdict(ReviewBatchMemberRole::AgyReviewer));
+        assert!(solo.submits_verdict(ReviewBatchMemberRole::AgyReviewer));
 
         let report = build(None, &[multi]);
         let order: Vec<_> = phase(&report, ReviewYieldPhase::PreMergeRound1)

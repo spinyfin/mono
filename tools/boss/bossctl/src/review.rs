@@ -145,7 +145,8 @@ pub(crate) enum ReviewAction {
     ///
     /// Changes take effect for newly dispatched two-reviewer pre-merge batches;
     /// batches already collecting keep their persisted members. Light
-    /// single-reviewer batches always use Claude and ignore the pair.
+    /// single-reviewer batches ignore the pair: they use Claude, with an agy
+    /// light-model quota fallback controlled by light_review_agy_fallback.
     Drivers {
         #[command(subcommand)]
         action: Option<ReviewDriversAction>,

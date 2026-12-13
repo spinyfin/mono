@@ -1,7 +1,7 @@
 //! One-member pre-merge review batch support (`single_reviewer = 1`).
 //!
 //! Used by repeat pre-merge rounds (e.g. Light-tier delta re-reviews) that run
-//! one `ClaudeReviewer` at `ReviewProfile::Light.model_tier()` with no
+//! one reviewer at `ReviewProfile::Light.model_tier()` with no
 //! consolidating supervisor, while keeping the batch's whole-PR
 //! `ReviewClassification` intact for post-merge eligibility and sharing the
 //! full batch verdict-application pipeline (cycle counting, stale-head guard,
@@ -21,7 +21,7 @@ use rusqlite::{Connection, Transaction, params};
 use crate::PendingEvents;
 use crate::review_batches::{
     POST_MERGE_BATCH_RESERVATION_UNITS, PRE_MERGE_BATCH_RESERVATION_UNITS, ReviewBatchMemberCreateInput,
-    ReviewBatchQuorumOutcome, fail_review_batch_with_attention, latest_attempt_for_role, member_attempt_is_settled,
+    ReviewBatchQuorumOutcome, fail_review_batch_with_attention, member_attempt_is_settled,
 };
 
 /// Reservation weight of one non-terminal single-reviewer pre-merge batch: one
@@ -192,7 +192,7 @@ pub(crate) fn solo_pre_merge_member_input(
 }
 
 /// Advance a `collecting` single-reviewer pre-merge batch straight to
-/// `applying` when its sole `ClaudeReviewer` reports its verdict, or to
+/// `applying` when its sole reviewer reports its verdict, or to
 /// `failed` when its retry is exhausted. No supervisor is ever dispatched.
 pub(crate) fn try_advance_solo_pre_merge_quorum_in_tx(
     tx: &Transaction<'_>,
@@ -201,7 +201,11 @@ pub(crate) fn try_advance_solo_pre_merge_quorum_in_tx(
     now: &str,
     pending: &mut PendingEvents,
 ) -> Result<ReviewBatchQuorumOutcome> {
-    match latest_attempt_for_role(members, ReviewBatchMemberRole::ClaudeReviewer) {
+    match members
+        .iter()
+        .filter(|member| member.role.leaf_driver_slug().is_some())
+        .max_by_key(|member| member.attempt)
+    {
         Some(member) if member.status == ReviewBatchMemberStatus::Reported => {
             let proposal_id = member.report_proposal_id.clone().ok_or_else(|| {
                 anyhow::anyhow!("reported single-reviewer pre-merge member is missing its report_proposal_id")

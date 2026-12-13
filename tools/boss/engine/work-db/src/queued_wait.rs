@@ -163,7 +163,7 @@ pub(super) fn for_execution_naming(
     let Some(execution) = execution else {
         return Ok(DispatchWait::default());
     };
-    let wait = match execution.status {
+    let mut wait = match execution.status {
         // The durable claim itself records that the dispatcher owns startup.
         // Preserve the prior queue hold until admission succeeds: a failed
         // pickup must not reset its age or notify the board on every pass.
@@ -193,6 +193,31 @@ pub(super) fn for_execution_naming(
         ExecutionStatus::WaitingMerge => unscheduled_wait::merge_wait(conn, &execution.work_item_id),
         _ => Ok(DispatchWait::default()),
     }?;
+    if execution.kind == ExecutionKind::PrReview
+        && matches!(execution.status, ExecutionStatus::Ready | ExecutionStatus::Queued)
+    {
+        let label: Option<String> = conn
+            .query_row(
+                &crate::review::light_review_fallback::queued_label_sql("?1"),
+                [&execution.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Member routing changes independently of the execution's wait fields.
+        wait.reads_other_items = true;
+        if let Some(label) = label {
+            wait.label = Some(
+                if wait.reason.as_deref() == Some(DISPATCH_WAIT_REASON_AWAITING_DISPATCH) {
+                    wait.reason =
+                        Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_REVIEW_BATCH.to_owned());
+                    label
+                } else {
+                    format!("{}; {label}", wait.label.unwrap_or_default())
+                },
+            );
+            wait.complete_caption = true;
+        }
+    }
     if wait.is_unclassified() {
         super::wait_diagnostics::log_unclassified(
             conn,
@@ -397,7 +422,11 @@ fn not_before_wait(conn: &Connection, execution: &WorkExecution) -> Result<Dispa
             )
         });
         return Ok(DispatchWait::builder()
-            .reason(source.unwrap())
+            .reason(if source.as_deref() == Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA) {
+                crate::review_batch_quota::parked_wait_code(&label).to_owned()
+            } else {
+                source.unwrap()
+            })
             .label(label)
             .failures(Vec::new())
             .reads_other_items(false)

@@ -1075,7 +1075,14 @@ fn classify_review(
             (DISPATCH_WAIT_REASON_REVIEW_BATCH, ReviewHeadReview::Live)
         };
         let compose = matches!(review, ReviewHeadReview::FocusHeld { .. }) || ci.is_some();
-        if compose {
+        if let Some(fallback) = live.fallback_label.as_deref().filter(|_| !live.focus_held()) {
+            let label = if ci.is_some() {
+                format!("{}; {fallback}", review_head_wait_label(ci.as_deref(), review))
+            } else {
+                fallback.to_owned()
+            };
+            name_composed(waits, task, code, label, true);
+        } else if compose {
             name_composed(waits, task, code, review_head_wait_label(ci.as_deref(), review), true);
         } else {
             name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
@@ -1306,6 +1313,7 @@ struct LiveFamilyReview {
     status: String,
     wait_reason: Option<String>,
     quota_parked_reason: Option<String>,
+    fallback_label: Option<String>,
 }
 
 impl LiveFamilyReview {
@@ -1328,15 +1336,17 @@ fn live_family_reviews_among(conn: &Connection, owners: &[&str]) -> Result<HashM
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     let mut live = HashMap::new();
     for row in rows {
-        let (owner, status, wait_reason, quota_parked_reason) = row?;
+        let (owner, status, wait_reason, quota_parked_reason, fallback_label) = row?;
         let candidate = LiveFamilyReview {
             status,
             wait_reason,
             quota_parked_reason,
+            fallback_label,
         };
         match live.get(&owner) {
             Some(existing) if rank_live_review(existing) >= rank_live_review(&candidate) => {}
@@ -1394,7 +1404,8 @@ pub(crate) fn live_family_reviews_sql() -> String {
                  FROM pr_review_batch_members m
                  JOIN pr_review_batches b ON b.id = m.batch_id
                  WHERE m.execution_id = e.id
-                 LIMIT 1)
+                 LIMIT 1),
+                CASE WHEN e.status IN ('ready', 'queued') THEN ({fallback_label}) END
          FROM family f CROSS JOIN tasks t ON t.id = f.id
          CROSS JOIN work_executions e ON e.work_item_id = t.id
          CROSS JOIN tasks owner ON owner.id = f.root
@@ -1404,6 +1415,7 @@ pub(crate) fn live_family_reviews_sql() -> String {
            AND {current_head}",
         family = review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner),
         current_head = current_head_review_predicate("e", "owner"),
+        fallback_label = crate::review::light_review_fallback::queued_label_sql("e.id"),
     )
 }
 

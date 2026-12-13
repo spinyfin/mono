@@ -127,6 +127,10 @@ enum BossRevealCapture {
             BossCardPulseCapture.start(path: path)
             return
         }
+        if state == "light-review" {
+            BossLightReviewCapture.start(path: path)
+            return
+        }
         if state == "card-status" {
             BossCardStatusCapture.start(path: path)
             return

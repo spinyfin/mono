@@ -82,8 +82,12 @@ review pairs.
   updates live.
 - **Scope and timing.** Changing the pair applies to two-reviewer pre-merge
   batches dispatched afterwards; batches already collecting keep the members
-  written at dispatch. Light single-reviewer batches always use `claude` and
-  ignore the configured pair. Post-merge reviews always use `claude` at `large`
+  written at dispatch. Light single-reviewer batches ignore the configured
+  pair. They use `claude`, falling back to agy’s light model while Claude quota
+  is exhausted. The default-on `light_review_agy_fallback` engine flag controls
+  this routing; disabling it restores Claude for unstarted batches. Parked
+  batches are re-resolved without adding members. If agy is also unavailable,
+  the batch waits with both drivers named. Running reviews keep their driver. Post-merge reviews always use `claude` at `large`
   effort.
 - **Independence from the authored PR.** Engine dispatch uses the configured
   pair as-is. The pair is independent of the reviewed row's authoring driver

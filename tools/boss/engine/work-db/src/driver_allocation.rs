@@ -649,16 +649,14 @@ pub(crate) fn decide_execution_driver_for_probe(
     if let Some(execution_id) = probe
         && let Some(member) = crate::review_batches::member_for_execution_in(conn, execution_id)?
     {
-        let requested = member.requested_driver;
-        let exhausted =
-            super::driver_exhaustion::available_drivers_for_review_pool(conn, &[requested.as_str()], probe)?.exhausted;
+        let requested = crate::review::light_review_fallback::resolve(conn, &member, execution_id)?;
         return enforce_kiro_limit(
             conn,
             work_item_id,
             None,
             &[],
             probe,
-            ProbeDriverRouting::new(DriverDecision::pool(requested), exhausted),
+            ProbeDriverRouting::new(DriverDecision::pool(requested), Vec::new()),
         );
     }
     // Guides have a fixed Codex profile, including when their comparison id
