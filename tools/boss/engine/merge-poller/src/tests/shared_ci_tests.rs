@@ -326,7 +326,7 @@ async fn late_consumer_does_not_reset_backoff_or_an_announced_newer_head() {
     let third = service.subscribe(PR);
     assert_eq!(first.current("head"), CiReading::Pending);
     assert_eq!(second.current("head"), CiReading::Pending);
-    assert!(!service.claim(PR).unwrap().publish(&Ok(observed("head", "SUCCESS"))));
+    assert!(service.claim(PR).unwrap().publish(&Ok(observed("head", "SUCCESS"))));
     assert_eq!(third.current("head"), CiReading::Pending);
     tokio::time::advance(MIN_CI_INTERVAL).await;
     assert!(service.claim(PR).unwrap().publish(&Ok(observed("new", "SUCCESS"))));
@@ -451,4 +451,22 @@ async fn defer_due_prevents_an_unclaimed_interest_from_firing_immediately() {
     tokio::time::advance(MIN_CI_INTERVAL).await;
     assert_eq!(service.due_urls(), vec![PR.to_owned()]);
     assert!(service.claim(PR).is_some());
+}
+
+#[tokio::test]
+async fn head_mismatch_preserves_lifecycle_and_external_merge() {
+    let service = CiObservations::default();
+    service.announce_head(PR, "published");
+    let interest = service.subscribe(PR);
+    let upstream = StubProbe::new();
+    upstream.set_probe(PR, observed("external", "SUCCESS"));
+    let probe = CiObservationProbe::new(upstream.clone(), service.clone());
+    let result = probe_full_batch(&probe, &[PR.to_owned()]).await;
+    assert_eq!(result[PR].as_ref().unwrap().head_ref_oid.as_deref(), Some("external"));
+    assert_eq!(interest.current("published"), CiReading::Pending);
+    let mut merged = observed("external", "SUCCESS");
+    merged.state = PrLifecycleState::Merged;
+    upstream.set_probe(PR, merged);
+    let result = probe_full_batch(&probe, &[PR.to_owned()]).await;
+    assert_eq!(result[PR].as_ref().unwrap().state, PrLifecycleState::Merged);
 }

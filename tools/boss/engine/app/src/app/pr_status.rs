@@ -585,6 +585,17 @@ pub(super) fn announce_from_publication_output(
     }
 }
 
+pub(super) fn invalidate_unverified_push(
+    observations: &boss_observation_contracts::ci_observations::CiObservations,
+    work_db: &WorkDb,
+    task: &Task,
+    execution: &boss_work_db::WorkExecution,
+) {
+    if let Some(url) = resolve_effective_pr(work_db, task, execution).pr_url {
+        observations.invalidate_head(&url);
+    }
+}
+
 struct DeclaredWaitGuard {
     registry: Arc<boss_engine_completion::wait_registry::WaitRegistry>,
     server_state: Arc<ServerState>,

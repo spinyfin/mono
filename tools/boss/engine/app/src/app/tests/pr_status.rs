@@ -1219,7 +1219,7 @@ async fn checks_wait_returns_fail_for_required_ci() {
 #[tokio::test]
 async fn superseded_head_never_satisfies_a_wait() {
     let fx = PrFixture::new();
-    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    let interest = fx.server_state.ci_observations.subscribe(&fx.pr_url);
     fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
     publish_for(
         &fx.server_state,
@@ -1242,18 +1242,33 @@ async fn superseded_head_never_satisfies_a_wait() {
     wait_until_declared(&fx.server_state, &fx.execution_id).await;
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     assert!(!waiter.is_finished(), "a wait must not complete on a superseded head");
-    let stale = fx.server_state.ci_observations.claim(&fx.pr_url);
-    if let Some(fetch) = stale {
-        assert!(
-            !fetch.publish(&Ok(settled_probe(
-                &fx.pr_url,
-                CHECKS_HEAD,
-                OpenPrCiStatus::Clean,
-                vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
-            ))),
-            "a fetch for a superseded head must not land"
-        );
-    }
+    let fetch = fx
+        .server_state
+        .ci_observations
+        .claim(&fx.pr_url)
+        .expect("new announcement is due");
+    assert!(
+        fetch.publish(&Ok(settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ))),
+        "a mismatched head must still reach lifecycle handling"
+    );
+    assert_eq!(
+        interest.current(CHECKS_HEAD),
+        boss_observation_contracts::ci_observations::CiReading::Pending
+    );
+    assert_eq!(
+        interest.current(CHECKS_HEAD_NEW),
+        boss_observation_contracts::ci_observations::CiReading::Pending
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "mismatched lifecycle publication must not settle CI"
+    );
     // A mismatched publish backs the cadence off; re-announce so the new
     // head is claimable immediately, as a later push would be.
     fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
@@ -1534,7 +1549,7 @@ async fn checks_wait_fails_when_nudge_protection_cannot_be_declared() {
         .unwrap();
     fx.server_state
         .wait_registry
-        .cancel(&fx.execution_id, first.generation, now, "done");
+        .release(&fx.execution_id, first.holder_id, now, "done");
     let second = fx
         .server_state
         .wait_registry
@@ -1542,7 +1557,7 @@ async fn checks_wait_fails_when_nudge_protection_cannot_be_declared() {
         .unwrap();
     fx.server_state
         .wait_registry
-        .cancel(&fx.execution_id, second.generation, now, "done");
+        .release(&fx.execution_id, second.holder_id, now, "done");
     let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, true, Some(1)).await);
     assert_eq!(view.outcome, PrChecksOutcome::Error);
     assert!(
@@ -1744,4 +1759,18 @@ async fn closure_waiters_do_not_consume_writer_wakeups() {
     })
     .await
     .expect("all closure listeners and the writer must finish");
+}
+
+#[tokio::test]
+async fn publication_without_sha_invalidates_only_the_bound_pr() {
+    let fx = PrFixture::new();
+    let observations = &fx.server_state.ci_observations;
+    let unrelated = "https://github.com/foo/bar/pull/999";
+    observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    observations.announce_head(unrelated, CHECKS_HEAD);
+    let execution = fx.server_state.work_db.get_execution(&fx.execution_id).unwrap();
+    let task = super::super::context::own_task(&fx.server_state.work_db, &fx.task_id).unwrap();
+    pr_status::invalidate_unverified_push(observations, &fx.server_state.work_db, &task, &execution);
+    assert!(observations.announced_head(&fx.pr_url).is_none());
+    assert_eq!(observations.announced_head(unrelated).as_deref(), Some(CHECKS_HEAD));
 }

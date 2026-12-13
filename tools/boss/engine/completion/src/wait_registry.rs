@@ -126,7 +126,7 @@ impl std::fmt::Display for WaitDeclareError {
     }
 }
 
-#[derive(Debug, Default, bon::Builder)]
+#[derive(Debug, Clone, Default, bon::Builder)]
 #[builder(on(String, into))]
 struct WaitState {
     active: Option<WaitRecord>,
@@ -290,18 +290,20 @@ impl WaitRegistry {
             .expect("WaitRegistry declaration mutex poisoned");
         let needed_until = input.now_epoch_secs.saturating_add(input.duration_secs as i64);
         {
-            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-            if let Some(state) = guard.get_mut(&input.execution_id)
+            let mut planned = self
+                .inner
+                .lock()
+                .expect("WaitRegistry mutex poisoned")
+                .get(&input.execution_id)
+                .cloned();
+            let previous = planned.clone();
+            if let Some(state) = planned.as_mut()
                 && let Some(record) = state.active.as_mut()
                 && record.expires_at_epoch > input.now_epoch_secs
             {
                 let extra = needed_until.saturating_sub(record.expires_at_epoch).max(0) as u64;
                 if extra > 0 {
                     Self::validate(extra, state.total_granted_secs)?;
-                    if let (Some(db), Some(id)) = (&self.work_db, &record.wait_id) {
-                        db.update_declared_wait_deadline(id, needed_until, record.granted_secs + extra)
-                            .map_err(|err| WaitDeclareError::Persistence(err.to_string()))?;
-                    }
                     state.total_granted_secs += extra;
                     record.expires_at_epoch = needed_until;
                     record.granted_secs += extra;
@@ -312,6 +314,20 @@ impl WaitRegistry {
                 record.holders = state.holders.len() as u32;
                 let mut shared = record.clone();
                 shared.holder_id = holder_id;
+                self.inner
+                    .lock()
+                    .expect("WaitRegistry mutex poisoned")
+                    .insert(input.execution_id.clone(), state.clone());
+                if extra > 0
+                    && let (Some(db), Some(id)) = (&self.work_db, &shared.wait_id)
+                    && let Err(err) = db.update_declared_wait_deadline(id, needed_until, shared.granted_secs)
+                {
+                    self.inner
+                        .lock()
+                        .expect("WaitRegistry mutex poisoned")
+                        .insert(input.execution_id.clone(), previous.expect("active state"));
+                    return Err(WaitDeclareError::Persistence(err.to_string()));
+                }
                 return Ok(shared);
             }
         }
@@ -493,6 +509,10 @@ impl WaitRegistry {
 
     /// [`Self::forget`] with an explicit timestamp and cancellation reason.
     pub fn forget_at(&self, execution_id: &str, now_epoch_secs: i64, reason: &str) {
+        let declaration_lock = self.declaration_lock(execution_id);
+        let _declaration_guard = declaration_lock
+            .lock()
+            .expect("WaitRegistry declaration mutex poisoned");
         self.inner
             .lock()
             .expect("WaitRegistry mutex poisoned")
@@ -515,8 +535,15 @@ impl WaitRegistry {
         let _declaration_guard = declaration_lock
             .lock()
             .expect("WaitRegistry declaration mutex poisoned");
-        let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-        let Some(state) = guard.get_mut(execution_id) else {
+        // Serialize writers per execution. Release in memory even if persistence
+        // fails: a dropped holder cannot retry and must not keep the wait alive.
+        let Some(mut state) = self
+            .inner
+            .lock()
+            .expect("WaitRegistry mutex poisoned")
+            .get(execution_id)
+            .cloned()
+        else {
             return false;
         };
         let Some(record) = state.active.as_mut() else {
@@ -542,57 +569,39 @@ impl WaitRegistry {
         }
         .min(record.granted_secs);
         let granted = record.granted_secs - refund;
-        // Move the durable deadline only while other holders remain. Settling
-        // the last holder with `expires_at == now` would record a false
-        // `wait_expired` event; leave the original deadline so settle cancels
-        // with `reason`. Persist refunded `granted_secs` without shrinking it
-        // to 0 (the column is `CHECK (granted_secs > 0)`).
-        if let (Some(db), Some(id)) = (&self.work_db, &record.wait_id)
-            && (remaining_deadline.is_some() || granted != record.granted_secs)
-        {
-            let persist_deadline = remaining_deadline.unwrap_or(record.expires_at_epoch);
-            if let Err(err) = db.update_declared_wait_deadline(id, persist_deadline, granted.max(1)) {
-                tracing::warn!(execution_id, ?err, "failed to persist released wait deadline");
-            }
-        }
+        let wait_id = record.wait_id.clone();
+        let persist_deadline = remaining_deadline.unwrap_or(record.expires_at_epoch);
+        let update_deadline = remaining_deadline.is_some() || granted != record.granted_secs;
         state.holders.remove(&holder_id);
         state.total_granted_secs = state.total_granted_secs.saturating_sub(refund);
         if remaining_deadline.is_some() {
             record.holders = state.holders.len() as u32;
             record.expires_at_epoch = deadline;
             record.granted_secs = granted;
-            return true;
+        } else {
+            state.active = None;
         }
-        state.active = None;
-        if let Some(db) = &self.work_db
-            && let Err(err) = db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
-        {
-            tracing::warn!(execution_id, ?err, "failed to settle durable wait on release");
+        self.inner
+            .lock()
+            .expect("WaitRegistry mutex poisoned")
+            .insert(execution_id.to_owned(), state);
+        // Keep the last holder's original durable deadline so settling records
+        // cancellation, not a false expiry. SQLite requires positive grants.
+        let persisted = (|| -> anyhow::Result<()> {
+            if let Some(db) = &self.work_db {
+                if update_deadline && let Some(id) = &wait_id {
+                    db.update_declared_wait_deadline(id, persist_deadline, granted.max(1))?;
+                }
+                if remaining_deadline.is_none() {
+                    db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = persisted {
+            tracing::warn!(execution_id, ?err, "failed to persist released wait");
         }
         true
-    }
-
-    /// End the live wait identified by `generation` without wiping the
-    /// per-execution budget. A later `declare` still charges against
-    /// `total_granted_secs`. No-op when a newer wait has already replaced it.
-    pub fn cancel(&self, execution_id: &str, generation: u64, now_epoch_secs: i64, reason: &str) -> bool {
-        let matched = {
-            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-            let Some(state) = guard.get_mut(execution_id) else {
-                return false;
-            };
-            if state.generation != generation || state.active.is_none() {
-                return false;
-            }
-            state.active = None;
-            true
-        };
-        if let Some(work_db) = &self.work_db
-            && let Err(err) = work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
-        {
-            tracing::warn!(execution_id, reason, ?err, "failed to settle durable wait on cancel");
-        }
-        matched
     }
 }
 
@@ -722,15 +731,15 @@ mod tests {
     }
 
     #[test]
-    fn cancel_clears_the_active_wait_without_wiping_budget() {
+    fn release_of_last_holder_clears_the_wait_without_wiping_budget() {
         let registry = WaitRegistry::new();
         let record = registry.declare("exec_a", "ci".into(), None, 60, 0).unwrap();
-        assert!(registry.cancel("exec_a", record.generation, 10, "pr_checks_wait_ended"));
+        assert!(registry.release("exec_a", record.holder_id, 10, "pr_checks_wait_ended"));
         assert!(registry.active("exec_a", 10).is_none());
         assert_eq!(registry.total_granted_secs("exec_a"), 60);
         assert!(
-            !registry.cancel("exec_a", record.generation, 11, "pr_checks_wait_ended"),
-            "a second cancel of the same generation is a no-op"
+            !registry.release("exec_a", record.holder_id, 11, "pr_checks_wait_ended"),
+            "releasing the same holder twice is a no-op"
         );
         registry
             .declare("exec_a", "again".into(), None, WAIT_MAX_DURATION_SECS, 20)
@@ -1100,11 +1109,11 @@ mod tests {
         let first = registry
             .declare("exec_a", "a".into(), None, WAIT_MAX_DURATION_SECS, 0)
             .unwrap();
-        assert!(registry.cancel("exec_a", first.generation, 1, "done"));
+        assert!(registry.release("exec_a", first.holder_id, 1, "done"));
         let second = registry
             .declare("exec_a", "b".into(), None, WAIT_MAX_DURATION_SECS, 1)
             .unwrap();
-        assert!(registry.cancel("exec_a", second.generation, 2, "done"));
+        assert!(registry.release("exec_a", second.holder_id, 2, "done"));
         let err = registry
             .share_or_declare_with(
                 DeclareWaitInput::builder()
@@ -1117,5 +1126,97 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, WaitDeclareError::CapExhausted { .. }));
+    }
+    #[test]
+    fn failed_extension_preserves_state_but_failed_release_drops_holder() {
+        let (_dir, db, exec_id) = seed_db_execution();
+        let registry = WaitRegistry::with_work_db(db.clone());
+        let record = registry.declare(&exec_id, "job".into(), None, 60, 1_000).unwrap();
+        db.connect().unwrap().execute_batch(
+            "CREATE TRIGGER reject_wait_update BEFORE UPDATE ON execution_declared_waits BEGIN SELECT RAISE(ABORT, 'injected wait write failure'); END;"
+        ).unwrap();
+        let result = registry.share_or_declare_with(
+            DeclareWaitInput::builder()
+                .execution_id(&exec_id)
+                .reason("longer job")
+                .duration_secs(120)
+                .now_epoch_secs(1_000)
+                .refund_unused(true)
+                .build(),
+        );
+        assert!(matches!(result, Err(WaitDeclareError::Persistence(_))));
+        let active = registry.active(&exec_id, 1_010).unwrap();
+        assert_eq!(active.expires_at_epoch, 1_060);
+        assert_eq!(active.holders, 1);
+        assert_eq!(registry.total_granted_secs(&exec_id), 60);
+        assert!(registry.release(&exec_id, record.holder_id, 1_010, "done"));
+        assert!(registry.active(&exec_id, 1_010).is_none());
+        assert!(!registry.release(&exec_id, record.holder_id, 1_010, "done"));
+    }
+    #[test]
+    fn failed_release_writes_still_refund_unused_time() {
+        for update_columns in ["", " OF state"] {
+            let (_dir, db, exec_id) = seed_db_execution();
+            let registry = WaitRegistry::with_work_db(db.clone());
+            let holder = registry
+                .share_or_declare_with(
+                    DeclareWaitInput::builder()
+                        .execution_id(&exec_id)
+                        .reason("CI")
+                        .duration_secs(60)
+                        .now_epoch_secs(1_000)
+                        .refund_unused(true)
+                        .build(),
+                )
+                .unwrap();
+            // Fail either the initial deadline write or the subsequent settlement.
+            db.connect().unwrap().execute_batch(&format!(
+                "CREATE TRIGGER reject_release BEFORE UPDATE{update_columns} ON execution_declared_waits BEGIN SELECT RAISE(ABORT, 'injected release failure'); END;"
+            )).unwrap();
+            assert!(registry.release(&exec_id, holder.holder_id, 1_010, "done"));
+            assert!(registry.active(&exec_id, 1_010).is_none());
+            assert_eq!(registry.total_granted_secs(&exec_id), 10);
+            assert!(!registry.release(&exec_id, holder.holder_id, 1_010, "done"));
+        }
+    }
+
+    #[test]
+    fn wait_writes_leave_the_global_registry_available_to_readers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (_dir, db, exec_id) = seed_db_execution();
+        let registry = Arc::new(WaitRegistry::with_work_db(db.clone()));
+        let first = registry.declare(&exec_id, "job".into(), None, 60, 1_000).unwrap();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let weak = Arc::downgrade(&registry);
+        db.connect().unwrap().update_hook(Some({
+            let unlocked = unlocked.clone();
+            let writes = writes.clone();
+            move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                if table == "execution_declared_waits" {
+                    let registry = weak.upgrade().unwrap();
+                    unlocked.fetch_and(registry.inner.try_lock().is_ok(), Ordering::SeqCst);
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+        let shared = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&exec_id)
+                    .reason("longer job")
+                    .duration_secs(120)
+                    .now_epoch_secs(1_000)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        assert!(registry.release(&exec_id, shared.holder_id, 1_010, "shared done"));
+        assert!(registry.release(&exec_id, first.holder_id, 1_010, "job done"));
+        assert!(writes.load(Ordering::SeqCst) >= 3);
+        assert!(
+            unlocked.load(Ordering::SeqCst),
+            "SQLite writes must not hold the registry lock"
+        );
     }
 }

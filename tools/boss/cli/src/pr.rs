@@ -123,19 +123,22 @@ async fn run_pr_checks_command(ctx: &RunContext, args: PrChecksArgs) -> Result<(
     };
     let wait = args.wait || timeout_secs.is_some();
     let mut client = connect_for_work(ctx).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetPrChecks {
-            run_id,
-            wait,
-            timeout_secs,
-        })
-        .await
-        .map_err(|err| {
-            CliError::engine_unavailable(format!("boss pr checks lost the engine connection mid-request: {err}"))
-        })?;
+    // PostToolUse runs only after a compound shell command exits. Check the
+    // local pushed tip before waiting so publish-and-wait cannot use old CI.
+    let pushed_head = workspace_pushed_head().await?;
+    let response = fetch_pr_checks(&run_id, wait, timeout_secs, pushed_head.as_deref(), async |request| {
+        client
+            .send_request(&request)
+            .await
+            .map_err(|err| CliError::engine_unavailable(err.to_string()))
+    })
+    .await?;
 
     match response {
         FrontendEvent::PrChecksResult { checks } => {
+            if let Some(pushed) = &pushed_head {
+                require_pushed_head(&checks, pushed)?;
+            }
             print_entity(ctx, &checks, || print_pr_checks_human(&checks))?;
             match checks.outcome {
                 PrChecksOutcome::Pass => Ok(()),
@@ -159,6 +162,80 @@ async fn run_pr_checks_command(ctx: &RunContext, args: PrChecksArgs) -> Result<(
         }
         other => Err(unexpected_event("pr checks", &other)),
     }
+}
+
+async fn fetch_pr_checks(
+    run_id: &str,
+    wait: bool,
+    timeout_secs: Option<u64>,
+    pushed: Option<&str>,
+    mut send: impl AsyncFnMut(FrontendRequest) -> Result<FrontendEvent, CliError>,
+) -> Result<FrontendEvent, CliError> {
+    let response = send(FrontendRequest::GetPrChecks {
+        run_id: run_id.to_owned(),
+        wait: wait && pushed.is_none(),
+        timeout_secs: if pushed.is_none() { timeout_secs } else { None },
+    })
+    .await?;
+    if let (Some(pushed), FrontendEvent::PrChecksResult { checks }) = (pushed, &response) {
+        require_pushed_head(checks, pushed)?;
+        if wait
+            && matches!(
+                checks.outcome,
+                PrChecksOutcome::NoData | PrChecksOutcome::Pending | PrChecksOutcome::Pass | PrChecksOutcome::Fail
+            )
+        {
+            return send(FrontendRequest::GetPrChecks {
+                run_id: run_id.to_owned(),
+                wait: true,
+                timeout_secs,
+            })
+            .await;
+        }
+    }
+    Ok(response)
+}
+
+async fn workspace_pushed_head() -> Result<Option<String>, CliError> {
+    let cwd = std::env::current_dir().map_err(|err| CliError::application(err.to_string()))?;
+    if !cwd.ancestors().any(|path| path.join(".jj").is_dir()) {
+        return Ok(None);
+    }
+    let output = tokio::process::Command::new("jj")
+        .args([
+            "log",
+            "--no-graph",
+            "-r",
+            "latest(remote_bookmarks() & ::@)",
+            "-T",
+            "commit_id",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|err| CliError::application(format!("cannot inspect pushed workspace head: {err}")))?;
+    let head = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CliError::application(
+            "cannot verify the pushed workspace head; publish with cube before checking CI",
+        ));
+    }
+    Ok(Some(head))
+}
+
+fn require_pushed_head(checks: &PrChecksView, pushed: &str) -> Result<(), CliError> {
+    if let Some(observed) = checks.head_sha.as_deref() {
+        if observed != pushed {
+            return Err(CliError::application(format!(
+                "CI head {observed} differs from workspace pushed head {pushed}. If publication just finished, run boss pr checks in a separate tool call so its announcement can finish. If the PR moved externally, fetch and move the workspace onto the PR's new head before checking CI."
+            )));
+        }
+    } else if matches!(checks.outcome, PrChecksOutcome::Pass | PrChecksOutcome::Fail) {
+        return Err(CliError::application(
+            "settled CI result has no head SHA; cannot verify the pushed head",
+        ));
+    }
+    Ok(())
 }
 
 fn print_pr_checks_human(checks: &PrChecksView) {
@@ -233,5 +310,126 @@ fn print_pr_body_human(body: &PrBodyView) {
              if you need to confirm this is not a fetch-failure case, fall back to `gh pr view \
              --json body`)"
         ),
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn publish_then_wait_refuses_previous_heads_pass() {
+        let previous = PrChecksView::builder()
+            .outcome(PrChecksOutcome::Pass)
+            .head_sha("old")
+            .build();
+        assert!(require_pushed_head(&previous, "new").is_err());
+        let unknown = PrChecksView::builder().outcome(PrChecksOutcome::NoData).build();
+        assert!(require_pushed_head(&unknown, "new").is_ok());
+        let current = PrChecksView::builder()
+            .outcome(PrChecksOutcome::Pass)
+            .head_sha("new")
+            .build();
+        assert!(require_pushed_head(&current, "new").is_ok());
+    }
+    #[tokio::test]
+    async fn wait_continues_after_snapshot_window_without_an_observation() {
+        for outcome in [PrChecksOutcome::Pass, PrChecksOutcome::Timeout] {
+            let mut requests = Vec::new();
+            let response = fetch_pr_checks("run", true, Some(60), Some("new"), async |request| {
+                requests.push(request);
+                let checks = if requests.len() == 1 {
+                    // Model a first probe that outlives the engine's five-second snapshot window.
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    PrChecksView::builder().outcome(PrChecksOutcome::NoData).build()
+                } else {
+                    PrChecksView::builder().outcome(outcome).head_sha("new").build()
+                };
+                Ok(FrontendEvent::PrChecksResult { checks })
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                &requests[..],
+                [
+                    FrontendRequest::GetPrChecks {
+                        wait: false,
+                        timeout_secs: None,
+                        ..
+                    },
+                    FrontendRequest::GetPrChecks {
+                        wait: true,
+                        timeout_secs: Some(60),
+                        ..
+                    }
+                ]
+            ));
+            let FrontendEvent::PrChecksResult { checks } = response else {
+                panic!("checks response")
+            };
+            assert_eq!(checks.outcome, outcome);
+            require_pushed_head(&checks, "new").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn different_announced_head_is_rejected_before_waiting() {
+        let mut calls = 0;
+        let result = fetch_pr_checks("run", true, Some(60), Some("new"), async |_| {
+            calls += 1;
+            Ok(FrontendEvent::PrChecksResult {
+                checks: PrChecksView::builder()
+                    .outcome(PrChecksOutcome::Pending)
+                    .head_sha("old")
+                    .build(),
+            })
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn headless_diagnostics_survive_the_command_flow() {
+        for outcome in [
+            PrChecksOutcome::NoPr,
+            PrChecksOutcome::Timeout,
+            PrChecksOutcome::Cancelled,
+            PrChecksOutcome::Error,
+            PrChecksOutcome::NoData,
+        ] {
+            let expected = PrChecksView::builder()
+                .outcome(outcome)
+                .error("publish with cube")
+                .build();
+            let response = fetch_pr_checks("run", false, None, Some("new"), async |_| {
+                Ok(FrontendEvent::PrChecksResult {
+                    checks: expected.clone(),
+                })
+            })
+            .await
+            .unwrap();
+            let FrontendEvent::PrChecksResult { checks } = response else {
+                panic!("checks response")
+            };
+            assert_eq!(checks, expected);
+            require_pushed_head(&checks, "new").unwrap();
+        }
+        for outcome in [PrChecksOutcome::Pass, PrChecksOutcome::Fail] {
+            assert!(require_pushed_head(&PrChecksView::builder().outcome(outcome).build(), "new").is_err());
+        }
+    }
+
+    #[test]
+    fn external_head_mismatch_names_heads_and_recovery() {
+        let checks = PrChecksView::builder()
+            .outcome(PrChecksOutcome::Pass)
+            .head_sha("external")
+            .build();
+        let error = require_pushed_head(&checks, "workspace").unwrap_err();
+        let message = format!("{error}");
+        assert!(message.contains("external"));
+        assert!(message.contains("workspace"));
+        assert!(message.contains("fetch and move"));
     }
 }

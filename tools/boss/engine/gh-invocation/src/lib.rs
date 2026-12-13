@@ -96,6 +96,24 @@ fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Recognize a Git push in command position, ignoring quoted argument text.
+/// Environment assignments and shell delimiters may precede the executable.
+pub fn is_git_push(command: &str) -> bool {
+    static PUSH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[;&|()\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:jj\s+)?git\s+push(?:\s|$)")
+            .expect("push command regex compiles")
+    });
+    let stripped = strip_quoted_string_contents(command);
+    PUSH.find_iter(&stripped).any(|found| {
+        let tail = &stripped[found.start()..];
+        let invocation = tail
+            .split([';', '&', '|', '\n'])
+            .find(|part| !part.trim().is_empty())
+            .unwrap_or(tail);
+        !invocation.split_whitespace().any(|word| word == "--dry-run")
+    })
+}
+
 /// Whether a `gh` invocation targets pull requests or issues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GhNoun {

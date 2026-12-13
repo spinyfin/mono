@@ -599,7 +599,7 @@ pub(super) fn pr_push(args: PrPushArgs, runner: &dyn CommandRunner) -> Result<Ru
             Ok(sha) if sha.trim() == github_sha.trim() => {
                 // The branch and GitHub are already in sync — idempotent no-op.
                 let pr_url = format!("https://github.com/{owner_repo}/pull/{pr_number}");
-                return RunResult::new(
+                return publication_result(
                     pr_url.clone(),
                     publication_payload("noop", &pr_url, Some(pr_number), github_sha.trim()),
                 );
