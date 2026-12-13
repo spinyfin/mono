@@ -29,23 +29,26 @@ pub(crate) fn adopt_queue_request(conn: &Connection, id: &str, pr: &str, head: &
 }
 
 /// End the merge request in the same transaction as a definitive repair stop.
-pub(crate) fn pause_for_review(conn: &Connection, id: &str, detail: &str) -> Result<()> {
-    let intent: Option<String> = conn
+pub(crate) fn pause_for_review(conn: &Connection, id: &str, reason: &'static str, detail: &str) -> Result<()> {
+    let intent: Option<(String, Option<String>)> = conn
         .query_row(
-            "SELECT id FROM merge_intents WHERE work_item_id = ?1 AND status = 'active'",
+            "SELECT mi.id, COALESCE(NULLIF(t.pr_head_sha, ''), mi.approved_head_sha)
+             FROM merge_intents mi
+             LEFT JOIN tasks t ON t.id = mi.work_item_id
+             WHERE mi.work_item_id = ?1 AND mi.status = 'active'",
             [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(intent) = intent {
+    if let Some((intent, decided_head_sha)) = intent {
         crate::merge_intent::end_by_id(
             conn,
             &intent,
             &MergeIntentEnd {
                 status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
-                reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+                reason,
                 detail: Some(detail.to_owned()),
-                decided_head_sha: None,
+                decided_head_sha,
             },
         )?;
     }
@@ -372,22 +375,32 @@ impl WorkDb {
         )?;
         Ok(())
     }
-    /// Persist a definitive review decision and end its request atomically.
-    pub fn end_merge_intent_after_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<()> {
-        self.end_merge_intent_after_structured_review(
-            intent_id,
-            head,
-            &boss_protocol::MergeRepairReview::fallback(detail),
-        )
+    /// Persist a repair-review concern, keep the standing merge request held
+    /// for `head`, and raise a plain-language decision chore atomically.
+    pub fn hold_merge_intent_after_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<()> {
+        let _ = self.hold_merge_intent_for_owner_decision(intent_id, Some(head), detail, true)?;
+        Ok(())
     }
 
-    pub fn end_merge_intent_after_structured_review(
+    /// Persist a structured repair-review finding, keep the standing merge
+    /// request held for `head`, and raise a plain-language decision chore
+    /// atomically.
+    pub fn hold_merge_intent_after_structured_review(
         &self,
         intent_id: &str,
         head: &str,
         review: &boss_protocol::MergeRepairReview,
     ) -> Result<()> {
-        self.end_merge_intent_after_structured_review_kind(intent_id, head, review, "Review before merging:")
+        anyhow::ensure!(review.is_valid(), "invalid compact repair review");
+        let detail_json = serde_json::to_string(review)?;
+        let _ = crate::merge_intent_decision::hold_merge_intent_for_owner_decision_with_attempt(
+            self,
+            intent_id,
+            Some(head),
+            &review.summary,
+            crate::merge_intent_decision::ReviewAttemptUpdate::StructuredReviewJson(&detail_json),
+        )?;
+        Ok(())
     }
 
     pub fn end_merge_intent_after_structured_review_fix(
@@ -395,16 +408,6 @@ impl WorkDb {
         intent_id: &str,
         head: &str,
         review: &boss_protocol::MergeRepairReview,
-    ) -> Result<()> {
-        self.end_merge_intent_after_structured_review_kind(intent_id, head, review, REVIEW_FIX_REVIEW_PREFIX)
-    }
-
-    fn end_merge_intent_after_structured_review_kind(
-        &self,
-        intent_id: &str,
-        head: &str,
-        review: &boss_protocol::MergeRepairReview,
-        prefix: &str,
     ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
         let mut conn = self.connect()?;
@@ -421,7 +424,7 @@ impl WorkDb {
             &MergeIntentEnd {
                 status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
                 reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(format!("{prefix} {}", review.summary)),
+                detail: Some(format!("{REVIEW_FIX_REVIEW_PREFIX} {}", review.summary)),
                 decided_head_sha: Some(head.to_owned()),
             },
         )?;

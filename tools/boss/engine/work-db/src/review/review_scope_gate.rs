@@ -183,10 +183,14 @@ pub(crate) fn is_scope_gate_item(task: &Task) -> bool {
 
 /// SQL predicate: this row's `pr_url` is a PR-lifecycle binding.
 ///
-/// Scope-gate decision chores reference their PR through the question subject,
-/// never a lifecycle binding. Keep this guard for legacy or malformed rows.
+/// Scope-gate and merge-intent decision chores reference their PR through
+/// provenance / question context, never a lifecycle binding. Keep this guard
+/// for legacy or malformed rows.
 pub(crate) fn binds_pr_lifecycle_sql(qualified_created_via: &str) -> String {
-    format!("{qualified_created_via} NOT LIKE '{CREATED_VIA_PREFIX}%'")
+    format!(
+        "({qualified_created_via} NOT LIKE '{CREATED_VIA_PREFIX}%' AND {qualified_created_via} NOT LIKE '{}%')",
+        crate::merge_intent_decision::CREATED_VIA_PREFIX
+    )
 }
 
 pub(crate) fn normalize_title(title: &str) -> String {
@@ -1696,7 +1700,7 @@ mod tests {
         assert!(!value.starts_with(CREATED_VIA_ACCEPTED_PREFIX));
         assert_eq!(
             binds_pr_lifecycle_sql("t.created_via"),
-            "t.created_via NOT LIKE 'pr_review:scope:%'"
+            "(t.created_via NOT LIKE 'pr_review:scope:%' AND t.created_via NOT LIKE 'merge_intent:decision:%')"
         );
     }
 

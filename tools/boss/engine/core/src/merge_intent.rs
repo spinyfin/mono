@@ -20,9 +20,8 @@ use std::sync::{LazyLock, Mutex};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
     MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NO_DECISION,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_REMERGE_LIMIT,
-    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
     MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task, WorkItem,
 };
 
@@ -164,10 +163,14 @@ fn record_parked_request_claim_with(
 /// What to do with a standing request whose item is mergeable again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
-    /// A fix the engine owes has not started yet. Look again next probe.
+    /// A fix the engine owes has not started yet, or the current PR head has
+    /// not been observed yet. Look again next probe.
     Wait,
     /// The request still stands: request the merge again, pinned to `head`.
     Remerge { head: String, basis: RemergeBasis },
+    /// The engine needs the repo owner's confirmation to merge `head` (or leave
+    /// the PR in review): keep the standing request held and raise a decision.
+    AskOwner { head: Option<String>, detail: String },
     /// The request ends and the card stays in Review with this explanation.
     Return(MergeIntentEnd),
 }
@@ -204,6 +207,27 @@ pub(crate) const FIX_OWED_GIVE_UP_AFTER_SECS: i64 = 10 * 60;
 /// Decide from the approved head, the last probed head and verified repairs.
 /// Changed repaired heads then pass semantic review before submission.
 fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Outcome {
+    if let Some(current) = current_head
+        && intent.reason.as_deref() == Some(crate::work::merge_intent_decision::OWNER_APPROVED_REMERGE_REASON)
+        && intent.decided_head_sha.as_deref() == Some(current)
+        && facts.can_remerge
+    {
+        if intent.automatic_merges >= MAX_AUTOMATIC_MERGES {
+            return Outcome::Return(MergeIntentEnd {
+                status: MERGE_INTENT_NEEDS_REVIEW,
+                reason: MERGE_INTENT_REASON_REMERGE_LIMIT,
+                detail: Some(format!(
+                    "Review before merging again: the merge was requested again automatically {MAX_AUTOMATIC_MERGES} times on the same head and has not completed."
+                )),
+                decided_head_sha: Some(current.to_owned()),
+            });
+        }
+        return Outcome::Remerge {
+            head: current.to_owned(),
+            basis: RemergeBasis::Repair,
+        };
+    }
+
     let remediation = facts.remediation;
     if remediation.fix_owed {
         // Age of the unfulfilled obligation alone: an earlier, unrelated CI
@@ -213,28 +237,28 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
             .fix_owed_age_secs
             .is_some_and(|age| age >= FIX_OWED_GIVE_UP_AFTER_SECS);
         if stale {
-            return Outcome::Return(MergeIntentEnd {
-                status: MERGE_INTENT_NEEDS_REVIEW,
-                reason: MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(
+            return Outcome::AskOwner {
+                head: current_head.map(str::to_owned),
+                detail:
                     "Review before merging again: the merge left the queue on failed checks and no CI fix was started."
                         .to_owned(),
-                ),
-                decided_head_sha: current_head.map(str::to_owned),
-            });
+            };
         }
         return Outcome::Wait;
     }
-    let (Some(approved), Some(current)) = (intent.approved_head_sha.as_deref(), current_head) else {
-        // Without both heads nothing can be shown to be unchanged.
-        return Outcome::Return(MergeIntentEnd {
-            status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: MERGE_INTENT_REASON_NO_DECISION,
-            detail: Some(
-                "Review before merging again: the merge ended and the PR could not be confirmed unchanged.".to_owned(),
-            ),
-            decided_head_sha: current_head.map(str::to_owned),
-        });
+    let Some(current) = current_head else {
+        // Current PR head has not been observed in the status snapshot yet;
+        // keep the standing request and wait for the next probe.
+        return Outcome::Wait;
+    };
+    let Some(approved) = intent.approved_head_sha.as_deref() else {
+        // Without a recorded baseline head the engine cannot confirm nothing
+        // changed on its own; ask the owner rather than silently dropping it.
+        return Outcome::AskOwner {
+            head: Some(current.to_owned()),
+            detail: "Review before merging again: the merge ended and the PR could not be confirmed unchanged."
+                .to_owned(),
+        };
     };
     let has_review_fix = remediation.review_fix_revisions > 0
         || intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX);
@@ -614,6 +638,16 @@ async fn settle_with_options(
         .get_pr_status_snapshot(&candidate.work_item_id)?
         .and_then(|snapshot| snapshot.head_sha)
         .filter(|sha| !sha.is_empty());
+    let mut intent = intent;
+    if db.reconcile_merge_intent_decisions_for_head(&candidate.work_item_id, current_head.as_deref())? {
+        let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
+            return Ok(None);
+        };
+        intent = refreshed;
+    }
+    if db.is_merge_intent_awaiting_owner_decision(&intent.id, current_head.as_deref())? {
+        return Ok(None);
+    }
     if db.merge_intent_repair_pending(&intent)? {
         return Ok(None);
     }
@@ -634,6 +668,14 @@ async fn settle_with_options(
         Outcome::Wait => {
             observe_wait(db, &candidate.work_item_id, "waiting_for_ci_fix");
             Ok(None)
+        }
+        Outcome::AskOwner { head, detail } => {
+            if db.is_merge_intent_awaiting_owner_decision(&intent.id, head.as_deref())? {
+                return Ok(None);
+            }
+            forget_unanswered_remerges(&intent.id);
+            let held = db.hold_merge_intent_for_owner_decision(&intent.id, head.as_deref(), &detail, false)?;
+            Ok(held.then_some(Settled::ReviewProgress))
         }
         Outcome::Return(mut end) => {
             if end.reason == MERGE_INTENT_REASON_NON_REMEDIATION_REVISION
@@ -656,14 +698,16 @@ async fn settle_with_options(
         }
         Outcome::Remerge { head, basis } => {
             if intent.approved_head_sha.as_deref() != Some(&head) {
-                let approved_to_continue = match basis {
+                let assessment = match basis {
                     RemergeBasis::ReviewFix => continuation::assess_review_fix(db, &intent, &head, review).await?,
                     RemergeBasis::Repair | RemergeBasis::Unchanged => {
                         continuation::assess(db, &intent, &head, review).await?
                     }
                 };
-                if !approved_to_continue {
-                    return Ok(Some(Settled::ReviewProgress));
+                match assessment {
+                    continuation::Assessment::Approved => {}
+                    continuation::Assessment::Progress => return Ok(Some(Settled::ReviewProgress)),
+                    continuation::Assessment::Unchanged => return Ok(None),
                 }
             } else if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
                 && !db.record_merge_intent_review_fix_continued(

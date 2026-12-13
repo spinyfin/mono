@@ -661,11 +661,28 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
     Err(merge_failure_from_gh_output(&output))
 }
 
+/// Probed PR head and base branch carried alongside a [`MergeFailure::Conflict`]
+/// refusal so callers can record the standing merge intent and start conflict
+/// resolution immediately without running a second multi-command PR probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConflictObserved {
+    pub head_sha: String,
+    pub base_ref_name: Option<String>,
+}
+
+impl std::fmt::Display for MergeConflictObserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        MergeFailure::Conflict.fmt(f)
+    }
+}
+
 #[derive(serde::Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 #[serde(rename_all = "camelCase")]
 struct MergeProbe {
     head_ref_oid: String,
+    #[serde(default)]
+    base_ref_name: Option<String>,
     merge_state_status: String,
     mergeable: String,
     state: String,
@@ -681,7 +698,7 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
             "view",
             pr_url,
             "--json",
-            "headRefOid,mergeStateStatus,mergeable,state,isDraft,reviewDecision",
+            "headRefOid,baseRefName,mergeStateStatus,mergeable,state,isDraft,reviewDecision",
         ]),
     )
     .await

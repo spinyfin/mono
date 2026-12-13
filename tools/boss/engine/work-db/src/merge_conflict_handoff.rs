@@ -22,6 +22,10 @@ pub struct ConflictEvidence<'a> {
     pub confirmed: bool,
     /// The PR's base branch when the caller knows it.
     pub base_branch: Option<&'a str>,
+    /// The PR's current head SHA when the caller probed it, so recording a
+    /// standing merge request stamps `approved_head_sha` even if the poller
+    /// has not yet written `tasks.pr_head_sha`.
+    pub head_sha: Option<&'a str>,
 }
 
 /// A conflict that was handed to resolution.
@@ -70,6 +74,7 @@ pub fn start_resolution_for_standing_request(
         &ConflictEvidence {
             confirmed: true,
             base_branch,
+            head_sha: None,
         },
     )
     .is_some()
@@ -123,7 +128,12 @@ fn start_resolution_inner(
         return None;
     }
     let started = if record_intent {
-        work_db.start_merge_conflict_resolution_with_intent(work_item_id, pr_url, &base_branch)
+        work_db.start_merge_conflict_resolution_with_intent_at_head(
+            work_item_id,
+            pr_url,
+            &base_branch,
+            evidence.head_sha,
+        )
     } else {
         work_db.start_merge_conflict_resolution(work_item_id, pr_url, &base_branch)
     };
