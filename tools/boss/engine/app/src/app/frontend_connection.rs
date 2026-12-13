@@ -207,6 +207,10 @@ pub(super) async fn serve_frontend_connection(
         writer_sink.shutdown_with_reason(SessionEndReason::WriterStopped);
     });
 
+    // Ordered CI-wait handlers run off the read loop so a disconnect is
+    // observed promptly, but their wait-hold cleanup must still finish as
+    // part of this connection's teardown.
+    let mut ordered_wait_handlers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     // Every exit from the read loop — EOF, peer disconnect, or a genuine
     // read failure — must reach the teardown below: skipping it would leave
     // the session registered with the broker (and, for the app, as the live
@@ -432,7 +436,11 @@ pub(super) async fn serve_frontend_connection(
             // Awaited Ordered handlers block the read loop, so a killed CLI
             // cannot be observed until the wait times out. Spawn the wait so
             // peer EOF closes the sink and the handler reports cancelled.
-            boss_task_scope::spawn(dispatch_fut);
+            // Keep the handle so teardown can await the hold's release.
+            // Reap completed handlers so a long-lived app connection does
+            // not retain one handle per historical CI wait.
+            ordered_wait_handlers.retain(|handler| !handler.is_finished());
+            ordered_wait_handlers.push(boss_task_scope::spawn(dispatch_fut));
         } else {
             dispatch_fut.await;
         }
@@ -463,6 +471,12 @@ pub(super) async fn serve_frontend_connection(
     // Clears the app-session registration iff this was the app (logged there).
     server_state.drop_app_session_if_matches(&session_id).await;
     sink.close();
+    // Ordered CI-wait handlers observe the closed sink and release their
+    // nudge holds. Awaiting them here keeps connection teardown from
+    // reporting completion while a hold is still registered.
+    for handler in ordered_wait_handlers {
+        let _ = handler.await;
+    }
     let _ = writer_task.await;
     (end_reason, read_failure.map_or(Ok(()), Err))
 }
