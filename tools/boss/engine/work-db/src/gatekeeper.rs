@@ -1626,9 +1626,17 @@ fn promote_gatekeeper_event_passthrough_in_tx(
             // Leave the stored candidate unreviewed. Bounded retry re-enqueues later.
         }
         GatekeeperTriggerKind::ProjectPlanReview => {
-            // Leave the stored project plan pending editorial review. Do not
-            // auto-approve on timeout or coordinator unavailability; the sweep
-            // re-enqueues once the coordinator is available again.
+            // Leave the stored project plan pending editorial review. Clear
+            // `review_event_id` so the dead passthrough event does not block
+            // delivery when `background_coordinator` is turned off; while the
+            // flag remains on, the sweep re-enqueues once the coordinator is
+            // available again.
+            tx.execute(
+                "UPDATE project_plan_proposals
+                 SET review_event_id = NULL
+                 WHERE design_task_id = ?1 AND review_event_id = ?2",
+                params![event.work_item_id, event.id],
+            )?;
         }
         GatekeeperTriggerKind::FollowupProposals => {
             // The pending proposals remain `open` in the originating task's

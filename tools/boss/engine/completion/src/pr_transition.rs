@@ -589,6 +589,28 @@ impl WorkerCompletionHandler {
         let mut target = target;
         let mut merged = matches!(target, WorkerPrCompletionTarget::Done);
 
+        // A design task (or design-PR revision) with a submitted project plan
+        // that requires editorial review cannot complete via Stop, metadata
+        // gate, merge-poller recheck, or run_done close until editorial review
+        // approves it. Returning `AwaitingInput` keeps the execution and its
+        // worker live so review findings can be delivered over the probe queue.
+        if !matches!(target, WorkerPrCompletionTarget::DoneUnmerged)
+            && let Ok(Some(reason)) = self.work_db.unapproved_project_plan_blocker_for_execution(
+                execution_id,
+                self.feature_flags.is_enabled("background_coordinator"),
+            )
+        {
+            tracing::info!(
+                execution_id,
+                pr_url = %pr_url,
+                target = ?target,
+                source,
+                reason = %reason,
+                "pr completion: deferring design completion while stored project plan awaits editorial approval",
+            );
+            return StopOutcome::AwaitingInput;
+        }
+
         // incident-004 AI-3: a revision may terminalize to PendingReview /
         // InReview only with an explicit associated change (head SHA moved
         // attributably, or observed PR metadata mutation) or an explicit
@@ -2188,6 +2210,162 @@ mod observation_seam_tests {
     #[tokio::test]
     async fn completion_prefetch_does_not_write_after_probe_failure() {
         check_completion_prefetch(true).await;
+    }
+
+    #[tokio::test]
+    async fn design_completion_defers_while_stored_plan_unapproved_with_run_done_seam_off() {
+        let (dir, db) = open_db_arc();
+        let product = create_test_product(&db);
+        let project = db
+            .create_project(boss_protocol::CreateProjectInput {
+                product_id: product.id.clone(),
+                name: "Editorial gate".into(),
+                description: None,
+                goal: None,
+                autostart: true,
+                no_design_task: false,
+                design_reasoning_effort_xhigh: false,
+            })
+            .unwrap();
+        let design = db
+            .list_tasks(&product.id, Some(&project.id), None, false)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.kind == boss_protocol::TaskKind::Design)
+            .unwrap();
+        let execution = db
+            .create_execution(
+                crate::work::CreateExecutionInput::builder()
+                    .work_item_id(design.id.clone())
+                    .kind(ExecutionKind::ProjectDesign)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let (execution, run) = db
+            .start_execution_run(
+                &execution.id,
+                "worker",
+                "mono",
+                "lease",
+                "workspace",
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+        finish_run_worker_pane_alive(&db, &execution.id, &run.id, None);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2, pr_head_sha = 'head-1' WHERE id = ?1",
+                rusqlite::params![design.id, PR],
+            )
+            .unwrap();
+
+        let plan = boss_protocol::ProjectPlan {
+            entries: vec![boss_protocol::ProjectPlanEntry {
+                handle: Some("unit".into()),
+                title: "Implement feature".into(),
+                kind: boss_protocol::TaskKind::ProjectTask,
+                deliverables: vec!["Ship feature".into()],
+                likely_changed_files: vec!["src/lib.rs".into()],
+                estimated_changed_files: 1,
+                estimated_changed_lines: 80,
+                generated_deletions: None,
+                effort: boss_protocol::EffortLevel::Small,
+                reasoning: "Single capability.".into(),
+                description: "Implement it.".into(),
+                ordinal: Some(1),
+                deferred: false,
+            }],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: boss_protocol::Confidence::High,
+            notes: "Clean.".into(),
+        };
+        let payload = boss_protocol::ProjectPlanProposalPayload {
+            design_task_id: design.id.clone(),
+            submitted_execution_id: execution.id.clone(),
+            pr_url: Some(PR.into()),
+            pr_head_sha: Some("head-1".into()),
+            plan,
+        };
+        db.submit_worker_proposal_with_apply_flags(
+            crate::work::SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &design.id,
+                kind: boss_protocol::ProposalKind::ProjectPlan,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "plan-gate-1",
+            },
+            crate::work::ProposalApplyFlags::default().with_background_coordinator(true),
+        )
+        .unwrap()
+        .unwrap();
+
+        // background_coordinator ON, run_done_proposals_seam OFF (default).
+        let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+            dir.path().join("feature-flags.toml"),
+        ));
+        flags.load().unwrap();
+        flags.set("background_coordinator", true).unwrap();
+        assert!(!flags.is_enabled("run_done_proposals_seam"));
+
+        let handler = super::super::tests::integration_handler(db.clone(), PR).with_feature_flags(flags);
+
+        // Both InReview (Stop/recheck) and Done (merged-PR) transitions defer
+        // while the stored plan is pending editorial review, keeping the worker live.
+        let stop_outcome = handler
+            .finalize_pr_transition(&execution.id, PR.into(), WorkerPrCompletionTarget::InReview, "stop")
+            .await;
+        assert_eq!(stop_outcome, StopOutcome::AwaitingInput);
+        let merged_outcome = handler
+            .finalize_pr_transition(
+                &execution.id,
+                PR.into(),
+                WorkerPrCompletionTarget::Done,
+                "stop_satisfied_merged",
+            )
+            .await;
+        assert_eq!(merged_outcome, StopOutcome::AwaitingInput);
+        assert_eq!(
+            db.get_execution(&execution.id).unwrap().status,
+            boss_protocol::ExecutionStatus::Running,
+            "worker execution must remain live while editorial review is pending"
+        );
+
+        // Approve editorial review -> completion now proceeds.
+        let event = db.get_active_gatekeeper_event_for_item(&design.id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("bg-tok")).unwrap();
+        let binding = boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: event.id,
+            spawn_token: "bg-tok".into(),
+        };
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &boss_protocol::GatekeeperOutcome {
+                situation: "Plan ready.".into(),
+                decision: "Approve.".into(),
+                reason: "All criteria met.".into(),
+                actions: vec!["Approved.".into()],
+            },
+            boss_protocol::GatekeeperResolution::ProjectPlanReview {
+                verdict: boss_protocol::ProjectPlanReviewVerdict::Approve,
+                findings: vec![],
+                question: None,
+            },
+        )
+        .unwrap();
+
+        let after_approval = handler
+            .finalize_pr_transition(&execution.id, PR.into(), WorkerPrCompletionTarget::InReview, "stop")
+            .await;
+        assert!(
+            matches!(
+                after_approval,
+                StopOutcome::PrDetected { .. } | StopOutcome::ReviewerEnqueued { .. }
+            ),
+            "expected completion after editorial approval, got {after_approval:?}"
+        );
     }
 }
 

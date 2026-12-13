@@ -87,6 +87,7 @@ impl WorkDb {
         } else if origin_gap {
             crate::origin_gaps::dismiss_question_in_tx(&tx, &question.question.id, note, actor, &now)?;
         } else {
+            crate::project_plans::dismiss_escalation_in_tx(&tx, &question.question.id, note, actor, &now)?;
             let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
             crate::task_status_audit::execute(
                 &tx,

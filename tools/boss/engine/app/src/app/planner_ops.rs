@@ -74,6 +74,7 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
 
     let steps = LivePopulatorSteps {
         utility: server_state.utility_model.clone(),
+        background_coordinator_enabled: server_state.feature_flags.is_enabled("background_coordinator"),
     };
 
     if dry_run {

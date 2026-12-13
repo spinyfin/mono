@@ -131,6 +131,12 @@ pub trait PopulatorSteps: Send + Sync {
     fn plan_model(&self) -> String {
         PLANNER_MODEL.to_owned()
     }
+
+    /// Whether `background_coordinator` is enabled for this populate pass.
+    /// Defaults to `false`, matching the flag's default state.
+    fn background_coordinator_enabled(&self) -> bool {
+        false
+    }
 }
 
 /// Production [`PopulatorSteps`]: real `gh api` fetch + real utility-model call.
@@ -140,6 +146,8 @@ pub struct LivePopulatorSteps {
     /// to [`PlannerOutcome::NoApiKey`] with no network call, exactly as
     /// `live_status` degrades.
     pub utility: Arc<dyn UtilityModel>,
+    /// Live value of the `background_coordinator` feature flag.
+    pub background_coordinator_enabled: bool,
 }
 
 #[async_trait]
@@ -162,6 +170,10 @@ impl PopulatorSteps for LivePopulatorSteps {
             .resolve(UtilityTask::Planner)
             .map(|call| call.model)
             .unwrap_or_else(|_| PLANNER_MODEL.to_owned())
+    }
+
+    fn background_coordinator_enabled(&self) -> bool {
+        self.background_coordinator_enabled
     }
 }
 
@@ -572,7 +584,15 @@ impl Populator {
         //    never an unapproved plan, and never an LLM fallback that bypasses
         //    editorial review.
         if let Some(stored) = db.project_plan_for_project(project_id)? {
-            return Self::attempt_stored_project_plan(db, project_id, project_tasks, run_id, max_tasks, stored);
+            return Self::attempt_stored_project_plan(
+                db,
+                project_id,
+                project_tasks,
+                run_id,
+                max_tasks,
+                stored,
+                steps.background_coordinator_enabled(),
+            );
         }
 
         // 3b. Gather context for legacy design docs without a stored plan. The
@@ -676,9 +696,12 @@ impl Populator {
         // design tasks are excluded (the merged design already exists, and the
         // Planner must never re-propose it). Filtering on `kind != design`
         // drops the design task without needing its id.
+        // Use the same existing-task set as submission-time validation
+        // (`validation_context_for_execution`, all non-deleted project tasks)
+        // so any edge accepted at submission time (including one referencing
+        // the design task) resolves via dedup anchor at materialisation time.
         let existing_tasks: Vec<TaskBrief> = project_tasks
             .iter()
-            .filter(|(_, _, kind)| kind != TaskKind::Design.as_str())
             .map(|(id, name, _)| TaskBrief {
                 id: id.clone(),
                 name: name.clone(),
@@ -775,9 +798,11 @@ impl Populator {
     }
 
     /// Deterministically validate and prepare a stored [`boss_protocol::ProjectPlanRecord`]
-    /// for materialisation. Refuses any plan whose editorial review status is
-    /// not [`boss_protocol::ProjectPlanReviewStatus::Approved`] without calling
-    /// the LLM planner.
+    /// for materialisation. Uses the shared rollout policy in [`WorkDb`]:
+    /// refuses any unapproved plan when editorial review applies (flag on, or
+    /// an active review event / verdict exists) without calling the LLM
+    /// planner, while allowing flag-off and pre-existing rows on completed
+    /// designs to materialise deterministically.
     fn attempt_stored_project_plan(
         db: &WorkDb,
         project_id: &str,
@@ -785,9 +810,10 @@ impl Populator {
         run_id: Option<&str>,
         max_tasks: usize,
         stored: boss_protocol::ProjectPlanRecord,
+        background_coordinator_enabled: bool,
     ) -> anyhow::Result<PlanAttempt> {
         use boss_protocol::ProjectPlanReviewStatus;
-        if stored.review.status != ProjectPlanReviewStatus::Approved {
+        if db.project_plan_requires_editorial_approval(&stored, background_coordinator_enabled)? {
             let round = stored.review.round.max(1);
             let reason = match stored.review.status {
                 ProjectPlanReviewStatus::Pending => format!(
@@ -831,15 +857,43 @@ impl Populator {
             });
         }
 
+        let real_entry_count = stored.plan.entries.len();
+        if real_entry_count > max_tasks {
+            return Ok(PlanAttempt::Terminal {
+                outcome: PopulateOutcome::RejectedTooMany {
+                    count: real_entry_count,
+                    max: max_tasks,
+                },
+                patch: PlannerRunPatch::builder()
+                    .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
+                    .model("stored_project_plan")
+                    .result_summary(format!(
+                        "rejected: proposed {real_entry_count} tasks, cap is {max_tasks}"
+                    ))
+                    .build(),
+                title: "Auto-populate rejected: too many tasks",
+                body: format!(
+                    "The planner proposed {real_entry_count} tasks, over the cap of {max_tasks}. The whole \
+                     proposal was rejected (nothing is silently truncated) and no tasks were \
+                     created. Split the project, or re-run `boss project plan <project> --cap \
+                     {real_entry_count}` (or higher)."
+                ),
+            });
+        }
+
+        // Use the same existing-task set as submission-time validation
+        // (`validation_context_for_execution`, all non-deleted project tasks)
+        // so any edge accepted at submission time (including one referencing
+        // the design task) resolves via dedup anchor at materialisation time.
         let existing_tasks: Vec<TaskBrief> = project_tasks
             .iter()
-            .filter(|(_, _, kind)| kind != TaskKind::Design.as_str())
             .map(|(id, name, _)| TaskBrief {
                 id: id.clone(),
                 name: name.clone(),
             })
             .collect();
         let output = stored.plan.to_planner_output(&existing_tasks);
+        let dedup_anchors = output.tasks.len().saturating_sub(real_entry_count);
         if let Some(run_id) = run_id {
             let raw_output = serde_json::to_string(&output).unwrap_or_else(|e| format!("<unserializable: {e}>"));
             let input_summary = format!(
@@ -861,7 +915,12 @@ impl Populator {
                     .build(),
             );
         }
-        Ok(Self::validate_plan_output(output, max_tasks))
+        // Apply `max_tasks` to real plan entries only; dedup anchors appended
+        // for referenced existing tasks do not create new tasks.
+        Ok(Self::validate_plan_output(
+            output,
+            max_tasks.saturating_add(dedup_anchors),
+        ))
     }
 
     fn validate_plan_output(output: PlannerOutput, max_tasks: usize) -> PlanAttempt {
@@ -1191,6 +1250,9 @@ pub struct PopulatorConfig {
     /// background task — an owned, cloneable handle is required to outlive
     /// the merge-poller call that triggered the enqueue.
     pub publisher: Arc<dyn ExecutionPublisher>,
+    /// Live feature flags handle so merge-triggered populates observe
+    /// `background_coordinator` dynamically.
+    pub feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
 }
 
 static POPULATOR: OnceLock<PopulatorConfig> = OnceLock::new();
@@ -1217,6 +1279,7 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
     let db = work_db.clone();
     let steps = LivePopulatorSteps {
         utility: config.utility.clone(),
+        background_coordinator_enabled: config.feature_flags.is_enabled("background_coordinator"),
     };
     let max_tasks = config.max_tasks;
     let publisher = config.publisher.clone();
@@ -2159,7 +2222,9 @@ mod tests {
         }
     }
 
-    struct PanicIfLlmCalledSteps;
+    struct PanicIfLlmCalledSteps {
+        bg_coordinator_enabled: bool,
+    }
 
     #[async_trait]
     impl PopulatorSteps for PanicIfLlmCalledSteps {
@@ -2170,9 +2235,19 @@ mod tests {
         async fn plan(&self, _input: &PlannerInput) -> PlannerOutcome {
             panic!("materialising a stored project plan must stay deterministic and never invoke the LLM planner");
         }
+
+        fn background_coordinator_enabled(&self) -> bool {
+            self.bg_coordinator_enabled
+        }
     }
 
-    fn seed_stored_plan(db: &WorkDb, design_id: &str, title_a: &str, title_b: &str) -> String {
+    fn seed_stored_plan_with_flag(
+        db: &WorkDb,
+        design_id: &str,
+        title_a: &str,
+        title_b: &str,
+        bg_coordinator_enabled: bool,
+    ) -> String {
         let exec = db
             .create_execution(
                 crate::work::CreateExecutionInput::builder()
@@ -2237,9 +2312,9 @@ mod tests {
                     work_item_id: design_id,
                     kind: boss_protocol::ProposalKind::ProjectPlan,
                     payload_json: &serde_json::to_string(&payload).unwrap(),
-                    idempotency_key: &format!("plan-{title_a}"),
+                    idempotency_key: &format!("plan-{title_a}-{bg_coordinator_enabled}"),
                 },
-                crate::work::ProposalApplyFlags::default().with_background_coordinator(true),
+                crate::work::ProposalApplyFlags::default().with_background_coordinator(bg_coordinator_enabled),
             )
             .unwrap()
             .unwrap()
@@ -2248,16 +2323,24 @@ mod tests {
         exec.id
     }
 
+    fn seed_stored_plan(db: &WorkDb, design_id: &str, title_a: &str, title_b: &str) -> String {
+        seed_stored_plan_with_flag(db, design_id, title_a, title_b, true)
+    }
+
     #[tokio::test]
     async fn project_plan_materialisation_uses_only_approved_stored_plan_without_calling_llm() {
         let db = open();
         let (product_id, project_id, design_id) = seed(&db);
         seed_stored_plan(&db, &design_id, "Storage capability", "CLI capability");
 
+        let steps = PanicIfLlmCalledSteps {
+            bg_coordinator_enabled: true,
+        };
+
         // 1. Pending stored plan is refused without calling the LLM.
         let pending_outcome = Populator::run(
             &db,
-            &PanicIfLlmCalledSteps,
+            &steps,
             &ctx(&product_id, &project_id, &design_id),
             DEFAULT_MAX_TASKS,
             &RecordingPublisher::default(),
@@ -2290,7 +2373,7 @@ mod tests {
         .unwrap();
         let changes_outcome = Populator::run(
             &db,
-            &PanicIfLlmCalledSteps,
+            &steps,
             &ctx(&product_id, &project_id, &design_id),
             DEFAULT_MAX_TASKS,
             &RecordingPublisher::default(),
@@ -2325,7 +2408,7 @@ mod tests {
 
         let approved_outcome = Populator::run(
             &db,
-            &PanicIfLlmCalledSteps,
+            &steps,
             &ctx(&product_id, &project_id, &design_id),
             DEFAULT_MAX_TASKS,
             &RecordingPublisher::default(),
@@ -2349,5 +2432,178 @@ mod tests {
         assert_eq!(impl_names, vec!["Storage slice", "CLI slice"]);
         let runs = db.list_planner_runs_for_project(&project_id).unwrap();
         assert_eq!(runs[0].model.as_deref(), Some("stored_project_plan"));
+    }
+
+    #[tokio::test]
+    async fn stored_project_plan_materialises_when_background_coordinator_is_off() {
+        let db = open();
+        let (product_id, project_id, design_id) = seed(&db);
+        seed_stored_plan_with_flag(&db, &design_id, "Flag-off storage", "Flag-off CLI", false);
+
+        let steps = PanicIfLlmCalledSteps {
+            bg_coordinator_enabled: false,
+        };
+        let outcome = Populator::run(
+            &db,
+            &steps,
+            &ctx(&product_id, &project_id, &design_id),
+            DEFAULT_MAX_TASKS,
+            &RecordingPublisher::default(),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            PopulateOutcome::Staged {
+                created: 2,
+                edges: 1,
+                skipped: 0,
+                low_confidence: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_existing_stored_plan_on_completed_design_still_materialises_with_flag_on() {
+        let db = open();
+        let (product_id, project_id, design_id) = seed(&db);
+        // Simulate a row submitted before editorial review was enabled (`review_round = 0`,
+        // `review_status = 'pending'`, no review event or verdict) on an already-done design.
+        seed_stored_plan_with_flag(&db, &design_id, "Legacy storage", "Legacy CLI", false);
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design_id])
+            .unwrap();
+
+        let steps = PanicIfLlmCalledSteps {
+            bg_coordinator_enabled: true,
+        };
+        let outcome = Populator::run(
+            &db,
+            &steps,
+            &ctx(&product_id, &project_id, &design_id),
+            DEFAULT_MAX_TASKS,
+            &RecordingPublisher::default(),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            PopulateOutcome::Staged {
+                created: 2,
+                edges: 1,
+                skipped: 0,
+                low_confidence: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_plan_at_task_cap_with_existing_task_edge_does_not_trip_max_tasks() {
+        let db = open();
+        let (product_id, project_id, design_id) = seed(&db);
+        let existing = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(product_id.clone())
+                    .project_id(project_id.clone())
+                    .name("Pre-existing foundation")
+                    .build(),
+            )
+            .unwrap();
+        let exec = db
+            .create_execution(
+                crate::work::CreateExecutionInput::builder()
+                    .work_item_id(&design_id)
+                    .kind(boss_protocol::ExecutionKind::ProjectDesign)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let plan = boss_protocol::ProjectPlan {
+            entries: vec![
+                boss_protocol::ProjectPlanEntry {
+                    handle: Some("a".into()),
+                    title: "Entry A".into(),
+                    kind: TaskKind::ProjectTask,
+                    deliverables: vec!["Deliver A".into()],
+                    likely_changed_files: vec!["src/a.rs".into()],
+                    estimated_changed_files: 1,
+                    estimated_changed_lines: 60,
+                    generated_deletions: None,
+                    effort: EffortLevel::Small,
+                    reasoning: "Bounded.".into(),
+                    description: "Do A.".into(),
+                    ordinal: Some(1),
+                    deferred: false,
+                },
+                boss_protocol::ProjectPlanEntry {
+                    handle: Some("b".into()),
+                    title: "Entry B".into(),
+                    kind: TaskKind::ProjectTask,
+                    deliverables: vec!["Deliver B".into()],
+                    likely_changed_files: vec!["src/b.rs".into()],
+                    estimated_changed_files: 1,
+                    estimated_changed_lines: 60,
+                    generated_deletions: None,
+                    effort: EffortLevel::Small,
+                    reasoning: "Bounded.".into(),
+                    description: "Do B.".into(),
+                    ordinal: Some(2),
+                    deferred: false,
+                },
+            ],
+            edges: vec![
+                ProposedEdge {
+                    dependent: "a".into(),
+                    prerequisite: existing.id.clone(),
+                },
+                ProposedEdge {
+                    dependent: "b".into(),
+                    prerequisite: design_id.clone(),
+                },
+            ],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "At cap with edge to existing task.".into(),
+        };
+        let payload = boss_protocol::ProjectPlanProposalPayload {
+            design_task_id: design_id.clone(),
+            submitted_execution_id: exec.id.clone(),
+            pr_url: Some("https://github.com/owner/repo/pull/1".into()),
+            pr_head_sha: Some("head-sha".into()),
+            plan,
+        };
+        let proposal = db
+            .submit_worker_proposal_with_apply_flags(
+                crate::work::SubmitWorkerProposalInput {
+                    execution_id: &exec.id,
+                    work_item_id: &design_id,
+                    kind: boss_protocol::ProposalKind::ProjectPlan,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: "plan-at-cap",
+                },
+                crate::work::ProposalApplyFlags::default().with_background_coordinator(false),
+            )
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(proposal.state, boss_protocol::ProposalState::Applied);
+
+        // max_tasks = 2 equals entries.len(); the dedup anchor for `existing`
+        // must not push validation over the cap.
+        let steps = PanicIfLlmCalledSteps {
+            bg_coordinator_enabled: false,
+        };
+        let outcome = Populator::run_operator(&db, &steps, &project_id, 2, true, &RecordingPublisher::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            PopulateOutcome::Staged {
+                created: 2,
+                edges: 2,
+                skipped: 2,
+                low_confidence: false,
+            }
+        );
     }
 }
