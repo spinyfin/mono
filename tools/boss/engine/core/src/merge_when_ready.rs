@@ -237,6 +237,11 @@ pub async fn disarm_stopped_merge(
         {
             return Ok(None);
         }
+        // GitHub recently rate limited or did not answer a withdrawal: keep
+        // the obligation pending and retry once the cooldown ends.
+        if boss_engine_merge_poller::merge_disarm_cooling_down() {
+            return Ok(None);
+        }
         match executor.disarm(&candidate.pr_url).await {
             Ok(()) => {
                 // The newer request this disarm raced with, captured before
@@ -295,6 +300,24 @@ pub async fn disarm_stopped_merge(
                         .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
                         .then_some("merge_disarm_completed"))
                 }
+            }
+            // GitHub rate limited or did not answer: back off engine-wide
+            // instead of probing again and retrying on every pass. The
+            // obligation stays pending and is retried after the cooldown.
+            Err(err)
+                if boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled()
+                    && is_transient_gh_failure(&format!("{err:#}")) =>
+            {
+                boss_engine_merge_poller::note_merge_disarm_unanswered();
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    ?err,
+                    "merge withdrawal was rate limited or unanswered; retrying after the cooldown"
+                );
+                Ok(db
+                    .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?
+                    .then_some("merge_disarm_failed"))
             }
             // A concurrent withdrawal may have finished the job. Confirm both
             // queue membership and auto-merge state before retiring the obligation.

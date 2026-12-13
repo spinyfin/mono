@@ -101,11 +101,27 @@ impl Client for Github<'_> {
 }
 
 pub(super) async fn disarm(client: &dyn Client, url: &str) -> Result<()> {
+    disarm_with_guard(
+        client,
+        url,
+        boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled(),
+    )
+    .await
+}
+
+/// With `guard` on, a PR that GitHub reports as neither queued nor
+/// auto-merging gets no blind dequeue / disable mutations: there is nothing
+/// to withdraw yet, and the caller already retries a still-materializing
+/// request on a later pass.
+async fn disarm_with_guard(client: &dyn Client, url: &str, guard: bool) -> Result<()> {
     let state = client.probe(url).await?;
     if state.merged {
         return Err(MergeCompletedDuringDisarm.into());
     }
     let empty = !state.queued && !state.auto;
+    if empty && guard {
+        return Err(MergeStateStillMaterializing.into());
+    }
     if state.queued || empty {
         match client.dequeue(&state.id).await {
             Err(err) if !empty => return Err(err),
@@ -187,14 +203,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_probe_still_attempts_withdrawal_and_does_not_complete() {
+    async fn unguarded_empty_probe_still_attempts_withdrawal_and_does_not_complete() {
         let mock = Mock {
             states: Mutex::new([(false, false, false), (false, false, false)].into()),
             calls: Mutex::new(vec![]),
             fail: false,
         };
-        let err = disarm(&mock, "url").await.unwrap_err();
+        let err = disarm_with_guard(&mock, "url", false).await.unwrap_err();
         assert!(err.is::<MergeStateStillMaterializing>(), "{err:#}");
+        assert_eq!(*mock.calls.lock().unwrap(), ["dequeue", "disable"]);
+    }
+
+    #[tokio::test]
+    async fn guarded_empty_probe_sends_no_mutations() {
+        let mock = Mock {
+            states: Mutex::new([(false, false, false)].into()),
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        let err = disarm_with_guard(&mock, "url", true).await.unwrap_err();
+        assert!(err.is::<MergeStateStillMaterializing>(), "{err:#}");
+        assert!(mock.calls.lock().unwrap().is_empty(), "no blind dequeue or disable");
+        assert!(mock.states.lock().unwrap().is_empty(), "exactly one probe");
+    }
+
+    #[tokio::test]
+    async fn guarded_armed_probe_still_withdraws() {
+        let mock = Mock {
+            states: Mutex::new([(true, true, false), (false, false, false)].into()),
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        disarm_with_guard(&mock, "url", true).await.unwrap();
         assert_eq!(*mock.calls.lock().unwrap(), ["dequeue", "disable"]);
     }
 

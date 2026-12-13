@@ -122,6 +122,7 @@ pub mod blocking_signal;
 pub mod ci_watch;
 pub mod host;
 pub mod merge_queue_renumber;
+pub mod mutation_guard;
 pub mod queue_ci_contract;
 pub mod remediation_push;
 pub mod trunk_merge;
@@ -132,6 +133,10 @@ pub use boss_observation_contracts::MergeQueueDequeueEvent;
 pub use classify::*;
 pub(crate) use merge_queue::*;
 pub use merge_queue::{QUEUED_NO_POSITION_SECTION_ORDER, verified_github_merge_queue_url};
+pub use mutation_guard::{
+    merge_disarm_cooling_down, merge_mutation_rate_limit_guard_enabled, note_merge_disarm_unanswered,
+    set_merge_mutation_rate_limit_guard_enabled,
+};
 pub use pass::*;
 pub use pass_trace::*;
 pub use poll_metrics::*;
