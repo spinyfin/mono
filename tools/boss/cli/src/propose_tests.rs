@@ -505,6 +505,40 @@ fn effort_escalation_parses() {
 }
 
 #[test]
+fn project_plan_parses_file_and_render_only_mode() {
+    let submit = parse_propose(&["project-plan", "--file", "plan.json"]);
+    match submit.command {
+        Some(ProposeCommand::ProjectPlan(args)) => {
+            assert_eq!(args.file, PathBuf::from("plan.json"));
+            assert!(args.render_markdown.is_none());
+        }
+        other => panic!("expected ProjectPlan, got {other:?}"),
+    }
+
+    let render = parse_propose(&[
+        "project-plan",
+        "--file",
+        "plan.json",
+        "--render-markdown",
+        "breakdown.md",
+    ]);
+    match render.command {
+        Some(ProposeCommand::ProjectPlan(args)) => {
+            assert_eq!(args.render_markdown, Some(PathBuf::from("breakdown.md")));
+        }
+        other => panic!("expected ProjectPlan render, got {other:?}"),
+    }
+
+    let stdout = parse_propose(&["project-plan", "--file", "plan.json", "--render-markdown"]);
+    match stdout.command {
+        Some(ProposeCommand::ProjectPlan(args)) => {
+            assert_eq!(args.render_markdown, Some(PathBuf::from("-")));
+        }
+        other => panic!("expected ProjectPlan stdout render, got {other:?}"),
+    }
+}
+
+#[test]
 fn blocked_parses() {
     let args = parse_propose(&["blocked", "--reason", "need direction"]);
     match args.command {
@@ -1387,4 +1421,19 @@ fn waiting_prerequisites_is_a_structured_done_outcome() {
     assert_eq!(kind, ProposalKind::RunDone);
     assert_eq!(payload["outcome"], "waiting_prerequisites");
     assert!(payload.get("question").is_none_or(serde_json::Value::is_null));
+}
+
+#[test]
+fn spoke_rejection_reports_each_field_error() {
+    let value = serde_json::json!({"receipt": {"decision": {
+        "code": 2,
+        "reason": "proposal payload is invalid: 2 field errors",
+        "result": {"field_errors": [
+            {"field": "entries[0]", "message": "too many files"},
+            {"field": "entries[1]", "message": "missing deliverables"}
+        ]}
+    }}});
+    let error = hub_rejection_error(&value).to_string();
+    assert!(error.contains("entries[0]: too many files"));
+    assert!(error.contains("entries[1]: missing deliverables"));
 }

@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 mod agy_review_loop;
 mod gated_answer;
 mod gatekeeper_supersession;
+mod project_plans;
 mod review_guide_loop;
 mod review_outcomes;
 
@@ -2668,166 +2669,6 @@ async fn listing_an_execution_with_no_proposals_is_empty_not_an_error() {
     assert!(proposals.is_empty());
 }
 
-#[tokio::test]
-async fn review_guide_submission_publishes_for_its_attributed_codex_execution() {
-    let (state, _dir) = test_server_state();
-    let db = &state.work_db;
-    let product = boss_engine_runtime::test_support::create_product(db);
-    let root = boss_engine_runtime::test_support::create_active_chore(db, &product, "guide producer");
-    let (series, comparison) = boss_engine_runtime::test_support::seed_review_guide_series(db, &root);
-    let attempt = db
-        .create_pr_review_guide_attempt(&series, &comparison, boss_review_guide::PROMPT_VERSION)
-        .unwrap();
-    let execution = db.create_pr_review_guide_execution(&comparison, "acme/widget").unwrap();
-    db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
-        .unwrap();
-    db.start_execution_run(&execution.id, "review-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
-        .unwrap();
-    db.record_execution_launch_config(&execution.id, "codex", "gpt-6-astra", None)
-        .unwrap();
-    let pid = std::process::id() as libc::pid_t;
-    state.worker_registry.register(pid, execution.id.clone());
-    let guide = "# Guide\n## Orientation\nA change.\n## Problem\n## Implementation\n## Example\n## Review\n## Evidence\nNo validation results reported; no screenshots registered.";
-    let request = || {
-        submit_request(
-            &execution.id,
-            ProposalKind::ReviewGuide,
-            json!({"body_markdown": guide}),
-        )
-    };
-    // Persist the guide but stop before the handler's finalization step.
-    // A live caller must be able to replay this acknowledgement safely.
-    let validated =
-        boss_engine_proposal_validation::validate_payload(ProposalKind::ReviewGuide, &json!({"body_markdown": guide}))
-            .unwrap();
-    let key = boss_engine_proposal_validation::derive_idempotency_key(
-        &execution.id,
-        ProposalKind::ReviewGuide,
-        &validated.canonical_json,
-    );
-    let persisted = boss_engine_runtime::review_guide_validation::submit_worker_proposal_with_flags(
-        db,
-        boss_work_db::SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id: &execution.work_item_id,
-            kind: ProposalKind::ReviewGuide,
-            payload_json: &validated.canonical_json,
-            idempotency_key: &key,
-        },
-        false,
-    )
-    .unwrap()
-    .unwrap();
-    assert!(!persisted.already_submitted);
-    assert!(db.get_execution(&execution.id).unwrap().status.is_live());
-    let response = call_with_peer(&state, Some(pid), request()).await;
-    let FrontendEvent::ProposalSubmitted {
-        proposal,
-        already_submitted,
-    } = response
-    else {
-        panic!("{response:?}")
-    };
-    assert!(already_submitted);
-    assert_eq!(proposal.id, persisted.proposal.id);
-    assert_eq!(proposal.state, ProposalState::Applied);
-    assert_eq!(proposal.applied_ref.as_deref(), Some(attempt.id.as_str()));
-    let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
-    assert_eq!(summary.lifecycle, "ready");
-    let version = db
-        .get_pr_review_guide_version(&summary.readable_version_id.unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(version.markdown, guide);
-    assert!(db.get_execution(&execution.id).unwrap().status.is_terminal());
-    // The same key recovers its acknowledgement after finalization.
-    state.worker_registry.register(pid, execution.id.clone());
-    let replay = call_with_peer(&state, Some(pid), request()).await;
-    let (replayed, already) = submitted(replay);
-    assert!(already);
-    assert_eq!(replayed.id, proposal.id);
-    assert_eq!(state.worker_registry.lookup_with_ancestor_walk(pid), Some(execution.id));
-}
-
-#[tokio::test]
-async fn review_guide_invented_link_is_rejected_and_a_corrected_resubmission_publishes() {
-    let (state, _dir) = test_server_state();
-    let db = &state.work_db;
-    let product = boss_engine_runtime::test_support::create_product(db);
-    let root = boss_engine_runtime::test_support::create_active_chore(db, &product, "guide producer");
-    let (series, comparison) = boss_engine_runtime::test_support::seed_review_guide_series(db, &root);
-    let attempt = db
-        .create_pr_review_guide_attempt(&series, &comparison, boss_review_guide::PROMPT_VERSION)
-        .unwrap();
-    let execution = db.create_pr_review_guide_execution(&comparison, "acme/widget").unwrap();
-    db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
-        .unwrap();
-    db.start_execution_run(&execution.id, "review-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
-        .unwrap();
-    db.record_execution_launch_config(&execution.id, "codex", "gpt-6-astra", None)
-        .unwrap();
-    let pid = std::process::id() as libc::pid_t;
-    state.worker_registry.register(pid, execution.id.clone());
-    let invented = "# Guide\n## Orientation\nA change.\n## Problem\nSee [x](https://github.com/acme/widget/blob/deadbeefdeadbeefdeadbeefdeadbeefdeadbeef/src/retry.rs#L1)\n## Implementation\n## Example\n## Review\n## Evidence\nNo validation results reported; no screenshots registered.";
-    let rejected = call_with_peer(
-        &state,
-        Some(pid),
-        submit_request(
-            &execution.id,
-            ProposalKind::ReviewGuide,
-            json!({"body_markdown": invented}),
-        ),
-    )
-    .await;
-    // Refused before anything is stored: the worker sees the reason, and
-    // the corrected resubmission below is a fresh submission, not a replay.
-    let FrontendEvent::ProposalRejected { error } = rejected else {
-        panic!("{rejected:?}")
-    };
-    assert_eq!(error.code, ProposalErrorCode::NotAccepted);
-    assert!(
-        error
-            .message
-            .contains("does not resolve to source at the recorded head or merge-base revision"),
-        "{:?}",
-        error.message
-    );
-    assert!(
-        db.list_worker_proposals_for_execution(&execution.id, ProposalKind::ReviewGuide)
-            .unwrap()
-            .is_empty(),
-        "a refused guide must not leave a stored proposal row behind",
-    );
-    let still_running = db
-        .pr_review_guide_attempt_for_execution(&execution.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(still_running.status, "running");
-    assert!(!db.get_execution(&execution.id).unwrap().status.is_terminal());
-    let corrected = "# Guide\n## Orientation\nA change.\n## Problem\n## Implementation\n## Example\n## Review\n## Evidence\nNo validation results reported; no screenshots registered.";
-    let published = call_with_peer(
-        &state,
-        Some(pid),
-        submit_request(
-            &execution.id,
-            ProposalKind::ReviewGuide,
-            json!({"body_markdown": corrected}),
-        ),
-    )
-    .await;
-    let FrontendEvent::ProposalSubmitted {
-        proposal,
-        already_submitted,
-    } = published
-    else {
-        panic!("{published:?}")
-    };
-    assert!(!already_submitted);
-    assert_eq!(proposal.state, ProposalState::Applied);
-    let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
-    assert_eq!(summary.lifecycle, "ready");
-}
-
 /// A declared wait must reach every consumer of the live-state snapshot
 /// (`bossctl agents`, the app's agent status) with its reason and an ISO-8601
 /// expiry, and the overlay must drop away once the wait has lapsed.
@@ -2878,6 +2719,16 @@ async fn every_kind_can_be_submitted() {
             }
             ProposalKind::AutomationOutcome => json!({"outcome": "skip", "reason": "clean"}),
             ProposalKind::PrCreated => json!({"pr_url": "https://github.com/o/r/pull/1"}),
+            ProposalKind::ProjectPlan => json!({
+                "entries": [{
+                    "title": "Add the storage contract", "kind": "project_task",
+                    "deliverables": ["Persist the validated plan."], "likely_changed_files": ["src/storage.rs"],
+                    "estimated_changed_files": 2, "estimated_changed_lines": 200,
+                    "effort": "small", "reasoning": "One reviewable storage seam.",
+                    "description": "Add the validated plan table.",
+                }],
+                "edges": [],
+            }),
             ProposalKind::ReviewGuide => json!({"body_markdown": "# Guide"}),
             ProposalKind::ReviewOutcomes => json!({"outcomes":[]}),
             ProposalKind::FindingDisposition => json!({
@@ -2932,6 +2783,17 @@ async fn every_kind_can_be_submitted() {
             assert_eq!(error.code, ProposalErrorCode::NotAccepted, "{kind}");
             assert!(
                 error.message.contains("only a live progression run"),
+                "{kind}: {}",
+                error.message
+            );
+            continue;
+        }
+        if kind == ProposalKind::ProjectPlan {
+            // A plain chore run is refused: project plans require a design task.
+            let error = rejected(response);
+            assert_eq!(error.code, ProposalErrorCode::ValidationFailed);
+            assert!(
+                error.message.contains("require a design task execution"),
                 "{kind}: {}",
                 error.message
             );

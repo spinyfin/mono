@@ -55,6 +55,20 @@ fn valid_payload_for(kind: ProposalKind) -> Value {
         }),
         ProposalKind::AutomationOutcome => json!({"outcome": "skip", "reason": "repo is clean"}),
         ProposalKind::PrCreated => json!({"pr_url": "https://github.com/o/r/pull/123"}),
+        ProposalKind::ProjectPlan => json!({
+            "entries": [{
+                "title": "Add the storage contract",
+                "kind": "project_task",
+                "deliverables": ["Persist the validated plan."],
+                "likely_changed_files": ["src/storage.rs"],
+                "estimated_changed_files": 2,
+                "estimated_changed_lines": 200,
+                "effort": "small",
+                "reasoning": "One reviewable storage seam.",
+                "description": "Add the validated plan table.",
+            }],
+            "edges": [],
+        }),
         ProposalKind::ReviewGuide => json!({"body_markdown": "# Guide"}),
         ProposalKind::ReviewReport => json!({
             "batch_id": "rvb_123",
@@ -148,6 +162,11 @@ fn canonical_payloads_deserialize_as_their_payload_struct() {
         }
     );
 
+    let canonical = ok(ProposalKind::ProjectPlan, valid_payload_for(ProposalKind::ProjectPlan));
+    let parsed: ProjectPlan = serde_json::from_str(&canonical).unwrap();
+    assert_eq!(parsed.entries[0].title, "Add the storage contract");
+    assert!(parsed.edges.is_empty());
+
     let canonical = ok(
         ProposalKind::ReviewReport,
         valid_payload_for(ProposalKind::ReviewReport),
@@ -236,6 +255,37 @@ fn all_field_errors_are_reported_together() {
         reported,
         vec!["bogus", "proposed_description", "proposed_effort", "proposed_name"],
     );
+}
+
+#[test]
+fn project_plan_rejects_unknown_fields_at_every_level() {
+    let mut top = valid_payload_for(ProposalKind::ProjectPlan);
+    top["unexpected"] = json!(true);
+    assert!(message_for(&errs(ProposalKind::ProjectPlan, top), "payload").contains("unknown field `unexpected`"),);
+
+    let mut entry = valid_payload_for(ProposalKind::ProjectPlan);
+    entry["entries"][0]["unexpected"] = json!(true);
+    assert!(message_for(&errs(ProposalKind::ProjectPlan, entry), "payload").contains("unknown field `unexpected`"),);
+
+    let mut edge = valid_payload_for(ProposalKind::ProjectPlan);
+    edge["edges"] = json!([{"dependent": "A", "prerequisite": "B", "unexpected": true}]);
+    assert!(message_for(&errs(ProposalKind::ProjectPlan, edge), "payload").contains("unknown field `unexpected`"),);
+
+    let mut hint = valid_payload_for(ProposalKind::ProjectPlan);
+    hint["merge_order_hints"] = json!([{
+        "task_a": "A",
+        "task_b": "B",
+        "reason": "same file",
+        "unexpected": true,
+    }]);
+    assert!(message_for(&errs(ProposalKind::ProjectPlan, hint), "payload").contains("unknown field `unexpected`"),);
+}
+
+#[test]
+fn project_plan_rejects_missing_required_entry_fields() {
+    let mut payload = valid_payload_for(ProposalKind::ProjectPlan);
+    payload["entries"][0].as_object_mut().unwrap().remove("reasoning");
+    assert!(message_for(&errs(ProposalKind::ProjectPlan, payload), "payload").contains("missing field `reasoning`"),);
 }
 
 // ── Per-field rules ─────────────────────────────────────────────────────────

@@ -20,8 +20,8 @@ mod explanation;
 use std::path::{Path, PathBuf};
 
 use boss_protocol::{
-    FrontendEvent, FrontendRequest, ProposalErrorCode, ProposalKind, ProposalState, ProposalSubmissionError,
-    RunDoneOutcome, WorkerProposal,
+    FrontendEvent, FrontendRequest, ProjectPlan, ProjectPlanProposalPayload, ProposalErrorCode, ProposalKind,
+    ProposalState, ProposalSubmissionError, RunDoneOutcome, WorkerProposal,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -133,6 +133,14 @@ pub(crate) enum ProposeCommand {
     /// Example: `boss propose review-report --batch-id rvb_abc --target-sha
     /// abc123 --body-file review.json`
     ReviewReport(ReviewReportArgs),
+    /// Submit a design worker's implementation plan for its project. The
+    /// engine validates every rule synchronously and stores the latest valid
+    /// plan against the design task and its current PR head.
+    ///
+    /// Example: `boss propose project-plan --file plan.json` / render the
+    /// human-readable breakdown without submitting: `boss propose
+    /// project-plan --file plan.json --render-markdown breakdown.md`
+    ProjectPlan(ProjectPlanArgs),
     /// Submit the finished guide for this review-guide execution.
     ReviewGuide(ReviewGuideArgs),
     /// Submit the supervisor's consolidated structured verdict for a batch.
@@ -337,6 +345,30 @@ pub(crate) struct SupersedeRevisionArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct UnblockArgs {
+    #[command(flatten)]
+    common: IdempotencyArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ProjectPlanArgs {
+    /// JSON file containing the implementation entries and dependency edges.
+    /// Replacements supersede the current plan; superseded plans do not spend
+    /// the per-execution proposal budget (8 active proposals per kind).
+    #[arg(long, value_name = "PATH")]
+    file: PathBuf,
+
+    /// Render the human-readable breakdown to PATH (or stdout when PATH is
+    /// omitted or `-`) without submitting. Use the same JSON file for the
+    /// subsequent submission so the doc and the stored plan cannot drift.
+    #[arg(
+        long,
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "-",
+        conflicts_with = "idempotency_key"
+    )]
+    render_markdown: Option<PathBuf>,
+
     #[command(flatten)]
     common: IdempotencyArgs,
 }
@@ -873,6 +905,7 @@ pub(crate) enum ProposalKindArg {
     FollowupTask,
     AutomationOutcome,
     PrCreated,
+    ProjectPlan,
     ReviewGuide,
     ReviewReport,
     ReviewVerdict,
@@ -901,6 +934,7 @@ impl From<ProposalKindArg> for ProposalKind {
             ProposalKindArg::FollowupTask => ProposalKind::FollowupTask,
             ProposalKindArg::AutomationOutcome => ProposalKind::AutomationOutcome,
             ProposalKindArg::PrCreated => ProposalKind::PrCreated,
+            ProposalKindArg::ProjectPlan => ProposalKind::ProjectPlan,
             ProposalKindArg::ReviewGuide => ProposalKind::ReviewGuide,
             ProposalKindArg::ReviewReport => ProposalKind::ReviewReport,
             ProposalKindArg::ReviewOutcomes => ProposalKind::ReviewOutcomes,
@@ -985,6 +1019,9 @@ pub(crate) async fn run_propose_command(args: ProposeArgs, ctx: &RunContext) -> 
             )
             .await
         }
+        (false, Some(ProposeCommand::ProjectPlan(args))) if args.render_markdown.is_some() => {
+            render_project_plan(&args)
+        }
         (false, Some(command)) => run_propose_submit(ctx, command).await,
         (false, None) => Err(CliError::usage(
             "specify a proposal kind (e.g. `boss propose blocked --reason ...`) or pass --list",
@@ -1061,6 +1098,26 @@ fn read_json_object_file(flag: &str, path: PathBuf) -> Result<serde_json::Value,
         )));
     }
     Ok(value)
+}
+
+/// Render a project-plan JSON file to Markdown without contacting the engine.
+fn render_project_plan(args: &ProjectPlanArgs) -> Result<(), CliError> {
+    let value = read_json_object_file("--file", args.file.clone())?;
+    let plan: ProjectPlan = serde_json::from_value(value).map_err(|err| {
+        CliError::usage(format!(
+            "--file {} is not a valid project plan: {err}",
+            args.file.display()
+        ))
+    })?;
+    let markdown = plan.render_markdown();
+    match args.render_markdown.as_deref() {
+        Some(path) if path.as_os_str() != "-" => std::fs::write(path, format!("{markdown}\n"))
+            .map_err(|err| CliError::usage(format!("failed to write {}: {err}", path.display()))),
+        _ => {
+            println!("{markdown}");
+            Ok(())
+        }
+    }
 }
 
 /// Build the `(kind, payload, idempotency_key)` triple for a submission,
@@ -1160,6 +1217,11 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
                 branch: args.branch,
             })
             .map_err(CliError::internal)?,
+            args.common.idempotency_key,
+        ),
+        ProposeCommand::ProjectPlan(args) => (
+            ProposalKind::ProjectPlan,
+            read_json_object_file("--file", args.file)?,
             args.common.idempotency_key,
         ),
         ProposeCommand::ReviewGuide(args) => (
@@ -1585,12 +1647,24 @@ pub(crate) fn parse_wait_duration_secs(raw: &str) -> Result<u64, String> {
     Ok(secs)
 }
 
+fn hub_rejection_error(value: &serde_json::Value) -> CliError {
+    let decision = &value["receipt"]["decision"];
+    let mut message = format!("Hub rejected proposal: {}", decision["reason"]);
+    if let Some(errors) = decision["result"]["field_errors"].as_array() {
+        for error in errors {
+            message.push_str(&format!(
+                "\n{}: {}",
+                error["field"].as_str().unwrap_or("payload"),
+                error["message"].as_str().unwrap_or("invalid value")
+            ));
+        }
+    }
+    CliError::application(message)
+}
+
 pub(crate) fn print_gateway_result(ctx: &RunContext, status: &str, value: &serde_json::Value) -> Result<(), CliError> {
     if status == "hub_decision" && value["receipt"]["decision"]["code"].as_i64() != Some(1) {
-        return Err(CliError::application(format!(
-            "Hub rejected proposal: {}",
-            value["receipt"]["decision"]["reason"]
-        )));
+        return Err(hub_rejection_error(value));
     }
     print_entity(ctx, &serde_json::json!({"status": status, "value": value}), || {
         println!("Spoke worker API: {status}");
@@ -1610,6 +1684,10 @@ pub(crate) fn print_gateway_result(ctx: &RunContext, status: &str, value: &serde
             } else if value["receipt"]["kind"] == "run_done" {
                 println!(
                     "Durably queued for hub validation. Repeat the same command to retrieve the hub decision before finishing this turn; an allowance acknowledgement requires you to keep working."
+                );
+            } else if value["receipt"]["kind"] == "project_plan" {
+                println!(
+                    "Plan queued; hub decision is pending. Fetch it with boss propose list before treating the plan as accepted."
                 );
             } else if value["receipt"]["kind"] != "wait" {
                 println!("Durably queued for hub validation; keep working.");
@@ -1645,8 +1723,11 @@ async fn run_propose_submit(ctx: &RunContext, command: ProposeCommand) -> Result
             crate::propose::print_gateway_result(ctx, &status, &value)
         }
         FrontendEvent::ProposalSubmitted { proposal, .. }
-            if matches!(kind, ProposalKind::ReviewGuide | ProposalKind::RunDone)
-                && proposal.state == ProposalState::Rejected =>
+            if matches!(
+                kind,
+                ProposalKind::ReviewGuide | ProposalKind::RunDone | ProposalKind::ProjectPlan
+            ) && (proposal.state == ProposalState::Rejected
+                || (kind == ProposalKind::ProjectPlan && proposal.state == ProposalState::Superseded)) =>
         {
             Err(CliError::application(
                 proposal
@@ -1734,6 +1815,21 @@ async fn run_propose_list(
                         println!("No proposals filed against {work_item_id}.");
                     } else {
                         print_proposals_table(&proposals);
+                        for proposal in &proposals {
+                            if proposal.kind != ProposalKind::ProjectPlan || proposal.state != ProposalState::Applied {
+                                continue;
+                            }
+                            if let Ok(payload) =
+                                serde_json::from_str::<ProjectPlanProposalPayload>(&proposal.payload_json)
+                            {
+                                println!(
+                                    "\n{} — PR head: {}",
+                                    proposal.id,
+                                    payload.pr_head_sha.as_deref().unwrap_or("(not yet bound)")
+                                );
+                                println!("{}", payload.plan.render_markdown());
+                            }
+                        }
                     }
                 }
             },
@@ -1823,6 +1919,7 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::ClearSignal, "reason") => Some("--reason"),
         (ProposalKind::ArchiveRevision, "revision") => Some("<REVISION>"),
         (ProposalKind::ArchiveRevision, "reason") => Some("--reason"),
+        (ProposalKind::ProjectPlan, _) => Some("--file"),
 
         _ => None,
     }
