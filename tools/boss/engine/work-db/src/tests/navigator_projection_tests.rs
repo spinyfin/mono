@@ -271,16 +271,47 @@ fn finished_revision_question_places_family_in_needs_attention() {
     let queued_writer = exec(&db, &queued, ExecutionKind::RevisionImplementation, "queued", None);
     ask_with_id(&db, &queued, &queued_writer, "oq-navigator-queued");
     step(&db, &product, &mut model);
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::InRevision));
+    assert_eq!(card(&model, &queued).review_section, None);
     assert_ne!(row(&model, &root).section, NavigatorSection::NeedsAttention);
     assert!(actions(&model, &root).is_empty());
 
     set_exec(&db, &queued_writer, "completed");
     step(&db, &product, &mut model);
+    assert_eq!(
+        card(&model, &queued).review_section,
+        Some(ReviewSection::NeedsAttention)
+    );
     assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
     assert_eq!(
         actions(&model, &root),
         [(NavigatorHumanAction::Question, queued.clone())]
     );
+}
+
+#[test]
+fn queued_revision_writer_keeps_root_question_out_of_needs_attention() {
+    let db = WorkDb::open(temp_db_path("navigator-root-question-writer")).unwrap();
+    let product = make_revision_product(&db, "navigator-root-question-writer");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    let root_exec = exec(&db, &root, ExecutionKind::ChoreImplementation, "completed", None);
+    ask(&db, &root, &root_exec);
+    let revision = insert_revision_row(&db, &product, &root);
+    let writer = exec(&db, &revision, ExecutionKind::RevisionImplementation, "queued", None);
+    let mut model = None;
+    step(&db, &product, &mut model);
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::InRevision));
+    assert_eq!(card(&model, &revision).review_section, None);
+    assert_ne!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert!(actions(&model, &root).is_empty());
+
+    set_exec(&db, &writer, "completed");
+    update(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &revision);
+    step(&db, &product, &mut model);
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::NeedsAttention));
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert_eq!(actions(&model, &root), [(NavigatorHumanAction::Question, root.clone())]);
 }
 
 #[test]

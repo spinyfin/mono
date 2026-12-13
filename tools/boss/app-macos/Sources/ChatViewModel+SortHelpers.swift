@@ -81,11 +81,13 @@ func doneDateSort(lhsDate: Date, lhsID: String, rhsDate: Date, rhsID: String) ->
 extension ChatViewModel {
     /// Placement starts from the same column and section builders as the
     /// board. The navigator projection supplies family/detail data plus the
-    /// one fact board state cannot see: a question on a revision. The engine's
-    /// family projection puts such a row in Needs Attention, and the app
-    /// consumes that placement (a live/queued/dispatched writer suppresses
-    /// the question action there, keeping the family in its writer-driven
-    /// section).
+    /// one fact board state cannot see: an owner question on a revision. The
+    /// engine's family projection puts such a row in Needs Attention, and the
+    /// app consumes that placement only when a question action names a task
+    /// whose `operatorQuestion` matches — follow-up groups share the question
+    /// action kind and must not move the row. A live/queued/dispatched writer
+    /// suppresses the question action there, keeping the family in its
+    /// writer-driven section.
     func navigatorSection(for task: WorkTask) -> NavigatorSection {
         let boardSection = task.navigatorSection(
             column: effectiveBoardColumn(for: task),
@@ -93,10 +95,26 @@ extension ChatViewModel {
         )
         if let root = task.navigator?.root,
            root.knownSection == .needsAttention,
-           root.actions.contains(where: { $0.kind == "question" }) {
+           hasOpenOwnerQuestion(in: root, for: task) {
             return .needsAttention
         }
         return boardSection
+    }
+
+    /// True when a navigator question action is a real owner question: the
+    /// named task carries `operatorQuestion`, and its id matches the action's
+    /// attention id when one is present.
+    func hasOpenOwnerQuestion(in root: NavigatorRoot, for task: WorkTask) -> Bool {
+        root.actions.contains { action in
+            guard action.kind == "question" else { return false }
+            let askedID = action.taskId ?? task.id
+            let asked = askedID == task.id ? task : self.task(withID: askedID)
+            guard let question = asked?.operatorQuestion else { return false }
+            if let attentionID = action.attentionId, !attentionID.isEmpty {
+                return question.id == attentionID
+            }
+            return true
+        }
     }
 
     /// Use the board's section builders as well as its within-section order.

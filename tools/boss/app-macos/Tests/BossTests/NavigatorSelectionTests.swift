@@ -233,6 +233,38 @@ final class NavigatorSelectionTests: XCTestCase {
         XCTAssertTrue(model.navigatorSections.first { $0.section == .needsAttention }?.rows.isEmpty == true)
     }
 
+    func testFollowUpActionDoesNotMoveReadyRootToNeedsAttention() {
+        var root = NavigatorTestFixture.task("root", section: "ready")
+        root.status = "in_review"
+        root.reviewSection = .ready
+        root.reviewSectionReported = true
+        root.operatorQuestion = nil
+        root.navigator = NavigatorProjection.parse([
+            "version": 1,
+            "root_task_id": "root",
+            "root": [
+                "section": "needs_attention",
+                "sort_key": "0",
+                "default_detail": "attention",
+                "reason": ["type": "human", "action": "question"],
+                "reason_label": "Question",
+                "revisions": ["open": 0, "total": 0],
+                "actions": [[
+                    "type": "attention",
+                    "kind": "question",
+                    "attention_id": "ag_followup",
+                    "task_id": "root",
+                ]],
+                "commands": [] as [[String: Any]],
+            ] as [String: Any],
+        ] as [String: Any])
+
+        let model = NavigatorTestFixture.model([root])
+        XCTAssertEqual(model.navigatorSection(for: root), .ready)
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .ready }?.rows.map(\.id), ["root"])
+        XCTAssertTrue(model.navigatorSections.first { $0.section == .needsAttention }?.rows.isEmpty == true)
+    }
+
     func testEngineOrderCountsAndRevisionSearchIgnoreKanbanFilters() {
         let root = NavigatorTestFixture.task(order: "z", project: "alpha")
         let other = NavigatorTestFixture.task("other", order: "a", project: "alpha")

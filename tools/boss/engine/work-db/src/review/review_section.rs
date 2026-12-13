@@ -9,6 +9,7 @@
 
 use boss_engine_board_gesture::BoardRow;
 use boss_protocol::{BoardColumn, ReviewSection, Task, TaskKind, TaskStatus};
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     AI_REVIEW_STATE_NOT_REVIEWED, AI_REVIEW_STATE_REVIEW_QUEUED, AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS,
@@ -27,19 +28,29 @@ use crate::{
 /// `in_review` status describes that fold, not a place on the board.
 ///
 /// Running or queued revisions take precedence over owner decisions and named
-/// blocks. Merge-intent `needs_review` ("Review before merging") is Ready, with
-/// the owner-action text and any CI facts still on the card. Unanswered
-/// operator questions sit in Needs Attention, regardless of their prior lane.
-/// Then named blocks, AI review, readiness and pending work. A card cannot be
-/// Blocked without a visible reason. Run after revision, CI, merge and status
-/// projections.
+/// blocks, including an open owner question anywhere in the family: the root
+/// stays In Revision and a revision with a question stays folded until the
+/// writer finishes. Merge-intent `needs_review` ("Review before merging") is
+/// Ready, with the owner-action text and any CI facts still on the card.
+/// Unanswered operator questions sit in Needs Attention, regardless of their
+/// prior lane. Then named blocks, AI review, readiness and pending work. A
+/// card cannot be Blocked without a visible reason. Run after revision, CI,
+/// merge and status projections.
 pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
+    classify_review_section_for_family(task, task.has_in_progress_revision && !task.in_revision_blocked_only)
+}
+
+fn classify_review_section_for_family(task: &Task, family_writer_live: bool) -> Option<ReviewSection> {
+    let writer_live = family_writer_live || (task.has_in_progress_revision && !task.in_revision_blocked_only);
     if has_open_owner_question(task) {
-        return Some(if task.has_in_progress_revision && !task.in_revision_blocked_only {
-            ReviewSection::InRevision
-        } else {
-            ReviewSection::NeedsAttention
-        });
+        if writer_live {
+            return if task.kind == TaskKind::Revision {
+                None
+            } else {
+                Some(ReviewSection::InRevision)
+            };
+        }
+        return Some(ReviewSection::NeedsAttention);
     }
     if task.kind == TaskKind::Revision {
         return None;
@@ -127,18 +138,97 @@ pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chore
         tracing::warn!(?error, "Review card CI budget lookup failed");
         Default::default()
     });
+    let family_writer_live = family_writer_live_by_id(conn, tasks, chores);
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         let budget = task
             .ci_attempt_budget
             .or_else(|| budgets.get(&task.product_id).copied())
             .map(crate::blocking::clamp_ci_budget);
-        attach_review_card(task, budget);
+        attach_review_card_for_family(task, budget, family_writer_live.contains(&task.id));
     }
 }
 
+/// Ids of every family member that shares a chain with a queued, dispatched,
+/// or live `revision_implementation` writer.
+fn family_writer_live_by_id(conn: &Connection, tasks: &[Task], chores: &[Task]) -> HashSet<String> {
+    let writers = revision_implementation_writers(conn, tasks).unwrap_or_else(|error| {
+        tracing::warn!(?error, "Revision writer lookup for review section failed");
+        Default::default()
+    });
+    if writers.is_empty() {
+        return HashSet::new();
+    }
+    let mut lookup: HashMap<String, (TaskKind, Option<String>)> = HashMap::new();
+    for task in tasks.iter().chain(chores) {
+        lookup.insert(task.id.clone(), (task.kind.clone(), task.parent_task_id.clone()));
+    }
+    let mut live_roots = HashSet::new();
+    for writer in &writers {
+        let mut cur = writer.clone();
+        for _ in 0..20 {
+            let Some((kind, parent)) = lookup.get(&cur) else {
+                break;
+            };
+            if *kind != TaskKind::Revision {
+                live_roots.insert(cur);
+                break;
+            }
+            let Some(parent) = parent.clone() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    let mut live_members = HashSet::new();
+    for id in lookup.keys() {
+        let mut cur = id.clone();
+        for _ in 0..20 {
+            let Some((kind, parent)) = lookup.get(&cur) else {
+                break;
+            };
+            if *kind != TaskKind::Revision {
+                if live_roots.contains(&cur) {
+                    live_members.insert(id.clone());
+                }
+                break;
+            }
+            let Some(parent) = parent.clone() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    live_members
+}
+
+fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<HashSet<String>> {
+    let ids: Vec<&str> = tasks
+        .iter()
+        .filter(|task| task.kind == TaskKind::Revision)
+        .map(|task| task.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT work_item_id FROM work_executions
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND kind = 'revision_implementation'
+           AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')",
+    )?;
+    let writers = stmt
+        .query_map([serde_json::to_string(&ids)?], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(writers)
+}
+
 fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
-    task.review_section = classify_review_section(task);
-    if has_open_owner_question(task) {
+    attach_review_card_for_family(task, ci_budget, false);
+}
+
+fn attach_review_card_for_family(task: &mut Task, ci_budget: Option<i64>, family_writer_live: bool) {
+    task.review_section = classify_review_section_for_family(task, family_writer_live);
+    if has_open_owner_question(task) && task.review_section == Some(ReviewSection::NeedsAttention) {
         task.board_folded_revision = false;
     }
     task.review_blocked_reason = task
@@ -435,6 +525,20 @@ mod tests {
             classify_review_section(&with_operator_question(in_revision(ready_card()))),
             Some(ReviewSection::InRevision)
         );
+    }
+
+    #[test]
+    fn pending_family_writer_folds_a_revision_question() {
+        let mut revision = with_operator_question(ready_card());
+        revision.kind = TaskKind::Revision;
+        revision.board_folded_revision = true;
+        attach_review_card_for_family(&mut revision, None, true);
+        assert_eq!(revision.review_section, None);
+        assert!(revision.board_folded_revision);
+
+        let mut root = with_operator_question(in_revision(ready_card()));
+        attach_review_card_for_family(&mut root, None, true);
+        assert_eq!(root.review_section, Some(ReviewSection::InRevision));
     }
 
     #[test]
