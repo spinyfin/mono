@@ -1292,6 +1292,10 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                     boss_protocol::MERGE_INTENT_REASON_CI_FIX_DECLINED
                         | boss_protocol::MERGE_INTENT_REASON_OWNER_DECLINED
                         | boss_protocol::MERGE_INTENT_REASON_RESOLUTION_STOPPED
+                        | boss_protocol::MERGE_INTENT_REASON_NO_DECISION
+                        | boss_protocol::MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION
+                        | boss_protocol::MERGE_INTENT_REASON_REMERGE_REFUSED
+                        | boss_protocol::MERGE_INTENT_REASON_REMERGE_LIMIT
                 )
             );
         if matches!(

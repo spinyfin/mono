@@ -1044,6 +1044,124 @@ async fn merge_click_on_conflicting_pr_with_old_review_block_immediately_records
     );
 }
 
+/// Reproduces the exact legacy starting state from the incident: an ended
+/// `needs_review`/`no_decision` row decided at `72498e1e` (older than the
+/// current head `a73b10d5`). Verifies that the legacy block is present on
+/// `72498e1e`, clears when the head moves to `a73b10d5` (before any conflict),
+/// and clicking Merge on the conflicting head immediately records a fresh
+/// intent and starts conflict resolution.
+#[tokio::test]
+async fn merge_click_on_conflicting_pr_with_legacy_no_decision_block_clears_block_and_starts_resolution() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(
+        Some(Arc::new(PanickingDirectMergeExecutor)),
+        Some(Arc::new(PanickingMergeProbe)),
+        trunk_client_for(server.uri()),
+    );
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "mono-4027-legacy-no-decision",
+        Some("git@github.com:spinyfin/mono.git"),
+    );
+    let pr = "https://github.com/spinyfin/mono/pull/4027";
+    let id = in_review_chore(&state.work_db, &product.id, "fix-merge-click-legacy", pr);
+
+    // 1. Seed the exact legacy incident row: ended needs_review/no_decision on `72498e1e`.
+    let old_intent = state.work_db.record_merge_intent(&id, pr, Some("e0049071")).unwrap();
+    state
+        .work_db
+        .end_merge_intent(
+            &old_intent.id,
+            &boss_work_db::MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
+                reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+                detail: Some("Review before merging: removed two assertions".to_owned()),
+                decided_head_sha: Some("72498e1e".to_owned()),
+            },
+        )
+        .unwrap();
+
+    // Verify the legacy block is actually projected on its decided head `72498e1e`.
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &id,
+            boss_work_db::PrPollStateInput {
+                caller: "mono_4027_legacy_same_head",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("72498e1e"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        chore(&state, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|b| b.kind.as_str()),
+        Some("merge_blocked"),
+        "legacy needs_review/no_decision row must block on its decided head 72498e1e"
+    );
+
+    // 2. Later revision pushes `a73b10d5`: the old review block must clear even
+    //    while the PR is mergeable (not masked by a conflict).
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &id,
+            boss_work_db::PrPollStateInput {
+                caller: "mono_4027_legacy_moved_head",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("a73b10d5"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        chore(&state, &id).merge_blocking_state,
+        None,
+        "legacy needs_review/no_decision block from 72498e1e must clear on new head a73b10d5"
+    );
+
+    // 3. The PR now conflicts on `a73b10d5`, and the owner clicks Merge.
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &id,
+            boss_work_db::PrPollStateInput {
+                caller: "mono_4027_legacy_conflicting",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "conflicting",
+                pr_head_sha: Some("a73b10d5"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        chore(&state, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|b| b.kind.as_str()),
+        Some("conflict")
+    );
+
+    assert_resolving(press_merge(&state, &id).await);
+    let after_click = chore(&state, &id);
+    assert_eq!(after_click.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    let active = after_click
+        .merge_intent
+        .as_ref()
+        .expect("fresh merge intent must be recorded immediately");
+    assert!(active.is_active());
+    assert_ne!(active.id, old_intent.id);
+    assert_eq!(active.approved_head_sha.as_deref(), Some("a73b10d5"));
+}
+
 /// Even when `pr_mergeable_state` was not yet polled as `"conflicting"` in SQLite
 /// (and an ended `needs_review` block is still on the card for the current head),
 /// a live conflict discovered by `DirectMergeExecutor` immediately records the

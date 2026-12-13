@@ -146,7 +146,7 @@ fn returned(outcome: Outcome) -> MergeIntentEnd {
 
 fn asked_owner(outcome: Outcome) -> (Option<String>, String) {
     match outcome {
-        Outcome::AskOwner { head, detail } => (head, detail),
+        Outcome::AskOwner { head, detail, .. } => (head, detail),
         other => panic!("expected an owner confirmation decision, got {other:?}"),
     }
 }

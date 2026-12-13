@@ -757,6 +757,63 @@ fn github_merge_queue_ci_eviction_and_ended_intent_surface() {
 }
 
 #[test]
+fn legacy_needs_review_no_decision_is_head_scoped_and_clears_on_head_move() {
+    let db = test_db();
+    let (product_id, chore_id) = seed_review_chore(&db, "gh-mq-legacy-no-decision");
+    let intent = db.record_merge_intent(&chore_id, PR, Some("e0049071")).unwrap();
+    db.end_merge_intent(
+        &intent.id,
+        &crate::MergeIntentEnd {
+            status: MERGE_INTENT_NEEDS_REVIEW,
+            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            detail: Some("Review before merging: The AFTER patch dropped tests.".to_owned()),
+            decided_head_sha: Some("72498e1e".to_owned()),
+        },
+    )
+    .unwrap();
+
+    // On the decided head, the legacy row still projects merge_blocked.
+    db.update_task_pr_poll_state(
+        &chore_id,
+        crate::PrPollStateInput {
+            caller: "legacy_no_decision_same_head",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("72498e1e"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let same_head = get_chore(&db, &product_id, &chore_id);
+    assert_eq!(
+        same_head.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED),
+        "legacy needs_review/no_decision row must still block on its decided head"
+    );
+
+    // Once the PR moves to a newer head, the legacy row must clear even before
+    // any later AI review covers the new head.
+    db.update_task_pr_poll_state(
+        &chore_id,
+        crate::PrPollStateInput {
+            caller: "legacy_no_decision_moved_head",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("a73b10d5"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let moved_head = get_chore(&db, &product_id, &chore_id);
+    assert_eq!(
+        moved_head.merge_blocking_state, None,
+        "legacy needs_review/no_decision row from 72498e1e must clear once head moves to a73b10d5"
+    );
+}
+
+#[test]
 fn legacy_needs_review_with_null_decided_head_scopes_by_approved_head() {
     let db = test_db();
     let (product_id, chore_id) = seed_review_chore(&db, "gh-mq-legacy");
@@ -765,7 +822,7 @@ fn legacy_needs_review_with_null_decided_head_scopes_by_approved_head() {
         &intent.id,
         &crate::MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: boss_protocol::MERGE_INTENT_REASON_CI_FIX_DECLINED,
+            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
             detail: Some("Review the change, then merge again.".to_owned()),
             decided_head_sha: None,
         },
@@ -1486,8 +1543,8 @@ fn stale_ended_intent_identifies_older_head_and_clears_when_later_check_covers_n
     db.end_merge_intent(
         &intent.id,
         &crate::MergeIntentEnd {
-            status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            status: MERGE_INTENT_INVALIDATED,
+            reason: boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
             detail: Some("Review before merging: The AFTER patch dropped tests.".to_owned()),
             decided_head_sha: Some("72498e1000".to_owned()),
         },
@@ -1507,7 +1564,7 @@ fn stale_ended_intent_identifies_older_head_and_clears_when_later_check_covers_n
     assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
     assert_eq!(
         blocking.status_line,
-        "Review before merging: The AFTER patch dropped tests."
+        "Merge request ended: a revision ran after the merge was requested."
     );
 
     // Head moved on, no later check covers current head yet: identifies which head it applies to.
@@ -1568,8 +1625,8 @@ fn stale_ended_intent_identifies_older_head_and_clears_when_later_check_covers_n
     reviewed_task.last_reviewed_sha = Some("a73b10d540".to_owned());
     reviewed_task.ai_review_state = Some(crate::AI_REVIEW_STATE_REVIEWED_ALL_CLEAR.to_owned());
     let mut intent_val = ended_intent(
-        MERGE_INTENT_NEEDS_REVIEW,
-        Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+        MERGE_INTENT_INVALIDATED,
+        Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
         Some("Review before merging: The AFTER patch dropped tests."),
     );
     intent_val.decided_head_sha = Some("72498e1000".to_owned());
@@ -1594,8 +1651,8 @@ fn ci_success_left_from_previous_head_does_not_cover_new_head() {
     task.ci_required_state = Some("success".to_owned());
     task.pr_mergeable_state = Some("mergeable".to_owned());
     let mut intent = ended_intent(
-        MERGE_INTENT_NEEDS_REVIEW,
-        Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+        MERGE_INTENT_INVALIDATED,
+        Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
         Some("Review before merging: The AFTER patch dropped tests."),
     );
     intent.decided_head_sha = Some("aaaaaaa111".to_owned());

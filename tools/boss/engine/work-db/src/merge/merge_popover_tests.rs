@@ -1823,7 +1823,7 @@ fn conflict_file_enrichment_skips_stale_heads_and_review_fix_reviews() {
     let request = db.record_merge_intent(&review_fix.id, pr, Some("approved000")).unwrap();
     db.claim_merge_repair_review(&request.id, "reviewfix999").unwrap();
     insert_stale_conflict(&review_fix, "cr_stale_review_fix");
-    db.end_merge_intent_after_structured_review_fix(
+    db.hold_merge_intent_after_structured_review_fix(
         &request.id,
         "reviewfix999",
         &boss_protocol::MergeRepairReview::missing_detail(),
