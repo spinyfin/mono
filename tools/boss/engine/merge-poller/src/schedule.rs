@@ -1,5 +1,47 @@
 use super::*;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Runtime switch for the periodic full sweep and adaptive polling, mirrored
+/// from the engine's `merge_poller_sweep` feature flag. Read on every loop
+/// iteration so flipping the flag takes effect without a restart.
+static SWEEP_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Turn the periodic full sweep and adaptive per-PR polling on or off.
+pub fn set_sweep_enabled(enabled: bool) {
+    let was = SWEEP_ENABLED.swap(enabled, Ordering::Relaxed);
+    if was != enabled {
+        tracing::info!(enabled, "merge poller: periodic sweep and adaptive polling toggled");
+    }
+}
+
+/// Whether the periodic full sweep and adaptive polling are enabled.
+pub fn sweep_enabled() -> bool {
+    SWEEP_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Which GitHub-polling arms of [`spawn_loop`] run. With the sweep off, the
+/// periodic full sweep, the adaptive per-PR timer and the shared CI
+/// observation timer stand down; keyed reconcile requests (which carry
+/// merge requests) and the merge-queue observer keep running so merging
+/// still works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopArms {
+    pub full_sweep: bool,
+    pub adaptive: bool,
+    pub requested: bool,
+    pub merge_queue: bool,
+}
+
+pub(crate) fn loop_arms(sweep_enabled: bool) -> LoopArms {
+    LoopArms {
+        full_sweep: sweep_enabled,
+        adaptive: sweep_enabled,
+        requested: true,
+        merge_queue: true,
+    }
+}
+
 /// Adaptive-polling urgency tier for a single PR (doc `github-event-
 /// detection-webhooks-vs-polling-2026-07-08.md` §9 item 3: "adaptive
 /// per-PR poll intervals driven by task status, replacing the single
@@ -731,157 +773,174 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
         // on this detection path; see `SweepHost::on_conflict_detected`.
         let budget = pass_budget(interval);
         loop {
-            // Refresh the shared-token budget from GitHub before probing so
-            // this sweep's cadence reflects spend by every consumer (siblings,
-            // the release job, ad-hoc `gh`) — not just the poller's own last
-            // batch — and so the first sweep on boot isn't blind at the
-            // `i64::MAX` sentinel. Free (0 GraphQL points) and best-effort.
-            gh_scope(callers::MERGE_POLLER_BUDGET_REFRESH, refresh_rate_limit_budget()).await;
-            pass_state.set_active_products(active_products.active_product_ids().await);
-            // Ahead of the pass so its stranded-attempt rescue never hands a
-            // granted attempt to a worker without the coordinator's focus.
-            crate::resume_reserved_coordinator_attempts(work_db.as_ref(), publisher.as_ref(), &GhPrStateChecker).await;
-            // Scoped so every GitHub call this pass makes — including the
-            // ones inside helpers the adaptive path also uses — is
-            // attributed to the batched full sweep rather than blended
-            // with the per-PR path below. The two have very different
-            // per-point efficiency, and a single "merge_poller" bucket
-            // would confirm whichever culprit you already suspected.
-            let completed = run_pass_within_budget(
-                "full_sweep",
-                budget,
-                interval,
-                &metrics,
-                pass_state.trace(),
-                gh_scope(
-                    callers::MERGE_POLLER_SWEEP,
-                    run_one_pass_tracked(
-                        work_db.as_ref(),
-                        probe.as_ref(),
-                        publisher.as_ref(),
-                        SweepHandlers {
-                            cube_client: Some(cube_client.as_ref()),
-                            completion_handler: Some(completion_handler.as_ref()),
-                            host: Some(host.as_ref()),
-                            parked_ids: None,
-                        },
-                        &pass_state,
-                        budget,
+            // With the sweep flag off no full sweep runs: the wait loop below
+            // still serves keyed reconcile requests and the merge-queue
+            // observer, and re-checks the flag each interval.
+            let last_run_at = if !loop_arms(sweep_enabled()).full_sweep {
+                Instant::now()
+            } else {
+                // Refresh the shared-token budget from GitHub before probing so
+                // this sweep's cadence reflects spend by every consumer (siblings,
+                // the release job, ad-hoc `gh`) — not just the poller's own last
+                // batch — and so the first sweep on boot isn't blind at the
+                // `i64::MAX` sentinel. Free (0 GraphQL points) and best-effort.
+                gh_scope(callers::MERGE_POLLER_BUDGET_REFRESH, refresh_rate_limit_budget()).await;
+                pass_state.set_active_products(active_products.active_product_ids().await);
+                // Ahead of the pass so its stranded-attempt rescue never hands a
+                // granted attempt to a worker without the coordinator's focus.
+                crate::resume_reserved_coordinator_attempts(work_db.as_ref(), publisher.as_ref(), &GhPrStateChecker)
+                    .await;
+                // Scoped so every GitHub call this pass makes — including the
+                // ones inside helpers the adaptive path also uses — is
+                // attributed to the batched full sweep rather than blended
+                // with the per-PR path below. The two have very different
+                // per-point efficiency, and a single "merge_poller" bucket
+                // would confirm whichever culprit you already suspected.
+                let completed = run_pass_within_budget(
+                    "full_sweep",
+                    budget,
+                    interval,
+                    &metrics,
+                    pass_state.trace(),
+                    gh_scope(
+                        callers::MERGE_POLLER_SWEEP,
+                        run_one_pass_tracked(
+                            work_db.as_ref(),
+                            probe.as_ref(),
+                            publisher.as_ref(),
+                            SweepHandlers {
+                                cube_client: Some(cube_client.as_ref()),
+                                completion_handler: Some(completion_handler.as_ref()),
+                                host: Some(host.as_ref()),
+                                parked_ids: None,
+                            },
+                            &pass_state,
+                            budget,
+                        ),
                     ),
-                ),
-            )
-            .await;
-            let last_run_at = Instant::now();
-            // An abandoned pass, or a pass that yielded at the open-walk
-            // reserve with open PRs still unwalked, is a health signal: it
-            // stays on the engine health report until a pass walks every
-            // open candidate.
-            record_pass_result(
-                &detection_stall,
-                completed.is_some(),
-                &pass_state.trace().timings(),
-                budget,
-                boss_engine_utils::epoch_time::now_epoch_secs(),
-            );
-            let (outcome, observations) = match completed {
-                Some((outcome, observations)) => (outcome, Some(observations)),
-                None => (SweepOutcome::default(), None),
-            };
-            record_sweep_metrics(&metrics, &outcome);
-            if outcome.total_transitions() > 0 || outcome.pr_recheck_unresolved > 0 {
-                tracing::info!(
-                    merged = outcome.merged,
-                    conflict_flagged = outcome.conflict_flagged,
-                    conflict_cleared = outcome.conflict_cleared,
-                    ci_flagged = outcome.ci_flagged,
-                    ci_cleared = outcome.ci_cleared,
-                    pr_recheck_recovered = outcome.pr_recheck_recovered,
-                    pr_recheck_unresolved = outcome.pr_recheck_unresolved,
-                    merge_queue_rebounced = outcome.merge_queue_rebounced,
-                    late_pr_recovered = outcome.late_pr_recovered,
-                    revision_invalidated = outcome.revision_invalidated,
-                    worker_stopped_on_review = outcome.worker_stopped_on_review,
-                    comments_reopened = outcome.comments_reopened,
-                    closed_unmerged = outcome.closed_unmerged,
-                    orphaned_revisions_settled = outcome.orphaned_revisions_settled,
-                    trunk_episodes_adopted = outcome.trunk_episodes_adopted,
-                    "merge poller: sweep transitions",
+                )
+                .await;
+                let last_run_at = Instant::now();
+                // An abandoned pass, or a pass that yielded at the open-walk
+                // reserve with open PRs still unwalked, is a health signal: it
+                // stays on the engine health report until a pass walks every
+                // open candidate.
+                record_pass_result(
+                    &detection_stall,
+                    completed.is_some(),
+                    &pass_state.trace().timings(),
+                    budget,
+                    boss_engine_utils::epoch_time::now_epoch_secs(),
                 );
-            }
-
-            // Reconcile the adaptive schedule against what this sweep just
-            // probed. The sweep already knows every candidate's tier — it
-            // took the probe — so the schedule is driven from that instead
-            // of re-reading all four candidate lists and seeding a Hot
-            // guess that costs an adaptive probe to correct.
-            //
-            // PRs the sweep covers at least as promptly as their own tier
-            // would (every Cold PR, at today's 60s sweep vs 180s Cold) hold
-            // no slot at all: an adaptive poll for them is a duplicate of a
-            // probe the sweep just made. They are still polled — by the
-            // sweep, sooner — and every exclusion is logged with its reason.
-            //
-            // An abandoned pass has no observations, and the schedule is
-            // left as the last completed pass built it — see
-            // `apply_pass_observations`.
-            if let Some(exclusions) = schedule.apply_pass_observations(observations.as_deref(), last_run_at, interval) {
-                ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
-                if exclusions.total() > 0 || schedule.tracked() > 0 {
-                    tracing::debug!(
-                        adaptive_tracked = schedule.tracked(),
-                        observed = observations.as_ref().map_or(0, Vec::len),
-                        excluded_terminal = exclusions.terminal,
-                        excluded_covered_by_full_sweep = exclusions.covered_by_full_sweep,
-                        "merge poller: adaptive poll schedule reconciled against sweep observations",
+                let (outcome, observations) = match completed {
+                    Some((outcome, observations)) => (outcome, Some(observations)),
+                    None => (SweepOutcome::default(), None),
+                };
+                record_sweep_metrics(&metrics, &outcome);
+                if outcome.total_transitions() > 0 || outcome.pr_recheck_unresolved > 0 {
+                    tracing::info!(
+                        merged = outcome.merged,
+                        conflict_flagged = outcome.conflict_flagged,
+                        conflict_cleared = outcome.conflict_cleared,
+                        ci_flagged = outcome.ci_flagged,
+                        ci_cleared = outcome.ci_cleared,
+                        pr_recheck_recovered = outcome.pr_recheck_recovered,
+                        pr_recheck_unresolved = outcome.pr_recheck_unresolved,
+                        merge_queue_rebounced = outcome.merge_queue_rebounced,
+                        late_pr_recovered = outcome.late_pr_recovered,
+                        revision_invalidated = outcome.revision_invalidated,
+                        worker_stopped_on_review = outcome.worker_stopped_on_review,
+                        comments_reopened = outcome.comments_reopened,
+                        closed_unmerged = outcome.closed_unmerged,
+                        orphaned_revisions_settled = outcome.orphaned_revisions_settled,
+                        trunk_episodes_adopted = outcome.trunk_episodes_adopted,
+                        "merge poller: sweep transitions",
                     );
                 }
-            }
 
-            // Layer 4: piggyback the speculative conflict-prediction
-            // sweep on this same full-sweep cadence. Gated by its own
-            // feature flag (default OFF) — off, this is a single cheap
-            // local-DB read with no cube/GitHub activity.
-            if completion_handler.speculative_conflict_prediction_enabled() {
-                // Parked rows are not nominated: a prediction exists only to
-                // act on the PR it concerns.
-                match work_db.list_chores_pending_upkeep_check() {
-                    Ok(candidates) => {
-                        gh_scope(
-                            callers::SPECULATIVE_CONFLICT,
-                            passes.run_speculative_pass(work_db.as_ref(), cube_client.as_ref(), &metrics, &candidates),
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(?err, "merge poller: failed to list candidates for speculative sweep");
+                // Reconcile the adaptive schedule against what this sweep just
+                // probed. The sweep already knows every candidate's tier — it
+                // took the probe — so the schedule is driven from that instead
+                // of re-reading all four candidate lists and seeding a Hot
+                // guess that costs an adaptive probe to correct.
+                //
+                // PRs the sweep covers at least as promptly as their own tier
+                // would (every Cold PR, at today's 60s sweep vs 180s Cold) hold
+                // no slot at all: an adaptive poll for them is a duplicate of a
+                // probe the sweep just made. They are still polled — by the
+                // sweep, sooner — and every exclusion is logged with its reason.
+                //
+                // An abandoned pass has no observations, and the schedule is
+                // left as the last completed pass built it — see
+                // `apply_pass_observations`.
+                if let Some(exclusions) =
+                    schedule.apply_pass_observations(observations.as_deref(), last_run_at, interval)
+                {
+                    ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                    if exclusions.total() > 0 || schedule.tracked() > 0 {
+                        tracing::debug!(
+                            adaptive_tracked = schedule.tracked(),
+                            observed = observations.as_ref().map_or(0, Vec::len),
+                            excluded_terminal = exclusions.terminal,
+                            excluded_covered_by_full_sweep = exclusions.covered_by_full_sweep,
+                            "merge poller: adaptive poll schedule reconciled against sweep observations",
+                        );
                     }
                 }
-            }
 
-            // Layer 4: stacked-PR auto-structuring. Also piggybacks on
-            // the full-sweep cadence and its own default-OFF feature flag —
-            // off, this block is skipped entirely (not even the local-DB
-            // read below runs). On, `stacking_pass_due` gates the
-            // local-DB read too, so throttled ticks (most of them —
-            // `run_stacking_pass` self-throttles to at most one
-            // `gh`-fetching pass per its own interval) do neither the DB
-            // read nor the sweep; co-scheduling it here is safe regardless
-            // of how often the loop ticks.
-            if completion_handler.stacked_pr_auto_structuring_enabled() && passes.stacking_pass_due(Instant::now()) {
-                // Parked rows are not offered a stack: restructuring a PR is upkeep.
-                match work_db.list_chores_pending_upkeep_check() {
-                    Ok(candidates) => {
-                        gh_scope(
-                            callers::STACKED_PR_STRUCTURING,
-                            passes.run_stacking_pass(work_db.as_ref(), publisher.as_ref(), &metrics, &candidates),
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(?err, "merge poller: failed to list candidates for stacking sweep");
+                // Layer 4: piggyback the speculative conflict-prediction
+                // sweep on this same full-sweep cadence. Gated by its own
+                // feature flag (default OFF) — off, this is a single cheap
+                // local-DB read with no cube/GitHub activity.
+                if completion_handler.speculative_conflict_prediction_enabled() {
+                    // Parked rows are not nominated: a prediction exists only to
+                    // act on the PR it concerns.
+                    match work_db.list_chores_pending_upkeep_check() {
+                        Ok(candidates) => {
+                            gh_scope(
+                                callers::SPECULATIVE_CONFLICT,
+                                passes.run_speculative_pass(
+                                    work_db.as_ref(),
+                                    cube_client.as_ref(),
+                                    &metrics,
+                                    &candidates,
+                                ),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "merge poller: failed to list candidates for speculative sweep");
+                        }
                     }
                 }
-            }
+
+                // Layer 4: stacked-PR auto-structuring. Also piggybacks on
+                // the full-sweep cadence and its own default-OFF feature flag —
+                // off, this block is skipped entirely (not even the local-DB
+                // read below runs). On, `stacking_pass_due` gates the
+                // local-DB read too, so throttled ticks (most of them —
+                // `run_stacking_pass` self-throttles to at most one
+                // `gh`-fetching pass per its own interval) do neither the DB
+                // read nor the sweep; co-scheduling it here is safe regardless
+                // of how often the loop ticks.
+                if completion_handler.stacked_pr_auto_structuring_enabled() && passes.stacking_pass_due(Instant::now())
+                {
+                    // Parked rows are not offered a stack: restructuring a PR is upkeep.
+                    match work_db.list_chores_pending_upkeep_check() {
+                        Ok(candidates) => {
+                            gh_scope(
+                                callers::STACKED_PR_STRUCTURING,
+                                passes.run_stacking_pass(work_db.as_ref(), publisher.as_ref(), &metrics, &candidates),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "merge poller: failed to list candidates for stacking sweep");
+                        }
+                    }
+                }
+                last_run_at
+            };
 
             // Wait for the periodic full-sweep interval, an activation
             // kick, a targeted kick, or the next PR's adaptive poll time —
@@ -919,8 +978,9 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                 // tick faster than the 60s full sweep without dragging the
                 // GitHub probe (and its API quota) along with it.
                 let trunk_wait = trunk_probe.next_wake_at(now).saturating_duration_since(now);
+                let arms = loop_arms(sweep_enabled());
                 tokio::select! {
-                    _ = crate::shared_ci::wait_for_due(probe.as_ref()) => {
+                    _ = crate::shared_ci::wait_for_due(probe.as_ref()), if arms.adaptive => {
                         let urls = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
                         if let Some((outcome, _)) = reconcile_batch_within_budget(
                             &metrics,
@@ -940,7 +1000,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                     _ = tokio::time::sleep(remaining_interval) => {
                         break 'wait;
                     }
-                    _ = tokio::time::sleep(trunk_wait) => {
+                    _ = tokio::time::sleep(trunk_wait), if arms.merge_queue => {
                         // Rides the poller's loop but ticks on its own
                         // faster cadence, so it gets its own bucket
                         // rather than inflating the sweep's.
@@ -970,7 +1030,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                         }
                         // continue listening; a Trunk pass is not a full sweep
                     }
-                    _ = tokio::time::sleep(pr_wait) => {
+                    _ = tokio::time::sleep(pr_wait), if arms.adaptive => {
                         // Everything due within the coalescing window goes
                         // out as ONE batch. The un-batched predecessor
                         // reconciled the due set one PR at a time, and a
@@ -1055,9 +1115,9 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                         );
                         // continue listening; periodic sleep arm will eventually fire
                     }
-                    event = pr_reconcile_requests.recv(), if !pr_requests_closed => {
+                    event = pr_reconcile_requests.recv(), if arms.requested && !pr_requests_closed => {
                         // Due passengers retain the batched query savings of the adaptive path.
-                        let due = if matches!(&event, Some(Event::PrReconcileRequested { .. })) {
+                        let due = if arms.adaptive && matches!(&event, Some(Event::PrReconcileRequested { .. })) {
                             schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW)
                         } else {
                             Vec::new()
