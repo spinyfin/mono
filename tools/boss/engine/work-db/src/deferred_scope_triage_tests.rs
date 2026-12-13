@@ -706,6 +706,17 @@ fn stalled_attentions(db: &WorkDb) -> Vec<boss_protocol::WorkAttentionItem> {
         .unwrap()
 }
 
+fn stalled_attention_row_count(db: &WorkDb, task_id: &str) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM work_attention_items WHERE work_item_id = ?1 AND kind = ?2",
+            rusqlite::params![task_id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 #[test]
 fn held_item_with_no_review_event_files_one_attention_after_the_queue_bound() {
     let (_dir, db, _origin, task) = fixture();
@@ -767,6 +778,7 @@ fn withdrawn_raise_question_is_requeued_for_review() {
         current(&db, &task).blocked_reason.as_deref(),
         Some("awaiting_operator_answer")
     );
+    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS);
     merge_origin(&db, &origin);
     db.update_work_item(&task.id, WorkItemPatch::builder().status("todo").build())
         .unwrap();
@@ -779,10 +791,42 @@ fn withdrawn_raise_question_is_requeued_for_review() {
     assert_eq!(current(&db, &task).status, TaskStatus::Todo);
     assert!(current(&db, &task).blocked_reason.is_none());
     assert!(db.get_active_gatekeeper_event_for_item(&task.id).unwrap().is_some());
+    assert_eq!(
+        stalled_attention_row_count(&db, &task.id),
+        0,
+        "recovering a withdrawn RAISE must not file a 'has not started' attention"
+    );
     assert!(
         db.update_work_item(&task.id, WorkItemPatch::builder().autostart(true).build())
             .is_err()
     );
+}
+
+#[test]
+fn dismissed_raise_question_is_not_requeued_and_files_one_attention() {
+    let (_dir, db, origin, task) = fixture();
+    let question = raise_and_get_question(&db, &task);
+    db.dismiss_operator_question_from(&task.id, Some(&question), Some("Not needed right now"), "human", None)
+        .unwrap();
+    merge_origin(&db, &origin);
+    sweep_file_then_enqueue(&db);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(review_verdict(&db, &task).as_deref(), Some("RAISE"));
+    assert_eq!(event_count(&db, &task), 1);
+    assert_eq!(db.list_operator_questions(&task.id).unwrap().len(), 1);
+    assert_eq!(
+        current(&db, &task).blocked_reason.as_deref(),
+        Some("question_dismissed")
+    );
+    assert!(!current(&db, &task).autostart);
+    assert!(
+        db.update_work_item(&task.id, WorkItemPatch::builder().autostart(true).build())
+            .is_err()
+    );
+    let attentions = stalled_attentions(&db);
+    assert_eq!(attentions.len(), 1);
+    assert_eq!(attentions[0].work_item_id.as_deref(), Some(task.id.as_str()));
+    assert!(attentions[0].title.contains("dismissed"));
 }
 
 #[test]
@@ -929,6 +973,34 @@ fn requeued_evaluation_timeout_counts_toward_the_cap() {
 }
 
 #[test]
+fn unavailable_passthroughs_back_off_exponentially() {
+    let (_dir, db, _origin, task) = fixture();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    // 1st unavailable -> 60s backoff
+    set_event_age(&db, &task, 61);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    // 2nd unavailable -> 120s backoff
+    set_event_age(&db, &task, 121);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    assert_eq!(event_count(&db, &task), 3);
+    assert_eq!(review_attempts(&db, &task), 1);
+
+    // 3rd unavailable -> 240s backoff; an event resolved 2 minutes ago must not re-enqueue.
+    set_event_age(&db, &task, 120);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert_eq!(event_count(&db, &task), 3);
+
+    // Once past 240s, the next attempt enqueues without incrementing counted attempts.
+    set_event_age(&db, &task, 241);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert_eq!(event_count(&db, &task), 4);
+    assert_eq!(review_attempts(&db, &task), 1);
+}
+
+#[test]
 fn uncounted_last_event_at_cap_undoes_only_that_increment() {
     let (_dir, db, _origin, task) = fixture();
     fail_counted_cycle(&db, &task, MAX_REVIEW_ATTEMPTS - 1);
@@ -938,7 +1010,16 @@ fn uncounted_last_event_at_cap_undoes_only_that_increment() {
     assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
     fail_queue_timeout(&db, &task);
     sweep_file_then_enqueue(&db);
-    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS - 1);
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
     assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS + 1);
     assert!(review_event_id(&db, &task).is_some());
+    assert!(stalled_attentions(&db).is_empty());
+
+    fail_evaluation(&db, &task);
+    sweep_file_then_enqueue(&db);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS + 1);
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
+    let attentions = stalled_attentions(&db);
+    assert_eq!(attentions.len(), 1);
+    assert!(attentions[0].title.contains("keeps failing"));
 }
