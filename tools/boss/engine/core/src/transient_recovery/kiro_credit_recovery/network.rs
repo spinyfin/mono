@@ -2,16 +2,21 @@
 
 use super::*;
 
+pub(super) struct Observation {
+    pub evidence: Option<(String, String)>,
+    pub pane_busy: bool,
+}
+
 pub(super) async fn recover(
     cx: &RecoveryContext<'_>,
     execution: &WorkExecution,
     inspection: &NormalizedTranscriptInspection,
-    evidence: Option<(String, String)>,
+    observation: Observation,
     recovery: Option<Recovery>,
     now: i64,
-    pane_busy: bool,
     outcome: &mut TransientRecoveryOutcome,
 ) -> anyhow::Result<RecoveryResult> {
+    let Observation { evidence, pane_busy } = observation;
     let key = format!("kiro_credit_recovery.{}", execution.id);
     // Admission alone is not recovery: a new turn can immediately fail again.
     let progress = inspection

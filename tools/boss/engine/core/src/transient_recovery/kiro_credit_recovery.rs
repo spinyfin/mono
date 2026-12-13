@@ -194,10 +194,12 @@ pub(super) async fn recover(
             cx,
             execution,
             &inspection,
-            evidence.map(|(message, identity, _)| (message, identity)),
+            network::Observation {
+                evidence: evidence.map(|(message, identity, _)| (message, identity)),
+                pane_busy,
+            },
             recovery,
             now,
-            pane_busy,
             outcome,
         )
         .await;
