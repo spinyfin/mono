@@ -1,5 +1,10 @@
 use super::*;
+use crate::test_support::{self, experiment};
 use tempfile::TempDir;
+
+const LOCAL_FLAG: &str = "local_plain_flag";
+const LOCAL_EXPERIMENT: &str = "local_experiment";
+const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
 
 /// Debug-pane order of flags with ranks 20–200; their relative order must stay fixed.
 const BASELINE_ORDER_HEAD: [&str; 15] = [
@@ -88,22 +93,6 @@ fn equal_flag_ranks_sort_by_name() {
     );
     let names: Vec<&str> = ranked.iter().map(|spec| spec.name).collect();
     assert_eq!(names, ["first", "alpha", "beta", "gamma", "zeta", "last"]);
-}
-
-fn experiment(key: &'static str, lane: Option<ExperimentLane>) -> ExperimentSpec {
-    ExperimentSpec {
-        key,
-        lane,
-        requires: &[],
-        splits: true,
-        focus: ExperimentFocus {
-            guardrail: None,
-            qualification_source: QualificationSource::PrimaryStage,
-            primary_stage: "filed_work",
-            applicable_drivers: ApplicableDrivers::All,
-            run_predicate: None,
-        },
-    }
 }
 
 #[test]
@@ -208,41 +197,63 @@ pub(crate) fn make_store(tmp: &TempDir) -> FeatureFlagsStore {
     FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"))
 }
 
+fn local_plain_store() -> (TempDir, FeatureFlagsStore) {
+    let tmp = TempDir::new().unwrap();
+    let store = FeatureFlagsStore::with_registries(
+        tmp.path().join("feature-flags.toml"),
+        vec![test_support::flag(LOCAL_FLAG, true)],
+        vec![],
+    );
+    store.load().unwrap();
+    (tmp, store)
+}
+
+fn local_experiment_store() -> (TempDir, FeatureFlagsStore) {
+    let tmp = TempDir::new().unwrap();
+    let mut flags = test_support::splitting_experiment_flags(LOCAL_EXPERIMENT, LOCAL_EXPERIMENT_SPLIT);
+    flags.push(test_support::flag(LOCAL_FLAG, false));
+    let store = FeatureFlagsStore::with_registries(
+        tmp.path().join("feature-flags.toml"),
+        flags,
+        vec![experiment(LOCAL_EXPERIMENT, None)],
+    );
+    store.load().unwrap();
+    (tmp, store)
+}
+
+fn reopened(store: &FeatureFlagsStore) -> FeatureFlagsStore {
+    let store = store.with_path(store.path().to_path_buf());
+    store.load().unwrap();
+    store
+}
+
 #[test]
 fn missing_file_returns_registry_default() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.load().unwrap();
-    assert!(store.is_enabled("detect_pr_cold_fallback"));
+    let (_tmp, store) = local_plain_store();
+    assert!(store.is_enabled(LOCAL_FLAG));
 }
 
 #[test]
 fn set_then_load_round_trips() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.load().unwrap();
-    store.set("detect_pr_cold_fallback", false).unwrap();
-    assert!(!store.is_enabled("detect_pr_cold_fallback"));
+    let (_tmp, store) = local_plain_store();
+    store.set(LOCAL_FLAG, false).unwrap();
+    assert!(!store.is_enabled(LOCAL_FLAG));
 
     // A fresh store backed by the same file picks up the override.
-    let store2 = make_store(&tmp);
-    store2.load().unwrap();
-    assert!(!store2.is_enabled("detect_pr_cold_fallback"));
+    let store2 = reopened(&store);
+    assert!(!store2.is_enabled(LOCAL_FLAG));
 }
 
 #[test]
 fn unknown_flag_set_is_rejected() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
+    let (_tmp, store) = local_plain_store();
     let err = store.set("not_a_real_flag", true).unwrap_err();
     assert!(err.to_string().contains("not_a_real_flag"));
 }
 
 #[test]
 fn unknown_flag_is_enabled_is_false() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.load().unwrap();
+    let (_tmp, store) = local_plain_store();
     assert!(!store.is_enabled("not_a_real_flag"));
 }
 
@@ -262,38 +273,27 @@ fn snapshot_lists_every_registered_flag() {
 
 #[test]
 fn unset_restores_the_registry_default_and_persists() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.load().unwrap();
-    // detect_pr_cold_fallback defaults ON.
-    assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(false));
-    store.set("detect_pr_cold_fallback", false).unwrap();
-    assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(true));
+    let (_tmp, store) = local_plain_store();
+    assert_eq!(store.is_overridden(LOCAL_FLAG), Some(false));
+    store.set(LOCAL_FLAG, false).unwrap();
+    assert_eq!(store.is_overridden(LOCAL_FLAG), Some(true));
     let snap = store.snapshot_all(None);
-    assert!(
-        snap.iter()
-            .find(|s| s.name == "detect_pr_cold_fallback")
-            .unwrap()
-            .overridden
-    );
+    assert!(snap.iter().find(|s| s.name == LOCAL_FLAG).unwrap().overridden);
 
-    assert!(store.unset("detect_pr_cold_fallback").unwrap());
-    assert!(store.is_enabled("detect_pr_cold_fallback"));
-    assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(false));
+    assert!(store.unset(LOCAL_FLAG).unwrap());
+    assert!(store.is_enabled(LOCAL_FLAG));
+    assert_eq!(store.is_overridden(LOCAL_FLAG), Some(false));
 
     // A fresh store on the same file sees no override either.
-    let store2 = make_store(&tmp);
-    store2.load().unwrap();
-    assert!(store2.is_enabled("detect_pr_cold_fallback"));
-    assert_eq!(store2.is_overridden("detect_pr_cold_fallback"), Some(false));
+    let store2 = reopened(&store);
+    assert!(store2.is_enabled(LOCAL_FLAG));
+    assert_eq!(store2.is_overridden(LOCAL_FLAG), Some(false));
 }
 
 #[test]
 fn unset_of_a_default_flag_is_a_no_op_and_unknown_is_rejected() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.load().unwrap();
-    assert!(!store.unset("detect_pr_cold_fallback").unwrap());
+    let (_tmp, store) = local_plain_store();
+    assert!(!store.unset(LOCAL_FLAG).unwrap());
     assert!(!store.path().exists(), "a no-op unset must not write the file");
     let err = store.unset("not_a_real_flag").unwrap_err();
     assert!(err.to_string().contains("not_a_real_flag"));
@@ -306,13 +306,13 @@ fn unknown_flag_in_file_is_dropped_on_load() {
     let path = tmp.path().join("feature-flags.toml");
     std::fs::write(
         &path,
-        "detect_pr_cold_fallback = false\nstale_flag_no_longer_in_registry = true\n",
+        format!("{LOCAL_FLAG} = false\nstale_flag_no_longer_in_registry = true\n"),
     )
     .unwrap();
-    let store = FeatureFlagsStore::new(path);
+    let store = FeatureFlagsStore::with_registries(path, vec![test_support::flag(LOCAL_FLAG, true)], vec![]);
     store.load().unwrap();
     // Real flag honoured.
-    assert!(!store.is_enabled("detect_pr_cold_fallback"));
+    assert!(!store.is_enabled(LOCAL_FLAG));
     // Stale flag dropped — get on a non-registered name is None.
     assert!(store.get("stale_flag_no_longer_in_registry").is_none());
 }
@@ -323,10 +323,12 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
     let path = tmp.path().join("feature-flags.toml");
     std::fs::write(
         &path,
-        "review_guide_source_capture = true\nreview_guide_generation = false\nreview_batch_fanout = true\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\nrevision_gate_bar = true\nrevision_gate_bar_ab_split = false\ndetect_pr_cold_fallback = false\n",
+        format!("review_guide_source_capture = true\nreview_guide_generation = false\nreview_batch_fanout = true\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\nrevision_gate_bar = true\nrevision_gate_bar_ab_split = false\n{LOCAL_FLAG} = false\n"),
     )
     .unwrap();
-    let store = FeatureFlagsStore::new(path.clone());
+    let mut flags = REGISTRY.clone();
+    flags.push(test_support::flag(LOCAL_FLAG, true));
+    let store = FeatureFlagsStore::with_registries(path.clone(), flags, EXPERIMENT_REGISTRY.clone());
     store.load().expect("stale override entries must not fail load");
     assert!(store.get("review_guide_source_capture").is_none());
     assert!(store.get("review_guide_generation").is_none());
@@ -335,9 +337,9 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
     assert!(store.get("revision_gate_bar_ab_split").is_none());
     assert!(!store.is_enabled("review_guide_source_capture"));
     assert!(!store.is_enabled("review_batch_fanout"));
-    assert!(!store.is_enabled("detect_pr_cold_fallback"));
+    assert!(!store.is_enabled(LOCAL_FLAG));
     // The next write drops the stale entries from disk.
-    store.set("detect_pr_cold_fallback", true).unwrap();
+    store.set(LOCAL_FLAG, true).unwrap();
     let rewritten = std::fs::read_to_string(&path).unwrap();
     assert!(!rewritten.contains("review_guide"), "{rewritten}");
     assert!(!rewritten.contains("delta_rereview"), "{rewritten}");
@@ -348,11 +350,8 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
 
 #[test]
 fn malformed_file_returns_err_without_clobbering_memory() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    // First, seed an in-memory override.
-    store.load().unwrap();
-    store.set("detect_pr_cold_fallback", false).unwrap();
+    let (_tmp, store) = local_plain_store();
+    store.set(LOCAL_FLAG, false).unwrap();
     // Then corrupt the file out from under us.
     std::fs::write(store.path(), "this is = not = valid toml = at = all").unwrap();
     // Reload should err …
@@ -364,11 +363,10 @@ fn malformed_file_returns_err_without_clobbering_memory() {
 
 #[test]
 fn set_persists_only_to_target_path() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.set("detect_pr_cold_fallback", false).unwrap();
+    let (tmp, store) = local_plain_store();
+    store.set(LOCAL_FLAG, false).unwrap();
     let on_disk = std::fs::read_to_string(store.path()).unwrap();
-    assert!(on_disk.contains("detect_pr_cold_fallback"));
+    assert!(on_disk.contains(LOCAL_FLAG));
     assert!(on_disk.contains("false"));
     // Temp file must have been cleaned up by the rename.
     assert!(!tmp.path().join("feature-flags.toml.tmp").exists());
@@ -446,39 +444,42 @@ fn unset_write_failure_preserves_override_for_retry() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("flags-dir");
     std::fs::create_dir_all(&dir).unwrap();
-    let store = FeatureFlagsStore::new(dir.join("feature-flags.toml"));
+    let store = FeatureFlagsStore::with_registries(
+        dir.join("feature-flags.toml"),
+        vec![test_support::flag(LOCAL_FLAG, true)],
+        vec![],
+    );
     store.load().unwrap();
-    store.set("detect_pr_cold_fallback", false).unwrap();
-    assert!(!store.is_enabled("detect_pr_cold_fallback"));
-    assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(true));
+    store.set(LOCAL_FLAG, false).unwrap();
+    assert!(!store.is_enabled(LOCAL_FLAG));
+    assert_eq!(store.is_overridden(LOCAL_FLAG), Some(true));
 
     // Make the directory read-only so persisting the temp file fails.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let failed = store.unset("detect_pr_cold_fallback");
+    let failed = store.unset(LOCAL_FLAG);
     // Always restore write permissions before asserting so TempDir cleans up.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(failed.is_err(), "unset must fail when persistence fails");
     assert!(
-        !store.is_enabled("detect_pr_cold_fallback"),
+        !store.is_enabled(LOCAL_FLAG),
         "in-memory value must remain unchanged after a failed unset write"
     );
     assert_eq!(
-        store.is_overridden("detect_pr_cold_fallback"),
+        store.is_overridden(LOCAL_FLAG),
         Some(true),
         "in-memory override must remain present so a retry persists the removal"
     );
 
     // Retry after repairing permissions: unset must now remove and persist.
-    assert!(store.unset("detect_pr_cold_fallback").unwrap());
-    assert!(store.is_enabled("detect_pr_cold_fallback"));
-    assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(false));
+    assert!(store.unset(LOCAL_FLAG).unwrap());
+    assert!(store.is_enabled(LOCAL_FLAG));
+    assert_eq!(store.is_overridden(LOCAL_FLAG), Some(false));
 
     // A fresh store loaded from disk must agree that the override is gone.
-    let reloaded = FeatureFlagsStore::new(dir.join("feature-flags.toml"));
-    reloaded.load().unwrap();
-    assert!(reloaded.is_enabled("detect_pr_cold_fallback"));
-    assert_eq!(reloaded.is_overridden("detect_pr_cold_fallback"), Some(false));
+    let reloaded = reopened(&store);
+    assert!(reloaded.is_enabled(LOCAL_FLAG));
+    assert_eq!(reloaded.is_overridden(LOCAL_FLAG), Some(false));
 }
 
 pub(crate) fn store() -> (tempfile::TempDir, FeatureFlagsStore) {
@@ -490,26 +491,24 @@ pub(crate) fn store() -> (tempfile::TempDir, FeatureFlagsStore) {
 
 #[test]
 fn experiment_control_persists_each_pair_and_preserves_plain_flags() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.set("editorial_controls", true).unwrap();
+    let (_tmp, store) = local_experiment_store();
+    store.set(LOCAL_FLAG, true).unwrap();
     for (state, expected) in [
         ("off", (false, true)),
         ("split", (true, true)),
         ("all", (true, false)),
         ("off", (false, false)),
     ] {
-        store.set_experiment_state("containing_project_slim", state).unwrap();
-        let reloaded = FeatureFlagsStore::new(store.path().to_owned());
-        reloaded.load().unwrap();
+        store.set_experiment_state(LOCAL_EXPERIMENT, state).unwrap();
+        let reloaded = reopened(&store);
         assert_eq!(
             (
-                reloaded.is_enabled("containing_project_slim"),
-                reloaded.is_enabled("containing_project_slim_ab_split")
+                reloaded.is_enabled(LOCAL_EXPERIMENT),
+                reloaded.is_enabled(LOCAL_EXPERIMENT_SPLIT)
             ),
             expected
         );
-        assert!(reloaded.is_enabled("editorial_controls"));
+        assert!(reloaded.is_enabled(LOCAL_FLAG));
     }
     assert!(
         store
@@ -522,15 +521,14 @@ fn experiment_control_persists_each_pair_and_preserves_plain_flags() {
 
 #[test]
 fn experiment_control_failed_persistence_changes_neither_flag() {
-    let tmp = TempDir::new().unwrap();
-    let store = make_store(&tmp);
-    store.set_experiment_state("containing_project_slim", "off").unwrap();
+    let (_tmp, store) = local_experiment_store();
+    store.set_experiment_state(LOCAL_EXPERIMENT, "off").unwrap();
     std::fs::remove_file(store.path()).unwrap();
     std::fs::create_dir(store.path()).unwrap();
-    assert!(store.set_experiment_state("containing_project_slim", "split").is_err());
-    assert!(!store.is_enabled("containing_project_slim"));
-    assert!(store.is_enabled("containing_project_slim_ab_split"));
-    for name in ["editorial_controls", "misspelled_experiment"] {
+    assert!(store.set_experiment_state(LOCAL_EXPERIMENT, "split").is_err());
+    assert!(!store.is_enabled(LOCAL_EXPERIMENT));
+    assert!(store.is_enabled(LOCAL_EXPERIMENT_SPLIT));
+    for name in [LOCAL_FLAG, "misspelled_experiment"] {
         assert_eq!(
             store.set_experiment_state(name, "all").unwrap_err().to_string(),
             format!("{name} is not an experiment.")

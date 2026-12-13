@@ -1,5 +1,34 @@
 use super::*;
-use boss_feature_flags::ExperimentState;
+use boss_feature_flags::test_support::{self, experiment};
+use boss_feature_flags::{ApplicableDrivers, ExperimentFocus, ExperimentSpec, ExperimentState};
+
+const LOCAL_FLAG: &str = "local_plain_flag";
+const LOCAL_EXPERIMENT: &str = "local_experiment";
+const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
+const LOCAL_DRIVER: &str = "local_driver_experiment";
+const LOCAL_DRIVER_SPLIT: &str = "local_driver_experiment_ab_split";
+
+fn local_plain_state() -> (Arc<ServerState>, tempfile::TempDir) {
+    test_server_state_with_flag_registries(vec![test_support::flag(LOCAL_FLAG, false)], vec![])
+}
+
+fn local_experiment_state() -> (Arc<ServerState>, tempfile::TempDir) {
+    let mut flags = test_support::splitting_experiment_flags(LOCAL_EXPERIMENT, LOCAL_EXPERIMENT_SPLIT);
+    flags.push(test_support::flag(LOCAL_FLAG, false));
+    test_server_state_with_flag_registries(flags, vec![experiment(LOCAL_EXPERIMENT, None)])
+}
+
+fn local_driver_state() -> (Arc<ServerState>, tempfile::TempDir) {
+    let flags = test_support::splitting_experiment_flags(LOCAL_DRIVER, LOCAL_DRIVER_SPLIT);
+    let spec = ExperimentSpec {
+        focus: ExperimentFocus {
+            applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+            ..experiment(LOCAL_DRIVER, None).focus
+        },
+        ..experiment(LOCAL_DRIVER, None)
+    };
+    test_server_state_with_flag_registries(flags, vec![spec])
+}
 
 async fn next_event(sink: &Arc<SessionSink>, request_id: &str) -> FrontendEvent {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), sink.next())
@@ -50,7 +79,7 @@ async fn list(state: &Arc<ServerState>, sink: &Arc<SessionSink>, id: &str) -> Ve
         .await;
     match next_event(sink, id).await {
         FrontendEvent::FeatureFlagsList { flags, experiments } => {
-            assert_eq!(experiments.len(), boss_feature_flags::EXPERIMENT_REGISTRY.len());
+            assert_eq!(experiments.len(), state.feature_flags.experiment_specs().len());
             flags
         }
         other => panic!("expected feature_flags_list, got {other:?}"),
@@ -123,71 +152,63 @@ async fn review_quota_hold_cli_switch_updates_dispatch_and_unset_restores_defaul
 
 #[tokio::test]
 async fn a_cli_set_is_seen_by_the_engine_reader_and_the_app_pane_listing() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = local_experiment_state();
     let sink = make_session_sink();
     let before = list(&state, &sink, "before").await;
-    assert!(!find(&before, "claude_lean_environment_v2").enabled);
-    assert!(!find(&before, "claude_lean_environment_v2").overridden);
+    assert!(!find(&before, LOCAL_EXPERIMENT).enabled);
+    assert!(!find(&before, LOCAL_EXPERIMENT).overridden);
 
-    set(&state, &sink, "on", "claude_lean_environment_v2", true, Some("bossctl")).await;
+    set(&state, &sink, "on", LOCAL_EXPERIMENT, true, Some("bossctl")).await;
     // The engine's own reader, which every flag consumer goes through.
-    assert!(state.feature_flags.is_enabled("claude_lean_environment_v2"));
+    assert!(state.feature_flags.is_enabled(LOCAL_EXPERIMENT));
     // What the app's Feature Flags pane reads on its next refresh.
     let after = list(&state, &sink, "after").await;
-    let flag = find(&after, "claude_lean_environment_v2");
+    let flag = find(&after, LOCAL_EXPERIMENT);
     assert!(flag.enabled && flag.overridden && !flag.default_enabled);
     assert_eq!(flag.category, "experiments");
     // Consumers that react to the flag see it as they would from the app:
     // switching the experiment on starts a half-and-half split, and its
     // `_ab_split` flag then moves it to every family.
     assert_eq!(
-        state.feature_flags.experiment_state("claude_lean_environment_v2"),
+        state.feature_flags.experiment_state(LOCAL_EXPERIMENT),
         ExperimentState::Split
     );
-    set(
-        &state,
-        &sink,
-        "all",
-        "claude_lean_environment_v2_ab_split",
-        false,
-        Some("bossctl"),
-    )
-    .await;
+    set(&state, &sink, "all", LOCAL_EXPERIMENT_SPLIT, false, Some("bossctl")).await;
     assert_eq!(
-        state.feature_flags.experiment_state("claude_lean_environment_v2"),
+        state.feature_flags.experiment_state(LOCAL_EXPERIMENT),
         ExperimentState::All
     );
-    set(&state, &sink, "off", "claude_lean_environment_v2", false, None).await;
+    set(&state, &sink, "off", LOCAL_EXPERIMENT, false, None).await;
     assert_eq!(
-        state.feature_flags.experiment_state("claude_lean_environment_v2"),
+        state.feature_flags.experiment_state(LOCAL_EXPERIMENT),
         ExperimentState::Off
     );
 }
 
 #[tokio::test]
 async fn unset_returns_a_flag_to_its_default_and_persists() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = local_experiment_state();
     let sink = make_session_sink();
-    set(&state, &sink, "on", "claude_lean_environment_v2", true, Some("bossctl")).await;
+    set(&state, &sink, "on", LOCAL_EXPERIMENT, true, Some("bossctl")).await;
     crate::app::engine_meta::handle_unset_feature_flag(
         dispatch(&state, &sink, "unset"),
         FrontendRequest::UnsetFeatureFlag {
-            name: "claude_lean_environment_v2".to_owned(),
+            name: LOCAL_EXPERIMENT.to_owned(),
             source: Some("bossctl".to_owned()),
         },
     )
     .await;
     match next_event(&sink, "unset").await {
         FrontendEvent::FeatureFlagSet { name, enabled } => {
-            assert_eq!((name.as_str(), enabled), ("claude_lean_environment_v2", false))
+            assert_eq!((name.as_str(), enabled), (LOCAL_EXPERIMENT, false))
         }
         other => panic!("expected feature_flag_set, got {other:?}"),
     }
-    assert!(!state.feature_flags.is_enabled("claude_lean_environment_v2"));
+    assert!(!state.feature_flags.is_enabled(LOCAL_EXPERIMENT));
     let flags = list(&state, &sink, "list").await;
-    assert!(!find(&flags, "claude_lean_environment_v2").overridden);
+    assert!(!find(&flags, LOCAL_EXPERIMENT).overridden);
     let on_disk = std::fs::read_to_string(state.feature_flags.path()).unwrap();
-    assert!(!on_disk.contains("claude_lean_environment_v2"), "{on_disk}");
+    assert!(!on_disk.contains(LOCAL_EXPERIMENT), "{on_disk}");
 }
 
 #[tokio::test]
@@ -225,13 +246,27 @@ async fn setting_or_unsetting_an_unknown_flag_is_refused_without_changing_anythi
 
 #[tokio::test]
 async fn the_pane_listing_names_the_experiment_holding_a_lane() {
-    use boss_feature_flags::{BLOCKING_WAITS_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG};
+    use boss_feature_flags::{ExperimentLane, TOKEN_EXPERIMENTS_FLAG};
 
-    let (state, _dir) = test_server_state();
+    const HOLDER: &str = "local_holder";
+    const HELD: &str = "local_held";
+
+    let mut flags = test_support::splitting_experiment_flags(HOLDER, "local_holder_ab_split");
+    flags.extend([
+        test_support::experiment_switch(HELD),
+        test_support::experiment_split("local_held_ab_split"),
+    ]);
+    let (state, _dir) = test_server_state_with_flag_registries(
+        flags,
+        vec![
+            experiment(HOLDER, Some(ExperimentLane::WorkerPrompt)),
+            experiment(HELD, Some(ExperimentLane::WorkerPrompt)),
+        ],
+    );
     let sink = make_session_sink();
     set(&state, &sink, "master", TOKEN_EXPERIMENTS_FLAG, true, None).await;
-    set(&state, &sink, "holder", BLOCKING_WAITS_EXPERIMENT, true, None).await;
-    set(&state, &sink, "held", CI_FIX_DETAILED_BRIEF_EXPERIMENT, true, None).await;
+    set(&state, &sink, "holder", HOLDER, true, None).await;
+    set(&state, &sink, "held", HELD, true, None).await;
 
     crate::app::engine_meta::handle_list_feature_flags(
         dispatch(&state, &sink, "list"),
@@ -242,11 +277,11 @@ async fn the_pane_listing_names_the_experiment_holding_a_lane() {
         FrontendEvent::FeatureFlagsList { experiments, .. } => {
             let held = experiments
                 .iter()
-                .find(|entry| entry.key == CI_FIX_DETAILED_BRIEF_EXPERIMENT)
-                .expect("ci_fix_detailed_brief is listed");
+                .find(|entry| entry.key == HELD)
+                .expect("local held experiment is listed");
             assert_eq!(held.state, "held");
-            assert_eq!(held.held_by.as_deref(), Some(BLOCKING_WAITS_EXPERIMENT));
-            assert_eq!(held.state_label(), format!("held by {BLOCKING_WAITS_EXPERIMENT}"));
+            assert_eq!(held.held_by.as_deref(), Some(HOLDER));
+            assert_eq!(held.state_label(), format!("held by {HOLDER}"));
         }
         other => panic!("expected feature_flags_list, got {other:?}"),
     }
@@ -316,20 +351,20 @@ async fn flag_cleanup(state: &Arc<ServerState>, name: &str, keep: Option<bool>) 
 #[tokio::test]
 async fn flag_cleanup_plain_on_and_off_briefs_and_chore_defaults() {
     for enabled in [true, false] {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = local_plain_state();
         let product = cleanup_product(&state);
-        state.feature_flags.set("editorial_controls", enabled).unwrap();
-        let event = flag_cleanup(&state, "editorial_controls", None).await;
+        state.feature_flags.set(LOCAL_FLAG, enabled).unwrap();
+        let event = flag_cleanup(&state, LOCAL_FLAG, None).await;
         assert!(matches!(event, FrontendEvent::FeatureFlagCleanup {
             suggested_enabled: Some(value), task_id: None, ..
         } if value == enabled));
-        let event = flag_cleanup(&state, "editorial_controls", Some(enabled)).await;
+        let event = flag_cleanup(&state, LOCAL_FLAG, Some(enabled)).await;
         let FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } = event else {
             panic!("{event:?}")
         };
         let task = state
             .work_db
-            .flag_cleanup_task(&product, "editorial_controls", None)
+            .flag_cleanup_task(&product, LOCAL_FLAG, None)
             .unwrap()
             .unwrap();
         assert_eq!(task.id, id);
@@ -350,7 +385,7 @@ async fn flag_cleanup_plain_on_and_off_briefs_and_chore_defaults() {
                 .ends_with(if enabled { "permanently on" } else { "permanently off" })
         );
         for required in [
-            "editorial_controls",
+            LOCAL_FLAG,
             "Locate the registration and every reference",
             "never leave it registered but defaulted",
             "bin/checkleft run",
@@ -371,38 +406,31 @@ async fn flag_cleanup_plain_on_and_off_briefs_and_chore_defaults() {
 
 #[tokio::test]
 async fn flag_cleanup_split_pair_requires_choice_and_deduplicates_both_names() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = local_experiment_state();
     let product = cleanup_product(&state);
-    state.feature_flags.set("token_experiments", true).unwrap();
-    state.feature_flags.set("containing_project_slim", true).unwrap();
-    // Remove lane holds so this fixture exercises a live split.
-    for spec in boss_feature_flags::EXPERIMENT_REGISTRY.iter() {
-        if spec.key != "containing_project_slim" {
-            state.feature_flags.set(spec.key, false).unwrap();
-        }
-    }
-    let event = flag_cleanup(&state, "containing_project_slim_ab_split", None).await;
+    state.feature_flags.set(LOCAL_EXPERIMENT, true).unwrap();
+    let event = flag_cleanup(&state, LOCAL_EXPERIMENT_SPLIT, None).await;
     assert!(matches!(event, FrontendEvent::FeatureFlagCleanup {
         ref name, ref current_state, suggested_enabled: None, task_id: None, ..
-    } if name == "containing_project_slim" && current_state.contains("Split")));
-    let first = flag_cleanup(&state, "containing_project_slim_ab_split", Some(false)).await;
+    } if name == LOCAL_EXPERIMENT && current_state.contains("Split")));
+    let first = flag_cleanup(&state, LOCAL_EXPERIMENT_SPLIT, Some(false)).await;
     let FrontendEvent::FeatureFlagCleanup {
         task_id: Some(first), ..
     } = first
     else {
         panic!("{first:?}")
     };
-    let second = flag_cleanup(&state, "containing_project_slim", Some(true)).await;
+    let second = flag_cleanup(&state, LOCAL_EXPERIMENT, Some(true)).await;
     assert!(matches!(second, FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } if id == first));
-    let preview = flag_cleanup(&state, "containing_project_slim", None).await;
+    let preview = flag_cleanup(&state, LOCAL_EXPERIMENT, None).await;
     assert!(matches!(preview, FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } if id == first));
     let task = state
         .work_db
-        .flag_cleanup_task(&product, "containing_project_slim", None)
+        .flag_cleanup_task(&product, LOCAL_EXPERIMENT, None)
         .unwrap()
         .unwrap();
     for required in [
-        "containing_project_slim_ab_split",
+        LOCAL_EXPERIMENT_SPLIT,
         "RETIRED_EXPERIMENTS",
         "Dropped",
         "historical outcome readouts",
@@ -414,9 +442,9 @@ async fn flag_cleanup_split_pair_requires_choice_and_deduplicates_both_names() {
 
 #[tokio::test]
 async fn flag_cleanup_rejects_wrong_mode_unknown_flags_and_stale_confirmation() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = local_plain_state();
     assert!(matches!(
-        flag_cleanup(&state, "editorial_controls", Some(false)).await,
+        flag_cleanup(&state, LOCAL_FLAG, Some(false)).await,
         FrontendEvent::WorkError { .. }
     ));
     cleanup_product(&state);
@@ -424,24 +452,20 @@ async fn flag_cleanup_rejects_wrong_mode_unknown_flags_and_stale_confirmation() 
         flag_cleanup(&state, "unknown_flag", Some(false)).await,
         FrontendEvent::WorkError { .. }
     ));
-    state.feature_flags.set("editorial_controls", true).unwrap();
+    state.feature_flags.set(LOCAL_FLAG, true).unwrap();
     assert!(
-        matches!(flag_cleanup(&state, "editorial_controls", Some(false)).await, FrontendEvent::WorkError { message } if message.contains("state changed"))
+        matches!(flag_cleanup(&state, LOCAL_FLAG, Some(false)).await, FrontendEvent::WorkError { message } if message.contains("state changed"))
     );
 }
 
 #[tokio::test]
 async fn flag_cleanup_driver_scope_is_ambiguous_even_without_a_split() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = local_driver_state();
     cleanup_product(&state);
-    state.feature_flags.set("token_experiments", true).unwrap();
-    state.feature_flags.set("claude_lean_environment_v2", true).unwrap();
-    state
-        .feature_flags
-        .set("claude_lean_environment_v2_ab_split", false)
-        .unwrap();
+    state.feature_flags.set(LOCAL_DRIVER, true).unwrap();
+    state.feature_flags.set(LOCAL_DRIVER_SPLIT, false).unwrap();
     assert!(matches!(
-        flag_cleanup(&state, "claude_lean_environment_v2", None).await,
+        flag_cleanup(&state, LOCAL_DRIVER, None).await,
         FrontendEvent::FeatureFlagCleanup {
             suggested_enabled: None,
             task_id: None,
@@ -463,7 +487,7 @@ async fn flag_cleanup_duplicate_guard_is_atomic_and_survives_renames() {
                     .work_db
                     .flag_cleanup_task(
                         &product,
-                        "editorial_controls",
+                        LOCAL_FLAG,
                         Some(
                             boss_protocol::CreateChoreInput::builder()
                                 .product_id(product.clone())
@@ -489,7 +513,7 @@ async fn flag_cleanup_duplicate_guard_is_atomic_and_survives_renames() {
     assert_eq!(
         state
             .work_db
-            .flag_cleanup_task(&product, "editorial_controls", None)
+            .flag_cleanup_task(&product, LOCAL_FLAG, None)
             .unwrap()
             .unwrap()
             .id,
@@ -505,7 +529,7 @@ async fn flag_cleanup_duplicate_guard_is_atomic_and_survives_renames() {
     assert!(
         state
             .work_db
-            .flag_cleanup_task(&product, "editorial_controls", None)
+            .flag_cleanup_task(&product, LOCAL_FLAG, None)
             .unwrap()
             .is_none()
     );
@@ -541,7 +565,7 @@ async fn flag_cleanup_app_local_value_is_required_and_used_only_for_the_watchdog
 
 #[tokio::test]
 async fn experiment_state_request_returns_the_complete_committed_pair() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = local_experiment_state();
     let sink = make_session_sink();
     for (mode, expected) in [
         ("off", (false, true)),
@@ -552,7 +576,7 @@ async fn experiment_state_request_returns_the_complete_committed_pair() {
         crate::app::engine_meta::handle_set_experiment_state(
             dispatch(&state, &sink, mode),
             FrontendRequest::SetExperimentState {
-                name: "containing_project_slim".into(),
+                name: LOCAL_EXPERIMENT.into(),
                 state: mode.into(),
             },
         )
@@ -562,8 +586,8 @@ async fn experiment_state_request_returns_the_complete_committed_pair() {
         };
         assert_eq!(
             (
-                find(&flags, "containing_project_slim").enabled,
-                find(&flags, "containing_project_slim_ab_split").enabled
+                find(&flags, LOCAL_EXPERIMENT).enabled,
+                find(&flags, LOCAL_EXPERIMENT_SPLIT).enabled
             ),
             expected
         );

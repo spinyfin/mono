@@ -1,5 +1,6 @@
 use super::*;
 use crate::REGISTRY;
+use crate::test_support::experiment;
 use crate::tests::store;
 
 const ALPHA: ExperimentSpec = ExperimentSpec {
@@ -810,18 +811,32 @@ fn the_store_ships_every_experiment_inert() {
 
 #[test]
 fn the_store_resolves_coordinator_arms_from_the_live_flags() {
-    let (_tmp, store) = store();
-    assert!(
-        store.resolve_coordinator_experiment_arms().is_empty(),
-        "no coordinator-lane experiment is registered yet"
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut flags = crate::test_support::splitting_experiment_flags("laneless", "laneless_ab_split");
+    flags.extend([
+        crate::test_support::experiment_switch("coordinator"),
+        crate::test_support::experiment_split("coordinator_ab_split"),
+    ]);
+    let store = FeatureFlagsStore::with_registries(
+        tmp.path().join("flags.toml"),
+        flags,
+        vec![
+            experiment("laneless", None),
+            experiment("coordinator", Some(ExperimentLane::CoordinatorContext)),
+        ],
     );
-    store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
-    assert!(
-        store.resolve_coordinator_experiment_arms().is_empty(),
-        "laneless experiments do not appear on the coordinator arm set"
-    );
+    store.set("laneless", true).unwrap();
+    assert!(store.resolve_coordinator_experiment_arms().is_empty());
+    store.set("laneless_ab_split", false).unwrap();
     assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
+
+    store.set("coordinator", true).unwrap();
+    store.set("coordinator_ab_split", false).unwrap();
+    let arms = store.resolve_coordinator_experiment_arms();
+    assert!(arms.is_treated("coordinator"));
+    assert!(arms.get("laneless").is_none());
+    store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+    assert!(store.resolve_coordinator_experiment_arms().is_empty());
 }
 
 #[test]
@@ -961,37 +976,51 @@ fn every_registered_experiment_uses_its_declared_applicable_drivers() {
 
 #[test]
 fn driver_scoped_resolution_records_not_applicable_without_drawing_an_arm() {
-    let (_tmp, store) = store();
-    store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    store.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
-    store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-    // Also test a split-off (All) driver-scoped experiment on an inapplicable driver.
-    store.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
-    store.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
+    let claude_only = ExperimentSpec {
+        focus: ExperimentFocus {
+            applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+            ..experiment("claude_only", None).focus
+        },
+        ..experiment("claude_only", None)
+    };
+    let all_drivers = experiment("all_drivers", None);
+    let claude_all = ExperimentSpec {
+        focus: ExperimentFocus {
+            applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+            ..experiment("claude_all", None).focus
+        },
+        ..experiment("claude_all", None)
+    };
+    let specs = [claude_only, all_drivers, claude_all];
+    let on = |name: &str| {
+        matches!(
+            name,
+            TOKEN_EXPERIMENTS_FLAG
+                | "claude_only"
+                | "claude_only_ab_split"
+                | "all_drivers"
+                | "all_drivers_ab_split"
+                | "claude_all"
+        )
+    };
 
-    let grok_arms = store.resolve_experiment_arms_for_driver("grok", |key| {
+    let grok_arms = resolve_arms_for_driver(&specs, Some("grok"), &on, &|key| {
         assert_ne!(
-            key, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-            "inapplicable driver must not draw a bucket for claude_lean_environment"
+            key, "claude_only",
+            "inapplicable driver must not draw a bucket for claude_only"
         );
         assert_ne!(
-            key, INVESTIGATION_ROUTING_EXPERIMENT,
-            "inapplicable driver must not draw a bucket for investigation_routing"
+            key, "claude_all",
+            "inapplicable driver must not draw a bucket for claude_all"
         );
         0
     });
+    assert_eq!(grok_arms.get("claude_only"), Some(ExperimentArm::NotApplicable));
+    assert!(!grok_arms.is_treated("claude_only"));
+    assert_eq!(grok_arms.get("claude_all"), Some(ExperimentArm::NotApplicable));
+    assert!(!grok_arms.is_treated("claude_all"));
     assert_eq!(
-        grok_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-        Some(ExperimentArm::NotApplicable)
-    );
-    assert!(!grok_arms.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
-    assert_eq!(
-        grok_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
-        Some(ExperimentArm::NotApplicable)
-    );
-    assert!(!grok_arms.is_treated(INVESTIGATION_ROUTING_EXPERIMENT));
-    assert_eq!(
-        grok_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+        grok_arms.get("all_drivers"),
         Some(ExperimentArm::Treatment),
         "all-driver experiment still enrols grok"
     );
@@ -1000,40 +1029,52 @@ fn driver_scoped_resolution_records_not_applicable_without_drawing_an_arm() {
     assert_eq!(ExperimentArmSet::decode(&encoded).unwrap(), grok_arms);
 
     // Claude launches draw treatment/control normally.
-    let claude_treated = store.resolve_experiment_arms_for_driver("claude", |_| 10);
-    assert_eq!(
-        claude_treated.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-        Some(ExperimentArm::Treatment)
-    );
-    let claude_control = store.resolve_experiment_arms_for_driver("claude", |_| 90);
-    assert_eq!(
-        claude_control.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-        Some(ExperimentArm::Control)
-    );
+    let claude_treated = resolve_arms_for_driver(&specs, Some("claude"), &on, &|_| 10);
+    assert_eq!(claude_treated.get("claude_only"), Some(ExperimentArm::Treatment));
+    let claude_control = resolve_arms_for_driver(&specs, Some("claude"), &on, &|_| 90);
+    assert_eq!(claude_control.get("claude_only"), Some(ExperimentArm::Control));
 }
 
 #[test]
 fn agy_3p_is_its_own_experiment_population_across_scopes() {
-    let (_tmp, store) = store();
-    store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-    store.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
+    let claude_only = ExperimentSpec {
+        focus: ExperimentFocus {
+            applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+            ..experiment("claude_only", None).focus
+        },
+        ..experiment("claude_only", None)
+    };
+    let claude_codex = ExperimentSpec {
+        focus: ExperimentFocus {
+            applicable_drivers: ApplicableDrivers::Only(&["claude", "codex"]),
+            ..experiment("claude_codex", None).focus
+        },
+        ..experiment("claude_codex", None)
+    };
+    let all_drivers = experiment("all_drivers", None);
+    let specs = [claude_only, claude_codex, all_drivers];
+    let on = |name: &str| {
+        matches!(
+            name,
+            TOKEN_EXPERIMENTS_FLAG
+                | "claude_only"
+                | "claude_only_ab_split"
+                | "claude_codex"
+                | "claude_codex_ab_split"
+                | "all_drivers"
+                | "all_drivers_ab_split"
+        )
+    };
 
-    let agy_3p_arms = store.resolve_experiment_arms_for_driver("agy-3p", |key| {
-        assert_ne!(key, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT);
-        assert_ne!(key, BLOCKING_WAITS_EXPERIMENT);
+    let agy_3p_arms = resolve_arms_for_driver(&specs, Some("agy-3p"), &on, &|key| {
+        assert_ne!(key, "claude_only");
+        assert_ne!(key, "claude_codex");
         0
     });
+    assert_eq!(agy_3p_arms.get("claude_only"), Some(ExperimentArm::NotApplicable));
+    assert_eq!(agy_3p_arms.get("claude_codex"), Some(ExperimentArm::NotApplicable));
     assert_eq!(
-        agy_3p_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-        Some(ExperimentArm::NotApplicable)
-    );
-    assert_eq!(
-        agy_3p_arms.get(BLOCKING_WAITS_EXPERIMENT),
-        Some(ExperimentArm::NotApplicable)
-    );
-    assert_eq!(
-        agy_3p_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+        agy_3p_arms.get("all_drivers"),
         Some(ExperimentArm::Treatment),
         "unscoped experiments enrol agy-3p"
     );

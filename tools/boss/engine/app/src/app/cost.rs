@@ -428,9 +428,15 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             format!("until_epoch_s ({until}) must be greater than since_epoch_s ({since})"),
         );
     }
-    let focus = experiment
-        .as_deref()
-        .and_then(boss_feature_flags::experiment_reporting_focus);
+    let focus = experiment.as_deref().and_then(|key| {
+        server_state
+            .feature_flags
+            .experiment_specs()
+            .iter()
+            .find(|spec| spec.key == key)
+            .map(|spec| spec.focus)
+            .or_else(|| boss_feature_flags::experiment_reporting_focus(key))
+    });
     if reached_stage {
         match (experiment.as_deref(), focus) {
             (None, _) => {
@@ -715,7 +721,7 @@ mod scale_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{make_session_sink, test_server_state};
+    use super::super::tests::{make_session_sink, test_server_state, test_server_state_with_flag_registries};
     use super::*;
     use boss_protocol::{UsageDimension, UsageFilter};
 
@@ -1189,9 +1195,38 @@ mod tests {
 
     #[tokio::test]
     async fn health_reads_launches_without_prs_and_outside_family_open_window() {
-        let (state, _dir) = test_server_state();
+        use boss_feature_flags::test_support::{self, experiment};
+        use boss_feature_flags::{ExperimentFocus, ExperimentRunPredicate, ExperimentSpec, QualificationSource};
+        const LOCAL_NO_PR: &str = "local_no_pr";
+        const LOCAL_CI_FIX: &str = "local_ci_fix";
+        let no_pr_spec = ExperimentSpec {
+            focus: ExperimentFocus {
+                qualification_source: QualificationSource::InvestigationRouting,
+                ..experiment(LOCAL_NO_PR, None).focus
+            },
+            ..experiment(LOCAL_NO_PR, None)
+        };
+        let ci_fix_spec = ExperimentSpec {
+            focus: ExperimentFocus {
+                qualification_source: QualificationSource::ExperimentMatches,
+                run_predicate: Some(ExperimentRunPredicate::CiFixStandardReasoning),
+                primary_stage: "ci_fix_revision",
+                ..experiment(LOCAL_CI_FIX, None).focus
+            },
+            ..experiment(LOCAL_CI_FIX, None)
+        };
+        let (state, _dir) = test_server_state_with_flag_registries(
+            vec![
+                test_support::token_experiments(),
+                test_support::experiment_switch(LOCAL_NO_PR),
+                test_support::experiment_split("local_no_pr_ab_split"),
+                test_support::experiment_switch(LOCAL_CI_FIX),
+                test_support::experiment_split("local_ci_fix_ab_split"),
+            ],
+            vec![no_pr_spec, ci_fix_spec],
+        );
         let product = boss_work_db::test_support::create_product(&state.work_db);
-        for (key, no_pr) in [("investigation_routing", true), ("ci_fix_standard_tier_v2", false)] {
+        for (key, no_pr) in [(LOCAL_NO_PR, true), (LOCAL_CI_FIX, false)] {
             let arms = format!(r#"{{"{key}":"treatment"}}"#);
             let root = seed_family(&state, &product, key, &arms, false);
             let conn = state.work_db.connect().unwrap();

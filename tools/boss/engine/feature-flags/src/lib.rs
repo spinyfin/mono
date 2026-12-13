@@ -66,6 +66,11 @@ pub use experiments::{
 };
 pub use flags::*;
 
+/// Local registries for tests that must not borrow production flag or
+/// experiment entries as fixtures. Always compiled so dependent crates can
+/// use the same constructors.
+pub mod test_support;
+
 /// One feature flag entry in the registry. The registry is the
 /// source of truth for which flags exist and what their defaults are; the
 /// on-disk TOML file only overrides defaults for flags the human has
@@ -292,18 +297,46 @@ pub struct FeatureFlagsStore {
     path: PathBuf,
     state: Mutex<HashMap<String, bool>>,
     generations: Mutex<HashMap<String, u64>>,
+    flags: Vec<FeatureFlagSpec>,
+    experiments: Vec<ExperimentSpec>,
 }
 
 impl FeatureFlagsStore {
-    /// Build a store rooted at the given file path. The file does NOT
-    /// have to exist yet — first call to [`Self::load`] tolerates a
-    /// missing file and returns an empty override set.
+    /// Build a store rooted at the given file path, using the production
+    /// flag and experiment registries. The file does NOT have to exist yet
+    /// — first call to [`Self::load`] tolerates a missing file and returns
+    /// an empty override set.
     pub fn new(path: PathBuf) -> Self {
+        Self::with_registries(path, REGISTRY.clone(), EXPERIMENT_REGISTRY.clone())
+    }
+
+    /// Build a store that resolves names against `flags` and `experiments`
+    /// instead of the production registries. Tests that exercise generic
+    /// store behaviour pass local specs so retiring a production entry
+    /// cannot break them.
+    pub fn with_registries(path: PathBuf, flags: Vec<FeatureFlagSpec>, experiments: Vec<ExperimentSpec>) -> Self {
         Self {
             path,
             state: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
+            flags,
+            experiments,
         }
+    }
+
+    /// A store at `path` that uses this store's registries.
+    pub fn with_path(&self, path: PathBuf) -> Self {
+        Self::with_registries(path, self.flags.clone(), self.experiments.clone())
+    }
+
+    /// Flag specs this store resolves against.
+    pub fn flag_specs(&self) -> &[FeatureFlagSpec] {
+        &self.flags
+    }
+
+    /// Experiment specs this store resolves against.
+    pub fn experiment_specs(&self) -> &[ExperimentSpec] {
+        &self.experiments
     }
 
     /// Convenience: derive the default file path from the Boss state
@@ -343,7 +376,7 @@ impl FeatureFlagsStore {
             // Drop entries that don't match any registry name. Keeps
             // the in-memory map tidy and avoids hanging onto state for
             // a flag that has been removed from the codebase.
-            if REGISTRY.iter().any(|spec| spec.name == key) {
+            if self.flags.iter().any(|spec| spec.name == key) {
                 guard.insert(key, value);
             }
         }
@@ -354,7 +387,7 @@ impl FeatureFlagsStore {
     /// when the flag has no on-disk override; returns `None` only when
     /// `name` doesn't match any registered flag.
     pub fn get(&self, name: &str) -> Option<bool> {
-        let spec = REGISTRY.iter().find(|spec| spec.name == name)?;
+        let spec = self.flags.iter().find(|spec| spec.name == name)?;
         let guard = self.state.lock().expect("feature-flags lock poisoned");
         Some(guard.get(name).copied().unwrap_or(spec.default_enabled))
     }
@@ -375,7 +408,8 @@ impl FeatureFlagsStore {
             .generations
             .lock()
             .expect("feature-flags generations lock poisoned");
-        let default = REGISTRY
+        let default = self
+            .flags
             .iter()
             .find(|spec| spec.name == name)
             .is_some_and(|spec| spec.default_enabled);
@@ -408,15 +442,20 @@ impl FeatureFlagsStore {
     /// Set the existing experiment flags in one persisted update. Lane and
     /// prerequisite evaluation remains in `experiment_state`.
     pub fn set_experiment_state(&self, name: &str, state: &str) -> Result<()> {
-        let spec = experiment_spec(name).ok_or_else(|| {
-            if is_retired_experiment(name) {
-                anyhow::anyhow!(
-                    "Experiment {name} is not active. Closed experiments need a new version before restarting."
-                )
-            } else {
-                anyhow::anyhow!("{name} is not an experiment.")
-            }
-        })?;
+        let spec = self
+            .experiments
+            .iter()
+            .find(|spec| spec.key == name)
+            .copied()
+            .ok_or_else(|| {
+                if is_retired_experiment(name) {
+                    anyhow::anyhow!(
+                        "Experiment {name} is not active. Closed experiments need a new version before restarting."
+                    )
+                } else {
+                    anyhow::anyhow!("{name} is not an experiment.")
+                }
+            })?;
         let (enabled, split) = match state {
             "off" => return self.set_values(&[(name, false)]),
             "split" if spec.splits => (true, true),
@@ -432,7 +471,7 @@ impl FeatureFlagsStore {
 
     fn set_values(&self, values: &[(&str, bool)]) -> Result<()> {
         for (name, _) in values {
-            if !REGISTRY.iter().any(|spec| spec.name == *name) {
+            if !self.flags.iter().any(|spec| spec.name == *name) {
                 anyhow::bail!("unknown feature flag: {name}");
             }
         }
@@ -447,7 +486,8 @@ impl FeatureFlagsStore {
             .lock()
             .expect("feature-flags generations lock poisoned");
         for (name, enabled) in values {
-            let default = REGISTRY
+            let default = self
+                .flags
                 .iter()
                 .find(|spec| spec.name == *name)
                 .is_some_and(|spec| spec.default_enabled);
@@ -466,7 +506,7 @@ impl FeatureFlagsStore {
     /// preserved so a retry after fixing the filesystem still persists the
     /// removal.
     pub fn unset(&self, name: &str) -> Result<bool> {
-        if !REGISTRY.iter().any(|spec| spec.name == name) {
+        if !self.flags.iter().any(|spec| spec.name == name) {
             anyhow::bail!("unknown feature flag: {name}");
         }
         let mut guard = self.state.lock().expect("feature-flags lock poisoned");
@@ -476,7 +516,8 @@ impl FeatureFlagsStore {
         let mut proposed = guard.clone();
         proposed.remove(name);
         self.write_map_to_disk(&proposed)?;
-        let default = REGISTRY
+        let default = self
+            .flags
             .iter()
             .find(|spec| spec.name == name)
             .is_some_and(|spec| spec.default_enabled);
@@ -494,7 +535,7 @@ impl FeatureFlagsStore {
     /// Whether `name` has an explicit override (as opposed to reading its
     /// registry default). `None` when `name` is not a registered flag.
     pub fn is_overridden(&self, name: &str) -> Option<bool> {
-        REGISTRY.iter().find(|spec| spec.name == name)?;
+        self.flags.iter().find(|spec| spec.name == name)?;
         let guard = self.state.lock().expect("feature-flags lock poisoned");
         Some(guard.contains_key(name))
     }
@@ -509,10 +550,10 @@ impl FeatureFlagsStore {
     /// any flag with a `capability_id` will report
     /// `capability_present: Some(false)` in that case.
     pub fn snapshot_all(&self, capabilities: Option<&CapabilityRegistry>) -> Vec<FeatureFlagSnapshot> {
-        self.snapshot_registry(&REGISTRY, capabilities)
+        self.snapshot_registry(&self.flags.clone(), capabilities)
     }
 
-    fn snapshot_registry(
+    pub(crate) fn snapshot_registry(
         &self,
         registry: &[FeatureFlagSpec],
         capabilities: Option<&CapabilityRegistry>,

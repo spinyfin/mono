@@ -373,7 +373,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             // Warn when a flag is enabled but its backing capability is
             // absent from this build.
             if enabled
-                && let Some(spec) = boss_feature_flags::REGISTRY.iter().find(|s| s.name == name)
+                && let Some(spec) = server_state.feature_flags.flag_specs().iter().find(|s| s.name == name)
                 && let Some(cap_id) = spec.capability_id
                 && !server_state.capability_registry.is_present(cap_id)
             {
