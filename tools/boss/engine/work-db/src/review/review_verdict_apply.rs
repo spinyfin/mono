@@ -7,7 +7,7 @@
 //! clean advancement to human Review. The proposal id is the materialisation
 //! idempotency key.
 
-use super::*;
+use crate::*;
 use boss_protocol::{
     CreateRevisionInput, ProposalKind, ProposalState, ReasoningMode, ReviewVerdictProposalPayload, WorkerProposal,
 };
@@ -135,7 +135,7 @@ impl WorkDb {
 
     /// Reviewed heads awaiting CI need full probes even outside the active product.
     pub fn list_reviewed_heads_awaiting_ci(&self) -> Result<Vec<PendingMergeCheck>> {
-        let upkeep = super::parking::upkeep_eligible_task_sql("t");
+        let upkeep = crate::parking::upkeep_eligible_task_sql("t");
         self.query_pending_merge_checks(&format!(
             "t.status = 'in_review' AND t.pr_head_sha = t.last_reviewed_sha
              AND t.pr_head_sha IS NOT NULL AND (t.ci_required_state IS NULL OR t.ci_required_state = 'in_progress')
@@ -935,7 +935,7 @@ impl WorkDb {
         // revision's worker never opens its own PR, so
         // `record_worker_pr_completion`'s normal `InReview` target never
         // applies to it.
-        let require_gate_passing_verdict = super::review_verdicts::is_informative_gate_outcome(input.gate_outcome);
+        let require_gate_passing_verdict = crate::review_verdicts::is_informative_gate_outcome(input.gate_outcome);
         advance_held_revision_after_verdict_in_tx(
             &mut pending,
             &tx,
@@ -972,12 +972,12 @@ impl WorkDb {
     /// ledger has ever stored.
     pub fn list_proposed_review_verdicts(&self) -> Result<Vec<WorkerProposal>> {
         let conn = self.connect()?;
-        super::proposals::list_undecided_proposals(&conn, ProposalKind::ReviewVerdict)
+        crate::proposals::list_undecided_proposals(&conn, ProposalKind::ReviewVerdict)
     }
 
     pub fn worker_proposal(&self, proposal_id: &str) -> Result<Option<WorkerProposal>> {
         let conn = self.connect()?;
-        super::proposals::find_worker_proposal_by_id(&conn, proposal_id)
+        crate::proposals::find_worker_proposal_by_id(&conn, proposal_id)
     }
 
     /// File at most one open attention for a batch that cannot leave
@@ -1151,7 +1151,7 @@ impl WorkDb {
                  WHERE id = ?1
                    AND deleted_at IS NULL
                    AND status NOT IN ('done', 'archived')",
-                params![cycle_root_id, now, super::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON],
+                params![cycle_root_id, now, crate::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON],
             )?;
         }
         self.upsert_work_item_attention(
@@ -1171,7 +1171,7 @@ impl WorkDb {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn test_tombstone_orphaned_remediation(&self, task_id: &str) -> Result<()> {
+    pub(crate) fn test_tombstone_orphaned_remediation(&self, task_id: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
@@ -1321,7 +1321,7 @@ fn advance_cycle_root_to_in_review_in_tx(
     // `conflict_ladder.rs`) is pending explicit operator sign-off — this
     // async apply path must not silently release that hold by advancing the
     // task to `in_review` and clearing `blocked_reason`.
-    if blocked_reason.as_deref() == Some(super::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON) {
+    if blocked_reason.as_deref() == Some(crate::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON) {
         return Ok(());
     }
     let changed = crate::task_status_audit::execute(
@@ -1338,7 +1338,7 @@ fn advance_cycle_root_to_in_review_in_tx(
            AND deleted_at IS NULL
            AND status NOT IN ('done', 'archived', 'in_review')
            AND (blocked_reason IS NULL OR blocked_reason != ?3)",
-        params![task_id, now, super::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON],
+        params![task_id, now, crate::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON],
     )?;
     if changed == 0 {
         return Ok(());
@@ -1381,7 +1381,7 @@ pub fn advance_held_revision_after_verdict_in_tx(
 ) -> Result<()> {
     // Every revision held for this head: admission can point more than one
     // at it (see `review_batches::record_awaited_review_head_in_tx`).
-    let held = super::held_revision_release::held_revision_ids_for_head_in_tx(tx, cycle_root_id, target_sha)?;
+    let held = crate::held_revision_release::held_revision_ids_for_head_in_tx(tx, cycle_root_id, target_sha)?;
     for revision_id in held {
         let advanced = if require_gate_passing_verdict {
             WorkDb::advance_pending_review_task_to_in_review_with_verdict_source_in_tx(
@@ -1399,17 +1399,17 @@ pub fn advance_held_revision_after_verdict_in_tx(
             // so a marker saying its admission is still deferred is stale.
             // Cleared with the release, in the same transaction, rather than
             // on a later pass of the deferred-admission sweep.
-            super::resolve_attention_kind_in_tx(tx, &revision_id, super::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+            crate::resolve_attention_kind_in_tx(tx, &revision_id, crate::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
         }
     }
     // Log every revision left held `active`, raise an attention item on any
     // with no recorded head, and reconcile any open item on revisions that are
     // no longer unplaceable.
-    super::held_revision_release::report_revisions_left_held_in_tx(
+    crate::held_revision_release::report_revisions_left_held_in_tx(
         tx,
         cycle_root_id,
         target_sha,
-        super::held_revision_release::HeldRevisionDecision::VerdictApplied,
+        crate::held_revision_release::HeldRevisionDecision::VerdictApplied,
     )
 }
 

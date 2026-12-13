@@ -1,5 +1,5 @@
 //! Transactional projection of the runtime reviewer quota kill switch.
-use super::*;
+use crate::*;
 
 const KEY: &str = "review_quota_hold";
 
@@ -24,7 +24,7 @@ impl WorkDb {
             params![KEY, if enabled { "true" } else { "false" }],
         )?;
         let mut pending = PendingEvents::new();
-        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        crate::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }

@@ -6,7 +6,7 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-pub(super) fn owner_action(task: &Task) -> Option<String> {
+pub(crate) fn owner_action(task: &Task) -> Option<String> {
     if let Some(question) = &task.operator_question {
         return Some(format!("Answer to continue: {}", question.text));
     }
@@ -22,7 +22,7 @@ pub(super) fn owner_action(task: &Task) -> Option<String> {
 }
 
 /// A reason is evidence of a block; a bare status or unknown code is not.
-pub(super) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {
+pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {
     let mut reasons = Vec::new();
     if task.ci_required_state.as_deref() == Some("fail") {
         let checks = task
@@ -109,7 +109,7 @@ pub(super) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
     (!reasons.is_empty()).then(|| reasons.join("\n"))
 }
 
-pub(super) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {
+pub(crate) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {
     match (owner_action(task), blocking_reason(task, ci_budget)) {
         (Some(action), Some(block)) => Some(format!("{action}\n{block}")),
         (action, block) => action.or(block),
@@ -117,11 +117,11 @@ pub(super) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String>
 }
 
 /// One budget read for the affected products; never query once per card.
-pub(super) fn product_ci_budgets(
-    conn: &super::Connection,
+pub(crate) fn product_ci_budgets(
+    conn: &crate::Connection,
     tasks: &[Task],
     chores: &[Task],
-) -> super::Result<std::collections::HashMap<String, i64>> {
+) -> crate::Result<std::collections::HashMap<String, i64>> {
     let ids: std::collections::HashSet<&str> = tasks
         .iter()
         .chain(chores)
@@ -135,7 +135,7 @@ pub(super) fn product_ci_budgets(
         "SELECT id, COALESCE(ci_attempt_budget, ?2) FROM products WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
     let rows = statement.query_map(
-        rusqlite::params![serde_json::to_string(&ids)?, super::blocking::CI_BUDGET_DEFAULT],
+        rusqlite::params![serde_json::to_string(&ids)?, crate::blocking::CI_BUDGET_DEFAULT],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

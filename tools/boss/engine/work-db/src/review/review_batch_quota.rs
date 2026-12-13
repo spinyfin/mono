@@ -24,18 +24,18 @@ use boss_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::driver_exhaustion::{
+use crate::driver_exhaustion::{
     DriverAllocationWait, DriverExhaustion, available_drivers_for_review_pool, load_exhaustion,
     record_hard_driver_refusal_in,
 };
-use super::review_batch_solo::{
+use crate::review_batch_solo::{
     SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS, can_admit_review_batch_for_units_in_tx, reservation_capacity,
 };
-use super::review_batches::{
+use crate::review_batches::{
     POST_MERGE_BATCH_RESERVATION_UNITS, PRE_MERGE_BATCH_RESERVATION_UNITS, REVIEW_BATCH_COLUMNS, map_review_batch,
     pre_merge_dispatch_hold_on, review_batch_by_id_in, review_batch_members_in,
 };
-use super::{
+use crate::{
     PendingEvents, WorkDb, commit_and_publish, now_string, query_execution, query_task, stage_execution_status_changed,
 };
 
@@ -43,10 +43,10 @@ pub(crate) const MIGRATION_ID: &str = "20261204_2230_review_batch_driver_park";
 
 /// Add driver-refusal park columns to `pr_review_batches`.
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    if !super::schema_init::table_has_column(conn, "pr_review_batches", "quota_parked_reason")? {
+    if !crate::schema_init::table_has_column(conn, "pr_review_batches", "quota_parked_reason")? {
         conn.execute_batch("ALTER TABLE pr_review_batches ADD COLUMN quota_parked_reason TEXT")?;
     }
-    if !super::schema_init::table_has_column(conn, "pr_review_batches", "quota_parked_until")? {
+    if !crate::schema_init::table_has_column(conn, "pr_review_batches", "quota_parked_until")? {
         conn.execute_batch("ALTER TABLE pr_review_batches ADD COLUMN quota_parked_until INTEGER")?;
     }
     Ok(())
@@ -348,7 +348,7 @@ fn reconcile_unparked_batch_in_tx(
                 Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA | DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION)
             );
             let wait_before = exec.dispatch_wait_reason.clone();
-            match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, exec_id) {
+            match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, exec_id) {
                 Ok(_) => {
                     runnable_pending += 1;
                     if had_quota_hold {
@@ -365,7 +365,7 @@ fn reconcile_unparked_batch_in_tx(
                         blocked_exec_ids.push(exec_id.to_owned());
                         blocked_waits.push(wait);
                     }
-                    Err(err) if err.downcast_ref::<super::DriverAllocationRefused>().is_some() => {}
+                    Err(err) if err.downcast_ref::<crate::DriverAllocationRefused>().is_some() => {}
                     Err(err) => return Err(err),
                 },
             }
@@ -426,7 +426,7 @@ fn try_readmit_parked_batch_in_tx(
         return Ok(false);
     }
     if batch.phase == ReviewBatchPhase::PreMerge {
-        if root.status.is_terminal() || super::parking::is_parked(tx, &batch.cycle_root_id)? {
+        if root.status.is_terminal() || crate::parking::is_parked(tx, &batch.cycle_root_id)? {
             return Ok(false);
         }
         if !batch.explicit
@@ -483,9 +483,9 @@ fn try_readmit_parked_batch_in_tx(
         params![batch.id, now],
     )?;
     for exec_id in &ready_members {
-        match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, exec_id) {
+        match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, exec_id) {
             Ok(_) => {}
-            Err(err) if err.is::<DriverAllocationWait>() || err.is::<super::DriverAllocationRefused>() => {}
+            Err(err) if err.is::<DriverAllocationWait>() || err.is::<crate::DriverAllocationRefused>() => {}
             Err(err) => return Err(err),
         }
         if let Some(updated_exec) = query_execution(tx, exec_id)? {
@@ -546,7 +546,7 @@ fn clear_stale_non_batch_review_quota_holds_in_tx(tx: &Transaction<'_>, pending:
                     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
                 ],
             )?;
-            let _ = super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, &exec_id);
+            let _ = crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, &exec_id);
             if let Some(updated) = query_execution(tx, &exec_id)? {
                 stage_execution_status_changed(pending, &updated);
             }
