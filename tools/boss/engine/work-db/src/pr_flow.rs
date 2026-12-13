@@ -7,9 +7,10 @@ pub use operator_questions::OperatorAnswerOutcome;
 pub use operator_questions::insert_question;
 pub(crate) use operator_questions::{
     OPERATOR_QUESTION_RECORD_SELECT, OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID, QuestionInsertOutcome,
-    authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
-    insert_question_with_liveness, map_question, migrate_operator_question_stuck_classification,
-    migrate_operator_questions, question_dismissal, question_parkable, question_restart, withdraw_questions,
+    SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL, authorization_block, choice_block, declined_block,
+    file_count_bypass_authorization_block, insert_question_with_liveness, map_question,
+    migrate_operator_question_stuck_classification, migrate_operator_questions, question_dismissal, question_parkable,
+    question_restart, withdraw_questions,
 };
 use poll::{read_pr_observation_columns, retain_known_poll_value};
 #[cfg(test)]

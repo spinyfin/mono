@@ -2423,8 +2423,13 @@ fn select_target_question<'a>(
         } else {
             exact
         };
-        if scoped.iter().any(|r| r.status == boss_protocol::OperatorQuestionStatus::Open && !r.question.execution_id.is_empty()) {
-            scoped.retain(|r| r.status != boss_protocol::OperatorQuestionStatus::Open || !r.question.execution_id.is_empty());
+        if scoped
+            .iter()
+            .any(|r| r.status == boss_protocol::OperatorQuestionStatus::Open && !r.question.execution_id.is_empty())
+        {
+            scoped.retain(|r| {
+                r.status != boss_protocol::OperatorQuestionStatus::Open || !r.question.execution_id.is_empty()
+            });
         }
         let open_count = scoped
             .iter()

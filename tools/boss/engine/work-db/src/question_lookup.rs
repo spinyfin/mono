@@ -63,7 +63,7 @@ pub(crate) fn open_questions_for_item(conn: &Connection, work_item_id: &str) -> 
         let mut link_stmt = conn.prepare(
             "SELECT canonical_question_id
              FROM operator_question_links
-             WHERE work_item_id = ?1 AND status = 'open' AND COALESCE(question_kind, 'worker') = 'worker'
+             WHERE work_item_id = ?1 AND status = 'open'
              ORDER BY created_at ASC, id ASC",
         )?;
         collect_rows(link_stmt.query_map([work_item_id], |row| row.get(0))?)?
@@ -439,7 +439,8 @@ pub(crate) fn resolve_target_operator_question(
             &format!(
                 "{OPERATOR_QUESTION_RECORD_SELECT}
                  WHERE work_item_id = ?1
-                 ORDER BY created_at DESC, id DESC LIMIT 1"
+                 ORDER BY {order} LIMIT 1",
+                order = crate::pr_flow::SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL
             ),
             [id],
             map_question,
@@ -563,9 +564,8 @@ impl WorkDb {
             }
             .into());
         }
-        if !task_accepts_open_question_resolution(&task)
-            && !crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?
-        {
+        let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
+        if !task_accepts_open_question_resolution(&task) && !candidate_raise {
             return Err(OperatorQuestionError::Conflict {
                 state: task.status.to_string(),
                 answer: None,
@@ -577,7 +577,8 @@ impl WorkDb {
             .answer_type
             .check_answer(&answer)
             .map_err(|message| OperatorQuestionError::ValidationFailed { message })?;
-        let preserve_live_execution = matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+        let preserve_live_execution = !candidate_raise
+            && matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
             && item_has_non_terminal_execution(&tx, &task.id)?;
         // Only the owner's choice of a structured item-local disposition acts on
         // the item; non-owner answerers and `resume` options resume as normal,
@@ -633,7 +634,7 @@ impl WorkDb {
             )?
             .unwrap_or_default();
         let mut pending = PendingEvents::new();
-        let queued_behind = if preserve_live_execution {
+        let queued_behind = if candidate_raise || preserve_live_execution {
             None
         } else {
             Some(crate::gatekeeper::snapshot_queued_questions_for_item_in_tx(
@@ -685,7 +686,10 @@ impl WorkDb {
         let linked =
             crate::question_dedup::apply_answer_to_linked_items_in_tx(self, &mut pending, &tx, &question, &linked_ctx)?;
         effect.merge(linked);
-        if !preserve_live_execution && !item_has_open_operator_question(&tx, &question.work_item_id)? {
+        if !candidate_raise
+            && !preserve_live_execution
+            && !item_has_open_operator_question(&tx, &question.work_item_id)?
+        {
             crate::conflict_resume::apply_post_answer_resume_in_tx(
                 &mut pending,
                 &tx,
