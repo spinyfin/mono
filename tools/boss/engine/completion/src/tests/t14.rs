@@ -355,6 +355,158 @@ async fn admission_deferred_leaves_the_hold_in_place() {
     );
 }
 
+fn open_major_deferred_question(db: &WorkDb, execution_id: &str, work_item_id: &str) {
+    let payload = serde_json::json!({
+        "summary": "97 of 102 comparison slots remain unfilled",
+        "reason": "batch limit",
+    })
+    .to_string();
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id,
+        work_item_id,
+        kind: boss_protocol::ProposalKind::DeferredScope,
+        payload_json: &payload,
+        idempotency_key: "major-deferred-review-hold",
+    })
+    .unwrap()
+    .expect("major deferral must apply");
+}
+
+fn admission_deferred_markers(db: &WorkDb, work_item_id: &str) -> Vec<boss_protocol::WorkAttentionItem> {
+    db.list_attention_items_for_work_item(work_item_id)
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.kind == crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+        .collect()
+}
+
+/// An open deferred-scope question must not skip the no-op / cycle-bound gates:
+/// those ineligible completions must not file a review obligation the sweep
+/// would later admit.
+#[tokio::test]
+async fn open_deferred_scope_question_does_not_file_a_marker_when_noop_skip_applies() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    stamp_pending_review_hold(&db, &chore_id, PR_URL);
+    open_major_deferred_question(&db, &execution_id, &chore_id);
+    db.increment_task_review_cycle(&chore_id, Some("sha-prev")).unwrap();
+    insert_informative_verdict(&db, &chore_id, "sha-prev");
+
+    let publisher = std::sync::Arc::new(RecordingPublisher::default());
+    let verifier = StubBranchVerifier::ok("boss/test");
+    verifier.set_head_oid(Ok("sha-prev".into())).await;
+    let flags_dir = tempdir().unwrap();
+    let flags = empty_flags(flags_dir.path());
+    let execution = db.get_execution(&execution_id).unwrap();
+
+    maybe_enqueue_declared_delivery_reviewer(
+        &db,
+        publisher.as_ref(),
+        verifier.as_ref(),
+        &PanicsIfCalledEnqueuer,
+        &flags,
+        5,
+        0,
+        1,
+        &execution,
+        &chore_id,
+        &execution.repo_remote_url,
+        PR_URL,
+    )
+    .await;
+
+    assert!(
+        admission_deferred_markers(&db, &chore_id).is_empty(),
+        "a no-op skip must not persist a review obligation just because a deferred-scope question is open"
+    );
+}
+
+#[tokio::test]
+async fn open_deferred_scope_question_does_not_file_a_marker_when_cycle_bound_applies() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    stamp_pending_review_hold(&db, &chore_id, PR_URL);
+    open_major_deferred_question(&db, &execution_id, &chore_id);
+    db.increment_task_review_cycle(&chore_id, Some("sha-prev")).unwrap();
+    insert_informative_verdict(&db, &chore_id, "sha-prev");
+
+    let publisher = std::sync::Arc::new(RecordingPublisher::default());
+    let verifier = StubBranchVerifier::ok("boss/test");
+    verifier.set_head_oid(Ok("sha-new".into())).await;
+    verifier.set_diff_line_count(Ok(999)).await;
+    let flags_dir = tempdir().unwrap();
+    let flags = empty_flags(flags_dir.path());
+    let execution = db.get_execution(&execution_id).unwrap();
+
+    maybe_enqueue_declared_delivery_reviewer(
+        &db,
+        publisher.as_ref(),
+        verifier.as_ref(),
+        &PanicsIfCalledEnqueuer,
+        &flags,
+        1,
+        0,
+        1,
+        &execution,
+        &chore_id,
+        &execution.repo_remote_url,
+        PR_URL,
+    )
+    .await;
+
+    assert!(
+        admission_deferred_markers(&db, &chore_id).is_empty(),
+        "a cycle-bound skip must not persist a review obligation just because a deferred-scope question is open"
+    );
+}
+
+#[tokio::test]
+async fn open_deferred_scope_question_files_a_marker_when_a_review_would_otherwise_enqueue() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    // Stamp the hold first. Setting status to `active` after the question is
+    // open would fire `operator_questions_task_override` and withdraw it.
+    stamp_pending_review_hold(&db, &chore_id, PR_URL);
+    open_major_deferred_question(&db, &execution_id, &chore_id);
+    assert!(
+        db.has_open_major_deferred_scope_question(&chore_id).unwrap(),
+        "fixture precondition: the major deferred-scope question must stay open"
+    );
+
+    let publisher = std::sync::Arc::new(RecordingPublisher::default());
+    let verifier = StubBranchVerifier::ok("boss/test");
+    let flags_dir = tempdir().unwrap();
+    let flags = empty_flags(flags_dir.path());
+    let execution = db.get_execution(&execution_id).unwrap();
+
+    maybe_enqueue_declared_delivery_reviewer(
+        &db,
+        publisher.as_ref(),
+        verifier.as_ref(),
+        &PanicsIfCalledEnqueuer,
+        &flags,
+        5,
+        0,
+        1,
+        &execution,
+        &chore_id,
+        &execution.repo_remote_url,
+        PR_URL,
+    )
+    .await;
+
+    let markers = admission_deferred_markers(&db, &chore_id);
+    assert_eq!(
+        markers.len(),
+        1,
+        "an otherwise-eligible review must persist the obligation"
+    );
+    assert_eq!(
+        markers[0].title,
+        "Review held until you answer the deferred-scope question"
+    );
+}
+
 /// Regression test for the recheck-vs-Stop declaration-gate asymmetry: with
 /// both `worker_proposals` and `run_done_proposals_seam` on, a primary
 /// (non-revision) execution with an armed staged PR URL but NO `run_done`

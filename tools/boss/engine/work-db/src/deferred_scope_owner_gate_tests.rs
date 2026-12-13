@@ -241,6 +241,67 @@ fn shipped_only_slash_count_with_only_is_tagged_as_shipped() {
 }
 
 #[test]
+fn shipped_verb_after_the_ratio_inverts_to_the_remainder() {
+    let detected = detect_major_deferral("5 of 102 shipped", "batch size").unwrap();
+    assert_eq!(
+        detected.counts,
+        Some(DeferredCounts {
+            deferred: 97,
+            target: 102,
+        })
+    );
+    assert!(
+        detect_major_deferral("97 of 102 shipped", "batch size").is_none(),
+        "97 of 102 shipped leaves 5 deferred, which is minor"
+    );
+    let slash = detect_major_deferral("5/102 shipped", "batch size").unwrap();
+    assert_eq!(
+        slash.counts,
+        Some(DeferredCounts {
+            deferred: 97,
+            target: 102,
+        })
+    );
+}
+
+#[test]
+fn shipped_the_first_n_of_m_inverts_to_the_remainder() {
+    let detected = detect_major_deferral("shipped the first 5 of 102", "batch size").unwrap();
+    assert_eq!(
+        detected.counts,
+        Some(DeferredCounts {
+            deferred: 97,
+            target: 102,
+        })
+    );
+}
+
+#[test]
+fn remainder_lookaround_stops_at_clause_punctuation() {
+    let detected = detect_major_deferral(
+        "5 of 102 skills published; the remaining slots are unfilled",
+        "batch size",
+    )
+    .unwrap();
+    assert_eq!(
+        detected.counts,
+        Some(DeferredCounts {
+            deferred: 97,
+            target: 102,
+        }),
+        "a later clause's remainder wording must not retag a shipped ratio"
+    );
+}
+
+#[test]
+fn conflicting_shipped_and_remainder_in_one_clause_is_unparseable() {
+    assert!(
+        detect_major_deferral("5 of 102 remaining shipped", "batch size").is_none(),
+        "both directions in the same clause must not guess"
+    );
+}
+
+#[test]
 fn built_owner_question_is_plain_language_with_exact_choices_and_no_internal_ids() {
     let short_id = format!("{}{}", 'T', 420);
     let summary = format!("97 of 102 comparison slots remain unfilled on task_abc exec_123 {short_id}");
@@ -694,10 +755,7 @@ fn non_owner_cannot_answer_major_deferred_scope_decision() {
     );
 }
 
-#[test]
-fn other_open_question_rejects_major_deferral_instead_of_auto_filing() {
-    let db = WorkDb::open_in_memory().unwrap();
-    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+fn insert_unrelated_open_question(db: &WorkDb, chore_id: &str, exec_id: &str) {
     db.connect()
         .unwrap()
         .execute(
@@ -711,6 +769,20 @@ fn other_open_question_rejects_major_deferral_instead_of_auto_filing() {
             ],
         )
         .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = 'Continue with the current plan?' WHERE id = ?1",
+            [chore_id],
+        )
+        .unwrap();
+}
+
+#[test]
+fn other_open_question_records_major_deferral_instead_of_auto_filing() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+    insert_unrelated_open_question(&db, &chore_id, &exec_id);
 
     let outcome = submit_deferral(
         &db,
@@ -722,14 +794,19 @@ fn other_open_question_rejects_major_deferral_instead_of_auto_filing() {
         ProposalApplyFlags::default(),
     );
 
-    assert_eq!(outcome.proposal.state, ProposalState::Rejected);
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    assert_eq!(
+        outcome.proposal.applied_ref.as_deref(),
+        Some(crate::deferred_scope_owner_gate::pending_major_deferral_ref(&chore_id).as_str())
+    );
     assert!(
         outcome
             .proposal
             .decision_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("already has an open owner question")),
-        "rejection must be actionable, got {:?}",
+            .is_some_and(|reason| reason.contains("already has an open owner question")
+                && reason.contains("will be raised when that question is answered")),
+        "queued declaration must tell the worker to finish, got {:?}",
         outcome.proposal.decision_reason
     );
     assert!(
@@ -740,6 +817,94 @@ fn other_open_question_rejects_major_deferral_instead_of_auto_filing() {
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].question.id, "oq_other");
     assert_eq!(questions[0].status, OperatorQuestionStatus::Open);
+}
+
+#[test]
+fn resubmitting_the_same_payload_after_the_other_question_is_answered_raises_the_gate() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+    insert_unrelated_open_question(&db, &chore_id, &exec_id);
+
+    let first = submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "blocked-by-other-question",
+        ProposalApplyFlags::default(),
+    );
+    assert_eq!(first.proposal.state, ProposalState::Applied);
+    assert!(
+        first
+            .proposal
+            .applied_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(crate::deferred_scope_owner_gate::PENDING_MAJOR_DEFERRAL_REF_PREFIX))
+    );
+
+    db.answer_operator_question_with(&chore_id, OperatorAnswer::YesNo { value: true }, &StubOpenPrChecker)
+        .unwrap();
+
+    let raised: Vec<_> = db
+        .list_operator_questions(&chore_id)
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.status == OperatorQuestionStatus::Open)
+        .collect();
+    assert_eq!(
+        raised.len(),
+        1,
+        "answering the other question must raise the recorded major deferral"
+    );
+    assert_ne!(raised[0].question.id, "oq_other");
+    assert!(
+        raised[0].question.text.contains("102") && raised[0].question.text.contains("97"),
+        "raised question must describe the deferred counts: {}",
+        raised[0].question.text
+    );
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+
+    let replay = submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "blocked-by-other-question",
+        ProposalApplyFlags::default(),
+    );
+    assert!(replay.already_submitted);
+    assert_eq!(replay.proposal.state, ProposalState::Applied);
+    assert_eq!(
+        replay.proposal.applied_ref.as_deref(),
+        Some(raised[0].question.id.as_str()),
+        "the stored proposal must now point at the raised owner question, not a stale refusal"
+    );
+
+    let second = submit_deferral(
+        &db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "blocked-by-other-question-retry",
+        ProposalApplyFlags::default(),
+    );
+    assert!(!second.already_submitted);
+    assert_eq!(second.proposal.state, ProposalState::Applied);
+    assert_eq!(
+        second.proposal.applied_ref.as_deref(),
+        Some(raised[0].question.id.as_str())
+    );
+    assert_eq!(
+        db.list_operator_questions(&chore_id)
+            .unwrap()
+            .into_iter()
+            .filter(|q| q.status == OperatorQuestionStatus::Open)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -882,6 +1047,34 @@ fn shipping_after_delivery_admits_pre_merge_review() {
         db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty(),
         "an open major deferred-scope question must hold review admission"
     );
+    let held = db
+        .list_open_attention_items_of_kind(crate::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.work_item_id.as_deref() == Some(chore_id.as_str()))
+        .expect("open-question hold must file the admission marker");
+    assert_eq!(
+        held.title,
+        crate::review::review_batches::REVIEW_HELD_FOR_DEFERRED_SCOPE_QUESTION_TITLE
+    );
+    assert!(
+        held.body_markdown.contains("deferred-scope question"),
+        "open-question hold must not claim the review pool is full; got {}",
+        held.body_markdown
+    );
+    {
+        let conn = db.connect().unwrap();
+        let holds = crate::unscheduled_wait::review_attention_holds_among(
+            &conn,
+            &[&chore_id],
+            &crate::chain_helpers::chain_roots(&conn, &[&chore_id]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !holds.capacity.contains(&chore_id),
+            "an open deferred-scope question must not classify as a review-pool capacity hold"
+        );
+    }
 
     db.answer_operator_question_with(
         &chore_id,
@@ -903,10 +1096,13 @@ fn shipping_after_delivery_admits_pre_merge_review() {
     let markers = db
         .list_open_attention_items_of_kind(crate::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
         .unwrap();
-    assert!(
-        markers
-            .iter()
-            .any(|item| item.work_item_id.as_deref() == Some(chore_id.as_str())),
-        "shipping must persist the review-admission-deferred marker; got {markers:?}"
+    let shipped = markers
+        .iter()
+        .find(|item| item.work_item_id.as_deref() == Some(chore_id.as_str()))
+        .expect("shipping must persist the review-admission-deferred marker");
+    assert_eq!(
+        shipped.title,
+        crate::review::review_batches::REVIEW_POOL_SLOT_ATTENTION_TITLE,
+        "after the owner answers, the marker must not keep claiming the question is open"
     );
 }

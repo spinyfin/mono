@@ -813,6 +813,12 @@ pub(crate) fn pre_merge_dispatch_hold_on(
 /// Shared capacity marker used by the attention filer and board classifier.
 pub(crate) const REVIEW_POOL_SLOT_ATTENTION_TITLE: &str = "Automated reviewer: waiting for a review-pool slot";
 
+/// Marker used while pre-merge review waits on an unanswered deferred-scope
+/// owner question. Distinct from [`REVIEW_POOL_SLOT_ATTENTION_TITLE`] so the
+/// board does not classify this as a review-pool capacity hold.
+pub(crate) const REVIEW_HELD_FOR_DEFERRED_SCOPE_QUESTION_TITLE: &str =
+    "Review held until you answer the deferred-scope question";
+
 /// Title and body of the review-admission-deferred attention item. The one
 /// copy of this text: every filer goes through
 /// [`file_admission_deferred_attention_in_tx`] or
@@ -823,24 +829,35 @@ fn admission_deferred_attention_text(
     pr_url: &str,
 ) -> Result<(&'static str, String)> {
     let root = crate::chain_helpers::chain_root(conn, work_item_id)?;
-    let (title, remediation) = match pre_merge_dispatch_hold_on(conn, &root, Some(work_item_id))? {
-        Some("focus_mode") => {
-            let command = crate::dispatch::parent_review_command(conn, &root, Some(pr_url))?;
-            (
-                "Automated reviewer: held by focus mode",
-                format!(
-                    "dispatch focus mode excludes this PR. A free review-pool slot alone will not start it. To explicitly start this review through focus mode, run `{command}`. Other dispatch constraints still apply"
-                ),
-            )
+    let (title, remediation) = if crate::deferred_scope_owner_gate::has_open_question_for_item_or_root(
+        conn,
+        work_item_id,
+    )? {
+        (
+            REVIEW_HELD_FOR_DEFERRED_SCOPE_QUESTION_TITLE,
+            "the owner still has an unanswered deferred-scope question on this item. Automatic review waits until that question is answered".to_owned(),
+        )
+    } else {
+        match pre_merge_dispatch_hold_on(conn, &root, Some(work_item_id))? {
+            Some("focus_mode") => {
+                let command = crate::dispatch::parent_review_command(conn, &root, Some(pr_url))?;
+                (
+                    "Automated reviewer: held by focus mode",
+                    format!(
+                        "dispatch focus mode excludes this PR. A free review-pool slot alone will not start it. To explicitly start this review through focus mode, run `{command}`. Other dispatch constraints still apply"
+                    ),
+                )
+            }
+            Some(_) => (
+                "Automated reviewer: dispatch paused",
+                "an all-spawns dispatch pause is holding this PR. Resume dispatch to allow automatic review".to_owned(),
+            ),
+            None => (
+                REVIEW_POOL_SLOT_ATTENTION_TITLE,
+                "the review-pool reservation capacity is full. Automatic review waits for a free reservation"
+                    .to_owned(),
+            ),
         }
-        Some(_) => (
-            "Automated reviewer: dispatch paused",
-            "an all-spawns dispatch pause is holding this PR. Resume dispatch to allow automatic review".to_owned(),
-        ),
-        None => (
-            REVIEW_POOL_SLOT_ATTENTION_TITLE,
-            "the review-pool reservation capacity is full. Automatic review waits for a free reservation".to_owned(),
-        ),
     };
     Ok((
         title,

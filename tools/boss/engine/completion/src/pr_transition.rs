@@ -759,21 +759,6 @@ impl WorkerCompletionHandler {
                     false
                 }
                 producing
-                    if self
-                        .work_db
-                        .has_open_major_deferred_scope_question(&producing.work_item_id)
-                        .unwrap_or(false) =>
-                {
-                    tracing::info!(
-                        execution_id,
-                        work_item_id = %producing.work_item_id,
-                        trigger = source,
-                        "major deferred-scope question is open: persisting review obligation until the owner answers",
-                    );
-                    file_admission_deferred_attention(&self.work_db, &producing.work_item_id, &pr_url);
-                    false
-                }
-                producing
                     if should_enqueue_reviewer_for_primary(&producing.kind)
                         || (producing.kind == ExecutionKind::RevisionImplementation
                             && self.enable_revision_triggered_reviews) =>
@@ -930,6 +915,19 @@ impl WorkerCompletionHandler {
                                 status: None,
                                 resolved_at: None,
                             });
+                            false
+                        } else if self
+                            .work_db
+                            .has_open_major_deferred_scope_question(&producing.work_item_id)
+                            .unwrap_or(false)
+                        {
+                            tracing::info!(
+                                execution_id,
+                                work_item_id = %producing.work_item_id,
+                                trigger,
+                                "major deferred-scope question is open: persisting review obligation until the owner answers",
+                            );
+                            file_admission_deferred_attention(&self.work_db, &producing.work_item_id, &pr_url);
                             false
                         } else {
                             // Dedup-and-insert atomically, closing the race where
@@ -2193,6 +2191,111 @@ mod observation_seam_tests {
     async fn parked_row_completion_schedules_no_review_batch() {
         check_parked_completion(false).await;
         check_parked_completion(true).await;
+    }
+
+    fn open_major_deferred_question(db: &WorkDb, execution_id: &str, work_item_id: &str) {
+        let payload = serde_json::json!({
+            "summary": "97 of 102 comparison slots remain unfilled",
+            "reason": "batch limit",
+        })
+        .to_string();
+        db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &payload,
+            idempotency_key: "major-deferred-pr-transition",
+        })
+        .unwrap()
+        .expect("major deferral must apply");
+    }
+
+    fn admission_deferred_markers(db: &WorkDb, work_item_id: &str) -> Vec<boss_protocol::WorkAttentionItem> {
+        db.list_attention_items_for_work_item(work_item_id)
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.kind == crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn eligible_completion_with_open_deferred_scope_question_files_marker_without_enqueueing() {
+        let (dir, db) = open_db_arc();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id.clone(), "open question completion");
+        let execution = create_ready_chore_execution(&db, chore.id.clone());
+        let (execution, run) = db
+            .start_execution_run(
+                &execution.id,
+                "worker",
+                "mono",
+                "lease",
+                "workspace",
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+        finish_run_worker_pane_alive(&db, &execution.id, &run.id, None);
+        open_major_deferred_question(&db, &execution.id, &chore.id);
+        let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+            dir.path().join("feature-flags.toml"),
+        ));
+        flags.load().unwrap();
+        let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
+        let handler = super::super::tests::integration_handler(db.clone(), PR)
+            .with_feature_flags(flags)
+            .with_review_batch_enqueuer(enqueuer.clone());
+        let outcome = handler
+            .finalize_pr_transition(&execution.id, PR.into(), WorkerPrCompletionTarget::InReview, "stop")
+            .await;
+        assert_eq!(outcome, StopOutcome::PrDetected { pr_url: PR.into() });
+        assert_eq!(
+            enqueuer.calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "an open deferred-scope question must not enqueue a reviewer"
+        );
+        let markers = admission_deferred_markers(&db, &chore.id);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            markers[0].title,
+            "Review held until you answer the deferred-scope question"
+        );
+    }
+
+    #[tokio::test]
+    async fn ineligible_revision_with_open_deferred_scope_question_does_not_file_a_marker() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (_dir, db, _product_id, revision_id, execution_id) =
+            crate::tests::revision_fixture(workspace.path(), PR, "head-before");
+        open_major_deferred_question(&db, &execution_id, &revision_id);
+        let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+            workspace.path().join("feature-flags.toml"),
+        ));
+        flags.load().unwrap();
+        let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
+        let handler = super::super::tests::integration_handler(db.clone(), PR)
+            .with_feature_flags(flags)
+            .with_review_batch_enqueuer(enqueuer.clone());
+        let outcome = handler
+            .finalize_pr_transition(&execution_id, PR.into(), WorkerPrCompletionTarget::InReview, "stop")
+            .await;
+        assert_eq!(outcome, StopOutcome::PrDetected { pr_url: PR.into() });
+        assert_eq!(
+            enqueuer.calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "revision-triggered reviews are off, so this run is ineligible"
+        );
+        assert!(
+            admission_deferred_markers(&db, &revision_id).is_empty(),
+            "an ineligible revision must not persist a review obligation"
+        );
+        let parent_id = match db.get_work_item(&revision_id).unwrap() {
+            WorkItem::Task(task) | WorkItem::Chore(task) => task.parent_task_id.expect("revision has a parent"),
+            other => panic!("expected revision task, got {other:?}"),
+        };
+        assert!(
+            admission_deferred_markers(&db, &parent_id).is_empty(),
+            "an ineligible revision must not persist a review obligation on the origin"
+        );
     }
 
     #[tokio::test]

@@ -1328,17 +1328,6 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         release_pending_review_hold_unconditional(work_db, work_item_id);
         return;
     }
-    if work_db
-        .has_open_major_deferred_scope_question(work_item_id)
-        .unwrap_or(false)
-    {
-        tracing::info!(
-            work_item_id,
-            "run_done post-effects: major deferred-scope question is open; persisting review obligation until the owner answers",
-        );
-        file_admission_deferred_attention(work_db, work_item_id, pr_url);
-        return;
-    }
     let cycle_root_id = work_db.review_cycle_root_id(work_item_id);
     let (review_cycle, last_reviewed_sha) = match work_db.get_task_review_cycle_state(&cycle_root_id) {
         Ok(state) => state,
@@ -1472,6 +1461,18 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         } else {
             release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
         }
+        return;
+    }
+
+    if work_db
+        .has_open_major_deferred_scope_question(work_item_id)
+        .unwrap_or(false)
+    {
+        tracing::info!(
+            work_item_id,
+            "run_done post-effects: major deferred-scope question is open; persisting review obligation until the owner answers",
+        );
+        file_admission_deferred_attention(work_db, work_item_id, pr_url);
         return;
     }
 

@@ -231,8 +231,13 @@ pub fn parse_deferred_counts(text: &str) -> Option<DeferredCounts> {
 
 fn collect_count_candidates(text: &str) -> Vec<CountCandidate> {
     let mut candidates = Vec::new();
-    collect_of_counts(text, &mut candidates);
-    collect_slash_counts(text, &mut candidates);
+    // Remainder and shipped lookaround must not cross clause punctuation, or a
+    // later clause can retag an earlier ratio (for example "5 of 102 skills
+    // published; the remaining slots are unfilled").
+    for clause in text.split(['.', ';', ',', '\n', '!', '?']) {
+        collect_of_counts(clause, &mut candidates);
+        collect_slash_counts(clause, &mut candidates);
+    }
     candidates
 }
 
@@ -369,18 +374,23 @@ fn collect_of_counts(text: &str, out: &mut Vec<CountCandidate>) {
         if target == 0 || deferred > target {
             continue;
         }
-        let shipped_before = (i > 0 && is_shipped_prefix(&words[i - 1]))
-            || (i > 1 && words[i - 1] == "only" && is_shipped_prefix(&words[i - 2]));
-        let remainder_after = words
-            .get(cursor + 1..words.len().min(cursor + 6))
-            .into_iter()
-            .flatten()
+        let after = &words[cursor + 1..];
+        let shipped_before = words[..i].iter().any(|word| is_shipped_prefix(word));
+        let shipped_after = after.iter().any(|word| is_shipped_prefix(word));
+        let remainder_after = after
+            .iter()
             .take_while(|word| parse_count_token(word).is_none())
             .any(|word| is_remainder_word(word));
+        let is_remainder = has_remainder_qualifier || remainder_after;
+        let is_shipped = shipped_before || shipped_after;
+        if is_remainder && is_shipped {
+            // Both directions in the same clause: do not guess.
+            continue;
+        }
         out.push(CountCandidate {
             counts: DeferredCounts { deferred, target },
-            is_remainder: has_remainder_qualifier || remainder_after,
-            is_shipped: shipped_before,
+            is_remainder,
+            is_shipped,
         });
     }
 }
@@ -427,29 +437,30 @@ fn collect_slash_counts(text: &str, out: &mut Vec<CountCandidate>) {
             {
                 let before_words: Vec<String> = text[..left_start]
                     .split_whitespace()
-                    .rev()
-                    .take(2)
                     .map(|w| trim_word(w).to_ascii_lowercase())
                     .filter(|w| !w.is_empty())
                     .collect();
                 let after_words: Vec<String> = text[right_end..]
                     .split_whitespace()
-                    .take(5)
                     .map(|w| trim_word(w).to_ascii_lowercase())
+                    .filter(|w| !w.is_empty())
                     .collect();
-                let nearest = before_words.first().cloned().unwrap_or_default();
-                let shipped_before = is_shipped_prefix(&nearest)
-                    || (nearest == "only" && before_words.get(1).is_some_and(|word| is_shipped_prefix(word)));
+                let nearest = before_words.last().cloned().unwrap_or_default();
+                let shipped_before = before_words.iter().any(|word| is_shipped_prefix(word));
+                let shipped_after = after_words.iter().any(|word| is_shipped_prefix(word));
                 let remainder_context = is_remainder_word(&nearest)
                     || after_words
                         .iter()
                         .take_while(|word| parse_count_token(word).is_none() && !word.contains('/'))
                         .any(|word| is_remainder_word(word));
-                out.push(CountCandidate {
-                    counts: DeferredCounts { deferred, target },
-                    is_remainder: remainder_context,
-                    is_shipped: shipped_before,
-                });
+                let is_shipped = shipped_before || shipped_after;
+                if !(remainder_context && is_shipped) {
+                    out.push(CountCandidate {
+                        counts: DeferredCounts { deferred, target },
+                        is_remainder: remainder_context,
+                        is_shipped,
+                    });
+                }
             }
         }
         i += 1;
@@ -741,10 +752,16 @@ pub(crate) enum MajorDeferralRoute {
     Gated { question_id: String },
     /// Originating item is deleted or terminal; caller may auto-file a follow-up.
     OriginUnavailable,
-    /// An unrelated open worker question holds the origin's slot. Do not
-    /// auto-file a follow-up; the proposal is rejected so the declaration
-    /// stays pending until that question is answered.
-    OtherQuestionOpen,
+    /// An unrelated open worker question holds the origin's slot. The
+    /// declaration is recorded and raised when that question is answered.
+    Queued { origin_task_id: String },
+}
+
+/// `applied_ref` prefix for a major deferral waiting on another owner question.
+pub(crate) const PENDING_MAJOR_DEFERRAL_REF_PREFIX: &str = "pending-major-deferral:";
+
+pub(crate) fn pending_major_deferral_ref(origin_task_id: &str) -> String {
+    format!("{PENDING_MAJOR_DEFERRAL_REF_PREFIX}{origin_task_id}")
 }
 
 /// Route a major deferred-scope declaration to the repo owner as a question on
@@ -792,7 +809,9 @@ pub(crate) fn route_major_deferral_to_owner_in_tx(
         |row| row.get(0),
     )?;
     if other_open_worker_question {
-        return Ok(MajorDeferralRoute::OtherQuestionOpen);
+        return Ok(MajorDeferralRoute::Queued {
+            origin_task_id: origin_task.id,
+        });
     }
 
     let question = build_owner_question(input.summary, input.reason, input.detection);
@@ -1031,20 +1050,109 @@ pub(crate) fn has_open_question_for_item(conn: &Connection, work_item_id: &str) 
     )?)
 }
 
+/// True when `work_item_id` or its chain root currently has an open major
+/// deferred-scope owner question.
+pub(crate) fn has_open_question_for_item_or_root(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    if has_open_question_for_item(conn, work_item_id)? {
+        return Ok(true);
+    }
+    let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
+    if root_id != work_item_id {
+        return has_open_question_for_item(conn, &root_id);
+    }
+    Ok(false)
+}
+
+/// Raise major deferrals that were recorded while another owner question was
+/// open on `origin_task_id`.
+pub(crate) fn raise_pending_major_deferrals_in_tx(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    origin_task_id: &str,
+) -> Result<()> {
+    let applied_ref = pending_major_deferral_ref(origin_task_id);
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, execution_id, payload_json
+             FROM worker_proposals
+             WHERE kind = 'deferred_scope' AND state = 'applied' AND applied_ref = ?1
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let mapped = stmt.query_map([&applied_ref], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut preserved_attentions = Vec::new();
+    for (proposal_id, execution_id, payload_json) in rows {
+        let payload: boss_protocol::DeferredScopeProposalPayload = match serde_json::from_str(&payload_json) {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::warn!(
+                    proposal_id,
+                    origin_task_id,
+                    ?err,
+                    "pending major deferred-scope payload did not deserialize; leaving recorded"
+                );
+                continue;
+            }
+        };
+        let Some(detection) = detect_major_deferral(&payload.summary, &payload.reason) else {
+            continue;
+        };
+        let marker_line = match payload.finding.as_deref() {
+            Some(finding) => crate::deferred_scope::finding_marker_line(&payload.summary, &payload.reason, finding),
+            None => crate::deferred_scope::marker_line(&payload.summary, &payload.reason),
+        };
+        match route_major_deferral_to_owner_in_tx(
+            tx,
+            pending,
+            &mut preserved_attentions,
+            &RouteMajorDeferral {
+                execution_id: &execution_id,
+                proposal_id: &proposal_id,
+                marker_line: &marker_line,
+                summary: &payload.summary,
+                reason: &payload.reason,
+                detection: &detection,
+            },
+        )? {
+            MajorDeferralRoute::Gated { question_id } => {
+                tx.execute(
+                    "UPDATE worker_proposals SET applied_ref = ?2 WHERE id = ?1",
+                    params![proposal_id, question_id],
+                )?;
+            }
+            MajorDeferralRoute::Queued { .. } => {}
+            MajorDeferralRoute::OriginUnavailable => {
+                let followup = crate::deferred_scope::create_followup_in_tx(
+                    tx,
+                    Some(pending),
+                    &execution_id,
+                    &proposal_id,
+                    &marker_line,
+                )?;
+                tx.execute(
+                    "UPDATE worker_proposals SET applied_ref = ?2 WHERE id = ?1",
+                    params![proposal_id, followup.id],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// True when `work_item_id` (or its chain root) currently has an open
     /// major deferred-scope owner question awaiting a decision.
     pub fn has_open_major_deferred_scope_question(&self, work_item_id: &str) -> Result<bool> {
         let conn = self.connect()?;
-        if has_open_question_for_item(&conn, work_item_id)? {
-            return Ok(true);
-        }
-        let root_id = crate::chain_helpers::chain_root(&conn, work_item_id)?;
-        if root_id != work_item_id {
-            return has_open_question_for_item(&conn, &root_id);
-        }
-        Ok(false)
+        has_open_question_for_item_or_root(&conn, work_item_id)
     }
 }
 
