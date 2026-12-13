@@ -22,6 +22,7 @@ members = [
   "tools/boss/credential-store",
   "tools/boss/gh_telemetry",
   "tools/boss/github",
+  "tools/boss/github-graphql-schema",
   "tools/boss/pr-reference",
   "tools/boss/github_tracker",
   "tools/boss/http_retry",
@@ -174,6 +175,9 @@ edition = "2024"
 # against this release.
 agent-client-protocol = "=5.5.1"
 anyhow = "1.0.97"
+# Validates the GitHub GraphQL queries Boss sends against the vendored
+# GitHub schema (tools/boss/github-graphql-schema). Test-only.
+apollo-compiler = "1"
 async-trait = "0.1.92"
 base64 = "0.22"
 bon = "3.9.1"

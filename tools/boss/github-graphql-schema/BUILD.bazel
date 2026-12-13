@@ -1,0 +1,33 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Test-only: the schema is embedded for query validation in unit tests.
+rust_library(
+    name = "github-graphql-schema",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    compile_data = ["schema/github.graphql"],
+    crate_name = "boss_github_graphql_schema",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss:__subpackages__"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "github_graphql_schema_test",
+    size = "small",
+    crate = ":github-graphql-schema",
+    edition = "2024",
+)
+
+# Regenerates schema/github.graphql from GitHub's published schema; see the
+# crate documentation in src/lib.rs.
+rust_binary(
+    name = "compact_schema",
+    srcs = ["src/bin/compact_schema.rs"],
+    edition = "2024",
+    deps = all_crate_deps(normal = True),
+)

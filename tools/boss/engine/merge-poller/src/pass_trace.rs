@@ -270,6 +270,7 @@ impl PassTimings {
         PASS_ITEMS.set(registry, i64::try_from(self.items_done()).unwrap_or(i64::MAX));
         PASS_ITEMS_UNFINISHED.set(registry, i64::try_from(self.items_unfinished()).unwrap_or(i64::MAX));
         PASSES.inc(registry);
+        crate::query_rejection::publish_rejections(registry);
         for phase in PassPhase::ALL {
             let elapsed: Duration = self
                 .all()

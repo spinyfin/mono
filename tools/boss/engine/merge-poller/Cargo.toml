@@ -46,6 +46,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 boss-engine-recovery = { path = "../recovery" }
+boss-github-graphql-schema = { path = "../../github-graphql-schema" }
 boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
 boss-work-db = { path = "../work-db", features = ["test-support"] }
 rusqlite = { workspace = true }

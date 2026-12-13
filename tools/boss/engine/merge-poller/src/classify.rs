@@ -265,9 +265,10 @@ fn leaf_timestamp(leaf: &serde_json::Value) -> &str {
 /// required check here, on the PR's own head, and spawn a
 /// duplicate/misleading `pr_branch_ci` remediation from a check that isn't a
 /// real CI run (see the buildkite-log-access investigation's coordination
-/// note). `isRequired` is not requested by `PR_PROBE_FIELDS` and defaults to
-/// `true` above, so this name check — not branch protection — is the only
-/// thing keeping that duplicate from being spawned.
+/// note). Branch protection decides `isRequired`, and a repository may well
+/// mark Trunk's check required (or a leaf may arrive without the field, which
+/// reads as required above), so this name check — not branch protection — is
+/// what keeps that duplicate from being spawned.
 ///
 /// The exclusion is scoped to *this* function's verdict, not to the leaf
 /// itself: [`trunk_queue_check_failure`] reads the same leaf and hands it to
