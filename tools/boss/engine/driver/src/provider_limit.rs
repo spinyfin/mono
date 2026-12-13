@@ -169,10 +169,15 @@ pub fn classify_hard_driver_refusal(driver_slug: &str, text: &str, now_epoch_s: 
             reset_epoch_s: signal.reset_epoch_s,
         });
     }
+    if let Some(auth_failure) = crate::classify_driver_auth_failure(driver_slug, trimmed) {
+        return Some(HardDriverRefusal {
+            reason: auth_failure.reason,
+            reset_epoch_s: None,
+        });
+    }
     let lower = trimmed.to_ascii_lowercase();
     let is_credit = contains_any(&lower, CREDIT_REFUSAL_MARKERS) || has_status_token(&lower, "402");
-    let is_auth = contains_any(&lower, AUTH_REFUSAL_MARKERS) || has_status_token(&lower, "401");
-    if !is_credit && !is_auth {
+    if !is_credit {
         return None;
     }
     let line = trimmed
@@ -180,10 +185,7 @@ pub fn classify_hard_driver_refusal(driver_slug: &str, text: &str, now_epoch_s: 
         .map(str::trim)
         .find(|line| {
             let l = line.to_ascii_lowercase();
-            contains_any(&l, CREDIT_REFUSAL_MARKERS)
-                || contains_any(&l, AUTH_REFUSAL_MARKERS)
-                || has_status_token(&l, "401")
-                || has_status_token(&l, "402")
+            contains_any(&l, CREDIT_REFUSAL_MARKERS) || has_status_token(&l, "402")
         })
         .unwrap_or(trimmed);
     let reason = clip_to_bytes(&redact_text(line), 256);
@@ -610,6 +612,27 @@ mod tests {
         let quota = classify_hard_driver_refusal("claude", "You've hit your limit · resets in 3h", now)
             .expect("hard quota limit must classify as a hard refusal");
         assert_eq!(quota.reset_epoch_s, Some(now + 3 * 3600));
+    }
+
+    #[test]
+    fn codex_and_grok_auth_rejections_are_hard_refusals() {
+        for (driver, errors) in [
+            (
+                "codex",
+                &[
+                    "unexpected status 401",
+                    "401 Unauthorized",
+                    "your refresh token was already used",
+                    "your refresh token has already been used",
+                ][..],
+            ),
+            ("grok", &["Error code: 401", "HTTP 401", "authentication failed"][..]),
+        ] {
+            for error in errors {
+                let refusal = classify_hard_driver_refusal(driver, error, 1000).expect(error);
+                assert_eq!(refusal.reset_epoch_s, None);
+            }
+        }
     }
 
     #[test]

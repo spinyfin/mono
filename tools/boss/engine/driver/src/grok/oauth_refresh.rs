@@ -121,7 +121,11 @@ pub fn refresh_shared_oauth_credential_blocking(
     refresh_with_program(Path::new("grok"), auth_path, budget)
 }
 
-fn refresh_with_program(program: &Path, auth_path: &Path, budget: Duration) -> anyhow::Result<GrokOauthLiveness> {
+pub(crate) fn refresh_with_program(
+    program: &Path,
+    auth_path: &Path,
+    budget: Duration,
+) -> anyhow::Result<GrokOauthLiveness> {
     let started = Instant::now();
     wait_for_grok_auth_refresh_with_timeout(auth_path, budget)
         .with_context(|| format!("{FAILURE_PREFIX}: waiting for a live Grok refresh to release its lock"))?;

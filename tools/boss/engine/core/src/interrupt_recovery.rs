@@ -211,6 +211,9 @@ mod tests {
         fn capabilities(&self) -> CapabilitySet {
             CapabilitySet::new([Capability::ControlVerbs])
         }
+        fn sign_in_instructions(&self) -> crate::driver::DriverSignInInstructions {
+            unimplemented!("not exercised by these tests")
+        }
         fn spawn_invocation(&self, _request: crate::driver::SpawnRequest<'_>) -> crate::driver::SpawnPlan {
             unimplemented!("not exercised by these tests")
         }

@@ -2196,6 +2196,24 @@ pub trait AgentDriver: Send + Sync {
         false
     }
 
+    // ── Authentication ──────────────────────────────────────────────────────
+
+    /// Actionable sign-in instructions supplied next to this driver's own code.
+    fn sign_in_instructions(&self) -> DriverSignInInstructions;
+
+    /// Classify raw error/log text from this driver as a typed auth failure.
+    fn classify_auth_failure(&self, _raw_output: &str) -> Option<DriverAuthFailure> {
+        None
+    }
+
+    /// Run this driver's real, non-interactive credential check.
+    async fn check_authentication(&self) -> DriverAuthCheckOutcome {
+        DriverAuthCheckOutcome::Inconclusive(format!(
+            "{} does not implement an active authentication check",
+            self.descriptor().name
+        ))
+    }
+
     // ── Spawn capability ────────────────────────────────────────────────────
 
     /// Build the [`SpawnPlan`] — environment adjustments plus the command
@@ -2917,43 +2935,15 @@ pub trait AgentDriver: Send + Sync {
     fn structured_output_fallback(&self, kind: StructuredOutputKind, text: &str) -> Vec<FallbackCandidate>;
 }
 
-/// Shared head of every driver's agent-rules preamble template. `{checkleft}`
-/// is a placeholder each driver's `agent_rules_preamble` fills in from
-/// [`checkleft_preamble_sentence`].
-macro_rules! agent_rules_preamble {
-    ($observation:literal, $extra:literal) => {
-        concat!(
-            "You are running inside a managed worker session. The engine\n\
-     spawned you in a leased cube workspace and observes this session\n\
-     ",
-            $observation,
-            "\n\
-     {checkleft}\n\
-     Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run`\n\
-     in a shell `timeout`.",
-            $extra
-        )
-    };
-}
-
-/// Environment variable set on treated `ci_as_checkleft` worker runs to tell
-/// `cube`'s push path to skip its pre-push checkleft gate for that run only.
-/// Kept in lockstep with `SKIP_CHECKLEFT_GATE_ENV` in
-/// `tools/cube/src/app/checkleft_gate.rs`.
-pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKLEFT_GATE";
-
-/// Exact token value exported under [`CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV`]
-/// for treated `ci_as_checkleft` runs. Kept in lockstep with
-/// `SKIP_CHECKLEFT_GATE_VALUE` in `tools/cube/src/app/checkleft_gate.rs`.
-pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
-
-/// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
-pub const CHECKLEFT_PUSH_GUARD_SCRIPT: &str = include_str!("checkleft_push_guard.py");
-
+#[macro_use]
 mod checkleft_preamble;
-pub use checkleft_preamble::{checkleft_preamble_sentence, checkleft_preamble_sentence_for_options};
+pub use checkleft_preamble::{
+    CHECKLEFT_PUSH_GUARD_SCRIPT, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE,
+    checkleft_preamble_sentence, checkleft_preamble_sentence_for_options,
+};
 
 pub mod agy;
+pub mod auth;
 pub mod claude;
 pub mod codex;
 pub mod grok;
@@ -2963,6 +2953,10 @@ pub mod registry;
 
 // Also available in-module for trait signatures (pub use is an import + re-export).
 pub use agy::AgyDriver;
+pub use auth::{
+    DEFAULT_AUTH_CHECK_TIMEOUT, DriverAuthCheckOutcome, DriverAuthFailure, DriverSignInInstructions,
+    classify_driver_auth_failure, sanitize_auth_reason,
+};
 pub use boss_protocol::DriverRuntimeState;
 pub use bounded_command::abandon_in_flight_commands;
 pub use claude::ClaudeDriver;
