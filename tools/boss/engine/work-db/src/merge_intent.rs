@@ -920,6 +920,12 @@ pub(crate) fn trace_kept_through_fix_revision(conn: &Connection, revision: &Task
     Ok(())
 }
 
+/// Why a merge request is held locally instead of submitted to GitHub.
+enum MergeWait {
+    Checks,
+    BranchUpdate,
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Record that a person asked for this item's PR to be merged. A request
@@ -932,7 +938,7 @@ impl WorkDb {
         pr_url: &str,
         approved_head_sha: Option<&str>,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None, None, false)
+        self.record_merge_request(work_item_id, pr_url, approved_head_sha, None, None, None)
     }
 
     /// [`Self::record_merge_intent`] for a request that a Merge press on a
@@ -969,7 +975,14 @@ impl WorkDb {
     /// Hold a merge locally when GitHub cannot queue it. The waiting marker
     /// and approved head commit atomically, so restart cannot lose the request.
     pub fn record_waiting_merge_intent(&self, work_item_id: &str, pr_url: &str, head_sha: &str) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None, None, false)
+        self.record_merge_request(
+            work_item_id,
+            pr_url,
+            Some(head_sha),
+            Some(MergeWait::Checks),
+            None,
+            None,
+        )
     }
 
     /// Transfer the precise submission a disarm raced with to a local wait.
@@ -985,10 +998,9 @@ impl WorkDb {
             work_item_id,
             pr_url,
             Some(head_sha),
-            true,
+            Some(MergeWait::Checks),
             Some(github_intent_id),
             None,
-            false,
         )
     }
 
@@ -1004,10 +1016,9 @@ impl WorkDb {
             work_item_id,
             pr_url,
             Some(head_sha),
-            true,
+            Some(MergeWait::Checks),
             None,
             Some(confirmation),
-            false,
         )
     }
 
@@ -1024,10 +1035,9 @@ impl WorkDb {
             work_item_id,
             pr_url,
             Some(head_sha),
-            true,
+            Some(MergeWait::BranchUpdate),
             None,
             Some(confirmation),
-            true,
         )
     }
 
@@ -1036,14 +1046,13 @@ impl WorkDb {
         work_item_id: &str,
         pr_url: &str,
         approved_head_sha: Option<&str>,
-        waiting: bool,
+        waiting: Option<MergeWait>,
         rearmed_intent: Option<&str>,
         confirmation: Option<&str>,
-        waiting_for_branch_update: bool,
     ) -> Result<MergeIntent> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if waiting {
+        if waiting.is_some() {
             let current: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2
                  AND deleted_at IS NULL AND parked_at IS NULL
@@ -1075,7 +1084,7 @@ impl WorkDb {
         if let Some(request) = confirmation {
             crate::merge_conflict_merging::link_confirmed_request_to_intent(&tx, request, &id)?;
         }
-        if waiting {
+        if let Some(wait) = waiting {
             // A completed mechanical rebase may have handed this request back
             // while checks run. Its old progress text must not hide the wait.
             tx.execute(
@@ -1083,13 +1092,12 @@ impl WorkDb {
                  WHERE id = ?1 AND pr_url = ?2 AND merge_queue_state = 'resolving_conflicts'",
                 params![work_item_id, pr_url],
             )?;
-            let (reason, detail) = if waiting_for_branch_update {
-                (
+            let (reason, detail) = match wait {
+                MergeWait::BranchUpdate => (
                     "waiting_for_branch_update",
                     crate::merge_branch_updates::WAITING_FOR_BRANCH_UPDATE_DETAIL,
-                )
-            } else {
-                ("waiting_for_checks", "Will merge when checks pass")
+                ),
+                MergeWait::Checks => ("waiting_for_checks", "Will merge when checks pass"),
             };
             tx.execute(
                 "UPDATE merge_intents SET reason = ?2, detail = ?3 WHERE id = ?1",
