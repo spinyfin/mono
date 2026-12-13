@@ -1399,7 +1399,7 @@ impl WorkDb {
             format!("{CREATED_VIA_PR_REVIEW_PREFIX}{proposal_id}")
         };
         if let Some(existing) = existing_review_findings_work_item(ctx.tx, &created_via)? {
-            return Ok(OrdinaryFindingsMaterialization::Materialized(existing));
+            return Ok(OrdinaryFindingsMaterialization::Materialized { task_id: existing.id });
         }
         if phase == boss_protocol::ReviewBatchPhase::PostMerge {
             // Post-merge follow-up severity gating depends on the feature-flag
@@ -1483,7 +1483,7 @@ impl WorkDb {
                 closed_instructions,
             },
         ) {
-            Ok(task) => Ok(OrdinaryFindingsMaterialization::Materialized(task)),
+            Ok(task) => Ok(OrdinaryFindingsMaterialization::Materialized { task_id: task.id }),
             Err(error) => {
                 // Leave the verdict eligible for the periodic recovery sweep if
                 // the live PR-open check fails transiently while recording the
@@ -1727,7 +1727,7 @@ pub(crate) fn remaining_in_scope_findings_for_proposal(
 }
 
 enum OrdinaryFindingsMaterialization {
-    Materialized(Task),
+    Materialized { task_id: String },
     NoRemainingFindings,
     DeferredToRecovery { reason: String },
 }
@@ -1759,12 +1759,12 @@ fn reconcile_verdict_after_scope_answer_in_tx(
             )?;
             return Ok(());
         }
-        OrdinaryFindingsMaterialization::Materialized(task) => {
+        OrdinaryFindingsMaterialization::Materialized { task_id } => {
             tx.execute(
                 "UPDATE pr_review_verdicts
                  SET revision_task_id = ?2, revision_skip_reason = NULL
                  WHERE proposal_id = ?1 AND revision_task_id IS NULL",
-                params![proposal_id, task.id],
+                params![proposal_id, task_id],
             )?;
             return Ok(());
         }
