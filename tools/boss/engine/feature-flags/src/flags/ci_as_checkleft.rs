@@ -26,7 +26,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
         repositories with Buildkite CI and a root `CHECKS.yaml`/`CHECKS.toml`, treated Standard \
         workers skip the pre-push `checkleft run` gate (both cube's push gate and the PreToolUse \
         push hook, plus the pre-push checkleft rules/prompt instructions), push directly, wait on \
-        CI in the same session, and treat CI checkleft failures \
+        CI in the same session (`\"$BOSS_BIN\" pr checks --wait --timeout 2h`), and treat CI checkleft failures \
         like local lint output until green. Local builds/tests and running individual checks while \
         fixing a lint failure remain allowed. Control keeps today's gate and prompt byte for byte. \
         Which families are treated is decided by `ci_as_checkleft_ab_split`, and every launch \

@@ -1,11 +1,14 @@
 //! Materialisation and settings wiring of the `ranged_reads` experiment guard.
 //!
-//! The scripts live in the driver crate ([`boss_engine_driver::experiment_guards`])
-//! and this module owns how the engine lays them on disk (content-addressed
-//! and write-once, exactly like the other guards) and layers their hook
-//! entries onto a worker's settings file. Both only happen for a launch whose
+//! The script lives in the driver crate ([`boss_engine_driver::experiment_guards`])
+//! and this module owns how the engine lays it on disk (content-addressed
+//! and write-once, exactly like the other guards) and layers its hook
+//! entry onto a worker's settings file. That only happens for a launch whose
 //! [`LaunchOptions`] switched the guard on, so a control worker, a reviewer and
-//! an engine with the experiments off write nothing and wire nothing.
+//! an engine with the experiment off write nothing and wire nothing.
+//!
+//! The adopted CI polling guard is inline on every driver's Standard-worker
+//! command chain and is not materialised here.
 
 use std::io;
 use std::path::{Path, PathBuf};

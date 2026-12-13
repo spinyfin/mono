@@ -81,6 +81,17 @@ fn assert_worker_config_arms_hooks_on_pinned_codex(
             "{run_id}",
         );
     }
+    let armed_ci_watch = attestation.hooks.iter().any(|hook| {
+        Path::new(&hook.command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains("ci_watch_guard"))
+    });
+    assert_eq!(
+        armed_ci_watch,
+        kind == WorkerKind::Standard,
+        "{run_id}: Standard workers arm ci_watch_guard; Reviewer, ReviewGuide, Progression, Triage and AnswerAgent do not",
+    );
 }
 
 macro_rules! worker_config_arming_case {

@@ -509,7 +509,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 - **Outcome so far:** none.
 - **Decision:** none. Compare median time to ready (first poll that saw the PR ready for review) and tokens per merged family per arm, within one driver only.
 
-### `ci_watch_guard`
+### `ci_watch_guard` (experiment dropped 2026-12-15)
 
 - **Lane:** none; Claude-only.
 - **What it was:** the tool guard refused CI watch commands for Claude workers, except eligible workers whose default CI build workflow required waiting on CI. See [`token-experiments.md`](token-experiments.md#ci_watch_guard).
