@@ -26,7 +26,7 @@ enum BossMergeRecoveryCapture {
                                                             detail: detail, tone: "progress")
         }
         if retryState == "exhausted" {
-            let detail = "Merge paused: GitHub rate limit after six attempts. Merge again to retry."
+            let detail = "GitHub rate limit after six attempts. Merge again to retry."
             task.mergeIntent = WorkMergeIntent(status: "needs_review", reason: "github_retry_exhausted", detail: detail)
             task.mergePopoverStatus = WorkMergePopoverStatus(summary: "Merge: retry limit reached",
                                                             detail: detail, tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge")

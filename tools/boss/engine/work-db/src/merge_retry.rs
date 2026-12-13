@@ -3,9 +3,11 @@ use crate::WorkDb;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub(crate) const MIGRATION_ID: &str = "20261213_2200_merge_github_retries";
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE merge_github_retries (
+        "CREATE TABLE IF NOT EXISTS merge_github_retries (
         intent_id TEXT PRIMARY KEY REFERENCES merge_intents(id) ON DELETE CASCADE,
         failures INTEGER NOT NULL, next_retry_at INTEGER NOT NULL
     )",
@@ -114,6 +116,11 @@ mod tests {
                 .schedule_github_merge_retry(&intent.id, 100, 300, "GitHub rate limit")
                 .unwrap()
         );
+        assert!(!upgraded.merge_retry_due(&intent.id, 299).unwrap());
+        assert!(upgraded.merge_retry_due(&intent.id, 300).unwrap());
+        // Legacy upgrades can encounter a named table that already exists.
+        // Reapplying the schema must preserve its standing request's deadline.
+        migrate(&upgraded.connect().unwrap()).unwrap();
         assert!(!upgraded.merge_retry_due(&intent.id, 299).unwrap());
         assert!(upgraded.merge_retry_due(&intent.id, 300).unwrap());
     }

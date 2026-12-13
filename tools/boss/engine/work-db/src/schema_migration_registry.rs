@@ -774,14 +774,14 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_evidence::migrate,
         },
         Migration {
+            id: crate::merge_retry::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::merge_retry::migrate,
+        },
+        Migration {
             id: merge_intent_audit::MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_intent_audit::migrate,
-        },
-        Migration {
-            id: "20261213_2200_merge_github_retries".into(),
-            legacy_version: None,
-            apply: crate::merge_retry::migrate,
         },
         Migration {
             id: "20261120_0657_merge_intent_dequeues".into(),

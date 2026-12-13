@@ -1113,7 +1113,17 @@ pub(crate) fn resolve_ended_intent(
             );
         }
         Some(MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED) => {
-            return status("Merge: retry limit reached", raw.to_owned(), "attention", ASK_AGAIN);
+            let cause = if raw.contains("GitHub rate limit") {
+                "GitHub rate limit"
+            } else {
+                "GitHub temporarily unavailable"
+            };
+            return status(
+                "Merge: retry limit reached",
+                format!("{cause} after six attempts. Merge again to retry."),
+                "attention",
+                ASK_AGAIN,
+            );
         }
         Some(MERGE_INTENT_REASON_REMERGE_REFUSED) => {
             return status(
