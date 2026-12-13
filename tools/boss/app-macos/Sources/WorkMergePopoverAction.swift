@@ -70,13 +70,17 @@ struct WorkMergeActionHandlers {
     }
 
     /// The same handlers, each running `first` before its own work.
+    /// Starting AI review is left unwrapped: its pending label and inline
+    /// error live only inside the merge popover, so dismissing first would
+    /// hide both. The AI-review popover's Start review control stays open
+    /// for the same reason.
     func preceded(by first: @escaping () -> Void) -> Self {
         func wrap(_ action: (() -> Void)?) -> (() -> Void)? {
             action.map { action in { first(); action() } }
         }
         return Self(
             workItemID: workItemID,
-            startReview: wrap(startReview),
+            startReview: startReview,
             requestMerge: wrap(requestMerge),
             willConfirmMergeRequest: willConfirmMergeRequest,
             openRevision: wrap(openRevision),
