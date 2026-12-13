@@ -1115,6 +1115,8 @@ fn assert_started_execution_keeps_base_in_review(db: &WorkDb, base_id: &str) {
         )
         .unwrap();
     assert_eq!(exec.status, ExecutionStatus::Ready);
+    // Preserve the historical authorized duplicate while testing its status effect.
+    crate::dispatch_helpers::stamp_owner_or_board_start(&db.connect().unwrap(), &exec.id).unwrap();
     db.start_execution_run(
         &exec.id,
         "worker-1",
@@ -1366,6 +1368,8 @@ fn redispatching_in_review_base_with_no_revision_stays_in_review() {
         )
         .unwrap();
     assert_eq!(exec.status, ExecutionStatus::Ready);
+    // Preserve the historical authorized duplicate while testing its status effect.
+    crate::dispatch_helpers::stamp_owner_or_board_start(&db.connect().unwrap(), &exec.id).unwrap();
     db.start_execution_run(
         &exec.id,
         "worker-1",

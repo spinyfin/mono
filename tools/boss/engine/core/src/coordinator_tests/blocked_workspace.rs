@@ -37,10 +37,11 @@ pub(super) fn blocked_pair(path: &std::path::Path) -> (Arc<WorkDb>, WorkExecutio
     // they do while a release is still finishing, for tests that read them.
     assert!(db.claim_execution_workspace_release(&prior.id, "lease-old").unwrap());
     let prior = db.get_execution(&prior.id).unwrap();
+    enable_autostart(&db, &chore.id);
     let next = db
         .create_execution(
             CreateExecutionInput::builder()
-                .work_item_id(chore.id)
+                .work_item_id(&chore.id)
                 .kind(ExecutionKind::RevisionImplementation)
                 .status(ExecutionStatus::Ready)
                 .preferred_workspace_id("workspace-old")

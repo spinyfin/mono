@@ -587,6 +587,16 @@ impl WorkDb {
         if let Some(autostart) = patch.autostart {
             task.autostart = autostart;
         }
+        let moved_to_backlog = status_changed
+            && task.status == TaskStatus::Todo
+            && patch.autostart != Some(true)
+            && matches!(
+                actor,
+                boss_protocol::LAST_STATUS_ACTOR_HUMAN | boss_protocol::LAST_STATUS_ACTOR_BOSS
+            );
+        if moved_to_backlog {
+            task.autostart = false;
+        }
         // Approving (`--deferred false`) pulls a future-scope item into
         // scope so the reconciler/cascade can mint a `ready` execution for
         // it again; `--deferred true` re-parks it. `task.deferred` was
@@ -815,6 +825,24 @@ impl WorkDb {
             ],
         )?;
 
+        if moved_to_backlog {
+            crate::dispatch_claim::cancel_pending_for_backlog(tx, pending, id)?;
+        }
+        if patch.autostart == Some(false) || moved_to_backlog || patch.human_driven == Some(true) {
+            // Revoke execution-level admission on every row of the item
+            // (including running rows that may later be requeued in place),
+            // while keeping historical `owner_started_at` provenance intact.
+            tx.execute(
+                "UPDATE work_executions SET continuation_admitted = 0 WHERE work_item_id = ?1",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE work_executions SET explicit_start_queued = 0
+                 WHERE work_item_id = ?1 AND started_at IS NULL
+                   AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
+                [id],
+            )?;
+        }
         if cascade_project_to_revisions {
             cascade_project_id_to_revisions(tx, id, task.project_id.as_deref(), &task.updated_at)?;
             // Joining a parked project parks the item via the membership

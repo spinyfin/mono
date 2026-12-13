@@ -256,6 +256,16 @@ impl WorkDb {
                         ACTOR,
                         self.pr_state_checker.as_ref(),
                     )?;
+                    // Authorized background-coordinator restart grants revocable
+                    // execution-level admission (matching the progression path)
+                    // without stamping `owner_started_at`, so restarting after
+                    // StopRun/CancelExecution demoted the item to `todo` with
+                    // `autostart=0` is admitted while later owner Backlog moves,
+                    // `autostart=false`, parking, or `human_driven` still revoke it.
+                    tx.execute(
+                        "UPDATE work_executions SET continuation_admitted = 1 WHERE id = ?1",
+                        [&execution.id],
+                    )?;
                     (
                         FrontendEvent::ExecutionRequested { execution },
                         Kind::RestartWorker,

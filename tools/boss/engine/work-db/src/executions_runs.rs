@@ -785,6 +785,10 @@ impl WorkDb {
                     tx.execute(
                         "UPDATE work_executions
                          SET transient_failure_count = MAX(transient_failure_count, ?2),
+                             continuation_admitted = MAX(
+                                 continuation_admitted,
+                                 COALESCE((SELECT continuation_admitted FROM work_executions WHERE id = ?5), 0)
+                             ),
                              dispatch_not_before_source = CASE
                                  WHEN dispatch_not_before IS NULL
                                       OR CAST(dispatch_not_before AS INTEGER) < ?3
@@ -794,7 +798,13 @@ impl WorkDb {
                                       OR CAST(dispatch_not_before AS INTEGER) < ?3
                                  THEN ?3 ELSE dispatch_not_before END
                          WHERE id = ?1",
-                        params![id, new_count, dispatch_not_before_epoch.to_string(), source],
+                        params![
+                            id,
+                            new_count,
+                            dispatch_not_before_epoch.to_string(),
+                            source,
+                            dead_execution_id
+                        ],
                     )?;
                     if let Some(provider) = provider.as_ref() {
                         super::driver_exhaustion::link_provider_resume(
@@ -825,9 +835,10 @@ impl WorkDb {
                 cube_workspace_id, workspace_path, priority,
                 created_at, started_at, finished_at, prefer_is_soft,
                 transient_failure_count, dispatch_not_before, branch_naming, dispatch_not_before_source,
-                owner_task_id
+                owner_task_id, continuation_admitted
              ) VALUES (?1, ?2, ?3, 'ready', ?4, ?5, NULL, NULL, NULL, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?13,
-                (SELECT owner_task_id FROM work_executions WHERE id = ?12))",
+                (SELECT owner_task_id FROM work_executions WHERE id = ?12),
+                COALESCE((SELECT continuation_admitted FROM work_executions WHERE id = ?12), 0))",
             params![
                 new_id,
                 dead.work_item_id,
@@ -1070,6 +1081,7 @@ impl WorkDb {
              FROM work_executions we \
              LEFT JOIN tasks t ON t.id = we.work_item_id \
              WHERE we.status = 'ready' \
+               AND {work_item_admission} \
                AND (we.dispatch_not_before IS NULL \
                     OR CAST(we.dispatch_not_before AS INTEGER) <= CAST(strftime('%s', 'now') AS INTEGER)) \
                AND NOT EXISTS ( \
@@ -1079,6 +1091,7 @@ impl WorkDb {
                ) \
              ORDER BY {order}",
             EXECUTION_COLUMNS = EXECUTION_COLUMNS,
+            work_item_admission = super::dispatch_claim::work_item_admission_sql("we", "t"),
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_execution)?;
@@ -1591,6 +1604,10 @@ impl WorkDb {
         }
 
         let mut pending = PendingEvents::new();
+        if super::dispatch_claim::hold_unadmitted_execution(&tx, &mut pending, execution_id)? {
+            commit_and_publish(tx, pending, self.event_bus())?;
+            return Err(WorkItemDispatchHold.into());
+        }
         if super::dispatch_claim::demote_gated_execution(&tx, &mut pending, execution_id)? {
             commit_and_publish(tx, pending, self.event_bus())?;
             return Err(PrerequisiteDispatchHold.into());
@@ -1608,6 +1625,7 @@ impl WorkDb {
                  workspace_path = ?5,
                  host_id = ?7,
                  started_at = COALESCE(started_at, ?6),
+                 continuation_admitted = 1,
                  dispatch_wait_reason = NULL,
                  dispatch_wait_since = NULL,
                  dispatch_wait_blocker_id = NULL,

@@ -2140,7 +2140,7 @@ impl ExecutionCoordinator {
                             .with_error(&err),
                     )
                     .await;
-                if err.is::<crate::work::PrerequisiteDispatchHold>() {
+                if err.is::<crate::work::PrerequisiteDispatchHold>() || err.is::<crate::work::WorkItemDispatchHold>() {
                     return Err(err);
                 }
                 if had_requested_host {

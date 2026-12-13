@@ -354,9 +354,19 @@ impl ExecutionCoordinator {
             }
             .into());
         }
-        // Take the durable claim before the reservation. If the drain won,
-        // it must remain free to reserve the item and finish its dispatch.
-        match self.work_db.claim_execution_for_dispatch(&execution.id) {
+        // Take the durable claim (and explicit-start stamp when operator-forced)
+        // in one transaction before the reservation. If the claim is rejected
+        // or the reservation fails, restore the prior stamp so a refused launch
+        // never leaves a durable admission grant behind.
+        let (claim_result, forced_stamp_snapshot) = if matches!(admission, DispatchAdmission::OperatorForced) {
+            match self.work_db.claim_execution_for_forced_dispatch(&execution.id) {
+                Ok((outcome, snapshot)) => (Ok(outcome), snapshot),
+                Err(err) => (Err(err), None),
+            }
+        } else {
+            (self.work_db.claim_execution_for_dispatch(&execution.id), None)
+        };
+        match claim_result {
             Ok(DispatchClaimOutcome::Won) => {}
             Ok(DispatchClaimOutcome::AlreadyHeld) => return Err(ForcedDispatchRefusal::AlreadyStarting.into()),
             Ok(DispatchClaimOutcome::Rejected) => {
@@ -371,10 +381,34 @@ impl ExecutionCoordinator {
             }
         }
         let mut durable_claim = DrainDispatchClaim::already_held(Arc::clone(&self.work_db), execution.id.clone());
-        let claim = self
+        let claim = match self
             .reserve_and_claim_worker(execution, RepoPermitTiming::AcquireNow, allow_overflow)
-            .await?;
-        durable_claim.disarm();
+            .await
+        {
+            Ok(claim) => {
+                durable_claim.disarm();
+                claim
+            }
+            Err(err) => {
+                durable_claim.disarm();
+                if let Some(snapshot) = forced_stamp_snapshot {
+                    if let Err(unclaim_err) = self.work_db.release_forced_dispatch_claim(execution_id, &snapshot) {
+                        tracing::warn!(
+                            execution_id = %execution_id,
+                            ?unclaim_err,
+                            "forced dispatch failed to restore claim and explicit-start stamp",
+                        );
+                    }
+                } else if let Err(unclaim_err) = self.work_db.release_dispatch_claim(execution_id) {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        ?unclaim_err,
+                        "forced dispatch failed to release claim",
+                    );
+                }
+                return Err(err);
+            }
+        };
         Ok(claim)
     }
 

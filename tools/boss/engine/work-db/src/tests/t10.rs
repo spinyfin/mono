@@ -461,6 +461,7 @@ fn make_live_helper_execution(db: &WorkDb, work_item_id: &str, kind: ExecutionKi
                 .build(),
         )
         .unwrap();
+    crate::dispatch_helpers::stamp_owner_or_board_start(&db.connect().unwrap(), &exec.id).unwrap();
     let (exec, run) = db
         .start_execution_run(
             &exec.id,

@@ -738,17 +738,7 @@ async fn inline_reconcile_fails_loudly_when_preservation_cannot_proceed_then_all
         None,
         "a successor that waited and then failed through force-dispatch keeps no wait reason"
     );
-    let next = s
-        .db()
-        .create_execution(
-            boss_protocol::CreateExecutionInput::builder()
-                .work_item_id(s.stalled().work_item_id)
-                .kind(s.stalled().kind)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url(s.stalled().repo_remote_url)
-                .build(),
-        )
-        .unwrap();
+    let next = request_manual_execution(s.db(), s.stalled().work_item_id);
     // A successor created after the problem was already old has not yet had
     // the sweeps' full bound under its own clock: it waits before it can fail.
     s.drain().await;
@@ -772,14 +762,7 @@ async fn inline_reconcile_fails_loudly_when_preservation_cannot_proceed_then_all
         )
         .unwrap();
     assert_eq!(s.release_like_a_later_sweep().await, LeaseReleaseOutcome::Released);
-    let next = s
-        .db()
-        .request_execution(
-            RequestExecutionInput::builder()
-                .work_item_id(s.stalled().work_item_id)
-                .build(),
-        )
-        .unwrap();
+    let next = request_manual_execution(s.db(), s.stalled().work_item_id);
     s.drain().await;
     wait_for_execution_status(s.db(), &next.id, ExecutionStatus::Running).await;
     assert_eq!(

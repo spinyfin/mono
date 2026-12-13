@@ -1776,6 +1776,15 @@ mod floor_tests {
             "20261130_1958_post_start_streak_state",
             Box::new(|c| super::super::post_start_streak::migrate(c).unwrap()),
         ));
+        steps.push((
+            "20261212_0118_execution_continuation_admission",
+            Box::new(|c| {
+                c.execute_batch(
+                    "ALTER TABLE work_executions ADD COLUMN continuation_admitted INTEGER NOT NULL DEFAULT 0",
+                )
+                .unwrap();
+            }),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

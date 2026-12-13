@@ -34,9 +34,9 @@ use boss_client::BossClient;
 use boss_engine::bg_coordinator::prompt::{HEADER, compose_turn_prompt};
 use boss_engine::work::{ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
 use boss_protocol::{
-    CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FrontendEvent,
-    FrontendRequest, GatekeeperActionKind, GatekeeperDisposition, GatekeeperEventState, OperatorQuestion, ProposalKind,
-    RunDoneOutcome, RunDoneProposalPayload, Task, WorkItem,
+    CreateChoreInput, CreateProductInput, FrontendEvent, FrontendRequest, GatekeeperActionKind, GatekeeperDisposition,
+    GatekeeperEventState, OperatorQuestion, ProposalKind, RequestExecutionInput, RunDoneOutcome,
+    RunDoneProposalPayload, Task, WorkItem,
 };
 use isolated_live_engine::IsolatedEngine;
 
@@ -114,11 +114,10 @@ async fn create_chore(client: &mut BossClient, product_id: &str, name: &str) -> 
 }
 
 fn start_running(db: &WorkDb, work_item_id: &str) -> Result<String> {
-    let execution = db.create_execution(
-        CreateExecutionInput::builder()
+    let execution = db.request_execution(
+        RequestExecutionInput::builder()
             .work_item_id(work_item_id)
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
+            .explicit_start(true)
             .build(),
     )?;
     db.start_execution_run(&execution.id, "w", "s", "lease", "ws", "/tmp/ws")?;
