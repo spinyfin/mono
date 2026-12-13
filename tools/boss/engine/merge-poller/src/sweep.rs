@@ -2631,7 +2631,11 @@ pub(crate) async fn mark_merged(
         }
         return false;
     }
-    let observation = match work_db.observe_chore_pr_merged(&candidate.work_item_id, &candidate.pr_url) {
+    let observation = match work_db.observe_chore_pr_merged_with_plan_gate(
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        publisher.feature_flag_enabled("background_coordinator"),
+    ) {
         Ok(observation) => observation,
         Err(err) => {
             tracing::warn!(

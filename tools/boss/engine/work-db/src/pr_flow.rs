@@ -1775,7 +1775,25 @@ impl WorkDb {
 
     /// Persist a confirmed merge for the current binding and report evidence-only
     /// changes too, so callers invalidate terminal and human-driven rows.
+    ///
+    /// This entry point keeps the historical flag-off rollout semantics for
+    /// direct storage callers. The merge poller uses
+    /// [`Self::observe_chore_pr_merged_with_plan_gate`] so a merged design
+    /// whose stored plan still requires editorial approval gets a route
+    /// forward instead of being silently stranded.
     pub fn observe_chore_pr_merged(&self, work_item_id: &str, pr_url: &str) -> Result<MergeObservation> {
+        self.observe_chore_pr_merged_with_plan_gate(work_item_id, pr_url, false)
+    }
+
+    /// Merge-driven completion with the shared editorial-review rollout
+    /// policy applied. `background_coordinator_enabled` is the current
+    /// feature-flag value from the engine.
+    pub fn observe_chore_pr_merged_with_plan_gate(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        background_coordinator_enabled: bool,
+    ) -> Result<MergeObservation> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
@@ -1906,6 +1924,19 @@ impl WorkDb {
                 &tx,
                 &task.id,
                 attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                &now,
+            )?;
+        }
+        // A merged design's stored plan must not be stranded by the merge
+        // transition: if editorial approval is still required, raise the
+        // owner decision card that can approve it (the design row is already
+        // `done`, and `publish_card` leaves terminal rows untouched).
+        if task.kind == TaskKind::Design {
+            crate::project_plans::ensure_merged_design_plan_route_forward_in_tx(
+                &tx,
+                &mut pending,
+                &task.id,
+                background_coordinator_enabled,
                 &now,
             )?;
         }

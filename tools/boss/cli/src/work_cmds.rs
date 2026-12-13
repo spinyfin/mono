@@ -433,15 +433,7 @@ pub(crate) async fn run_project_command(command: ProjectCommand, ctx: &RunContex
             )
             .await?;
             let design_doc = resolve_project_design_doc(&mut client, &project.id).await?;
-            let project_plan = match client
-                .send_request(&FrontendRequest::ListPlannerRuns {
-                    project_id: project.id.clone(),
-                })
-                .await
-            {
-                Ok(FrontendEvent::PlannerRunsList { project_plan, .. }) => project_plan,
-                _ => None,
-            };
+            let (_, project_plan) = list_planner_runs_with_plan(&mut client, &project.id).await?;
             let tasks: Vec<Task> = list_tasks(&mut client, &product.id, Some(&project.id), None, false)
                 .await?
                 .into_iter()
@@ -1615,18 +1607,8 @@ pub(crate) async fn run_show_leaf(
     let project_plan = if item.kind == boss_protocol::TaskKind::Design
         && let Some(project_id) = item.project_id.as_deref()
     {
-        match client
-            .send_request(&FrontendRequest::ListPlannerRuns {
-                project_id: project_id.to_owned(),
-            })
-            .await
-        {
-            Ok(FrontendEvent::PlannerRunsList {
-                project_plan: Some(plan),
-                ..
-            }) if plan.design_task_id == item.id => Some(plan),
-            _ => None,
-        }
+        let (_, plan) = list_planner_runs_with_plan(client, project_id).await?;
+        plan.filter(|plan| plan.design_task_id == item.id)
     } else {
         None
     };

@@ -1747,6 +1747,10 @@ mod floor_tests {
             Box::new(|c| super::super::project_plans::migrate_editorial_review(c).unwrap()),
         ));
         steps.push((
+            super::super::project_plans::REVIEW_ATTEMPTS_MIGRATION_ID,
+            Box::new(|c| super::super::project_plans::migrate_review_attempts(c).unwrap()),
+        ));
+        steps.push((
             super::super::execution_launch_config::EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID,
             Box::new(|c| {
                 super::super::execution_launch_config::migrate_execution_and_coordinator_effort(c).unwrap();

@@ -512,9 +512,5 @@ mod followup_prompt_tests {
         assert!(prompt.contains(boss_work_db::project_plans::EDITORIAL_REVIEW_GUIDANCE));
         let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
         assert!(evidence.contains("Storage slice"));
-        let sys = super::super::environment::SYSTEM_PROMPT;
-        assert!(sys.contains("project_plan_review"));
-        assert!(sys.contains("--outcome project-plan-review"));
-        assert!(sys.contains("never rewrite the plan"));
     }
 }

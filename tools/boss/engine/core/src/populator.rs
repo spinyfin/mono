@@ -695,13 +695,13 @@ impl Populator {
         // Assemble the Planner input. Existing task names are a dedup hint;
         // design tasks are excluded (the merged design already exists, and the
         // Planner must never re-propose it). Filtering on `kind != design`
-        // drops the design task without needing its id.
-        // Use the same existing-task set as submission-time validation
-        // (`validation_context_for_execution`, all non-deleted project tasks)
-        // so any edge accepted at submission time (including one referencing
-        // the design task) resolves via dedup anchor at materialisation time.
+        // drops the design task without needing its id. The stored-plan path
+        // below deliberately uses the full non-deleted project task set
+        // instead, because submission-time validation accepts edges to the
+        // design task and materialisation resolves them via dedup anchors.
         let existing_tasks: Vec<TaskBrief> = project_tasks
             .iter()
+            .filter(|(_, _, kind)| kind != TaskKind::Design.as_str())
             .map(|(id, name, _)| TaskBrief {
                 id: id.clone(),
                 name: name.clone(),

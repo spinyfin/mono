@@ -294,7 +294,8 @@ pub(crate) fn publish_card(conn: &Connection, item: &str, text: &str, now: &str)
         "gatekeeper_card",
         ACTOR,
         "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
-         updated_at = ?3, last_status_actor = ?4 WHERE id = ?1",
+         updated_at = ?3, last_status_actor = ?4
+         WHERE id = ?1 AND status NOT IN ('done', 'archived')",
         params![item, text, now, ACTOR],
     )?;
     Ok(())
