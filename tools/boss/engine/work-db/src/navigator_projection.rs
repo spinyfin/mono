@@ -630,15 +630,15 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
     // Needs Attention. Question-kind attention groups are the same surface;
     // independent follow-up groups stay visible.
     let writer_pending = task.kind == TaskKind::Revision && inputs.pending_writers.contains(&task.id);
-    if !writer_pending {
-        if let Some(question) = task.operator_question.as_ref() {
-            attentions.push(nav::Attention {
-                id: question.id.clone(),
-                kind: nav::HumanAction::Question,
-                state: nav::AttentionState::Open,
-                actionable_since: epoch(&question.asked_at),
-            });
-        }
+    if !writer_pending
+        && let Some(question) = task.operator_question.as_ref()
+    {
+        attentions.push(nav::Attention {
+            id: question.id.clone(),
+            kind: nav::HumanAction::Question,
+            state: nav::AttentionState::Open,
+            actionable_since: epoch(&question.asked_at),
+        });
     }
     for (id, kind, state, created_at) in inputs.questions.get(&task.id).into_iter().flatten() {
         if writer_pending && kind == "question" {
