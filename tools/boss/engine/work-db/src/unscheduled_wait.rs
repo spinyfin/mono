@@ -631,6 +631,8 @@ fn abandoned_never_started_among(conn: &Connection, ids: &[&str]) -> Result<Hash
 /// its review family, including the producing revision. Read both in one batch.
 pub(crate) struct ReviewAttentionHolds {
     human: HashSet<String>,
+    open_questions: HashSet<String>,
+    awaiting_findings_revision: HashSet<String>,
     pub(crate) capacity: HashSet<String>,
     settle_skips: bool,
 }
@@ -642,6 +644,8 @@ pub(crate) fn review_attention_holds_among(
 ) -> Result<ReviewAttentionHolds> {
     let mut holds = ReviewAttentionHolds {
         human: HashSet::new(),
+        open_questions: HashSet::new(),
+        awaiting_findings_revision: HashSet::new(),
         capacity: HashSet::new(),
         settle_skips: true,
     };
@@ -659,7 +663,35 @@ pub(crate) fn review_attention_holds_among(
          FROM owners o CROSS JOIN family f ON f.root = o.id
          CROSS JOIN work_attention_items a INDEXED BY work_attention_items_work_item_idx ON a.work_item_id = f.id
          WHERE a.status = 'open' AND a.kind IN ('pr_review_cycle_bound', ?2)
+         UNION ALL
+         SELECT o.card, 'open_review_question', '', 1
+         FROM operator_questions oq INDEXED BY operator_questions_one_open_per_item_kind
+         CROSS JOIN family f ON f.id = oq.work_item_id
+         CROSS JOIN owners o ON o.id = f.root
+         WHERE oq.status = 'open' AND COALESCE(oq.question_kind, 'worker') != 'candidate_review'
+         UNION ALL
+         SELECT o.card, 'open_review_question', '', 1
+         FROM operator_questions oq INDEXED BY operator_questions_one_open_per_item_kind
+         CROSS JOIN tasks dt ON dt.id = oq.work_item_id
+         CROSS JOIN owners o
+         CROSS JOIN pr_review_scope_decisions d INDEXED BY idx_pr_review_scope_decisions_cycle
+             ON d.work_item_id = o.id AND d.answer = 'unanswered' AND d.decision_task_id = dt.id
+         WHERE oq.status = 'open' AND COALESCE(oq.question_kind, 'worker') != 'candidate_review'
+           AND dt.deleted_at IS NULL AND dt.created_via LIKE '{scope_prefix}%'
+         UNION ALL
+         SELECT o.card, 'awaiting_findings_revision', '', 1
+         FROM pr_review_verdicts v INDEXED BY pr_review_verdicts_unmaterialized_warranted_idx
+         CROSS JOIN family f ON f.id = v.work_item_id
+         CROSS JOIN owners o ON o.id = f.root
+         CROSS JOIN tasks root ON root.id = o.id
+         WHERE v.revision_warranted = 1
+           AND v.gate_outcome = 'completed_with_findings'
+           AND v.revision_task_id IS NULL
+           AND v.revision_skip_reason IS NULL
+           AND v.proposal_id IS NOT NULL
+           AND (NULLIF(root.pr_head_sha, '') IS NULL OR v.head_sha = NULLIF(root.pr_head_sha, ''))
          UNION ALL SELECT NULL, '', '', {enabled}",
+        scope_prefix = crate::review::review_scope_gate::CREATED_VIA_PREFIX,
         enabled = super::review_skip_policy::ENABLED_SQL
     ))?;
     let rows = stmt.query_map(
@@ -682,7 +714,11 @@ pub(crate) fn review_attention_holds_among(
             holds.settle_skips = own;
             continue;
         };
-        if kind == "pr_review_cycle_bound" && own {
+        if kind == "open_review_question" {
+            holds.open_questions.insert(card);
+        } else if kind == "awaiting_findings_revision" {
+            holds.awaiting_findings_revision.insert(card);
+        } else if kind == "pr_review_cycle_bound" && own {
             holds.human.insert(card);
         } else if kind == PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
             && title == super::review_batches::REVIEW_POOL_SLOT_ATTENTION_TITLE
@@ -980,6 +1016,8 @@ fn classify_review(
     let roots = chain_roots(conn, &ids_of(&rest))?;
     let ReviewAttentionHolds {
         human,
+        open_questions,
+        awaiting_findings_revision,
         capacity: pool_full,
         settle_skips,
     } = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
@@ -992,7 +1030,17 @@ fn classify_review(
     if !settle_skips {
         rest.retain(|task| {
             if human.contains(&task.id) {
-                name(waits, task, HUMAN_REVIEW);
+                if open_questions.contains(&task.id) {
+                    name_composed(
+                        waits,
+                        task,
+                        HUMAN_REVIEW,
+                        "waiting for a human review decision".to_owned(),
+                        true,
+                    );
+                } else {
+                    name(waits, task, HUMAN_REVIEW);
+                }
                 false
             } else {
                 true
@@ -1011,7 +1059,17 @@ fn classify_review(
                 .and_then(|review| review.gate_outcome.as_deref())
                 .is_some_and(|outcome| crate::review_verdicts::SKIPPED_GATE_OUTCOMES.contains(&outcome));
             if !skip && human.contains(&task.id) {
-                name(waits, task, HUMAN_REVIEW);
+                if open_questions.contains(&task.id) {
+                    name_composed(
+                        waits,
+                        task,
+                        HUMAN_REVIEW,
+                        "waiting for a human review decision".to_owned(),
+                        true,
+                    );
+                } else {
+                    name(waits, task, HUMAN_REVIEW);
+                }
                 return false;
             }
             true
@@ -1165,6 +1223,11 @@ fn classify_review(
                         TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked
                     )
             });
+        let findings_resolved_without_revision = review.is_some_and(|review| {
+            review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS
+                && review.all_findings_resolved_without_revision
+                && !open_questions.contains(&task.id)
+        });
         if let Some(label) = match outcome {
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => {
                 Some("AI review skipped: cycle limit reached. Start a review explicitly")
@@ -1176,20 +1239,56 @@ fn classify_review(
         } {
             name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true);
         } else if human.contains(&task.id) {
-            name(waits, task, HUMAN_REVIEW);
+            if open_questions.contains(&task.id) {
+                name_composed(
+                    waits,
+                    task,
+                    HUMAN_REVIEW,
+                    "waiting for a human review decision".to_owned(),
+                    true,
+                );
+            } else {
+                name(waits, task, HUMAN_REVIEW);
+            }
         } else if revision_pending {
             name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
             walk_ids.push((task.id.as_str(), roots[&task.id].as_str()));
-        } else if task.review_required_state.as_deref() == Some("changes_requested")
-            || review.is_some_and(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
-        {
+        } else if open_questions.contains(&task.id) {
+            name_composed(
+                waits,
+                task,
+                HUMAN_REVIEW,
+                "waiting for a human review decision".to_owned(),
+                true,
+            );
+        } else if task.review_required_state.as_deref() == Some("changes_requested") {
             name(waits, task, HUMAN_REVIEW);
         } else if review.is_some_and(|review| {
-            matches!(
-                review.state,
-                AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING | AI_REVIEW_STATE_REVIEWED_ALL_CLEAR
+            review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS && review.findings_revision_id.is_none()
+        }) && awaiting_findings_revision.contains(&task.id)
+        {
+            name_composed(
+                waits,
+                task,
+                DISPATCH_WAIT_REASON_REVISION_PENDING,
+                "waiting for its findings revision to be created".to_owned(),
+                true,
+            );
+        } else if findings_resolved_without_revision
+            && matches!(
+                task.review_required_state.as_deref(),
+                Some("required" | "review_required")
             )
-        }) {
+        {
+            name(waits, task, HUMAN_REVIEW);
+        } else if findings_resolved_without_revision
+            || review.is_some_and(|review| {
+                matches!(
+                    review.state,
+                    AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING | AI_REVIEW_STATE_REVIEWED_ALL_CLEAR
+                )
+            })
+        {
             let ci = owner_ci
                 .get(&roots[&task.id])
                 .cloned()
@@ -1205,6 +1304,8 @@ fn classify_review(
             } else {
                 name(waits, task, DISPATCH_WAIT_REASON_REVIEW_COMPLETE);
             }
+        } else if review.is_some_and(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS) {
+            name(waits, task, HUMAN_REVIEW);
         } else {
             undecided.push(task);
         }

@@ -28,6 +28,10 @@ pub struct CurrentHeadReview {
     /// time window — none of them versioned by the board review cache), so it
     /// is resolved per pass by [`fetch_review_due`], never cached.
     pub due_dependent: bool,
+    /// True when `revision_skip_reason` records that every finding on the
+    /// current-head verdict was resolved by a scope decision or standing
+    /// disposition without needing a PR code revision.
+    pub all_findings_resolved_without_revision: bool,
 }
 
 impl CurrentHeadReview {
@@ -110,11 +114,19 @@ pub(crate) fn fetch_verdict_heads(
             row.get::<_, Option<String>>(4)?,
             row.get::<_, bool>(5)?,
             row.get::<_, bool>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     })?;
     let mut result = HashMap::new();
     for row in rows {
-        let (id, outcome, revision, ci, mergeable, pending_work, revision_delivered_unmoved) = row?;
+        let (id, outcome, revision, ci, mergeable, pending_work, revision_delivered_unmoved, revision_skip_reason) =
+            row?;
+        let all_findings_resolved_without_revision = outcome.as_deref()
+            == Some(REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS)
+            && revision.is_none()
+            && revision_skip_reason
+                .as_deref()
+                .is_some_and(crate::review_verdicts::is_findings_resolved_without_revision_skip_reason);
         let mut due_dependent = false;
         let (state, findings_revision_id) = match outcome.as_deref() {
             Some(REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS) if revision_delivered_unmoved => {
@@ -149,6 +161,7 @@ pub(crate) fn fetch_verdict_heads(
                 state,
                 findings_revision_id,
                 due_dependent,
+                all_findings_resolved_without_revision,
             },
         );
     }
@@ -822,7 +835,8 @@ pub(crate) fn current_heads_sql(placeholders: &str, key: ReviewKey) -> String {
                                                    WHERE e.work_item_id = r.id AND e.status = 'completed'
                                                      AND e.kind = 'revision_implementation'
                                                    ORDER BY e.finished_at DESC, e.id DESC LIMIT 1)
-                                      AND (we.pr_head_after IS NULL OR we.pr_head_after = v.head_sha)))
+                                      AND (we.pr_head_after IS NULL OR we.pr_head_after = v.head_sha))),
+                v.revision_skip_reason
          FROM owners o JOIN tasks root ON root.id = o.id
          LEFT JOIN pr_review_verdicts v ON v.id = {verdict}
          WHERE NULLIF(root.pr_url, '') IS NOT NULL"

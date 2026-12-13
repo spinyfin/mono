@@ -1175,6 +1175,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_scope_gate::migrate_scope_chore_bindings,
         },
         Migration {
+            id: review_verdicts::REVISION_SKIP_REASON_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: review_verdicts::migrate_revision_skip_reason,
+        },
+        Migration {
             id: crate::github_dequeue_identity::REVISION_CI_FIX_TARGET_MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::github_dequeue_identity::migrate_revision_ci_fix_target,
@@ -2271,6 +2276,73 @@ mod tests {
             .query_row(
                 "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
                 [super::super::route_decisions::MIGRATION_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn review_verdict_revision_skip_reason_migration_upgrades_and_supports_read_only_pre_migration() {
+        let (dir, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_test_product(&db);
+        let task = crate::test_support::create_test_chore_manual(&db, product.id, "PR owner");
+        let exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(task.id.clone())
+                    .kind(boss_protocol::ExecutionKind::PrReview)
+                    .status(boss_protocol::ExecutionStatus::Completed)
+                    .build(),
+            )
+            .unwrap();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            crate::WorkDb::insert_review_verdict_in_tx(
+                &conn,
+                &exec.id,
+                &task.id,
+                &crate::ReviewVerdictInput {
+                    head_sha: Some("be8675a".to_owned()),
+                    findings_count: 7,
+                    revision_warranted: true,
+                    gate_outcome: crate::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+                },
+            )
+            .unwrap();
+            conn.execute_batch(
+                "DROP INDEX pr_review_verdicts_unmaterialized_warranted_idx;
+                 ALTER TABLE pr_review_verdicts DROP COLUMN revision_skip_reason;
+                 DELETE FROM schema_migrations WHERE id = '20261213_0315_review_verdict_revision_skip_reason';",
+            )
+            .unwrap();
+            assert!(!super::super::table_has_column(&conn, "pr_review_verdicts", "revision_skip_reason").unwrap());
+        }
+        drop(db);
+
+        // Read-only CLI opens (`bossctl review show`) do not run migrations and must still read old rows.
+        let read_only = crate::WorkDb::open_read_only(path.clone()).unwrap();
+        let pre_upgrade_verdict = read_only.latest_review_verdict(&task.id).unwrap().unwrap();
+        assert_eq!(pre_upgrade_verdict.revision_skip_reason, None);
+        drop(read_only);
+
+        let upgraded = crate::WorkDb::open(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        assert!(super::super::table_has_column(&conn, "pr_review_verdicts", "revision_skip_reason").unwrap());
+        let idx_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'pr_review_verdicts_unmaterialized_warranted_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261213_0315_review_verdict_revision_skip_reason'",
+                [],
                 |row| row.get(0),
             )
             .unwrap();

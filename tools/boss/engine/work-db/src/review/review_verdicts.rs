@@ -9,6 +9,26 @@ enum SkipRecording<'a> {
 }
 
 pub(crate) const HELD_BACK_FINDING_IDS_MIGRATION_ID: &str = "20261201_1800_held_back_finding_ids";
+pub(crate) const REVISION_SKIP_REASON_MIGRATION_ID: &str = "20261213_0315_review_verdict_revision_skip_reason";
+
+/// Skip reasons recorded on `pr_review_verdicts.revision_skip_reason` when
+/// revision minting is skipped because every finding is already accounted for
+/// without a PR code revision.
+pub const REVISION_SKIP_HELD_FOR_SCOPE_DECISION: &str = "all qualifying findings held for review scope decision";
+pub const REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION: &str = "all findings resolved by review scope decision";
+pub const REVISION_SKIP_HELD_BACK_STANDING_DISPOSITIONS: &str =
+    "all re-raised findings held back by standing dispositions without new evidence";
+pub const REVISION_SKIP_COVERED_BY_PRIOR_SCOPE_DECISIONS: &str =
+    "all findings already covered by prior review scope decisions";
+
+pub(crate) fn is_findings_resolved_without_revision_skip_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION
+            | REVISION_SKIP_HELD_BACK_STANDING_DISPOSITIONS
+            | REVISION_SKIP_COVERED_BY_PRIOR_SCOPE_DECISIONS
+    )
+}
 
 pub(crate) fn migrate_held_back_finding_ids(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "pr_review_verdicts", "held_back_finding_ids_json")? {
@@ -17,6 +37,23 @@ pub(crate) fn migrate_held_back_finding_ids(conn: &Connection) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn migrate_revision_skip_reason(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "pr_review_verdicts", "revision_skip_reason")? {
+        conn.execute_batch("ALTER TABLE pr_review_verdicts ADD COLUMN revision_skip_reason TEXT;")?;
+    }
+    crate::recurring_read_indexes::apply_with_stat1_guard(
+        conn,
+        "CREATE INDEX IF NOT EXISTS pr_review_verdicts_unmaterialized_warranted_idx
+             ON pr_review_verdicts(created_at, id)
+             WHERE revision_warranted = 1
+               AND gate_outcome = 'completed_with_findings'
+               AND revision_task_id IS NULL
+               AND revision_skip_reason IS NULL
+               AND proposal_id IS NOT NULL;",
+        "ANALYZE pr_review_verdicts_unmaterialized_warranted_idx;",
+    )
 }
 
 /// The reviewer completed and produced qualifying findings — a revision was
@@ -303,6 +340,9 @@ pub struct ReviewVerdict {
     pub revision_warranted: bool,
     pub gate_outcome: String,
     pub revision_task_id: Option<String>,
+    /// Why no remediation work item was minted for this verdict, when
+    /// `revision_task_id` is `None`.
+    pub revision_skip_reason: Option<String>,
     pub created_at: String,
     /// Finding ids withheld from remediation because a prior rejection still stands.
     #[builder(default)]
@@ -322,7 +362,18 @@ fn map_review_verdict(row: &rusqlite::Row) -> rusqlite::Result<ReviewVerdict> {
         created_at: row.get(8)?,
         held_back_finding_ids: serde_json::from_str(&row.get::<_, String>(9)?)
             .map_err(|err| rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(err)))?,
+        revision_skip_reason: row.get(10)?,
     })
+}
+
+fn revision_skip_reason_select_expr(conn: &rusqlite::Connection) -> Result<&'static str> {
+    Ok(
+        if crate::schema_init::table_has_column(conn, "pr_review_verdicts", "revision_skip_reason")? {
+            "revision_skip_reason"
+        } else {
+            "NULL"
+        },
+    )
 }
 
 /// The most recently recorded review verdict for `work_item_id`, or `None`
@@ -336,13 +387,15 @@ fn map_review_verdict(row: &rusqlite::Row) -> rusqlite::Result<ReviewVerdict> {
 /// displaces the real verdict as "latest" (which would, for example, make an
 /// already-reviewed head look unreviewed).
 fn latest_review_verdict_in(conn: &rusqlite::Connection, work_item_id: &str) -> Result<Option<ReviewVerdict>> {
+    let skip_reason_col = revision_skip_reason_select_expr(conn)?;
     let placeholders = (0..SKIPPED_GATE_OUTCOMES.len())
         .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
         "SELECT id, execution_id, work_item_id, head_sha, findings_count,
-                revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
+                revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json,
+                {skip_reason_col}
          FROM pr_review_verdicts
          WHERE work_item_id = ?1
            AND gate_outcome NOT IN ({placeholders})
@@ -541,7 +594,7 @@ impl WorkDb {
     pub fn set_review_verdict_revision_task_id(&self, execution_id: &str, revision_task_id: &str) -> Result<()> {
         let conn = self.connect()?;
         let rows = conn.execute(
-            "UPDATE pr_review_verdicts SET revision_task_id = ?2 WHERE execution_id = ?1",
+            "UPDATE pr_review_verdicts SET revision_task_id = ?2, revision_skip_reason = NULL WHERE execution_id = ?1",
             params![execution_id, revision_task_id],
         )?;
         if rows == 0 {
@@ -558,10 +611,23 @@ impl WorkDb {
     /// `completed_with_findings` with no revision to show for it, which reads
     /// identically to a revision that simply hasn't dispatched yet.
     pub fn mark_review_verdict_revision_creation_failed(&self, execution_id: &str) -> Result<()> {
+        self.mark_review_verdict_revision_creation_failed_with_reason(
+            execution_id,
+            "revision creation failed: parent pull request was no longer revisable",
+        )
+    }
+
+    /// Like [`Self::mark_review_verdict_revision_creation_failed`], recording
+    /// the concrete skip/failure reason on the verdict row.
+    pub fn mark_review_verdict_revision_creation_failed_with_reason(
+        &self,
+        execution_id: &str,
+        reason: &str,
+    ) -> Result<()> {
         let conn = self.connect()?;
         let rows = conn.execute(
-            "UPDATE pr_review_verdicts SET gate_outcome = ?2 WHERE execution_id = ?1",
-            params![execution_id, REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED],
+            "UPDATE pr_review_verdicts SET gate_outcome = ?2, revision_skip_reason = ?3 WHERE execution_id = ?1",
+            params![execution_id, REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED, reason],
         )?;
         if rows == 0 {
             tracing::warn!(execution_id, "review verdict amend matched no row");
@@ -619,16 +685,17 @@ impl WorkDb {
     /// expect exists before/after an amend.
     pub fn review_verdict_for_execution(&self, execution_id: &str) -> Result<Option<ReviewVerdict>> {
         let conn = self.connect()?;
-        conn.query_row(
+        let skip_reason_col = revision_skip_reason_select_expr(&conn)?;
+        let sql = format!(
             "SELECT id, execution_id, work_item_id, head_sha, findings_count,
-                    revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
+                    revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json,
+                    {skip_reason_col}
              FROM pr_review_verdicts
-             WHERE execution_id = ?1",
-            params![execution_id],
-            map_review_verdict,
-        )
-        .optional()
-        .map_err(Into::into)
+             WHERE execution_id = ?1"
+        );
+        conn.query_row(&sql, params![execution_id], map_review_verdict)
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Every review verdict recorded for `work_item_id`, most recent first —
@@ -639,13 +706,16 @@ impl WorkDb {
     /// attempts" history view.
     pub fn review_verdicts_for_work_item(&self, work_item_id: &str) -> Result<Vec<ReviewVerdict>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let skip_reason_col = revision_skip_reason_select_expr(&conn)?;
+        let sql = format!(
             "SELECT id, execution_id, work_item_id, head_sha, findings_count,
-                    revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
+                    revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json,
+                    {skip_reason_col}
              FROM pr_review_verdicts
              WHERE work_item_id = ?1
-             ORDER BY created_at DESC, id DESC",
-        )?;
+             ORDER BY created_at DESC, id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![work_item_id], map_review_verdict)?
             .collect::<rusqlite::Result<Vec<_>>>()?;

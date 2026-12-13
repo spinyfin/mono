@@ -230,7 +230,7 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
         DISPATCH_WAIT_REASON_REVISION_PENDING,
         "waiting for its findings revision to finish",
     ),
-    (DISPATCH_WAIT_REASON_HUMAN_REVIEW, "waiting for a human review decision"),
+    (DISPATCH_WAIT_REASON_HUMAN_REVIEW, "waiting for human review"),
     (
         DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
         "waiting for a review reservation",

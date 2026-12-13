@@ -1720,7 +1720,10 @@ impl WorkerCompletionHandler {
                     // amend the verdict this transaction already wrote so that
                     // destruction leaves a trace instead of a silent
                     // `completed_with_findings` row with no revision to show for it.
-                    if let Err(mark_err) = self.work_db.mark_review_verdict_revision_creation_failed(&execution.id) {
+                    if let Err(mark_err) = self.work_db.mark_review_verdict_revision_creation_failed_with_reason(
+                        &execution.id,
+                        &format!("revision creation failed: {err}"),
+                    ) {
                         tracing::warn!(
                             execution_id = %execution.id,
                             producing_task_id,

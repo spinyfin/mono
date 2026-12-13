@@ -1273,7 +1273,9 @@ impl WorkDb {
 
         let mut updated_parent = parent.clone();
         updated_parent.description = description;
-        if !in_scope_findings.is_empty() {
+        let unminted_ordinary_task =
+            self.maybe_materialize_unminted_ordinary_findings_in_tx(ctx, &updated_parent, cycle_root_id, proposal_id)?;
+        let accepted_scope_task = if !in_scope_findings.is_empty() {
             self.materialize_held_scope_findings(
                 ctx,
                 &updated_parent,
@@ -1281,8 +1283,10 @@ impl WorkDb {
                 proposal_id,
                 CHOICE_IN_SCOPE,
                 &in_scope_findings,
-            )?;
-        }
+            )?
+        } else {
+            None
+        };
         if !follow_up_findings.is_empty() {
             self.materialize_held_scope_findings(
                 ctx,
@@ -1293,7 +1297,191 @@ impl WorkDb {
                 &follow_up_findings,
             )?;
         }
+        reconcile_verdict_after_scope_answer_in_tx(
+            ctx.tx,
+            proposal_id,
+            unminted_ordinary_task.as_ref().or(accepted_scope_task.as_ref()),
+        )?;
         Ok(())
+    }
+
+    fn maybe_materialize_unminted_ordinary_findings_in_tx(
+        &self,
+        ctx: &mut ScopeGateTx<'_, '_>,
+        origin: &Task,
+        cycle_root_id: &str,
+        proposal_id: &str,
+    ) -> Result<Option<Task>> {
+        struct WarrantedVerdictRow {
+            id: String,
+            head_sha: Option<String>,
+            batch_id: Option<String>,
+            revision_task_id: Option<String>,
+            held_back_json: String,
+        }
+        let verdict_row = ctx
+            .tx
+            .query_row(
+                "SELECT id, head_sha, batch_id, revision_task_id, held_back_finding_ids_json
+                 FROM pr_review_verdicts
+                 WHERE proposal_id = ?1
+                   AND revision_warranted = 1
+                   AND gate_outcome = ?2",
+                params![proposal_id, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS],
+                |row| {
+                    Ok(WarrantedVerdictRow {
+                        id: row.get(0)?,
+                        head_sha: row.get(1)?,
+                        batch_id: row.get(2)?,
+                        revision_task_id: row.get(3)?,
+                        held_back_json: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(WarrantedVerdictRow {
+            id: verdict_id,
+            head_sha: verdict_head_sha,
+            batch_id,
+            revision_task_id: existing_revision_id,
+            held_back_json,
+        }) = verdict_row
+        else {
+            return Ok(None);
+        };
+        if existing_revision_id.is_some() {
+            return Ok(None);
+        }
+        let Some(proposal) = crate::proposals::find_worker_proposal_by_id(ctx.tx, proposal_id)? else {
+            return Ok(None);
+        };
+        let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(&proposal.payload_json)?;
+        let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
+        let phase = batch_id
+            .as_deref()
+            .and_then(|id| {
+                ctx.tx
+                    .query_row("SELECT phase FROM pr_review_batches WHERE id = ?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|raw| raw.parse::<boss_protocol::ReviewBatchPhase>().ok())
+            .unwrap_or(verdict.phase);
+        let created_via = if phase == boss_protocol::ReviewBatchPhase::PostMerge {
+            format!("{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX}{proposal_id}")
+        } else {
+            format!("{CREATED_VIA_PR_REVIEW_PREFIX}{proposal_id}")
+        };
+        if let Some(existing) = existing_review_findings_work_item(ctx.tx, &created_via)? {
+            return Ok(Some(existing));
+        }
+        let stored_origin_head: Option<String> = ctx
+            .tx
+            .query_row(
+                "SELECT NULLIF(TRIM(pr_head_sha), '') FROM tasks WHERE id = ?1",
+                [cycle_root_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if phase == boss_protocol::ReviewBatchPhase::PreMerge
+            && let (Some(current_head), Some(reviewed_head)) = (
+                stored_origin_head.as_deref(),
+                verdict_head_sha
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!verdict.target_sha.is_empty()).then_some(verdict.target_sha.as_str())),
+            )
+            && current_head != reviewed_head
+        {
+            let skip = format!("stale_head: PR head moved to {current_head} before findings revision could be created");
+            ctx.tx.execute(
+                "UPDATE pr_review_verdicts SET revision_skip_reason = ?2 WHERE id = ?1 AND revision_task_id IS NULL",
+                params![verdict_id, skip],
+            )?;
+            return Ok(None);
+        }
+        let held_back_ids: Vec<String> = serde_json::from_str(&held_back_json).unwrap_or_default();
+        let remaining = remaining_in_scope_findings_for_proposal(
+            ctx.tx,
+            cycle_root_id,
+            proposal_id,
+            &verdict,
+            &held_back_ids,
+            boss_pr_review::AlwaysOnCategoryBar::Any,
+        )?;
+        if remaining.findings.is_empty() {
+            return Ok(None);
+        }
+        let mut ordinary_verdict = verdict.clone();
+        ordinary_verdict.findings = remaining.findings;
+        let review_result = ordinary_verdict.to_review_result();
+        let origin_meta = ReviewOrigin {
+            pr_number: origin
+                .pr_url
+                .as_deref()
+                .and_then(stored_pr_number)
+                .or(origin.origin_pr_number),
+        };
+        let previously_rejected_section = render_previously_rejected_section(&remaining.previously_rejected);
+        let mut open_instructions = boss_pr_review::render_revision_instructions(&review_result, origin_meta);
+        open_instructions.push_str(&previously_rejected_section);
+        let mut closed_instructions = instructions_for_closed_origin(&origin.pr_url, &review_result, origin_meta);
+        closed_instructions.push_str(&previously_rejected_section);
+        let open_title = boss_pr_review::render_revision_title(origin_meta, review_result.findings.len());
+        let closed_title = boss_pr_review::render_post_merge_followup_title(origin_meta, review_result.findings.len());
+        if phase == boss_protocol::ReviewBatchPhase::PostMerge {
+            let followup = insert_review_findings_followup(
+                ctx.tx,
+                ReviewFindingsFollowupInsert::builder()
+                    .product_id(origin.product_id.clone())
+                    .name(closed_title)
+                    .created_via(created_via)
+                    .description(closed_instructions)
+                    .chain_root_id(cycle_root_id)
+                    .reasoning(ReasoningMode::Standard)
+                    .build(),
+            )?;
+            if task_accepts_execution(&followup) {
+                reconcile_work_item_execution(
+                    ctx.tx,
+                    &mut ExecutionReconcileResult::default(),
+                    &followup.id,
+                    ExecutionKind::ChoreImplementation,
+                    ExecutionStatus::Ready,
+                )?;
+            }
+            return Ok(Some(followup));
+        }
+        match materialize_revision_or_closed_followup_in_tx(
+            ctx,
+            origin,
+            cycle_root_id,
+            ScopeRevisionTexts {
+                created_via,
+                open_title,
+                closed_title,
+                open_instructions,
+                closed_instructions,
+            },
+        ) {
+            Ok(task) => Ok(Some(task)),
+            Err(error) => {
+                // Leave the verdict eligible for the periodic recovery sweep if
+                // the live PR-open check fails transiently while recording the
+                // human's scope answer.
+                tracing::warn!(
+                    cycle_root_id,
+                    proposal_id,
+                    ?error,
+                    "review_scope_gate: deferred remaining-findings revision creation to recovery sweep",
+                );
+                Ok(None)
+            }
+        }
     }
 
     fn materialize_held_scope_findings(
@@ -1304,7 +1492,7 @@ impl WorkDb {
         proposal_id: &str,
         choice: &str,
         findings: &[ConsolidatedFinding],
-    ) -> Result<()> {
+    ) -> Result<Option<Task>> {
         let review_result = scope_findings_review_result(origin.pr_url.as_deref().unwrap_or(""), findings);
         let origin_meta = ReviewOrigin {
             pr_number: origin
@@ -1345,57 +1533,217 @@ impl WorkDb {
                     ExecutionStatus::Ready,
                 )?;
             }
-            return Ok(());
+            return Ok(None);
         }
-        let input = CreateRevisionInput::builder()
-            .parent_task_id(cycle_root_id)
-            .description(instructions)
-            .name(title)
-            .created_via(created_via)
-            .reasoning(ReasoningMode::Standard)
-            .build();
-        match assert_parent_revisable_and_insert_as_actor_with_provenance(
-            ctx.pending,
-            ctx.tx,
-            input,
-            ctx.pr_checker,
-            ctx.attribution.actor,
-            ctx.attribution.provenance,
-        ) {
-            Ok(_) => Ok(()),
-            Err(error) if origin_not_revisable(&error) => {
-                let followup = insert_review_findings_followup(
-                    ctx.tx,
-                    ReviewFindingsFollowupInsert::builder()
-                        .product_id(origin.product_id.clone())
-                        .name(boss_pr_review::render_post_merge_followup_title(
-                            origin_meta,
-                            findings.len(),
-                        ))
-                        .created_via(format!("{CREATED_VIA_ACCEPTED_PREFIX}{proposal_id}"))
-                        .description(instructions_for_closed_origin(
-                            &origin.pr_url,
-                            &review_result,
-                            origin_meta,
-                        ))
-                        .chain_root_id(cycle_root_id)
-                        .reasoning(ReasoningMode::Standard)
-                        .build(),
-                )?;
-                if task_accepts_execution(&followup) {
-                    reconcile_work_item_execution(
-                        ctx.tx,
-                        &mut ExecutionReconcileResult::default(),
-                        &followup.id,
-                        ExecutionKind::ChoreImplementation,
-                        ExecutionStatus::Ready,
-                    )?;
-                }
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        let closed_title = boss_pr_review::render_post_merge_followup_title(origin_meta, findings.len());
+        let closed_instructions = instructions_for_closed_origin(&origin.pr_url, &review_result, origin_meta);
+        materialize_revision_or_closed_followup_in_tx(
+            ctx,
+            origin,
+            cycle_root_id,
+            ScopeRevisionTexts {
+                created_via,
+                open_title: title,
+                closed_title,
+                open_instructions: instructions,
+                closed_instructions,
+            },
+        )
+        .map(Some)
     }
+}
+
+struct ScopeRevisionTexts {
+    created_via: String,
+    open_title: String,
+    closed_title: String,
+    open_instructions: String,
+    closed_instructions: String,
+}
+
+fn materialize_revision_or_closed_followup_in_tx(
+    ctx: &mut ScopeGateTx<'_, '_>,
+    origin: &Task,
+    cycle_root_id: &str,
+    texts: ScopeRevisionTexts,
+) -> Result<Task> {
+    let input = CreateRevisionInput::builder()
+        .parent_task_id(cycle_root_id)
+        .description(texts.open_instructions)
+        .name(texts.open_title)
+        .created_via(texts.created_via.clone())
+        .reasoning(ReasoningMode::Standard)
+        .build();
+    match assert_parent_revisable_and_insert_as_actor_with_provenance(
+        ctx.pending,
+        ctx.tx,
+        input,
+        ctx.pr_checker,
+        ctx.attribution.actor,
+        ctx.attribution.provenance,
+    ) {
+        Ok(task) => Ok(task),
+        Err(error) if origin_not_revisable(&error) => {
+            let followup = insert_review_findings_followup(
+                ctx.tx,
+                ReviewFindingsFollowupInsert::builder()
+                    .product_id(origin.product_id.clone())
+                    .name(texts.closed_title)
+                    .created_via(texts.created_via)
+                    .description(texts.closed_instructions)
+                    .chain_root_id(cycle_root_id)
+                    .reasoning(ReasoningMode::Standard)
+                    .build(),
+            )?;
+            if task_accepts_execution(&followup) {
+                reconcile_work_item_execution(
+                    ctx.tx,
+                    &mut ExecutionReconcileResult::default(),
+                    &followup.id,
+                    ExecutionKind::ChoreImplementation,
+                    ExecutionStatus::Ready,
+                )?;
+            }
+            Ok(followup)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) struct RemainingProposalFindings {
+    pub findings: Vec<ConsolidatedFinding>,
+    pub previously_rejected: Vec<HeldBackRejection>,
+    pub accepted_scope_task: Option<Task>,
+    pub skip_reason_when_empty: &'static str,
+}
+
+/// Remaining in-scope findings on `proposal_id` that have not been resolved or
+/// held by a scope decision or silenced by a standing disposition.
+pub(crate) fn remaining_in_scope_findings_for_proposal(
+    conn: &Connection,
+    cycle_root_id: &str,
+    proposal_id: &str,
+    verdict: &boss_pr_review::SupervisorVerdict,
+    held_back_finding_ids: &[String],
+    bar: boss_pr_review::AlwaysOnCategoryBar,
+) -> Result<RemainingProposalFindings> {
+    let mut stmt = conn.prepare(
+        "SELECT finding_id, finding_key, answer
+         FROM pr_review_scope_decisions
+         WHERE proposal_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![proposal_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut scope_by_id = HashMap::new();
+    let mut scope_by_key = HashMap::new();
+    let mut has_unanswered_scope = false;
+    let mut has_any_scope = false;
+    for row in rows {
+        let (finding_id, finding_key, answer) = row?;
+        has_any_scope = true;
+        if answer == ANSWER_UNANSWERED {
+            has_unanswered_scope = true;
+        }
+        scope_by_id.insert(finding_id, answer.clone());
+        scope_by_key.insert(finding_key, answer);
+    }
+
+    let accepted_scope_task = live_task_for_created_via(conn, &format!("{CREATED_VIA_ACCEPTED_PREFIX}{proposal_id}"))?;
+    let suppressed_keys = suppressed_keys_for_cycle(conn, cycle_root_id, Some(proposal_id))?;
+    let standing_rejections = standing_rejections_for_cycle(conn, cycle_root_id)?;
+    let held_back_set: HashSet<&str> = held_back_finding_ids.iter().map(String::as_str).collect();
+
+    let mut candidate_ordinary = Vec::new();
+    for finding in &verdict.findings {
+        let id = finding.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if id.is_some_and(|id| held_back_set.contains(id)) {
+            continue;
+        }
+        let key = finding_identity_key(&finding.file, &finding.title);
+        let scope_answer = id
+            .and_then(|id| scope_by_id.get(id))
+            .or_else(|| finding.scope_expanding.then(|| scope_by_key.get(&key)).flatten());
+        if let Some(answer) = scope_answer {
+            if answer == ANSWER_IN_SCOPE && accepted_scope_task.is_none() {
+                candidate_ordinary.push(finding.clone());
+            }
+            continue;
+        }
+        if finding.scope_expanding {
+            continue;
+        }
+        candidate_ordinary.push(finding.clone());
+    }
+
+    let (mut findings, previously_rejected) = hold_back_standing_rejections(&candidate_ordinary, &standing_rejections);
+    if bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove {
+        findings.retain(|finding| boss_pr_review::is_critical_or_high(&finding.severity));
+    }
+
+    let skip_reason_when_empty = if has_unanswered_scope {
+        crate::review_verdicts::REVISION_SKIP_HELD_FOR_SCOPE_DECISION
+    } else if has_any_scope {
+        crate::review_verdicts::REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION
+    } else if !held_back_finding_ids.is_empty() || previously_rejected.iter().any(|row| row.silenced) {
+        crate::review_verdicts::REVISION_SKIP_HELD_BACK_STANDING_DISPOSITIONS
+    } else if bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove && !verdict.findings.is_empty() {
+        "findings below post-merge high-severity bar"
+    } else if !suppressed_keys.is_empty() && !verdict.findings.is_empty() {
+        crate::review_verdicts::REVISION_SKIP_COVERED_BY_PRIOR_SCOPE_DECISIONS
+    } else {
+        "no remaining in-scope findings to materialize"
+    };
+
+    Ok(RemainingProposalFindings {
+        findings,
+        previously_rejected,
+        accepted_scope_task,
+        skip_reason_when_empty,
+    })
+}
+
+fn reconcile_verdict_after_scope_answer_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    proposal_id: &str,
+    materialized_task: Option<&Task>,
+) -> Result<()> {
+    if let Some(task) = materialized_task {
+        tx.execute(
+            "UPDATE pr_review_verdicts
+             SET revision_task_id = ?2, revision_skip_reason = NULL
+             WHERE proposal_id = ?1 AND revision_task_id IS NULL",
+            params![proposal_id, task.id],
+        )?;
+        return Ok(());
+    }
+    let has_unanswered: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pr_review_scope_decisions
+             WHERE proposal_id = ?1 AND answer = 'unanswered'
+         )",
+        params![proposal_id],
+        |row| row.get(0),
+    )?;
+    if !has_unanswered {
+        tx.execute(
+            "UPDATE pr_review_verdicts
+             SET revision_skip_reason = ?2
+             WHERE proposal_id = ?1
+               AND revision_task_id IS NULL
+               AND (revision_skip_reason IS NULL OR revision_skip_reason = ?3)",
+            params![
+                proposal_id,
+                crate::review_verdicts::REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION,
+                crate::review_verdicts::REVISION_SKIP_HELD_FOR_SCOPE_DECISION,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn scope_findings_review_result(pr_url: &str, findings: &[ConsolidatedFinding]) -> boss_pr_review::ReviewResult {

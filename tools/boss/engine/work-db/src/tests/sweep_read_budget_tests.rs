@@ -223,6 +223,14 @@ fn recurring_reads() -> Vec<Read> {
         ("review verdict applier", "10 s", READ_BUDGET_PAGES, |db| {
             db.list_proposed_review_verdicts().unwrap();
         }),
+        (
+            "review verdict applier: unmaterialized warranted recovery",
+            "10 s",
+            READ_BUDGET_PAGES,
+            |db| {
+                db.list_unmaterialized_warranted_review_verdicts().unwrap();
+            },
+        ),
         ("scheduler beat: unexplained waits", "15 s", READ_BUDGET_PAGES, |db| {
             db.list_unexplained_dispatch_waits().unwrap();
         }),

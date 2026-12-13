@@ -224,6 +224,36 @@ pub(crate) fn apply_pending_review_verdicts_with(
             }
         }
     }
+    for candidate in db.list_unmaterialized_warranted_review_verdicts()? {
+        let pre_merge = candidate
+            .batch_id
+            .as_deref()
+            .and_then(|id| db.review_batch(id).ok().flatten())
+            .is_none_or(|batch| batch.phase == boss_protocol::ReviewBatchPhase::PreMerge);
+        let bar = experiments.severity_gate_bar(&candidate.work_item_id, pre_merge);
+        match db.recover_unmaterialized_review_verdict(&candidate, pr_checker, bar, experiments.keep_minor_review_fix())
+        {
+            Ok(recovered) => {
+                if recovered.changed_pr.is_some() || recovered.remediation_id.is_some() {
+                    stats.applied += 1;
+                }
+                if recovered.remediation_id.is_some() {
+                    stats.created_work += 1;
+                }
+                stats.attentions.extend(recovered.attentions);
+                stats.changed_prs.extend(recovered.changed_pr);
+            }
+            Err(error) => {
+                stats.failed += 1;
+                tracing::warn!(
+                    verdict_id = %candidate.verdict_id,
+                    proposal_id = %candidate.proposal_id,
+                    ?error,
+                    "review-verdict recovery failed; leaving the verdict unmaterialized for retry",
+                );
+            }
+        }
+    }
     Ok(stats)
 }
 

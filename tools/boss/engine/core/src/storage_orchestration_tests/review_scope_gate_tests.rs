@@ -521,6 +521,9 @@ fn in_scope_scope_gate_answer_mints_a_revision() {
         "{}",
         revision.description
     );
+    let verdict = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert_eq!(verdict.revision_task_id.as_deref(), Some(revision_id.as_str()));
+    assert_eq!(verdict.revision_skip_reason, None);
 }
 
 #[test]
@@ -1076,4 +1079,360 @@ fn delta_round_two_reemitting_held_finding_mints_no_revision_and_keeps_one_decis
     assert_eq!(live_decisions, 1, "no second decision chore may be raised");
     let stats = db.review_scope_stats(&Default::default()).unwrap();
     assert_eq!(stats.totals.findings_held, 1);
+}
+
+fn seven_finding_scoped_high_and_six_ordinary_medium_payload(batch_id: &str, target_sha: &str) -> String {
+    serde_json::json!({
+        "batch_id": batch_id,
+        "verdict": {
+            "batch_id": batch_id,
+            "pr_url": super::PR_URL,
+            "target_sha": target_sha,
+            "phase": "pre_merge",
+            "summary": "One scope-expanding high finding and six in-scope medium findings.",
+            "revision_warranted": true,
+            "findings": [
+                {
+                    "id": "C1",
+                    "severity": "high",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "file": "src/experiments.rs",
+                    "title": "Backfill historical experiment assignments across stored products",
+                    "detail": "Requires migrating stored data across products.",
+                    "sources": ["claude-1"],
+                    "scope_expanding": true,
+                    "scope_reason": "A"
+                },
+                {
+                    "id": "C2",
+                    "severity": "medium",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "file": "src/arms.rs",
+                    "title": "Arm bucket hash skips driver normalization",
+                    "detail": "Normalize driver slug before hashing.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C3",
+                    "severity": "medium",
+                    "category": "edgecase",
+                    "confidence": "high",
+                    "file": "src/arms.rs",
+                    "title": "Empty product id falls back to control arm",
+                    "detail": "Reject empty product ids before assignment.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C4",
+                    "severity": "medium",
+                    "category": "tests",
+                    "confidence": "high",
+                    "file": "src/arms_tests.rs",
+                    "title": "Balance test omits multi-product distribution check",
+                    "detail": "Cover two products across all drivers.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C5",
+                    "severity": "medium",
+                    "category": "architecture",
+                    "confidence": "medium",
+                    "file": "src/eligibility.rs",
+                    "title": "Eligibility check runs after arm lookup",
+                    "detail": "Check eligibility before reading or assigning an arm.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C6",
+                    "severity": "medium",
+                    "category": "readability",
+                    "confidence": "high",
+                    "file": "src/report.rs",
+                    "title": "Imbalance ratio label swaps numerator and denominator",
+                    "detail": "Align label with computed treatment/control ratio.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C7",
+                    "severity": "low",
+                    "category": "tests",
+                    "confidence": "medium",
+                    "file": "src/report_tests.rs",
+                    "title": "Zero-arm product edge case lacks assertion",
+                    "detail": "Assert empty arm table renders N/A.",
+                    "sources": ["claude-1"]
+                }
+            ],
+            "contradictions": [
+                {
+                    "file": "src/eligibility.rs",
+                    "description": "Whether arm assignment runs on ineligible tasks",
+                    "positions": [
+                        { "role": "claude", "claim": "Runs before eligibility check" }
+                    ],
+                    "resolution": "Confirmed in src/eligibility.rs that lookup precedes the guard.",
+                    "resolved_in_favor_of": "claude"
+                }
+            ]
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn warranted_verdict_with_scope_decision_on_one_finding_mints_revision_for_remaining_findings() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(
+        &db,
+        "be8675a",
+        seven_finding_scoped_high_and_six_ordinary_medium_payload,
+        "warranted-plus-scope-c1",
+    );
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'be8675a' WHERE id = ?1",
+            params![root_id],
+        )
+        .unwrap();
+
+    let applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &proposal_id,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    let revision_id = applied
+        .remediation_id
+        .expect("warranted verdict must mint a findings revision for C2-C7");
+    let revision = read_task(&db, &revision_id);
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert!(
+        !revision
+            .description
+            .contains("Backfill historical experiment assignments"),
+        "scope-expanding C1 must be excluded from the automatic revision: {}",
+        revision.description
+    );
+    for expected in [
+        "Arm bucket hash skips driver normalization",
+        "Empty product id falls back to control arm",
+        "Balance test omits multi-product distribution check",
+        "Eligibility check runs after arm lookup",
+        "Imbalance ratio label swaps numerator and denominator",
+        "Zero-arm product edge case lacks assertion",
+    ] {
+        assert!(
+            revision.description.contains(expected),
+            "missing in-scope finding `{expected}` in revision description: {}",
+            revision.description
+        );
+    }
+
+    let decision_id = live_scope_decision_id(&db, &root_id).expect("C1 must raise a scope decision");
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("be8675a"),
+    )
+    .unwrap();
+
+    let verdict = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    assert!(verdict.revision_warranted);
+    assert_eq!(verdict.revision_task_id.as_deref(), Some(revision_id.as_str()));
+    assert_eq!(verdict.revision_skip_reason, None);
+
+    let runtime = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("revision_pending"));
+    assert!(
+        !runtime
+            .dispatch_wait_label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("human review decision"),
+        "wait label must never claim a human decision is pending: {:?}",
+        runtime.dispatch_wait_label
+    );
+}
+
+#[test]
+fn stuck_warranted_verdict_after_scope_decision_recovers_missing_revision_on_next_evaluation() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(
+        &db,
+        "be8675a",
+        seven_finding_scoped_high_and_six_ordinary_medium_payload,
+        "stuck-after-scope-c1",
+    );
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'be8675a' WHERE id = ?1",
+            params![root_id],
+        )
+        .unwrap();
+
+    // Apply and answer C1 as separate work, then remove the minted revision and
+    // clear revision_task_id to reproduce an item already stuck before this fix.
+    let applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &proposal_id,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    let initial_revision_id = applied.remediation_id.unwrap();
+    let decision_id = live_scope_decision_id(&db, &root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("be8675a"),
+    )
+    .unwrap();
+    {
+        let conn = raw(&db);
+        conn.execute(
+            "DELETE FROM work_executions WHERE work_item_id = ?1",
+            params![initial_revision_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![initial_revision_id])
+            .unwrap();
+        conn.execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = NULL, revision_skip_reason = NULL WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    }
+
+    // No open questions, no revisions: card wait text must reflect awaiting revision creation,
+    // never "waiting for a human review decision".
+    let before_eval_runtime = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(
+        before_eval_runtime.dispatch_wait_reason.as_deref(),
+        Some("revision_pending")
+    );
+    assert_eq!(
+        before_eval_runtime.dispatch_wait_label.as_deref(),
+        Some("waiting for its findings revision to be created")
+    );
+
+    // Next evaluation pass recovers the stuck item and mints the C2-C7 revision.
+    let stats = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.created_work, 1);
+
+    let verdict = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    let recovered_revision_id = verdict
+        .revision_task_id
+        .expect("recovery pass must mint and link the missing revision");
+    assert_eq!(verdict.revision_skip_reason, None);
+    let recovered = read_task(&db, &recovered_revision_id);
+    assert_eq!(recovered.kind, TaskKind::Revision);
+    assert!(
+        !recovered
+            .description
+            .contains("Backfill historical experiment assignments"),
+        "resolved scope finding C1 must remain excluded: {}",
+        recovered.description
+    );
+    assert!(
+        recovered
+            .description
+            .contains("Arm bucket hash skips driver normalization"),
+        "{}",
+        recovered.description
+    );
+
+    let after_eval_runtime = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(
+        after_eval_runtime.dispatch_wait_reason.as_deref(),
+        Some("revision_pending")
+    );
+    let label = after_eval_runtime
+        .dispatch_wait_label
+        .as_deref()
+        .expect("revision_pending wait must carry a label");
+    assert!(
+        label.contains("PR #42 review: 6 finding(s)") && !label.contains("human"),
+        "expected label pointing at the recovered 6-finding revision, got: {label}"
+    );
+
+    // Second pass is a no-op and the unmaterialized partial index is empty.
+    assert!(db.list_unmaterialized_warranted_review_verdicts().unwrap().is_empty());
+    let second = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(second.created_work, 0);
+}
+
+#[test]
+fn scoped_only_verdict_records_skip_reason_and_clears_human_decision_wait_once_answered() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-scoped", scoped_only_verdict_payload, "scoped-skip-wait");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-scoped' WHERE id = ?1",
+            params![root_id],
+        )
+        .unwrap();
+
+    assert!(
+        apply_verdict(&db, &proposal_id, &open_head("head-scoped"))
+            .unwrap()
+            .is_none()
+    );
+
+    let verdict_while_open = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    assert!(verdict_while_open.revision_warranted);
+    assert_eq!(verdict_while_open.revision_task_id, None);
+    assert_eq!(
+        verdict_while_open.revision_skip_reason.as_deref(),
+        Some(crate::work::REVISION_SKIP_HELD_FOR_SCOPE_DECISION)
+    );
+    let runtime_while_open = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(
+        runtime_while_open.dispatch_wait_label.as_deref(),
+        Some("waiting for a human review decision"),
+        "while the scope operator question is open, waiting for a human review decision is truthful"
+    );
+
+    let decision_id = live_scope_decision_id(&db, &root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("head-scoped"),
+    )
+    .unwrap();
+
+    let verdict_after = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    assert_eq!(verdict_after.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+    assert_eq!(
+        verdict_after.revision_skip_reason.as_deref(),
+        Some(crate::work::REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION)
+    );
+    let runtime_after = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(runtime_after.dispatch_wait_reason.as_deref(), Some("review_complete"));
+    assert_eq!(
+        runtime_after.dispatch_wait_label.as_deref(),
+        Some("review complete; waiting for checks and merge handling")
+    );
 }
