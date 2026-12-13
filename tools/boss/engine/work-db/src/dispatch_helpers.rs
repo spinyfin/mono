@@ -2075,7 +2075,8 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     // One operation for this request: stale-governing abandonment, status
     // clears, and flag writes share an `operation_id`.
     let operation = crate::task_status_audit::begin_operation_on(conn)?;
-    if input.force {
+    let force = input.force;
+    if force {
         input.explicit_start = true;
     }
     let restore_review =
@@ -2093,12 +2094,17 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
                 "UPDATE work_executions SET continuation_admitted = 1 WHERE id = ?1",
                 [&execution.id],
             )?;
-        } else {
+        } else if !(force && execution.status == ExecutionStatus::Ready) {
             // An owner or board start labels only rows with no provenance or a
             // reconcile stamp. A reused pending row already stamped
             // `progression:<exec>` keeps that stamp, matching restart_item.
             // `owner_started_at` still records the human start so supersede
             // can refuse even while the progression stamp stays.
+            //
+            // Forced CLI launches (`force = true`, i.e. `bossctl agents launch`)
+            // defer this stamp to `claim_execution_for_forced_dispatch` when
+            // the row is `ready`, so preflight, pause, pool-cap, or reservation
+            // refusals never leave a durable admission grant behind.
             stamp_owner_or_board_start(conn, &execution.id)?;
         }
     }

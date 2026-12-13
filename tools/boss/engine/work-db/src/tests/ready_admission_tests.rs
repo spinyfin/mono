@@ -721,3 +721,80 @@ fn marking_human_driven_revokes_existing_admission_markers() {
         .unwrap();
     assert_held(&db, &execution);
 }
+
+#[test]
+fn background_coordinator_restart_after_stop_admits_with_autostart_off_and_is_revocable() {
+    let (db, task, execution) = fixture("bg-coordinator-stop-restart");
+    db.start_execution_run(&execution.id, "worker", "repo", "lease", "ws", "/tmp/ws")
+        .unwrap();
+    let run_id: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM work_runs WHERE execution_id = ?1",
+            [&execution.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap().autostart);
+
+    db.enqueue_gatekeeper_live_signal(
+        &execution.id,
+        boss_protocol::GatekeeperTriggerKind::LiveBlocked,
+        "stuck",
+    )
+    .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&task.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: event.id,
+        spawn_token: "session".into(),
+    };
+
+    // Stop the live run via the background coordinator; this demotes the task
+    // from `active` to `todo` while `autostart` remains 0.
+    db.apply_gatekeeper_mutation(&binding, boss_protocol::FrontendRequest::StopRun { run_id }, |_| true)
+        .unwrap();
+    let stopped_task = query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap();
+    assert_eq!(stopped_task.status, TaskStatus::Todo);
+    assert!(!stopped_task.autostart);
+
+    // Restarting via the background coordinator must admit the new ready row
+    // without stamping `owner_started_at` or re-arming `tasks.autostart`.
+    let restart = db
+        .apply_gatekeeper_mutation(
+            &binding,
+            boss_protocol::FrontendRequest::RequestExecution {
+                input: RequestExecutionInput::builder().work_item_id(&task.id).build(),
+            },
+            |_| false,
+        )
+        .unwrap();
+    let boss_protocol::FrontendEvent::ExecutionRequested { execution: restarted } = restart.response else {
+        panic!("expected ExecutionRequested");
+    };
+    assert_eq!(restarted.status, ExecutionStatus::Ready);
+    let restarted_owner_started: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_started_at FROM work_executions WHERE id = ?1",
+            [&restarted.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(restarted_owner_started, None);
+    assert!(!query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap().autostart);
+    assert!(
+        db.list_ready_executions().unwrap().iter().any(|e| e.id == restarted.id),
+        "restarted execution must be admitted for dispatch"
+    );
+
+    // Owner revocation (e.g. pausing autostart or marking human_driven) must
+    // still revoke that execution-level grant.
+    db.update_work_item(&task.id, WorkItemPatch::builder().autostart(false).build())
+        .unwrap();
+    assert_held(&db, &restarted);
+}

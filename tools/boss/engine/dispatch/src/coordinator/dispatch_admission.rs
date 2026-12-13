@@ -13,7 +13,7 @@
 //! path build on it, so a confirmation the app renders can never promise
 //! something the mutating request doesn't also honor.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::bail;
 use boss_protocol::{
@@ -390,21 +390,27 @@ impl ExecutionCoordinator {
         }
 
         // Every non-pause constraint clears, and the pause is a fresh,
-        // overridable, operator-origin pause. Capture the pre-existing
-        // non-terminal execution ids so we can tell "reused an execution
-        // that predated this request" (leave it alone on refusal) from "we
-        // created this row" (cancel it on refusal — no residue).
-        let pre_existing: HashSet<String> = self
+        // overridable, operator-origin pause. Capture pre-existing non-terminal
+        // executions and their explicit-start stamps so we can tell "reused an
+        // execution that predated this request" (restore its pre-request stamp
+        // on refusal so no durable admission grant leaks) from "we created this
+        // row" (cancel it on refusal — no residue).
+        let pre_existing_stamps: HashMap<String, crate::work::ExplicitStartStampSnapshot> = self
             .work_db
-            .list_executions(Some(&work_item_id))
+            .list_executions(Some(&admission.work_item_id))
             .unwrap_or_default()
             .into_iter()
             .filter(|e| !e.status.is_terminal())
-            .map(|e| e.id)
+            .filter_map(|e| {
+                self.work_db
+                    .snapshot_explicit_start_stamp_for_execution(&e.id)
+                    .ok()
+                    .map(|snap| (e.id, snap))
+            })
             .collect();
 
         let execution = self.request_execution_via_db(input, live_states)?;
-        let was_new = !pre_existing.contains(&execution.id);
+        let prior_stamp = pre_existing_stamps.get(&execution.id);
 
         if execution.status != ExecutionStatus::Ready {
             // Idempotent path: an already-live execution already owns the
@@ -459,7 +465,19 @@ impl ExecutionCoordinator {
             .dispatch_wait_reason
             .clone()
             .unwrap_or_else(|| "blocked after the pause was set aside (reason not recorded)".to_string());
-        if was_new {
+        if let Some(prior_stamp) = prior_stamp {
+            if let Err(err) = self
+                .work_db
+                .restore_explicit_start_stamp_if_unclaimed(&refreshed.id, prior_stamp)
+            {
+                tracing::warn!(
+                    execution_id = %refreshed.id,
+                    ?err,
+                    "failed to restore explicit-start stamp after refused pause-bypass dispatch",
+                );
+            }
+            self.take_requested_host(&refreshed.id);
+        } else {
             let _ = self.work_db.cancel_execution_with(
                 &refreshed.id,
                 CancelExecutionOpts {

@@ -313,4 +313,41 @@ impl WorkDb {
         tx.commit()?;
         Ok(updated > 0)
     }
+
+    /// Snapshot an execution's explicit-start admission stamp before a
+    /// pause-bypass request mutates it, so a refused bypass can restore an
+    /// existing held row without leaving a durable grant behind.
+    pub fn snapshot_explicit_start_stamp_for_execution(
+        &self,
+        execution_id: &str,
+    ) -> Result<ExplicitStartStampSnapshot> {
+        let conn = self.connect()?;
+        snapshot_explicit_start_stamp(&conn, execution_id)
+    }
+
+    /// Restore a previously snapshotted explicit-start stamp if `execution_id`
+    /// is still unclaimed (`queued`, `ready`, or `waiting_dependency`).
+    pub fn restore_explicit_start_stamp_if_unclaimed(
+        &self,
+        execution_id: &str,
+        snapshot: &ExplicitStartStampSnapshot,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE work_executions
+             SET owner_started_at = ?2,
+                 continuation_admitted = ?3,
+                 created_via = ?4
+             WHERE id = ?1 AND status IN ('queued', 'ready', 'waiting_dependency')",
+            params![
+                execution_id,
+                snapshot.owner_started_at,
+                i64::from(snapshot.continuation_admitted),
+                snapshot.created_via,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
 }

@@ -347,3 +347,195 @@ async fn a_progression_run_is_never_the_breaker_recovery_canary() {
     assert!(runner.calls.lock().await.is_empty());
     assert_eq!(f.db.get_execution(&run.id).unwrap().status, ExecutionStatus::Ready);
 }
+
+#[tokio::test]
+async fn refused_cli_force_launch_leaves_backlog_row_held() {
+    let f = fixture();
+    let cube = Arc::new(FakeCubeClient::default());
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let coord = ExecutionCoordinator::new(
+        f.db.clone(),
+        WorkerPool::new(MAX_WORKER_POOL_SIZE),
+        cube,
+        runner.clone(),
+    );
+    coord.set_dispatch_preflight_block(Some("startup recovery".to_owned()));
+    let coordinator = Arc::new(coord);
+    let live = Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new());
+
+    // 1. Preflight refusal on a Backlog item (`autostart = false`) via the
+    //    `bossctl agents launch` sequence (`request_execution_via_db(force=true)`
+    //    followed by `force_dispatch_with_overflow`).
+    let chore = create_test_chore_manual(&f.db, f.product.clone(), "Backlog force launch");
+    let execution = coordinator
+        .request_execution_via_db(
+            RequestExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .force(true)
+                .build(),
+            live.clone(),
+        )
+        .unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Ready);
+    let err = coordinator
+        .force_dispatch_with_overflow(&execution.id, DispatchAdmission::OperatorForced, false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("startup recovery"), "{err}");
+
+    let owner_started: Option<String> =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT owner_started_at FROM work_executions WHERE id = ?1",
+                [&execution.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(owner_started, None);
+    assert!(
+        !f.db
+            .list_ready_executions()
+            .unwrap()
+            .iter()
+            .any(|e| e.id == execution.id),
+        "refused force launch must not admit Backlog row"
+    );
+
+    // 2. Pool hard-cap refusal after preflight clears: claim wins, worker
+    //    reservation fails, and both claim and stamp are restored.
+    coordinator.set_dispatch_preflight_block(None);
+    let mut occupied = Vec::new();
+    for idx in 0..MAX_WORKER_POOL_SIZE {
+        let holder = format!("other-exec-{idx}");
+        let worker = coordinator.worker_pool().claim_worker(&holder, None).await.unwrap();
+        occupied.push((worker, holder));
+    }
+    let reused = coordinator
+        .request_execution_via_db(
+            RequestExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .force(true)
+                .build(),
+            live,
+        )
+        .unwrap();
+    assert_eq!(reused.id, execution.id);
+    let cap_err = coordinator
+        .force_dispatch_with_overflow(&reused.id, DispatchAdmission::OperatorForced, false)
+        .await
+        .unwrap_err();
+    assert!(
+        boss_protocol::is_pool_hard_cap_refusal(&cap_err.to_string()),
+        "{cap_err}"
+    );
+    assert!(
+        !f.db
+            .list_ready_executions()
+            .unwrap()
+            .iter()
+            .any(|e| e.id == execution.id),
+        "pool-cap refusal must restore the row without leaving a durable grant"
+    );
+
+    // Clearing the slots and draining must still leave the refused Backlog row held.
+    for (worker, holder) in occupied {
+        coordinator.release_worker_and_kick(&worker, &holder, None).await;
+    }
+    coordinator.drain_ready_queue_for_test().await;
+    assert_eq!(
+        f.db.get_execution(&execution.id).unwrap().status,
+        ExecutionStatus::Ready
+    );
+    assert!(runner.calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn refused_pause_bypass_on_existing_held_row_restores_stamp_and_leaves_row_held() {
+    let f = fixture();
+    let cube = Arc::new(FakeCubeClient::default());
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let coordinator = Arc::new(ExecutionCoordinator::new(
+        f.db.clone(),
+        WorkerPool::new(1),
+        cube,
+        runner.clone(),
+    ));
+    let live = Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new());
+
+    // Backlog item (`autostart = false`) with an existing held `ready` row.
+    let chore = create_test_chore_manual(&f.db, f.product.clone(), "Backlog pause bypass");
+    let existing =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    assert!(
+        !f.db
+            .list_ready_executions()
+            .unwrap()
+            .iter()
+            .any(|e| e.id == existing.id)
+    );
+
+    // Operator pause + occupied single worker slot so `evaluate_dispatch_admission`
+    // allows the pause override attempt, then `drain_ready_queue` leaves the row
+    // unclaimed and `dispatch_with_pause_bypass` refuses with "cannot force-start".
+    operator_pause(&coordinator);
+    let occupied = coordinator
+        .worker_pool()
+        .claim_worker("other-exec", None)
+        .await
+        .unwrap();
+
+    let err = coordinator
+        .dispatch_with_pause_bypass(
+            RequestExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .bypass_dispatch_pause(true)
+                .entry_point(boss_protocol::DispatchAdmissionEntryPoint::Cli)
+                .build(),
+            live,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot force-start"), "{err}");
+
+    // The pre-existing row stays `ready`, and its pre-request stamp is restored
+    // so it remains held even after the pause lifts and a slot frees.
+    assert_eq!(f.db.get_execution(&existing.id).unwrap().status, ExecutionStatus::Ready);
+    let (owner_started, continuation_admitted): (Option<String>, i64) =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT owner_started_at, continuation_admitted FROM work_executions WHERE id = ?1",
+                [&existing.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!(owner_started, None);
+    assert_eq!(continuation_admitted, 0);
+    assert!(
+        !f.db
+            .list_ready_executions()
+            .unwrap()
+            .iter()
+            .any(|e| e.id == existing.id)
+    );
+
+    coordinator.resume_dispatch();
+    coordinator.release_worker_and_kick(&occupied, "other-exec", None).await;
+    coordinator.drain_ready_queue_for_test().await;
+    assert_eq!(f.db.get_execution(&existing.id).unwrap().status, ExecutionStatus::Ready);
+    assert!(runner.calls.lock().await.is_empty());
+}
