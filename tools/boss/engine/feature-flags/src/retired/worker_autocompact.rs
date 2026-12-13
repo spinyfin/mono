@@ -5,6 +5,7 @@ use crate::{ApplicableDrivers, RetiredExperiment, RetiredExperimentOutcome};
 pub const ORDER: u32 = 20;
 
 pub const RETIRED: RetiredExperiment = RetiredExperiment {
+    reporting_focus: None,
     key: WORKER_AUTOCOMPACT_EXPERIMENT,
     applicable_drivers: ApplicableDrivers::Only(&["claude"]),
     on: "2026-12-01",
