@@ -101,19 +101,25 @@ extension ChatViewModel {
         return boardSection
     }
 
-    /// True when a navigator question action is a real owner question: the
-    /// named task carries `operatorQuestion`, and its id matches the action's
-    /// attention id when one is present.
+    /// True when a navigator question action is a real owner question: some
+    /// loaded family member carries `operatorQuestion`, and its id matches the
+    /// action's attention id when one is present. The named task is tried
+    /// first; the row itself is always a candidate so a folded revision that
+    /// is not in the work tree cannot hide a matching question on the root.
     func hasOpenOwnerQuestion(in root: NavigatorRoot, for task: WorkTask) -> Bool {
         root.actions.contains { action in
             guard action.kind == "question" else { return false }
-            let askedID = action.taskId ?? task.id
-            let asked = askedID == task.id ? task : self.task(withID: askedID)
-            guard let question = asked?.operatorQuestion else { return false }
-            if let attentionID = action.attentionId, !attentionID.isEmpty {
-                return question.id == attentionID
+            var asked: [WorkTask] = [task]
+            if let askedID = action.taskId, askedID != task.id, let other = self.task(withID: askedID) {
+                asked.append(other)
             }
-            return true
+            return asked.contains { candidate in
+                guard let question = candidate.operatorQuestion else { return false }
+                if let attentionID = action.attentionId, !attentionID.isEmpty {
+                    return question.id == attentionID
+                }
+                return true
+            }
         }
     }
 

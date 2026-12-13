@@ -265,6 +265,18 @@ final class NavigatorSelectionTests: XCTestCase {
         XCTAssertTrue(model.navigatorSections.first { $0.section == .needsAttention }?.rows.isEmpty == true)
     }
 
+    func testOwnerQuestionOnRootStillNeedsAttentionWhenActionNamesMissingRevision() {
+        let root = NavigatorTestFixture.task("root", section: "needs_attention")
+        XCTAssertEqual(root.navigator?.root?.actions.first?.taskId, "revision")
+        XCTAssertEqual(root.operatorQuestion?.id, "question")
+        let model = NavigatorTestFixture.model([root])
+        XCTAssertEqual(model.navigatorSection(for: root), .needsAttention)
+        XCTAssertEqual(
+            model.navigatorSections.first { $0.section == .needsAttention }?.rows.map(\.id),
+            ["root"]
+        )
+    }
+
     func testEngineOrderCountsAndRevisionSearchIgnoreKanbanFilters() {
         let root = NavigatorTestFixture.task(order: "z", project: "alpha")
         let other = NavigatorTestFixture.task("other", order: "a", project: "alpha")
