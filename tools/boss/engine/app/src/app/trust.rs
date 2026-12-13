@@ -297,6 +297,7 @@ impl ServerState {
             PeerClass::Worker { .. } => "worker",
             PeerClass::Progression { .. } => "progression",
             PeerClass::BackgroundCoordinator => "background_coordinator",
+            PeerClass::Coordinator => "coordinator",
             PeerClass::Other => {
                 if self
                     .current_boss_pid()

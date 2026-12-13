@@ -217,16 +217,28 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
     assert_eq!(state.classify_peer(Some(pid())), PeerClass::Coordinator);
     for value in &requests {
         let parsed: FrontendRequest = serde_json::from_value(value.clone()).unwrap();
-        let denial = state
-            .worker_tier_denial(&PeerClass::Coordinator, &parsed)
-            .expect("request_contract + worker_tier_denial must refuse coordinator human-only verbs");
-        assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
-        assert!(
-            state
-                .coordinator_denial(&PeerClass::Coordinator, Some(pid()), &parsed)
-                .is_none(),
-            "background_confinement must not duplicate interactive coordinator policy"
-        );
+        match boss_protocol::request_contract(&parsed).coordinator {
+            boss_protocol::CoordinatorAccess::HumanOnly => {
+                let denial = state
+                    .worker_tier_denial(&PeerClass::Coordinator, &parsed)
+                    .expect("request_contract + worker_tier_denial must refuse coordinator human-only verbs");
+                assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
+                assert!(
+                    state
+                        .coordinator_denial(&PeerClass::Coordinator, Some(pid()), &parsed)
+                        .is_none(),
+                    "background_confinement must not duplicate interactive coordinator policy"
+                );
+            }
+            boss_protocol::CoordinatorAccess::TokenExperimentFlagOnly => {
+                assert!(state.worker_tier_denial(&PeerClass::Coordinator, &parsed).is_none());
+                let denial = state
+                    .coordinator_denial(&PeerClass::Coordinator, Some(pid()), &parsed)
+                    .expect("coordinator_denial must refuse non-experiment flags");
+                assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
+            }
+            boss_protocol::CoordinatorAccess::Allow => panic!("unexpected Allow for {parsed:?}"),
+        }
     }
     assert!(
         state
@@ -274,9 +286,16 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
             state.worker_tier_denial(&worker_peer, &parsed).is_none(),
             "worker_rpc_tier off leaves the worker gate inert; ancestry fallback is the HumanOnly path"
         );
-        let denial = state
-            .worker_tier_denial_for_peer(&worker_peer, Some(pid()), &parsed)
-            .expect("registered worker under coordinator root must be HumanOnly for flag/split verbs");
+        let denial = match boss_protocol::request_contract(&parsed).coordinator {
+            boss_protocol::CoordinatorAccess::HumanOnly => state
+                .worker_tier_denial_for_peer(&worker_peer, Some(pid()), &parsed)
+                .expect("registered worker under coordinator root must be HumanOnly for flag/split verbs"),
+            boss_protocol::CoordinatorAccess::TokenExperimentFlagOnly => state
+                .worker_tier_denial_for_peer(&worker_peer, Some(pid()), &parsed)
+                .or_else(|| state.coordinator_denial(&worker_peer, Some(pid()), &parsed))
+                .expect("registered worker under coordinator root must be HumanOnly for non-experiment flags"),
+            boss_protocol::CoordinatorAccess::Allow => panic!("unexpected Allow for {parsed:?}"),
+        };
         assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
         state.feature_flags.set("worker_rpc_tier", true).unwrap();
         let denial = state
