@@ -117,6 +117,26 @@ pub(super) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A successful design cannot finish until its implementation plan is accepted.
+#[derive(Debug)]
+pub struct ProjectPlanMissing(pub String);
+
+impl std::fmt::Display for ProjectPlanMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProjectPlanMissing {}
+
+pub(super) fn require_complete(conn: &Connection, execution_id: &str) -> Result<()> {
+    if let Some(reason) = refuse_completion_without_plan(conn, execution_id, boss_protocol::RunDoneOutcome::Delivered)?
+    {
+        return Err(ProjectPlanMissing(reason).into());
+    }
+    Ok(())
+}
+
 /// Refuse successful design completion until a validated plan is stored.
 /// Revisions share their parent design's plan; postmortems and other work
 /// have no implementation-plan requirement. Failed/waiting runs remain free

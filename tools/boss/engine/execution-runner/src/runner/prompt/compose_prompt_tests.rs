@@ -2873,3 +2873,29 @@ fn design_guidance_absent_from_non_design_execution_kind() {
         "a chore_implementation execution must not render the design guidance block:\n{prompt}",
     );
 }
+
+#[test]
+fn revision_project_plan_instructions_only_for_design_parents() {
+    for parent_kind in [TaskKind::Design, TaskKind::ProjectTask, TaskKind::DesignPostmortem] {
+        let mut execution = base_execution();
+        execution.kind = ExecutionKind::RevisionImplementation;
+        let work_item = chore_with_pr("https://github.com/org/repo/pull/42");
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&execution)
+                .work_item(&work_item)
+                .workspace_path(Path::new("/tmp/workspace"))
+                .revision_parent_is_design(parent_kind == TaskKind::Design)
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
+        assert_eq!(prompt.contains("propose project-plan"), parent_kind == TaskKind::Design);
+        if parent_kind == TaskKind::Design {
+            assert!(
+                prompt.find("Expected outcome for this run:").unwrap() < prompt.find("propose project-plan").unwrap()
+            );
+            assert!(!prompt.contains("section requirements below"));
+        }
+    }
+}

@@ -916,6 +916,7 @@ mod preserved_work;
 mod products_design;
 mod progression;
 pub mod project_plans;
+pub use project_plans::ProjectPlanMissing;
 mod project_postmortem;
 mod prompt_confirmation;
 mod proposal_apply;

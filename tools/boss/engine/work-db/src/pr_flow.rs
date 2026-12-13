@@ -264,6 +264,12 @@ impl WorkDb {
             );
         }
 
+        if !matches!(
+            target,
+            WorkerPrCompletionTarget::Done | WorkerPrCompletionTarget::DoneUnmerged
+        ) {
+            super::project_plans::require_complete(&tx, execution_id)?;
+        }
         let missing_outcomes = match super::review_outcomes::require_complete(&tx, execution_id) {
             Ok(()) => None,
             Err(err)
@@ -584,6 +590,9 @@ impl WorkDb {
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         if execution.status.is_terminal() {
             return Ok(None);
+        }
+        if confirmed_merged_pr.is_none() {
+            super::project_plans::require_complete(&tx, execution_id)?;
         }
         super::review_outcomes::require_complete(&tx, execution_id)?;
         if !execution.status.is_live() {
