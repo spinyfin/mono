@@ -511,7 +511,10 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
              <file:line, failing command, or test; say what is new>\n\n\
              The engine only treats a re-raise as new evidence when that labelled `New evidence:` line \
              is present and is not a negation (`No new evidence:` or `New evidence: none` does not \
-             count). Repeating the original claim is not new evidence:\n",
+             count). Repeating the original claim is not new evidence. A rejection that cites a repo \
+             rule (`AGENTS.md`, `CLAUDE.md`, `BOSS.md`, or equivalent) stands unless you cite a later \
+             or more specific rule that actually overrides it. Restating the original brief's wording \
+             is not an override and is not new evidence:\n",
         );
         for finding in standing {
             out.push_str(&describe(finding));
@@ -584,6 +587,11 @@ pub fn render_brief_conformance_rubric() -> String {
         flows into the existing findings → revision path. Do not mark it \
         advisory or low-confidence to avoid a revision.\n\
      4. Do **not** trust the PR body as evidence of delivery. Read the diff.\n\
+     5. **Screenshots.** A brief that asks for screenshots \"on the PR\" (or \
+        similar) is **delivered** when the PR body lists each screenshot's \
+        caption and how it was produced. Screenshot evidence lives in Boss \
+        attachments (`boss attach --caption`), not as images or URLs in the \
+        GitHub PR body. Missing GitHub images are not a missing deliverable.\n\
      \n"
     .to_owned()
 }
@@ -732,6 +740,10 @@ mod tests {
         assert!(
             block.contains("New evidence:"),
             "reviewers must be told to emit the labelled line the engine parses: {block}"
+        );
+        assert!(
+            block.contains("A rejection that cites a repo rule"),
+            "a worker's cited-repo-rule rejection must not be re-raised without an overriding rule:\n{block}"
         );
         assert!(block.contains("`f_dup` [high] Stored events duplicate on re-sync (raised by claude_reviewer)"));
         assert!(

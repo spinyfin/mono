@@ -7,9 +7,62 @@
 //! `boss_construct_scan`); only the reviewer-facing rendering lives here,
 //! next to the prompt it is interpolated into.
 //!
+//! [`REPO_RULE_PRECEDENCE_GUIDANCE`] is the standing rule that a finding
+//! must never require the worker to violate a repo instruction file, plus
+//! the attach-only screenshot evidence rule. Every reviewer, supervisor,
+//! delta, and post-merge prompt interpolates it.
+//!
 //! [`render_verdict_submission_block`] is unrelated to those scans: it
 //! renders the fixed instructions telling a reviewer/supervisor role how to
 //! submit its verdict for a given review batch.
+
+/// Shared reviewer/supervisor rule: follow the same repo instruction files
+/// the producing worker followed, never raise a finding that would require
+/// violating them, and treat Boss attachments as the screenshot evidence.
+///
+/// Distinctive phrases the prompt tests pin: "the repo rule wins",
+/// "Screenshot evidence lives in Boss attachments", "Do not demand images
+/// or image URLs in the PR body", "say so as a coverage limitation".
+pub const REPO_RULE_PRECEDENCE_GUIDANCE: &str = "## Repo rules take precedence — CRITICAL\n\
+     \n\
+     Follow the same repo instruction files the producing worker followed, \
+     at the reviewed head: `AGENTS.md`, `CLAUDE.md` / `.claude/CLAUDE.md`, \
+     `BOSS.md`, and equivalent instruction files in the checkout. When this \
+     prompt also carries an injected `[repo-boss-guidance]` block, that is \
+     the same `BOSS.md` the producing worker was given; it is binding too.\n\
+     \n\
+     A finding must never require the worker to violate a repo rule or the \
+     worker's own instructions. When the work-item brief's wording conflicts \
+     with a current repo rule, the repo rule wins and the brief is read in \
+     its light. That conflict is not a finding.\n\
+     \n\
+     Example: a brief that says \"add a screenshot of each new view to the \
+     PR\" is satisfied by `boss attach --caption` screenshots with those \
+     captions listed in the PR body. Demanding images, image URLs, or GitHub \
+     uploads in the PR body would require violating the attach-only \
+     screenshot rule.\n\
+     \n\
+     ### Screenshots\n\
+     \n\
+     Screenshot evidence lives in Boss attachments (`boss attach --caption`), \
+     not on GitHub. Verify that the PR body lists each screenshot's caption \
+     and how it was produced. Do not demand images or image URLs in the PR \
+     body, as committed files, or as GitHub uploads. If you cannot see the \
+     attachments themselves, say so as a coverage limitation — never claim \
+     they are missing, and never raise a finding that they are absent from \
+     the PR body or GitHub.\n\
+     \n";
+
+/// Supervisor-only continuation of [`REPO_RULE_PRECEDENCE_GUIDANCE`]: drop
+/// leaf findings that contradict a repo rule, and do not re-raise a
+/// worker's cited-rule rejection unless the leaf cites an overriding rule.
+pub const SUPERVISOR_REPO_RULE_DROP_GUIDANCE: &str = "Drop any leaf finding that contradicts a \
+     repo rule or would require the worker to violate one; put it in \
+     `rejected` with that reason. A finding a worker already rejected with a \
+     cited repo rule is not re-raised unless the leaf cites a later or more \
+     specific rule that actually overrides it. Restating the original \
+     brief's wording is not an override.\n\
+     \n";
 
 /// Render an authoritative reviewer-prompt block for a set of deterministic
 /// supersession flag lines (from the engine's `hit_lines` helper). Returns an empty string when

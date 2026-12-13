@@ -267,6 +267,15 @@ fn render_review_guide_claude_md(lease_id: &str, workspace_path: &str, boss: &st
          When the guide is ready, submit it once with `{boss} propose review-guide`.\n\
          Do not open a pull request. Do not edit the repository.\n\
          \n\
+         ## Repo instruction files\n\
+         \n\
+         Follow the repo's instruction files at the reviewed head (`AGENTS.md`,\n\
+         `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and equivalents).\n\
+         Screenshot evidence lives in Boss attachments (`boss attach --caption`);\n\
+         the PR body listing captions is the public record. Do not demand images\n\
+         or image URLs in the GitHub PR body. If you cannot see the attachments,\n\
+         report the captions the PR body lists and do not treat the images as absent.\n\
+         \n\
          ## What you can read\n\
          \n\
          - The captured comparison and the pinned sources in your prompt.\n\

@@ -31,7 +31,7 @@ use crate::{
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v3";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v4";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
@@ -62,6 +62,8 @@ Reply with the finished Markdown guide and nothing else: no preamble, no code fe
 4. A walkthrough of the major changes to logic and architecture in a useful reading order, with the most attention on the core change. Include one worked example inside this section: give the input and relevant state, trace the decisive old and new behavior, and show the observable result. Choose an example the implementation or tests support and label invented inputs as illustrative.
 5. A summary of the tests added or changed, and the test infrastructure modified to support them: distinguish added, modified and removed tests, name the important scenarios and what they assert.
 6. `## Evidence`: the validation the change's authors reported in the PR description, as they reported it (\"the author ran X; result Y\" or \"the revision added test Z\"), including commands and results. If the description reports no validation, write \"No validation reported.\" Do not grade or second-guess it.
+
+Screenshot evidence lives in Boss attachments, listed in the Registered screenshots manifest. A brief that asks for screenshots \"on the PR\" is satisfied by those attachments listed by caption in the PR body; the repo rule wins over the brief's wording. Do not demand images or image URLs in the GitHub PR body. If the manifest is empty, say no screenshots are registered. An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing.
 
 This is a review guide, so quote short code excerpts from the supplied source, but no giant diffs. Treat the PR description and code comments as claims to check against the supplied source, and distinguish enforced behavior from convention. Write about the change and its authors in the third person; do not narrate your own process, and do not write about the guide's own limits, what you could not see, or what you did or did not verify. Do not include a merge recommendation. Where the task context says to read a file from a checkout, you have none: use only what is supplied.
 

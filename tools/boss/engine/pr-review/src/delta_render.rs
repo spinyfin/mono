@@ -123,6 +123,7 @@ pub fn render_delta_rereviewer_initial_prompt(
     let rubric = render_delta_rubric_section(&scope, delta.history_rewritten);
     let verdict_submission_block =
         crate::blocks::render_verdict_submission_block(&destination.batch_id, &destination.body_path);
+    let repo_rule_precedence = crate::blocks::REPO_RULE_PRECEDENCE_GUIDANCE;
 
     let last_sha_label = last_reviewed_sha
         .map(|sha| format!("`{sha}`"))
@@ -239,6 +240,7 @@ pub fn render_delta_rereviewer_initial_prompt(
          {merged_parent_deletion_block}\
          {supersession_flag_block}\
          {boss_construct_sweep_block}\
+         {repo_rule_precedence}\
          ## Review steps\n\
          \n\
          1. Your workspace is already checked out to `{target_sha}` — read changed files \
@@ -321,6 +323,7 @@ pub fn render_delta_rereviewer_initial_prompt(
         merged_parent_deletion_block = merged_parent_deletion_block,
         supersession_flag_block = supersession_flag_block,
         boss_construct_sweep_block = boss_construct_sweep_block,
+        repo_rule_precedence = repo_rule_precedence,
         target_sha = target_sha,
         delta_diff_step = delta_diff_step,
         verify_step = verify_step,
@@ -699,6 +702,15 @@ mod tests {
         assert!(prompt.contains("- `tools/boss/engine/completion/src/pr_transition.rs`"));
         assert!(prompt.contains("Whole-PR duplication check — REQUIRED"));
         assert!(prompt.contains("left duplicate copies"));
+
+        assert!(
+            prompt.contains("the repo rule wins"),
+            "delta prompt must state repo-rule precedence:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Screenshot evidence lives in Boss attachments"),
+            "delta prompt must state the attach-only screenshot rule:\n{prompt}"
+        );
 
         // Solo pre-merge verdict submission contract.
         assert!(prompt.contains("\"$BOSS_BIN\" propose review-verdict --batch-id rvb_delta_1"));

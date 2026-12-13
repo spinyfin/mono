@@ -2271,6 +2271,7 @@ mod repo_guidance_prompt_tests {
             (ExecutionKind::RevisionImplementation, true),
             (ExecutionKind::ConflictResolution, true),
             (ExecutionKind::CiRemediation, true),
+            (ExecutionKind::PrReview, true),
             (ExecutionKind::InvestigationImplementation, false),
         ] {
             let source = FixedSource::loaded("- a rule\n");
