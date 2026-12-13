@@ -35,7 +35,7 @@ impl HeadlineMetric<'_> {
 struct ClassCoverage {
     /// Token classes reported by at least one contributing measured run.
     present: BTreeSet<&'static str>,
-    /// Missing classes on each contributing measured run that omitted any.
+    /// Missing classes expected from each run's own driver.
     partial_missing: Vec<BTreeSet<&'static str>>,
 }
 
@@ -69,26 +69,30 @@ impl Sample {
         n / (n - 1.0) * residuals / weight.powi(2)
     }
 
-    fn note_coverage(&mut self, present: BTreeSet<&'static str>, missing: BTreeSet<&'static str>) {
+    fn note_coverage(
+        &mut self,
+        present: BTreeSet<&'static str>,
+        mut missing: BTreeSet<&'static str>,
+        driver: Option<&str>,
+    ) {
+        if boss_usage_report::classify::cache_writes_unreported_by_capture(driver) {
+            missing.remove("cache_creation");
+        }
         self.classes.present.extend(present);
         if !missing.is_empty() {
             self.classes.partial_missing.push(missing);
         }
     }
 
-    fn blocking_partial_runs(&self, comparable: &BTreeSet<&'static str>) -> u64 {
-        self.classes
-            .partial_missing
-            .iter()
-            .filter(|missing| missing.iter().any(|cls| comparable.contains(cls)))
-            .count() as u64
+    fn blocking_partial_runs(&self) -> u64 {
+        self.classes.partial_missing.len() as u64
     }
 
-    fn incomplete(&self, comparable: &BTreeSet<&'static str>) -> u64 {
-        self.unmeasured_runs + self.unmeasured_families + self.blocking_partial_runs(comparable)
+    fn incomplete(&self) -> u64 {
+        self.unmeasured_runs + self.unmeasured_families + self.blocking_partial_runs()
     }
 
-    fn coverage_counts(&self, comparable: &BTreeSet<&'static str>) -> String {
+    fn coverage_counts(&self) -> String {
         let runs = |count: u64| {
             if count == 1 {
                 "1 run".to_owned()
@@ -107,13 +111,9 @@ impl Sample {
             "{} unmeasured/credit-billed, {} unmeasured merged, {} partially measured",
             runs(self.unmeasured_runs),
             families(self.unmeasured_families),
-            runs(self.blocking_partial_runs(comparable)),
+            runs(self.blocking_partial_runs()),
         )
     }
-}
-
-fn comparable_classes(t: &Sample, c: &Sample) -> BTreeSet<&'static str> {
-    t.classes.present.union(&c.classes.present).copied().collect()
 }
 
 /// Keep a measured family's headline total. A family that never ran the
@@ -135,7 +135,7 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
         match measure_run(run) {
             Some(measured) => {
                 tokens += measured.tokens;
-                sample.note_coverage(measured.present, measured.missing);
+                sample.note_coverage(measured.present, measured.missing, run.driver.as_deref());
             }
             None => unmeasured += 1,
         }
@@ -183,7 +183,7 @@ fn sample(
                         Some(measured) => {
                             tokens += measured.tokens as f64;
                             runs += 1.0;
-                            sample.note_coverage(measured.present, measured.missing);
+                            sample.note_coverage(measured.present, measured.missing, run.driver.as_deref());
                         }
                         None => sample.unmeasured_runs += 1,
                     }
@@ -197,19 +197,19 @@ fn sample(
     sample
 }
 
-fn coverage_detail(t: &Sample, c: &Sample, comparable: &BTreeSet<&'static str>) -> String {
+fn coverage_detail(t: &Sample, c: &Sample) -> String {
     format!(
         "Incomplete token coverage (treatment: {}; control: {}); measured-only interval cannot establish a clear signal.",
-        t.coverage_counts(comparable),
-        c.coverage_counts(comparable)
+        t.coverage_counts(),
+        c.coverage_counts()
     )
 }
 
-fn incomplete_so_far(t: &Sample, c: &Sample, comparable: &BTreeSet<&'static str>) -> String {
+fn incomplete_so_far(t: &Sample, c: &Sample) -> String {
     format!(
         "Incomplete token coverage so far (treatment: {}; control: {}).",
-        t.coverage_counts(comparable),
-        c.coverage_counts(comparable)
+        t.coverage_counts(),
+        c.coverage_counts()
     )
 }
 
@@ -237,8 +237,8 @@ fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: bool) -> Exp
     use ExperimentVerdictState::*;
     let treatment = t.mean();
     let control = c.mean();
-    let comparable = comparable_classes(t, c);
-    let incomplete = t.incomplete(&comparable) + c.incomplete(&comparable);
+    let incomparable = t.classes.present != c.classes.present;
+    let incomplete = t.incomplete() + c.incomplete() + u64::from(incomparable);
     let mut result = ExperimentVerdict::builder()
         .state(TooEarly)
         .metric(metric)
@@ -253,7 +253,7 @@ fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: bool) -> Exp
         || t.families.len().min(c.families.len()) < minimum as usize
     {
         if incomplete > 0 {
-            result.detail = format!("{} {}", result.detail, incomplete_so_far(t, c, &comparable));
+            result.detail = format!("{} {}", result.detail, incomplete_so_far(t, c));
         }
         return result;
     }
@@ -278,17 +278,22 @@ fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: bool) -> Exp
     result.detail = if ratio_warning && incomplete > 0 {
         format!(
             "Sample-ratio mismatch; resolve sample health before interpreting the signal. {}",
-            coverage_detail(t, c, &comparable)
+            coverage_detail(t, c)
         )
     } else if ratio_warning {
         "Sample-ratio mismatch; resolve sample health before interpreting the signal.".into()
     } else if incomplete > 0 {
-        coverage_detail(t, c, &comparable)
+        coverage_detail(t, c)
     } else if radius == 0.0 {
         "No observed variation; uncertainty cannot be established from this sample.".into()
     } else {
         "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.".into()
     };
+    if incomparable {
+        result
+            .detail
+            .push_str(" Arms report different token classes; coverage is not comparable.");
+    }
     result
 }
 
@@ -662,8 +667,11 @@ mod tests {
         let mut t = observations(10.0, 30);
         let mut c = observations(100.0, 30);
         for sample in [&mut t, &mut c] {
-            sample.classes.present.extend(["input", "output", "cache_read"]);
-            sample.classes.partial_missing = vec![["cache_creation"].into_iter().collect(); sample.families.len()];
+            sample.note_coverage(
+                ["input", "output", "cache_read"].into_iter().collect(),
+                ["cache_creation"].into_iter().collect(),
+                Some("agy"),
+            );
         }
         let verdict = summarize(&t, &c, "tokens".into(), false);
         assert_eq!(verdict.state, ExperimentVerdictState::Promising);
@@ -753,6 +761,113 @@ mod tests {
         assert!(!verdict.detail.contains("Incomplete token coverage"));
     }
 
+    #[test]
+    fn mixed_drivers_support_stage_and_whole_family_verdicts() {
+        for within_family in [false, true] {
+            let mut families = Vec::new();
+            for (arm, offset) in [(TREATMENT, 10_000), (CONTROL, 100_000)] {
+                // Slightly different mixes are normal in randomized arms.
+                for i in 0..31 {
+                    let mut runs = vec![if i < 15 + i64::from(arm == TREATMENT) {
+                        claude_run(format!("{arm}-{i}"), "filed_work", offset + i * 100)
+                    } else {
+                        agy_run(format!("{arm}-{i}"), "filed_work", offset + i * 100)
+                    }];
+                    if within_family {
+                        runs.push(claude_run(format!("{arm}-{i}-claude"), "filed_work", offset));
+                        runs.push(agy_run(format!("{arm}-{i}-agy"), "filed_work", offset));
+                    }
+                    families.push(enrolled_family(arm, format!("{arm}-{i}"), "claude", runs));
+                }
+            }
+            for primary_stage in [Some("filed_work"), None] {
+                let options = ExperimentOutcomesOptions {
+                    experiment: Some("example"),
+                    primary_stage,
+                    ..Default::default()
+                };
+                let report = super::super::build_experiment_outcomes_with_options(&families, &options);
+                assert_eq!(
+                    report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap().state,
+                    ExperimentVerdictState::Promising
+                );
+                assert_eq!(
+                    report.health.unwrap().by_driver[0].verdict.as_ref().unwrap().state,
+                    ExperimentVerdictState::Promising
+                );
+            }
+            // Entirely different reporting capabilities across arms remain unsafe.
+            for family in &mut families {
+                let arm = if family.family_root.starts_with(TREATMENT) {
+                    TREATMENT
+                } else {
+                    CONTROL
+                };
+                family.runs = vec![if arm == TREATMENT {
+                    agy_run(&family.family_root, "filed_work", 100)
+                } else {
+                    claude_run(&family.family_root, "filed_work", 1000)
+                }];
+            }
+            let report = super::super::build_experiment_outcomes_with_options(
+                &families,
+                &ExperimentOutcomesOptions {
+                    experiment: Some("example"),
+                    ..Default::default()
+                },
+            );
+            let verdict = report.health.unwrap().overall.verdict.unwrap();
+            assert_eq!(verdict.state, ExperimentVerdictState::NoClearDifference);
+            assert!(verdict.detail.contains("coverage is not comparable"));
+        }
+    }
+
+    #[test]
+    fn stage_verdict_explains_its_different_population_from_stage_table() {
+        let mut families = Vec::new();
+        for (arm, offset) in [(TREATMENT, 10_000), (CONTROL, 100_000)] {
+            for i in 0..16 {
+                families.push(enrolled_family(
+                    arm,
+                    format!("{arm}-{i}"),
+                    "claude",
+                    vec![claude_run(format!("{arm}-{i}"), "filed_work", offset + i * 100)],
+                ));
+            }
+        }
+        let mut unmeasured = claude_run("unmeasured-review", "pre_merge_review", 0);
+        unmeasured.input_tokens = None;
+        unmeasured.output_tokens = None;
+        unmeasured.cache_read_tokens = None;
+        unmeasured.cache_creation_tokens = None;
+        families[0].runs.push(unmeasured);
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("example"),
+            primary_stage: Some("filed_work"),
+            ..Default::default()
+        };
+        let report = super::super::build_experiment_outcomes_with_options(&families, &options);
+        let verdict = report.health.unwrap().overall.verdict.unwrap();
+        assert_eq!(verdict.state, ExperimentVerdictState::Promising);
+        assert_eq!(verdict.treatment_measured_families, 16);
+        assert_eq!(verdict.treatment, Some(10_750.0));
+        let table = &report.arms[0].outcomes;
+        assert_eq!(
+            table
+                .stage_tokens
+                .iter()
+                .find(|row| row.stage == "filed_work")
+                .unwrap()
+                .mean_tokens_per_merged_family,
+            Some(10_800.0)
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("means and family counts can therefore differ"))
+        );
+    }
     #[test]
     fn headline_metric_follows_the_stage_being_measured_not_the_registry_focus() {
         let family = |arm: &str, tokens| {

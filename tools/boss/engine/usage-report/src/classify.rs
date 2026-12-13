@@ -546,7 +546,7 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
 /// Native Grok, Antigravity, and Codex capture never reports cache writes.
 /// Input, output and cache-read are enough to price those drivers; the missing
 /// write class is disclosed, never stored as zero.
-fn cache_writes_unreported_by_capture(driver: Option<&str>) -> bool {
+pub fn cache_writes_unreported_by_capture(driver: Option<&str>) -> bool {
     matches!(
         driver,
         Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX)

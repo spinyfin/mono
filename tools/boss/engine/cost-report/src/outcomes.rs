@@ -1025,8 +1025,8 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
     for family in qualifying {
         for run in scope.matching_runs(family) {
             runs += 1;
-            if let Some((tokens, _partial)) = measured_run_tokens(run) {
-                measured_tokens.push(tokens);
+            if let Some(measured) = measurement::measure_run(run) {
+                measured_tokens.push(measured.tokens);
             } else {
                 runs_unmeasured += 1;
             }
@@ -1055,13 +1055,6 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .maybe_mean_estimated_usd_per_run(cost::mean(&priced_usd))
         .maybe_median_estimated_usd_per_run(cost::median_f64(&priced_usd))
         .build()
-}
-
-/// The table and verdict share the same measured-run population. A missing
-/// token class is still a floor in the table; the verdict withholds a
-/// directional call only when some contributing run reports that class.
-fn measured_run_tokens(run: &CostRunRecord) -> Option<(i64, bool)> {
-    measurement::measure_run(run).map(|measured| (measured.tokens, !measured.missing.is_empty()))
 }
 
 fn notes(
@@ -1099,6 +1092,7 @@ fn notes(
     }
     if let Some(scope) = stage_scope {
         let stage = scope.primary_stage;
+        notes.push("Stage table rows include only merged families with measured, non-credit-billed runs in every stage, so their totals partition the whole-family total. Stage verdicts use coverage only in the headline stage and can include additional families whose other stages are unmeasured or credit-billed; their means and family counts can therefore differ from the table.".into());
         notes.push(format!(
             "The experiment's primary stage is `{stage}`; its tokens delta is listed first. A whole-family total is dominated by stages the experiment does not touch, so read the primary stage and the median before the mean."
         ));

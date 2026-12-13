@@ -1,4 +1,6 @@
-//! Shared per-family token measurement for outcome rows and verdicts.
+//! Run measurement is shared by tables and verdicts. Table stage rows retain
+//! whole-family coverage so they partition the total; stage verdicts consider
+//! only contributing runs and may include additional families.
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{CostRunRecord, FamilyOutcomeRecord, fold_record, run_stage};
