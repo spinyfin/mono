@@ -1036,7 +1036,19 @@ async fn settle_with_delta_options(
                 };
                 return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
             }
-            remerge(db, candidate, executor, &intent, head, basis).await
+            remerge_with_guard(
+                db,
+                candidate,
+                executor,
+                &intent,
+                head,
+                basis,
+                RateLimitGuard {
+                    cooldown: boss_engine_merge_poller::merge_mutation_cooldown(),
+                    enabled: boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled(),
+                },
+            )
+            .await
         }
     }
 }
@@ -1072,16 +1084,26 @@ fn merges_directly(db: &WorkDb, product_id: &str) -> bool {
     }
 }
 
+struct RateLimitGuard<'a> {
+    cooldown: &'a boss_engine_merge_poller::Cooldown,
+    enabled: bool,
+}
+
 /// Request the merge again for a request that still stands, pinned to the
 /// head that was just checked, and record the submission against it.
-async fn remerge(
+async fn remerge_with_guard(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     executor: &dyn DirectMergeExecutor,
     intent: &MergeIntent,
     head: String,
     basis: RemergeBasis,
+    guard: RateLimitGuard<'_>,
 ) -> anyhow::Result<Option<Settled>> {
+    if guard.enabled && guard.cooldown.active(std::time::Instant::now()) {
+        observe_wait(db, &candidate.work_item_id, "waiting_for_merge_rate_limit_cooldown");
+        return Ok(None);
+    }
     let resolving = db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)?;
     let attempt_id = if resolving {
         db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?
@@ -1116,6 +1138,26 @@ async fn remerge(
         }
         Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
             forget_unanswered_remerges(&intent.id);
+            return Ok(None);
+        }
+        Err(err)
+            if err.downcast_ref::<MergeNotAnswered>().is_some()
+                && guard.enabled
+                && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}")) =>
+        {
+            let message = format!("{err:#}");
+            guard.cooldown.start(
+                std::time::Instant::now(),
+                boss_engine_merge_poller::MERGE_DISARM_COOLDOWN,
+            );
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                head_sha = %head,
+                cooldown_secs = boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs(),
+                error = %message,
+                "merge intent: GitHub rate limited automatic merge; standing down until cooldown ends",
+            );
             return Ok(None);
         }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() && merge_transient_retry_enabled() => {
@@ -1262,3 +1304,7 @@ mod review_fix_tests;
 #[cfg(test)]
 #[path = "merge_intent_delta_review_tests.rs"]
 mod delta_review_tests;
+
+#[cfg(test)]
+#[path = "merge_intent_worker_handoff_tests.rs"]
+mod worker_handoff_tests;

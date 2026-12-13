@@ -247,6 +247,9 @@ async fn resume(
     {
         return Ok(ResumeOutcome::Unchanged);
     }
+    if boss_engine_merge_poller::merge_mutation_cooling_down() {
+        return Ok(ResumeOutcome::Unchanged);
+    }
     if super::merge_transient_retry_enabled()
         && !db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())?
     {
@@ -287,6 +290,18 @@ async fn resume(
                 &detail,
             )?;
             Ok(ResumeOutcome::Progressed)
+        }
+        Err(err)
+            if boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled()
+                && err.downcast_ref::<super::MergeNotAnswered>().is_some()
+                && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}")) =>
+        {
+            boss_engine_merge_poller::note_merge_mutation_rate_limited();
+            tracing::warn!(
+                ?err,
+                "waiting merge rate limited by GitHub; standing down until cooldown ends"
+            );
+            Ok(ResumeOutcome::Unchanged)
         }
         Err(err) if err.is::<super::MergeNotAnswered>() && super::merge_transient_retry_enabled() => {
             let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");

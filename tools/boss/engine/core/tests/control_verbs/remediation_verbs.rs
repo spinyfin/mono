@@ -694,6 +694,18 @@ async fn mark_ci_remediation_succeeded_via_rebase_rejects_merge_queue_rebounce()
         FrontendEvent::CiRemediationSucceededViaRebaseRejected { status, live_sha, .. } => {
             assert!(status.contains("synthetic/ephemeral commit"), "got: {status}");
             assert!(
+                status.contains("propose done --outcome delivered"),
+                "rebounce rejection must direct worker to engine handoff verb; got: {status}"
+            );
+            assert!(
+                !status.contains("gh pr merge --auto"),
+                "rebounce rejection must never tell worker to run gh pr merge --auto; got: {status}"
+            );
+            assert!(
+                !status.contains("enqueuePullRequest` with its"),
+                "rebounce rejection must never tell worker to call enqueuePullRequest directly; got: {status}"
+            );
+            assert!(
                 live_sha.is_none(),
                 "rebounce guard rejects before the live probe ever runs"
             );
@@ -882,6 +894,16 @@ async fn mark_ci_remediation_retriggered_rejects_queue_side_failures() -> Result
                     message.contains("mark-failed"),
                     "must name the verb that IS accepted; got: {message}",
                 );
+                assert!(
+                    !message.contains("gh pr merge --auto"),
+                    "rejection must never instruct workers to run gh pr merge --auto; got: {message}",
+                );
+                if failure_kind == "merge_queue_rebounce" {
+                    assert!(
+                        message.contains("propose done --outcome delivered"),
+                        "rebounce rejection must name the engine handoff verb; got: {message}",
+                    );
+                }
             }
             other => {
                 return Err(anyhow!(

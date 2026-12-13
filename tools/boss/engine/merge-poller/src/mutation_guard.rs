@@ -167,6 +167,14 @@ impl DisarmBackoff {
 }
 
 static DISARM_COOLDOWN: Cooldown = Cooldown::new();
+static MERGE_COOLDOWN: Cooldown = Cooldown::new();
+
+/// Whether a failed GitHub command message indicates a rate limit or abuse throttle.
+pub fn is_rate_limit_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("abuse detection")
+}
+
 static DISARM_BACKOFF: OnceLock<DisarmBackoff> = OnceLock::new();
 
 #[cfg(any(test, feature = "test-support"))]
@@ -259,6 +267,27 @@ pub fn expire_merge_disarm_backoff(work_item_id: &str) {
 #[cfg(any(test, feature = "test-support"))]
 pub fn expire_merge_disarm_cooldown() {
     with_disarm_cooldown(|cooldown| cooldown.expire(Instant::now()));
+}
+
+/// Process-wide cooldown shared by automatic merge/enqueue retries after
+/// GitHub rate limits a merge mutation.
+pub fn merge_mutation_cooldown() -> &'static Cooldown {
+    &MERGE_COOLDOWN
+}
+
+/// Record that GitHub rate limited a merge/enqueue mutation: automatic merge
+/// retries stand down for [`MERGE_DISARM_COOLDOWN`].
+pub fn note_merge_mutation_rate_limited() {
+    MERGE_COOLDOWN.start(Instant::now(), MERGE_DISARM_COOLDOWN);
+    tracing::warn!(
+        cooldown_secs = MERGE_DISARM_COOLDOWN.as_secs(),
+        "GitHub rate limited a merge mutation; pausing automatic merge retries"
+    );
+}
+
+/// Whether automatic merge/enqueue retries should wait (guard on and cooling down).
+pub fn merge_mutation_cooling_down() -> bool {
+    merge_mutation_rate_limit_guard_enabled() && MERGE_COOLDOWN.active(Instant::now())
 }
 
 #[cfg(test)]

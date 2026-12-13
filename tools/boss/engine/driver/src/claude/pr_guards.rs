@@ -1,0 +1,171 @@
+//! Inline Python PreToolUse guards for bare VCS pushes, PR creation, and direct
+//! GitHub merge mutations.
+
+/// Env var that switches [`PR_REDIRECT_GUARD_COMMAND`] onto the revision
+/// rejection. Set to `1` on revision sessions so a blocked `gh pr create`
+/// never recommends `cube pr create` (the next step the revision PR guard
+/// then refuses). Ordinary Standard workers leave it unset.
+pub const PR_REDIRECT_REVISION_ENV: &str = "BOSS_REVISION_WORKER";
+
+/// Inline Python decision hook that blocks all Standard workers from pushing
+/// branches or opening PRs via bare VCS commands (`gh pr create`, `jj git push`,
+/// `git push`), and from issuing GitHub merge mutations directly (`gh pr merge`,
+/// `enqueuePullRequest`, `enablePullRequestAutoMerge`, `dequeuePullRequest`,
+/// `disablePullRequestAutoMerge`, or REST PR merge writes). Uses `shlex.split()`
+/// so phrases inside quoted arguments do NOT trigger the block.
+///
+/// Applies to ALL `WorkerKind::Standard` workers (local and remote). The
+/// revision-specific guard ([`REVISION_PR_GUARD_COMMAND`]) stacks on top for
+/// revision workers and adds additional blocks. When
+/// [`PR_REDIRECT_REVISION_ENV`] is `1`, the push/create block names
+/// `cube pr update` and
+/// `"$BOSS_BIN" propose done --answer-type create-prerequisite-task` (blocking
+/// work) and `"$BOSS_BIN" propose followup-task` (non-blocking work) instead of
+/// `cube pr create`. Merge mutations always redirect to the engine's merge path
+/// via `"$BOSS_BIN" propose done --outcome delivered`.
+pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
+    "DELIMS={'&&','||',';','|','&'}\n",
+    "try:\n",
+    "    toks=shlex.split(cmd,posix=True)\n",
+    "except Exception:\n",
+    "    toks=cmd.split()\n",
+    "groups=[]\n",
+    "cur=[]\n",
+    "for t in toks:\n",
+    "    if t in DELIMS:\n",
+    "        if cur:\n",
+    "            groups.append(cur[:])\n",
+    "        cur=[]\n",
+    "    else:\n",
+    "        cur.append(t)\n",
+    "if cur:\n",
+    "    groups.append(cur)\n",
+    "matched=None\n",
+    "merge_matched=None\n",
+    "for g in groups:\n",
+    "    i=0\n",
+    "    while i<len(g) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=',g[i]):\n",
+    "        i+=1\n",
+    "    rest=g[i:]\n",
+    "    prog=os.path.basename(rest[0]) if rest else ''\n",
+    "    if prog=='gh':\n",
+    "        j=1\n",
+    "        while j<len(rest) and rest[j].startswith('-'):\n",
+    "            if rest[j] in ('-R','--repo') and j+1<len(rest):\n",
+    "                j+=2\n",
+    "            else:\n",
+    "                j+=1\n",
+    "        sub=rest[j:]\n",
+    "        if len(sub)>=2 and sub[0]=='pr' and sub[1]=='create':\n",
+    "            matched='gh pr create'\n",
+    "            break\n",
+    "        if len(sub)>=2 and sub[0]=='pr' and sub[1]=='merge':\n",
+    "            merge_matched='gh pr merge'\n",
+    "            break\n",
+    "        if len(sub)>=1 and sub[0]=='api':\n",
+    "            api_text=' '.join(rest[1:])\n",
+    "            m=re.search(r'(?<![A-Za-z0-9_])(enqueuePullRequest|enablePullRequestAutoMerge|dequeuePullRequest|disablePullRequestAutoMerge)(?![A-Za-z0-9_])',api_text)\n",
+    "            if m:\n",
+    "                merge_matched='gh api '+m.group(1)\n",
+    "                break\n",
+    "            if re.search(r'/pulls/[0-9]+/merge(?![A-Za-z0-9_/-])',api_text) and any(a in ('-X','--method','PUT','POST','-f','-F','--field','--raw-field','--input') or a.startswith(('-X=','--method=','-f=','-F=','--field=','--raw-field=','--input=')) for a in rest[1:]):\n",
+    "                merge_matched='gh api pulls/merge'\n",
+    "                break\n",
+    "    if len(rest)>=3 and prog=='jj' and rest[1]=='git' and rest[2]=='push':\n",
+    "        matched='jj git push'\n",
+    "        break\n",
+    "    if len(rest)>=2 and prog=='git' and rest[1]=='push':\n",
+    "        matched='git push'\n",
+    "        break\n",
+    "if merge_matched:\n",
+    "    q=chr(34)\n",
+    "    cub=q+chr(36)+'CUBE_BIN'+q\n",
+    "    bos=q+chr(36)+'BOSS_BIN'+q\n",
+    "    msg='Workers must not run GitHub merge mutations directly (blocked: '+merge_matched+'). Every merge or merge-queue submission must go through the engine merge path so it is metered, guarded against rate limits, and recorded in merge-intent history. Push any changes with '+cub+' pr update --branch <branch> and hand the verified PR head to the engine with '+bos+' propose done --outcome delivered (including --queue-ci-evidence-file <path> for merge-queue CI repairs).'\n",
+    "    _block(msg)\n",
+    "if matched:\n",
+    "    q=chr(34)\n",
+    "    cub=q+chr(36)+'CUBE_BIN'+q\n",
+    "    if os.environ.get('BOSS_REVISION_WORKER')=='1':\n",
+    "        bos=q+chr(36)+'BOSS_BIN'+q\n",
+    "        prereq=bos+' propose done --outcome blocked --summary '+q+'<blocker>'+q+' --answer-type create-prerequisite-task --prerequisite-name '+q+'<short task name>'+q+' --prerequisite-brief '+q+'<self-contained description>'+q+' --explanation-file /tmp/explanation.txt'\n",
+    "        follow=bos+' propose followup-task --name '+q+'<short title>'+q+' --description '+q+'<one paragraph of scope>'+q+' --rationale '+q+'<why a separate PR>'+q\n",
+    "        msg='Workers must not push branches or open PRs with bare VCS commands (blocked: '+matched+'). A revision never opens a new PR. Push in-scope commits to the existing parent PR with '+cub+' pr update --branch <branch>. If another PR must land before this revision can finish and your instructions enable completion declarations, run '+prereq+' (the revision waits for it and is redispatched once it is done). Otherwise report the dependency using the blocker channel in your instructions; '+follow+' is only for non-blocking work that can happen later; finish the in-scope work meanwhile. Never use jj git push, git push, or gh pr create directly. Do not declare you could not complete.'\n",
+    "    else:\n",
+    "        msg='Workers must not push branches or open PRs with bare VCS commands (blocked: '+matched+'). Use cube instead: '+cub+' pr create --branch <branch> (new PR: pushes the branch and opens the PR in one step, jj-aware, no GIT_DIR) or '+cub+' pr update --branch <branch> (existing PR: pushes new commits to it). Never use jj git push, git push, or gh pr create directly.'\n",
+    "    _block(msg)\n",
+    "_approve()\n",
+);
+
+/// Hook command for [`PR_REDIRECT_GUARD_COMMAND`]. Revision sessions prefix
+/// [`PR_REDIRECT_REVISION_ENV`] so the rejection never recommends
+/// `cube pr create`.
+pub fn pr_redirect_guard_command(is_revision: bool) -> String {
+    if is_revision {
+        format!("{PR_REDIRECT_REVISION_ENV}=1 {PR_REDIRECT_GUARD_COMMAND}")
+    } else {
+        PR_REDIRECT_GUARD_COMMAND.to_owned()
+    }
+}
+
+/// Inline Python decision hook that guards revision tasks from opening new PRs.
+/// Uses `shlex.split()` to tokenise the Bash command so PR-creation phrases
+/// inside quoted arguments do NOT trigger the block. Blocks `gh pr create`,
+/// `cube pr create`, and the deprecated `cube pr ensure`; allows `cube pr update`.
+/// A block names `cube pr update` for in-scope commits and
+/// `"$BOSS_BIN" propose done --answer-type create-prerequisite-task` for a PR
+/// that must land first, and `"$BOSS_BIN" propose followup-task` only for
+/// non-blocking work.
+pub const REVISION_PR_GUARD_COMMAND: &str = python_command_guard!(
+    "DELIMS={'&&','||',';','|','&'}\n",
+    "try:\n",
+    "    toks=shlex.split(cmd,posix=True)\n",
+    "except Exception:\n",
+    "    toks=cmd.split()\n",
+    "groups=[]\n",
+    "cur=[]\n",
+    "for t in toks:\n",
+    "    if t in DELIMS:\n",
+    "        if cur:\n",
+    "            groups.append(cur[:])\n",
+    "        cur=[]\n",
+    "    else:\n",
+    "        cur.append(t)\n",
+    "if cur:\n",
+    "    groups.append(cur)\n",
+    "def branch_of(g):\n",
+    "    for j,t in enumerate(g):\n",
+    "        if t in ('--branch','--head') and j+1<len(g):\n",
+    "            return g[j+1]\n",
+    "        if t.startswith('--branch=') or t.startswith('--head='):\n",
+    "            return t.split('=',1)[1]\n",
+    "    return None\n",
+    "matched=None\n",
+    "br=None\n",
+    "for g in groups:\n",
+    "    i=0\n",
+    "    while i<len(g) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=',g[i]):\n",
+    "        i+=1\n",
+    "    rest=g[i:]\n",
+    "    prog=os.path.basename(rest[0]) if rest else ''\n",
+    "    dol=chr(36)\n",
+    "    is_cube=prog=='cube' or (rest and rest[0] in (dol+'CUBE_BIN', dol+'{CUBE_BIN}'))\n",
+    "    if len(rest)>=3 and rest[0]=='gh' and rest[1]=='pr' and rest[2]=='create':\n",
+    "        matched='gh pr create'\n",
+    "        br=branch_of(rest)\n",
+    "        break\n",
+    "    if len(rest)>=3 and is_cube and rest[1]=='pr' and rest[2] in ('create','ensure'):\n",
+    "        matched='cube pr '+rest[2]\n",
+    "        br=branch_of(rest)\n",
+    "        break\n",
+    "if matched:\n",
+    "    cub=chr(34)+chr(36)+'CUBE_BIN'+chr(34)\n",
+    "    bos=chr(34)+chr(36)+'BOSS_BIN'+chr(34)\n",
+    "    sug=cub+' pr update --branch '+br if br else cub+' pr update --branch <your-pr-bookmark>'\n",
+    "    q=chr(34)\n",
+    "    prereq=bos+' propose done --outcome blocked --summary '+q+'<blocker>'+q+' --answer-type create-prerequisite-task --prerequisite-name '+q+'<short task name>'+q+' --prerequisite-brief '+q+'<self-contained description>'+q+' --explanation-file /tmp/explanation.txt'\n",
+    "    follow=bos+' propose followup-task --name '+q+'<short title>'+q+' --description '+q+'<one paragraph of scope>'+q+' --rationale '+q+'<why a separate PR>'+q\n",
+    "    msg='Revision tasks push commits to the existing parent PR; they must not open a new PR (matched command: '+matched+'). Push in-scope commits to the existing PR with: '+sug+'. If another PR must land before this revision can finish and your instructions enable completion declarations, run '+prereq+' (the revision waits for it and is redispatched once it is done). Otherwise report the dependency using the blocker channel in your instructions; '+follow+' is only for non-blocking work that can happen later; finish the in-scope work on this parent PR. Do not declare you could not complete.'\n",
+    "    _block(msg)\n",
+    "_approve()\n",
+);

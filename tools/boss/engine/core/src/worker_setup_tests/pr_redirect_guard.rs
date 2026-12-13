@@ -220,3 +220,48 @@ fn pr_redirect_revision_reason_routes_blocking_work_to_prerequisite_and_later_wo
         "revision redirect must say a revision never opens a new PR, got: {reason}",
     );
 }
+
+// --- Direct GitHub merge mutations: must BLOCK and redirect to the engine ---
+
+#[test]
+fn pr_redirect_blocks_direct_gh_pr_merge_and_graphql_enqueue_mutations() {
+    for cmd in [
+        "gh pr merge 42 --auto --squash",
+        "gh pr merge https://github.com/spinyfin/mono/pull/42 --auto --squash --match-head-commit abcdef",
+        "gh -R spinyfin/mono pr merge 42 --auto --squash",
+        "gh --repo spinyfin/mono pr merge 42 --squash",
+        "gh --repo=spinyfin/mono pr merge 42",
+        "GIT_DIR=.jj/repo/store/git gh pr merge 42 --auto",
+        r#"echo ok && gh pr merge 42 --auto --squash"#,
+        r#"gh api graphql -f query='mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id enqueuedAt } } }' -f id='PR_1' -f head='abc'"#,
+        r#"gh api graphql -f query='mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { id } } }'"#,
+        r#"gh api graphql -f query='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }'"#,
+        r#"gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }'"#,
+        "gh api -X PUT repos/spinyfin/mono/pulls/42/merge -f merge_method=squash",
+    ] {
+        let decision = run_pr_redirect_guard(cmd);
+        assert_eq!(decision, "block", "guard must block direct merge mutation: {cmd}");
+        let reason = run_pr_redirect_guard_reason(cmd, true);
+        assert!(
+            reason.contains("Workers must not run GitHub merge mutations directly")
+                && reason.contains("propose done --outcome delivered")
+                && reason.contains("BOSS_BIN"),
+            "merge mutation block must redirect to the engine merge path, got: {reason}",
+        );
+    }
+}
+
+#[test]
+fn pr_redirect_allows_read_only_gh_and_prose_mentioning_merge_mutations() {
+    for cmd in [
+        "gh pr view 42 --json headRefOid,mergeable,mergeStateStatus",
+        "gh pr checks 42 -R spinyfin/mono --watch",
+        "gh api repos/spinyfin/mono/commits/abcdef/status",
+        r#"gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { headRefOid mergeQueueEntry { id enqueuedAt } } } }' -f id='PR_1'"#,
+        r#"jj describe -m "never run gh pr merge or enqueuePullRequest directly""#,
+        r#"echo "gh pr merge and enablePullRequestAutoMerge are blocked""#,
+    ] {
+        let decision = run_pr_redirect_guard(cmd);
+        assert_eq!(decision, "approve", "guard must allow non-mutating command: {cmd}");
+    }
+}

@@ -49,13 +49,45 @@ pub(crate) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
 
 /// Preserve authorization from a legacy queue entry without reviving any ended request.
 pub(crate) fn adopt_queue_request(conn: &Connection, id: &str, pr: &str, head: &str) -> Result<()> {
+    adopt_queue_request_at(conn, id, pr, Some(head), None)
+}
+
+/// Preserve authorization from a legacy queue entry without reviving any ended
+/// request. When `requested_at` is earlier than the newly inserted row's
+/// timestamp, align `created_at` so remediation attempts created before
+/// adoption still count toward this standing request's repair history. When
+/// `head` is `None` (the pre-transition trigger stored only a synthetic queue
+/// commit), keep `approved_head_sha` `NULL` so continuation asks the owner
+/// instead of silently trusting an unknown baseline.
+pub(crate) fn adopt_queue_request_at(
+    conn: &Connection,
+    id: &str,
+    pr: &str,
+    head: Option<&str>,
+    requested_at: Option<&str>,
+) -> Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE work_item_id = ?1 AND pr_url = ?2)",
         params![id, pr],
         |row| row.get(0),
     )?;
     if !exists {
-        crate::merge_intent::record_merge_intent_in_tx(conn, id, pr, Some(head))?;
+        let intent = crate::merge_intent::record_merge_intent_in_tx(conn, id, pr, head)?;
+        if head.is_none() && intent.approved_head_sha.is_some() {
+            conn.execute(
+                "UPDATE merge_intents SET approved_head_sha = NULL WHERE id = ?1",
+                [&intent.id],
+            )?;
+        }
+        if let Some(ts) = requested_at
+            && let (Ok(want), Ok(have)) = (ts.trim().parse::<i64>(), intent.requested_at.trim().parse::<i64>())
+            && want < have
+        {
+            conn.execute(
+                "UPDATE merge_intents SET created_at = ?2 WHERE id = ?1",
+                params![intent.id, want.to_string()],
+            )?;
+        }
     }
     Ok(())
 }
