@@ -19,6 +19,16 @@ use super::{DEFAULT_MAX_TASKS, detect_cycle, footprint::validate_task_footprint}
 /// layer before this function is called; by the time a typed `ProjectPlan`
 /// reaches here, all required fields and enum values are present.
 pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidationContext) -> Vec<ProposalFieldError> {
+    validate_project_plan_with_max_tasks(plan, context, DEFAULT_MAX_TASKS)
+}
+
+/// Validate a [`ProjectPlan`] against an explicit `max_tasks` cap (e.g. from
+/// `boss project plan --cap`).
+pub fn validate_project_plan_with_max_tasks(
+    plan: &ProjectPlan,
+    context: &ProjectPlanValidationContext,
+    max_tasks: usize,
+) -> Vec<ProposalFieldError> {
     let mut errors = Vec::new();
 
     if plan.notes.trim().is_empty() {
@@ -33,11 +43,11 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
             "project plan must contain at least one implementation entry",
         ));
     }
-    if plan.entries.len() > DEFAULT_MAX_TASKS {
+    if plan.entries.len() > max_tasks {
         errors.push(ProposalFieldError::new(
             "entries",
             format!(
-                "project plan has {} entries; the planner maximum is {DEFAULT_MAX_TASKS}",
+                "project plan has {} entries; the planner maximum is {max_tasks}",
                 plan.entries.len()
             ),
         ));

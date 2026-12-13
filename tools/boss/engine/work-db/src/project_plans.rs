@@ -211,13 +211,24 @@ pub(super) fn validation_context_for_execution(
         anyhow::bail!("design task `{design_task_id}` is not attached to a project");
     };
 
+    let existing_tasks = existing_tasks_for_project(conn, &project_id)?;
+
+    Ok(ProjectPlanValidationContext {
+        design_task_id,
+        pr_url: non_blank(pr_url),
+        pr_head_sha: non_blank(pr_head_sha),
+        existing_tasks,
+    })
+}
+
+fn existing_tasks_for_project(conn: &Connection, project_id: &str) -> Result<Vec<ProjectPlanExistingTask>> {
     let mut stmt = conn.prepare(
         "SELECT id, name FROM tasks
          WHERE project_id = ?1 AND deleted_at IS NULL
          ORDER BY ordinal, created_at, id",
     )?;
     let mut existing_tasks = stmt
-        .query_map([&project_id], |row| {
+        .query_map([project_id], |row| {
             Ok(ProjectPlanExistingTask {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -240,7 +251,7 @@ pub(super) fn validation_context_for_execution(
              WHERE d.relation = 'blocks'
          ) SELECT dependent_id, prerequisite_id FROM reachable",
     )?;
-    let rows = stmt.query_map([&project_id], |row| {
+    let rows = stmt.query_map([project_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     for row in rows {
@@ -254,13 +265,7 @@ pub(super) fn validation_context_for_execution(
             task.prerequisite_task_ids = task_prerequisites;
         }
     }
-
-    Ok(ProjectPlanValidationContext {
-        design_task_id,
-        pr_url: non_blank(pr_url),
-        pr_head_sha: non_blank(pr_head_sha),
-        existing_tasks,
-    })
+    Ok(existing_tasks)
 }
 
 fn non_blank(value: Option<String>) -> Option<String> {
@@ -1355,6 +1360,14 @@ impl WorkDb {
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(enqueued)
+    }
+
+    /// Existing non-deleted tasks in `project_id` with their transitive
+    /// `blocks` prerequisites within the project, used when validating and
+    /// materialising a stored project plan at merge or operator plan time.
+    pub fn project_plan_existing_tasks(&self, project_id: &str) -> Result<Vec<ProjectPlanExistingTask>> {
+        let conn = self.connect()?;
+        existing_tasks_for_project(&conn, project_id)
     }
 }
 

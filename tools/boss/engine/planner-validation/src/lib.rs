@@ -13,7 +13,7 @@ pub mod breakdown;
 pub mod footprint;
 pub mod project_plan;
 
-pub use project_plan::validate_project_plan;
+pub use project_plan::{validate_project_plan, validate_project_plan_with_max_tasks};
 
 /// Default hard cap on the number of implementation entries in one project
 /// plan. Shared by the planner (LLM path) and the worker-submitted project

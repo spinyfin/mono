@@ -1,0 +1,300 @@
+//! Deterministic consumption of a stored [`boss_protocol::ProjectPlanRecord`]
+//! during project auto-populate.
+//!
+//! When a design worker has submitted a validated project plan via
+//! `boss propose project-plan`, the Populator reads that stored plan directly
+//! from SQLite instead of fetching the markdown design doc from GitHub and
+//! calling the LLM Planner. Re-validation still runs against current project
+//! state and `max_tasks` so stale, cyclic, or over-cap plans fail loudly
+//! rather than silently falling back to LLM document parsing.
+
+use std::collections::{HashMap, HashSet};
+
+use boss_engine_planner_validation::{footprint::parse_task_footprint, validate_project_plan_with_max_tasks};
+use boss_protocol::{
+    Confidence, PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_REJECTED_TOO_MANY, PlannerOutput, ProjectPlan,
+    ProjectPlanExistingTask, ProjectPlanRecord, ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint,
+    ProposedTask,
+};
+
+use crate::work::{PlannerRunPatch, WorkDb};
+
+use super::{DEFAULT_DOC_REF, PlanAttempt, PopulateOutcome, Populator};
+
+/// `planner_runs.model` value recorded when the Populator materialises tasks
+/// deterministically from a stored `project_plan_proposals` row instead of
+/// invoking the LLM Planner.
+pub const PLANNER_MODEL_PROJECT_PLAN: &str = "project_plan_proposal";
+
+/// Validate a stored [`ProjectPlanRecord`] against current project state and
+/// convert it into a materialisable [`PlannerOutput`] without touching GitHub
+/// or the LLM Planner.
+pub(super) fn attempt_stored_project_plan(
+    db: &WorkDb,
+    project_id: &str,
+    product_id: &str,
+    record: &ProjectPlanRecord,
+    run_id: Option<&str>,
+    max_tasks: usize,
+    force: bool,
+) -> anyhow::Result<PlanAttempt> {
+    let project = db.get_project(project_id)?;
+    let product = db.get_product(product_id)?;
+    let plan = &record.plan;
+
+    let doc_ref_summary = build_doc_ref_summary(&project, product.as_ref(), record);
+    let input_summary = format!(
+        "stored project plan: entries={}, edges={}, hints={}, execution={}, pr_head_sha={}, max_tasks={}",
+        plan.entries.len(),
+        plan.edges.len(),
+        plan.merge_order_hints.len(),
+        record.submitted_execution_id,
+        record.pr_head_sha.as_deref().unwrap_or("none"),
+        max_tasks,
+    );
+
+    if let Some(run_id) = run_id {
+        let _ = db.update_planner_run(
+            run_id,
+            PlannerRunPatch::builder()
+                .doc_ref(doc_ref_summary)
+                .model(PLANNER_MODEL_PROJECT_PLAN)
+                .input_summary(input_summary)
+                .build(),
+        );
+    }
+
+    if plan.entries.is_empty() {
+        return Ok(PlanAttempt::Terminal {
+            outcome: PopulateOutcome::EmptyBreakdown,
+            patch: PlannerRunPatch::builder()
+                .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
+                .result_summary("stored project plan contains no entries")
+                .build(),
+            title: "Auto-populate: empty stored project plan",
+            body: "The stored project plan for this design contains no implementation entries. \
+                   No tasks were created. Submit a revised project plan and re-run \
+                   `boss project plan <project>`."
+                .to_owned(),
+        });
+    }
+
+    if plan.entries.len() > max_tasks {
+        let count = plan.entries.len();
+        return Ok(PlanAttempt::Terminal {
+            outcome: PopulateOutcome::RejectedTooMany { count, max: max_tasks },
+            patch: PlannerRunPatch::builder()
+                .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
+                .result_summary(format!("rejected: stored plan has {count} tasks, cap is {max_tasks}"))
+                .build(),
+            title: "Auto-populate rejected: too many tasks",
+            body: format!(
+                "The stored project plan has {count} tasks, over the cap of {max_tasks}. The whole \
+                 proposal was rejected (nothing is silently truncated) and no tasks were \
+                 created. Split the project, or re-run `boss project plan <project> --cap \
+                 {count}` (or higher)."
+            ),
+        });
+    }
+
+    let all_existing_tasks = db.project_plan_existing_tasks(project_id)?;
+    let validation_existing_tasks = if force {
+        // Under `--force`, the Materializer deduplicates proposed entries
+        // against existing project tasks by trimmed title, so matching titles
+        // are expected rather than a duplicate-title validation error.
+        let plan_titles: HashSet<&str> = plan.entries.iter().map(|entry| entry.title.trim()).collect();
+        all_existing_tasks
+            .iter()
+            .filter(|task| !plan_titles.contains(task.name.trim()))
+            .cloned()
+            .collect()
+    } else {
+        all_existing_tasks.clone()
+    };
+
+    let validation_context = ProjectPlanValidationContext {
+        design_task_id: record.design_task_id.clone(),
+        pr_url: record.pr_url.clone(),
+        pr_head_sha: record.pr_head_sha.clone(),
+        existing_tasks: validation_existing_tasks,
+    };
+
+    let violations = validate_project_plan_with_max_tasks(plan, &validation_context, max_tasks);
+    if !violations.is_empty() {
+        let reason = violations
+            .iter()
+            .map(|err| format!("- {}: {}", err.field, err.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let is_graph_error = violations.iter().any(|err| {
+            err.field.starts_with("edges")
+                || err.field.starts_with("merge_order_hints")
+                || err.message.contains("edge reference")
+                || err.message.contains("dependency cycle")
+        });
+        if is_graph_error {
+            return Ok(Populator::bad_graph_attempt(reason));
+        }
+        return Ok(Populator::bad_breakdown_attempt(reason));
+    }
+
+    let output = project_plan_to_planner_output(plan, &all_existing_tasks);
+
+    if let Some(run_id) = run_id {
+        let raw_output = serde_json::to_string(&output).unwrap_or_else(|e| format!("<unserializable: {e}>"));
+        let _ = db.update_planner_run(
+            run_id,
+            PlannerRunPatch::builder()
+                .raw_output(raw_output)
+                .notes(output.notes.clone())
+                .effort_audit(output.effort_audit.join("\n"))
+                .build(),
+        );
+    }
+
+    Ok(PlanAttempt::Valid {
+        low_confidence: output.confidence == Confidence::Low,
+        output,
+    })
+}
+
+fn build_doc_ref_summary(
+    project: &boss_protocol::Project,
+    product: Option<&boss_protocol::Product>,
+    record: &ProjectPlanRecord,
+) -> String {
+    if let Some(doc_path) = project.design_doc_path.as_deref()
+        && let Some(repo_remote_url) = project
+            .design_doc_repo_remote_url
+            .as_deref()
+            .or_else(|| product.and_then(|p| p.repo_remote_url.as_deref()))
+    {
+        let git_ref = project.design_doc_branch.as_deref().unwrap_or(DEFAULT_DOC_REF);
+        return format!("{repo_remote_url}|{git_ref}|{doc_path}");
+    }
+    record
+        .pr_url
+        .clone()
+        .unwrap_or_else(|| format!("project_plan:{}", record.design_task_id))
+}
+
+/// Convert a validated [`ProjectPlan`] into a [`PlannerOutput`] whose handles
+/// and edge/hint endpoints are canonicalised for [`crate::materializer::Materializer::apply`].
+pub(super) fn project_plan_to_planner_output(
+    plan: &ProjectPlan,
+    existing_tasks: &[ProjectPlanExistingTask],
+) -> PlannerOutput {
+    let mut alias_to_canonical: HashMap<String, String> = HashMap::new();
+    let mut canonical_handles: Vec<String> = Vec::with_capacity(plan.entries.len());
+
+    for entry in &plan.entries {
+        let handle = entry
+            .handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| entry.title.trim())
+            .to_owned();
+        alias_to_canonical.insert(entry.title.trim().to_owned(), handle.clone());
+        if let Some(raw_handle) = entry.handle.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            alias_to_canonical.insert(raw_handle.to_owned(), handle.clone());
+        }
+        canonical_handles.push(handle);
+    }
+
+    for task in existing_tasks {
+        let id = task.id.trim();
+        if !id.is_empty() {
+            alias_to_canonical
+                .entry(id.to_owned())
+                .or_insert_with(|| task.id.clone());
+        }
+        let name = task.name.trim();
+        if !name.is_empty() {
+            alias_to_canonical
+                .entry(name.to_owned())
+                .or_insert_with(|| task.id.clone());
+        }
+    }
+
+    let resolve = |endpoint: &str| -> String {
+        let trimmed = endpoint.trim();
+        alias_to_canonical
+            .get(trimmed)
+            .cloned()
+            .unwrap_or_else(|| trimmed.to_owned())
+    };
+
+    let mut tasks = Vec::with_capacity(plan.entries.len());
+    let mut effort_audit = Vec::with_capacity(plan.entries.len());
+
+    for (index, (entry, handle)) in plan.entries.iter().zip(canonical_handles).enumerate() {
+        let sanitized_reasoning = entry
+            .reasoning
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('"', "'");
+        let effort_line = format!(
+            "[effort-classification] level=`{}` matched-rule=`project-plan` reasons=\"{sanitized_reasoning}\"",
+            entry.effort.as_str()
+        );
+        effort_audit.push(effort_line.clone());
+
+        let footprint_markdown = entry.render_footprint_markdown();
+        let footprint_brief = parse_task_footprint(&footprint_markdown)
+            .map(|footprint| footprint.brief())
+            .unwrap_or(footprint_markdown);
+
+        let mut description = entry.description.trim().to_owned();
+        if !entry.deliverables.is_empty() {
+            description.push_str("\n\nMajor deliverables:\n");
+            for (deliverable_index, deliverable) in entry.deliverables.iter().enumerate() {
+                description.push_str(&format!("{}. {}\n", deliverable_index + 1, deliverable.trim()));
+            }
+            description = description.trim_end().to_owned();
+        }
+        description.push_str(&format!(
+            "\n\nExpected implementation footprint (from the design):\n{footprint_brief}\n\n{effort_line}"
+        ));
+
+        tasks.push(ProposedTask {
+            handle,
+            name: entry.title.trim().to_owned(),
+            description,
+            kind: entry.kind.clone(),
+            effort: entry.effort,
+            ordinal: entry.ordinal.unwrap_or(index as i64),
+            deferred: entry.deferred,
+        });
+    }
+
+    let edges = plan
+        .edges
+        .iter()
+        .map(|edge| ProposedEdge {
+            dependent: resolve(&edge.dependent),
+            prerequisite: resolve(&edge.prerequisite),
+        })
+        .collect();
+
+    let merge_order_hints = plan
+        .merge_order_hints
+        .iter()
+        .map(|hint| ProposedMergeOrderHint {
+            task_a: resolve(&hint.task_a),
+            task_b: resolve(&hint.task_b),
+            reason: hint.reason.clone(),
+        })
+        .collect();
+
+    PlannerOutput {
+        tasks,
+        edges,
+        merge_order_hints,
+        confidence: plan.confidence,
+        breakdown_found: true,
+        notes: plan.notes.clone(),
+        effort_audit,
+    }
+}

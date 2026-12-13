@@ -86,8 +86,11 @@ impl Materializer {
     /// - The project does not exist, or a reused write path fails (e.g. the
     ///   edge cycle-gate fires).
     pub fn apply(db: &WorkDb, project_id: &str, planner_run_id: &str, output: &PlannerOutput) -> Result<ApplyResult> {
-        // Validate handle integrity before writing; edge inserts validate cycles.
-        check_graph(output)?;
+        // Validate handle uniqueness before opening the transaction; edge
+        // endpoints are checked inside the transaction so edges referencing
+        // existing project task IDs (e.g. from a stored ProjectPlan) resolve
+        // alongside proposed handles, and edge inserts validate cycles.
+        check_duplicate_handles(output)?;
 
         let mut conn = db.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -98,10 +101,13 @@ impl Materializer {
             .with_context(|| format!("materializer: project not found: {project_id}"))?;
         let product_id = project.product_id;
 
-        // Existing non-deleted task names in the project → id. Drives the
-        // `(name, project_id)` dedup; a skipped task still resolves its handle
-        // to the existing id so edges pointing at it wire correctly.
-        let mut name_to_id = existing_task_names(&tx, project_id)?;
+        // Existing non-deleted task names → id and existing task ids in the
+        // project. Name lookup drives `(name, project_id)` dedup (a skipped
+        // task still resolves its handle to the existing id); id lookup lets
+        // stored project plans wire edges directly against existing project
+        // tasks.
+        let (mut name_to_id, existing_ids) = existing_project_tasks(&tx, project_id)?;
+        check_edge_endpoints(output, &existing_ids)?;
 
         // handle → task id (whether freshly created or deduped to an existing
         // row). Every handle lands here so every edge endpoint resolves.
@@ -143,13 +149,19 @@ impl Materializer {
         // module — the engine auto-block inside `add_dependency_edge_in_tx`
         // can genuinely cancel a live execution here. Stage that through
         // `pending` and publish it only once `tx` actually commits.
+        let resolve_endpoint = |endpoint: &str| -> Option<&str> {
+            handle_to_id
+                .get(endpoint)
+                .map(String::as_str)
+                .or_else(|| existing_ids.get(endpoint).map(String::as_str))
+        };
+
         let mut pending = PendingEvents::new();
         let mut edges_created = 0usize;
         for edge in &output.edges {
-            let dependent_id = handle_to_id
-                .get(&edge.dependent)
+            let dependent_id = resolve_endpoint(&edge.dependent)
                 .with_context(|| format!("materializer: unresolved edge dependent handle: {}", edge.dependent))?;
-            let prerequisite_id = handle_to_id.get(&edge.prerequisite).with_context(|| {
+            let prerequisite_id = resolve_endpoint(&edge.prerequisite).with_context(|| {
                 format!(
                     "materializer: unresolved edge prerequisite handle: {}",
                     edge.prerequisite
@@ -180,7 +192,7 @@ impl Materializer {
             // not run the upstream hint-handle validation) must never abort a
             // valid task graph. Skip it with a warning instead of failing the
             // whole populate the way an unresolved `blocks` edge handle does.
-            let (Some(a_id), Some(b_id)) = (handle_to_id.get(&hint.task_a), handle_to_id.get(&hint.task_b)) else {
+            let (Some(a_id), Some(b_id)) = (resolve_endpoint(&hint.task_a), resolve_endpoint(&hint.task_b)) else {
                 tracing::warn!(
                     task_a = %hint.task_a,
                     task_b = %hint.task_b,
@@ -287,10 +299,10 @@ fn carries_deferred_marker(text: &str) -> bool {
     text.contains("[deferred]")
 }
 
-/// Build the `(trimmed name → id)` map of existing non-deleted tasks in the
-/// project. Keying on the trimmed name matches the engine's duplicate
-/// semantics (`check_recent_duplicate` also trims).
-fn existing_task_names(conn: &Connection, project_id: &str) -> Result<HashMap<String, String>> {
+/// Build the `(trimmed name → id)` map and set of existing non-deleted task
+/// ids in the project. Keying names on the trimmed value matches the engine's
+/// duplicate semantics (`check_recent_duplicate` also trims).
+fn existing_project_tasks(conn: &Connection, project_id: &str) -> Result<(HashMap<String, String>, HashSet<String>)> {
     let mut stmt = conn.prepare(
         "SELECT id, name FROM tasks
          WHERE project_id = ?1 AND deleted_at IS NULL",
@@ -298,35 +310,40 @@ fn existing_task_names(conn: &Connection, project_id: &str) -> Result<HashMap<St
     let rows = stmt.query_map(params![project_id], |row| {
         Ok((row.get::<_, String>(1)?, row.get::<_, String>(0)?))
     })?;
-    let mut map: HashMap<String, String> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut ids: HashSet<String> = HashSet::new();
     for row in rows {
         let (name, id) = row?;
-        map.entry(name.trim().to_owned()).or_insert(id);
+        ids.insert(id.clone());
+        names.entry(name.trim().to_owned()).or_insert(id);
     }
-    Ok(map)
+    Ok((names, ids))
 }
 
-/// Reject duplicate handles and edges referencing unknown handles before
-/// writing. Cycle checks run against resolved row ids inside the transaction.
-fn check_graph(output: &PlannerOutput) -> Result<()> {
-    // Every handle must be unique.
+/// Reject duplicate handles before opening a transaction.
+fn check_duplicate_handles(output: &PlannerOutput) -> Result<()> {
     let mut handles: HashSet<&str> = HashSet::with_capacity(output.tasks.len());
     for task in &output.tasks {
         if !handles.insert(task.handle.as_str()) {
             bail!("materializer: duplicate task handle: {}", task.handle);
         }
     }
-    // Every edge endpoint must name a known handle.
+    Ok(())
+}
+
+/// Reject edges referencing unknown handles (neither a proposed task handle nor
+/// an existing non-deleted task id in the project). Cycle checks run against
+/// resolved row ids inside the transaction.
+fn check_edge_endpoints(output: &PlannerOutput, existing_ids: &HashSet<String>) -> Result<()> {
+    let handles: HashSet<&str> = output.tasks.iter().map(|t| t.handle.as_str()).collect();
     for edge in &output.edges {
-        if !handles.contains(edge.dependent.as_str()) {
+        if !handles.contains(edge.dependent.as_str()) && !existing_ids.contains(edge.dependent.as_str()) {
             bail!("materializer: edge references unknown handle: {}", edge.dependent);
         }
-        if !handles.contains(edge.prerequisite.as_str()) {
+        if !handles.contains(edge.prerequisite.as_str()) && !existing_ids.contains(edge.prerequisite.as_str()) {
             bail!("materializer: edge references unknown handle: {}", edge.prerequisite);
         }
     }
-    // Validate cycles after handles resolve to row ids, including deduplicated
-    // names. The typed insert error survives rollback of the whole batch.
     Ok(())
 }
 
