@@ -674,6 +674,9 @@ async fn settle_with_delta_options(
     if db.is_parked_or_assume_not(&candidate.work_item_id, "settle merge intent") {
         return Ok(None);
     }
+    if boss_github::is_github_traffic_paused() {
+        return Ok(None);
+    }
     let (WorkItem::Task(task) | WorkItem::Chore(task)) =
         db.get_work_item_for_merge_readiness(&candidate.work_item_id)?
     else {
@@ -1139,7 +1142,9 @@ async fn remerge(
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
     let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
-    if let Err(err) = &result {
+    if let Err(err) = &result
+        && !crate::merge_when_ready::is_paused_merge_error(err)
+    {
         db.observe_merge_lifecycle_detail(
             &candidate.work_item_id,
             "attempt_failed",
@@ -1175,6 +1180,15 @@ async fn remerge(
         }
         Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
             forget_unanswered_remerges(&intent.id);
+            return Ok(None);
+        }
+        Err(err) if crate::merge_when_ready::is_paused_merge_error(&err) => {
+            tracing::debug!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                head_sha = %head,
+                "merge intent: re-merge deferred while GitHub traffic is paused",
+            );
             return Ok(None);
         }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() && merge_transient_retry_enabled() => {

@@ -170,7 +170,12 @@ pub(super) fn build_current_conditions_with_post_start(
         .feature_flags
         .is_enabled(BEDROCK_THROTTLE_TELEMETRY_FLAG)
         .then(|| server_state.bedrock_throttle.snapshot(now_epoch_s.saturating_mul(1000)));
-    aggregate_conditions(
+    let github_paused_since = server_state.is_github_traffic_paused().then(|| {
+        server_state
+            .github_traffic_paused_since_epoch_s()
+            .unwrap_or(now_epoch_s)
+    });
+    aggregate_conditions_with_github_pause(
         ConditionInputs {
             claude_credit_aware: server_state
                 .feature_flags
@@ -190,6 +195,7 @@ pub(super) fn build_current_conditions_with_post_start(
             ci_stall: ci_stall.as_ref(),
             bedrock_throttle: bedrock_throttle.as_ref(),
         },
+        github_paused_since,
         &server_state.condition_since_tracker,
         now_epoch_s,
     )
@@ -249,12 +255,41 @@ impl CredentialFailureAccumulator {
     }
 }
 
+#[cfg(test)]
 pub(super) fn aggregate_conditions(
     inputs: ConditionInputs<'_>,
     tracker: &ConditionSinceTracker,
     now_epoch_s: i64,
 ) -> Vec<EngineCondition> {
+    aggregate_conditions_with_github_pause(inputs, None, tracker, now_epoch_s)
+}
+
+pub(super) fn aggregate_conditions_with_github_pause(
+    inputs: ConditionInputs<'_>,
+    github_paused_since_epoch_s: Option<i64>,
+    tracker: &ConditionSinceTracker,
+    now_epoch_s: i64,
+) -> Vec<EngineCondition> {
     let mut conditions = Vec::new();
+    if let Some(paused_since) = github_paused_since_epoch_s {
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::GithubTrafficPaused)
+                .scope(ConditionScope::Queue("github".to_owned()))
+                .since_epoch_s(paused_since)
+                .last_seen_epoch_s(now_epoch_s.max(paused_since))
+                .evidence(
+                    "Feature flag `github_api_traffic` is disabled; all engine-originated GitHub API and gh CLI \
+                     calls fail fast without network traffic.",
+                )
+                .recommended_handling(
+                    "Do not retry GitHub-dependent engine actions or escalate paused PR checks/merges while GitHub \
+                     traffic is paused. Pending merges, polling, and captures resume automatically when \
+                     `bossctl github resume` (or `github_api_traffic = true`) re-enables traffic.",
+                )
+                .build(),
+        );
+    }
     for (driver, reason) in inputs.cli_refusals {
         conditions.push(
             EngineCondition::builder()
@@ -737,7 +772,7 @@ pub(super) fn aggregate_conditions(
 
 fn condition_priority(kind: ConditionKind) -> u8 {
     match kind {
-        ConditionKind::CiInfrastructureFailure | ConditionKind::CiStalled => 0,
+        ConditionKind::GithubTrafficPaused | ConditionKind::CiInfrastructureFailure | ConditionKind::CiStalled => 0,
         ConditionKind::DriverCredentialFailure | ConditionKind::DriverCliAdmissionRefused => 1,
         ConditionKind::DriverSpawnFailureStreak | ConditionKind::DriverRunFailureStreak => 2,
         ConditionKind::HostDiskHeadroom => 3,

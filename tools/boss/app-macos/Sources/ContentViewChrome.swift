@@ -262,12 +262,19 @@ struct EngineHealthBanner: View {
     /// resume` uses — the engine owns the actual state change, this
     /// button is a thin trigger.
     let onUnpauseDispatch: () -> Void
+    var onResumeGitHubTraffic: (() -> Void)? = nil
     @State private var isExpanded: Bool = false
 
     /// `true` when the paused-dispatch issue is present, driving the
     /// banner's "Unpause" button.
     private var isDispatchPaused: Bool {
         issues.contains { $0.kind == "dispatch_paused" }
+    }
+
+    /// `true` when engine-originated GitHub traffic is paused, driving the
+    /// banner's "Resume GitHub" button.
+    private var isGitHubTrafficPaused: Bool {
+        issues.contains { $0.kind == "github_traffic_paused" }
     }
 
     /// Highest severity in the issue list — drives banner color so a
@@ -312,6 +319,18 @@ struct EngineHealthBanner: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
                 .help(FriendlyDateProse.engine(issues.first?.body ?? "").text)
+
+                if isGitHubTrafficPaused, let onResumeGitHubTraffic {
+                    Button(action: onResumeGitHubTraffic) {
+                        Text("Resume GitHub")
+                            .font(.callout.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(.white)
+                    .help("Resume engine GitHub API traffic (same as `bossctl github resume`).")
+                    .accessibilityHint("Resumes engine GitHub API traffic.")
+                }
 
                 if isDispatchPaused {
                     Button(action: onUnpauseDispatch) {

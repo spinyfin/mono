@@ -113,12 +113,15 @@ pub fn discover_local_capabilities() -> Vec<String> {
     // 10s). `gh auth status` talks to the network and the keychain; without
     // a timeout a black-holed API or a never-returning prompt holds the
     // startup dispatch gate for the life of the process.
-    let gh_authed = boss_gh_telemetry::scope_blocking(boss_gh_telemetry::callers::HOST_REGISTRY, || {
+    match boss_gh_telemetry::scope_blocking(boss_gh_telemetry::callers::HOST_REGISTRY, || {
         boss_github::gh_runner::gh_output_blocking_timeout(&["auth", "status"], std::time::Duration::from_secs(10))
-    })
-    .map(|out| out.status.success())
-    .unwrap_or(false);
-    caps.push(gh_authed_capability(gh_authed));
+    }) {
+        Ok(out) => caps.push(gh_authed_capability(out.status.success())),
+        Err(err) if boss_github::is_github_paused_io(&err) => {
+            tracing::debug!("host_registry: skipping gh-authed probe while GitHub traffic is paused");
+        }
+        Err(_) => caps.push(gh_authed_capability(false)),
+    }
     let gh_elapsed = gh_started.elapsed();
 
     // Installed agent drivers (same vocabulary as the remote probe). A

@@ -247,6 +247,14 @@ pub async fn run_one_pass(
             Ok(c) => c,
             Err(TrackerCredentialError::Paused) => continue,
             Err(TrackerCredentialError::AuthFailed { host, detail }) => {
+                if boss_github::is_github_paused_message(&detail) {
+                    tracing::debug!(
+                        product_id = %product.id,
+                        %kind,
+                        "skipping external tracker credential check while GitHub traffic is paused"
+                    );
+                    continue;
+                }
                 SKIP_NO_CREDENTIAL.inc(metrics);
                 warn!(
                     product_id = %product.id,
@@ -386,6 +394,14 @@ pub async fn run_one_pass_for_product(
         Ok(c) => c,
         Err(TrackerCredentialError::Paused) => return None,
         Err(TrackerCredentialError::AuthFailed { host, detail }) => {
+            if boss_github::is_github_paused_message(&detail) {
+                tracing::debug!(
+                    product_id,
+                    %kind,
+                    "skipping external tracker credential check while GitHub traffic is paused"
+                );
+                return None;
+            }
             SKIP_NO_CREDENTIAL.inc(metrics);
             warn!(product_id, %kind, %host, %detail, "credential resolution failed; skipping product");
             return None;

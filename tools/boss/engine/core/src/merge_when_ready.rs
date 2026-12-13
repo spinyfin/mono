@@ -18,7 +18,16 @@ use crate::merge_conflict_handoff::{
     ConflictReport, ConflictReportOutcome, ConflictSource, GITHUB_SUBMISSION_CONFLICTED, report_conflict,
 };
 use command_error::MergeMode;
-pub use command_error::{MergeFailure, MergeFailureKind, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict};
+pub use command_error::{
+    GITHUB_PAUSED_MERGE_MESSAGE, MergeFailure, MergeFailureKind, MergeabilityUnsettled, WaitingForChecks,
+    is_merge_conflict,
+};
+
+/// True when `err` represents a merge skipped because runtime GitHub traffic is
+/// paused (either [`MergeFailure::Paused`] or a typed [`boss_github::GitHubPausedError`]).
+pub(crate) fn is_paused_merge_error(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Paused)) || boss_github::is_github_paused(err)
+}
 
 #[path = "merge_retry.rs"]
 mod retry;
@@ -221,6 +230,7 @@ async fn execute_observed(
     let result = executor.execute(&candidate.pr_url).await;
     if let Err(err) = &result
         && !err.is::<WaitingForChecks>()
+        && !is_paused_merge_error(err)
     {
         db.observe_merge_lifecycle_detail(
             &candidate.work_item_id,
@@ -323,6 +333,14 @@ pub async fn disarm_stopped_merge(
                 }
             }
             Err(err) if err.is::<disarm::MergeCompletedDuringDisarm>() => Ok(None),
+            Err(err) if is_paused_merge_error(&err) => {
+                tracing::debug!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    "merge withdrawal deferred while GitHub traffic is paused"
+                );
+                Ok(None)
+            }
             Err(err) if err.is::<disarm::MergeStateStillMaterializing>() => {
                 if db.note_merge_disarm_empty_probe(&candidate.work_item_id)? {
                     Ok(None)
@@ -664,6 +682,14 @@ pub async fn resume_after_conflict(
                 );
                 return Ok(false);
             }
+            Err(err) if is_paused_merge_error(&err) => {
+                tracing::debug!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    "merge_when_ready: continuation after conflict deferred while GitHub traffic is paused",
+                );
+                return Ok(false);
+            }
             Err(err) => {
                 db.stop_merge_conflict_resolution(
                     &candidate.work_item_id,
@@ -743,6 +769,9 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
     let output = match gh_scope(callers::MERGE_WHEN_READY, gh_output(&args)).await {
         Ok(output) => output,
         Err(err) => {
+            if boss_github::is_github_paused_io(&err) {
+                return Err(MergeFailure::Paused);
+            }
             tracing::warn!(?err, pr_url, "could not run GitHub merge command");
             return Err(MergeFailure::NotAnswered(
                 retry::annotate_rate_limit_deadline(format!("failed to spawn `gh pr merge`: {err}")).await,
@@ -836,6 +865,9 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
     )
     .await
     .map_err(|err| {
+        if boss_github::is_github_paused_io(&err) {
+            return MergeFailure::Paused;
+        }
         tracing::warn!(?err, "could not read PR before merge");
         error_from_probe_spawn(err)
     })?;
@@ -870,6 +902,9 @@ async fn required_check_buckets(pr_url: &str) -> Result<Vec<serde_json::Value>> 
     {
         Ok(output) => output,
         Err(err) => {
+            if boss_github::is_github_paused_io(&err) {
+                return Err(MergeFailure::Paused.into());
+            }
             let diagnostic = format!("{err:#}");
             return Err(if is_transient_gh_failure(&diagnostic) {
                 MergeFailure::NotAnswered(
@@ -907,3 +942,34 @@ fn parse_required_checks(stdout: &[u8], stderr: &[u8]) -> Result<Vec<serde_json:
 #[cfg(test)]
 #[path = "merge_when_ready_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod github_pause_merge_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paused_github_traffic_fails_fast_with_typed_paused_error_and_defers_disarm() {
+        let pr_url = "https://github.com/spinyfin/mono/pull/42";
+        boss_github::with_github_traffic_enabled_for_test(false, async {
+            let merge_err = gh_merge_when_ready(pr_url)
+                .await
+                .expect_err("gh_merge_when_ready must fail fast while paused");
+            assert_eq!(
+                merge_err.downcast_ref::<MergeFailure>(),
+                Some(&MergeFailure::Paused),
+                "expected MergeFailure::Paused, got {merge_err:#}"
+            );
+            assert_eq!(merge_err.to_string(), GITHUB_PAUSED_MERGE_MESSAGE);
+            assert!(is_paused_merge_error(&merge_err));
+
+            let disarm_err = gh_disarm_auto_merge(pr_url)
+                .await
+                .expect_err("gh_disarm_auto_merge must fail fast while paused");
+            assert!(
+                is_paused_merge_error(&disarm_err),
+                "disarm error must preserve typed GitHubPausedError: {disarm_err:#}"
+            );
+        })
+        .await;
+    }
+}

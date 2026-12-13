@@ -655,7 +655,8 @@ private struct WindowContentView: View, @MainActor Equatable {
             if model.isConnected, !model.bannerHealthIssues.isEmpty {
                 EngineHealthBanner(
                     issues: model.bannerHealthIssues,
-                    onUnpauseDispatch: { model.resumeDispatch() }
+                    onUnpauseDispatch: { model.resumeDispatch() },
+                    onResumeGitHubTraffic: { _ = model.setFeatureFlag(name: "github_api_traffic", enabled: true) }
                 )
                 .transition(bannerTransition)
             }
