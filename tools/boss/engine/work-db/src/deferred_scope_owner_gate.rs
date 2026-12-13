@@ -249,14 +249,11 @@ fn select_deferred_counts(candidates: &[CountCandidate]) -> Option<DeferredCount
     if let Some(candidate) = candidates.iter().find(|candidate| !candidate.is_shipped) {
         return Some(candidate.counts);
     }
-    candidates.first().and_then(|candidate| {
-        if !candidate.is_shipped {
-            return Some(candidate.counts);
-        }
-        Some(DeferredCounts {
-            deferred: candidate.counts.shipped(),
-            target: candidate.counts.target,
-        })
+    // After remainder and untagged ratios are taken, any leftover candidate is
+    // an explicit shipped/completed ratio: invert it to the remaining count.
+    candidates.first().map(|candidate| DeferredCounts {
+        deferred: candidate.counts.shipped(),
+        target: candidate.counts.target,
     })
 }
 
