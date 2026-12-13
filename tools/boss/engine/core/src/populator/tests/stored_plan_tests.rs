@@ -1,11 +1,11 @@
 use super::*;
 
 use boss_protocol::{
-    Confidence, CreateTaskInput, DependencyDirection, EffortLevel, ExecutionKind, ExecutionStatus,
+    AddDependencyInput, Confidence, CreateTaskInput, DependencyDirection, EffortLevel, ExecutionKind, ExecutionStatus,
     ListDependenciesInput, PLANNER_OUTCOME_REJECTED_CYCLE, PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN,
-    PLANNER_OUTCOME_REJECTED_TOO_MANY, PLANNER_OUTCOME_STAGED, ProjectPlan, ProjectPlanEntry,
-    ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload, ProposalKind, ProposedEdge, ProposedMergeOrderHint,
-    SetProjectDesignDocInput, TaskKind, WorkItem,
+    PLANNER_OUTCOME_REJECTED_STALE_PLAN, PLANNER_OUTCOME_REJECTED_TOO_MANY, PLANNER_OUTCOME_STAGED, ProjectPlan,
+    ProjectPlanEntry, ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload, ProposalKind, ProposedEdge,
+    ProposedMergeOrderHint, SetProjectDesignDocInput, TaskKind, WorkItem,
 };
 
 use crate::work::{CreateExecutionInput, SubmitWorkerProposalInput};
@@ -260,7 +260,7 @@ async fn stored_project_plan_materialises_tasks_edges_and_hints_without_network_
 }
 
 #[tokio::test]
-async fn stored_project_plan_wires_edges_to_existing_tasks_and_supports_force_dedup() {
+async fn stored_project_plan_wires_edges_to_existing_tasks() {
     let db = open();
     let (product_id, project_id, design_id) = seed(&db);
 
@@ -333,6 +333,321 @@ async fn stored_project_plan_wires_edges_to_existing_tasks_and_supports_force_de
     assert_eq!(deps.prerequisites.len(), 1);
     assert_eq!(deps.prerequisites[0].prerequisite_id, existing.id);
     assert_eq!(deps.prerequisites[0].relation, "blocks");
+}
+
+#[tokio::test]
+async fn stored_project_plan_force_dedups_matching_titles_and_wires_edges_to_existing_row() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+
+    // Store while the title is still free; the existing row appears afterward,
+    // as when an operator adds or renames a task after plan submission.
+    let plan = ProjectPlan {
+        entries: vec![plan_entry("Existing foundation"), plan_entry("Build feature")],
+        edges: vec![ProposedEdge {
+            dependent: "Build feature".to_owned(),
+            prerequisite: "Existing foundation".to_owned(),
+        }],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "Deduplicate the foundation entry onto the existing row.".to_owned(),
+    };
+    store_project_plan(&db, &design_id, plan);
+
+    let existing = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(project_id.clone())
+                .name("Existing foundation")
+                .build(),
+        )
+        .unwrap();
+
+    // The second edge names the existing task by id. Point it at the real row
+    // now that it exists, keeping the first edge on the title alias.
+    let plan = ProjectPlan {
+        entries: vec![plan_entry("Existing foundation"), plan_entry("Build feature")],
+        edges: vec![
+            ProposedEdge {
+                dependent: "Build feature".to_owned(),
+                prerequisite: "Existing foundation".to_owned(),
+            },
+            ProposedEdge {
+                dependent: "Build feature".to_owned(),
+                prerequisite: existing.id.clone(),
+            },
+        ],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "Deduplicate the foundation entry onto the existing row.".to_owned(),
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET plan_json = ?1 WHERE design_task_id = ?2",
+            rusqlite::params![serde_json::to_string(&plan).unwrap(), design_id],
+        )
+        .unwrap();
+
+    let staged = Populator::run_operator(
+        &db,
+        &PanicSteps,
+        &project_id,
+        DEFAULT_MAX_TASKS,
+        true,
+        &RecordingPublisher::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        staged,
+        PopulateOutcome::Staged {
+            created: 1,
+            edges: 1,
+            skipped: 1,
+            low_confidence: false,
+        }
+    );
+
+    let tasks: Vec<_> = db
+        .list_tasks(&product_id, Some(&project_id), None, false)
+        .unwrap()
+        .into_iter()
+        .filter(|task| task.kind != TaskKind::Design)
+        .collect();
+    assert_eq!(tasks.len(), 2, "the title match must dedup, not insert");
+    assert_eq!(
+        tasks.iter().filter(|task| task.name == "Existing foundation").count(),
+        1
+    );
+
+    let feature = tasks.iter().find(|task| task.name == "Build feature").unwrap();
+    let deps = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: feature.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert_eq!(deps.prerequisites.len(), 1);
+    assert_eq!(deps.prerequisites[0].prerequisite_id, existing.id);
+}
+
+#[tokio::test]
+async fn stored_project_plan_force_preview_and_apply_reject_cycle_through_deduped_existing_edges() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+
+    let prerequisite = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(project_id.clone())
+                .name("Existing prerequisite")
+                .build(),
+        )
+        .unwrap();
+
+    let plan = ProjectPlan {
+        entries: vec![plan_entry("Foundation")],
+        edges: vec![ProposedEdge {
+            dependent: prerequisite.id.clone(),
+            prerequisite: "Foundation".to_owned(),
+        }],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "The existing prerequisite precedes the planned foundation.".to_owned(),
+    };
+    store_project_plan(&db, &design_id, plan);
+
+    let foundation = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(project_id.clone())
+                .name("Foundation")
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(AddDependencyInput {
+        dependent: foundation.id.clone(),
+        prerequisite: prerequisite.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    // Existing `Foundation -> Existing prerequisite` closes a cycle with the
+    // stored edge `Existing prerequisite -> Foundation` after force dedup.
+    // The preview must reject it instead of reporting Valid.
+    let preview = Populator::preview(&db, &PanicSteps, &project_id, DEFAULT_MAX_TASKS, true)
+        .await
+        .unwrap();
+    match preview {
+        PreviewOutcome::Terminal { outcome, message } => {
+            assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+            assert!(
+                message.contains("dependency cycle"),
+                "unexpected preview message: {message}"
+            );
+            assert!(message.contains("boss propose project-plan"));
+        }
+        other => panic!("expected preview cycle rejection, got {other:?}"),
+    }
+
+    let outcome = Populator::run_operator(
+        &db,
+        &PanicSteps,
+        &project_id,
+        DEFAULT_MAX_TASKS,
+        true,
+        &RecordingPublisher::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert_eq!(project_task_count(&db, &product_id, &project_id), 2);
+    let runs = db.list_planner_runs_for_project(&project_id).unwrap();
+    assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
+    let attention = populate_attention_member(&db, &product_id, &design_id);
+    assert!(
+        attention
+            .proposed_description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("boss propose project-plan")
+    );
+}
+
+#[tokio::test]
+async fn stored_project_plan_force_rejects_design_task_title_collision() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+    let design_name = match db.get_work_item(&design_id).unwrap() {
+        WorkItem::Task(task) => task.name,
+        other => panic!("expected design Task, got {other:?}"),
+    };
+
+    store_project_plan(
+        &db,
+        &design_id,
+        ProjectPlan {
+            entries: vec![plan_entry("Originally unique")],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "One entry.".to_owned(),
+        },
+    );
+    let colliding_plan = ProjectPlan {
+        entries: vec![plan_entry(&design_name)],
+        edges: vec![],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "Collides with the design task after submission.".to_owned(),
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET plan_json = ?1 WHERE design_task_id = ?2",
+            rusqlite::params![serde_json::to_string(&colliding_plan).unwrap(), design_id],
+        )
+        .unwrap();
+
+    let outcome = Populator::run_operator(
+        &db,
+        &PanicSteps,
+        &project_id,
+        DEFAULT_MAX_TASKS,
+        true,
+        &RecordingPublisher::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
+    let runs = db.list_planner_runs_for_project(&project_id).unwrap();
+    assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
+}
+
+#[tokio::test]
+async fn stored_project_plan_for_a_different_design_pr_is_rejected_without_llm_fallback() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+    store_project_plan(
+        &db,
+        &design_id,
+        ProjectPlan {
+            entries: vec![plan_entry("Task A")],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "One entry.".to_owned(),
+        },
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/owner/repo/pull/2' WHERE id = ?1",
+            [&design_id],
+        )
+        .unwrap();
+
+    let outcome = Populator::run(
+        &db,
+        &PanicSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert_eq!(outcome, PopulateOutcome::RejectedStalePlan);
+    assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
+    let runs = db.list_planner_runs_for_project(&project_id).unwrap();
+    assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_STALE_PLAN);
+    let attention = populate_attention_member(&db, &product_id, &design_id);
+    let body = attention.proposed_description.as_deref().unwrap_or_default();
+    assert!(body.contains("pull/1"), "attention should name submitted PR: {body}");
+    assert!(body.contains("pull/2"), "attention should name current PR: {body}");
+    assert!(body.contains("boss propose project-plan"));
+}
+
+#[tokio::test]
+async fn stored_project_plan_on_the_same_pr_accepts_a_changed_head_sha() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+    store_project_plan(
+        &db,
+        &design_id,
+        ProjectPlan {
+            entries: vec![plan_entry("Task A")],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "One entry.".to_owned(),
+        },
+    );
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'sha-2' WHERE id = ?1", [&design_id])
+        .unwrap();
+
+    let outcome = Populator::run(
+        &db,
+        &PanicSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        PopulateOutcome::Staged {
+            created: 1,
+            edges: 0,
+            skipped: 0,
+            low_confidence: false,
+        }
+    );
 }
 
 #[tokio::test]

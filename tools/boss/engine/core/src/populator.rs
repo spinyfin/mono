@@ -210,6 +210,9 @@ pub enum PopulateOutcome {
     /// The design doc's author-declared breakdown failed footprint
     /// validation, or the planner output did not match those entries.
     RejectedInvalidBreakdown,
+    /// The stored project plan was submitted for a different design PR than
+    /// the one currently bound to the design task.
+    RejectedStalePlan,
     /// The design doc pointer is unset or the file 404'd at the merged ref.
     DocMissing,
     /// The doc fetch exhausted its retries (transient GitHub / transport).
@@ -246,6 +249,7 @@ impl PopulateOutcome {
             PopulateOutcome::RejectedTooMany { .. } => "rejected_too_many",
             PopulateOutcome::RejectedBadGraph => "rejected_cycle",
             PopulateOutcome::RejectedInvalidBreakdown => "rejected_invalid_breakdown",
+            PopulateOutcome::RejectedStalePlan => "rejected_stale_plan",
             PopulateOutcome::DocMissing => "doc_missing",
             PopulateOutcome::FetchFailed => "fetch_failed",
             PopulateOutcome::Deferred => "deferred",

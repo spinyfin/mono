@@ -4,22 +4,27 @@
 //! When a design worker has submitted a validated project plan via
 //! `boss propose project-plan`, the Populator reads that stored plan directly
 //! from SQLite instead of fetching the markdown design doc from GitHub and
-//! calling the LLM Planner. Re-validation still runs against current project
-//! state and `max_tasks` so stale, cyclic, or over-cap plans fail loudly
-//! rather than silently falling back to LLM document parsing.
+//! calling the LLM Planner. Re-validation checks the design task's current PR
+//! binding, current project graph, and `max_tasks`; a plan submitted for a
+//! different PR, a cycle, or an over-cap plan fails loudly rather than
+//! silently falling back to LLM document parsing. Changes published to the
+//! same PR after submission are not detectable from the URL binding alone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use boss_engine_planner_validation::{footprint::parse_task_footprint, validate_project_plan_with_max_tasks};
+use boss_engine_planner_validation::{
+    ProjectPlanValidationOptions, footprint::parse_task_footprint, validate_project_plan_with_options,
+};
 use boss_protocol::{
-    Confidence, PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_REJECTED_TOO_MANY, PlannerOutput, ProjectPlan,
-    ProjectPlanExistingTask, ProjectPlanRecord, ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint,
-    ProposedTask,
+    Confidence, PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_REJECTED_CYCLE,
+    PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN, PLANNER_OUTCOME_REJECTED_STALE_PLAN, PLANNER_OUTCOME_REJECTED_TOO_MANY,
+    PlannerOutput, ProjectPlan, ProjectPlanExistingTask, ProjectPlanRecord, ProjectPlanValidationContext, ProposedEdge,
+    ProposedMergeOrderHint, ProposedTask,
 };
 
 use crate::work::{PlannerRunPatch, WorkDb};
 
-use super::{DEFAULT_DOC_REF, PlanAttempt, PopulateOutcome, Populator};
+use super::{DEFAULT_DOC_REF, PlanAttempt, PopulateOutcome};
 
 /// `planner_runs.model` value recorded when the Populator materialises tasks
 /// deterministically from a stored `project_plan_proposals` row instead of
@@ -64,6 +69,13 @@ pub(super) fn attempt_stored_project_plan(
         );
     }
 
+    let (current_pr_url, current_pr_head_sha) = db.project_plan_design_task_pr_binding(&record.design_task_id)?;
+    if let Some(record_pr_url) = record.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty())
+        && current_pr_url.as_deref() != Some(record_pr_url)
+    {
+        return Ok(stale_project_plan_attempt(record_pr_url, current_pr_url.as_deref()));
+    }
+
     if plan.entries.is_empty() {
         return Ok(PlanAttempt::Terminal {
             outcome: PopulateOutcome::EmptyBreakdown,
@@ -73,8 +85,8 @@ pub(super) fn attempt_stored_project_plan(
                 .build(),
             title: "Auto-populate: empty stored project plan",
             body: "The stored project plan for this design contains no implementation entries. \
-                   No tasks were created. Submit a revised project plan and re-run \
-                   `boss project plan <project>`."
+                   No tasks were created. Submit a revised plan with `boss propose project-plan`, \
+                   then re-run `boss project plan <project>`."
                 .to_owned(),
         });
     }
@@ -91,35 +103,28 @@ pub(super) fn attempt_stored_project_plan(
             body: format!(
                 "The stored project plan has {count} tasks, over the cap of {max_tasks}. The whole \
                  proposal was rejected (nothing is silently truncated) and no tasks were \
-                 created. Split the project, or re-run `boss project plan <project> --cap \
-                 {count}` (or higher)."
+                 created. Re-run `boss project plan <project> --cap {count}` (or higher), or \
+                 submit a revised plan with `boss propose project-plan`."
             ),
         });
     }
 
     let all_existing_tasks = db.project_plan_existing_tasks(project_id)?;
-    let validation_existing_tasks = if force {
-        // Under `--force`, the Materializer deduplicates proposed entries
-        // against existing project tasks by trimmed title, so matching titles
-        // are expected rather than a duplicate-title validation error.
-        let plan_titles: HashSet<&str> = plan.entries.iter().map(|entry| entry.title.trim()).collect();
-        all_existing_tasks
-            .iter()
-            .filter(|task| !plan_titles.contains(task.name.trim()))
-            .cloned()
-            .collect()
-    } else {
-        all_existing_tasks.clone()
-    };
-
     let validation_context = ProjectPlanValidationContext {
         design_task_id: record.design_task_id.clone(),
-        pr_url: record.pr_url.clone(),
-        pr_head_sha: record.pr_head_sha.clone(),
-        existing_tasks: validation_existing_tasks,
+        pr_url: current_pr_url,
+        pr_head_sha: current_pr_head_sha,
+        existing_tasks: all_existing_tasks.clone(),
     };
 
-    let violations = validate_project_plan_with_max_tasks(plan, &validation_context, max_tasks);
+    let violations = validate_project_plan_with_options(
+        plan,
+        &validation_context,
+        max_tasks,
+        ProjectPlanValidationOptions {
+            force_dedup_existing_titles: force,
+        },
+    );
     if !violations.is_empty() {
         let reason = violations
             .iter()
@@ -133,9 +138,9 @@ pub(super) fn attempt_stored_project_plan(
                 || err.message.contains("dependency cycle")
         });
         if is_graph_error {
-            return Ok(Populator::bad_graph_attempt(reason));
+            return Ok(stored_plan_bad_graph_attempt(reason));
         }
-        return Ok(Populator::bad_breakdown_attempt(reason));
+        return Ok(stored_plan_bad_breakdown_attempt(reason));
     }
 
     let output = project_plan_to_planner_output(plan, &all_existing_tasks);
@@ -176,6 +181,67 @@ fn build_doc_ref_summary(
         .pr_url
         .clone()
         .unwrap_or_else(|| format!("project_plan:{}", record.design_task_id))
+}
+
+fn stale_project_plan_attempt(recorded_pr_url: &str, current_pr_url: Option<&str>) -> PlanAttempt {
+    let current = current_pr_url.unwrap_or("no pull request");
+    tracing::warn!(
+        recorded_pr_url,
+        current_pr_url = current,
+        "populator: rejected stored project plan submitted for a different design PR"
+    );
+    PlanAttempt::Terminal {
+        outcome: PopulateOutcome::RejectedStalePlan,
+        patch: PlannerRunPatch::builder()
+            .outcome(PLANNER_OUTCOME_REJECTED_STALE_PLAN)
+            .result_summary(format!(
+                "rejected: stored plan PR {recorded_pr_url} does not match design task PR {current}"
+            ))
+            .build(),
+        title: "Auto-populate rejected: stale stored project plan",
+        body: format!(
+            "The stored project plan was submitted for design PR {recorded_pr_url}, but the design \
+             task is now bound to {current}. No tasks were created. Submit a revised plan with \
+             `boss propose project-plan` from the current design revision, then re-run \
+             `boss project plan <project>`."
+        ),
+    }
+}
+
+fn stored_plan_bad_breakdown_attempt(reason: String) -> PlanAttempt {
+    tracing::warn!(reason, "populator: rejected invalid stored project plan");
+    PlanAttempt::Terminal {
+        outcome: PopulateOutcome::RejectedInvalidBreakdown,
+        patch: PlannerRunPatch::builder()
+            .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
+            .result_summary(format!("rejected: {reason}"))
+            .build(),
+        title: "Auto-populate rejected: invalid stored project plan",
+        body: format!(
+            "The stored project plan failed validation and no tasks were created:\n{reason}\n\n\
+             Submit a revised plan with `boss propose project-plan`, then re-run \
+             `boss project plan <project>`. Re-running without submitting a replacement will \
+             re-read the same stored plan."
+        ),
+    }
+}
+
+fn stored_plan_bad_graph_attempt(reason: String) -> PlanAttempt {
+    tracing::warn!(reason, "populator: rejected malformed stored project plan graph");
+    PlanAttempt::Terminal {
+        outcome: PopulateOutcome::RejectedBadGraph,
+        patch: PlannerRunPatch::builder()
+            .outcome(PLANNER_OUTCOME_REJECTED_CYCLE)
+            .result_summary(format!("rejected: {reason}"))
+            .build(),
+        title: "Auto-populate rejected: malformed stored plan graph",
+        body: format!(
+            "The stored project plan's task graph was rejected as malformed ({reason}). No tasks \
+             were created. Submit a revised plan with `boss propose project-plan`, then re-run \
+             `boss project plan <project>`. Re-running without submitting a replacement will \
+             re-read the same stored plan."
+        ),
+    }
 }
 
 /// Convert a validated [`ProjectPlan`] into a [`PlannerOutput`] whose handles

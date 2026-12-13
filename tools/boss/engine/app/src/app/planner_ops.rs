@@ -452,6 +452,11 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
             "The design breakdown failed validation (missing or unparseable footprint fields, or tasks that do not match design entries). No tasks were created."
                 .to_owned(),
         ),
+        PopulateOutcome::RejectedStalePlan => (
+            outcome.tag().to_owned(),
+            "The stored project plan was submitted for a different design PR. No tasks were created; submit a revised plan with `boss propose project-plan`."
+                .to_owned(),
+        ),
         PopulateOutcome::DocMissing => (
             outcome.tag().to_owned(),
             "The design doc could not be found (no pointer set, no repo resolvable, or 404 at the merged ref)."

@@ -1369,6 +1369,27 @@ impl WorkDb {
         let conn = self.connect()?;
         existing_tasks_for_project(&conn, project_id)
     }
+
+    /// The design task's current PR binding. Stored-plan consumption uses
+    /// this rather than the submission-time envelope so a plan submitted for
+    /// a different PR can be rejected before any tasks are materialised.
+    pub fn project_plan_design_task_pr_binding(
+        &self,
+        design_task_id: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT pr_url, pr_head_sha FROM tasks WHERE id = ?1",
+            [design_task_id],
+            |row| {
+                Ok((
+                    non_blank(row.get::<_, Option<String>>(0)?),
+                    non_blank(row.get::<_, Option<String>>(1)?),
+                ))
+            },
+        )
+        .map_err(Into::into)
+    }
 }
 
 /// Whether `question_id` is an open owner-decision card for an escalated
