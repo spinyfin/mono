@@ -295,7 +295,8 @@ fn rebuild_operator_questions(conn: &Connection) -> Result<()> {
         "DROP VIEW IF EXISTS open_operator_questions;
          DROP TRIGGER IF EXISTS operator_questions_task_override;
          DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
-         DROP TRIGGER IF EXISTS candidate_raise_origin_deleted;",
+         DROP TRIGGER IF EXISTS candidate_raise_origin_deleted;
+         DROP TRIGGER IF EXISTS origin_gaps_origin_deleted;",
     )?;
 
     conn.execute_batch(&format!(

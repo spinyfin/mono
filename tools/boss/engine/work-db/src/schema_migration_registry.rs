@@ -864,6 +864,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: crate::origin_gaps::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::origin_gaps::migrate,
+        },
+        Migration {
             id: "20261108_2100_parking_cancel_provenance".into(),
             legacy_version: None,
             apply: parking_reconcile::migrate_cancel_provenance,

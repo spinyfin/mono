@@ -908,6 +908,7 @@ mod metrics_db;
 mod navigator_projection;
 mod operator_answer_outcome;
 mod operator_disposition;
+pub mod origin_gaps;
 mod output_types;
 pub mod parking;
 pub mod parking_reconcile;
@@ -1122,6 +1123,7 @@ pub use merge_intent::{
     merge_queue_reason_keeps_request,
 };
 pub use merge_intent_continuation::MergeIntentReviewFixContext;
+pub use origin_gaps::{BlockerKind, OriginGap, OriginGapIntake, OriginGapIntakeOutcome, OriginGapKindCount};
 pub use output_types::AutomationDedupSuppression;
 pub use output_types::AutomationSiblingTask;
 pub use output_types::HostBoundExecution;

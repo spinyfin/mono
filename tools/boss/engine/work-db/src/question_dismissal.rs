@@ -57,7 +57,9 @@ impl WorkDb {
             .into());
         }
         let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
+        let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
         if !candidate_raise
+            && !origin_gap
             && (task.status != TaskStatus::Blocked
                 || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
         {
@@ -81,6 +83,8 @@ impl WorkDb {
         anyhow::ensure!(changed == 1, "question dismissal lost inside its transaction");
         if candidate_raise {
             crate::candidate_review::dismiss_raise_in_tx(&tx, &question.question.id, &task.id)?;
+        } else if origin_gap {
+            crate::origin_gaps::dismiss_question_in_tx(&tx, &question.question.id, note, actor, &now)?;
         } else {
             let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
             crate::task_status_audit::execute(

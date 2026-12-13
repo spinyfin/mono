@@ -34,13 +34,14 @@ pub const GATEKEEPER_QUEUE_BOUND_SECS: i64 = DEFAULT_GATEKEEPER_QUEUE_BOUND_SECS
 pub const FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS: usize = DEFAULT_FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS;
 
 /// True when the origin already holds a worker (parked) open card. Candidate
-/// raise questions use a separate slot and must not occupy this one.
+/// raise and origin-gap questions use separate slots and must not occupy this
+/// one.
 pub(crate) fn has_open_worker_card(conn: &Connection, work_item_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM operator_questions
              WHERE work_item_id = ?1 AND status = 'open'
-               AND COALESCE(question_kind, 'worker') != 'candidate_review'
+               AND COALESCE(question_kind, 'worker') NOT IN ('candidate_review', 'origin_gap')
          )",
         [work_item_id],
         |row| row.get(0),

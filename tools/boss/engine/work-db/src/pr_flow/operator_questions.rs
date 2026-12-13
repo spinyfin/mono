@@ -331,8 +331,10 @@ impl WorkDb {
             }
             .into());
         }
+        let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
         if (task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
             && !crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?
+            && !origin_gap
         {
             return Err(OperatorQuestionError::Conflict {
                 state: task.status.to_string(),
@@ -427,23 +429,25 @@ impl WorkDb {
         let linked =
             crate::question_dedup::apply_answer_to_linked_items_in_tx(self, &mut pending, &tx, &question, &linked_ctx)?;
         effect.merge(linked);
-        crate::conflict_resume::apply_post_answer_resume_in_tx(
-            &mut pending,
-            &tx,
-            crate::conflict_resume::PostAnswerResumeInput::builder()
-                .work_item_id(&question.work_item_id)
-                .question(&question.question)
-                .proposal_id(&canonical_proposal_id)
-                .maybe_disposition(disposition)
-                .pr_checker(pr_checker)
-                .actor(actor)
-                .maybe_provenance(provenance)
-                .now(&now)
-                .suppress_start(ctx.suppress_start || ctx.background_admission)
-                .build(),
-            &mut effect,
-        )?;
-        if disposition != Some(boss_protocol::ChoiceDisposition::Archive) && !queued_behind.is_empty() {
+        if !origin_gap {
+            crate::conflict_resume::apply_post_answer_resume_in_tx(
+                &mut pending,
+                &tx,
+                crate::conflict_resume::PostAnswerResumeInput::builder()
+                    .work_item_id(&question.work_item_id)
+                    .question(&question.question)
+                    .proposal_id(&canonical_proposal_id)
+                    .maybe_disposition(disposition)
+                    .pr_checker(pr_checker)
+                    .actor(actor)
+                    .maybe_provenance(provenance)
+                    .now(&now)
+                    .suppress_start(ctx.suppress_start || ctx.background_admission)
+                    .build(),
+                &mut effect,
+            )?;
+        }
+        if !origin_gap && disposition != Some(boss_protocol::ChoiceDisposition::Archive) && !queued_behind.is_empty() {
             crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
                 &tx,
                 &mut pending,
