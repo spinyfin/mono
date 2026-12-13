@@ -224,9 +224,9 @@ struct Inputs {
     /// Open typed question and follow-up groups by the task they are
     /// associated with: `(group id, kind, state, created_at)`.
     questions: HashMap<String, Vec<(String, String, nav::AttentionState, i64)>>,
-    /// Family members whose chain has a queued, dispatched, or live revision
-    /// writer. An owner question does not take that family away from the
-    /// writer's placement.
+    /// Family members whose chain has a queued or dispatched revision writer.
+    /// An owner question does not take that family away from the writer's
+    /// placement.
     pending_writers: HashSet<String>,
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.
     evidence: HashMap<String, Vec<(String, String)>>,
@@ -290,9 +290,6 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
         let (Ok(kind), Ok(status)) = (kind.parse::<ExecutionKind>(), status.parse::<ExecutionStatus>()) else {
             continue;
         };
-        if kind == ExecutionKind::RevisionImplementation {
-            inputs.pending_writers.insert(work_item_id.clone());
-        }
         if matches!(
             status,
             ExecutionStatus::Queued
@@ -300,6 +297,9 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
                 | ExecutionStatus::WaitingDependency
                 | ExecutionStatus::Claimed
         ) {
+            if kind == ExecutionKind::RevisionImplementation {
+                inputs.pending_writers.insert(work_item_id);
+            }
             continue;
         }
         let created = epoch(&created_at);
@@ -370,9 +370,10 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
         inputs.evidence.entry(root).or_default().push((url, observed_at));
     }
 
-    // Writer precedence is per family: a queued, dispatched, or live revision
-    // writer on any member suppresses owner-question placement for every
-    // member, matching Kanban In Revision.
+    // Writer precedence is per family: a queued or dispatched revision writer
+    // on any member suppresses owner-question placement for every member,
+    // matching Kanban In Revision. A waiting_human writer is already the
+    // owner's turn, so its question stays visible.
     let original_writers = inputs.pending_writers.clone();
     for family in families.values() {
         let has_writer = std::iter::once(family.root)
@@ -642,9 +643,9 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
         return Vec::new();
     }
     let mut attentions = Vec::new();
-    // A family's queued, dispatched, or live revision writer owns placement
-    // until it finishes; only then does an owner question take the family to
-    // Needs Attention. Question-kind attention groups are the same surface;
+    // A family's queued or dispatched revision writer owns placement until it
+    // finishes; only then does an owner question take the family to Needs
+    // Attention. Question-kind attention groups are the same surface;
     // independent follow-up groups stay visible.
     let writer_pending = inputs.pending_writers.contains(&task.id);
     if !writer_pending && let Some(question) = task.operator_question.as_ref() {

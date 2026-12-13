@@ -27,11 +27,12 @@ use crate::{
 /// folds into its parent's card as an inline revision line. Its own
 /// `in_review` status describes that fold, not a place on the board.
 ///
-/// Running or queued revisions take precedence over owner decisions and named
-/// blocks, including an open owner question anywhere in the family: the root
-/// stays In Revision and a revision with a question stays folded until the
-/// writer finishes. Merge-intent `needs_review` ("Review before merging") is
-/// Ready, with the owner-action text and any CI facts still on the card.
+/// A queued or dispatched revision writer takes precedence over owner
+/// questions anywhere in the family: the root stays In Revision and a
+/// revision with a question stays folded until that writer starts. A
+/// waiting_human writer is already the owner's turn, so the question sits
+/// in Needs Attention. Merge-intent `needs_review` ("Review before merging")
+/// is Ready, with the owner-action text and any CI facts still on the card.
 /// Unanswered operator questions sit in Needs Attention, regardless of their
 /// prior lane. Then named blocks, AI review, readiness and pending work. A
 /// card cannot be Blocked without a visible reason. Run after revision, CI,
@@ -148,8 +149,9 @@ pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chore
     }
 }
 
-/// Ids of every family member that shares a chain with a queued, dispatched,
-/// or live `revision_implementation` writer.
+/// Ids of every family member that shares a chain with a queued or dispatched
+/// `revision_implementation` writer. Running and waiting_human writers are
+/// already the owner's turn or in-progress work; they do not fold a question.
 fn family_writer_live_by_id(conn: &Connection, tasks: &[Task], chores: &[Task]) -> HashSet<String> {
     let writers = revision_implementation_writers(conn, tasks).unwrap_or_else(|error| {
         tracing::warn!(?error, "Revision writer lookup for review section failed");
@@ -214,7 +216,7 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
         "SELECT DISTINCT work_item_id FROM work_executions
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND kind = 'revision_implementation'
-           AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')",
+           AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
     )?;
     let writers = stmt
         .query_map([serde_json::to_string(&ids)?], |row| row.get::<_, String>(0))?

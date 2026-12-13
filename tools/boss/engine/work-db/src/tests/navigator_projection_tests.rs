@@ -352,6 +352,42 @@ fn queued_revision_writer_suppresses_attention_group_question_until_finished() {
 }
 
 #[test]
+fn waiting_human_revision_writer_keeps_owner_question_in_needs_attention() {
+    // A blocked revision whose writer is waiting_human is already the owner's
+    // turn. That status must not be treated as a pending writer that hides
+    // the question from Navigator or Kanban.
+    let db = WorkDb::open(temp_db_path("navigator-waiting-human-question")).unwrap();
+    let product = make_revision_product(&db, "navigator-waiting-human-question");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    let revision = insert_revision_row(&db, &product, &root);
+    let writer = exec(
+        &db,
+        &revision,
+        ExecutionKind::RevisionImplementation,
+        "waiting_human",
+        Some("active"),
+    );
+    update(
+        &db,
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        &revision,
+    );
+    ask(&db, &revision, &writer);
+    let mut model = None;
+    step(&db, &product, &mut model);
+    assert_eq!(
+        card(&model, &revision).review_section,
+        Some(ReviewSection::NeedsAttention)
+    );
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert_eq!(
+        actions(&model, &root),
+        [(NavigatorHumanAction::Question, revision.clone())]
+    );
+}
+
+#[test]
 fn open_question_placement_tracks_answers_across_prior_lanes() {
     let db = WorkDb::open(temp_db_path("question-placement")).unwrap();
     let product = make_revision_product(&db, "question-placement");
