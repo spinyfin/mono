@@ -231,6 +231,14 @@ fn recurring_reads() -> Vec<Read> {
             db.list_ready_executions().unwrap();
         }),
         (
+            "gatekeeper sweep: deferred-scope review stalls",
+            "15 s",
+            READ_BUDGET_PAGES,
+            |db| {
+                db.file_deferred_scope_review_stalls().unwrap();
+            },
+        ),
+        (
             "dependency unblock: blocked candidates",
             "30 s",
             READ_BUDGET_PAGES,
