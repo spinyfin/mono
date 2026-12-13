@@ -79,6 +79,7 @@ pub(super) fn peer_tier(peer_class: &PeerClass) -> &'static str {
         PeerClass::Worker { .. } => "worker",
         PeerClass::Progression { .. } => "progression",
         PeerClass::BackgroundCoordinator => "background_coordinator",
+        PeerClass::Coordinator => "coordinator",
         PeerClass::Other => "other",
     }
 }

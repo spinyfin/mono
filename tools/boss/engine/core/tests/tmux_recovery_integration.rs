@@ -565,3 +565,114 @@ async fn production_tmux_recovery_ignores_repaint_and_process_title_then_redispa
 
     Ok(())
 }
+
+#[tokio::test]
+async fn private_server_scrubs_stale_global_boss_env_and_session_sees_current_app_pid() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let _home = boss_engine::driver::test_support::home_override(dir.path());
+    let _shell = boss_engine::driver::test_support::shell_override(Path::new("/bin/bash"));
+    let socket = dir.path().join("env-hygiene.sock");
+    let program = declared_tmux_binary()?;
+    let _guard = TmuxServerGuard::new(program.clone(), socket.clone());
+
+    // Simulate a long-lived tmux server started by an earlier app/engine launch
+    // whose environment leaked into tmux's server-wide global table.
+    let seed = tokio::process::Command::new(&program)
+        .arg("-S")
+        .arg(&socket)
+        .args([
+            "start-server",
+            ";",
+            "set-option",
+            "-s",
+            "exit-empty",
+            "off",
+            ";",
+            "set-environment",
+            "-g",
+            "BOSS_APP_PID",
+            "13280",
+            ";",
+            "set-environment",
+            "-g",
+            "BOSS_BIN_DIR",
+            "/stale/app/bin",
+        ])
+        .env("BOSS_APP_PID", "13280")
+        .env("BOSS_BIN_DIR", "/stale/app/bin")
+        .output()
+        .await?;
+    assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
+
+    let tmux = Tmux::from_path_with_socket(&program, &socket)?;
+    tmux.start_private_server().await?;
+
+    let global_env = tokio::process::Command::new(&program)
+        .arg("-S")
+        .arg(&socket)
+        .args(["show-environment", "-g"])
+        .output()
+        .await?;
+    assert!(
+        global_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&global_env.stderr)
+    );
+    let global_text = String::from_utf8_lossy(&global_env.stdout);
+    assert!(
+        !global_text.lines().any(|line| line.starts_with("BOSS_APP_PID=")),
+        "start_private_server must scrub stale global BOSS_APP_PID: {global_text}"
+    );
+    assert!(
+        !global_text.lines().any(|line| line.starts_with("BOSS_BIN_DIR=")),
+        "start_private_server must scrub stale global BOSS_BIN_DIR: {global_text}"
+    );
+
+    // A worker session that sets no BOSS_APP_PID must not inherit the stale 13280 value,
+    // while a coordinator session spawned after an app restart sees the new app PID (96758).
+    let worker_env_file = dir.path().join("worker.env");
+    tmux.new_session(&boss_tmux::NewSession {
+        name: "worker-after-restart".to_owned(),
+        environment: [("BOSS_SPAWN_TOKEN".to_owned(), "tok-worker".to_owned())].into(),
+        working_directory: dir.path().to_path_buf(),
+        command: format!(
+            "printf '%s|%s' \"${{BOSS_APP_PID:-unset}}\" \"${{BOSS_BIN_DIR:-unset}}\" > {}",
+            boss_tmux::quote_for_shell(&worker_env_file.to_string_lossy())
+        ),
+    })
+    .await?;
+
+    let coord_env_file = dir.path().join("coordinator.env");
+    tmux.new_session(&boss_tmux::NewSession {
+        name: "coordinator-after-restart".to_owned(),
+        environment: [
+            ("BOSS_SPAWN_TOKEN".to_owned(), "tok-coord".to_owned()),
+            ("BOSS_APP_PID".to_owned(), "96758".to_owned()),
+        ]
+        .into(),
+        working_directory: dir.path().to_path_buf(),
+        command: format!(
+            "printf '%s|%s' \"${{BOSS_APP_PID:-unset}}\" \"${{BOSS_BIN_DIR:-unset}}\" > {}",
+            boss_tmux::quote_for_shell(&coord_env_file.to_string_lossy())
+        ),
+    })
+    .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while (!worker_env_file.exists() || !coord_env_file.exists()) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&worker_env_file)?, "unset|unset");
+    assert_eq!(std::fs::read_to_string(&coord_env_file)?, "96758|unset");
+
+    // Re-registering a restarted app updates the session table in place.
+    tmux.set_environment("coordinator-after-restart", "BOSS_APP_PID", Some("99901"))
+        .await?;
+    assert_eq!(
+        tmux.show_environment("coordinator-after-restart", "BOSS_APP_PID")
+            .await?
+            .as_deref(),
+        Some("99901")
+    );
+    Ok(())
+}

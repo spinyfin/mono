@@ -6,7 +6,7 @@
 //! identical to a worker session: commit `intended`, create with the token in
 //! the atomic tmux environment, mirror/confirm, then mark `created`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ pub mod chat_backend;
 pub mod chat_delivery;
 pub mod inbox;
 pub mod reset_handoff;
+pub mod version;
+pub use version::coordinator_working_directory;
 
 mod claude_version;
 mod prompt_nudge;
@@ -46,6 +48,7 @@ pub const COORDINATOR_SESSION_NAME: &str = "boss-coordinator";
 const SPAWN_TOKEN_ENV: &str = "BOSS_SPAWN_TOKEN";
 const FRONTEND_SOCKET_ENV: &str = "BOSS_SOCKET_PATH";
 const SESSION_SCHEMA_ENV: &str = "BOSS_SESSION_SCHEMA";
+const APP_PID_ENV: &str = "BOSS_APP_PID";
 const SPAWN_TOKEN_OPTION: &str = "@boss_spawn_token";
 
 /// Every input the coordinator spawn/reconcile lifecycle needs: the
@@ -82,6 +85,12 @@ pub struct CoordinatorSpawn<'a> {
     pub(crate) backend: CoordinatorBackend,
     /// Chat backend configuration and optional live [`ChatService`] handle.
     pub(crate) chat: Option<&'a chat_backend::ChatLaunchContext>,
+    /// Live macOS app PID (`ServerState::current_app_pid`). Passed via
+    /// `new-session -e` on create. On re-attach, `tmux set-environment -t`
+    /// updates the session table for newly created panes and windows; the
+    /// already-running coordinator process keeps its launch-time value until
+    /// reset or respawn.
+    pub(crate) app_pid: Option<libc::pid_t>,
 }
 
 /// A completed spawn carries the exact command line that tmux received. It
@@ -678,6 +687,16 @@ async fn reconcile_existing(
         confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
         record.spawn_state = "created".to_owned();
     }
+    if let Some(app_pid) = spawn.app_pid {
+        // Session-scoped only: future panes inherit this value. The live
+        // coordinator process still has its original `BOSS_APP_PID` until a
+        // reset or respawn starts a new process.
+        spawn
+            .tmux
+            .set_environment(&record.session_name, APP_PID_ENV, Some(&app_pid.to_string()))
+            .await
+            .context("refreshing coordinator BOSS_APP_PID on app attach")?;
+    }
     record_live_pane_observation(spawn, &mut record).await;
     seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
     maybe_nudge_prompt_change_with_chat(
@@ -789,18 +808,6 @@ async fn confirm_existing_intent(work_db: &WorkDb, tmux: &Tmux, record: &Coordin
 }
 
 pub use chat_backend::{coordinator_adapter_update_available, probe_installed_adapter_version};
-
-/// Resolve the production coordinator session directory under Application
-/// Support. Callers pass the result into lifecycle helpers so tests can
-/// inject a prepared temporary directory instead.
-pub fn coordinator_working_directory() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is required for the coordinator session"))?;
-    Ok(PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("Boss")
-        .join("boss-session"))
-}
 
 #[cfg(test)]
 mod tests;

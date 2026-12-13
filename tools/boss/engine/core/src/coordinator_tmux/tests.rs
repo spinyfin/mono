@@ -3,7 +3,7 @@ mod reset_handoff_tests;
 mod session_environment_tests;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use boss_tmux::{CommandOutput, CommandRunner};
@@ -133,9 +133,11 @@ impl CommandRunner for FakeTmux {
                 }
                 (true, String::new(), String::new())
             }
-            Some("start-server") | Some("new-session") | Some("detach-client") | Some("if-shell") => {
-                (true, String::new(), String::new())
-            }
+            Some("start-server")
+            | Some("new-session")
+            | Some("detach-client")
+            | Some("if-shell")
+            | Some("set-environment") => (true, String::new(), String::new()),
             Some("send-keys") if self.send_keys_fails => (
                 false,
                 String::new(),
@@ -174,6 +176,7 @@ fn spawn_ctx<'a>(
         working_directory,
         version_probe,
         design_docs: offline_design_docs(),
+        app_pid: None,
         engine_socket_path: None,
         experiment_arms: None,
         backend: CoordinatorBackend::Terminal,

@@ -324,29 +324,30 @@ async fn tmux_hosted_spawn_commits_intent_before_creation_and_carries_env_with_e
     );
 
     let calls = runner.calls();
-    assert_eq!(
-        calls[0],
-        vec![
-            "-S",
-            boss_tmux::TEST_SOCKET_PATH,
-            "start-server",
-            ";",
-            "set-option",
-            "-s",
-            "exit-empty",
-            "off",
-            ";",
-            "set-option",
-            "-g",
-            "history-limit",
-            "2000",
-            ";",
-            "set-option",
-            "-g",
-            "remain-on-exit",
-            "on"
-        ]
-    );
+    let mut expected_bootstrap = vec![
+        "-S",
+        boss_tmux::TEST_SOCKET_PATH,
+        "start-server",
+        ";",
+        "set-option",
+        "-s",
+        "exit-empty",
+        "off",
+        ";",
+        "set-option",
+        "-g",
+        "history-limit",
+        "2000",
+        ";",
+        "set-option",
+        "-g",
+        "remain-on-exit",
+        "on",
+    ];
+    for name in boss_tmux::PER_LAUNCH_GLOBAL_ENV_UNSETS {
+        expected_bootstrap.extend([";", "set-environment", "-gu", name]);
+    }
+    assert_eq!(calls[0], expected_bootstrap);
     let create = &calls[1];
     assert_eq!(
         &create[..5],

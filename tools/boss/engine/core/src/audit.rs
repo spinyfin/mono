@@ -167,22 +167,36 @@ pub fn record_start(ctx: StartContext) {
     write_record(now, "start", fields);
 }
 
-/// `app` if the macOS app set `BOSS_APP_PID` (the only process that does),
-/// otherwise `standalone` (CLI autostart, `bazel run`, a direct binary
-/// invoke). Used on `start` and `instance_lock_failed` so a `nohup`'d
-/// engine whose `ppid` is launchd is still attributable.
+/// `app` if the macOS app set a live `BOSS_APP_PID` (the only process that
+/// does), otherwise `standalone` (CLI autostart, `bazel run`, a direct binary
+/// invoke, or an environment that inherited a stale PID from an exited app).
+/// Used on `start` and `instance_lock_failed` so a `nohup`'d engine whose
+/// `ppid` is launchd is still attributable without misattributing a later
+/// standalone launch to a dead app PID.
 pub fn launched_by_label() -> &'static str {
-    if std::env::var_os("BOSS_APP_PID").is_some() {
+    if app_pid_from_env().is_some() {
         "app"
     } else {
         "standalone"
     }
 }
 
-/// Parsed `BOSS_APP_PID`, ignoring unset / unparseable / launchd-sentinel
-/// values (`<= 1`).
+/// Parsed `BOSS_APP_PID`, ignoring unset, unparseable, launchd-sentinel
+/// (`<= 1`), and exited/stale PID values.
 pub fn app_pid_from_env() -> Option<u32> {
-    std::env::var("BOSS_APP_PID").ok()?.parse().ok().filter(|&pid| pid > 1)
+    parse_alive_app_pid(std::env::var("BOSS_APP_PID").ok().as_deref())
+}
+
+fn parse_alive_app_pid(raw: Option<&str>) -> Option<u32> {
+    let pid: u32 = raw?.parse().ok()?;
+    if pid <= 1 {
+        return None;
+    }
+    let os_pid = libc::pid_t::try_from(pid).ok()?;
+    match crate::dead_pid_sweep::probe_pid(os_pid) {
+        crate::dead_pid_sweep::PidStatus::Alive | crate::dead_pid_sweep::PidStatus::PermissionDenied => Some(pid),
+        crate::dead_pid_sweep::PidStatus::Dead | crate::dead_pid_sweep::PidStatus::Unknown(_) => None,
+    }
 }
 
 /// Record that this process lost the pid-file instance lock. Emitted
@@ -761,6 +775,72 @@ mod tests {
         let parsed = parse_lines(&path);
         assert_eq!(parsed[0]["socket_kind"], "frontend");
         assert_eq!(parsed[0]["socket_path"], "/tmp/boss-engine.sock");
+    }
+
+    #[test]
+    fn parse_alive_app_pid_accepts_live_pid_and_rejects_stale_or_sentinel_values() {
+        let live_pid = std::process::id();
+        assert_eq!(parse_alive_app_pid(Some(&live_pid.to_string())), Some(live_pid));
+        assert_eq!(parse_alive_app_pid(None), None);
+        assert_eq!(parse_alive_app_pid(Some("")), None);
+        assert_eq!(parse_alive_app_pid(Some("0")), None);
+        assert_eq!(parse_alive_app_pid(Some("1")), None);
+        assert_eq!(parse_alive_app_pid(Some("not-a-pid")), None);
+
+        let mut exited = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let dead_pid = exited.id();
+        let _ = exited.wait();
+        assert_eq!(
+            parse_alive_app_pid(Some(&dead_pid.to_string())),
+            None,
+            "exited app pid must not be treated as a live app launch"
+        );
+    }
+
+    #[test]
+    fn app_pid_from_env_and_launched_by_label_ignore_stale_app_pid_in_subprocess() {
+        if let Ok(expected) = std::env::var("BOSS_AUDIT_APP_PID_CHILD") {
+            match expected.as_str() {
+                "live" => {
+                    assert!(app_pid_from_env().is_some());
+                    assert_eq!(launched_by_label(), "app");
+                }
+                "stale" => {
+                    assert_eq!(app_pid_from_env(), None);
+                    assert_eq!(launched_by_label(), "standalone");
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut exited = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let dead_pid = exited.id();
+        let _ = exited.wait();
+
+        for (mode, pid) in [("live", std::process::id()), ("stale", dead_pid)] {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "audit::tests::app_pid_from_env_and_launched_by_label_ignore_stale_app_pid_in_subprocess",
+                    "--nocapture",
+                ])
+                .env("BOSS_AUDIT_APP_PID_CHILD", mode)
+                .env("BOSS_APP_PID", pid.to_string())
+                .output()
+                .expect("re-exec audit test binary");
+            assert!(
+                output.status.success(),
+                "mode={mode} stdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     fn make_record(now_epoch_s: i64, event: &str, mut fields: Map<String, Value>) -> Value {

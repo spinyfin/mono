@@ -152,8 +152,88 @@ impl LocaleDiagnostics {
 }
 
 /// Runs commands through Tokio's process API.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct RealCommandRunner;
+
+impl RealCommandRunner {
+    /// Returns a real command runner that strips every inherited `BOSS_*`
+    /// variable before execing the child.
+    ///
+    /// Long-lived helper daemons started on demand (in particular `tmux`, whose
+    /// server copies the starting client's `environ` into its server-wide
+    /// global environment) must use this so per-launch engine variables such as
+    /// `BOSS_APP_PID` or `BOSS_BIN_DIR` never freeze into a daemon that
+    /// outlives the app or engine process that first started it.
+    pub const fn without_boss_env() -> BossEnvStrippingRunner {
+        BossEnvStrippingRunner
+    }
+}
+
+/// Real command runner that removes inherited `BOSS_*` variables before exec.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BossEnvStrippingRunner;
+
+fn configure_command(
+    program: &Path,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    strip_boss_env: bool,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.kill_on_drop(true);
+    command.args(args);
+    if strip_boss_env {
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"BOSS_") {
+                command.env_remove(key);
+            }
+        }
+    }
+    if let Some((name, value)) = forced_locale() {
+        command.env(name, value);
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command
+}
+
+async fn run_configured(mut command: tokio::process::Command) -> std::io::Result<CommandOutput> {
+    let output = command.output().await?;
+    Ok(CommandOutput {
+        success: output.status.success(),
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+async fn run_configured_with_stdin(
+    mut command: tokio::process::Command,
+    stdin: &[u8],
+) -> std::io::Result<CommandOutput> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    // Match `run`: capture stdout/stderr so callers get diagnostics in
+    // CommandOutput and the child does not inherit (and pollute) the
+    // engine process's descriptors.
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(mut child_stdin) = child.stdin.take() {
+        child_stdin.write_all(stdin).await?;
+    }
+    let output = child.wait_with_output().await?;
+    Ok(CommandOutput {
+        success: output.status.success(),
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
 
 #[async_trait]
 impl CommandRunner for RealCommandRunner {
@@ -162,22 +242,7 @@ impl CommandRunner for RealCommandRunner {
     }
 
     async fn run(&self, program: &Path, args: &[OsString], cwd: Option<&Path>) -> std::io::Result<CommandOutput> {
-        let mut command = tokio::process::Command::new(program);
-        command.kill_on_drop(true);
-        command.args(args);
-        if let Some((name, value)) = forced_locale() {
-            command.env(name, value);
-        }
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        let output = command.output().await?;
-        Ok(CommandOutput {
-            success: output.status.success(),
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        run_configured(configure_command(program, args, cwd, false)).await
     }
 
     async fn run_with_stdin(
@@ -187,36 +252,28 @@ impl CommandRunner for RealCommandRunner {
         cwd: Option<&Path>,
         stdin: &[u8],
     ) -> std::io::Result<CommandOutput> {
-        use std::process::Stdio;
-        use tokio::io::AsyncWriteExt;
+        run_configured_with_stdin(configure_command(program, args, cwd, false), stdin).await
+    }
+}
 
-        let mut command = tokio::process::Command::new(program);
-        command.kill_on_drop(true);
-        // Match `run`: capture stdout/stderr so callers get diagnostics in
-        // CommandOutput and the child does not inherit (and pollute) the
-        // engine process's descriptors.
-        command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some((name, value)) = forced_locale() {
-            command.env(name, value);
-        }
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        let mut child = command.spawn()?;
-        if let Some(mut child_stdin) = child.stdin.take() {
-            child_stdin.write_all(stdin).await?;
-        }
-        let output = child.wait_with_output().await?;
-        Ok(CommandOutput {
-            success: output.status.success(),
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+#[async_trait]
+impl CommandRunner for BossEnvStrippingRunner {
+    fn is_real(&self) -> bool {
+        true
+    }
+
+    async fn run(&self, program: &Path, args: &[OsString], cwd: Option<&Path>) -> std::io::Result<CommandOutput> {
+        run_configured(configure_command(program, args, cwd, true)).await
+    }
+
+    async fn run_with_stdin(
+        &self,
+        program: &Path,
+        args: &[OsString],
+        cwd: Option<&Path>,
+        stdin: &[u8],
+    ) -> std::io::Result<CommandOutput> {
+        run_configured_with_stdin(configure_command(program, args, cwd, true), stdin).await
     }
 }
 
@@ -249,8 +306,73 @@ mod tests {
     fn is_real_defaults_to_false_and_is_true_only_for_the_real_runner() {
         assert!(!DefaultOnlyRunner.is_real());
         assert!(RealCommandRunner.is_real());
+        assert!(RealCommandRunner::without_boss_env().is_real());
         assert!(!DefaultOnlyRunner.manages_host_processes());
         assert!(RealCommandRunner.manages_host_processes());
+        assert!(RealCommandRunner::without_boss_env().manages_host_processes());
+    }
+
+    #[tokio::test]
+    async fn without_boss_env_strips_inherited_boss_variables_from_children() {
+        if std::env::var_os("BOSS_CMD_RUNNER_STRIP_CHILD").is_some() {
+            let stripped = RealCommandRunner::without_boss_env()
+                .run(
+                    Path::new("/bin/sh"),
+                    &[
+                        OsString::from("-c"),
+                        OsString::from(
+                            "printf 'app=%s|bin=%s|log=%s|keep=%s' \
+                             \"${BOSS_APP_PID:-unset}\" \
+                             \"${BOSS_BIN_DIR:-unset}\" \
+                             \"${BOSS_ENGINE_STDERR_LOGGING:-unset}\" \
+                             \"${NON_BOSS_SENTINEL:-unset}\"",
+                        ),
+                    ],
+                    None,
+                )
+                .await
+                .expect("spawn shell with stripped BOSS_* env");
+            assert!(stripped.success, "stderr={}", stripped.stderr);
+            assert_eq!(stripped.stdout, "app=unset|bin=unset|log=unset|keep=preserved");
+
+            let stripped_stdin = RealCommandRunner::without_boss_env()
+                .run_with_stdin(
+                    Path::new("/bin/sh"),
+                    &[
+                        OsString::from("-c"),
+                        OsString::from("cat; printf '|app=%s' \"${BOSS_APP_PID:-unset}\""),
+                    ],
+                    None,
+                    b"stdin",
+                )
+                .await
+                .expect("spawn shell with stdin and stripped BOSS_* env");
+            assert!(stripped_stdin.success, "stderr={}", stripped_stdin.stderr);
+            assert_eq!(stripped_stdin.stdout, "stdin|app=unset");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test executable path");
+        let output = tokio::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::without_boss_env_strips_inherited_boss_variables_from_children",
+                "--nocapture",
+            ])
+            .env("BOSS_CMD_RUNNER_STRIP_CHILD", "1")
+            .env("BOSS_APP_PID", "13280")
+            .env("BOSS_BIN_DIR", "/stale/app/bin")
+            .env("BOSS_ENGINE_STDERR_LOGGING", "0")
+            .env("NON_BOSS_SENTINEL", "preserved")
+            .output()
+            .await
+            .expect("re-exec test binary with BOSS_* variables");
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

@@ -668,7 +668,7 @@ R::EngineResponse { .. } => ordered_unreplayable(WorkerAccess::Coordinator, Prog
 R::EvaluateDispatchAdmission { .. } => bulk_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::EvaluateEditorialRules { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ExecutionTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::FeatureFlagCleanup { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::FeatureFlagCleanup { .. } => ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
 R::FindWorkItemsByPr { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -695,6 +695,7 @@ R::GetCoordinatorHandoff { redeliver } => RequestContract::new(
             AdmissionLane::Bulk,
             WorkerAccess::Coordinator,
             ProgressionAccess::Deny,
+            CoordinatorAccess::Allow,
         ),
 R::GetCostWindowReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetDecision { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
@@ -733,6 +734,7 @@ R::GetPrChecks {
             },
             WorkerAccess::Allow,
             ProgressionAccess::Allow,
+            CoordinatorAccess::Allow,
         ),
 R::GetPrStatus { refresh, .. } => RequestContract::new(
             ReplayContract::Always,
@@ -743,6 +745,7 @@ R::GetPrStatus { refresh, .. } => RequestContract::new(
             },
             WorkerAccess::Allow,
             ProgressionAccess::Allow,
+            CoordinatorAccess::Allow,
         ),
 R::GetProductDesignDoc { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetQuotaCalibration { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -879,13 +882,17 @@ R::RunAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, Progr
 R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetCodexSolPercentage { .. } => {
+    ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
 R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::SetDriverTrafficSplit { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::SetExperimentState { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetDriverTrafficSplit { .. } => {
+    ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
+R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+R::SetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -916,7 +923,7 @@ R::TrunkSetToken { .. } => ordered_unreplayable(WorkerAccess::Coordinator, Progr
 R::TrunkStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::UnsetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -926,9 +933,49 @@ R::UpdateWorkItem { patch, .. } => RequestContract::new(
             AdmissionLane::Ordered,
             update_work_item_worker_access(patch),
             ProgressionAccess::Deny,
+            CoordinatorAccess::Allow,
         ),
 R::VerifyCoordinatorResetRequest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::WorkerPoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::WorkspacePoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 "#;
+
+#[test]
+fn human_only_coordinator_policy_covers_flag_and_traffic_split_mutations() {
+    for request in [
+        FrontendRequest::SetFeatureFlag {
+            name: "ci_fix_standard_tier".into(),
+            enabled: false,
+            source: Some("bossctl".into()),
+        },
+        FrontendRequest::UnsetFeatureFlag {
+            name: "ci_fix_standard_tier_ab_split".into(),
+            source: Some("bossctl".into()),
+        },
+        FrontendRequest::SetDriverTrafficSplit {
+            split: crate::DriverTrafficSplit {
+                claude: 25,
+                codex: 25,
+                grok: 25,
+                agy: 25,
+                agy_3p: 0,
+                kiro: 0,
+            },
+        },
+        FrontendRequest::SetCodexSolPercentage { percentage: 50 },
+    ] {
+        let contract = request_contract(&request);
+        assert_eq!(contract.coordinator, CoordinatorAccess::HumanOnly, "{request:?}");
+        assert_eq!(contract.worker, WorkerAccess::Runtime, "{request:?}");
+        assert_eq!(contract.progression, ProgressionAccess::Deny, "{request:?}");
+    }
+    assert_eq!(
+        request_contract(&FrontendRequest::ListFeatureFlags).coordinator,
+        CoordinatorAccess::Allow
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::GetDriverTrafficSplit).coordinator,
+        CoordinatorAccess::Allow
+    );
+}

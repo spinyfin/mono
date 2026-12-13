@@ -127,6 +127,9 @@ pub(super) async fn start_new(
     if let Some(socket) = engine_socket_path {
         environment.insert(FRONTEND_SOCKET_ENV.to_owned(), socket.display().to_string());
     }
+    if let Some(app_pid) = spawn.app_pid {
+        environment.insert(super::APP_PID_ENV.to_owned(), app_pid.to_string());
+    }
     insert_color_environment(&mut environment);
 
     let command = if let Some(plan) = &chat_plan {
