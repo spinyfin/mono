@@ -1,10 +1,10 @@
-use boss_engine_runtime::test_support::request_manual_execution;
 // Behaviour tests for `GetDispatchFocus` / `UpdateDispatchFocus`: the focus
 // set edited with `bossctl dispatch focus`, its persistence
 // across an engine restart, and the all-or-nothing handling of bad targets.
 
 use super::*;
 use crate::app::dispatch_focus;
+use boss_engine_runtime::test_support::request_manual_execution;
 use boss_protocol::{CreateProjectInput, DispatchFocusAction, DispatchFocusState, DispatchFocusTargetKind};
 
 fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
