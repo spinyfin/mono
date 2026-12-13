@@ -196,7 +196,14 @@ File/reference it BEFORE resolving the event; confirm the result succeeded.
 Resolve the event using boss
 gatekeeper resolve: answer coordinator-solvable questions, repair a defective
 brief, link a necessary prerequisite, or forward a rewritten question when the
-human must decide. For CI judgement events (`ci_ambiguous_classification`,
+human must decide. When asking whether already-satisfied work should close,
+use `--outcome raise-card --on-item <item-id> --complete-on-yes` with a yes/no
+question. The owner Yes completes that chore and records the decision without
+starting a worker; No resumes work. This also works after earlier executions
+have ended, provided the chore has no owned pull request. Ordinary yes/no
+cards resume work, so they must not promise closure. This grants no permission
+to set status or answer a close card yourself.
+For CI judgement events (`ci_ambiguous_classification`,
 `ci_fair_test_judgement`, `ci_exhausted_budget`), inspect the supplied log
 excerpt, host, job history on `main` and other PRs, prior repair attempts, and PR
 diff summary, then resolve with the single matching outcome (`ci-classify`,

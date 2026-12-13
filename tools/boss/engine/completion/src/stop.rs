@@ -1833,8 +1833,8 @@ must not be asked to open one",
                 // Stop boundary (`waiting_human`), no PR on this branch
                 // (PrStatus::None), and none bound to the chore (the
                 // resolve_bound_pr_url branch above returned), we require positive
-                // `workspace_diff_verifier` evidence that `jj diff --from
-                // main@origin --to @ --summary` is empty. Negative or unavailable
+                // `workspace_diff_verifier` evidence of no workspace contribution
+                // beyond trunk or their common ancestor. Negative or unavailable
                 // evidence refuses the claim. If all checks pass, the sanctioned
                 // no-changes-needed declaration is a SUCCESS, not a failure to be
                 // nudged: close the task as done without a PR.

@@ -725,20 +725,10 @@ async fn notes_require_session_secret_and_digest_never_returns_it() {
 }
 
 #[tokio::test]
-async fn complete_on_yes_only_targets_an_unrun_linked_chore() {
+async fn complete_on_yes_completes_an_unrun_linked_chore() {
     let (state, _dir, item) = fixture();
     let card =
         json!({"text": "Replace the build credential?", "answer_type": {"kind": "yes_no"}, "explanation": EXPLANATION});
-    let before = snapshot(&state);
-    let reply = request(
-        &state,
-        resolution(
-            json!({"outcome": "raise_card", "on_item": item.id, "question": card, "complete_item_on_yes": true}),
-        ),
-    )
-    .await;
-    assert_eq!(reply["reason"], "invalid_resolution", "{reply}");
-    assert_eq!(snapshot(&state), before);
     request(&state, json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "Replace build credential", "autostart": false}})).await;
     let created = state.work_db.list_gatekeeper_actions_for_event("gk_test").unwrap()[0]
         .target_id
@@ -2282,3 +2272,5 @@ async fn matching_notes_claim_is_preserved_without_a_warning() {
         Some(body)
     );
 }
+
+mod close_cards;

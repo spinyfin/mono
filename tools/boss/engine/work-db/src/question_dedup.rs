@@ -1079,9 +1079,13 @@ pub(super) fn apply_item_answer_in_tx(
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo)
             if question.complete_item_on_yes && ctx.is_canonical =>
         {
-            // Coordinator-raised external-action card on a prerequisite chore:
-            // confirming completes the chore and cascades dependent unblock
-            // without spawning a no-op worker.
+            // Only the owner can authorize closure. Recheck eligibility inside
+            // the answer transaction in case a run or PR appeared after creation.
+            anyhow::ensure!(
+                ctx.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                "Closing an item requires the owner."
+            );
+            crate::question_completion::validate_target(tx, task)?;
             let block = authorization_block(&question.question, &timestamp);
             let description = format!("{}{block}", task.description);
             crate::description_guard::validate_description_update(&task.description, &description, false)?;

@@ -200,6 +200,7 @@ pub(crate) struct ResolveArgs {
     explanation_file: Option<std::path::PathBuf>,
     #[arg(long = "on-item", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     work_item: Option<String>,
+    /// Owner Yes completes a PR-less chore with no unfinished executions, without starting a worker.
     #[arg(long)]
     complete_on_yes: bool,
     /// A JSON OperatorAnswerType for a new card; defaults to yes/no.

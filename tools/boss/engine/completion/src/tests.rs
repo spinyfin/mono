@@ -2222,6 +2222,8 @@ mod t06;
 mod t08;
 #[cfg(test)]
 mod t09;
+#[cfg(test)]
+mod workspace_no_op;
 /// [`MergeProbe`] reporting an open PR with a fixed mergeability and
 /// the raw GitHub strings the probe text quotes back at the worker.
 pub struct FixedMergeabilityProbe {
