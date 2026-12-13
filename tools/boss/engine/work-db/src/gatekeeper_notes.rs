@@ -361,7 +361,7 @@ mod tests {
         assert!(
             render(&conn, Some("product"), Some("target"))
                 .unwrap()
-                .contains("engine recorded forwarded")
+                .contains("- gk_relevant (item): forwarded")
         );
     }
 
