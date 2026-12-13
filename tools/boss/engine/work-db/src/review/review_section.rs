@@ -204,7 +204,7 @@ fn family_writer_live_by_id(conn: &Connection, tasks: &[Task], chores: &[Task]) 
 }
 
 fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<HashSet<String>> {
-    let ids: Vec<&str> = tasks
+    let ids: HashSet<&str> = tasks
         .iter()
         .filter(|task| task.kind == TaskKind::Revision)
         .map(|task| task.id.as_str())
@@ -212,15 +212,22 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
+    // Status-first lookup so a large board does not bind every revision id
+    // through json_each. Queued revision writers are few; intersect with the
+    // loaded set so other products in the same database cannot leak in.
     let mut stmt = conn.prepare(
         "SELECT DISTINCT work_item_id FROM work_executions
-         WHERE work_item_id IN (SELECT value FROM json_each(?1))
-           AND kind = 'revision_implementation'
-           AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
+         WHERE status IN ('queued', 'ready', 'waiting_dependency', 'claimed')
+           AND kind = 'revision_implementation'",
     )?;
-    let writers = stmt
-        .query_map([serde_json::to_string(&ids)?], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let mut writers = HashSet::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if ids.contains(id.as_str()) {
+            writers.insert(id);
+        }
+    }
     Ok(writers)
 }
 
