@@ -376,11 +376,39 @@ pub(super) fn ci_names_if_outstanding(task: &Task) -> Option<Vec<String>> {
 
 fn ci_names_if_outstanding_parts(state: Option<&str>, detail: Option<&str>) -> Option<Vec<String>> {
     match state {
-        Some("in_progress" | "pending") => Some(ci_check_names(detail)),
+        Some("in_progress" | "pending") => Some(pending_ci_check_names(detail)),
         _ => None,
     }
 }
 
+pub(crate) fn pending_ci_check_names(detail: Option<&str>) -> Vec<String> {
+    let Some(raw) = detail.filter(|text| !text.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| {
+            item.get("is_required").and_then(|v| v.as_bool()).unwrap_or(true)
+                && item.get("surface").and_then(|v| v.as_str()) != Some("merge_queue")
+                && item
+                    .get("conclusion")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(str::is_empty)
+                && !matches!(item.get("state").and_then(|v| v.as_str()), Some("passed" | "failed"))
+        })
+        .filter_map(|item| item.get("name")?.as_str().map(str::to_owned))
+        .filter(|name| !name.trim().is_empty())
+        .collect()
+}
+
+/// Active or failing required PR-head check names from `ci_required_detail`
+/// (excludes passed checks and merge-queue surface entries).
 pub(crate) fn ci_check_names(detail: Option<&str>) -> Vec<String> {
     let Some(raw) = detail.filter(|text| !text.trim().is_empty()) else {
         return Vec::new();
@@ -393,6 +421,11 @@ pub(crate) fn ci_check_names(detail: Option<&str>) -> Vec<String> {
     };
     items
         .iter()
+        .filter(|item| {
+            item.get("is_required").and_then(|v| v.as_bool()).unwrap_or(true)
+                && item.get("surface").and_then(|v| v.as_str()) != Some("merge_queue")
+                && item.get("state").and_then(|v| v.as_str()) != Some("passed")
+        })
         .filter_map(|item| item.get("name")?.as_str().map(str::to_owned))
         .filter(|name| !name.trim().is_empty())
         .collect()
@@ -1572,4 +1605,18 @@ pub(crate) fn family_work_sql() -> String {
          GROUP BY f.root",
         family = review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner),
     )
+}
+
+#[cfg(test)]
+mod check_name_tests {
+    #[test]
+    fn pending_review_and_failed_trunk_are_not_outstanding_required_ci() {
+        let detail = serde_json::json!([
+            {"name": "Owner Approval", "state": "pending", "is_required": false},
+            {"name": "Trunk Merge Queue (main)", "state": "failed", "conclusion": "FAILURE", "is_required": false},
+            {"name": "build", "state": "pending", "is_required": true}
+        ])
+        .to_string();
+        assert_eq!(super::pending_ci_check_names(Some(&detail)), vec!["build"]);
+    }
 }

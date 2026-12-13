@@ -473,6 +473,9 @@ fn failing_check_names(detail: Option<&str>) -> Vec<String> {
     items
         .iter()
         .filter_map(|item| {
+            if !item.get("is_required").and_then(|v| v.as_bool()).unwrap_or(true) {
+                return None;
+            }
             let name = item.get("name")?.as_str()?;
             boss_github::leaf_is_failure(item).then(|| name.to_owned())
         })
@@ -625,4 +628,36 @@ fn line(out: &mut String, key: &str, value: &str) {
     out.push_str(": ");
     out.push_str(value);
     out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failing_check_names;
+
+    #[test]
+    fn failing_check_names_skips_non_required_failures() {
+        let detail = serde_json::json!([
+            {
+                "name": "Trunk Merge Queue (main)",
+                "state": "failed",
+                "conclusion": "FAILURE",
+                "is_required": false
+            },
+            {
+                "name": "build",
+                "state": "failed",
+                "conclusion": "FAILURE",
+                "is_required": true
+            },
+            {
+                "name": "legacy-required",
+                "conclusion": "FAILURE"
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            failing_check_names(Some(&detail)),
+            vec!["build".to_owned(), "legacy-required".to_owned()]
+        );
+    }
 }

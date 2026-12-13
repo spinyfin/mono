@@ -458,14 +458,13 @@ extension ChatViewModel {
         let revisions = (inReviewRevisions(forParentTaskID: task.id) + doneRevisions(forParentTaskID: task.id))
             .sorted { ($0.revisionSeq ?? 0) < ($1.revisionSeq ?? 0) }
             .map(WorkCardRevisionRollup.init(revision:))
-        let targetPR = task.prURL ?? task.revisionParentPrUrl
         return WorkCardStatusInputs(
             runtime: runtime,
             inReviewRevisions: revisions,
             showsConflictClearedBadge: showsConflictClearedBadge(forPR: task.prURL),
             showsCIAutoFixedBadge: showsCIAutoFixedBadge(forPR: task.prURL),
             ciFailureBadge: ciFailureBadge(forPR: task.prURL),
-            ciRepairStatus: targetPR.flatMap { pr in ciRemediations.first { $0.prURL == pr }?.status }
+            ciRepairStatus: Self.effectiveCiRepairStatus(for: task, in: ciRemediations)
         )
     }
 
@@ -607,6 +606,7 @@ extension ChatViewModel {
                 attachedWorkers: attachedWorkers,
                 workerCheck: workCardWorkerCheck(liveState: liveState, attachedWorkers: attachedWorkers),
                 now: now,
+                prCheck: liveWorkerStates.prChecksByTaskID[task.id],
                 dispatchWaitBlocker: WorkCardLiveStatus.isQueued(task: task, runtime: runtime)
                     && WorkCardLiveStatus.isPendingExecution(runtime)
                     ? runtime?.dispatchWaitBlocker : nil,
@@ -642,5 +642,16 @@ extension ChatViewModel {
                 boardStyle: boardStyle
             )
         )
+    }
+
+    static func effectiveCiRepairStatus(for task: WorkTask, in remediations: [EngineAttemptListEntry]) -> String? {
+        guard let prURL = task.prURL ?? task.revisionParentPrUrl,
+              let latest = remediations.first(where: { $0.prURL == prURL }) else {
+            return nil
+        }
+        if latest.extra["repair_stopped"] == "true" {
+            return latest.status
+        }
+        return nil
     }
 }

@@ -1339,6 +1339,44 @@ fn warm_board_projection_updates_when_only_trunk_or_conflict_resolution_changes(
         resolving.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
         Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT)
     );
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE conflict_resolutions SET status = 'succeeded' WHERE id = 'crz_warm'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    set_pr_fields(&db, &chore_id, "success", "mergeable");
+    let _ = card();
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO ci_remediations
+             (id, work_item_id, product_id, pr_url, pr_number, head_branch,
+              head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks,
+              failure_kind, status, created_at)
+         VALUES ('cir_warm', ?1, ?2, ?3, 2143, 'feat', 'mq:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'fix', 1, '[]',
+                 'merge_queue_rebounce', 'running', '101')",
+        rusqlite::params![chore_id, product_id, PR],
+    )
+    .unwrap();
+    drop(conn);
+    let rebounced = card();
+    assert_eq!(
+        rebounced.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI)
+    );
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE ci_remediations SET status = 'abandoned', failure_reason = 'merge_queue_trigger_superseded' WHERE id = 'cir_warm'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let retired = card();
+    assert_eq!(retired.merge_blocking_state, None);
 }
 
 #[test]

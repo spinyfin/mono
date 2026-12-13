@@ -841,7 +841,9 @@ R::ProbeStatus { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Den
 R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ReapRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::RecheckWorkerLiveness { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
+    ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
 R::RecordEffortEscalation { .. } => ordered_unreplayable(
             WorkerAccess::Redirect(WorkerRedirect::EffortEscalation),
             ProgressionAccess::Deny,

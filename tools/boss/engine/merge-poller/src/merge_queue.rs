@@ -32,7 +32,7 @@ pub(crate) const DEQUEUE_EVENTS_FIELDS: &str = concat!(
     "timelineItems(itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, ",
     "REMOVED_FROM_MERGE_QUEUE_EVENT], last: 20) { nodes { __typename ",
     "... on PullRequestCommit { commit { oid } } ",
-    "... on HeadRefForcePushedEvent { afterCommit { oid } } ",
+    "... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } ",
     "... on RemovedFromMergeQueueEvent { reason createdAt beforeCommit { oid parents(first: 1) { nodes { oid } } } } } }",
 );
 
@@ -240,18 +240,24 @@ async fn queue_commit_failures(owner_repo: &str, commit_sha: &str) -> Vec<Requir
 /// Merging. A `merged` exit is successful, not a rejection.
 pub(crate) fn parse_dequeue_event_nodes(nodes: &[serde_json::Value]) -> Vec<MergeQueueDequeueEvent> {
     let mut events = Vec::new();
-    let mut pr_head_oid: Option<String> = None;
-    for node in nodes {
+    // `(oid, from_pull_request_commit)`: `PullRequestCommit` nodes sort by
+    // commit date whereas dequeue and force-push events sort by GitHub
+    // `createdAt`. When a rebase/CI-fix force-push prunes the pre-rebase
+    // `PullRequestCommit` from `timelineItems` (or its locally-committed replacement
+    // sorts ahead of the dequeue), the next `HeadRefForcePushedEvent.beforeCommit`
+    // records the PR head that was actually on GitHub when the dequeue occurred.
+    let mut pr_head_oid: Option<(String, bool)> = None;
+    for (idx, node) in nodes.iter().enumerate() {
         match node["__typename"].as_str() {
             Some("PullRequestCommit") => {
                 if let Some(oid) = node["commit"]["oid"].as_str() {
-                    pr_head_oid = Some(oid.to_owned());
+                    pr_head_oid = Some((oid.to_owned(), true));
                 }
                 continue;
             }
             Some("HeadRefForcePushedEvent") => {
                 if let Some(oid) = node["afterCommit"]["oid"].as_str() {
-                    pr_head_oid = Some(oid.to_owned());
+                    pr_head_oid = Some((oid.to_owned(), false));
                 }
                 continue;
             }
@@ -261,11 +267,25 @@ pub(crate) fn parse_dequeue_event_nodes(nodes: &[serde_json::Value]) -> Vec<Merg
             Some(r) => r.to_owned(),
             None => continue,
         };
-        let before_commit_oid = node["beforeCommit"]["oid"].as_str().map(|s| s.to_owned());
+        let next_force_push = nodes[idx + 1..]
+            .iter()
+            .find(|later| later["__typename"].as_str() == Some("HeadRefForcePushedEvent"));
+        let next_before = next_force_push.and_then(|fp| fp["beforeCommit"]["oid"].as_str());
+        let next_after = next_force_push.and_then(|fp| fp["afterCommit"]["oid"].as_str());
+        let attributed_head = match &pr_head_oid {
+            None => next_before.map(str::to_owned),
+            Some((oid, true))
+                if next_after == Some(oid.as_str()) && next_before.is_some_and(|before| before != oid.as_str()) =>
+            {
+                next_before.map(str::to_owned)
+            }
+            Some((oid, _)) => Some(oid.clone()),
+        };
+        let before_commit_oid = node["beforeCommit"]["oid"].as_str().map(str::to_owned);
         events.push(MergeQueueDequeueEvent {
             reason,
             created_at: node["createdAt"].as_str().map(str::to_owned),
-            pr_head_oid: pr_head_oid.clone(),
+            pr_head_oid: attributed_head,
             before_commit_oid,
             queue_base_oid: node["beforeCommit"]["parents"]["nodes"][0]["oid"]
                 .as_str()
@@ -481,14 +501,18 @@ async fn apply_observed_dequeue_events(
                 return;
             }
         };
-        if let Err(err) = work_db.reconcile_github_dequeue_head(
+        let head_reconciled = match work_db.reconcile_github_dequeue_head(
             &candidate.work_item_id,
             &candidate.pr_url,
             event_created_at,
             head_sha,
         ) {
-            tracing::warn!(?err, "merge poller: failed to reconcile dequeue head identity");
-        }
+            Ok(changed) => changed,
+            Err(err) => {
+                tracing::warn!(?err, "merge poller: failed to reconcile dequeue head identity");
+                false
+            }
+        };
         let current_head = work_db.get_pr_status_snapshot(&candidate.work_item_id);
         let current_head_matches =
             matches!(current_head, Ok(Some(snapshot)) if snapshot.head_sha.as_deref() == Some(head_sha));
@@ -518,6 +542,15 @@ async fn apply_observed_dequeue_events(
             }
         };
         if prior.is_none() && !request_ended {
+            if head_reconciled {
+                publisher
+                    .publish_work_item_changed(
+                        &candidate.product_id,
+                        &candidate.work_item_id,
+                        "github_dequeue_head_reconciled",
+                    )
+                    .await;
+            }
             continue;
         }
         tracing::info!(
@@ -540,6 +573,53 @@ async fn apply_observed_dequeue_events(
         if prior.as_ref().and_then(|state| state.as_deref()) == Some("queued") {
             renumber_merge_queue(work_db, publisher, &candidate.product_id).await;
         }
+    }
+}
+
+/// Reconcile historical `github_dequeue_head_sha` without mutating intents or
+/// spawning CI-fix attempts (used for on-demand refreshes on parked or
+/// non-rebounce rows).
+pub(crate) async fn reconcile_observed_dequeue_heads_only(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    dequeue_events: &HashMap<String, Vec<MergeQueueDequeueEvent>>,
+) {
+    let Some(events) = dequeue_events.get(&candidate.pr_url) else {
+        return;
+    };
+    let mut any_reconciled = false;
+    for event in events {
+        let Some(head_sha) = event.pr_head_oid.as_deref() else {
+            continue;
+        };
+        let Some(event_created_at) = event
+            .created_at
+            .as_deref()
+            .and_then(|created_at| chrono::DateTime::parse_from_rfc3339(created_at).ok())
+            .map(|created_at| created_at.timestamp())
+        else {
+            continue;
+        };
+        match work_db.reconcile_github_dequeue_head(
+            &candidate.work_item_id,
+            &candidate.pr_url,
+            event_created_at,
+            head_sha,
+        ) {
+            Ok(true) => any_reconciled = true,
+            Ok(false) => {}
+            Err(err) => tracing::warn!(?err, "merge poller: failed to reconcile dequeue head identity"),
+        }
+    }
+    if any_reconciled {
+        publisher
+            .publish_work_item_changed(
+                &candidate.product_id,
+                &candidate.work_item_id,
+                "github_dequeue_head_reconciled",
+            )
+            .await;
     }
 }
 
@@ -1177,5 +1257,326 @@ pub(crate) async fn drop_unverified_trunk_queue_url(
         Err(err) => {
             tracing::warn!(work_item_id, ?err, "merge poller: failed to drop stale trunk queue_url");
         }
+    }
+}
+
+/// Reap an active GitHub merge-queue remediation once the PR head advances
+/// beyond the head captured by the ordered dequeue timeline. This is
+/// deliberately independent of the current CI rollup: PR-head checks are a
+/// different surface and are normally green throughout a queue-side failure.
+///
+/// Do not compare the synthetic queue commit to the PR head through Git
+/// ancestry. GitHub's squash-mode queue commit has only the base commit as
+/// its parent, so the compare API reports `diverged` even when that exact PR
+/// head produced the failing merged result.
+///
+/// Returns the still-active merge-queue remediation after the reaper runs
+/// (or `None` when none was active / the reaper retired it), so
+/// [`update_pr_poll_state`] can reuse the row without a second sqlite
+/// connection on the same sweep pass.
+pub(crate) async fn reap_superseded_merge_queue_attempt(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe_result: &PrLifecycleProbe,
+) -> Option<CiRemediation> {
+    let active = match work_db.active_ci_remediation_for_work_item(&candidate.work_item_id) {
+        Ok(Some(active)) if active.failure_kind.as_deref() == Some("merge_queue_rebounce") => active,
+        Ok(_) => return None,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                ?err,
+                "merge poller: failed to inspect active merge-queue remediation",
+            );
+            return None;
+        }
+    };
+    let Some(current_head_sha) = probe_result.head_ref_oid.as_deref() else {
+        ci_watch::record_declined_evaluation(candidate, &active, None, "merge_queue_reaper_missing_current_head");
+        return Some(active);
+    };
+    // Rows created before the queue detector began storing the PR head used
+    // the synthetic commit as both fields. There is no reliable way to
+    // reconstruct the tested PR head from such a squash commit. Fail closed
+    // while a linked revision is still live (do not re-mint mid-fix). A
+    // concluded linked revision is the only safe escape: a never-linked or
+    // unreadable row remains pinned and is retried on the next sweep.
+    if active.before_commit_sha.as_deref() == Some(active.head_sha_at_trigger.as_str()) {
+        if legacy_merge_queue_attempt_may_retire(work_db, &active) {
+            let retired = ci_watch::retire_superseded_merge_queue_attempt(
+                work_db,
+                publisher,
+                candidate,
+                &active,
+                ci_watch::MergeQueueAttemptRetirementReason::LegacyTriggerRevisionConcluded,
+            )
+            .await;
+            return if retired { None } else { Some(active) };
+        }
+        ci_watch::record_declined_evaluation(
+            candidate,
+            &active,
+            Some(current_head_sha),
+            "merge_queue_reaper_legacy_trigger_has_no_pr_head",
+        );
+        return Some(active);
+    }
+    if crate::work::merge_queue_rebounce_pr_head(&active.head_sha_at_trigger) == current_head_sha {
+        ci_watch::record_declined_evaluation(
+            candidate,
+            &active,
+            Some(current_head_sha),
+            "merge_queue_trigger_head_unchanged",
+        );
+        return Some(active);
+    }
+    let retired = ci_watch::retire_superseded_merge_queue_attempt(
+        work_db,
+        publisher,
+        candidate,
+        &active,
+        ci_watch::MergeQueueAttemptRetirementReason::PrHeadAdvanced { current_head_sha },
+    )
+    .await;
+    if retired { None } else { Some(active) }
+}
+
+/// Whether a pre-head-key merge-queue remediation may leave the fail-closed
+/// legacy branch once its linked fix revision concludes. Keeps a missing,
+/// unreadable, or still-live revision fail-closed so a legacy queue failure
+/// cannot be cleared without evidence that its remediation ran.
+fn legacy_merge_queue_attempt_may_retire(work_db: &WorkDb, active: &CiRemediation) -> bool {
+    let Some(revision_id) = active.revision_task_id.as_deref() else {
+        return false;
+    };
+    match work_db.get_work_item(revision_id) {
+        Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => matches!(
+            task.status,
+            crate::work::TaskStatus::InReview | crate::work::TaskStatus::Done | crate::work::TaskStatus::Archived
+        ),
+        Ok(_) => false,
+        Err(err) => {
+            tracing::warn!(
+                revision_task_id = revision_id,
+                ?err,
+                "merge poller: failed to read legacy merge-queue fix revision; retaining attempt",
+            );
+            false
+        }
+    }
+}
+
+/// Argument bundle for [`sweep_stalled_reviewer`]; `review_result_written`
+/// says the latest review execution recorded an informative `ReviewResult`.
+/// A live pre-merge batch retains the hold even when this is true, regardless
+/// of any other setting; its consolidated verdict owns advancement.
+pub struct StalledReview<'a> {
+    pub task_id: &'a str,
+    pub product_id: &'a str,
+    pub pr_url: &'a str,
+    pub review_result_written: bool,
+    /// True when a completion handler is present: a hold with no live pre-merge batch
+    /// and no non-terminal `pr_review` is owned by
+    /// [`sweep_deferred_review_admission`] so a previous cycle's verdict
+    /// cannot skip review of a new head.
+    pub skip_unbatched_review_holds: bool,
+}
+
+/// Reviewer-fallback: reconcile a task held in `active` after its latest AI
+/// reviewer pass either finished without advancing it (missed Stop hook) or
+/// ran past the stale threshold. A pass with a durable `ReviewResult` may
+/// advance to `in_review`; a pass without one stays in Doing and is re-fired.
+/// A live pre-merge batch suppresses both advancement and re-firing, including
+/// when a prior execution has written a result; the batch owns its verdict.
+pub async fn sweep_stalled_reviewer(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    stalled: StalledReview<'_>,
+    pr_checker: &dyn PrStateChecker,
+    outcome: &mut SweepOutcome,
+) {
+    let StalledReview {
+        task_id,
+        product_id,
+        pr_url,
+        review_result_written,
+        skip_unbatched_review_holds,
+    } = stalled;
+    let cycle_root = match work_db.resolve_review_cycle_root(task_id) {
+        Ok(root) => root,
+        Err(error) => {
+            tracing::warn!(task_id, ?error, "reviewer-fallback: failed to resolve review cycle");
+            return;
+        }
+    };
+    match work_db.has_live_pre_merge_review_batch(&cycle_root) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(task_id, ?error, "reviewer-fallback: failed to check batch ownership");
+            return;
+        }
+    }
+    if skip_unbatched_review_holds && !has_nonterminal_pr_review(work_db, task_id, &cycle_root) {
+        return;
+    }
+    if review_result_written {
+        match work_db.advance_pending_review_task_to_in_review(task_id) {
+            Ok(true) => {
+                tracing::info!(
+                    task_id,
+                    pr_url,
+                    "merge poller: reviewer-fallback advanced task from active to in_review \
+                     after confirming a durable ReviewResult",
+                );
+                publisher
+                    .publish_work_item_changed(product_id, task_id, "reviewer_fallback_advanced")
+                    .await;
+                outcome.reviewer_fallback_advanced += 1;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    task_id,
+                    pr_url,
+                    ?err,
+                    "merge poller: reviewer-fallback failed to advance reviewed task to in_review",
+                );
+            }
+        }
+        return;
+    }
+
+    let churn_cutoff =
+        boss_engine_utils::epoch_time::now_epoch_secs() - crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS;
+    let recent_uninformative = match work_db.count_recent_uninformative_pr_review_executions(task_id, churn_cutoff) {
+        Ok(count) => count,
+        Err(err) => {
+            tracing::warn!(
+                task_id,
+                pr_url,
+                ?err,
+                "merge poller: failed to count unproductive review attempts"
+            );
+            return;
+        }
+    };
+    if recent_uninformative >= crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
+        let failing_ids = work_db
+            .list_recent_uninformative_pr_review_execution_ids(task_id, churn_cutoff)
+            .unwrap_or_default();
+        work_db.file_churn_guard_parked_attention(
+            task_id,
+            "merge_poller_reviewer_fallback",
+            recent_uninformative,
+            &failing_ids,
+            "unproductive pr_review executions",
+        );
+        tracing::warn!(
+            task_id,
+            pr_url,
+            recent_uninformative,
+            threshold = crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD,
+            "merge poller: reviewer-fallback churn guard parked task without re-firing review",
+        );
+        return;
+    }
+
+    let prior_pr_review_id = match work_db.list_executions(Some(task_id)) {
+        Ok(executions) => executions
+            .into_iter()
+            .rev()
+            .find(|execution| execution.kind == boss_protocol::ExecutionKind::PrReview)
+            .map(|execution| execution.id),
+        Err(err) => {
+            tracing::warn!(
+                task_id,
+                pr_url,
+                ?err,
+                "merge poller: failed to list executions before reviewer-fallback re-fire"
+            );
+            return;
+        }
+    };
+
+    match work_db.request_pr_review(task_id, pr_checker) {
+        Ok(execution) => {
+            if prior_pr_review_id.as_deref() == Some(execution.id.as_str()) {
+                tracing::debug!(
+                    task_id,
+                    pr_url,
+                    execution_id = %execution.id,
+                    "merge poller: reviewer-fallback observed an already-queued pr_review; not a re-fire"
+                );
+                return;
+            }
+            tracing::info!(
+                task_id,
+                pr_url,
+                execution_id = %execution.id,
+                "merge poller: reviewer-fallback re-enqueued a fresh pr_review execution; \
+                 task remains in Doing until a ReviewResult is recorded",
+            );
+            publisher
+                .publish_work_item_changed(product_id, task_id, "reviewer_fallback_review_refired")
+                .await;
+            outcome.reviewer_fallback_review_refired += 1;
+            let body = "The automated reviewer for this PR did not complete a review pass. Its \
+                 `pr_review` execution either finished without writing a `ReviewResult`, or remained \
+                 running past the 10-minute stale threshold. This is distinct from \"reviewed, no \
+                 findings.\" The task remains in Doing, and a fresh review has been re-enqueued; \
+                 dismiss this item once that pass completes."
+                .to_owned();
+            if let Err(err) = work_db.create_attention_item(CreateAttentionItemInput {
+                execution_id: None,
+                work_item_id: Some(task_id.to_owned()),
+                kind: boss_engine_storage_values::attention_kinds::PR_REVIEW_DIED_ATTENTION_KIND.to_owned(),
+                status: None,
+                title: "Automated review did not complete — replacement pending".to_owned(),
+                body_markdown: body,
+                resolved_at: None,
+            }) {
+                tracing::warn!(
+                    task_id,
+                    ?err,
+                    "merge poller: failed to file review-missing attention item"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                task_id,
+                pr_url,
+                error = %err,
+                "merge poller: reviewer-fallback could not re-enqueue a review",
+            );
+        }
+    }
+}
+
+fn has_nonterminal_pr_review(work_db: &WorkDb, task_id: &str, cycle_root_id: &str) -> bool {
+    let is_live_review = |work_item_id: &str| {
+        work_db
+            .list_executions(Some(work_item_id))
+            .ok()
+            .map(|executions| {
+                executions.iter().any(|execution| {
+                    execution.kind == boss_protocol::ExecutionKind::PrReview && !execution.status.is_terminal()
+                })
+            })
+            .unwrap_or(false)
+    };
+    is_live_review(task_id) || (cycle_root_id != task_id && is_live_review(cycle_root_id))
+}
+
+pub(crate) fn sample_review_pool_gauges(work_db: &WorkDb, outcome: &mut SweepOutcome) {
+    match work_db.review_pool_reserved_units() {
+        Ok((pre, post)) => outcome.reserved_review_units = pre + post,
+        Err(err) => tracing::warn!(?err, "merge poller: failed to sample review-pool reservations"),
+    }
+    match work_db.list_tasks_awaiting_pre_merge_review_admission() {
+        Ok(items) => outcome.deferred_pre_merge_count = items.len(),
+        Err(err) => tracing::warn!(?err, "merge poller: failed to sample deferred pre-merge holds"),
     }
 }

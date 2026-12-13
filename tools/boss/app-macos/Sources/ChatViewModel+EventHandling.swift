@@ -200,6 +200,10 @@ extension ChatViewModel {
                 invalidationClass: invalidationClass
             )
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
+            if liveWorkerStates.finishPRCheck(requestID: requestID) {
+                handleDirectRuntimePatch(productID: productId, cards: cards, absent: absent, isComplete: isComplete, revision: revision)
+                return
+            }
             handleWorkRuntimePatch(productID: productId, cards: cards, absent: absent, isComplete: isComplete, requestID: requestID, revision: revision)
         case .productsList(let products):
             noteProductListReceived()
@@ -326,6 +330,7 @@ extension ChatViewModel {
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if settleStartAIReviewWorkError(message: message, requestId: requestId) { return }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
+            if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
@@ -484,6 +489,7 @@ extension ChatViewModel {
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
+            if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
@@ -1238,5 +1244,25 @@ extension ChatViewModel {
     /// fan-out) can be asserted without booting a real engine.
     func applyEventForTest(_ event: EngineEvent) {
         handle(event)
+    }
+
+    func handleDirectRuntimePatch(
+        productID: String,
+        cards: [WorkRuntimePatchCard],
+        absent: [String],
+        isComplete: Bool,
+        revision: UInt64?
+    ) {
+        guard productID == currentSelectedProductID else { return }
+        let fence = boardReadFences[productID] ?? BoardReadFence()
+        guard revision.map({ $0 >= fence.revision }) ?? true,
+              isComplete,
+              absent.allSatisfy({ task(withID: $0) == nil }),
+              applyRuntimePatch(productID: productID, cards: cards)
+        else {
+            refetchBoard(productID: productID)
+            return
+        }
+        noteBoardRevision(revision, productID: productID)
     }
 }
