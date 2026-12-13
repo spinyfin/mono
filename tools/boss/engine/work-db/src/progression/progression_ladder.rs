@@ -84,7 +84,7 @@
 //!   pre-question state and waives the stuck-after grace once, so the item is
 //!   nominated again as soon as its cooldown allows. It starts no work itself:
 //!   progression stays the actor, and the redispatch bound is untouched.
-use super::*;
+use crate::*;
 use boss_engine_storage_values::progression::INFRASTRUCTURE_FAILURE_CAP;
 use boss_protocol::{OperatorAnswerType, OperatorQuestion, ProgressionDisposition};
 use serde::{Deserialize, Serialize};
@@ -93,7 +93,7 @@ use sha2::{Digest, Sha256};
 #[path = "progression_ladder_evidence.rs"]
 mod evidence;
 
-pub(super) const MIGRATION_ID: &str = "20261110_1800_progression_ladder";
+pub(crate) const MIGRATION_ID: &str = "20261110_1800_progression_ladder";
 
 /// The choices of the question the engine files, in the order the card shows them.
 pub const PARK_IT: &str = boss_protocol::LADDER_PARK_IT;
@@ -118,7 +118,7 @@ const WORKER_FAILED_KIND: &str = "S7_worker_failed";
 const DETAIL_RUNS: usize = 6;
 
 /// Create `progression_ladder`.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS progression_ladder (
             work_item_id TEXT PRIMARY KEY,

@@ -113,7 +113,7 @@
 //! engine, such as `bossctl` against a copied database.
 use std::collections::HashSet;
 
-use super::*;
+use crate::*;
 use crate::parking::parked_task_sql;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AUTOMATION_PAUSED, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
@@ -128,14 +128,14 @@ use boss_engine_storage_values::progression::{
     NO_ACTION_COOLDOWN_CAP_SECS, NO_ACTION_COOLDOWN_MULTIPLIER,
 };
 
-pub(super) const GRACE_COLUMN_MIGRATION_ID: &str = "20261106_1200_progression_grace_waived_at";
-pub(super) const EXECUTION_PROVENANCE_MIGRATION_ID: &str = "20261106_1205_execution_created_via";
-pub(super) const VIEWS_MIGRATION_ID: &str = "20261106_1210_progression_candidate_views";
+pub(crate) const GRACE_COLUMN_MIGRATION_ID: &str = "20261106_1200_progression_grace_waived_at";
+pub(crate) const EXECUTION_PROVENANCE_MIGRATION_ID: &str = "20261106_1205_execution_created_via";
+pub(crate) const VIEWS_MIGRATION_ID: &str = "20261106_1210_progression_candidate_views";
 
 /// Add `work_executions.created_via`: which producer minted the execution. Only
 /// the `progression_sweep` sets it today; a NULL value means an execution minted
 /// by the ordinary reconcile and request paths.
-pub(super) fn migrate_execution_provenance(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_execution_provenance(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "work_executions", "created_via")? {
         conn.execute_batch("ALTER TABLE work_executions ADD COLUMN created_via TEXT")?;
     }
@@ -148,7 +148,7 @@ pub(super) fn migrate_execution_provenance(conn: &Connection) -> Result<()> {
 /// created them, they would exist while every later migration runs, and a
 /// migration that rebuilds a table they read would fail with "error in view
 /// progression_...". [`WorkDb::init`] creates them after the runner instead.
-pub(super) fn migrate_views_noop(_conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_views_noop(_conn: &Connection) -> Result<()> {
     Ok(())
 }
 
@@ -156,7 +156,7 @@ pub(super) fn migrate_views_noop(_conn: &Connection) -> Result<()> {
 /// [`WorkDb::init`] calls this after migrations on every open so a database
 /// evaluates the predicate this binary ships (the helpers interpolated into
 /// [`views_sql`] are live Rust, not frozen SQL).
-pub(super) fn migrate_views(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_views(conn: &Connection) -> Result<()> {
     conn.execute_batch(&views_sql())?;
     Ok(())
 }

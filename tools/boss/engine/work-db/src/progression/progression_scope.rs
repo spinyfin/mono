@@ -1,5 +1,5 @@
 //! Immutable authority captured before a progression pane is registered.
-use super::*;
+use crate::*;
 
 impl WorkDb {
     /// Capture once, including the item, its revisions and direct dependency
