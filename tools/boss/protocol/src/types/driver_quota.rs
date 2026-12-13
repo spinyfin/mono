@@ -398,9 +398,10 @@ pub struct DriverQuotaHistory {
     pub samples: Vec<DriverQuotaEntry>,
 }
 
-/// One allowance's observed changes in a UTC usage bucket. No interpolation
+/// One allowance's observed changes in a usage-report bucket. No interpolation
 /// across missing probes or resets is permitted. Whole snapshot pairs are
-/// assigned to the UTC bucket containing their endpoint, never prorated.
+/// assigned to the bucket containing their endpoint, never prorated. Day
+/// buckets follow the report's `time_zone`; other widths are UTC-aligned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct DriverQuotaUsageBucket {

@@ -1,5 +1,7 @@
 use super::*;
-use boss_protocol::{CostMeasurement, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaHistoryInterval};
+use boss_protocol::{
+    CostMeasurement, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaHistoryInterval, DriverQuotaReading,
+};
 use boss_usage_report::RunFold;
 
 fn interval(start: i64, end: i64, change: f64) -> DriverQuotaHistoryInterval {
@@ -45,6 +47,7 @@ fn buckets(intervals: Vec<DriverQuotaHistoryInterval>) -> Vec<DriverQuotaUsageBu
             samples: vec![],
         },
         UsageBucketWidth::Hour,
+        None,
         1800,
     )
 }
@@ -56,6 +59,7 @@ fn day_buckets(intervals: Vec<DriverQuotaHistoryInterval>) -> Vec<DriverQuotaUsa
             samples: vec![],
         },
         UsageBucketWidth::Day,
+        None,
         1800,
     )
 }
@@ -110,7 +114,7 @@ fn missed_samples_and_failed_probes_are_gaps_not_interpolated() {
             },
         }],
     };
-    assert!(build_quota_usage_buckets(&history, UsageBucketWidth::Hour, 1800)[0].has_gap);
+    assert!(build_quota_usage_buckets(&history, UsageBucketWidth::Hour, None, 1800)[0].has_gap);
 }
 
 #[test]
@@ -153,7 +157,7 @@ fn trailing_failure_has_a_visible_gap_without_a_later_reading() {
             },
         }],
     };
-    let result = build_quota_usage_buckets(&history, UsageBucketWidth::Hour, 1800);
+    let result = build_quota_usage_buckets(&history, UsageBucketWidth::Hour, None, 1800);
     let measured = result.iter().find(|b| b.start_epoch_s == 0).unwrap();
     assert_eq!(measured.used_percent_change, Some(2.0));
     let missing = result.iter().find(|b| b.start_epoch_s == 3600).unwrap();
@@ -270,7 +274,7 @@ fn sample_markers_and_intervals_share_summary_and_allowance_series() {
             })
             .collect();
         let history = crate::build_quota_history(&samples, &BTreeMap::new());
-        let result = build_quota_usage_buckets(&history, UsageBucketWidth::Hour, 1800);
+        let result = build_quota_usage_buckets(&history, UsageBucketWidth::Hour, None, 1800);
         assert_eq!(result.len(), 1, "sample markers must merge with the interval");
         assert_eq!(result[0].used_percent_change, Some(2.0));
         assert_eq!(result[0].limit_id.as_deref(), per_window.then_some("session"));
@@ -280,4 +284,45 @@ fn sample_markers_and_intervals_share_summary_and_allowance_series() {
         );
         assert_eq!(result[0].window, history.intervals[0].window);
     }
+}
+
+#[test]
+fn day_buckets_follow_the_report_time_zone_for_samples_intervals_and_failures() {
+    use chrono::DateTime;
+    let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+    let end = ts("2026-03-08T12:00:00Z");
+    let reading = DriverQuotaEntry {
+        driver: "claude".into(),
+        observed_at_epoch_s: end,
+        outcome: DriverQuotaOutcome::Reading(
+            DriverQuotaReading::builder()
+                .used_percent(10.0)
+                .window(DriverQuotaWindow::Weekly)
+                .source("test")
+                .build(),
+        ),
+    };
+    let failed = DriverQuotaEntry {
+        driver: "claude".into(),
+        observed_at_epoch_s: end + 60,
+        outcome: DriverQuotaOutcome::Unavailable {
+            kind: DriverQuotaFailureKind::Timeout,
+            reason: "timeout".into(),
+        },
+    };
+    let history = DriverQuotaHistory {
+        intervals: vec![interval(end - 900, end, 2.0)],
+        samples: vec![reading, failed],
+    };
+
+    let local = build_quota_usage_buckets(&history, UsageBucketWidth::Day, Some("America/Los_Angeles"), 1800);
+    let local_midnight = ts("2026-03-08T08:00:00Z");
+    assert!(local.iter().all(|bucket| bucket.start_epoch_s == local_midnight));
+    assert!(local.iter().any(|bucket| bucket.has_gap));
+
+    let utc = build_quota_usage_buckets(&history, UsageBucketWidth::Day, Some("UTC"), 1800);
+    assert!(
+        utc.iter()
+            .all(|bucket| bucket.start_epoch_s == ts("2026-03-08T00:00:00Z"))
+    );
 }

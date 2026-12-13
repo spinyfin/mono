@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use boss_protocol::{
     DriverQuotaHistory, DriverQuotaOutcome, DriverQuotaUsageBucket, DriverQuotaWindow, UsageBucketWidth,
 };
-use boss_usage_report::series::bucket_start_epoch_s;
+use boss_usage_report::series::bucket_start_epoch_s_in_zone;
 
 type Key = (String, String, i64);
 
@@ -42,12 +42,13 @@ fn empty(
 pub fn build_quota_usage_buckets(
     history: &DriverQuotaHistory,
     width: UsageBucketWidth,
+    time_zone: Option<&str>,
     max_gap_seconds: i64,
 ) -> Vec<DriverQuotaUsageBucket> {
     let mut buckets: BTreeMap<Key, DriverQuotaUsageBucket> = BTreeMap::new();
     let mut failures: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
     for sample in &history.samples {
-        let start = bucket_start_epoch_s(sample.observed_at_epoch_s, width);
+        let start = bucket_start_epoch_s_in_zone(sample.observed_at_epoch_s, width, time_zone);
         match &sample.outcome {
             DriverQuotaOutcome::Reading(reading) => {
                 for point in crate::quota_history::series_points(reading) {
@@ -66,7 +67,7 @@ pub fn build_quota_usage_buckets(
         }
     }
     for interval in &history.intervals {
-        let start = bucket_start_epoch_s(interval.end_epoch_s, width);
+        let start = bucket_start_epoch_s_in_zone(interval.end_epoch_s, width, time_zone);
         let failed = failures.get(interval.driver.as_str()).is_some_and(|times| {
             let index = times.partition_point(|at| *at <= interval.start_epoch_s);
             times.get(index).is_some_and(|at| *at < interval.end_epoch_s)
@@ -140,7 +141,7 @@ pub fn build_quota_usage_buckets(
         .collect();
     for ((driver, series), template) in templates {
         for at in failures.get(driver.as_str()).into_iter().flatten() {
-            let start = bucket_start_epoch_s(*at, width);
+            let start = bucket_start_epoch_s_in_zone(*at, width, time_zone);
             buckets
                 .entry((driver.clone(), series.clone(), start))
                 .or_insert_with(|| {

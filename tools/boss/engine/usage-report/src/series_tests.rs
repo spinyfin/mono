@@ -114,6 +114,24 @@ fn engine_chooses_bucket_width_from_window_span() {
     let leap_noon: i64 = 1_709_208_000; // 2024-02-29T12:00:00Z
     let feb_2024: i64 = 1_706_745_600; // 2024-02-01T00:00:00Z
     assert_eq!(bucket_start_epoch_s(leap_noon, UsageBucketWidth::Month), feb_2024);
+
+    // Day buckets follow the report zone's local midnights; the UTC helper
+    // stays for hour/week/month.
+    use chrono::DateTime;
+    let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+    let instant = ts("2026-03-08T12:00:00Z");
+    assert_eq!(
+        bucket_start_epoch_s_in_zone(instant, UsageBucketWidth::Day, Some("America/Los_Angeles")),
+        ts("2026-03-08T08:00:00Z")
+    );
+    assert_eq!(
+        bucket_start_epoch_s_in_zone(instant, UsageBucketWidth::Day, Some("UTC")),
+        ts("2026-03-08T00:00:00Z")
+    );
+    assert_eq!(
+        bucket_start_epoch_s_in_zone(instant, UsageBucketWidth::Hour, Some("America/Los_Angeles")),
+        bucket_start_epoch_s(instant, UsageBucketWidth::Hour)
+    );
 }
 
 #[test]

@@ -764,6 +764,7 @@ fn attach_quota_history(
             report.quota_buckets = boss_engine_runtime::cost_report::build_quota_usage_buckets(
                 &history,
                 report.bucket_width,
+                report.time_zone.as_deref(),
                 quota_series_max_gap_seconds(),
             );
         }
@@ -1140,6 +1141,54 @@ mod tests {
         assert!(report.quota_buckets.is_empty());
         assert_eq!(report.max_gap_seconds, Some(quota_series_max_gap_seconds()));
         assert_eq!(report.retention_days, Some(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS));
+    }
+
+    #[test]
+    fn quota_history_buckets_use_the_reports_local_day_zone() {
+        use boss_protocol::{CostMeasurement, DriverQuotaHistory, DriverQuotaHistoryInterval, DriverQuotaWindow};
+        let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let end = ts("2026-03-08T12:00:00Z");
+        let interval = DriverQuotaHistoryInterval::builder()
+            .driver("claude")
+            .start_epoch_s(end - 900)
+            .end_epoch_s(end)
+            .start_used_percent(10.0)
+            .end_used_percent(12.0)
+            .window(DriverQuotaWindow::Weekly)
+            .tokens(
+                CostMeasurement::builder()
+                    .input_tokens(100)
+                    .output_tokens(20)
+                    .cache_read_tokens(300)
+                    .runs_total(1)
+                    .runs_measured(1)
+                    .runs_unmeasured(0)
+                    .runs_zero(0)
+                    .total_tokens(420)
+                    .estimated_usd_partial(false)
+                    .build(),
+            )
+            .build();
+        let mut report = boss_protocol::TokenUsageSeriesReport::builder()
+            .time_zone("America/Los_Angeles")
+            .bucket_secs(86_400)
+            .bucket_width(boss_protocol::UsageBucketWidth::Day)
+            .capture_start_epoch_s(0)
+            .coverage(boss_protocol::UsageSeriesCoverage::builder().build())
+            .generated_at_epoch_s(end)
+            .since_epoch_s(end - 3_600)
+            .spans_capture_boundary(false)
+            .until_epoch_s(end)
+            .build();
+        attach_quota_history(
+            &mut report,
+            Ok(Some(DriverQuotaHistory {
+                intervals: vec![interval],
+                samples: vec![],
+            })),
+        );
+        assert_eq!(report.quota_buckets.len(), 1);
+        assert_eq!(report.quota_buckets[0].start_epoch_s, ts("2026-03-08T08:00:00Z"));
     }
 
     #[tokio::test]

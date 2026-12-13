@@ -124,4 +124,48 @@ final class TokenUsageQuotaTests: XCTestCase {
         XCTAssertEqual(parsed.retentionDays, 30)
         XCTAssertTrue(parsed.quotaBuckets.isEmpty)
     }
+
+    func testLocalDayQuotaGeometryUsesReportTimeZone() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let iso = ISO8601DateFormatter()
+        let start = try XCTUnwrap(iso.date(from: "2026-03-08T06:00:00Z"))
+        let startEpoch = Int64(start.timeIntervalSince1970)
+        let quota = bucket(start: startEpoch)
+        let report = TokenUsageSeriesReport(
+            bucketSecs: 86_400,
+            bucketWidth: .day,
+            captureStartEpochS: 0,
+            coverage: UsageSeriesCoverage(byCaveat: [], notes: [], runsExcludedFromActiveHour: 0),
+            generatedAtEpochS: startEpoch + 23 * 3600,
+            sinceEpochS: startEpoch - 3600,
+            spansCaptureBoundary: false,
+            untilEpochS: startEpoch + 23 * 3600 - 1,
+            buckets: [],
+            groups: [],
+            pricingGaps: [],
+            groupBy: nil,
+            timeZone: zone.identifier,
+            quotaBuckets: [quota],
+            retentionDays: 30
+        )
+        let view = TokenUsageQuotaView(report: report)
+        let end = view.bucketEnd(quota)
+        XCTAssertEqual(end.timeIntervalSince(start), 23 * 3600, "the spring-forward local day is 23 hours")
+
+        let startParts = view.calendar.dateComponents([.year, .month, .day, .hour], from: view.plot(startEpoch))
+        XCTAssertEqual([startParts.year, startParts.month, startParts.day, startParts.hour], [2026, 3, 8, 0])
+        let endParts = view.calendar.dateComponents([.year, .month, .day, .hour], from: view.plotDate(end))
+        XCTAssertEqual([endParts.year, endParts.month, endParts.day, endParts.hour], [2026, 3, 9, 0])
+
+        XCTAssertEqual(view.domain.lowerBound, view.plot(startEpoch))
+        XCTAssertEqual(view.domain.upperBound, view.plotDate(end))
+        XCTAssertEqual(
+            view.mid(quota),
+            UsageBucketSpan(start: view.plot(startEpoch), end: view.plotDate(end)).mid
+        )
+        XCTAssertEqual(
+            UsageSeriesGeometry.bucketLabel(start, width: .day, timeZone: view.timeZone),
+            "Mar 8, 2026"
+        )
+    }
 }

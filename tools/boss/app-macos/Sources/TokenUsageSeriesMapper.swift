@@ -396,7 +396,7 @@ struct UsageSeriesMapper {
         }
     }
 
-    private static func plotDate(_ date: Date, report: TokenUsageSeriesReport, calendar: Calendar) -> Date {
+    static func plotDate(_ date: Date, report: TokenUsageSeriesReport, calendar: Calendar) -> Date {
         if report.bucketWidth == .day, let name = report.timeZone, let zone = TimeZone(identifier: name) {
             var source = Calendar(identifier: .gregorian)
             source.timeZone = zone

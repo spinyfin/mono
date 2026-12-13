@@ -15,32 +15,35 @@ struct TokenUsageQuotaView: View {
 
     private var mapper: UsageQuotaMapper { UsageQuotaMapper(buckets: report.quotaBuckets) }
     private var buckets: [UsageQuotaBucket] { mapper.selected(selection) }
-    private var calendar: Calendar {
+    var timeZone: TimeZone? { report.timeZone.flatMap(TimeZone.init(identifier:)) }
+    var calendar: Calendar {
         UsageSeriesGeometry.chartCalendar(report.bucketWidth, base: .current)
     }
-    private func plot(_ epoch: Int64) -> Date {
-        UsageSeriesGeometry.plotDate(UsageSeriesGeometry.date(epoch), in: calendar)
+    func plotDate(_ date: Date) -> Date {
+        UsageSeriesMapper.plotDate(date, report: report, calendar: calendar)
     }
-    private func mid(_ bucket: UsageQuotaBucket) -> Date {
-        UsageSeriesGeometry.plotMid(
-            startEpochS: bucket.startEpochS,
-            width: report.bucketWidth,
-            bucketSecs: report.bucketSecs,
-            calendar: calendar
+    func plot(_ epoch: Int64) -> Date {
+        plotDate(UsageSeriesGeometry.date(epoch))
+    }
+    func bucketEnd(_ bucket: UsageQuotaBucket) -> Date {
+        UsageSeriesGeometry.bucketEnd(
+            startEpochS: bucket.startEpochS, width: report.bucketWidth,
+            bucketSecs: report.bucketSecs, timeZone: timeZone
         )
     }
-    private var domain: ClosedRange<Date> {
+    func mid(_ bucket: UsageQuotaBucket) -> Date {
+        UsageBucketSpan(start: plot(bucket.startEpochS), end: plotDate(bucketEnd(bucket))).mid
+    }
+    var domain: ClosedRange<Date> {
         let spans = report.quotaBuckets.map { bucket in
             UsageBucketSpan(
                 start: UsageSeriesGeometry.date(bucket.startEpochS),
-                end: UsageSeriesGeometry.bucketEnd(
-                    startEpochS: bucket.startEpochS, width: report.bucketWidth, bucketSecs: report.bucketSecs
-                )
+                end: bucketEnd(bucket)
             )
         }
         return UsageSeriesGeometry.domain(
             spans: spans, until: UsageSeriesGeometry.date(report.untilEpochS),
-            plot: { UsageSeriesGeometry.plotDate($0, in: calendar) }
+            plot: plotDate
         ) ?? (plot(report.sinceEpochS)...plot(report.untilEpochS))
     }
     private var tokenClasses: [String] { UsageTokenClass.allCases.map(\.rawValue) }
@@ -84,7 +87,7 @@ struct TokenUsageQuotaView: View {
                 }
                 Text("↻ Reset   × Snapshot gap   ↻× Reset and gap · Unknown uses a cross. No interpolation. Pairs more than \(UsageQuotaMapper.gapCaption(maxGapSeconds: report.maxGapSeconds)) apart are gaps.")
                     .font(.caption).foregroundStyle(.secondary)
-                Text("Whole snapshot intervals are assigned to the \(report.bucketWidth.label) bucket where they end (UTC). Values cover observed intervals only, not the entire bucket; snapshots are retained for \(UsageQuotaMapper.retentionCaption(days: report.retentionDays)).")
+                Text("Whole snapshot intervals are assigned to the \(report.bucketWidth.label) bucket where they end (\(report.bucketWidth == .day ? (report.timeZone ?? "UTC") : "UTC")). Values cover observed intervals only, not the entire bucket; snapshots are retained for \(UsageQuotaMapper.retentionCaption(days: report.retentionDays)).")
                     .font(.caption).foregroundStyle(.secondary)
                 if let bucket = selectedBucket {
                     readout(bucket)
@@ -98,11 +101,11 @@ struct TokenUsageQuotaView: View {
         Chart {
             ForEach(buckets) { bucket in
                 if let change = bucket.usedPercentChange {
-                    BarMark(x: .value("UTC bucket", plot(bucket.startEpochS), unit: UsageSeriesGeometry.unit(report.bucketWidth)), y: .value("Percentage points", change))
+                    BarMark(x: .value("Bucket", plot(bucket.startEpochS), unit: UsageSeriesGeometry.unit(report.bucketWidth)), y: .value("Percentage points", change))
                         .foregroundStyle(Color.accentColor)
                 }
                 if let marker = UsageQuotaMarker.of(bucket).symbolShape {
-                    PointMark(x: .value("UTC bucket", mid(bucket)), y: .value("Mark", 0))
+                    PointMark(x: .value("Bucket", mid(bucket)), y: .value("Mark", 0))
                         .symbol(marker)
                         .symbolSize(70)
                         .foregroundStyle(UsageChartPalette.flag)
@@ -125,12 +128,12 @@ struct TokenUsageQuotaView: View {
             ForEach(buckets) { bucket in
                 ForEach(UsageTokenClass.allCases, id: \.rawValue) { tokenClass in
                     if let value = bucket.tokens(tokenClass) {
-                        BarMark(x: .value("UTC bucket", plot(bucket.startEpochS), unit: UsageSeriesGeometry.unit(report.bucketWidth)), y: .value("Tokens", value))
+                        BarMark(x: .value("Bucket", plot(bucket.startEpochS), unit: UsageSeriesGeometry.unit(report.bucketWidth)), y: .value("Tokens", value))
                             .foregroundStyle(by: .value("Token class", tokenClass.rawValue))
                     }
                 }
                 if UsageTokenClass.allCases.contains(where: { bucket.tokens($0) == nil }) {
-                    PointMark(x: .value("UTC bucket", mid(bucket)), y: .value("Unknown classes", 0))
+                    PointMark(x: .value("Bucket", mid(bucket)), y: .value("Unknown classes", 0))
                         .symbol(.cross)
                         .symbolSize(70)
                         .foregroundStyle(UsageChartPalette.flag)
@@ -147,14 +150,14 @@ struct TokenUsageQuotaView: View {
     private var selectedBucket: UsageQuotaBucket? {
         guard let hovered else { return buckets.last }
         return buckets.last {
-            let end = UsageSeriesGeometry.bucketEnd(startEpochS: $0.startEpochS, width: report.bucketWidth, bucketSecs: report.bucketSecs)
-            return plot($0.startEpochS) <= hovered && hovered < UsageSeriesGeometry.plotDate(end, in: calendar)
+            let end = bucketEnd($0)
+            return plot($0.startEpochS) <= hovered && hovered < plotDate(end)
         }
     }
 
     private func readout(_ bucket: UsageQuotaBucket) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(UsageSeriesGeometry.bucketLabel(UsageSeriesGeometry.date(bucket.startEpochS), width: report.bucketWidth)) · \(UsageQuotaMapper.change(bucket)) · \(bucket.observedSeconds.formatted()) seconds observed")
+            Text("\(UsageSeriesGeometry.bucketLabel(UsageSeriesGeometry.date(bucket.startEpochS), width: report.bucketWidth, timeZone: timeZone)) · \(UsageQuotaMapper.change(bucket)) · \(bucket.observedSeconds.formatted()) seconds observed")
             Text(UsageTokenClass.allCases.map { "\($0.rawValue): \(UsageQuotaMapper.tokens(bucket.tokens($0)))" }.joined(separator: " · "))
         }
         .font(.caption).monospacedDigit().textSelection(.enabled)

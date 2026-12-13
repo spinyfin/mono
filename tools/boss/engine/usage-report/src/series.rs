@@ -153,6 +153,18 @@ pub fn bucket_start_epoch_s(epoch_s: i64, width: UsageBucketWidth) -> i64 {
     }
 }
 
+/// Start timestamp (epoch seconds) of the bucket containing `epoch_s`, using
+/// the report's IANA `time_zone` for day buckets so every Over time card
+/// shares the same local-calendar day boundaries. Other widths stay UTC.
+pub fn bucket_start_epoch_s_in_zone(epoch_s: i64, width: UsageBucketWidth, time_zone: Option<&str>) -> i64 {
+    if width == UsageBucketWidth::Day {
+        let zone = crate::calendar_day::parse_zone(time_zone).expect("validated time zone");
+        crate::calendar_day::day_start(epoch_s, zone)
+    } else {
+        bucket_start_epoch_s(epoch_s, width)
+    }
+}
+
 /// UTC calendar-month start containing `epoch_s`.
 fn month_start_epoch_s(epoch_s: i64) -> i64 {
     let days = epoch_s.div_euclid(DAY_SECS);
@@ -809,14 +821,7 @@ fn bucket_facts<'a>(
     finished_execs: &[ExecFact<'a>],
     completed_tasks: &[CompletedTaskFact<'a>],
 ) -> BucketGrid<'a> {
-    let zone = crate::calendar_day::parse_zone(time_zone).expect("validated time zone");
-    let bucket_start = |epoch_s| {
-        if width == UsageBucketWidth::Day {
-            crate::calendar_day::day_start(epoch_s, zone)
-        } else {
-            bucket_start_epoch_s(epoch_s, width)
-        }
-    };
+    let bucket_start = |epoch_s| bucket_start_epoch_s_in_zone(epoch_s, width, time_zone);
     let mut grid = BucketGrid {
         buckets: BTreeMap::new(),
         group_labels: BTreeMap::new(),
