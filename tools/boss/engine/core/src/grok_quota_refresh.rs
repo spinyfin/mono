@@ -104,11 +104,31 @@ impl DriverCredentialProbe for KiroCredentialProbe {
     }
 }
 
+struct BedrockCredentialProbe;
+
+#[async_trait]
+impl DriverCredentialProbe for BedrockCredentialProbe {
+    fn driver(&self) -> &'static str {
+        boss_protocol::DRIVER_SLUG_BEDROCK
+    }
+
+    async fn probe_credentials(&self) -> bool {
+        matches!(
+            tokio::task::spawn_blocking(boss_engine_driver::probe_bedrock_credentials).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
 /// Dedicated credential-recovery probes for drivers whose launch admission
 /// check is separate from the Preferences quota panel (`agy` models/provisioning
-/// check and `kiro` `whoami` check).
+/// check, `kiro` `whoami` check, and `bedrock` secret-store token check).
 pub fn production_credential_probes() -> CredentialProbeSet {
-    vec![Arc::new(AgyCredentialProbe), Arc::new(KiroCredentialProbe)]
+    vec![
+        Arc::new(AgyCredentialProbe),
+        Arc::new(KiroCredentialProbe),
+        Arc::new(BedrockCredentialProbe),
+    ]
 }
 
 #[cfg(test)]
@@ -120,6 +140,86 @@ mod tests {
         assert!(
             REFRESH_BUDGET + Duration::from_secs(5) <= boss_engine_driver_quota::DEFAULT_PROBE_TIMEOUT,
             "a refresh that uses its whole budget must still leave time for the billing request"
+        );
+    }
+
+    #[tokio::test]
+    async fn recorded_bedrock_credential_hold_clears_once_token_file_is_populated() {
+        struct TokenFileEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for TokenFileEnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => unsafe {
+                        std::env::set_var(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV, prev);
+                    },
+                    None => unsafe {
+                        std::env::remove_var(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV);
+                    },
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let token_file = tmp.path().join("bedrock-bearer-token");
+        let _guard = TokenFileEnvGuard(std::env::var_os(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV));
+        // SAFETY: isolated test process; env guard restores previous state on drop.
+        unsafe {
+            std::env::set_var(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV, &token_file);
+        }
+
+        let db = crate::work::WorkDb::open(tmp.path().join("work.db")).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let task = crate::test_support::create_test_chore(&db, &product.id, "bedrock-hold");
+        let execution = crate::test_support::create_ready_chore_execution(&db, &task.id);
+        let err: anyhow::Error = boss_engine_driver::DriverCredentialsUnavailable::new(
+            boss_protocol::DRIVER_SLUG_BEDROCK,
+            "Bedrock bearer token is missing",
+        )
+        .into();
+        db.record_credential_launch_failure(&execution.id, &err).unwrap();
+
+        let failures = db.driver_credential_failures().unwrap();
+        let hold = failures
+            .get(boss_protocol::DRIVER_SLUG_BEDROCK)
+            .expect("bedrock credential hold must be recorded");
+        let generation = hold.generation.clone();
+
+        let quota = boss_engine_driver_quota::QuotaCache::new(Vec::new())
+            .with_credential_probes(production_credential_probes());
+        assert!(
+            !quota
+                .cached_snapshot()
+                .entries
+                .iter()
+                .any(|d| d.driver == boss_protocol::DRIVER_SLUG_BEDROCK),
+            "dedicated Bedrock credential probe must not appear in the quota list"
+        );
+
+        assert!(
+            !quota.probe_credentials(boss_protocol::DRIVER_SLUG_BEDROCK).await,
+            "missing token file must not clear the hold"
+        );
+        std::fs::write(&token_file, "   \n\t  ").unwrap();
+        assert!(
+            !quota.probe_credentials(boss_protocol::DRIVER_SLUG_BEDROCK).await,
+            "whitespace-only token file must not clear the hold"
+        );
+
+        std::fs::write(&token_file, "  test-bedrock-token\n").unwrap();
+        assert!(
+            quota.probe_credentials(boss_protocol::DRIVER_SLUG_BEDROCK).await,
+            "populated token file must pass the Bedrock credential probe"
+        );
+        assert!(
+            db.clear_driver_credential_failure(boss_protocol::DRIVER_SLUG_BEDROCK, &generation)
+                .unwrap(),
+            "matching hold generation must clear"
+        );
+        assert!(
+            !db.driver_credential_failures()
+                .unwrap()
+                .contains_key(boss_protocol::DRIVER_SLUG_BEDROCK),
+            "bedrock hold must be absent after recovery"
         );
     }
 }

@@ -289,14 +289,25 @@ variant of the Codex driver, not a forked launcher: pin work with
 `--driver bedrock`. It is not a traffic-split share, so allocated
 dispatch never selects it.
 
-The engine reads `BOSS_BEDROCK_BEARER_TOKEN` at startup, removes it from
-its own environment so tmux worker panes cannot inherit it, and writes
-the value to a `0600` file inside the per-run `CODEX_HOME` (outside the
-workspace). The pane exports `AWS_BEARER_TOKEN_BEDROCK` by catting that
-file. A missing token fails closed (`DriverCredentialsUnavailable`);
-the engine never launches Bedrock without it. Agent tool shells exclude
+On every Bedrock launch, the engine reads the bearer token fresh from
+the app's `APIKeyStore` file backend
+(`~/Library/Application Support/Boss/bedrock-bearer-token`, overridable
+via `BOSS_BEDROCK_TOKEN_FILE` for isolated engines and tests), trims
+surrounding whitespace and newlines, and writes the value to a `0600`
+file inside the per-run `CODEX_HOME` (outside the workspace). Because
+the file is read on each launch rather than cached at startup, saving,
+rotating, or clearing the token in Settings takes effect on the next
+launch without restarting the engine. (If a future Keychain-backed store
+is enabled for signed builds, the engine will need a shared Keychain
+access group with the app to read it directly.)
+
+The pane exports `AWS_BEARER_TOKEN_BEDROCK` by catting that per-run
+file. A missing or whitespace-only token fails closed
+(`DriverCredentialsUnavailable`); the engine never launches Bedrock
+without it. A dedicated credential-recovery probe checks the same
+secret-store file so a recorded Bedrock credential hold clears
+automatically once a valid token is stored. Agent tool shells exclude
 `AWS_BEARER_TOKEN_BEDROCK` via Codex `[shell_environment_policy]`.
-`boss engine health --json` reports `bedrock_token_present`.
 
 There is no Bedrock quota probe; AWS throttling is classified through
 the shared Codex provider-limit parser. Settings storage for the token

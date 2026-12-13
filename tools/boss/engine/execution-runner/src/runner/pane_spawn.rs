@@ -105,7 +105,7 @@ mod sol_spawn {
         #[test]
         fn dispatch_applies_sol_only_to_eligible_codex_and_preserves_zero_percent() {
             for percentage in [0, 100] {
-                for driver in ["codex", "claude", "grok"] {
+                for driver in ["codex", "bedrock", "claude", "grok"] {
                     let (_dir, db) = open_db();
                     db.set_codex_sol_percentage(percentage).unwrap();
                     let mut task = create_test_chore(&db, create_product(&db), "dispatch");
@@ -149,7 +149,7 @@ mod sol_spawn {
             task.effort_level = Some(EffortLevel::Small);
             task.reasoning = Some(ReasoningMode::Standard);
             let execution = create_ready_chore_execution(&db, &task.id);
-            for driver in ["claude", "grok"] {
+            for driver in ["bedrock", "claude", "grok"] {
                 let mut config = resolve_spawn_config(
                     &SpawnResolutionInput::builder()
                         .task_driver(driver)
@@ -193,10 +193,9 @@ pub(crate) fn assemble_worker_command(
     let env_prefix: String = plan.env.iter().map(render_env_directive).collect();
     let environment = boss_engine_worker_bin::environment::shell_environment_clause(worker_bin_dir);
     format!(
-        "{priority}{}{}unset {}; {env_prefix}{environment}{}",
+        "{priority}{}{}{env_prefix}{environment}{}",
         path_prepend_clause("BOSS_BIN_DIR"),
         path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
-        crate::driver::BOSS_BEDROCK_BEARER_TOKEN_ENV,
         plan.command,
     )
 }
@@ -241,33 +240,6 @@ mod render_env_directive_tests {
                 "/tmp/boss-codex-homes/run/bedrock-token".into()
             )),
             "export AWS_BEARER_TOKEN_BEDROCK=\"$(cat '/tmp/boss-codex-homes/run/bedrock-token')\"; "
-        );
-    }
-}
-
-#[cfg(test)]
-mod assemble_worker_command_tests {
-    use super::assemble_worker_command;
-    use crate::driver::{EnvDirective, SpawnPlan};
-    use std::path::Path;
-
-    #[test]
-    fn unsets_bedrock_engine_token_for_every_driver() {
-        let command = assemble_worker_command(
-            "",
-            Path::new("/opt/worker-bin"),
-            &SpawnPlan {
-                env: vec![EnvDirective::Set("CODEX_HOME".into(), "/tmp/home".into())],
-                command: "codex\n".into(),
-            },
-        );
-        assert!(
-            command.contains("unset BOSS_BEDROCK_BEARER_TOKEN; "),
-            "every worker pane must drop the engine-only Bedrock token: {command}"
-        );
-        assert!(
-            !command.contains("export BOSS_BEDROCK_BEARER_TOKEN="),
-            "the engine token must never be exported into the pane: {command}"
         );
     }
 }

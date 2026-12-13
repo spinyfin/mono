@@ -2944,8 +2944,7 @@ pub use boss_protocol::DriverRuntimeState;
 pub use bounded_command::abandon_in_flight_commands;
 pub use claude::ClaudeDriver;
 pub use codex::{
-    BOSS_BEDROCK_BEARER_TOKEN_ENV, CodexDriver, CodexProvider, bedrock_token_present,
-    capture_bedrock_bearer_token_from_env,
+    BOSS_BEDROCK_TOKEN_FILE_ENV, CodexDriver, CodexProvider, probe_bedrock_credentials, read_bedrock_bearer_token,
 };
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;

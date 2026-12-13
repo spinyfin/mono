@@ -15,6 +15,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -374,8 +375,10 @@ static CODEX_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
 
 /// Amazon Bedrock (Ergo) via the same Codex CLI harness.
 pub const ERGO_MODEL: &str = "global.amazon.ergo-1.0";
-/// Engine env var holding the Bedrock bearer token at process start.
-pub const BOSS_BEDROCK_BEARER_TOKEN_ENV: &str = "BOSS_BEDROCK_BEARER_TOKEN";
+/// Env var overriding the Bedrock bearer-token file path (isolated engines and
+/// tests). Mirrors `APIKeyStore.bedrockFileOverrideEnvVar` in the macOS app.
+pub const BOSS_BEDROCK_TOKEN_FILE_ENV: &str = "BOSS_BEDROCK_TOKEN_FILE";
+const BEDROCK_SECRET_STORE_FILENAME: &str = "bedrock-bearer-token";
 /// Codex `env_key` / pane export for the Bedrock OpenAI-compatible API.
 pub const AWS_BEARER_TOKEN_BEDROCK_ENV: &str = "AWS_BEARER_TOKEN_BEDROCK";
 pub const BEDROCK_AWS_REGION: &str = "us-east-2";
@@ -430,53 +433,71 @@ pub enum CodexProvider {
     Bedrock,
 }
 
-static CAPTURED_BEDROCK_BEARER_TOKEN: Mutex<Option<String>> = Mutex::new(None);
-
-/// Take `BOSS_BEDROCK_BEARER_TOKEN` out of this process so tmux worker panes
-/// cannot inherit it. Call once at engine startup, before worker threads
-/// exist. A non-empty value overwrites any previously captured token; the
-/// variable is always removed.
-pub fn capture_bedrock_bearer_token_from_env() {
-    if let Ok(token) = std::env::var(BOSS_BEDROCK_BEARER_TOKEN_ENV)
-        && !token.is_empty()
+/// Resolve the path to the Bedrock bearer-token file written by the app's
+/// `APIKeyStore` file backend (`~/Library/Application Support/Boss/bedrock-bearer-token`),
+/// or the explicit override in `BOSS_BEDROCK_TOKEN_FILE` when non-empty.
+///
+/// Both dev and release macOS builds currently use the 0600 file backend
+/// (see `APIKeyStore.swift`). If a future Keychain-backed store is enabled for
+/// signed builds, the engine will need a shared Keychain access group with the
+/// app to read it directly.
+pub fn bedrock_token_store_path() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var(BOSS_BEDROCK_TOKEN_FILE_ENV)
+        && !override_path.is_empty()
     {
-        *CAPTURED_BEDROCK_BEARER_TOKEN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
+        return Some(PathBuf::from(override_path));
     }
-    // SAFETY: engine startup before worker threads; tests serialize on the
-    // process environment.
-    unsafe {
-        std::env::remove_var(BOSS_BEDROCK_BEARER_TOKEN_ENV);
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Boss")
+            .join(BEDROCK_SECRET_STORE_FILENAME),
+    )
+}
+
+/// Read the Bedrock bearer token fresh from the app's secret-store file.
+/// Trims surrounding whitespace and newlines; treats missing, unreadable, or
+/// whitespace-only files as absent.
+pub fn read_bedrock_bearer_token() -> Option<String> {
+    let path = bedrock_token_store_path()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 
-/// Whether a Bedrock bearer token is available (live env or captured at start).
-pub fn bedrock_token_present() -> bool {
-    bedrock_bearer_token().is_some()
-}
-
-fn bedrock_bearer_token() -> Option<String> {
-    std::env::var(BOSS_BEDROCK_BEARER_TOKEN_ENV)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| CAPTURED_BEDROCK_BEARER_TOKEN.lock().ok().and_then(|slot| slot.clone()))
+/// Credential-recovery probe for `bedrock`: succeeds iff the secret-store file
+/// currently yields a non-empty bearer token.
+pub fn probe_bedrock_credentials() -> anyhow::Result<()> {
+    read_bedrock_bearer_token().map(|_| ()).ok_or_else(|| {
+        let path_desc = bedrock_token_store_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}"));
+        anyhow!("Bedrock bearer token is missing or empty at {path_desc}")
+    })
 }
 
 #[cfg(test)]
 pub(crate) static BEDROCK_TOKEN_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
-pub(crate) fn reset_captured_bedrock_token_for_tests() {
-    if let Ok(mut slot) = CAPTURED_BEDROCK_BEARER_TOKEN.lock() {
-        *slot = None;
-    }
-}
-
 fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<PathBuf> {
     let path = codex_home.join(BEDROCK_TOKEN_FILENAME);
+    // Remove any existing file or symlink first so a re-provision cannot follow
+    // a symlink or inherit looser permissions from a pre-existing file.
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("removing existing Bedrock token file {}", path.display()));
+        }
+    }
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -485,6 +506,12 @@ fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<Pa
     let mut file = opts
         .open(&path)
         .with_context(|| format!("creating Bedrock token file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting 0600 mode on Bedrock token file {}", path.display()))?;
+    }
     file.write_all(token.as_bytes())
         .with_context(|| format!("writing Bedrock token file {}", path.display()))?;
     Ok(path)
@@ -2315,14 +2342,19 @@ impl AgentDriver for CodexDriver {
         crate::runtime_location::outside_workspace(&codex_home, workspace)?;
         fs::create_dir_all(&codex_home)
             .with_context(|| format!("creating Boss-owned CODEX_HOME {}", codex_home.display()))?;
-        provision_durable_sessions(&codex_home, self.descriptor().name, run_id)?;
+        provision_durable_sessions(&codex_home, crate::HARNESS_CODEX, run_id)?;
 
         let runtime = match self.provider {
             CodexProvider::Bedrock => {
-                let token = bedrock_bearer_token().ok_or_else(|| {
+                let token = read_bedrock_bearer_token().ok_or_else(|| {
+                    let path_desc = bedrock_token_store_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            format!("~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}")
+                        });
                     crate::DriverCredentialsUnavailable::new(
                         boss_protocol::DRIVER_SLUG_BEDROCK,
-                        "BOSS_BEDROCK_BEARER_TOKEN is not set",
+                        format!("Bedrock bearer token is missing or empty at {path_desc}"),
                     )
                 })?;
                 write_bedrock_token_file(&codex_home, &token)?;
@@ -2531,7 +2563,7 @@ impl AgentDriver for CodexDriver {
         // `sessions` link, and `VerifiedRoot` can hold it to a stable
         // identity across the run.
         let directory = transcript_store_root()
-            .and_then(|root| durable_sessions_dir(&root, self.descriptor().name, &config.run_id))
+            .and_then(|root| durable_sessions_dir(&root, crate::HARNESS_CODEX, &config.run_id))
             .unwrap_or_else(|_| codex_homes_root().join("__invalid_run__").join("sessions"));
         ProgressIngress::AgentJsonlFile(AgentJsonlFileIngress {
             directory,
@@ -2700,7 +2732,7 @@ impl AgentDriver for CodexDriver {
     fn transcript_containment_root(&self, run_id: &str) -> anyhow::Result<Option<PathBuf>> {
         let (homes_root, codex_home) = codex_homes_root_and_home_for_run(run_id)?;
         let sessions_path = codex_home.join("sessions");
-        if let Some(root) = durable_transcript_containment_root(&sessions_path, self.descriptor().name, run_id)? {
+        if let Some(root) = durable_transcript_containment_root(&sessions_path, crate::HARNESS_CODEX, run_id)? {
             return Ok(Some(root));
         }
         let sessions = verified_sessions_root(&homes_root, &codex_home).ok_or_else(|| {

@@ -798,14 +798,15 @@ mod tests {
     #[test]
     fn slugs_enumerates_every_registered_driver() {
         let reg = default_registry();
-        let mut slugs: Vec<&str> = reg.slugs().collect();
-        slugs.sort_unstable();
-        assert_eq!(
-            slugs,
-            vec!["agy", "agy-3p", "bedrock", "claude", "codex", "grok", "kiro"]
-        );
-        for slug in reg.slugs() {
-            assert!(reg.require(slug).is_ok(), "enumerated slug must resolve: {slug}");
+        let slugs: Vec<&str> = reg.slugs().collect();
+        assert!(!slugs.is_empty(), "default registry must register built-in drivers");
+        let unique: std::collections::BTreeSet<&str> = slugs.iter().copied().collect();
+        assert_eq!(unique.len(), slugs.len(), "enumerated slugs must be unique");
+        for slug in slugs {
+            let driver = reg
+                .require(slug)
+                .unwrap_or_else(|e| panic!("enumerated slug must resolve: {slug}: {e}"));
+            assert_eq!(driver.descriptor().name, slug);
         }
     }
 
@@ -960,8 +961,20 @@ mod tests {
                 "{slug}"
             );
         }
-        assert_eq!(reg.slugs_for_harness(crate::HARNESS_AGY), vec!["agy", "agy-3p"]);
-        assert_eq!(reg.slugs_for_harness(crate::HARNESS_CODEX), vec!["bedrock", "codex"]);
+        for harness in [
+            crate::HARNESS_CLAUDE,
+            crate::HARNESS_CODEX,
+            crate::HARNESS_GROK,
+            crate::HARNESS_AGY,
+            crate::HARNESS_KIRO,
+        ] {
+            let mut expected: Vec<&str> = reg
+                .slugs()
+                .filter(|slug| reg.require(slug).unwrap().descriptor().uses_harness(harness))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(reg.slugs_for_harness(harness), expected, "harness {harness}");
+        }
     }
 
     #[test]

@@ -365,7 +365,6 @@ fn engine_health_result_event_round_trips_healthy() {
             engine_version: "1.0.4-dev-abc123".into(),
             engine_git_sha: "abc123".into(),
             anthropic_api_key_present: true,
-            bedrock_token_present: false,
             dispatch_paused: false,
             automation_paused: false,
             review_guide_reenqueue: None,
@@ -410,7 +409,6 @@ fn engine_health_result_event_round_trips_with_issue() {
             engine_version: "1.0.4-dev-abc123".into(),
             engine_git_sha: "abc123".into(),
             anthropic_api_key_present: false,
-            bedrock_token_present: false,
             dispatch_paused: false,
             automation_paused: false,
             review_guide_reenqueue: None,
@@ -452,7 +450,6 @@ fn engine_health_result_event_round_trips_spawn_failure_streaks() {
     let original = FrontendEvent::EngineHealthResult {
         report: EngineHealthReport {
             anthropic_api_key_present: true,
-            bedrock_token_present: false,
             dispatch_paused: false,
             automation_paused: false,
             issues: Vec::new(),
@@ -505,7 +502,6 @@ fn engine_health_report_post_bind_startup_round_trips() {
         engine_version: "1.0.4-dev-abc123".into(),
         engine_git_sha: "abc123".into(),
         anthropic_api_key_present: true,
-        bedrock_token_present: false,
         dispatch_paused: false,
         automation_paused: false,
         review_guide_reenqueue: None,
