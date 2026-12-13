@@ -16,10 +16,10 @@ use super::*;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AUTOSTART_OFF, DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_AWAITING_MERGE,
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FAILURE_BACKOFF,
-    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_NOT_BEFORE,
-    DISPATCH_WAIT_REASON_PROJECT_ORDER, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, DISPATCH_WAIT_REASON_UNCLASSIFIED,
-    DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait, dispatch_wait_phrase,
-    failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
+    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_INTERACTIVE_CAP,
+    DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_PROJECT_ORDER, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+    DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait,
+    dispatch_wait_phrase, failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
 };
 use boss_protocol::{DispatchFailureAttempt, DispatchWaitBlocker, WaitBlockerRef};
 
@@ -359,11 +359,15 @@ fn recorded(reason: &str) -> DispatchWait {
 }
 
 /// A pending row with no hold on it. `ready` means the scheduler's next pass
-/// claims it or records what stops it. Nothing walks a `queued` row, so one
-/// without a hold has no reason at all.
+/// claims it or records what stops it. A `queued` row is waiting for an
+/// interactive worker slot — the mint-time budget left it off the ready
+/// walk — so name the capacity wait even if the reconciler has not yet
+/// stamped a sentence.
 fn unheld(execution: &WorkExecution) -> DispatchWait {
     if execution.status == ExecutionStatus::Ready {
         DispatchWait::named(DISPATCH_WAIT_REASON_AWAITING_DISPATCH)
+    } else if execution.status == ExecutionStatus::Queued {
+        DispatchWait::named(DISPATCH_WAIT_REASON_INTERACTIVE_CAP)
     } else {
         DispatchWait::named(DISPATCH_WAIT_REASON_UNCLASSIFIED)
     }
@@ -503,7 +507,7 @@ fn collect_dispatch_failures(conn: &Connection, execution: &WorkExecution) -> Re
 /// in `(ordinal, created_at, id)` order, where only the first one that still
 /// accepts an execution is `ready`. A task that is already `active`, or that
 /// does not accept an execution itself, is not held by the chain.
-fn project_order_head(conn: &Connection, task: &Task) -> Result<Option<String>> {
+pub(crate) fn project_order_head(conn: &Connection, task: &Task) -> Result<Option<String>> {
     if !matches!(task.kind, TaskKind::ProjectTask | TaskKind::Design)
         || task.status == TaskStatus::Active
         || !task_accepts_execution(task)

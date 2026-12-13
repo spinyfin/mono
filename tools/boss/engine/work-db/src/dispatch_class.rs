@@ -87,6 +87,102 @@ impl DispatchClass {
     }
 }
 
+/// SQL CASE ranking a task into [`DispatchClass`] ordinals. Shared by
+/// [`dispatch_class_order_sql`] (which also pins progression executions to
+/// OtherWork) and [`dispatch_task_queue_order_sql`].
+pub(crate) fn dispatch_task_class_order_sql(task_alias: &str) -> String {
+    debug_assert!(
+        task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {task_alias:?}"
+    );
+    format!(
+        "CASE \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{merge_conflict}*' THEN 1 \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{ci_fix}*' THEN 2 \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{pr_review}*' THEN 3 \
+           WHEN {t}.kind = 'revision' THEN 4 \
+           ELSE 5 \
+         END",
+        t = task_alias,
+        merge_conflict = CREATED_VIA_MERGE_CONFLICT_PREFIX,
+        ci_fix = CREATED_VIA_CI_FIX_PREFIX,
+        pr_review = CREATED_VIA_PR_REVIEW_PREFIX,
+    )
+}
+
+/// SQL mirror of [`DispatchClass::classify`] for a `work_executions we`
+/// joined to its `tasks t` row. Used by [`WorkDb::list_ready_executions`]
+/// and by displacement so the drain and admission share one class order.
+pub(crate) fn dispatch_class_order_sql(we_alias: &str, task_alias: &str) -> String {
+    debug_assert!(
+        we_alias.chars().all(|c| c.is_ascii_alphabetic()) && task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL aliases must be plain identifiers, got {we_alias:?} / {task_alias:?}"
+    );
+    format!(
+        "CASE WHEN {we}.kind = 'progression' THEN 5 ELSE {class} END",
+        we = we_alias,
+        class = dispatch_task_class_order_sql(task_alias),
+    )
+}
+
+/// Full ready-queue ordering: critical work first, then dispatch class,
+/// execution priority, FIFO. Used by `list_ready_executions` to drain the
+/// ready queue. `{we}.priority` is INTEGER, so `DESC` is numeric. Admission
+/// of unminted overflow uses [`dispatch_task_queue_order_sql`], which
+/// matches this class order and maps the task's TEXT priority onto a
+/// numeric rank so high work is admitted before medium and low.
+pub(crate) fn dispatch_queue_order_sql(we_alias: &str, task_alias: &str) -> String {
+    format!(
+        "CASE WHEN {t}.priority = '{critical}' AND {we}.kind <> 'progression' THEN 0 ELSE 1 END ASC, \
+         CASE WHEN {t}.priority = '{critical}' AND {we}.kind <> 'progression' THEN {we}.created_at END ASC, \
+         {class} ASC, {we}.priority DESC, {we}.created_at ASC, {we}.id ASC",
+        we = we_alias,
+        t = task_alias,
+        critical = super::critical_priority::PRIORITY_CRITICAL,
+        class = dispatch_class_order_sql(we_alias, task_alias),
+    )
+}
+
+/// Numeric rank of `tasks.priority` so TEXT values sort high > medium > low
+/// rather than lexicographically (`medium` > `low` > `high`).
+pub(crate) fn dispatch_task_priority_rank_sql(task_alias: &str) -> String {
+    debug_assert!(
+        task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {task_alias:?}"
+    );
+    format!(
+        "CASE {t}.priority \
+           WHEN '{critical}' THEN 4 \
+           WHEN 'high' THEN 3 \
+           WHEN 'medium' THEN 2 \
+           WHEN 'low' THEN 1 \
+           ELSE 0 \
+         END",
+        t = task_alias,
+        critical = super::critical_priority::PRIORITY_CRITICAL,
+    )
+}
+
+/// Task-row ordering matching [`dispatch_queue_order_sql`]'s class order
+/// when the candidate may not have an execution yet. Admission uses this so
+/// unminted overflow items compete with queued rows in the same class
+/// order the drain uses, with TEXT priority mapped to a numeric rank.
+pub(crate) fn dispatch_task_queue_order_sql(task_alias: &str) -> String {
+    debug_assert!(
+        task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {task_alias:?}"
+    );
+    format!(
+        "CASE WHEN {t}.priority = '{critical}' THEN 0 ELSE 1 END ASC, \
+         CASE WHEN {t}.priority = '{critical}' THEN {t}.created_at END ASC, \
+         {class} ASC, {rank} DESC, {t}.created_at ASC, {t}.id ASC",
+        t = task_alias,
+        critical = super::critical_priority::PRIORITY_CRITICAL,
+        class = dispatch_task_class_order_sql(task_alias),
+        rank = dispatch_task_priority_rank_sql(task_alias),
+    )
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Look up the [`DispatchClass`] for `work_item_id`, for dispatch-trace

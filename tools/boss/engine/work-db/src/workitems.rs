@@ -2382,6 +2382,12 @@ impl WorkDb {
     /// promote it. It also recovers revisions converted in place to followups
     /// whose old execution is terminal; ordinary admission guards still apply.
     pub fn promote_todo_autostart_stuck_executions(&self) -> Result<Vec<String>> {
+        crate::dispatch_admission::with_main_pool_occupancy_memo(|| {
+            self.promote_todo_autostart_stuck_executions_inner()
+        })
+    }
+
+    fn promote_todo_autostart_stuck_executions_inner(&self) -> Result<Vec<String>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let candidates: Vec<String> = {

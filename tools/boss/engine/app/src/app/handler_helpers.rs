@@ -94,7 +94,7 @@ fn is_retired_fabricated_pause_reason(reason: &str) -> bool {
 /// [`boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS`]. Persisted on
 /// every `SetDispatchConcurrency` call so the cap survives an engine restart
 /// — see `handle_set_dispatch_concurrency` in `app/engine_meta.rs`.
-pub(super) const METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT: &str = "dispatch_concurrency_limit";
+pub(super) use boss_work_db::METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT;
 
 /// Metadata key for the global automation-pause flag — independent of
 /// [`METADATA_KEY_DISPATCH_PAUSED`]. `"1"` = paused, `"0"` or absent =
@@ -722,11 +722,7 @@ fn load_persisted_pause_reason(work_db: &WorkDb, key: &str, paused: bool) -> Opt
 /// had the cap changed behaves identically with or without this call.
 pub(super) fn load_dispatch_concurrency_limit(work_db: &WorkDb) -> usize {
     work_db
-        .get_metadata(METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&limit| limit > 0)
+        .dispatch_concurrency_limit()
         .unwrap_or(boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS)
 }
 

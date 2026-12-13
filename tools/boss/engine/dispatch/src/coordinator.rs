@@ -192,7 +192,7 @@ pub use boss_execution_contracts::{
 /// override it. Any live value is clamped to `[1, MAX_WORKER_POOL_SIZE]` —
 /// enforced in `drain_ready_queue`, deliberately NOT in `claim_worker_force`,
 /// where an explicit `bossctl agents launch` may exceed the cap.
-pub const MAX_CONCURRENT_INTERACTIVE_WORKERS: usize = 8;
+pub const MAX_CONCURRENT_INTERACTIVE_WORKERS: usize = crate::work::DEFAULT_DISPATCH_CONCURRENCY_LIMIT;
 
 /// Ceiling on concurrent `cube workspace lease` calls against one repo
 /// origin. Cube takes a per-repo `RepoLock` for the registry-mutation

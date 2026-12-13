@@ -7,7 +7,460 @@
 //! without the live worker pool. See
 //! `docs/designs/operator-forced-dispatch-while-dispatch-is-paused.md`.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+
+use super::query_ensure::id_array;
 use super::*;
+
+/// Occupancy memo for one reconcile/admission pass. Off outside
+/// [`with_main_pool_occupancy_memo`]: each count hits the database. On
+/// inside that scope: the first count is stored and later calls reuse it,
+/// bumped when this pass mints or demotes a main-pool row.
+#[derive(Clone, Copy)]
+enum OccupancyMemo {
+    Off,
+    On(Option<usize>),
+}
+
+thread_local! {
+    static OCCUPANCY_MEMO: Cell<OccupancyMemo> = const { Cell::new(OccupancyMemo::Off) };
+}
+
+/// Run `body` with occupancy counted once for the pass. A sweep that
+/// reconciles many overflow items must not re-read occupying rows for each.
+pub(crate) fn with_main_pool_occupancy_memo<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            OCCUPANCY_MEMO.set(OccupancyMemo::Off);
+        }
+    }
+    OCCUPANCY_MEMO.set(OccupancyMemo::On(None));
+    let _clear = ClearOnDrop;
+    body()
+}
+
+pub(crate) fn note_main_pool_occupancy_delta(delta: isize) {
+    OCCUPANCY_MEMO.with(|slot| {
+        if let OccupancyMemo::On(Some(count)) = slot.get() {
+            let next = count.saturating_add_signed(delta);
+            slot.set(OccupancyMemo::On(Some(next)));
+        }
+    });
+}
+
+fn occupancy_memo_snapshot() -> OccupancyMemo {
+    OCCUPANCY_MEMO.get()
+}
+
+fn restore_occupancy_memo(snapshot: OccupancyMemo) {
+    OCCUPANCY_MEMO.set(snapshot);
+}
+
+/// Default interactive-pool concurrency cap. Shared with
+/// `boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS` so
+/// automatic execution minting and the dispatcher agree on the bound: a
+/// reconcile pass may only put this many main-pool executions into `ready`;
+/// overflow items are left without an execution until the dispatcher's
+/// admission pass mints the next one. The live cap is settable via
+/// `bossctl dispatch concurrency --set N` and persisted in `metadata`.
+pub const DEFAULT_DISPATCH_CONCURRENCY_LIMIT: usize = 8;
+
+/// Metadata key for the interactive-pool concurrency cap. The app writes it
+/// on `SetDispatchConcurrency`; `admit_queued_executions` reads it on the
+/// automatic paths that do not have the coordinator's live value.
+pub const METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT: &str = "dispatch_concurrency_limit";
+
+/// Read the persisted interactive-pool concurrency cap. Missing, zero, or
+/// unparseable values fall back to [`DEFAULT_DISPATCH_CONCURRENCY_LIMIT`],
+/// matching the coordinator's own seed value.
+pub(crate) fn dispatch_concurrency_limit(conn: &Connection) -> Result<usize> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            params![METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&limit| limit > 0)
+        .unwrap_or(DEFAULT_DISPATCH_CONCURRENCY_LIMIT))
+}
+
+/// Whether an automatic reconcile may move `work_item_id`'s execution to
+/// `ready` now, or must skip minting (or leave an existing row `queued`)
+/// for normal dispatch admission.
+///
+/// This is the mint-side half of the interactive concurrency cap. It applies
+/// only to main-pool executions; review, automation, and progression runs
+/// have their own pools and admission paths. An execution that is already
+/// admitted (`ready`, `claimed`, `running`, `waiting_human`) is never
+/// demoted by the budget, and critical work keeps its cap exemption.
+pub(crate) fn automatic_ready_admission_available(
+    conn: &Connection,
+    work_item_id: &str,
+    kind: &ExecutionKind,
+    limit: Option<usize>,
+) -> Result<bool> {
+    if matches!(
+        kind,
+        ExecutionKind::PrReview
+            | ExecutionKind::PrReviewGuide
+            | ExecutionKind::Progression
+            | ExecutionKind::AutomationTriage
+    ) {
+        return Ok(true);
+    }
+    let task_row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT source_automation_id, priority FROM tasks WHERE id = ?1",
+            params![work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((source_automation_id, priority)) = task_row else {
+        // Non-task work (e.g. an answer agent bound to a comment) has no
+        // interactive-pool budget decision to make here.
+        return Ok(true);
+    };
+    if source_automation_id.is_some() {
+        return Ok(true);
+    }
+    if priority == super::critical_priority::PRIORITY_CRITICAL {
+        return Ok(true);
+    }
+    if let Some(existing) = query_latest_execution_for_work_item(conn, work_item_id)?
+        && existing.kind == *kind
+        && matches!(
+            existing.status,
+            ExecutionStatus::Ready
+                | ExecutionStatus::Claimed
+                | ExecutionStatus::Running
+                | ExecutionStatus::WaitingHuman
+        )
+    {
+        return Ok(true);
+    }
+    let limit = match limit {
+        Some(limit) => limit,
+        None => dispatch_concurrency_limit(conn)?,
+    };
+    Ok(admitted_main_pool_count(conn)? < limit)
+}
+
+/// Whether the interactive mint budget still has a free slot. One pair of
+/// statements (the occupying-row count and the persisted cap), so a set-based
+/// wait classifier can name overflow cards without a per-item query.
+pub(crate) fn interactive_admission_slots_available(conn: &Connection) -> Result<bool> {
+    Ok(admitted_main_pool_count(conn)? < dispatch_concurrency_limit(conn)?)
+}
+
+/// Count the main-pool executions that currently occupy a worker slot or
+/// can take one on the next drain: claimed/running/waiting_human rows, and
+/// `ready` rows the drain would actually pick (in focus, not in backoff).
+/// Out-of-focus and backed-off ready rows stay ready for when they become
+/// eligible; they must not fill the mint budget and starve work that can
+/// start now. Review, automation, and progression executions are excluded
+/// because they have their own pools; non-task work is included (answer
+/// agents run on the main pool too).
+fn admitted_main_pool_count(conn: &Connection) -> Result<usize> {
+    if let OccupancyMemo::On(Some(count)) = OCCUPANCY_MEMO.get() {
+        return Ok(count);
+    }
+    let count = admitted_main_pool_count_from_db(conn)?;
+    OCCUPANCY_MEMO.with(|slot| {
+        if let OccupancyMemo::On(None) = slot.get() {
+            slot.set(OccupancyMemo::On(Some(count)));
+        }
+    });
+    Ok(count)
+}
+
+/// Seek occupying live statuses through `work_executions_ready_idx` and
+/// keep the join off `tasks`. A join here Bloom-filters (or walks) every
+/// task row, including overflow descriptions, on every scheduler beat.
+fn admitted_main_pool_count_from_db(conn: &Connection) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT we.work_item_id, we.status, we.dispatch_not_before \
+         FROM work_executions we INDEXED BY work_executions_ready_idx \
+         WHERE we.status IN ('ready', 'claimed', 'running', 'waiting_human') \
+           AND we.kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'automation_triage') \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM tasks t \
+               WHERE t.id = we.work_item_id AND t.source_automation_id IS NOT NULL \
+           )",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let focus = super::dispatch_focus::load_dispatch_focus_on(conn)?;
+    let mut count = 0usize;
+    for (work_item_id, status, not_before) in rows {
+        match status.as_str() {
+            "claimed" | "running" | "waiting_human" => count = count.saturating_add(1),
+            "ready" => {
+                if not_before
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<i64>().ok())
+                    .is_some_and(|epoch| epoch > now)
+                {
+                    continue;
+                }
+                if focus.is_active()
+                    && !super::dispatch_focus::work_item_in_dispatch_focus_on(conn, &work_item_id, &focus)?
+                {
+                    continue;
+                }
+                count = count.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(count)
+}
+
+/// Stamp the interactive-cap wait on a row that is sitting `queued` because
+/// the mint budget is full. Uses the same sentence the drain records so the
+/// board treats it as a capacity wait.
+pub(crate) fn stamp_interactive_cap_wait(conn: &Connection, execution_id: &str) -> Result<()> {
+    let count = admitted_main_pool_count(conn)?;
+    let reason = boss_engine_storage_values::dispatch_wait::interactive_cap_wait_reason(count, 0);
+    let now = now_string();
+    conn.execute(
+        "UPDATE work_executions
+         SET dispatch_wait_since = CASE
+                 WHEN dispatch_wait_reason IS ?2 THEN dispatch_wait_since
+                 ELSE ?3
+             END,
+             dispatch_wait_reason = ?2,
+             dispatch_wait_blocker_id = NULL
+         WHERE id = ?1",
+        params![execution_id, reason, now],
+    )?;
+    Ok(())
+}
+
+/// Clear a recorded dispatch wait. Admission calls this when a queued row
+/// becomes `ready` so a stale capacity sentence does not linger.
+pub(crate) fn clear_dispatch_wait_on(conn: &Connection, execution_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE work_executions
+         SET dispatch_wait_reason = NULL,
+             dispatch_wait_since = NULL,
+             dispatch_wait_blocker_id = NULL
+         WHERE id = ?1",
+        params![execution_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn apply_admission_wait(conn: &Connection, execution: WorkExecution) -> Result<WorkExecution> {
+    match execution.status {
+        ExecutionStatus::Queued => {
+            stamp_interactive_cap_wait(conn, &execution.id)?;
+            query_execution(conn, &execution.id).require("execution", &execution.id)
+        }
+        ExecutionStatus::Ready => {
+            clear_dispatch_wait_on(conn, &execution.id)?;
+            query_execution(conn, &execution.id).require("execution", &execution.id)
+        }
+        _ => Ok(execution),
+    }
+}
+
+const MAIN_POOL_IMPLEMENTATION_KINDS_SQL: &str = "'chore_implementation', 'investigation_implementation', \
+     'project_design', 'task_implementation', 'revision_implementation'";
+
+const ADMISSION_TASK_KINDS_SQL: &str = "'chore', 'task', 'followup', 'investigation', 'design_postmortem', \
+     'revision', 'project_task', 'design'";
+
+/// SQL `WHERE` for tasks that automatic admission may mint or promote: not
+/// deleted, deferred, human-driven, parked, or automation-sourced, and in an
+/// open status the reconciler would consider. Autostart is *not* required
+/// here — a gate-clear can queue a blocked item that still has autostart off.
+fn admission_task_eligibility_sql(task_alias: &str) -> String {
+    debug_assert!(
+        task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {task_alias:?}"
+    );
+    format!(
+        "{t}.deleted_at IS NULL \
+           AND {t}.deferred = 0 \
+           AND {t}.human_driven = 0 \
+           AND {t}.parked_at IS NULL \
+           AND {t}.status IN ('todo', 'blocked', 'active') \
+           AND {t}.source_automation_id IS NULL \
+           AND {t}.kind IN ({kinds}) \
+           AND ({t}.kind NOT IN ('project_task', 'design') OR {t}.project_id IS NOT NULL)",
+        t = task_alias,
+        kinds = ADMISSION_TASK_KINDS_SQL,
+    )
+}
+
+fn latest_main_pool_execution_sql(task_alias: &str) -> String {
+    format!(
+        "(SELECT latest.id FROM work_executions latest
+          WHERE latest.work_item_id = {t}.id
+            AND latest.kind IN ({kinds})
+          ORDER BY latest.created_at DESC, latest.id DESC
+          LIMIT 1)",
+        t = task_alias,
+        kinds = MAIN_POOL_IMPLEMENTATION_KINDS_SQL,
+    )
+}
+
+/// Non-terminal execution statuses, including progression and review rows.
+/// Unminted overflow must not be filled in beside a live run of another kind:
+/// a stuck item already has a `progression` execution, and minting a main-pool
+/// row on every drain would start implementation work the progression run is
+/// there to avoid. A failed or orphaned progression run is the same: the
+/// item is still in the progression system's hands, not overflow.
+const LIVE_EXECUTION_STATUSES_SQL: &str = "'queued', 'ready', 'waiting_dependency', 'claimed', \
+     'running', 'waiting_human', 'waiting_review', 'waiting_merge'";
+
+/// Work the admission pass should consider: queued rows, eligible tasks
+/// that have never been minted a main-pool execution (overflow the
+/// reconciler refused to mint), and eligible tasks whose latest main-pool
+/// row is a mintable terminal the reconciler treats as absent (a park
+/// cancel, a never-started abandon, or an answered `repo_unresolved`
+/// continuation). Queued rows are included even when autostart is off so a
+/// gate-clear that left a row queued is not stranded. Unminted and
+/// mintable-terminal tasks still require autostart or `active`, matching
+/// ordinary reconcile, and must not already have a live execution of any
+/// kind.
+///
+/// Failed, orphaned, or otherwise terminal main-pool rows outside those
+/// mintable shapes are left to the orphan sweep, which applies
+/// recovery-attention, review-recovery, and churn holds. This pass must
+/// not remint those on every drain.
+fn pending_admission_candidate_sql() -> String {
+    let eligibility = admission_task_eligibility_sql("t");
+    let latest = latest_main_pool_execution_sql("t");
+    let order = crate::dispatch_class::dispatch_task_queue_order_sql("t");
+    let mintable_terminal = crate::dispatch_helpers::mintable_overflow_terminal_sql("we", "t");
+    format!(
+        "SELECT t.id \
+         FROM tasks t \
+         LEFT JOIN work_executions we ON we.id = {latest} \
+         WHERE {eligibility} \
+           AND ( \
+                 (we.status = 'queued' AND we.kind IN ({kinds})) \
+                 OR ( \
+                      (we.id IS NULL OR ({mintable_terminal})) \
+                      AND (t.autostart = 1 OR t.status = 'active') \
+                      AND NOT EXISTS ( \
+                          SELECT 1 FROM work_executions live \
+                          WHERE live.work_item_id = t.id \
+                            AND ( \
+                                 live.status IN ({live}) \
+                                 OR (live.kind = 'progression' \
+                                     AND live.status IN ('failed', 'orphaned')) \
+                            ) \
+                      ) \
+                    ) \
+               ) \
+         ORDER BY {order}",
+        latest = latest,
+        eligibility = eligibility,
+        kinds = MAIN_POOL_IMPLEMENTATION_KINDS_SQL,
+        live = LIVE_EXECUTION_STATUSES_SQL,
+        order = order,
+        mintable_terminal = mintable_terminal,
+    )
+}
+
+fn admission_pass_needed(conn: &Connection) -> Result<bool> {
+    let sql = format!("SELECT EXISTS ({})", pending_admission_candidate_sql());
+    let found: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
+    Ok(found != 0)
+}
+
+fn task_dispatch_class(conn: &Connection, work_item_id: &str) -> Result<DispatchClass> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, created_via FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((kind, created_via)) => DispatchClass::classify(Some(&kind), Some(&created_via)),
+        None => DispatchClass::OtherWork,
+    })
+}
+
+/// Demote one unstarted lower-class `ready` row so a later higher-class
+/// item can take its mint slot. Returns the displaced work-item id.
+fn displace_lower_class_ready(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<Option<String>> {
+    let candidate_class = task_dispatch_class(conn, candidate_id)?;
+    if candidate_class == DispatchClass::OtherWork {
+        return Ok(None);
+    }
+    let order = crate::dispatch_class::dispatch_class_order_sql("we", "t");
+    let sql = format!(
+        "SELECT we.id, we.work_item_id, {order} \
+         FROM work_executions we \
+         JOIN tasks t ON t.id = we.work_item_id \
+         WHERE we.status = 'ready' \
+           AND we.kind IN ({kinds}) \
+           AND t.source_automation_id IS NULL \
+           AND t.priority <> '{critical}' \
+           AND (we.dispatch_not_before IS NULL \
+                OR CAST(we.dispatch_not_before AS INTEGER) <= CAST(strftime('%s', 'now') AS INTEGER)) \
+           AND NOT EXISTS (SELECT 1 FROM work_runs r WHERE r.execution_id = we.id) \
+         ORDER BY {order} DESC, we.created_at DESC, we.id DESC",
+        order = order,
+        kinds = MAIN_POOL_IMPLEMENTATION_KINDS_SQL,
+        critical = crate::critical_priority::PRIORITY_CRITICAL,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let focus = super::dispatch_focus::load_dispatch_focus_on(conn)?;
+    let candidate_ordinal = candidate_class.as_ordinal();
+    for (execution_id, work_item_id, ordinal) in rows {
+        if ordinal <= candidate_ordinal {
+            continue;
+        }
+        if focus.is_active() && !super::dispatch_focus::work_item_in_dispatch_focus_on(conn, &work_item_id, &focus)? {
+            continue;
+        }
+        let Some(updated) = update_execution_status(conn, &execution_id, ExecutionStatus::Queued)? else {
+            continue;
+        };
+        note_main_pool_occupancy_delta(-1);
+        let updated = apply_admission_wait(conn, updated)?;
+        tracing::info!(
+            candidate_id,
+            displaced_work_item_id = %work_item_id,
+            displaced_execution_id = %updated.id,
+            "admit: demoting a lower-class unstarted ready row so higher-class work can take the slot",
+        );
+        super::board_notifications::stage_task_board_change(pending, conn, &work_item_id)?;
+        return Ok(Some(work_item_id));
+    }
+    Ok(None)
+}
 
 /// Everything [`WorkDb`] alone can answer about whether `work_item_id`
 /// would currently dispatch, independent of the dispatch pause and the
@@ -330,6 +783,148 @@ impl WorkDb {
     pub fn dispatch_admission_facts(&self, work_item_id: &str) -> Result<DispatchAdmissionFacts> {
         let conn = self.connect()?;
         dispatch_admission_facts_on(&conn, work_item_id)
+    }
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    /// Read the persisted interactive-pool concurrency cap (see
+    /// [`dispatch_concurrency_limit`]). The app uses this to seed the
+    /// coordinator at startup; automatic reconcile uses the same read.
+    pub fn dispatch_concurrency_limit(&self) -> Result<usize> {
+        let conn = self.connect()?;
+        dispatch_concurrency_limit(&conn)
+    }
+
+    /// Promote queued automatic executions — and mint executions for eligible
+    /// overflow tasks that have none — into the `ready` queue up to `limit`
+    /// admitted main-pool executions, in normal dispatch order, and return
+    /// how many rows became ready.
+    ///
+    /// Automatic reconcile does not insert a row when minting it would exceed
+    /// the interactive concurrency cap. This is the release half: the
+    /// coordinator calls it on every drain pass with its live cap, so a slot
+    /// freed by a completed run admits the next item, and a raised cap
+    /// admits the backlog immediately. A later higher-class item can displace
+    /// an unstarted lower-class `ready` row so dispatch order is preserved.
+    /// Each candidate goes back through the ordinary per-item reconcile,
+    /// which re-checks dependencies, parks, deferrals, and the cap.
+    pub fn admit_queued_executions(&self, limit: usize) -> Result<usize> {
+        {
+            let conn = self.connect()?;
+            if !admission_pass_needed(&conn)? {
+                return Ok(0);
+            }
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        with_main_pool_occupancy_memo(|| {
+            let candidates: Vec<String> = {
+                let sql = pending_admission_candidate_sql();
+                let mut stmt = tx.prepare(&sql)?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut pending = PendingEvents::new();
+            let mut result = ExecutionReconcileResult::default();
+            for work_item_id in candidates {
+                let Some(task) = query_task(&tx, &work_item_id)? else {
+                    continue;
+                };
+                // A queued row (including one left by gate-clear with autostart
+                // off) must still be admitted. Unminted overflow still honours
+                // the ordinary automatic-start gate.
+                let latest = query_latest_execution_for_work_item(&tx, &work_item_id)?;
+                let queued = latest
+                    .as_ref()
+                    .is_some_and(|execution| execution.status == ExecutionStatus::Queued);
+                if !queued && !task_accepts_execution(&task) {
+                    continue;
+                }
+                // Displacement must not stick when this candidate does not
+                // actually mint a ready row (no parent PR, parked, and so on).
+                // A savepoint rolls the demotion back so the victim keeps its
+                // slot instead of oscillating with an unused one. Candidate
+                // events stay off the outer pending set until the mint lands.
+                let occupancy_before = occupancy_memo_snapshot();
+                let created_len = result.created.len();
+                let updated_len = result.updated.len();
+                let mut candidate_pending = PendingEvents::new();
+                tx.execute_batch("SAVEPOINT admit_one")?;
+                // Dispatch order puts every critical row first, and critical work
+                // is exempt from the cap. Once the cap is full, try to displace a
+                // lower-class unstarted ready row; if none exists, stop.
+                let displaced = if task.priority != crate::critical_priority::PRIORITY_CRITICAL
+                    && admitted_main_pool_count(&tx)? >= limit
+                {
+                    if displace_lower_class_ready(&mut candidate_pending, &tx, &work_item_id)?.is_none() {
+                        tx.execute_batch("ROLLBACK TO SAVEPOINT admit_one; RELEASE SAVEPOINT admit_one")?;
+                        restore_occupancy_memo(occupancy_before);
+                        break;
+                    }
+                    true
+                } else {
+                    false
+                };
+                let kind = execution_kind_for_work_item(&tx, &work_item_id)?;
+                if kind == ExecutionKind::RevisionImplementation {
+                    crate::dispatch_helpers::reconcile_revision_execution_with_limit(
+                        &mut candidate_pending,
+                        &tx,
+                        &mut result,
+                        &task,
+                        Some(limit),
+                    )?;
+                } else {
+                    // Project ordinal order is not in the `blocks` graph: the
+                    // ordinary reconcile holds every project task but the first
+                    // incomplete one at `waiting_dependency`. Reproduce that
+                    // verdict here so admission can never jump the queue.
+                    let desired_status = if matches!(task.kind, TaskKind::ProjectTask | TaskKind::Design)
+                        && task.status != TaskStatus::Active
+                        && crate::queued_wait::project_order_head(&tx, &task)?.is_some()
+                    {
+                        ExecutionStatus::WaitingDependency
+                    } else {
+                        ExecutionStatus::Ready
+                    };
+                    crate::dispatch_helpers::reconcile_work_item_execution_with_limit(
+                        &tx,
+                        &mut result,
+                        &work_item_id,
+                        kind,
+                        desired_status,
+                        Some(limit),
+                    )?;
+                }
+                let minted_ready = result.created[created_len..]
+                    .iter()
+                    .chain(result.updated[updated_len..].iter())
+                    .any(|execution| {
+                        execution.work_item_id == work_item_id && execution.status == ExecutionStatus::Ready
+                    });
+                if displaced && !minted_ready {
+                    tx.execute_batch("ROLLBACK TO SAVEPOINT admit_one; RELEASE SAVEPOINT admit_one")?;
+                    restore_occupancy_memo(occupancy_before);
+                    result.created.truncate(created_len);
+                    result.updated.truncate(updated_len);
+                    continue;
+                }
+                tx.execute_batch("RELEASE SAVEPOINT admit_one")?;
+                pending.append(candidate_pending);
+            }
+            for execution in result.created.iter_mut().chain(result.updated.iter_mut()) {
+                *execution = apply_admission_wait(&tx, execution.clone())?;
+            }
+            let promoted = result
+                .created
+                .iter()
+                .chain(result.updated.iter())
+                .filter(|execution| execution.status == ExecutionStatus::Ready)
+                .count();
+            commit_and_publish(tx, pending, self.event_bus())?;
+            Ok(promoted)
+        })
     }
 }
 
@@ -923,6 +1518,624 @@ mod owner_park_admission_tests {
         assert!(
             reason.contains(&format!("because project {project_id} is parked")),
             "{reason}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod automatic_admission_tests {
+    use crate::test_support::{
+        create_test_chore, create_test_chore_manual, create_test_product, open_db, request_manual_execution,
+    };
+    use boss_protocol::{
+        CreateProjectInput, CreateRevisionInput, CreateTaskInput, DispatchFocus, DispatchFocusTargetKind,
+        ExecutionKind, ExecutionStatus, LAST_STATUS_ACTOR_HUMAN, RequestExecutionInput, WorkItemPatch,
+    };
+
+    fn set_concurrency_limit(db: &crate::WorkDb, limit: usize) {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![
+                    crate::dispatch_admission::METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT,
+                    limit.to_string()
+                ],
+            )
+            .unwrap();
+    }
+
+    fn execution_statuses(db: &crate::WorkDb, work_item_id: &str) -> Vec<ExecutionStatus> {
+        db.list_executions(Some(work_item_id))
+            .unwrap()
+            .into_iter()
+            .map(|execution| execution.status)
+            .collect()
+    }
+
+    fn count_status(statuses: &[Vec<ExecutionStatus>], wanted: ExecutionStatus) -> usize {
+        statuses.iter().flatten().filter(|status| **status == wanted).count()
+    }
+
+    #[test]
+    fn automatic_reconcile_queues_beyond_the_cap_and_admits_as_slots_free() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 2);
+        let chores: Vec<_> = (0..5)
+            .map(|index| create_test_chore(&db, &product.id, format!("chore {index}")))
+            .collect();
+
+        db.reconcile_product_executions(&product.id).unwrap();
+        let statuses: Vec<_> = chores.iter().map(|chore| execution_statuses(&db, &chore.id)).collect();
+        assert_eq!(count_status(&statuses, ExecutionStatus::Ready), 2);
+        assert_eq!(count_status(&statuses, ExecutionStatus::Queued), 0);
+        assert_eq!(statuses.iter().filter(|row| row.is_empty()).count(), 3);
+
+        let overflow = chores
+            .iter()
+            .find(|chore| execution_statuses(&db, &chore.id).is_empty())
+            .expect("an overflow chore");
+        let overflow_wait = db.get_task_runtime(&overflow.id).unwrap();
+        assert_eq!(
+            overflow_wait.dispatch_wait_reason.as_deref(),
+            Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_INTERACTIVE_CAP)
+        );
+
+        // A pass with no free slot leaves the overflow unminted.
+        assert_eq!(db.admit_queued_executions(2).unwrap(), 0);
+        let statuses: Vec<_> = chores.iter().map(|chore| execution_statuses(&db, &chore.id)).collect();
+        assert_eq!(count_status(&statuses, ExecutionStatus::Ready), 2);
+        assert_eq!(statuses.iter().filter(|row| row.is_empty()).count(), 3);
+
+        // Freeing one slot mints exactly one overflow row on the next pass.
+        let ready_execution = chores
+            .iter()
+            .find_map(|chore| {
+                db.list_executions(Some(&chore.id))
+                    .unwrap()
+                    .into_iter()
+                    .find(|execution| execution.status == ExecutionStatus::Ready)
+            })
+            .expect("a ready execution");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'cancelled' WHERE id = ?1",
+                [&ready_execution.id],
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(2).unwrap(), 1);
+        let statuses: Vec<_> = chores.iter().map(|chore| execution_statuses(&db, &chore.id)).collect();
+        assert_eq!(count_status(&statuses, ExecutionStatus::Ready), 2);
+        assert_eq!(count_status(&statuses, ExecutionStatus::Queued), 0);
+        assert_eq!(count_status(&statuses, ExecutionStatus::Cancelled), 1);
+        assert_eq!(statuses.iter().filter(|row| row.is_empty()).count(), 2);
+    }
+
+    #[test]
+    fn admission_mints_a_park_cancelled_row_after_a_slot_frees() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let target = create_test_chore(&db, &product.id, "parked then released");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &target.id), vec![ExecutionStatus::Ready]);
+
+        db.park_work_item_as_actor(&target.id, true, Some("not now"), LAST_STATUS_ACTOR_HUMAN)
+            .unwrap();
+        assert_eq!(execution_statuses(&db, &target.id), vec![ExecutionStatus::Cancelled]);
+
+        let filler = create_test_chore(&db, &product.id, "filler");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &filler.id), vec![ExecutionStatus::Ready]);
+
+        db.park_work_item_as_actor(&target.id, false, None, LAST_STATUS_ACTOR_HUMAN)
+            .unwrap();
+        db.reconcile_item_execution(&target.id).unwrap();
+        assert_eq!(
+            execution_statuses(&db, &target.id),
+            vec![ExecutionStatus::Cancelled],
+            "un-parking at the cap leaves the park cancel in place"
+        );
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'cancelled' WHERE work_item_id = ?1",
+                [&filler.id],
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
+        let statuses = execution_statuses(&db, &target.id);
+        assert!(
+            statuses.contains(&ExecutionStatus::Ready),
+            "admission must mint the un-parked item once a slot is free: {statuses:?}"
+        );
+        assert!(
+            statuses.contains(&ExecutionStatus::Cancelled),
+            "the park cancel stays in history: {statuses:?}"
+        );
+    }
+
+    #[test]
+    fn admission_does_not_jump_a_projects_ordinal_order() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let project = db
+            .create_project(
+                CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Sequenced project")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let first = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("First")
+                    .autostart(true)
+                    .build(),
+            )
+            .unwrap();
+        let second = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Second")
+                    .autostart(true)
+                    .build(),
+            )
+            .unwrap();
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &first.id), vec![ExecutionStatus::Ready]);
+        assert_eq!(
+            execution_statuses(&db, &second.id),
+            vec![ExecutionStatus::WaitingDependency]
+        );
+
+        // Simulate a cap having parked the later task's row as `queued`.
+        // Admission must restore the ordinal verdict, not jump the queue.
+        let second_execution = db.list_executions(Some(&second.id)).unwrap().remove(0);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'queued' WHERE id = ?1",
+                [&second_execution.id],
+            )
+            .unwrap();
+        db.admit_queued_executions(8).unwrap();
+        assert_eq!(
+            execution_statuses(&db, &second.id),
+            vec![ExecutionStatus::WaitingDependency]
+        );
+        assert_eq!(execution_statuses(&db, &first.id), vec![ExecutionStatus::Ready]);
+
+        // Once the first task is done, the next pass admits the second.
+        db.update_work_item(&first.id, WorkItemPatch::builder().status("done").build())
+            .unwrap();
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &second.id), vec![ExecutionStatus::Ready]);
+        assert_eq!(
+            db.list_executions(Some(&second.id)).unwrap()[0].kind,
+            ExecutionKind::TaskImplementation
+        );
+    }
+
+    #[test]
+    fn explicit_cli_start_promotes_a_budget_queued_row() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let first = create_test_chore(&db, &product.id, "first");
+        let second = create_test_chore(&db, &product.id, "second");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &first.id), vec![ExecutionStatus::Ready]);
+        assert!(execution_statuses(&db, &second.id).is_empty());
+
+        let queued = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&second.id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Queued)
+                    .build(),
+            )
+            .unwrap();
+        crate::dispatch_admission::stamp_interactive_cap_wait(&db.connect().unwrap(), &queued.id).unwrap();
+        let started = request_manual_execution(&db, &second.id);
+        assert_eq!(started.id, queued.id);
+        assert_eq!(started.status, ExecutionStatus::Ready);
+        assert!(started.dispatch_wait_reason.is_none());
+    }
+
+    #[test]
+    fn explicit_board_start_claims_a_budget_queued_row() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let first = create_test_chore(&db, &product.id, "first");
+        let second = create_test_chore(&db, &product.id, "second");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &first.id), vec![ExecutionStatus::Ready]);
+
+        let queued = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&second.id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Queued)
+                    .build(),
+            )
+            .unwrap();
+        let prepared = db
+            .prepare_board_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(&second.id)
+                    .explicit_start(true)
+                    .build(),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(prepared.execution.id, queued.id);
+        assert_eq!(prepared.execution.status, ExecutionStatus::Claimed);
+        assert!(prepared.claimed);
+        assert!(prepared.execution.dispatch_wait_reason.is_none());
+    }
+
+    #[test]
+    fn backed_off_ready_rows_do_not_fill_the_admission_budget() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 2);
+        let held: Vec<_> = (0..2)
+            .map(|index| create_test_chore(&db, &product.id, format!("held {index}")))
+            .collect();
+        db.reconcile_product_executions(&product.id).unwrap();
+        for chore in &held {
+            let execution = db.list_executions(Some(&chore.id)).unwrap().remove(0);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET dispatch_not_before = '9999999999' WHERE id = ?1",
+                    [&execution.id],
+                )
+                .unwrap();
+        }
+        let eligible = create_test_chore(&db, &product.id, "eligible");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &eligible.id), vec![ExecutionStatus::Ready]);
+    }
+
+    #[test]
+    fn out_of_focus_ready_rows_do_not_fill_the_admission_budget() {
+        let (_dir, db) = open_db();
+        let focused_product = create_test_product(&db);
+        let other_product = create_test_product(&db);
+        set_concurrency_limit(&db, 2);
+        let mut focus = DispatchFocus::default();
+        focus.insert(DispatchFocusTargetKind::Product, focused_product.id.clone());
+        db.save_dispatch_focus(&focus).unwrap();
+        let held: Vec<_> = (0..2)
+            .map(|index| create_test_chore(&db, &other_product.id, format!("held {index}")))
+            .collect();
+        db.reconcile_product_executions(&other_product.id).unwrap();
+        assert_eq!(
+            held.iter()
+                .map(|chore| execution_statuses(&db, &chore.id))
+                .filter(|row| row == &vec![ExecutionStatus::Ready])
+                .count(),
+            2
+        );
+        let eligible = create_test_chore(&db, &focused_product.id, "in focus");
+        db.reconcile_product_executions(&focused_product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &eligible.id), vec![ExecutionStatus::Ready]);
+    }
+
+    #[test]
+    fn later_higher_class_work_displaces_unstarted_lower_class_ready() {
+        struct OpenPr;
+        impl crate::PrStateChecker for OpenPr {
+            fn check(&self, _pr_url: &str) -> anyhow::Result<crate::PrOpenState> {
+                Ok(crate::PrOpenState::Open)
+            }
+        }
+
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let parent = create_test_chore(&db, &product.id, "parent");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &parent.id), vec![ExecutionStatus::Ready]);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/example/repo/pull/99' WHERE id = ?1",
+                [&parent.id],
+            )
+            .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&parent.id)
+                    .name("CI fix")
+                    .description("fix CI")
+                    .created_via(format!("{}rem_1", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                    .autostart(true)
+                    .build(),
+                &OpenPr,
+            )
+            .unwrap();
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert!(
+            execution_statuses(&db, &revision.id).is_empty(),
+            "overflow revision must not mint while the cap is full of chores"
+        );
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
+        assert_eq!(execution_statuses(&db, &revision.id), vec![ExecutionStatus::Ready]);
+        assert_eq!(execution_statuses(&db, &parent.id), vec![ExecutionStatus::Queued]);
+    }
+
+    #[test]
+    fn admission_promotes_a_queued_row_with_autostart_off() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let filler = create_test_chore(&db, &product.id, "filler");
+        let gated = create_test_chore_manual(&db, &product.id, "autostart off");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &filler.id), vec![ExecutionStatus::Ready]);
+        db.create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&gated.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::WaitingDependency)
+                .build(),
+        )
+        .unwrap();
+        crate::dispatch_helpers::reconcile_work_item_execution(
+            &db.connect().unwrap(),
+            &mut boss_protocol::ExecutionReconcileResult::default(),
+            &gated.id,
+            ExecutionKind::ChoreImplementation,
+            ExecutionStatus::Ready,
+        )
+        .unwrap();
+        assert_eq!(execution_statuses(&db, &gated.id), vec![ExecutionStatus::Queued]);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'cancelled' WHERE work_item_id = ?1",
+                [&filler.id],
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
+        assert_eq!(execution_statuses(&db, &gated.id), vec![ExecutionStatus::Ready]);
+    }
+
+    #[test]
+    fn admission_does_not_mint_implementation_beside_a_live_progression_run() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 8);
+        let stuck = create_test_chore_manual(&db, &product.id, "stuck");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'todo', autostart = 1,
+                        dispatch_failed_reason = 'cube_workspace_lease_failed'
+                 WHERE id = ?1",
+                [&stuck.id],
+            )
+            .unwrap();
+        db.create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&stuck.id)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(db.admit_queued_executions(8).unwrap(), 0);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+                [&stuck.id],
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(8).unwrap(), 0);
+        let kinds: Vec<ExecutionKind> = db
+            .list_executions(Some(&stuck.id))
+            .unwrap()
+            .into_iter()
+            .map(|execution| execution.kind)
+            .collect();
+        assert_eq!(kinds, vec![ExecutionKind::Progression]);
+    }
+
+    fn set_task_priority(db: &crate::WorkDb, work_item_id: &str, priority: &str) {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET priority = ?2 WHERE id = ?1",
+                rusqlite::params![work_item_id, priority],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn admission_prefers_high_priority_over_medium_and_low_when_the_cap_overflows() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        // Oldest first so FIFO would pick low, and TEXT DESC would pick medium
+        // (`medium` > `low` > `high`). Numeric rank must pick high.
+        let low = create_test_chore(&db, &product.id, "low");
+        let medium = create_test_chore(&db, &product.id, "medium");
+        let high = create_test_chore(&db, &product.id, "high");
+        set_task_priority(&db, &low.id, "low");
+        set_task_priority(&db, &medium.id, "medium");
+        set_task_priority(&db, &high.id, "high");
+
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
+        assert_eq!(execution_statuses(&db, &high.id), vec![ExecutionStatus::Ready]);
+        assert!(execution_statuses(&db, &medium.id).is_empty());
+        assert!(execution_statuses(&db, &low.id).is_empty());
+    }
+
+    #[test]
+    fn admission_does_not_remint_an_orphaned_revision_with_open_recovery_permanent() {
+        struct OpenPr;
+        impl crate::PrStateChecker for OpenPr {
+            fn check(&self, _pr_url: &str) -> anyhow::Result<crate::PrOpenState> {
+                Ok(crate::PrOpenState::Open)
+            }
+        }
+
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 8);
+        let parent = create_test_chore(&db, &product.id, "parent");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/example/repo/pull/99' WHERE id = ?1",
+                [&parent.id],
+            )
+            .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&parent.id)
+                    .name("CI fix")
+                    .description("fix CI")
+                    .created_via(format!("{}rem_1", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                    .autostart(false)
+                    .build(),
+                &OpenPr,
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("DELETE FROM work_executions WHERE work_item_id = ?1", [&revision.id])
+            .unwrap();
+        db.create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Orphaned)
+                .build(),
+        )
+        .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
+            .unwrap();
+        db.upsert_work_item_attention(
+            &revision.id,
+            crate::ATTENTION_KIND_RECOVERY_PERMANENT,
+            "Worker vanished",
+            "permanent recovery hold",
+        )
+        .unwrap();
+
+        assert_eq!(db.admit_queued_executions(8).unwrap(), 0);
+        assert_eq!(execution_statuses(&db, &revision.id), vec![ExecutionStatus::Orphaned]);
+    }
+
+    #[test]
+    fn automatic_paths_do_not_promote_a_queued_row_while_the_cap_is_full() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let filler = create_test_chore(&db, &product.id, "filler");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &filler.id), vec![ExecutionStatus::Ready]);
+
+        let overflow = create_test_chore(&db, &product.id, "overflow");
+        let queued = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&overflow.id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Queued)
+                    .build(),
+            )
+            .unwrap();
+        crate::dispatch_admission::stamp_interactive_cap_wait(&db.connect().unwrap(), &queued.id).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'active', updated_at = '0' WHERE id = ?1",
+                [&overflow.id],
+            )
+            .unwrap();
+
+        assert!(
+            !db.list_orphan_active_candidates(0).unwrap().contains(&overflow.id),
+            "a queued row is a capacity hold, not an orphan"
+        );
+        db.reconcile_active_dispatch(|_| false).unwrap();
+        assert_eq!(execution_statuses(&db, &overflow.id), vec![ExecutionStatus::Queued]);
+        assert_eq!(execution_statuses(&db, &filler.id), vec![ExecutionStatus::Ready]);
+
+        let automatic = db
+            .request_execution(RequestExecutionInput::builder().work_item_id(&overflow.id).build())
+            .unwrap();
+        assert_eq!(automatic.id, queued.id);
+        assert_eq!(automatic.status, ExecutionStatus::Queued);
+    }
+
+    #[test]
+    fn admission_does_not_displace_ready_work_for_a_revision_that_cannot_mint() {
+        struct OpenPr;
+        impl crate::PrStateChecker for OpenPr {
+            fn check(&self, _pr_url: &str) -> anyhow::Result<crate::PrOpenState> {
+                Ok(crate::PrOpenState::Open)
+            }
+        }
+
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let parent = create_test_chore(&db, &product.id, "parent");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &parent.id), vec![ExecutionStatus::Ready]);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/example/repo/pull/99' WHERE id = ?1",
+                [&parent.id],
+            )
+            .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&parent.id)
+                    .name("CI fix")
+                    .description("fix CI")
+                    .created_via(format!("{}rem_1", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                    .autostart(true)
+                    .build(),
+                &OpenPr,
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&parent.id])
+            .unwrap();
+
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 0);
+        assert_eq!(execution_statuses(&db, &parent.id), vec![ExecutionStatus::Ready]);
+        assert!(
+            execution_statuses(&db, &revision.id).is_empty(),
+            "a revision whose chain root has no PR must not mint"
         );
     }
 }

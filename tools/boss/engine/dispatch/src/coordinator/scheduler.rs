@@ -988,6 +988,20 @@ impl ExecutionCoordinator {
         // rows dispatch normally.
         let automation_paused = self.automation_paused.load(Ordering::Acquire);
 
+        // Admit queued automatic work up to the live interactive concurrency cap
+        // before reading the ready queue. Reconcile leaves overflow `queued`
+        // rather than materializing a `ready` row per item, so this is the
+        // point where normal dispatch admission decides how many become
+        // dispatchable. A raised cap takes effect here on the next pass;
+        // a completed worker frees a slot and the next pass tops it up.
+        let admission_limit = self.max_concurrent_interactive_workers();
+        if let Err(err) = self.work_db.admit_queued_executions(admission_limit) {
+            tracing::warn!(
+                ?err,
+                admission_limit,
+                "drain_ready_queue: failed to admit queued executions — using the existing ready queue"
+            );
+        }
         let executions = match self.work_db.list_ready_executions() {
             Ok(e) => e,
             Err(err) => {

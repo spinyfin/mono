@@ -149,7 +149,7 @@ fn unexplained_wait_is_logged_on_read_without_waiting_for_a_heartbeat() {
             CreateExecutionInput::builder()
                 .work_item_id(&task.id)
                 .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Queued)
+                .status(ExecutionStatus::WaitingDependency)
                 .build(),
         )
         .unwrap();
@@ -164,7 +164,7 @@ fn unexplained_wait_is_logged_on_read_without_waiting_for_a_heartbeat() {
         .expect("immediate structured anomaly");
     for field in [
         &task.id,
-        "execution_status=\"queued\"",
+        "execution_status=\"waiting_dependency\"",
         "task_state_age_secs=",
         "task_state_changed_at=",
         "dispatch_wait_reason",
@@ -195,7 +195,7 @@ fn unexplained_wait_is_logged_once_per_distinct_anomaly() {
             CreateExecutionInput::builder()
                 .work_item_id(&task.id)
                 .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Queued)
+                .status(ExecutionStatus::WaitingDependency)
                 .build(),
         )
         .unwrap();
@@ -219,7 +219,7 @@ fn unexplained_wait_age_follows_the_execution_transition_not_the_task_status() {
             CreateExecutionInput::builder()
                 .work_item_id(&task.id)
                 .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Queued)
+                .status(ExecutionStatus::WaitingDependency)
                 .build(),
         )
         .unwrap();
