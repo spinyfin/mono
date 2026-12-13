@@ -9,6 +9,7 @@ pub(super) async fn recover(
     evidence: Option<(String, String)>,
     recovery: Option<Recovery>,
     now: i64,
+    pane_busy: bool,
     outcome: &mut TransientRecoveryOutcome,
 ) -> anyhow::Result<RecoveryResult> {
     let key = format!("kiro_credit_recovery.{}", execution.id);
@@ -73,10 +74,13 @@ pub(super) async fn recover(
         recovery.evidence = message;
         recovery.identity = identity;
     } else if recovery.resume_at.is_some() && turn.is_some() && turn != recovery.network_turn {
-        // The retry is still running. Do not interrupt it or reset its retry
-        // budget merely because the new turn has been admitted.
-        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
-        return Ok(RecoveryResult::Handled);
+        // An admitted retry is running only while the pane still shows work.
+        // Idle at the prompt with no progress after retry_at falls through to
+        // the bounded attempt budget; missing Stops are why this path exists.
+        if pane_busy || now < recovery.retry_at {
+            cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+            return Ok(RecoveryResult::Handled);
+        }
     }
     cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
     if recovery.recovered || now < recovery.retry_at {

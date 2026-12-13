@@ -93,6 +93,29 @@ async fn admitted_retry_is_not_killed_while_still_working_without_a_new_error() 
 }
 
 #[tokio::test]
+async fn admitted_retry_that_returns_to_idle_without_progress_is_retried_then_requeued() {
+    let f = Fixture::new(&[]).await;
+    let mut nudger = network_nudger(&f, false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 30).await;
+    std::fs::write(
+        &f.transcript,
+        r#"{"id":"retry","payload":{"type":"turn_start","turnId":"retry"}}"#,
+    )
+    .unwrap();
+    nudger.pane = "> ask a question or describe a task".into();
+    assert_eq!(f.pass(&nudger, 209).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 210).await.nudged, 1);
+    assert_eq!(f.pass(&nudger, 569).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 570).await.nudged, 1);
+    assert_eq!(f.pass(&nudger, 629).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 630).await.resumed, 1);
+    assert_eq!(nudger.nudged.lock().await.len(), 3);
+    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
+}
+
+#[tokio::test]
 async fn structured_network_failure_does_not_require_visible_error_text() {
     let row = serde_json::json!({"id":"network", "payload":{"type":"runError", "data":{"message":NETWORK_MESSAGE}}})
         .to_string();
@@ -121,4 +144,34 @@ async fn a_later_identical_pane_failure_after_recovery_gets_a_fresh_backoff() {
     assert_eq!(f.pass(&nudger, 130).await.nudged, 1);
     assert_eq!(nudger.nudged.lock().await.len(), 2);
     assert!(f.reaper.reaped_ids().await.is_empty());
+}
+
+#[tokio::test]
+async fn recovered_network_record_does_not_bypass_the_pane_capture_throttle() {
+    let f = Fixture::new(&[]).await;
+    let mut nudger = network_nudger(&f, false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 30).await;
+    std::fs::write(&f.transcript, NORMAL_LINE).unwrap();
+    nudger.pane = "Kiro is working".into();
+    f.pass(&nudger, 90).await;
+    let captures = nudger.captures.load(std::sync::atomic::Ordering::SeqCst);
+    let slot = f.live.snapshot()[0].slot_id;
+    f.live.apply_event(
+        slot,
+        &WorkerEvent::PreToolUse {
+            session_id: "s".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::Value::Null,
+        },
+    );
+    assert_eq!(f.live.get(slot).unwrap().activity, WorkerActivity::Working);
+    f.pass(&nudger, 91).await;
+    f.pass(&nudger, 92).await;
+    assert_eq!(nudger.captures.load(std::sync::atomic::Ordering::SeqCst), captures);
+    f.live.apply_event(slot, &stop_event());
+    nudger.pane = refusal_pane().replace(MESSAGE, NETWORK_MESSAGE);
+    assert_eq!(f.pass(&nudger, 100).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 130).await.nudged, 1);
+    assert_eq!(nudger.nudged.lock().await.len(), 2);
 }

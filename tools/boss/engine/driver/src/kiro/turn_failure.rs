@@ -14,6 +14,14 @@ pub fn from_pane(text: &str) -> Option<String> {
     pane_observation(text).map(|(message, _)| message)
 }
 
+/// True when the pane still shows Kiro working, including busy chrome with no prompt.
+pub fn pane_is_busy(text: &str) -> bool {
+    super::composer_text::composer_stable(text)
+        .lines()
+        .map(str::trim)
+        .any(|line| line.contains("Kiro is working") || line.contains("esc to cancel"))
+}
+
 /// Accept only the specific terminal error, credit footer, and empty prompt.
 /// Keep the footer as identity so later pane-only failures can be distinguished
 /// from stale history even when no native turn boundary was written.
@@ -27,10 +35,7 @@ pub fn pane_observation(text: &str) -> Option<(String, String)> {
         })
     })?;
     // Busy chrome after a prompt means the capture is no longer idle.
-    if lines[prompt + 1..]
-        .iter()
-        .any(|line| line.contains("Kiro is working") || line.contains("esc to cancel"))
-    {
+    if lines[prompt + 1..].iter().any(|line| pane_is_busy(line)) {
         return None;
     }
     let error = lines[..prompt].iter().rposition(|line| line.starts_with("• "))?;
@@ -93,5 +98,9 @@ mod tests {
         ] {
             assert_eq!(from_pane(&text), None, "{text}");
         }
+        assert!(pane_is_busy("Kiro is working"));
+        assert!(pane_is_busy("Thinking... (esc to cancel)"));
+        assert!(!pane_is_busy("> ask a question or describe a task"));
+        assert!(!pane_is_busy(&pane()));
     }
 }
