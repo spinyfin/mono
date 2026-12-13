@@ -816,8 +816,9 @@ impl WorkDb {
     ///
     /// A no-op (`Ok(None)`) when:
     /// - the task can't be found, or
-    /// - it is already terminal (`done`/`archived`) or
-    ///   `in_review` (its commit will ride the eventual merge via
+    /// - it is already terminal (`done`/`archived`), or is `in_review`
+    ///   with delivery evidence or without failed conflict-repair evidence
+    ///   (its commit will ride the eventual merge via
     ///   [`flip_in_review_revisions_to_done`] instead), or
     /// - a worker is still genuinely driving it (a `running` /
     ///   `waiting_human` execution) — closing the row out from under a
@@ -862,7 +863,8 @@ impl WorkDb {
     /// Merge-conflict counterpart of
     /// [`Self::open_ci_fix_revisions_of_ended_attempts`]: open
     /// `merge-conflict:` revisions of `work_item_id` whose
-    /// `conflict_resolutions` attempt has ended.
+    /// `conflict_resolutions` attempt has ended. Includes `in_review` rows
+    /// whose implementation runs all ended unsuccessfully without publishing.
     pub fn open_conflict_revisions_of_ended_attempts(&self, work_item_id: &str) -> Result<Vec<String>> {
         let conn = self.connect()?;
         open_revisions_of_ended_attempts(
@@ -1885,9 +1887,11 @@ pub(crate) fn open_revisions_of_ended_attempts(
             {attempt_filter}
             AND t.kind = 'revision'
             AND t.created_via LIKE ?2 || '%'
-            AND t.status IN ('todo', 'active', 'blocked')
+            AND (t.status IN ('todo', 'active', 'blocked')
+                 OR (t.status = 'in_review' AND {undelivered}))
             AND t.deleted_at IS NULL
           ORDER BY t.id",
+        undelivered = undelivered_conflict_revision_sql("t.id"),
     ))?;
     let rows = stmt.query_map(params![work_item_id, created_via_prefix], |row| row.get::<_, String>(0))?;
     collect_rows(rows)
@@ -2085,10 +2089,13 @@ pub(crate) fn close_moot_revision_task_in_tx(
         return Ok(None);
     };
     if rev.deleted_at.is_some()
-        || matches!(
-            rev.status,
-            TaskStatus::Done | TaskStatus::Archived | TaskStatus::InReview
-        )
+        || matches!(rev.status, TaskStatus::Done | TaskStatus::Archived)
+        || (rev.status == TaskStatus::InReview
+            && !conn.query_row(
+                &format!("SELECT {}", undelivered_conflict_revision_sql("?1")),
+                [revision_task_id],
+                |row| row.get::<_, bool>(0),
+            )?)
     {
         return Ok(None);
     }
@@ -2099,6 +2106,25 @@ pub(crate) fn close_moot_revision_task_in_tx(
     cascade_dependents_after_prereq_status_change(pending, conn, &rev.id, "archived", &now)?;
     stage_task_board_change(pending, conn, &rev.id)?;
     query_task(conn, revision_task_id)
+}
+
+/// A failed conflict revision can have been advanced to Review by another
+/// path. Retire only one with terminal runs and no delivery/publication
+/// evidence; a completed revision still belongs in its PR's review history.
+fn undelivered_conflict_revision_sql(revision: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM conflict_resolutions failed
+            JOIN tasks revision ON revision.id = failed.revision_task_id
+            WHERE revision.id = {revision} AND revision.created_via LIKE 'merge-conflict:%'
+              AND failed.status IN ('failed', 'abandoned'))
+         AND EXISTS (SELECT 1 FROM work_executions attempted
+            WHERE attempted.work_item_id = {revision} AND attempted.kind = 'revision_implementation')
+         AND NOT EXISTS (SELECT 1 FROM work_executions delivered
+            WHERE delivered.work_item_id = {revision} AND delivered.kind = 'revision_implementation'
+              AND (delivered.status NOT IN ('failed', 'abandoned', 'cancelled', 'orphaned')
+                   OR NULLIF(delivered.pr_head_after, '') IS NOT NULL
+                   OR NULLIF(delivered.revision_stop_contributed_head, '') IS NOT NULL))"
+    )
 }
 
 /// The ladder reason for a producer-side conflict the deterministic

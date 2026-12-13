@@ -219,13 +219,32 @@ pub(crate) fn attach(
         tracing::warn!(?error, "could not load compact repair reviews");
         HashMap::new()
     });
+    let ids: Vec<_> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|card| card.merge_intent.as_ref().is_some_and(|intent| intent.is_active()))
+        .map(|card| card.id.as_str())
+        .collect();
+    let admissions = if ids.is_empty() {
+        Vec::new()
+    } else {
+        crate::WorkDb::pre_merge_review_admission_candidates_in(conn, Some(&ids)).unwrap_or_else(|error| {
+            tracing::warn!(?error, "could not load pending review admissions for merge popovers");
+            Vec::new()
+        })
+    };
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
         let current_head = heads.get(card.id.as_str()).map(String::as_str);
         card.merge_popover_status = ((card.pr_url.is_some() || card.revision_parent_pr_url.is_some())
             && !card.status.is_terminal())
         .then(|| {
-            let mut status = resolve_with_head(card, hold, current_head);
+            let mut status = resolve_with_admission(
+                card,
+                hold,
+                current_head,
+                admissions.iter().any(|candidate| candidate.task_id == card.id),
+            );
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
@@ -517,7 +536,17 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     resolve_with_head(task, review_hold, None)
 }
 
+#[cfg(test)]
 fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_head: Option<&str>) -> MergePopoverStatus {
+    resolve_with_admission(task, review_hold, current_head, false)
+}
+
+fn resolve_with_admission(
+    task: &Task,
+    review_hold: Option<&TaskRuntime>,
+    current_head: Option<&str>,
+    admission_pending: bool,
+) -> MergePopoverStatus {
     let status = |summary: &str, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
     if task.pr_url.is_none() && task.revision_parent_pr_url.is_some() {
         return status(
@@ -654,12 +683,10 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
         }
         return s;
     }
-    // Queue eviction records outlive conflict repair. A confirmed clean PR
-    // needs review/readmission, rather than another manual conflict resolution.
-    // This changes presentation only; the merge policy retains its queue gate.
+    // The poller retires conflict dequeues only after observing a repaired
+    // head. Retained queue conflicts still apply even if main is mergeable.
     let clean = task.pr_mergeable_state.as_deref() == Some("mergeable");
-    let blocking =
-        blocking.filter(|state| !(clean && matches!(state.kind.as_str(), "conflict" | "queue_rejected_conflict")));
+    let blocking = blocking.filter(|state| !(clean && state.kind == "conflict"));
     let kind = blocking.map(|state| state.kind.as_str());
     if task.pr_mergeable_state.as_deref() == Some("conflicting")
         || (!clean
@@ -1004,15 +1031,17 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
             );
         }
         return match task.ai_review_state.as_deref() {
-            Some("stale" | "not_reviewed") => status(
+            Some("stale" | "not_reviewed") if admission_pending => status(
                 "Merge: waiting for AI review",
-                if held_for_review_fix {
-                    "The review fix still needs an AI review before merging. Your merge request is held and will continue automatically if the fix is minor."
-                } else {
-                    "The latest changes still need an AI review before merging. Boss will check whether they are ready; you do not need to request the merge again."
-                },
+                "Boss is scheduling AI review of the latest changes. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
+            ),
+            Some("stale" | "not_reviewed") => status(
+                "Merge: AI review has not started",
+                "The latest changes need an AI review, but none is pending. Start AI review to continue the merge request.",
+                "attention",
+                MergeStep::Human(MERGE_POPOVER_ACTION_START_REVIEW),
             ),
             _ if task.ci_required_state.as_deref() == Some("in_progress") => status(
                 "Merge: waiting for checks",

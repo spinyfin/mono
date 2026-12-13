@@ -16,7 +16,7 @@ fn card() -> Task {
 }
 
 #[test]
-fn repaired_queue_conflict_shows_current_review_wait_instead_of_manual_resolution() {
+fn queue_conflict_waits_for_durable_reconciliation_before_showing_review_wait() {
     let mut task = card();
     task.pr_mergeable_state = Some("mergeable".into());
     task.blocked_reason = Some("merge_conflict".into());
@@ -43,8 +43,17 @@ fn repaired_queue_conflict_shows_current_review_wait_instead_of_manual_resolutio
         active_revision_id: None,
     }));
     let result = resolve(&task, None);
+    assert_eq!(result.next_actor.as_deref(), Some("human"));
+    assert!(
+        result.detail.to_lowercase().contains("resolve the merge conflict"),
+        "{}",
+        result.detail
+    );
+    task.merge_blocking_state = None;
+    task.blocked_reason = None;
+    let result = resolve_with_admission(&task, None, None, true);
     assert_eq!(result.summary, "Merge: waiting for AI review");
-    assert!(result.detail.contains("do not need to request the merge again"));
+    assert!(result.detail.contains("scheduling AI review"));
     assert!(!result.detail.contains("resolve"));
     assert!(!result.detail.contains("0610e17"));
 }
@@ -162,12 +171,19 @@ fn failed_checks_take_precedence_over_queue_waiting() {
 fn pending_review_uses_plain_language_without_exposing_commit_ids() {
     let mut task = card();
     task.merge_queue_state = Some("auto_merge_enabled".into());
-    for state in ["reviewing", "review_queued", "stale", "not_reviewed"] {
+    for state in ["reviewing", "review_queued"] {
         task.ai_review_state = Some(state.into());
         let result = resolve(&task, None);
         assert_eq!(result.summary, "Merge: waiting for AI review");
         assert!(!result.detail.contains("head"));
         assert!(!result.detail.contains("scheduled"));
+    }
+    for state in ["stale", "not_reviewed"] {
+        task.ai_review_state = Some(state.into());
+        let result = resolve(&task, None);
+        assert_eq!(result.summary, "Merge: AI review has not started");
+        assert_eq!(result.next_actor.as_deref(), Some("human"));
+        assert_eq!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_START_REVIEW));
     }
 }
 
@@ -269,7 +285,10 @@ fn recovered_queue_eviction_continues_the_active_request() {
     assert_eq!(resolve(&task, None).summary, "Merge: waiting for checks");
     task.ci_required_state = Some("success".into());
     task.ai_review_state = Some("stale".into());
-    assert_eq!(resolve(&task, None).summary, "Merge: waiting for AI review");
+    assert_eq!(
+        resolve_with_admission(&task, None, None, true).summary,
+        "Merge: waiting for AI review"
+    );
 }
 
 #[test]
@@ -397,7 +416,7 @@ fn runtime_dispatch_hold_is_rendered_in_the_engine_status() {
 fn ordinary_review_wait_is_not_reported_as_a_dispatch_hold() {
     let mut task = card();
     intent(&mut task, "active", None);
-    task.ai_review_state = Some("stale".into());
+    task.ai_review_state = Some("review_queued".into());
     let runtime = TaskRuntime::builder()
         .work_item_id("card")
         .dispatch_wait_reason("review_batch")

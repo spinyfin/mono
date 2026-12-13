@@ -2511,3 +2511,6 @@ fn needs_review_blocking_state_never_refers_to_changes_above_and_preserves_skipp
         "skipped-review pre-repair baseline must not suppress current-head ended intent"
     );
 }
+
+#[path = "merge_request_recovery_tests.rs"]
+mod merge_request_recovery_tests;

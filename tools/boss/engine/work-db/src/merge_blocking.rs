@@ -140,6 +140,34 @@ fn github_dequeue_is(reason: Option<&str>, expected: &str) -> bool {
     reason.is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
 
+/// A clean observation of a replacement head ends the old conflict dequeue.
+/// Keep same-head queue conflicts: they can involve another queued PR even
+/// when this PR merges cleanly with main. Unknown heads need a recorded repair.
+pub(crate) fn reconcile_conflict_dequeue(conn: &Connection, id: &str) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE tasks SET github_dequeue_reason = NULL, github_dequeue_pr_url = NULL,
+             github_dequeue_at = NULL, github_dequeue_head_sha = NULL
+         WHERE id = ?1 AND github_dequeue_reason = 'merge_conflict'
+           AND github_dequeue_pr_url = pr_url AND NULLIF(TRIM(pr_head_sha), '') IS NOT NULL
+           AND (NULLIF(TRIM(github_dequeue_head_sha), '') IS NOT NULL
+                AND github_dequeue_head_sha != pr_head_sha
+                OR EXISTS (SELECT 1 FROM conflict_resolutions repair
+                    WHERE repair.work_item_id = tasks.id AND repair.pr_url = tasks.pr_url
+                      AND repair.status = 'succeeded' AND repair.head_sha_after = tasks.pr_head_sha
+                      AND CAST(repair.finished_at AS INTEGER) >= tasks.github_dequeue_at))",
+        [id],
+    )? > 0;
+    if changed {
+        conn.execute(
+            "UPDATE merge_intents SET last_dequeue_reason = NULL
+             WHERE work_item_id = ?1 AND status = 'active' AND last_dequeue_reason = 'merge_conflict'
+               AND pr_url = (SELECT pr_url FROM tasks WHERE id = ?1)",
+            [id],
+        )?;
+    }
+    Ok(changed)
+}
+
 /// Item-scoped board_changes for Trunk intents, conflict-resolution rows, and
 /// CI remediation rows that board derivations read. Named `board_changes_*` so
 /// `board_projection_schema::refine_triggers` recreates them.
@@ -266,6 +294,8 @@ pub(crate) struct MergeBlockingSignals {
     #[builder(default)]
     pub active_revisions: Vec<ActiveRevisionSummary>,
     pub ending_revision: Option<String>,
+    #[builder(default)]
+    pub review_admission_pending: bool,
 }
 
 /// Attach `merge_blocking_state` to every non-revision, non-terminal PR-bearing
@@ -289,6 +319,23 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
             return;
         }
     };
+
+    let requested: Vec<_> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|task| task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()))
+        .map(|task| task.id.as_str())
+        .collect();
+    if !requested.is_empty() {
+        match crate::WorkDb::pre_merge_review_admission_candidates_in(conn, Some(&requested)) {
+            Ok(admissions) => {
+                for candidate in admissions {
+                    signals.entry(candidate.task_id).or_default().review_admission_pending = true;
+                }
+            }
+            Err(error) => tracing::warn!(?error, "{caller}: failed to load pending merge review admissions"),
+        }
+    }
 
     attach_active_revisions(tasks, chores, &mut signals);
 
@@ -935,7 +982,10 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             && !is_conflict_blocked
             && task.merge_queue_state.as_deref() != Some(RESOLVING_MERGE_CONFLICT)
         {
-            return Some(waiting_after_conflict(task));
+            return Some(waiting_after_conflict(
+                task,
+                signals.is_some_and(|s| s.review_admission_pending),
+            ));
         }
         let standing_request = has_active_trunk_intent
             || task
@@ -1479,11 +1529,11 @@ fn annotate_older_head_detail(detail: &str, decided: &str, current: &str) -> Str
     format!("For older head {decided_short} (current head {current_short}): {detail}")
 }
 
-fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
+fn waiting_after_conflict(task: &Task, admission_pending: bool) -> MergeBlockingState {
     let revision_in_flight = task.has_in_progress_revision && !task.in_revision_blocked_only;
     let review_in_flight =
         task.ai_reviewing || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"));
-    let repair_in_flight = revision_in_flight || review_in_flight;
+    let repair_in_flight = revision_in_flight || review_in_flight || admission_pending;
     let human_gate = if task.ci_required_state.as_deref() == Some("fail") && !revision_in_flight {
         Some((
             "required checks failed",
@@ -1526,7 +1576,7 @@ fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
             active_revision_id: None,
         };
     }
-    let status = if repair_in_flight {
+    let status = if revision_in_flight || review_in_flight {
         "Merge requested: waiting for repair review"
     } else if matches!(task.ci_required_state.as_deref(), None | Some("in_progress")) {
         "Merge requested: waiting for required checks"
