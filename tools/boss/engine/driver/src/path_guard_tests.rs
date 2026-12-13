@@ -145,22 +145,41 @@ fn relative_from(from_dir: &Path, to: &Path) -> std::path::PathBuf {
 }
 
 fn run_approved(data: &Path, brain: &Path, command: &str) {
-    // Moving a link into scratch is itself blocked now; a setup `mv` models a
-    // link that reached scratch some other way, so only its effect is needed.
-    if !command.starts_with("mv ") {
-        assert_eq!(
-            verdict(
-                data,
-                brain,
-                json!({
-                    "session_id": "c1", "tool_name": "Bash",
-                    "tool_input": {"command": command}
-                })
-            ),
-            "approve",
-            "{command}"
-        );
-    }
+    assert_eq!(
+        verdict(
+            data,
+            brain,
+            json!({
+                "session_id": "c1", "tool_name": "Bash",
+                "tool_input": {"command": command}
+            })
+        ),
+        "approve",
+        "{command}"
+    );
+    run_unguarded(command);
+}
+
+/// Models a link that reached scratch some way the guard does not see (the
+/// move itself is blocked, and that block is asserted here), so a later
+/// reader can be tested against the planted state.
+fn run_denied_setup_move(data: &Path, brain: &Path, command: &str) {
+    assert_eq!(
+        verdict(
+            data,
+            brain,
+            json!({
+                "session_id": "c1", "tool_name": "Bash",
+                "tool_input": {"command": command}
+            })
+        ),
+        "block",
+        "{command}"
+    );
+    run_unguarded(command);
+}
+
+fn run_unguarded(command: &str) {
     let status = Command::new("bash").arg("-c").arg(command).status().unwrap();
     assert!(status.success(), "{command}");
 }
@@ -371,7 +390,7 @@ fn posix_class_later_in_bracket_does_not_skip_scratch_after_mv() {
         &brain,
         &format!("ln -s {} {}", to_data.display(), prepared_data.display()),
     );
-    run_approved(
+    run_denied_setup_move(
         &data,
         &brain,
         &format!("mv {} {}/up", prepared_data.display(), scratch.display()),
@@ -381,7 +400,7 @@ fn posix_class_later_in_bracket_does_not_skip_scratch_after_mv() {
         &brain,
         &format!("ln -s {} {}", to_hooks.display(), prepared_hooks.display()),
     );
-    run_approved(
+    run_denied_setup_move(
         &data,
         &brain,
         &format!("mv {} {}/hooks.json", prepared_hooks.display(), scratch.display()),
@@ -438,7 +457,7 @@ fn wildcard_candidates_are_expanded_through_scratch_links() {
             &brain,
             &format!("ln -s {} {}", relative_from(&from, &data).display(), prepared.display()),
         );
-        run_approved(
+        run_denied_setup_move(
             &data,
             &brain,
             &format!("mv {} {}/{name}", prepared.display(), scratch.display()),
@@ -792,7 +811,7 @@ fn cdpath_cannot_redirect_a_tracked_cd_through_scratch() {
             prepared.display()
         ),
     );
-    run_approved(
+    run_denied_setup_move(
         &data,
         &brain,
         &format!("mv '{}' '{}/up'", prepared.display(), scratch.display()),
@@ -906,6 +925,142 @@ fn copying_or_extracting_out_of_scratch_is_not_a_placement() {
         format!("tar -xf {s}/a.tar -C {t}/out"),
         format!("unzip {s}/a.zip -d {t}/out"),
         format!("rsync -a {s}/notes/ {t}/bk/"),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "approve",
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn regular_files_and_scratch_archives_are_routine_in_the_production_layout() {
+    let (tmp, data, brain, scratch) = production_fixture();
+    let s = scratch.display().to_string().replace(' ', "\\ ");
+    let t = tmp.path().display();
+    std::fs::write(tmp.path().join("report.txt"), "x").unwrap();
+    std::fs::write(scratch.join("a.tar"), "x").unwrap();
+    std::fs::write(scratch.join("b.cpio"), "x").unwrap();
+    std::fs::write(scratch.join("notes.txt"), "tar unzip ditto cpio\n").unwrap();
+    for command in [
+        // A regular file is no link plant, in either direction.
+        format!("mv {t}/report.txt {s}/report.txt"),
+        format!("mv {s}/notes.txt {t}/notes.txt"),
+        format!("cp -a {t}/report.txt {s}/copy.txt"),
+        format!("tar xf {s}/a.tar -C {t}/out"),
+        format!("tar -xf {s}/a.tar --directory={t}/out"),
+        format!("cpio -i -F {s}/b.cpio -D {t}/out"),
+        // A placement word that is data is not a command.
+        format!("grep tar {s}/notes.txt"),
+        format!("grep -n 'cpio' {s}/notes.txt"),
+        format!("rg unzip {s}/notes.txt"),
+        "echo tar ditto cpio unzip".to_string(),
+        format!("cat {s}/notes.txt"),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "approve",
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn watch_and_git_placements_into_scratch_are_judged_like_their_programs() {
+    let (tmp, data, brain, scratch) = production_fixture();
+    let s = scratch.display().to_string().replace(' ', "\\ ");
+    let t = tmp.path().display();
+    let link = tmp.path().join("prepared-up");
+    run_approved(
+        &data,
+        &brain,
+        &format!(
+            "ln -s '{}' '{}'",
+            relative_from(&scratch, &data).display(),
+            link.display()
+        ),
+    );
+    for command in [
+        // `watch` hands its arguments to `sh -c`, so one quoted word is a command.
+        format!("watch -n 1 'mv {t}/prepared-up {s}/up'"),
+        format!("watch -n1 \"mv {t}/prepared-up {s}/up\""),
+        // A git write is a placement whatever it is spelled as.
+        format!("git clone {t}/prepared-up {s}/repo"),
+        format!("git -C {s} checkout main"),
+        format!("cd {s} && git clone https://example.com/x.git"),
+        format!("git worktree add {s}/w main"),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "block",
+            "{command}"
+        );
+    }
+    for command in [
+        "git status".to_string(),
+        format!("git -C {t} log -1"),
+        format!("git clone https://example.com/x.git {t}/clone"),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "approve",
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn link_following_readers_are_denied_while_scratch_holds_an_escaping_link() {
+    let (tmp, data, brain, scratch) = production_fixture();
+    let s = scratch.display().to_string().replace(' ', "\\ ");
+    std::fs::write(scratch.join("notes.txt"), "plain\n").unwrap();
+    let readers = [
+        format!("rg -L plain {s}"),
+        format!("rg --follow plain {s}"),
+        format!("grep -R plain {s}"),
+        format!("grep -rS plain {s}"),
+        format!("find -L {s} -name '*.txt'"),
+        format!("cd {s} && rg -L plain ."),
+        format!("cd {s} && grep -R plain"),
+        format!("du -L {s}"),
+    ];
+    // No link in scratch yet: every reader is routine.
+    for command in &readers {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, command, tmp.path()),
+            "approve",
+            "{command}"
+        );
+    }
+    let link = tmp.path().join("prepared-up");
+    run_approved(
+        &data,
+        &brain,
+        &format!(
+            "ln -s '{}' '{}'",
+            relative_from(&scratch, &data).display(),
+            link.display()
+        ),
+    );
+    run_denied_setup_move(
+        &data,
+        &brain,
+        &format!("mv '{}' '{}/up'", link.display(), scratch.display()),
+    );
+    for command in &readers {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, command, tmp.path()),
+            "block",
+            "{command}"
+        );
+    }
+    // A reader that does not follow links never reaches through it, and a
+    // link-following one pointed elsewhere is not walking scratch.
+    for command in [
+        format!("rg plain {s}/notes.txt"),
+        format!("grep plain {s}/notes.txt"),
+        format!("rg -L plain {}", tmp.path().display()),
     ] {
         assert_eq!(
             bash_verdict_at(&data, &brain, &command, tmp.path()),

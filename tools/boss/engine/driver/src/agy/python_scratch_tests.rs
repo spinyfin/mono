@@ -3,7 +3,7 @@
 //! body builds from the home directory at run time gets no allowance.
 
 use super::scratch_and_quoting_tests::{
-    assert_allowed, assert_denied, command_in, prepare_link_via_command, relative_from, run_approved,
+    assert_allowed, assert_denied, command_in, prepare_link_via_command, relative_from, run_denied_setup_move,
 };
 use super::*;
 
@@ -38,7 +38,7 @@ fn prepared(run: &str, link_in_scratch: bool) -> Prepared {
     let planted_hooks = prepare_link_via_command(&fx, "ph", &to_hooks);
     if link_in_scratch {
         let extra = prepare_link_via_command(&fx, "p-in-scratch", &to_data);
-        run_approved(&fx, &format!("mv {} {}/up", extra.display(), scratch.display()));
+        run_denied_setup_move(&fx, &format!("mv {} {}/up", extra.display(), scratch.display()));
     }
     Prepared {
         scratch: scratch.display().to_string(),
