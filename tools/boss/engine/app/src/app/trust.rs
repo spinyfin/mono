@@ -300,12 +300,6 @@ impl ServerState {
             PeerClass::Coordinator => "coordinator",
             PeerClass::Other => {
                 if self
-                    .current_boss_pid()
-                    .zip(peer_pid)
-                    .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]))
-                {
-                    "coordinator"
-                } else if self
                     .current_app_pid()
                     .zip(peer_pid)
                     .is_some_and(|(app, pid)| pid == app || is_descendant_of_any(pid, &[app]))
@@ -372,15 +366,15 @@ impl ServerState {
     /// 1. A connection with no kernel peer pid while a background coordinator
     ///    is live (`PeerClass::Other` only — classification without a pid
     ///    cannot be Worker or Progression).
-    /// 2. The contract-backed `CoordinatorAccess::HumanOnly` ancestry fallback
-    ///    for any otherwise-allowed peer that is not already Coordinator or
-    ///    BackgroundCoordinator, including a registered Worker beneath
-    ///    [`Self::current_boss_pid`]. When `worker_rpc_tier` is on, the
+    /// 2. The contract-backed coordinator-gated ancestry fallback for any
+    ///    otherwise-allowed peer that is not already Coordinator or
+    ///    BackgroundCoordinator, including a registered Worker or Progression
+    ///    beneath [`Self::current_boss_pid`]. When `worker_rpc_tier` is on, the
     ///    worker/progression denial from step 1 takes precedence
     ///    (`WorkerAccess::Runtime`).
     ///
     /// Peer classification walks ancestry once per connection. This per-request
-    /// fallback adds no ancestry syscalls for verbs that are not HumanOnly.
+    /// fallback adds no ancestry syscalls for verbs that are not coordinator-gated.
     pub(super) fn worker_tier_denial_for_peer(
         &self,
         peer_class: &PeerClass,
@@ -392,14 +386,26 @@ impl ServerState {
         }
         let unverified_bg =
             matches!(peer_class, PeerClass::Other) && peer_pid.is_none() && self.current_bg_coordinator_pid().is_some();
-        let human_only_under_coordinator = !peer_class.is_coordinator()
-            && boss_protocol::request_contract(request).coordinator == boss_protocol::CoordinatorAccess::HumanOnly
+        if unverified_bg {
+            return self.worker_tier_denial(&PeerClass::Coordinator, request);
+        }
+        let gated_under_coordinator = !peer_class.is_coordinator()
+            && boss_protocol::request_contract(request)
+                .coordinator
+                .is_coordinator_gated()
             && self
                 .current_boss_pid()
                 .zip(peer_pid)
                 .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
-        if unverified_bg || human_only_under_coordinator {
-            return self.worker_tier_denial(&PeerClass::Coordinator, request);
+        if gated_under_coordinator {
+            // HumanOnly is denied by the coordinator policy itself. The
+            // conditional variant is allowed for the interactive coordinator,
+            // so keep the previous human-only refusal explicitly for an agent
+            // or other non-coordinator peer beneath the coordinator root.
+            return Some(
+                self.worker_tier_denial(&PeerClass::Coordinator, request)
+                    .unwrap_or_else(|| WorkerTierDenial::human_only(variant_name(request))),
+            );
         }
         None
     }

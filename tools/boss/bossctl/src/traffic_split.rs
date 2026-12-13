@@ -114,13 +114,8 @@ async fn read(socket_path: &Option<String>) -> Result<TrafficSplitView> {
     request(socket_path, FrontendRequest::GetDriverTrafficSplit).await
 }
 
-async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Result<TrafficSplitView> {
-    let mut client = super::connect(socket_path).await?;
-    match client
-        .send_request(&request)
-        .await
-        .context("sending driver traffic split request")?
-    {
+fn view_from_event(event: FrontendEvent) -> Result<TrafficSplitView> {
+    match event {
         FrontendEvent::DriverTrafficSplitResult { split, routing } => {
             split
                 .validate()
@@ -132,11 +127,23 @@ async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Resu
             }
             Ok(TrafficSplitView { split, routing })
         }
+        FrontendEvent::WorkerTierDenied { denial } => {
+            bail!("driver traffic split request refused: {}", denial.message)
+        }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("driver traffic split request failed: {message}")
         }
         other => bail!("engine returned unexpected response: {other:?}"),
     }
+}
+
+async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Result<TrafficSplitView> {
+    let mut client = super::connect(socket_path).await?;
+    let event = client
+        .send_request(&request)
+        .await
+        .context("sending driver traffic split request")?;
+    view_from_event(event)
 }
 
 fn exclusions(view: &TrafficSplitView) -> Vec<String> {
@@ -147,7 +154,9 @@ fn exclusions(view: &TrafficSplitView) -> Vec<String> {
     }
 }
 
-fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
+/// `audited` is true only for the write path: the engine appends the audit
+/// record for the change before replying, so the CLI can say so.
+fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Result<String> {
     let exclusions = exclusions(view);
     if json {
         let mut result = serde_json::to_value(view.split)?;
@@ -163,6 +172,9 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
         }
         if !view.routing.pacing.is_empty() {
             result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
+        }
+        if audited {
+            result["audited"] = serde_json::Value::Bool(true);
         }
         Ok(serde_json::to_string(&result)?)
     } else {
@@ -221,6 +233,9 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
                 "Next increase: {}",
                 boss_engine_utils::iso8601::format_epoch_iso8601(cap.next_increase_epoch_s)
             ));
+        }
+        if audited {
+            lines.push("recorded in engine audit log".to_owned());
         }
         Ok(lines.join("\n"))
     }
@@ -391,11 +406,14 @@ pub(crate) async fn run_pacing(socket_path: &Option<String>, json: bool, args: P
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: TrafficSplitArgs) -> Result<()> {
-    let view = match args.into_target_split()? {
-        Some(target) => request(socket_path, FrontendRequest::SetDriverTrafficSplit { split: target }).await?,
-        None => read(socket_path).await?,
+    let (view, audited) = match args.into_target_split()? {
+        Some(target) => (
+            request(socket_path, FrontendRequest::SetDriverTrafficSplit { split: target }).await?,
+            true,
+        ),
+        None => (read(socket_path).await?, false),
     };
-    println!("{}", render(&view, json)?);
+    println!("{}", render_with_audit(&view, json, audited)?);
     Ok(())
 }
 
@@ -410,6 +428,10 @@ mod tests {
             split,
             routing: DriverEffectiveRouting::default(),
         }
+    }
+
+    fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
+        render_with_audit(view, json, false)
     }
 
     #[test]
@@ -538,6 +560,24 @@ mod tests {
         assert!(json.get("launch_enabled").is_none());
         assert!(json.get("effective_split").is_none());
         assert!(json.get("effective").is_none());
+    }
+
+    #[test]
+    fn write_output_acknowledges_the_audit_record_and_denials_render_cleanly() {
+        let view = configured_view(DriverTrafficSplit::new(0, 50, 0, 50));
+        let text = render_with_audit(&view, false, true).unwrap();
+        assert!(text.contains("recorded in engine audit log"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&render_with_audit(&view, true, true).unwrap()).unwrap();
+        assert_eq!(json["audited"], true);
+        let read_json: serde_json::Value =
+            serde_json::from_str(&render_with_audit(&view, true, false).unwrap()).unwrap();
+        assert!(read_json.get("audited").is_none());
+
+        let denial = boss_protocol::WorkerTierDenial::human_only("SetDriverTrafficSplit");
+        let err = view_from_event(FrontendEvent::WorkerTierDenied { denial }).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("refused"), "{message}");
+        assert!(!message.contains("unexpected response"), "{message}");
     }
 
     #[test]

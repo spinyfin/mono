@@ -580,6 +580,47 @@ async fn round_trip(server_state: Arc<ServerState>, peer_pid: Option<libc::pid_t
 }
 
 #[tokio::test]
+async fn registered_worker_under_coordinator_root_keeps_human_only_refusal_with_tier_off() {
+    let (state, _dir) = test_server_state();
+    state.feature_flags.set("worker_rpc_tier", false).unwrap();
+    state.set_boss_pid(self_pid());
+    state.worker_registry.register(self_pid(), "exec_worker");
+    assert!(
+        state.classify_peer(Some(self_pid())).is_worker(),
+        "worker registration must win over coordinator ancestry"
+    );
+
+    for name in ["blocking_waits", "blocking_waits_ab_split"] {
+        let before = state.feature_flags.is_enabled(name);
+        let set = serde_json::json!({"request_id": "worker-exp-set", "payload": {
+            "type": "set_feature_flag", "name": name, "enabled": !before, "source": "bossctl"
+        }})
+        .to_string();
+        let reply = round_trip(state.clone(), Some(self_pid()), &set).await;
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{name}: {reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{name}: {reply}");
+        assert_eq!(
+            state.feature_flags.is_enabled(name),
+            before,
+            "a refused worker write must not change the flag"
+        );
+
+        let unset = serde_json::json!({"request_id": "worker-exp-unset", "payload": {
+            "type": "unset_feature_flag", "name": name, "source": "bossctl"
+        }})
+        .to_string();
+        let reply = round_trip(state.clone(), Some(self_pid()), &unset).await;
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{name}: {reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{name}: {reply}");
+        assert_eq!(
+            state.feature_flags.is_enabled(name),
+            before,
+            "a refused worker unset must not change the flag"
+        );
+    }
+}
+
+#[tokio::test]
 async fn denied_verb_never_reaches_its_handler() {
     let (server_state, _dir) = enforcing_state("exec_abc");
     let db = &server_state.work_db;

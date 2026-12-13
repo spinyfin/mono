@@ -941,20 +941,18 @@ R::RunAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, Progr
 R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-R::SetCodexSolPercentage { .. } => {
-    ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
-}
+R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+    .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetDriverPacingOverride { .. } => {
     ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
 }
-R::SetDriverTrafficSplit { .. } => {
-    ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
-}
+R::SetDriverTrafficSplit { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+    .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny).with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
+R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny).with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -985,7 +983,7 @@ R::TrunkSetToken { .. } => ordered_unreplayable(WorkerAccess::Coordinator, Progr
 R::TrunkStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny).with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
+R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny).with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -1004,8 +1002,17 @@ R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator
 "#;
 
 #[test]
-fn human_only_coordinator_policy_covers_traffic_split_mutations() {
+fn conditional_coordinator_policy_covers_flag_and_allocation_mutations() {
     for request in [
+        FrontendRequest::SetFeatureFlag {
+            name: "background_coordinator".into(),
+            enabled: true,
+            source: None,
+        },
+        FrontendRequest::UnsetFeatureFlag {
+            name: "background_coordinator".into(),
+            source: None,
+        },
         FrontendRequest::SetDriverTrafficSplit {
             split: crate::DriverTrafficSplit {
                 claude: 25,
@@ -1020,7 +1027,11 @@ fn human_only_coordinator_policy_covers_traffic_split_mutations() {
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },
     ] {
         let contract = request_contract(&request);
-        assert_eq!(contract.coordinator, CoordinatorAccess::HumanOnly, "{request:?}");
+        assert_eq!(
+            contract.coordinator,
+            CoordinatorAccess::InteractiveConditional,
+            "{request:?}"
+        );
         assert_eq!(contract.worker, WorkerAccess::Runtime, "{request:?}");
         assert_eq!(contract.progression, ProgressionAccess::Deny, "{request:?}");
     }
@@ -1038,36 +1049,37 @@ fn human_only_coordinator_policy_covers_traffic_split_mutations() {
 fn coordinator_access_classifies_flag_and_allocation_rpcs() {
     use crate::CoordinatorAccess;
 
-    assert_eq!(
-        request_contract(&FrontendRequest::SetFeatureFlag {
+    for request in [
+        FrontendRequest::SetFeatureFlag {
             name: "blocking_waits".into(),
             enabled: true,
             source: None,
-        })
-        .coordinator,
-        CoordinatorAccess::TokenExperimentFlagOnly
-    );
-    assert_eq!(
-        request_contract(&FrontendRequest::UnsetFeatureFlag {
+        },
+        FrontendRequest::UnsetFeatureFlag {
             name: "blocking_waits".into(),
             source: None,
-        })
-        .coordinator,
-        CoordinatorAccess::TokenExperimentFlagOnly
-    );
-    assert_eq!(
-        request_contract(&FrontendRequest::SetDriverTrafficSplit {
+        },
+        FrontendRequest::SetDriverTrafficSplit {
             split: crate::DriverTrafficSplit::default(),
-        })
-        .coordinator,
-        CoordinatorAccess::HumanOnly
-    );
-    assert_eq!(
-        request_contract(&FrontendRequest::SetCodexSolPercentage { percentage: 50 }).coordinator,
-        CoordinatorAccess::HumanOnly
-    );
+        },
+        FrontendRequest::SetCodexSolPercentage { percentage: 50 },
+    ] {
+        assert_eq!(
+            request_contract(&request).coordinator,
+            CoordinatorAccess::InteractiveConditional,
+            "{request:?}"
+        );
+    }
     assert_eq!(
         request_contract(&FrontendRequest::ListFeatureFlags).coordinator,
         CoordinatorAccess::Allow
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::SetExperimentState {
+            name: "blocking_waits".into(),
+            state: "off".into(),
+        })
+        .coordinator,
+        CoordinatorAccess::HumanOnly
     );
 }

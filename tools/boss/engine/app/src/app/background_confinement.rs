@@ -36,45 +36,48 @@ impl ServerState {
         // do not let that session fall through to the legacy human surface.
         let background = matches!(peer, PeerClass::BackgroundCoordinator)
             || (peer_pid.is_none() && self.current_bg_coordinator_pid().is_some());
+        // Worker and progression registrations take precedence over Boss
+        // ancestry, so they must not inherit the interactive coordinator's
+        // conditional permission here. They keep their own tier denials and
+        // the contract-backed ancestry fallback in
+        // `worker_tier_denial_for_peer`.
         let interactive = !background
+            && !peer.is_agent()
             && (matches!(peer, PeerClass::Coordinator)
                 || self
                     .current_boss_pid()
                     .zip(peer_pid)
                     .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root])));
         let (reason, message) = match boss_protocol::request_contract(request).coordinator {
-            CoordinatorAccess::TokenExperimentFlagOnly if background => (
+            CoordinatorAccess::InteractiveConditional if background => (
                 WorkerTierDenialReason::HumanOnly,
-                "This action requires the human; coordinator sessions cannot authorize it.".to_owned(),
+                "This action requires the human; the background coordinator cannot authorize it.".to_owned(),
             ),
-            CoordinatorAccess::TokenExperimentFlagOnly if interactive => {
-                let flag_name = match request {
-                    R::SetFeatureFlag { name, .. } | R::UnsetFeatureFlag { name, .. } => name.as_str(),
-                    _ => unreachable!("TokenExperimentFlagOnly only applies to SetFeatureFlag/UnsetFeatureFlag"),
-                };
-                if !self
+            CoordinatorAccess::InteractiveConditional if interactive => {
+                if targets_coordinator_permission_switch(request) {
+                    (
+                        WorkerTierDenialReason::HumanOnly,
+                        format!(
+                            "Coordinator sessions may not change the coordinator permission switch ({}); this action requires the human.",
+                            boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
+                        ),
+                    )
+                } else if !self
                     .feature_flags
-                    .is_enabled(boss_feature_flags::COORDINATOR_EXPERIMENT_FLAGS_FLAG)
+                    .is_enabled(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG)
                 {
                     (
                         WorkerTierDenialReason::HumanOnly,
                         format!(
-                            "Coordinator sessions may not change feature flags while {} is switched off; this action requires the human.",
-                            boss_feature_flags::COORDINATOR_EXPERIMENT_FLAGS_FLAG
-                        ),
-                    )
-                } else if !boss_feature_flags::is_token_experiment_flag(flag_name) {
-                    (
-                        WorkerTierDenialReason::HumanOnly,
-                        format!(
-                            "Coordinator sessions may only change token-experiment flags; '{flag_name}' is not an experiment flag and requires the human."
+                            "Coordinator sessions may not change runtime configuration while {} is switched off; this action requires the human.",
+                            boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
                         ),
                     )
                 } else {
                     return None;
                 }
             }
-            CoordinatorAccess::TokenExperimentFlagOnly => return None,
+            CoordinatorAccess::InteractiveConditional => return None,
             CoordinatorAccess::Allow | CoordinatorAccess::HumanOnly => {
                 if !background {
                     return None;
@@ -172,6 +175,18 @@ impl ServerState {
             use_instead: None,
         })
     }
+}
+
+/// Whether a request names the coordinator permission switch itself. Only the
+/// human may change that flag; every other flag is an ordinary runtime
+/// configuration write for the interactive coordinator.
+fn targets_coordinator_permission_switch(request: &FrontendRequest) -> bool {
+    use FrontendRequest as R;
+    matches!(
+        request,
+        R::SetFeatureFlag { name, .. } | R::UnsetFeatureFlag { name, .. }
+            if name == boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
+    )
 }
 
 /// Deliberate read allowlist, independent of replay safety or queue selection.

@@ -194,12 +194,22 @@ pub enum CoordinatorAccess {
     /// Allowed for interactive coordinator callers (background coordinator
     /// still enforces its own read/event-mutation confinement).
     Allow,
-    /// Allowed for interactive coordinator callers only when the named feature
-    /// flag is a token-experiment flag and the coordinator permission flag is
-    /// enabled; background coordinator is denied.
-    TokenExperimentFlagOnly,
+    /// Allowed for interactive coordinator callers while the coordinator
+    /// permission switch is on. The switch itself stays human-only; the
+    /// background coordinator, workers, and progression sessions do not
+    /// inherit the interactive exception.
+    InteractiveConditional,
     /// Human-only: interactive and background coordinator callers are denied.
     HumanOnly,
+}
+
+impl CoordinatorAccess {
+    /// True when a non-coordinator peer inside the coordinator's process
+    /// ancestry must keep the human-only refusal rather than inheriting the
+    /// interactive coordinator's conditional permission.
+    pub const fn is_coordinator_gated(self) -> bool {
+        !matches!(self, Self::Allow)
+    }
 }
 /// Everything the client and the engine need to know about a request before
 /// they handle it.
@@ -750,21 +760,19 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::SetCodexSolPercentage { .. } => {
-            ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
-        }
+        R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+            .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetDriverPacingOverride { .. } => {
             ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }
-        R::SetDriverTrafficSplit { .. } => {
-            ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
-        }
+        R::SetDriverTrafficSplit { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+            .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
-            .with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
+            .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -804,7 +812,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
-            .with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
+            .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),

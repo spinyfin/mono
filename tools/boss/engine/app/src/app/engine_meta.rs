@@ -1344,18 +1344,40 @@ pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, req: FrontendReq
 }
 
 pub(super) async fn handle_codex_sol_percentage(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        peer_pid,
+        ..
+    } = ctx;
     let result = match req {
-        FrontendRequest::GetCodexSolPercentage => ctx.work_db.get_codex_sol_percentage(),
-        FrontendRequest::SetCodexSolPercentage { percentage } => ctx.work_db.set_codex_sol_percentage(percentage),
+        FrontendRequest::GetCodexSolPercentage => work_db.get_codex_sol_percentage(),
+        FrontendRequest::SetCodexSolPercentage { percentage } => {
+            let before = work_db.get_codex_sol_percentage().ok();
+            let result = work_db.set_codex_sol_percentage(percentage);
+            if let Ok(applied) = &result {
+                let caller_class = server_state.flag_change_caller_class(peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
+                boss_engine_runtime::audit::record_event(
+                    "codex_sol_percentage_changed",
+                    &serde_json::json!({
+                        "action": "set",
+                        "caller_class": caller_class,
+                        "setting": "codex_sol_percentage",
+                        "old_value": before,
+                        "new_value": applied,
+                        "request_id": request_id,
+                    }),
+                );
+            }
+            result
+        }
         _ => unreachable!(),
     };
     match result {
-        Ok(percentage) => send_response(
-            &ctx.sink,
-            &ctx.request_id,
-            FrontendEvent::CodexSolPercentage { percentage },
-        ),
-        Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
+        Ok(percentage) => send_response(&sink, &request_id, FrontendEvent::CodexSolPercentage { percentage }),
+        Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
 
@@ -1454,6 +1476,10 @@ pub(super) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: Frontend
     let FrontendRequest::SetDriverTrafficSplit { split } = req else {
         unreachable!()
     };
+    let before = ctx.work_db.get_driver_traffic_split().ok();
+    let caller_class = ctx
+        .server_state
+        .flag_change_caller_class(ctx.peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
     let reset_streaks = ctx
         .server_state
         .feature_flags
@@ -1461,7 +1487,7 @@ pub(super) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: Frontend
     let result = ctx
         .work_db
         .set_driver_traffic_split_with_streak_reset(split, reset_streaks);
-    reply_driver_traffic_split(ctx, split, result).await;
+    reply_driver_traffic_split(ctx, split, result, before, caller_class).await;
 }
 
 fn log_driver_traffic_split(split: DriverTrafficSplit, err: Option<&dyn std::fmt::Display>) {
@@ -1493,6 +1519,8 @@ async fn reply_driver_traffic_split(
     ctx: Dispatch,
     proposed: DriverTrafficSplit,
     result: anyhow::Result<DriverTrafficSplit>,
+    before: Option<DriverTrafficSplit>,
+    caller_class: &'static str,
 ) {
     let Dispatch {
         server_state,
@@ -1503,6 +1531,17 @@ async fn reply_driver_traffic_split(
     match result {
         Ok(applied) => {
             log_driver_traffic_split(applied, None);
+            boss_engine_runtime::audit::record_event(
+                "driver_traffic_split_changed",
+                &serde_json::json!({
+                    "action": "set",
+                    "caller_class": caller_class,
+                    "setting": "driver_traffic_split",
+                    "old_value": before,
+                    "new_value": applied,
+                    "request_id": request_id,
+                }),
+            );
             server_state.publish_driver_availability_if_changed().await;
             send_response(&sink, &request_id, server_state.traffic_split_event());
         }
