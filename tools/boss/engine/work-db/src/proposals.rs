@@ -629,7 +629,10 @@ impl WorkDb {
             // that moment.
             if matches!(
                 input.kind,
-                ProposalKind::ReviewGuide | ProposalKind::FindingDisposition | ProposalKind::ReviewOutcomes
+                ProposalKind::ReviewGuide
+                    | ProposalKind::FindingDisposition
+                    | ProposalKind::ReviewOutcomes
+                    | ProposalKind::EffortEscalation
             ) && let Some(ApplyDecision::Rejected(reason)) = &apply_decision
             {
                 return Ok(Err(ProposalSubmissionError::new(

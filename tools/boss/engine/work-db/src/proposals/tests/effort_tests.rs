@@ -637,3 +637,103 @@ fn auto_apply_effort_escalation_files_a_worker_escalation_attention() {
     assert!(item.body_markdown.contains("multi-subsystem race"));
     assert!(item.body_markdown.contains("large"));
 }
+
+#[test]
+fn effort_escalation_refuses_level_not_strictly_above_execution_level() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Rebase with conflicts");
+    db.update_work_item(
+        &chore_id,
+        WorkItemPatch {
+            effort_level: Some("large".to_owned()),
+            effort_matched_rule: Some("worker escalation".to_owned()),
+            effort_reasons: Some("initial escalation".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_execution_launch_config(&execution_id, "claude", "opus", Some(boss_protocol::EffortLevel::Large))
+        .unwrap();
+
+    for requested in ["large", "medium", "small", "trivial"] {
+        let payload_json = serde_json::json!({
+            "requested_level": requested,
+            "reason": "still needs effort",
+        })
+        .to_string();
+        let err = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &execution_id,
+                    work_item_id: &chore_id,
+                    kind: ProposalKind::EffortEscalation,
+                    payload_json: &payload_json,
+                    idempotency_key: &format!("esc-refuse-{requested}"),
+                },
+                ProposalApplyFlags {
+                    auto_apply_effort_escalation: true,
+                    background_coordinator: true,
+                    ..ProposalApplyFlags::default()
+                },
+            )
+            .unwrap()
+            .expect_err("escalation not strictly above current execution effort must be refused");
+
+        assert_eq!(err.code, ProposalErrorCode::NotAccepted);
+        assert!(
+            err.message.contains("large"),
+            "error must state current level `large`: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("continue the work"),
+            "error must tell worker to continue the work: {}",
+            err.message
+        );
+    }
+
+    let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert!(
+        db.list_effort_escalations_for_product(&task.product_id, None)
+            .unwrap()
+            .is_empty(),
+        "refused escalation must not record an effort_escalations row",
+    );
+    assert!(
+        db.list_gatekeeper_events_for_item(&chore_id).unwrap().is_empty(),
+        "refused escalation must not raise a gatekeeper event",
+    );
+    assert!(
+        db.list_worker_proposals_for_work_item(&chore_id, Some(ProposalKind::EffortEscalation), None)
+            .unwrap()
+            .is_empty(),
+        "refused escalation must not persist a worker_proposals row",
+    );
+
+    // Escalating strictly above `large` (to `max`) is still accepted.
+    let max_payload = serde_json::json!({
+        "requested_level": "max",
+        "reason": "genuinely needs max",
+    })
+    .to_string();
+    let accepted = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &chore_id,
+                kind: ProposalKind::EffortEscalation,
+                payload_json: &max_payload,
+                idempotency_key: "esc-accept-max",
+            },
+            ProposalApplyFlags {
+                auto_apply_effort_escalation: true,
+                background_coordinator: true,
+                ..ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.proposal.state, ProposalState::Applied);
+}

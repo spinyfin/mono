@@ -333,3 +333,74 @@ async fn a_worker_can_fix_and_retry_after_a_validation_error() {
     );
     assert_eq!(proposal.kind, ProposalKind::EffortEscalation);
 }
+
+#[tokio::test]
+async fn effort_escalation_same_level_is_refused_without_cancelling_or_raising_gatekeeper() {
+    let fx = WorkerFixture::new_running();
+    fx.server_state
+        .feature_flags
+        .set("background_coordinator", true)
+        .unwrap();
+    fx.server_state
+        .work_db
+        .update_work_item(
+            &fx.work_item_id,
+            boss_protocol::WorkItemPatch {
+                effort_level: Some("large".to_owned()),
+                effort_matched_rule: Some("worker escalation".to_owned()),
+                effort_reasons: Some("prior escalation".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fx.server_state
+        .work_db
+        .record_execution_launch_config(
+            &fx.execution_id,
+            "claude",
+            "opus",
+            Some(boss_protocol::EffortLevel::Large),
+        )
+        .unwrap();
+
+    let err = rejected(
+        submit(
+            &fx,
+            ProposalKind::EffortEscalation,
+            json!({"requested_level": "large", "reason": "still complex"}),
+        )
+        .await,
+    );
+    assert_eq!(err.code, ProposalErrorCode::NotAccepted);
+    assert!(
+        err.message.contains("large"),
+        "error must state current level `large`: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("continue the work"),
+        "error must tell worker to continue the work: {}",
+        err.message
+    );
+
+    let exec = fx.server_state.work_db.get_execution(&fx.execution_id).unwrap();
+    assert_eq!(
+        exec.status,
+        ExecutionStatus::Running,
+        "running execution must not be cancelled when escalation is refused",
+    );
+    let executions = fx.server_state.work_db.list_executions(Some(&fx.work_item_id)).unwrap();
+    assert_eq!(
+        executions.len(),
+        1,
+        "no new execution may be queued when escalation is refused; got {executions:?}",
+    );
+    assert!(
+        fx.server_state
+            .work_db
+            .list_gatekeeper_events_for_item(&fx.work_item_id)
+            .unwrap()
+            .is_empty(),
+        "refused escalation must not raise a gatekeeper event",
+    );
+}
