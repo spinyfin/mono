@@ -215,17 +215,30 @@ impl WorkDb {
             } else {
                 false
             };
+            let is_new = prior_governing.as_ref().map(|prior| prior.id.as_str()) != Some(execution.id.as_str());
+            let parked_for_driver_wait = tx
+                .query_row(
+                    "SELECT dispatch_not_before_source IN (?2, ?3, ?4) FROM work_executions WHERE id=?1",
+                    params![
+                        execution.id,
+                        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+                        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+                        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
+                    ],
+                    |row| row.get::<_, Option<bool>>(0),
+                )?
+                .unwrap_or(false);
             let is_live_status = matches!(
                 execution.status,
                 ExecutionStatus::Claimed | ExecutionStatus::Running | ExecutionStatus::WaitingHuman
             );
-            if !claimed && !is_live_status {
-                // Refused claim (parked item, provider hold, gating prereq,
-                // driver allocation refusal): never leave an explicit-start
-                // grant behind on an unclaimed row.
+            let intentionally_parked_new = is_new && allocation_refusal.is_none() && parked_for_driver_wait;
+            if !claimed && !is_live_status && !intentionally_parked_new {
+                // Refused claim (parked item, provider hold on an existing row,
+                // gating prereq, driver allocation refusal): never leave an
+                // explicit-start grant behind on an unclaimed row.
                 super::dispatch_claim::restore_explicit_start_stamp(tx, &execution.id, &prior_start_stamp)?;
             }
-            let is_new = prior_governing.as_ref().map(|prior| prior.id.as_str()) != Some(execution.id.as_str());
             let rollback = if claimed {
                 match prior_governing {
                     Some(prior) if prior.id == execution.id => match prior.status {
@@ -251,21 +264,7 @@ impl WorkDb {
                     },
                     _ => Some(BoardExecutionRollback::CancelNew),
                 }
-            } else if is_new
-                && allocation_refusal.is_none()
-                && !tx
-                    .query_row(
-                        "SELECT dispatch_not_before_source IN (?2, ?3, ?4) FROM work_executions WHERE id=?1",
-                        params![
-                            execution.id,
-                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
-                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
-                        ],
-                        |row| row.get::<_, Option<bool>>(0),
-                    )?
-                    .unwrap_or(false)
-            {
+            } else if is_new && allocation_refusal.is_none() && !parked_for_driver_wait {
                 Some(BoardExecutionRollback::CancelUnclaimedNew)
             } else {
                 None
