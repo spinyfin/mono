@@ -489,11 +489,11 @@ fn latest_trunk_queue_leaf_for_branch<'a>(
 }
 
 /// Extract a non-empty `detailsUrl` (falling back to `targetUrl`) from a check leaf.
-fn leaf_details_url(leaf: &serde_json::Value) -> Option<String> {
+pub(crate) fn leaf_details_url(leaf: &serde_json::Value) -> Option<String> {
     leaf.get("detailsUrl")
         .and_then(|v| v.as_str())
-        .or_else(|| leaf.get("targetUrl").and_then(|v| v.as_str()))
         .filter(|s| !s.is_empty())
+        .or_else(|| leaf.get("targetUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
         .map(str::to_owned)
 }
 

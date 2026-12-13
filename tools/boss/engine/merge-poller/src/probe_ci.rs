@@ -3,7 +3,9 @@
 use boss_observation_contracts::ci_observations::{CheckRole, CiCheck, CiChecks, CiCompleteness};
 use serde_json::Value;
 
-use crate::classify::{latest_check_leaves, leaf_check_name, leaf_matches_check_name, review_signal_checks_for_owner};
+use crate::classify::{
+    latest_check_leaves, leaf_check_name, leaf_details_url, leaf_matches_check_name, review_signal_checks_for_owner,
+};
 use crate::{OpenPrCiStatus, TRUNK_QUEUE_CHECK_NAME_PREFIX};
 
 pub(crate) fn capture_checks(root: &Value, owner: &str, status: OpenPrCiStatus) -> CiChecks {
@@ -32,12 +34,7 @@ pub(crate) fn capture_checks(root: &Value, owner: &str, status: OpenPrCiStatus) 
             CiCheck::builder()
                 .name(name)
                 .verdict(boss_github::classify_rollup_leaf(leaf))
-                .maybe_details_url(
-                    leaf["detailsUrl"]
-                        .as_str()
-                        .or_else(|| leaf["targetUrl"].as_str())
-                        .map(str::to_owned),
-                )
+                .maybe_details_url(leaf_details_url(leaf))
                 .required(leaf["isRequired"].as_bool().unwrap_or(true))
                 .role(role)
                 .maybe_status(

@@ -272,16 +272,34 @@ impl CiObservations {
 
     /// Interests whose cadence has elapsed and that are not already in flight.
     pub fn due_urls(&self) -> Vec<String> {
+        self.due_within(Duration::ZERO)
+    }
+
+    /// Interests due now, plus those due within `window`. URLs still in the
+    /// future are pulled forward to now so a following [`Self::claim`] can
+    /// take them in the same batch — the coalescing the poller applies to
+    /// staggered adaptive timers.
+    pub fn due_within(&self, window: Duration) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
         state.prune();
         let now = Instant::now();
+        let cutoff = now + window;
         let mut urls: Vec<_> = state
             .entries
             .iter()
-            .filter(|(_, e)| !e.in_flight && e.due <= now)
+            .filter(|(_, e)| !e.in_flight && e.due <= cutoff)
             .map(|(url, _)| url.clone())
             .collect();
         urls.sort();
+        if !window.is_zero() {
+            for url in &urls {
+                if let Some(entry) = state.entries.get_mut(url)
+                    && entry.due > now
+                {
+                    entry.due = now;
+                }
+            }
+        }
         urls
     }
 
