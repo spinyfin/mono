@@ -673,7 +673,7 @@ fn diagnose_ci(f: &BlockedFacts) -> Diagnosis {
                 return Diagnosis::human(
                     Category::CiTransientExhausted,
                     format!(
-                        "CI retry budget exhausted ({}/{}): {} in {}; retry the job by hand",
+                        "CI retry budget exhausted ({}/{}): {} in {}; use Merge to retry",
                         t.attempt, t.budget, t.summary, t.check_name
                     ),
                 );
@@ -682,7 +682,7 @@ fn diagnose_ci(f: &BlockedFacts) -> Diagnosis {
                 return Diagnosis::human(
                     Category::CiTransientExhausted,
                     format!(
-                        "CI retry of {} ({}) could not be requested; retry the job by hand",
+                        "CI retry of {} ({}) could not be requested; use Merge to retry",
                         t.check_name, t.summary
                     ),
                 );

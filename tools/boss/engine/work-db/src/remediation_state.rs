@@ -51,9 +51,6 @@ pub(crate) fn pushed_head_for_revision_attempt(
     let Some((Some(revision), after, trigger_raw)) = row else {
         return Ok(None);
     };
-    if let Some(existing) = after.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        return Ok(Some(existing));
-    }
     let trigger_head = trigger_raw.as_deref().map(|raw| {
         if table == "ci_remediations" {
             crate::merge_queue_rebounce_pr_head(raw).trim()
@@ -61,6 +58,13 @@ pub(crate) fn pushed_head_for_revision_attempt(
             raw.trim()
         }
     });
+    let usable = |pushed: &str| match trigger_head {
+        Some(t) if !t.is_empty() && !t.starts_with("trunk:") => pushed != t,
+        _ => true,
+    };
+    // Prefer the most recent execution contribution, including a newer
+    // `revision_stop_contributed_head` over an older moved `pr_head_after`.
+    // Fall back to the stored column only when no execution contributed.
     let candidate: Option<String> = conn
         .query_row(
             "SELECT COALESCE(
@@ -83,10 +87,7 @@ pub(crate) fn pushed_head_for_revision_attempt(
                            OR TRIM(pr_head_after) != TRIM(pr_head_before)))
                      OR (NULLIF(TRIM(revision_stop_contributed_head), '') IS NOT NULL
                          AND TRIM(revision_stop_contributed_head) != COALESCE(TRIM(pr_head_before), '')))
-              ORDER BY (NULLIF(TRIM(pr_head_after), '') IS NOT NULL
-                        AND (NULLIF(TRIM(pr_head_before), '') IS NULL
-                             OR TRIM(pr_head_after) != TRIM(pr_head_before))) DESC,
-                       finished_at IS NULL,
+              ORDER BY finished_at IS NULL,
                        CAST(finished_at AS INTEGER) DESC,
                        id DESC
               LIMIT 1",
@@ -95,10 +96,13 @@ pub(crate) fn pushed_head_for_revision_attempt(
         )
         .optional()?
         .flatten();
-    Ok(candidate.filter(|pushed| match trigger_head {
-        Some(t) if !t.is_empty() && !t.starts_with("trunk:") => pushed.as_str() != t,
-        _ => true,
-    }))
+    if let Some(pushed) = candidate.filter(|head| usable(head)) {
+        return Ok(Some(pushed));
+    }
+    Ok(after
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .filter(|pushed| usable(pushed)))
 }
 
 pub(crate) fn agent_conflict_revision_failed_without_head(
@@ -277,63 +281,6 @@ pub(crate) fn finalize_remediation_attempts_if_revision_dead_in_tx(
         return Ok(());
     }
     finalize_remediation_attempts_for_revision_end_in_tx(conn, work_item_id, reason, false)
-}
-
-pub(crate) fn rearm_remediation_attempt_for_restarted_revision_in_tx(
-    conn: &Connection,
-    revision_task_id: &str,
-) -> Result<()> {
-    conn.execute(
-        "UPDATE ci_remediations
-            SET status         = 'pending',
-                failure_reason = NULL,
-                finished_at    = NULL
-          WHERE id = (
-                SELECT c.id FROM ci_remediations c
-                 WHERE c.revision_task_id = ?1
-                   AND c.status = 'failed'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM ci_remediations newer
-                        WHERE newer.work_item_id = c.work_item_id
-                          AND newer.id != c.id
-                          AND (newer.status IN ('pending', 'running')
-                               OR newer.created_at > c.created_at
-                               OR (newer.created_at = c.created_at AND newer.id > c.id))
-                   )
-                 ORDER BY c.created_at DESC, c.id DESC
-                 LIMIT 1
-          )",
-        [revision_task_id],
-    )?;
-    conn.execute(
-        "UPDATE conflict_resolutions
-            SET status         = 'pending',
-                failure_reason = NULL,
-                finished_at    = NULL
-          WHERE id = (
-                SELECT cr.id FROM conflict_resolutions cr
-                 WHERE cr.revision_task_id = ?1
-                   AND cr.status = 'failed'
-                   AND cr.failure_reason LIKE ?2 || '%'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM conflict_resolutions newer
-                        WHERE newer.work_item_id = cr.work_item_id
-                          AND newer.id != cr.id
-                          AND newer.event_source NOT IN ('speculative_predicted', ?3)
-                          AND (newer.status IN ('pending', 'running')
-                               OR newer.created_at > cr.created_at
-                               OR (newer.created_at = cr.created_at AND newer.id > cr.id))
-                   )
-                 ORDER BY cr.created_at DESC, cr.id DESC
-                 LIMIT 1
-          )",
-        params![
-            revision_task_id,
-            CONFLICT_AGENT_REVISION_FAILED_PREFIX,
-            crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
-        ],
-    )?;
-    Ok(())
 }
 
 fn is_superseded_ci_abandon_reason(reason: Option<&str>) -> bool {

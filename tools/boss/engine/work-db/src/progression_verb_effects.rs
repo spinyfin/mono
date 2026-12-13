@@ -48,13 +48,21 @@ pub(super) fn stamp_progression_actor(conn: &Connection, id: &str) -> Result<()>
 /// Revisions are always parented on their chain root. An `in_review` revision
 /// has delivered and no longer blocks a new attempt, unless its implementation
 /// has been restarted. The PR may need another fix before it can merge.
+///
+/// Match the task stamp or the originating execution: a progression restart of
+/// a CI-fix or conflict-fix revision keeps `ci-fix:` / `merge-conflict:` on
+/// the task and records `progression:%` on the first execution.
 pub(super) fn open_progression_revision(conn: &Connection, root: &str) -> Result<Option<String>> {
     let writer = live_chain_writer_sql("t");
     Ok(conn
         .query_row(
             &format!(
                 "SELECT id FROM tasks t
-             WHERE kind = 'revision' AND parent_task_id = ?1 AND created_via LIKE 'progression:%'
+             WHERE kind = 'revision' AND parent_task_id = ?1
+               AND (t.created_via LIKE 'progression:%'
+                    OR COALESCE((SELECT e.created_via FROM work_executions e
+                                  WHERE e.work_item_id = t.id
+                                  ORDER BY e.created_at ASC, e.id ASC LIMIT 1), '') LIKE 'progression:%')
                AND deleted_at IS NULL AND status NOT IN ('done', 'archived')
                AND (status <> 'in_review' OR {writer})
              ORDER BY created_at, id LIMIT 1"
@@ -391,6 +399,59 @@ struct RestartOpts<'a> {
     brief_addendum: Option<(&'a str, &'a str)>,
 }
 
+fn stalled_linked_revision(conn: &Connection, revision_task_id: Option<&str>) -> Result<Option<Task>> {
+    let Some(rev_id) = revision_task_id else {
+        return Ok(None);
+    };
+    Ok(query_task(conn, rev_id)?.filter(|rev| {
+        rev.kind == TaskKind::Revision
+            && rev.deleted_at.is_none()
+            && !rev.status.is_terminal()
+            && rev.status != TaskStatus::InReview
+    }))
+}
+
+fn latest_failed_ci_remediation(conn: &Connection, work_item_id: &str) -> Result<Option<CiRemediation>> {
+    let id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM ci_remediations
+              WHERE work_item_id = ?1 AND status = 'failed'
+              ORDER BY created_at DESC, id DESC
+              LIMIT 1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => crate::mappers::query_ci_remediation(conn, &id),
+        None => Ok(None),
+    }
+}
+
+fn latest_failed_conflict_resolution(conn: &Connection, work_item_id: &str) -> Result<Option<ConflictResolution>> {
+    let id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM conflict_resolutions
+              WHERE work_item_id = ?1
+                AND status = 'failed'
+                AND failure_reason LIKE ?2 || '%'
+                AND event_source NOT IN ('speculative_predicted', ?3)
+              ORDER BY created_at DESC, id DESC
+              LIMIT 1",
+            params![
+                work_item_id,
+                crate::remediation_state::CONFLICT_AGENT_REVISION_FAILED_PREFIX,
+                crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => crate::mappers::query_conflict_resolution(conn, &id),
+        None => Ok(None),
+    }
+}
+
 fn restart_in_review_ci_remediation_revision(
     conn: &Connection,
     pending: &mut PendingEvents,
@@ -402,21 +463,23 @@ fn restart_in_review_ci_remediation_revision(
     let attempts = crate::blocking::active_ci_remediations_in_tx(conn, &item.id)?;
     let mut candidate = None;
     for attempt in &attempts {
-        let revision = match attempt.revision_task_id.as_deref() {
-            Some(rev_id) => query_task(conn, rev_id)?.filter(|rev| {
-                rev.kind == TaskKind::Revision
-                    && rev.deleted_at.is_none()
-                    && !rev.status.is_terminal()
-                    && rev.status != TaskStatus::InReview
-            }),
-            None => None,
-        };
-        if let Some(revision) = revision {
+        if let Some(revision) = stalled_linked_revision(conn, attempt.revision_task_id.as_deref())? {
             candidate = Some((attempt, revision));
             break;
         }
     }
-    let Some((attempt, revision)) = candidate else {
+    let failed = if candidate.is_none() {
+        latest_failed_ci_remediation(conn, &item.id)?
+    } else {
+        None
+    };
+    let Some((attempt, revision)) = (if let Some(found) = candidate {
+        Some(found)
+    } else if let Some(attempt) = failed.as_ref() {
+        stalled_linked_revision(conn, attempt.revision_task_id.as_deref())?.map(|revision| (attempt, revision))
+    } else {
+        None
+    }) else {
         let message = if let Some(newest) = attempts.first() {
             format!(
                 "{} has active CI remediation {} with no stalled CI-fix revision to restart; \
@@ -489,7 +552,6 @@ fn restart_in_review_ci_remediation_revision(
         ),
     )?;
     stamp_progression_actor(conn, &revision.id)?;
-    crate::remediation_state::rearm_remediation_attempt_for_restarted_revision_in_tx(conn, &revision.id)?;
     stage_task_board_change(pending, conn, &revision.id)?;
     Ok(execution)
 }
@@ -735,21 +797,23 @@ fn restart_in_review_conflict_remediation_revision(
     drop(stmt);
     let mut candidate = None;
     for attempt in &attempts {
-        let revision = match attempt.revision_task_id.as_deref() {
-            Some(rev_id) => query_task(conn, rev_id)?.filter(|rev| {
-                rev.kind == TaskKind::Revision
-                    && rev.deleted_at.is_none()
-                    && !rev.status.is_terminal()
-                    && rev.status != TaskStatus::InReview
-            }),
-            None => None,
-        };
-        if let Some(revision) = revision {
+        if let Some(revision) = stalled_linked_revision(conn, attempt.revision_task_id.as_deref())? {
             candidate = Some((attempt, revision));
             break;
         }
     }
-    let Some((attempt, revision)) = candidate else {
+    let failed = if candidate.is_none() {
+        latest_failed_conflict_resolution(conn, &item.id)?
+    } else {
+        None
+    };
+    let Some((attempt, revision)) = (if let Some(found) = candidate {
+        Some(found)
+    } else if let Some(attempt) = failed.as_ref() {
+        stalled_linked_revision(conn, attempt.revision_task_id.as_deref())?.map(|revision| (attempt, revision))
+    } else {
+        None
+    }) else {
         return Ok(None);
     };
     refuse_restart_holds(conn, &revision, verb)?;
@@ -805,7 +869,6 @@ fn restart_in_review_conflict_remediation_revision(
         ),
     )?;
     stamp_progression_actor(conn, &revision.id)?;
-    crate::remediation_state::rearm_remediation_attempt_for_restarted_revision_in_tx(conn, &revision.id)?;
     stage_task_board_change(pending, conn, &revision.id)?;
     Ok(Some(execution))
 }
@@ -1033,9 +1096,6 @@ fn restart_item_inner(
             ),
         )?;
         stamp_progression_actor(conn, &item.id)?;
-        if item.kind == TaskKind::Revision {
-            crate::remediation_state::rearm_remediation_attempt_for_restarted_revision_in_tx(conn, &item.id)?;
-        }
         execution
     };
     // The churn guard's window and the brief's redispatch allowance count by this

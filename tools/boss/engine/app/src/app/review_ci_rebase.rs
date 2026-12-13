@@ -253,8 +253,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                             return;
                         }
                     };
-                let intent_recorded =
-                    remember_merge_request(&work_db, &work_item_id, &pr_url, probe.head_ref_oid.as_deref());
                 struct ProbedOpenChecker {
                     head_sha: Option<String>,
                     head_ref_name: Option<String>,
@@ -284,6 +282,8 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 .await
                 {
                     Ok(_granted) => {
+                        let intent_recorded =
+                            remember_merge_request(&work_db, &work_item_id, &pr_url, probe.head_ref_oid.as_deref());
                         let kept = intent_recorded
                             && work_db
                                 .attach_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmation)
@@ -339,7 +339,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 &sink,
                 &request_id,
                 &work_item_id,
-                "This PR needs an update before merging; rebase it manually and try again.".to_owned(),
+                "This PR needs an update before merging; automatic rebase is turned off.".to_owned(),
             );
             return;
         }
@@ -617,7 +617,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 let detail = merge_error(
                     &work_item_id,
                     Some(&pr_url),
-                    "This PR's lockfile could not be updated; resolve it manually and try merging again.",
+                    "This PR's lockfile could not be updated; use Merge to retry.",
                     &diagnostic,
                 );
                 if work_db

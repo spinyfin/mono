@@ -151,3 +151,77 @@ fn ci_card_state_matches_open_snapshot_for_every_parent_shape() {
     db.clear_ci_failure_signal_only(&chore.id).unwrap();
     check("clear");
 }
+
+#[test]
+fn pushed_head_prefers_latest_execution_over_stored_column() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
+    let chore = create_test_chore_manual(&db, product.id.clone(), "open PR");
+    let pr_url = "https://github.com/foo/bar/pull/42";
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: product.id.clone(),
+            work_item_id: chore.id.clone(),
+            pr_url: pr_url.into(),
+            pr_number: 42,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: "trigger-head".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: "[]".into(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    let revision = super::insert_ci_fix_revision_row(&db, &product.id, &chore.id, &attempt.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET revision_task_id = ?1, head_sha_after = 'old-head' WHERE id = ?2",
+            params![revision, attempt.id],
+        )
+        .unwrap();
+    let older = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    let newer = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions
+                SET pr_head_before = 'trigger-head',
+                    pr_head_after = 'old-head',
+                    finished_at = '100'
+              WHERE id = ?1",
+            [&older.id],
+        )
+        .unwrap();
+    db.set_revision_stop_contributed_head(&newer.id, "new-head").unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET pr_head_before = 'trigger-head', finished_at = '200' WHERE id = ?1",
+            [&newer.id],
+        )
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let pushed = crate::remediation_state::pushed_head_for_revision_attempt(&conn, "ci_remediations", &attempt.id)
+        .unwrap()
+        .expect("latest execution contribution");
+    assert_eq!(pushed, "new-head");
+}

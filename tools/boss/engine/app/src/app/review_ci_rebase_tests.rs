@@ -810,6 +810,70 @@ async fn ci_failure_up_to_date_branch_refuses_when_not_exhausted_and_retries_whe
     }
 }
 
+/// Exhausted Merge click that cannot grant a CI-fix attempt must refuse
+/// without leaving a standing merge request behind.
+#[tokio::test]
+async fn exhausted_ci_retry_grant_failure_does_not_record_merge_request() {
+    let server = MockServer::start().await;
+    let pr_url = "https://github.com/spinyfin/mono/pull/4031";
+    let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-old"));
+    let cube = RebaseCube::clean_pushed();
+    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BLOCKED"), false);
+    let (state, _temp) = test_server(
+        trunk_client_for(server.uri()),
+        direct_executor.clone(),
+        cube.clone(),
+        probe.clone(),
+    );
+    let (product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-exhausted-grant-fail", pr_url, true, false);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (id, product_id, kind, name, description, status, created_at, updated_at, autostart, created_via, parent_task_id)
+             VALUES ('task_grant_block', ?1, 'revision', 'Fix failing CI on PR', '', 'active', ?2, ?2, 0, 'ci-fix:grant-block', ?3)",
+            [&product_id, &now, &chore_id],
+        )
+        .unwrap();
+    assert!(state.work_db.has_in_flight_ci_fix_revision(&chore_id).unwrap());
+    let confirmed_revisions = state.work_db.open_merge_revisions(&chore_id).unwrap();
+    assert!(
+        !confirmed_revisions.is_empty(),
+        "the in-flight CI-fix revision must require merge confirmation"
+    );
+    let sink = make_session_sink();
+
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            work_item_id: chore_id.clone(),
+            confirmed_revisions,
+        },
+    )
+    .await;
+
+    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .expect("expected grant refusal");
+    match envelope.payload {
+        FrontendEvent::WorkError { message } => {
+            assert!(
+                message.contains("Could not start another automatic CI-fix attempt"),
+                "unexpected refusal message: {message}"
+            );
+            assert_plain_merge_message(&message);
+        }
+        other => panic!("expected WorkError refusal, got {other:?}"),
+    }
+    assert!(
+        state.work_db.active_merge_intent(&chore_id, pr_url).unwrap().is_none(),
+        "a refused grant must not leave a standing merge request"
+    );
+}
+
 /// (d) Rebased head still red → returns to existing CI-failure handling with
 /// visible reason `"rebased onto main; CI still failing"`, disarms auto-merge,
 /// does not merge, and does not loop rebases. Also verifies stale probes for the
@@ -1278,7 +1342,7 @@ async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
-                message.contains("rebase it manually"),
+                message.contains("automatic rebase is turned off"),
                 "unexpected refusal message: {message}"
             );
             assert_plain_merge_message(&message);
@@ -2581,7 +2645,7 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
             RefusalCase::LockfileRegenerationFailed => {
                 assert_eq!(
                     task.blocked_detail.as_deref(),
-                    Some("This PR's lockfile could not be updated; resolve it manually and try merging again.")
+                    Some("This PR's lockfile could not be updated; use Merge to retry.")
                 );
                 let reasons: Vec<String> = state
                     .work_db

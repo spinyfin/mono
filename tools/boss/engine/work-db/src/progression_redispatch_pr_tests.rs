@@ -581,3 +581,80 @@ fn in_review_ci_failure_redispatch_falls_back_to_older_active_attempt_with_stall
     assert_eq!(execution2.kind, ExecutionKind::RevisionImplementation);
     assert_eq!(execution2.work_item_id, s.ci_fix);
 }
+
+#[test]
+fn in_review_ci_remediation_redispatch_restarts_after_failed_attempt() {
+    let fx = fx();
+    let s = seed_stalled_merge_queue_remediation(&fx);
+    fx.sql(&format!(
+        "UPDATE ci_remediations
+            SET status = 'failed',
+                failure_reason = 'execution_failed',
+                finished_at = CAST(created_at AS INTEGER) + 1
+          WHERE id = '{}'",
+        s.attempt_id
+    ));
+    let run = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+    let restarted_exec_id = fx.applied(&run, ProposalKind::Redispatch, json!({}));
+    let restarted = fx.db.get_execution(&restarted_exec_id).unwrap();
+    assert_eq!(restarted.kind, ExecutionKind::RevisionImplementation);
+    assert_eq!(restarted.work_item_id, s.ci_fix);
+    let attempt = fx.db.get_ci_remediation(&s.attempt_id).unwrap().unwrap();
+    assert_eq!(attempt.status, "pending");
+    assert!(attempt.failure_reason.is_none());
+    assert!(attempt.head_sha_after.is_none());
+}
+
+#[test]
+fn in_review_conflict_remediation_redispatch_restarts_after_failed_attempt() {
+    let fx = fx();
+    let parent = fx.pr_item("Conflicting in-review PR", "success");
+    let pr_url = fx.task(&parent).pr_url.expect("pr_item binds a PR");
+    fx.sql(&format!(
+        "UPDATE tasks SET pr_mergeable_state = 'CONFLICTING' WHERE id = '{parent}'"
+    ));
+    let attempt = fx
+        .db
+        .insert_conflict_resolution(ConflictResolutionInsertInput {
+            product_id: fx.product.clone(),
+            work_item_id: parent.clone(),
+            pr_url: pr_url.clone(),
+            pr_number: 4756,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("base-1".into()),
+            head_sha_before: Some("head-approved".into()),
+        })
+        .unwrap()
+        .unwrap();
+    let revision = fx.revision_of(&parent, "Resolve merge conflict with main", "todo");
+    fx.sql(&format!(
+        "UPDATE tasks SET created_via = 'merge-conflict:{attempt}', autostart = 0 WHERE id = '{revision}';
+         UPDATE conflict_resolutions
+            SET revision_task_id = '{revision}',
+                status = 'failed',
+                failure_reason = 'agent_revision_failed:execution_failed',
+                finished_at = CAST(created_at AS INTEGER) + 1
+          WHERE id = '{attempt}'",
+        attempt = attempt.id
+    ));
+    fx.db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Cancelled)
+                .build(),
+        )
+        .unwrap();
+
+    let run = fx.run(&parent, FINGERPRINT, "S5_merge_conflict");
+    let restarted_exec_id = fx.applied(&run, ProposalKind::Redispatch, json!({}));
+    let restarted = fx.db.get_execution(&restarted_exec_id).unwrap();
+    assert_eq!(restarted.kind, ExecutionKind::RevisionImplementation);
+    assert_eq!(restarted.work_item_id, revision);
+    let row = fx.db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
+    assert_eq!(row.status, "pending");
+    assert!(row.failure_reason.is_none());
+    assert!(row.head_sha_after.is_none());
+}

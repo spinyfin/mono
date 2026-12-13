@@ -2970,3 +2970,6 @@ fn recovery_cannot_enter_between_claim_commit_and_live_registration() {
         drop(guard);
     });
 }
+
+#[path = "merge_intent_failed_repair_tests.rs"]
+mod failed_repair;

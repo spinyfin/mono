@@ -25,9 +25,10 @@ pub(crate) fn active_ci_remediations_in_tx(conn: &Connection, work_item_id: &str
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
 
-/// The head a fix's revision pushed, read from the revision's own executions
-/// (`work_executions.pr_head_after`, the commit GitHub confirmed for that
-/// revision run), when the attempt's `head_sha_after` is still unset.
+/// The head a fix's revision pushed, when the attempt's `head_sha_after` is
+/// still unset. Shares [`crate::remediation_state::pushed_head_for_revision_attempt`]
+/// so copy-onto-ended and merge-intent accounting see the same latest
+/// execution contribution.
 ///
 /// When retirement runs before the revision finishes, `pr_head_after` is not
 /// yet written and `record_worker_pr_completion` later copies the confirmed
@@ -40,28 +41,20 @@ pub(crate) fn revision_pushed_head_for_attempt(
     attempt_id: &str,
 ) -> Result<Option<String>> {
     debug_assert!(matches!(table, "ci_remediations" | "conflict_resolutions"));
-    let row: Option<(Option<String>, Option<String>)> = conn
+    let after: Option<Option<String>> = conn
         .query_row(
-            &format!("SELECT revision_task_id, head_sha_after FROM {table} WHERE id = ?1"),
+            &format!("SELECT head_sha_after FROM {table} WHERE id = ?1"),
             [attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((Some(revision), after)) = row else {
-        return Ok(None);
-    };
-    if after.as_deref().is_some_and(|head| !head.is_empty()) {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            "SELECT pr_head_after FROM work_executions
-              WHERE work_item_id = ?1 AND NULLIF(pr_head_after, '') IS NOT NULL
-              ORDER BY finished_at IS NULL, CAST(finished_at AS INTEGER) DESC, id DESC LIMIT 1",
-            [&revision],
             |row| row.get(0),
         )
-        .optional()?)
+        .optional()?;
+    let Some(after) = after else {
+        return Ok(None);
+    };
+    if after.as_deref().is_some_and(|head| !head.trim().is_empty()) {
+        return Ok(None);
+    }
+    crate::remediation_state::pushed_head_for_revision_attempt(conn, table, attempt_id)
 }
 
 /// Reset CI remediation attempts on `work_item_id` inside an open transaction.

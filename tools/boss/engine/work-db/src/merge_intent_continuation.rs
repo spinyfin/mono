@@ -695,7 +695,7 @@ impl WorkDb {
                     "SELECT EXISTS(SELECT 1 FROM {table} a
                      WHERE a.work_item_id = ?1 AND a.pr_url = ?2
                        AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
-                       AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted', 'failed')
+                       AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted')
                        AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?6
                            AND mi.last_dequeue_at IS NOT NULL
                            AND (a.finished_at IS NULL OR CAST(a.finished_at AS INTEGER) < mi.last_dequeue_at))
