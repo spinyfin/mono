@@ -1780,3 +1780,31 @@ fn ended_blocked_request_follows_current_blockers_without_reactivating() {
     task.last_reviewed_sha = Some("new-head".into());
     assert_eq!(resolve_with_head(&task, None, Some("new-head")), cleared);
 }
+
+#[test]
+fn legacy_plain_text_trailing_file_list_keeps_reason_in_status_detail() {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "needs_review",
+        Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+        Some(
+            "Review before merging: The approved and repaired patches are too large to compare automatically (1450000 bytes). (tools/boss/a.rs, tools/boss/b.rs)",
+        ),
+        Some("abc1234"),
+    );
+    let result = resolve(&task, None);
+    assert!(
+        result.detail.contains("too large to compare automatically"),
+        "{}",
+        result.detail
+    );
+    assert!(
+        !result.detail.contains("The latest changes need review."),
+        "{}",
+        result.detail
+    );
+    let review = result.repair_review.expect("structured review");
+    assert_eq!(review.items.len(), 2);
+    assert_eq!(review.detail, review.primary_concern.as_deref().unwrap_or_default());
+}

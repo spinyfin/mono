@@ -141,7 +141,7 @@ Files:
                 file: "feature.rs".into(),
                 description: "Changes behavior".into(),
             }],
-            detail: expected.into(),
+            detail: String::new(),
         })
     );
     assert_eq!(model.prompts.lock().unwrap().len(), 2);
@@ -269,11 +269,15 @@ fn ordinary_verdicts_preserve_equivalence_and_per_file_evidence() {
         assert_eq!(review.items.len(), 1);
         assert_eq!(review.items[0].file, "feature.rs");
         assert!(review.is_valid());
-        assert!(review.detail.contains(verdict.trim()));
         if verdict.contains(':') || verdict.len() > 180 || verdict.contains("AFTER patch") {
             assert!(review.summary.contains("1 files"));
         } else {
             assert_eq!(review.summary, verdict);
+            assert!(
+                !review.detail.contains(verdict.trim()),
+                "detail must not repeat the verdict: {}",
+                review.detail
+            );
         }
     }
 }

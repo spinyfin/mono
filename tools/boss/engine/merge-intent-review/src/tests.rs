@@ -228,10 +228,12 @@ async fn authored_line_change_needs_review_and_names_the_files() {
     let decision = assess_comparison(&comparison, &model).await.unwrap();
     match decision {
         Decision::StructuredNeedsReview(review) => {
-            let detail = review.detail;
-            assert!(detail.contains("src/feature.rs"), "{detail}");
-            assert!(detail.contains("Enrolls every driver"), "{detail}");
-            assert!(!detail.contains("Cargo.lock"), "{detail}");
+            assert_eq!(review.items[0].file, "src/feature.rs");
+            assert_eq!(
+                review.items[0].description,
+                "Enrolls every driver instead of only the approved drivers."
+            );
+            assert!(!review.detail.contains("Cargo.lock"), "{}", review.detail);
         }
         other => panic!("expected needs_review, got {other:?}"),
     }
@@ -339,7 +341,7 @@ Files:
                 file: "src/feature.rs".into(),
                 description: "Enrolls every driver instead of only the approved drivers.".into(),
             }],
-            detail: expected.into(),
+            detail: String::new(),
         })
     );
     let prompts = model.prompts.lock().unwrap();
@@ -828,6 +830,22 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
             "Authored files differ from the approved patch.",
             &[selection],
         );
+        let expected_files: Vec<&str> = ["src/first.rs", "src/second.rs"]
+            .into_iter()
+            .filter(|path| *path != selection)
+            .collect();
+        let expected_detail = if expected_files.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Files:\n{}",
+                expected_files
+                    .iter()
+                    .map(|path| format!("- `{path}`"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
         assert_eq!(
             assess_comparison(&comparison, &model).await.unwrap(),
             Decision::StructuredNeedsReview(MergeRepairReview {
@@ -837,9 +855,7 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
                     file: selection.into(),
                     description: "Changed approved behavior.".into()
                 }],
-                detail: format!(
-                    "Behavior changed\n\nDifferences:\n- `{selection}` — Behavior change: Changed approved behavior.\n\nPrimary concern:\nAuthored files differ from the approved patch.\n\nFiles:\n- `src/first.rs`\n- `src/second.rs`"
-                ),
+                detail: expected_detail,
             })
         );
     }

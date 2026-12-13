@@ -629,18 +629,6 @@ pub(crate) enum DifferenceKind {
     Other,
 }
 
-impl DifferenceKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::RemovedTest => "Removed tests",
-            Self::ChangedTest => "Changed tests",
-            Self::RevertedDocs => "Reverted docs",
-            Self::BehaviorChange => "Behavior change",
-            Self::Other => "Other",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Verdict {
@@ -750,7 +738,7 @@ pub(crate) fn parse_decision_with_fallback(
         } else {
             detail
         }),
-        Verdict::NeedsReview => Decision::StructuredNeedsReview(review),
+        Verdict::NeedsReview => Decision::StructuredNeedsReview(review.normalized()),
     })
 }
 
@@ -759,38 +747,26 @@ fn format_explanation(reply: &Reply, authored_files: &[String]) -> String {
     match reply.decision {
         Verdict::Equivalent => format!("{verdict} ({})", reply.files.join(", ")),
         Verdict::NeedsReview => {
-            let mut lines = vec![verdict.to_owned()];
-            if !reply.differences.is_empty() {
-                lines.push(String::new());
-                lines.push("Differences:".into());
-                for difference in &reply.differences {
-                    lines.push(format!(
-                        "- `{}` — {}: {}",
-                        difference.file,
-                        difference.kind.label(),
-                        difference.detail.trim()
-                    ));
-                }
-            }
-            let concern = reply.primary_concern.trim();
-            if !concern.is_empty() {
-                lines.push(String::new());
-                lines.push("Primary concern:".into());
-                lines.push(concern.to_owned());
-            }
+            // The sheet lays out the verdict, differences and primary concern
+            // from their structured fields, so only list files that have no
+            // per-file difference of their own.
             let files: &[String] = if authored_files.is_empty() {
                 &reply.files
             } else {
                 authored_files
             };
-            if !files.is_empty() {
-                lines.push(String::new());
-                lines.push("Files:".into());
-                for path in files {
-                    lines.push(format!("- `{path}`"));
-                }
+            let mut lines = vec!["Files:".to_owned()];
+            lines.extend(
+                files
+                    .iter()
+                    .filter(|path| !reply.differences.iter().any(|difference| &difference.file == *path))
+                    .map(|path| format!("- `{path}`")),
+            );
+            if lines.len() == 1 {
+                String::new()
+            } else {
+                lines.join("\n")
             }
-            lines.join("\n")
         }
     }
 }
