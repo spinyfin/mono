@@ -505,7 +505,9 @@ fn apply_review_verdict(
     let awaiting_status = match role {
         ReviewBatchMemberRole::Supervisor => ReviewBatchStatus::Supervising,
         ReviewBatchMemberRole::PostMergeReviewer => ReviewBatchStatus::Collecting,
-        ReviewBatchMemberRole::ClaudeReviewer if single_reviewer => ReviewBatchStatus::Collecting,
+        ReviewBatchMemberRole::ClaudeReviewer | ReviewBatchMemberRole::AgyReviewer if single_reviewer => {
+            ReviewBatchStatus::Collecting
+        }
         _ => {
             return Ok(ApplyDecision::Rejected(format!(
                 "review batch member `{member_id}` is a `{role}`, which never submits a review-verdict \

@@ -130,6 +130,7 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
 #[test]
 fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
     let (_dir, db) = open_db();
+    db.set_light_review_agy_fallback(false).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "solo review quota");
     mark_card_in_review(&db, &root.id);
@@ -267,6 +268,7 @@ fn legacy_pool_review_and_synthetic_guide_cannot_fall_through_quota_holds() {
 #[test]
 fn quota_reset_readmits_reviews_without_renewing_the_hold() {
     let (_dir, db) = open_db();
+    db.set_light_review_agy_fallback(false).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "review after reset");
     let mut input = review_batch_input(&root.id);
@@ -378,3 +380,6 @@ fn last_attempt_orphans_remain_reapable_during_snapshot_exhaustion() {
         assert_eq!(db.reap_inert_review_batches(0).unwrap(), vec![batch.id]);
     }
 }
+
+#[path = "light_review_fallback_tests.rs"]
+mod light_review_fallback_tests;

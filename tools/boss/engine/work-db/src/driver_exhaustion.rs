@@ -503,7 +503,7 @@ pub(crate) fn driver_blocking_until(
     Some(entry.until_epoch_s)
 }
 
-fn driver_refusal_blocking_until(
+pub(crate) fn driver_refusal_blocking_until(
     entries: &BTreeMap<String, DriverExhaustion>,
     driver: &str,
     probe: Option<&str>,

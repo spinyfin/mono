@@ -51,7 +51,7 @@ pub struct ReviewBatchCreateInput {
     ///   before batch admission existed, or before this task's chain had a
     ///   batch of its own).
     pub legacy_task_id: Option<String>,
-    /// Dispatch a single Light-tier `ClaudeReviewer` with no supervisor.
+    /// Dispatch a single Light-tier reviewer with no supervisor.
     /// `classification` still stores the PR's whole-PR profile.
     #[builder(default)]
     pub single_reviewer_light: bool,
@@ -1992,7 +1992,7 @@ impl WorkDb {
             None => crate::resolve_repo_for_work_item(&tx, &input.cycle_root_id)?
                 .ok_or_else(|| anyhow::anyhow!("cannot start review batch: repository is unresolved"))?,
         };
-        // Light single-reviewer batches always use Claude, so the configured
+        // Light single-reviewer batches resolve independently, so the configured
         // pair is only loaded (and validated) for full two-reviewer batches.
         let pair = if input.single_reviewer_light {
             None
@@ -2314,7 +2314,7 @@ impl WorkDb {
     /// not filtered that way: its last attempt can die without Stop ever
     /// firing (`pending`/`running` at `attempt >= 2`), and the recovery
     /// sweep is the only durable hook that will then fail the batch. A
-    /// single-reviewer batch's sole `ClaudeReviewer` is listed at any
+    /// single-reviewer batch's sole reviewer is listed at any
     /// attempt for the same reason: the batch has no supervisor, so its
     /// exhausted attempt is the only thing that can fail the batch; this
     /// extra arm is deliberate, not an accident. Once
@@ -2339,14 +2339,14 @@ impl WorkDb {
                      member.role IN ('agy_reviewer', 'claude_reviewer', 'codex_reviewer', 'grok_reviewer')
                      AND member.attempt < 2
                    )
-                   OR (batch.single_reviewer != 0 AND member.role = 'claude_reviewer')
+                   OR (batch.single_reviewer != 0 AND member.role IN ('claude_reviewer', 'agy_reviewer'))
                    OR member.role = 'supervisor'
                )
                AND member.status IN ('pending', 'running', 'failed')
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_batch_members retry
                    WHERE retry.batch_id = member.batch_id
-                     AND retry.role = member.role
+                     AND (batch.single_reviewer != 0 OR retry.role = member.role)
                      AND retry.attempt = member.attempt + 1
                )
                AND batch.status NOT IN ('completed', 'failed')
@@ -2466,7 +2466,8 @@ impl WorkDb {
         }
         let retry_exists: Option<()> = tx
             .query_row(
-                "SELECT 1 FROM pr_review_batch_members WHERE batch_id = ?1 AND role = ?2 AND attempt = ?3",
+                "SELECT 1 FROM pr_review_batch_members member JOIN pr_review_batches batch ON batch.id = member.batch_id
+                 WHERE member.batch_id = ?1 AND (batch.single_reviewer != 0 OR member.role = ?2) AND member.attempt = ?3",
                 params![member.batch_id, member.role.as_str(), member.attempt + 1],
                 |_| Ok(()),
             )
@@ -2648,7 +2649,7 @@ impl WorkDb {
                        AND NOT EXISTS (
                          SELECT 1 FROM pr_review_batch_members retry
                          WHERE retry.batch_id = member.batch_id
-                           AND retry.role = member.role
+                           AND (b.single_reviewer != 0 OR retry.role = member.role)
                            AND retry.attempt = member.attempt + 1
                        )
                        AND (we.status IN ('orphaned', 'abandoned', 'failed', 'cancelled')

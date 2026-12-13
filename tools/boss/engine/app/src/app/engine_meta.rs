@@ -358,6 +358,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
+                && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
                 && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
             {
@@ -446,6 +452,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG
                 && let Err(err) = server_state.work_db.set_driver_cli_admission_enabled(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
+                && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

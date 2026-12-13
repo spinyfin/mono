@@ -171,7 +171,7 @@ struct DriverEffectiveRouting: Equatable, Sendable {
 
 /// Mirror of the engine's `ReviewDrivers`: the two distinct review-capable
 /// drivers that run newly dispatched pre-merge two-reviewer code review
-/// batches. Light single-reviewer batches always use Claude and ignore this
+/// batches. Light single-reviewer batches resolve independently and ignore this
 /// setting.
 struct ReviewDrivers: Equatable, Sendable {
     enum Slot: Int, CaseIterable, Sendable {

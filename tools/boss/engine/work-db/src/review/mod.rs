@@ -1,5 +1,6 @@
 //! Review-column grouping, batch lifecycle, verdicts, and scope-gate persistence.
 
+pub(crate) mod light_review_fallback;
 pub(crate) mod review_badge;
 pub(crate) mod review_batch_member_lookup;
 pub(crate) mod review_batch_quota;
