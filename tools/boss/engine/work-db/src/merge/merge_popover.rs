@@ -281,6 +281,9 @@ pub(crate) fn attach(
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
                 status = review_status_for_kind(card, review.clone(), is_review_fix_review(card));
+                if !is_review_fix_review(card) {
+                    status.detail = format!("{REPAIR_UNCONFIRMED}\n{}", status.detail);
+                }
             }
             status
         });
@@ -327,7 +330,12 @@ pub(crate) fn attach(
                     .is_some_and(|detail| {
                         detail.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX)
                     });
-                card.merge_popover_status = Some(review_status_for_kind(card, review, review_fix));
+                let unconfirmed = status.detail.starts_with(REPAIR_UNCONFIRMED);
+                let mut enriched_status = review_status_for_kind(card, review, review_fix);
+                if unconfirmed {
+                    enriched_status.detail = format!("{REPAIR_UNCONFIRMED}\n{}", enriched_status.detail);
+                }
+                card.merge_popover_status = Some(enriched_status);
             }
         }
     }
@@ -515,8 +523,9 @@ const REPAIR_UNCONFIRMED: &str = "Boss could not confirm that the automatic fix 
 /// (restated by `sanitize_cause` when it is a failure string), and the
 /// recorded finding is carried whole for the compact review.
 fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
-    let review = boss_protocol::MergeRepairReview::fallback(raw.trim());
+    let mut review = boss_protocol::MergeRepairReview::fallback(raw.trim());
     let cause = sanitize_cause(&review.detail);
+    review.primary_concern = Some(cause.clone());
     let lead = if cause.is_empty() {
         UNREVIEWED.to_owned()
     } else {
@@ -534,7 +543,7 @@ fn review_status(task: &Task, review: boss_protocol::MergeRepairReview) -> Merge
 
 fn review_status_for_kind(
     task: &Task,
-    review: boss_protocol::MergeRepairReview,
+    mut review: boss_protocol::MergeRepairReview,
     review_fix: bool,
 ) -> MergePopoverStatus {
     let inspect = if review.items.is_empty() {
@@ -551,11 +560,8 @@ fn review_status_for_kind(
     // unresolved-comparison path does, so the card never leads with a
     // raw failure string.
     let cause = sanitize_cause(review.primary_concern.as_deref().unwrap_or(&review.summary));
-    let lead = if cause.is_empty() {
-        UNREVIEWED.to_owned()
-    } else {
-        format!("{REPAIR_UNCONFIRMED}\n{cause}")
-    };
+    review.primary_concern = Some(cause.clone());
+    let lead = or_unreviewed(cause);
     let detail = format!("{lead}\n{inspect} Accept the fix and request the merge, or request a revision.");
     let mut status = build(task, "Merge: review needed", detail, "attention", ASK_AGAIN);
     status.repair_review = Some(review.normalized());

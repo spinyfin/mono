@@ -383,7 +383,8 @@ struct WorkCardMergeNextStep: View {
     ) -> (action: WorkMergePopoverAction, title: String, handler: () -> Void)? {
         guard let action = status.mergeAction, let title = action.buttonTitle(retryConflictFix: status.retryConflictFix),
               let handler = handlers.handler(for: action) else { return nil }
-        return (action, title, handler)
+        let label = action == .startReview && status.startAIReviewPending ? "Starting review…" : title
+        return (action, label, handler)
     }
 
     static func hasContent(status: WorkCardStatus, handlers: WorkMergeActionHandlers) -> Bool {
@@ -405,6 +406,13 @@ struct WorkCardMergeNextStep: View {
             if let offered = Self.offeredButton(status: status, handlers: handlers) {
                 if offered.action != .requestMerge {
                     Button(offered.title, action: offered.handler)
+                        .disabled(offered.action == .startReview && status.startAIReviewPending)
+                    if offered.action == .startReview, let error = status.startAIReviewError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 } else if confirmingMergeRequest {
                     Text(MergeWhenReadyConsent.message)
                         .font(.caption)

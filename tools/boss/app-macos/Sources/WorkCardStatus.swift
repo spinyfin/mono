@@ -243,6 +243,10 @@ struct WorkCardStatus: Equatable, Identifiable {
         let checks = ci(task, context: context, pr: pr)
         let aiReview = resolveReview(task, context: context, pr: pr, prIdentity: prIdentity)
         var merging = merge(task, context: context, pr: pr, aiReview: aiReview)
+        if merging.mergeAction == .startReview {
+            merging.startAIReviewPending = context.aiReviewStartInFlight
+            merging.startAIReviewError = context.aiReviewStartError
+        }
         if task.mergeQueueState != nil {
             if task.mergePopoverStatus == nil {
                 merging.detail = [merging.detail, checks.summary, checks.detail]

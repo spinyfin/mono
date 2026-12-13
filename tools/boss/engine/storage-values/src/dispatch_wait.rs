@@ -364,7 +364,8 @@ pub fn review_reservation_wait_label(pool_full: bool) -> String {
 /// Shared next-actor projection for card and merge waits. Unknown reasons
 /// remain owned by Boss until the engine can classify them more precisely.
 /// An unclassified or empty reason is an anomaly a person has to look at;
-/// an open pull request is with review and merge handling.
+/// an open-PR wait names a person because the work is ready for their review
+/// and merge decision rather than another automatic dispatch.
 pub fn actor_for_wait_reason(reason: &str) -> &'static str {
     use boss_protocol::{NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN};
     match reason {

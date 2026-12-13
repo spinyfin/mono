@@ -867,7 +867,7 @@ fn unclassified_review_does_not_claim_a_conflict_fix() {
     assert_eq!(
         result.detail,
         format!(
-            "{REPAIR_UNCONFIRMED}\n{detail}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision."
+            "{detail}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision."
         )
     );
     let review = result.repair_review.unwrap();
@@ -1369,6 +1369,7 @@ fn review_guidance_uses_stored_kind_even_when_summary_mentions_another_kind() {
     let review = boss_protocol::MergeRepairReview::fallback("The updated changes need attention.");
     let finding = review_status_for_kind(&card(), review, true);
     assert!(finding.detail.contains("Compare the updated commits"));
+    assert!(!finding.detail.contains(REPAIR_UNCONFIRMED));
 }
 
 #[test]
@@ -1413,6 +1414,13 @@ fn attach_does_not_show_a_raw_comparison_failure_from_a_persisted_fallback_revie
         status.detail
     );
     let persisted = status.repair_review.as_ref().unwrap();
+    assert!(
+        !persisted
+            .primary_concern
+            .as_deref()
+            .unwrap()
+            .contains("no complete text patch")
+    );
     assert!(
         persisted.detail.contains("no complete text patch"),
         "the persisted review keeps the comparison failure: {}",
