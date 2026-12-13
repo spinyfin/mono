@@ -174,7 +174,15 @@ async fn resume(
     let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) else {
         return Ok(ResumeOutcome::Unchanged);
     };
-    if intent.approved_head_sha.as_deref() != Some(head) {
+    let expected_head = if intent.reason.as_deref() == Some("waiting_for_branch_update") {
+        intent
+            .decided_head_sha
+            .as_deref()
+            .or(intent.approved_head_sha.as_deref())
+    } else {
+        intent.approved_head_sha.as_deref()
+    };
+    if expected_head != Some(head) {
         if db.merge_intent_repaired_head(&intent, head)? || db.merge_intent_repair_pending(&intent)? {
             // A quick automatic repair can finish between two observations,
             // before this local wait ever sees the original CI/conflict failure.
@@ -190,6 +198,12 @@ async fn resume(
             MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
             "Merge paused: the PR changed. Review the new commits, then merge again.".into(),
         );
+    }
+    if intent.reason.as_deref() == Some("waiting_for_branch_update") {
+        // Branch update owns this head until GitHub reports BEHIND (the
+        // update step) or a definitive failure above. UNKNOWN/BLOCKED
+        // probes must not demote or submit the request.
+        return Ok(ResumeOutcome::Unchanged);
     }
     if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
         return Ok(ResumeOutcome::Unchanged);

@@ -544,6 +544,10 @@ enum BossCardStatusCapture {
         }
     }
 
+    private enum MergeFixtureError: Error {
+        case malformed
+    }
+
     static func startMergePopover(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let blockerState = CommandLine.arguments.first { $0.hasPrefix("--capture-ended-blocker=") }
@@ -556,9 +560,10 @@ enum BossCardStatusCapture {
         if let fixturePath {
             do {
                 let data = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
-                let payloads = try JSONSerialization.jsonObject(with: data) as! [[String: Any]]
-                let client = EngineClient(socketPath: "/tmp/boss-branch-fixture-parser.sock")
-                let tasks = payloads.compactMap { client.parseTask($0) }
+                guard let payloads = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                    throw MergeFixtureError.malformed
+                }
+                let tasks = payloads.compactMap { EngineClient.parseTask($0) }
                 precondition(tasks.count == payloads.count, "Every capture task must parse")
                 let context = WorkCardSnapshotContext(
                     column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true

@@ -9,10 +9,16 @@ pub(super) async fn accept(
     reply: (&Arc<SessionSink>, &str),
     (head_sha, confirmation): (&str, &str),
     reply_already_sent: bool,
+    waiting_for_branch_update: bool,
 ) {
     let (product_id, work_item_id, pr_url) = identity;
     let (sink, request_id) = reply;
-    match work_db.record_confirmed_waiting_merge_intent(work_item_id, pr_url, head_sha, confirmation) {
+    let recorded = if waiting_for_branch_update {
+        work_db.record_confirmed_waiting_merge_for_branch_update(work_item_id, pr_url, head_sha, confirmation)
+    } else {
+        work_db.record_confirmed_waiting_merge_intent(work_item_id, pr_url, head_sha, confirmation)
+    };
+    match recorded {
         Ok(_) => {
             // The fresh reconciliation supplies a queue URL only after verifying
             // that this PR's repository and base branch have a GitHub queue.

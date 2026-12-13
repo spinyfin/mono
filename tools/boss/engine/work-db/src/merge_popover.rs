@@ -714,6 +714,19 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
     let requested = task.merge_intent.as_ref().is_some_and(|i| i.is_active())
         || matches!(queue, Some("queued" | "auto_merge_enabled"));
     if let Some(intent) = task.merge_intent.as_ref().filter(|i| i.is_active())
+        && intent.reason.as_deref() == Some("waiting_for_branch_update")
+    {
+        return status(
+            "Merge: branch needs update",
+            intent
+                .detail
+                .as_deref()
+                .unwrap_or(crate::merge_branch_updates::WAITING_FOR_BRANCH_UPDATE_DETAIL),
+            "progress",
+            MergeStep::Boss,
+        );
+    }
+    if let Some(intent) = task.merge_intent.as_ref().filter(|i| i.is_active())
         && intent.reason.as_deref() == Some("updating_branch")
     {
         return status(

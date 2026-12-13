@@ -3,6 +3,22 @@ use crate::WorkDb;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
+pub(crate) const MIGRATION_ID: &str = "20261212_1600_merge_branch_updates";
+
+pub(crate) const WAITING_FOR_BRANCH_UPDATE_DETAIL: &str =
+    "The approved branch needs an update from its base before merging.";
+
+/// Head GitHub may update for this request: the originally approved head,
+/// a continuation already marked waiting, or a head the gate re-armed
+/// (GitHub auto-merge is live on `decided_head_sha`).
+const ACCEPTED_UPDATE_HEAD: &str = "(approved_head_sha = ?2
+             OR (reason = 'waiting_for_branch_update' AND decided_head_sha = ?2)
+             OR (decided_head_sha = ?2 AND EXISTS (
+                 SELECT 1 FROM github_merge_intents g
+                 WHERE g.work_item_id = merge_intents.work_item_id
+                   AND g.pr_url = merge_intents.pr_url
+                   AND g.head_sha = ?2 AND g.status = 'active')))";
+
 pub(super) fn migrate(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS merge_branch_updates (
@@ -22,9 +38,9 @@ impl WorkDb {
     pub fn wait_for_merge_branch_update(&self, intent_id: &str, head: &str) -> Result<bool> {
         Ok(self.connect()?.execute(
             "UPDATE merge_intents SET reason = 'waiting_for_branch_update', decided_head_sha = ?2,
-                detail = 'The approved branch needs an update from its base before merging.'
+                detail = ?3
              WHERE id = ?1 AND status = 'active'",
-            params![intent_id, head],
+            params![intent_id, head, WAITING_FOR_BRANCH_UPDATE_DETAIL],
         )? != 0)
     }
 
@@ -52,13 +68,13 @@ impl WorkDb {
     pub fn reserve_merge_branch_update(&self, intent_id: &str, head: &str, detail: &str) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let inserted = tx.execute(
+        let sql = format!(
             "INSERT OR IGNORE INTO merge_branch_updates (intent_id, head_sha)
              SELECT id, ?2 FROM merge_intents WHERE id = ?1 AND status = 'active'
-             AND (approved_head_sha = ?2 OR (reason = 'waiting_for_branch_update' AND decided_head_sha = ?2))
-             AND (SELECT COUNT(*) FROM merge_branch_updates WHERE intent_id = ?1) < 3",
-            params![intent_id, head],
-        )?;
+             AND {ACCEPTED_UPDATE_HEAD}
+             AND (SELECT COUNT(*) FROM merge_branch_updates WHERE intent_id = ?1) < 3"
+        );
+        let inserted = tx.execute(&sql, params![intent_id, head])?;
         if inserted != 0 {
             tx.execute(
                 "UPDATE merge_intents SET reason = 'updating_branch', detail = ?2 WHERE id = ?1",

@@ -1,6 +1,6 @@
 use super::*;
-use crate::merge_when_ready::DirectMergeSuccess;
-use crate::work::WorkItemPatch;
+use crate::merge_when_ready::{DirectMergeSuccess, WaitingForBranchUpdate};
+use crate::work::{CiRemediationInsertInput, PrPollStateInput, WorkItemPatch};
 use boss_execution_contracts::NoopExecutionPublisher;
 use boss_observation_contracts::{OpenPrCiStatus, OpenPrStatus};
 use std::sync::Mutex;
@@ -10,6 +10,7 @@ struct Executor {
     updates: Mutex<Vec<String>>,
     merges: Mutex<Vec<String>>,
     conflict: bool,
+    behind: bool,
 }
 
 #[async_trait::async_trait]
@@ -19,6 +20,9 @@ impl DirectMergeExecutor for Executor {
     }
     async fn execute_matching_head(&self, _: &str, head: Option<&str>) -> Result<DirectMergeSuccess> {
         let head = head.unwrap().to_owned();
+        if self.behind {
+            return Err(WaitingForBranchUpdate { head_sha: head }.into());
+        }
         self.merges.lock().unwrap().push(head.clone());
         Ok(DirectMergeSuccess { head_sha: head })
     }
@@ -269,4 +273,123 @@ async fn authorized_repair_keeps_the_original_update_limit() {
             .unwrap()
             .is_none()
     );
+}
+
+struct EquivalentReview;
+#[async_trait::async_trait]
+impl boss_engine_merge_intent_review::RepairReview for EquivalentReview {
+    async fn assess(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
+        Ok(boss_engine_merge_intent_review::Decision::Equivalent(
+            "Same behavior".into(),
+        ))
+    }
+}
+
+fn observe_head(db: &WorkDb, work_item_id: &str, head: &str) {
+    db.update_task_pr_poll_state(
+        work_item_id,
+        PrPollStateInput {
+            caller: "merge_branch_update_test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some(head),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rearmed_repaired_head_updates_when_behind() {
+    let (_dir, db, candidate, mut probe) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    db.record_merge_intent_rearm(&intent.id, "reviewed-repair").unwrap();
+    probe.head_ref_oid = Some("reviewed-repair".into());
+    let executor = Executor::default();
+    assert!(reconcile(&db, &NoopExecutionPublisher, &candidate, &probe, &executor, true).await);
+    assert_eq!(*executor.updates.lock().unwrap(), ["reviewed-repair"]);
+    let standing = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert_eq!(standing.id, intent.id);
+    assert_eq!(standing.reason.as_deref(), Some("branch_update_ci"));
+}
+
+#[tokio::test]
+async fn completed_repair_receipt_settles_then_updates_when_behind() {
+    let (_dir, db, candidate, mut probe) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 2 WHERE id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+    let attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&candidate.product_id)
+                .work_item_id(&candidate.work_item_id)
+                .pr_url(&candidate.pr_url)
+                .pr_number(42)
+                .head_branch("feature")
+                .head_sha_at_trigger("head")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    db.mark_ci_remediation_succeeded(&attempt.id, Some("reviewed-repair"))
+        .unwrap();
+    observe_head(&db, &candidate.work_item_id, "reviewed-repair");
+    probe.head_ref_oid = Some("reviewed-repair".into());
+    let executor = Executor {
+        behind: true,
+        ..Default::default()
+    };
+    assert!(
+        !reconcile(&db, &NoopExecutionPublisher, &candidate, &probe, &executor, true).await,
+        "an accounted-for repaired head must not end the request"
+    );
+    assert!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_some()
+    );
+    crate::merge_when_ready::resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
+    crate::merge_intent::settle_after_clean_probe(
+        &db,
+        &NoopExecutionPublisher,
+        &candidate,
+        &executor,
+        &EquivalentReview,
+    )
+    .await;
+    let waiting = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.id, intent.id);
+    assert_eq!(waiting.reason.as_deref(), Some("waiting_for_branch_update"));
+    assert_eq!(waiting.decided_head_sha.as_deref(), Some("reviewed-repair"));
+    assert!(executor.updates.lock().unwrap().is_empty());
+    assert!(reconcile(&db, &NoopExecutionPublisher, &candidate, &probe, &executor, true).await);
+    assert_eq!(*executor.updates.lock().unwrap(), ["reviewed-repair"]);
 }

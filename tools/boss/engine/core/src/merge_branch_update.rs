@@ -113,16 +113,18 @@ async fn reconcile_inner(
         Some(
             "This pull request needs an update from its base branch. Automatic branch updates are disabled. Update the branch, then request the merge again.",
         )
-    } else if intent.approved_head_sha.as_deref() != Some(head)
-        && !(intent.reason.as_deref() == Some("waiting_for_branch_update")
-            && intent.decided_head_sha.as_deref() == Some(head))
+    } else if accepted_update_head(db, candidate, &intent, head)? {
+        None
+    } else if db.merge_intent_repaired_head(&intent, head)?
+        || db.merge_intent_review_fix_head_accounted(&intent, head)?
     {
-        // Leave authored or repaired head changes to the existing approval gate.
+        // The repair gate has not assessed this head yet. Leave the request
+        // standing so settle can authorize it and record waiting_for_branch_update.
+        return Ok(false);
+    } else {
         Some(
             "The pull request changed before its branch could be updated. Review the new commits, then request the merge again.",
         )
-    } else {
-        None
     };
     if let Some(detail) = refusal {
         pause(db, &intent.id, probe, detail)?;
@@ -204,6 +206,28 @@ async fn reconcile_inner(
     }
     publish(publisher, candidate).await;
     Ok(true)
+}
+
+/// GitHub may update this head: it is the originally approved commit, a
+/// continuation already waiting for an update, or a head the repair gate
+/// re-armed (auto-merge is live on `decided_head_sha`).
+fn accepted_update_head(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    intent: &boss_protocol::MergeIntent,
+    head: &str,
+) -> Result<bool> {
+    if intent.approved_head_sha.as_deref() == Some(head) {
+        return Ok(true);
+    }
+    if intent.reason.as_deref() == Some("waiting_for_branch_update") && intent.decided_head_sha.as_deref() == Some(head)
+    {
+        return Ok(true);
+    }
+    Ok(intent.decided_head_sha.as_deref() == Some(head)
+        && db
+            .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+            .is_some_and(|github| github.head_sha == head))
 }
 
 fn pause(db: &WorkDb, id: &str, probe: &PrLifecycleProbe, detail: &str) -> Result<()> {

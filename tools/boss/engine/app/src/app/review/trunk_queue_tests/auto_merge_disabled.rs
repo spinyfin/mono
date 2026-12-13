@@ -90,8 +90,16 @@ async fn disabled_auto_merge_and_behind_accept_durable_waiting_requests() {
         let intent = task.merge_intent.expect("accepted request is durable");
         assert!(intent.is_active());
         assert_eq!(intent.approved_head_sha.as_deref(), Some("head-1"));
-        assert_eq!(intent.reason.as_deref(), Some("waiting_for_checks"));
-        assert_eq!(intent.detail.as_deref(), Some("Will merge when checks pass"));
+        if behind {
+            assert_eq!(intent.reason.as_deref(), Some("waiting_for_branch_update"));
+            assert_eq!(
+                intent.detail.as_deref(),
+                Some("The approved branch needs an update from its base before merging.")
+            );
+        } else {
+            assert_eq!(intent.reason.as_deref(), Some("waiting_for_checks"));
+            assert_eq!(intent.detail.as_deref(), Some("Will merge when checks pass"));
+        }
         assert_eq!(
             state.work_db.open_conflict_deferral(&chore.id).unwrap().is_some(),
             deferred_conflict

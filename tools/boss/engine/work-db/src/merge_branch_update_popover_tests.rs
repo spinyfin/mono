@@ -31,6 +31,9 @@ fn card(reason: &str) -> Task {
 }
 
 fn fixtures() -> Vec<Task> {
+    let mut needs_update = card("waiting_for_branch_update");
+    needs_update.merge_intent.as_mut().unwrap().detail =
+        Some("The approved branch needs an update from its base before merging.".into());
     let updating = card("updating_branch");
     let mut waiting = card("branch_update_ci");
     waiting.ci_required_state = Some("in_progress".into());
@@ -45,20 +48,24 @@ fn fixtures() -> Vec<Task> {
     failed.merge_intent.as_mut().unwrap().detail = Some(
         "GitHub could not confirm the branch update. Check the pull request, then request the merge again.".into(),
     );
-    vec![updating, waiting, ready, stopped, disabled, failed]
+    vec![needs_update, updating, waiting, ready, stopped, disabled, failed]
 }
 
 #[test]
 fn branch_update_popover_names_progress_and_next_actor() {
     let items = fixtures();
-    let updating = resolve(&items[0], None);
+    let needs_update = resolve(&items[0], None);
+    assert_eq!(needs_update.summary, "Merge: branch needs update");
+    assert_eq!(needs_update.next_actor.as_deref(), Some("boss"));
+    assert!(!needs_update.detail.contains("Boss is checking"));
+    let updating = resolve(&items[1], None);
     assert_eq!(updating.summary, "Merge: updating branch");
     assert_eq!(updating.next_actor.as_deref(), Some("boss"));
-    let waiting = resolve(&items[1], None);
+    let waiting = resolve(&items[2], None);
     assert_eq!(waiting.summary, "Merge: waiting for CI after update");
     assert_eq!(waiting.next_actor.as_deref(), Some("external"));
-    assert_eq!(resolve(&items[2], None).summary, "Merge: branch updated");
-    for item in &items[3..] {
+    assert_eq!(resolve(&items[3], None).summary, "Merge: branch updated");
+    for item in &items[4..] {
         let stopped = resolve(item, None);
         assert_eq!(stopped.summary, "Merge: branch update needs attention");
         assert_eq!(stopped.next_actor.as_deref(), Some("human"));
@@ -68,7 +75,7 @@ fn branch_update_popover_names_progress_and_next_actor() {
             item.merge_intent.as_ref().unwrap().detail.as_deref().unwrap()
         );
     }
-    assert!(!resolve(&items[2], None).detail.contains("CI passed"));
+    assert!(!resolve(&items[3], None).detail.contains("CI passed"));
 }
 
 /// Export the real engine projection for the isolated SwiftUI capture harness.
