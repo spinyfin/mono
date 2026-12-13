@@ -1,5 +1,5 @@
 load("@mono_crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_doc_test", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
@@ -28,6 +28,15 @@ files=$$(for f in $(SRCS); do if [[ "$$f" == */flags/* ]]; then echo "$$f"; fi; 
     for constant in $$(sed -nE 's/^pub const ([A-Z][A-Z0-9_]*): (&str|u64) =.*/\\1/p' "$$f"); do
       echo "pub use $$(basename "$$f" .rs)::$$constant;"
     done
+    if grep -q '^pub const EXPERIMENT:' "$$f"; then
+      m=$$(basename "$$f" .rs)
+      u=$$(echo "$$m" | tr '[:lower:]' '[:upper:]')
+      echo "impl crate::ExperimentKey {"
+      echo "    /// Typed key of the registered \\`$$m\\` experiment."
+      echo "    pub const $$u: Self = Self::registered(&$$m::EXPERIMENT, \\"$$m\\");"
+      echo "}"
+      echo "const _: crate::ExperimentKey = crate::ExperimentKey::$$u;"
+    fi
   done
   echo 'pub(crate) const GENERATED: &[(u32, crate::FeatureFlagSpec)] = &['
   for f in $$files; do
@@ -52,9 +61,16 @@ files=$$(for f in $(SRCS); do if [[ "$$f" == */flags/* ]]; then echo "$$f"; fi; 
     if [[ "$$f" == */retired/* ]]; then sed -nE "s|^pub const ORDER: u32 = ([0-9]+);|\\1 $$f|p" "$$f"; fi
   done | sort -n | cut -d ' ' -f 2-)
   for f in $$retired_files; do
-    echo "mod $$(basename "$$f" .rs) {"
+    m=$$(basename "$$f" .rs)
+    u=$$(echo "$$m" | tr '[:lower:]' '[:upper:]')
+    echo "mod $$m {"
     cat "$$f"
     echo "}"
+    echo "impl crate::RetiredExperimentKey {"
+    echo "    /// Typed key of the retired \\`$$m\\` experiment, for historical reports."
+    echo "    pub const $$u: Self = Self::retired(&$$m::RETIRED, \\"$$m\\");"
+    echo "}"
+    echo "const _: crate::RetiredExperimentKey = crate::RetiredExperimentKey::$$u;"
   done
   echo 'pub(crate) const GENERATED: &[crate::RetiredExperiment] = &['
   for f in $$retired_files; do
@@ -109,6 +125,14 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+# Doc examples include compile_fail checks that a retired experiment has no
+# registered ExperimentKey (src/experiment_key.rs).
+rust_doc_test(
+    name = "feature-flags_doc_test",
+    size = "small",
+    crate = ":feature-flags",
 )
 
 # Exercise the Cargo fallback parser through the canonical Bazel test runner.

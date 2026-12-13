@@ -46,6 +46,15 @@ fn main() {
                 "    ({module}::EXPERIMENT_PRIORITY, {module}::EXPERIMENT),"
             )
             .unwrap();
+            let upper = module.to_ascii_uppercase();
+            writeln!(
+                generated,
+                "impl crate::ExperimentKey {{\n    \
+                 /// Typed key of the registered `{module}` experiment.\n    \
+                 pub const {upper}: Self = Self::registered(&{module}::EXPERIMENT, \"{module}\");\n}}\n\
+                 const _: crate::ExperimentKey = crate::ExperimentKey::{upper};"
+            )
+            .unwrap();
         }
         println!("cargo:rerun-if-changed={}", file.display());
     }
@@ -84,7 +93,16 @@ fn main() {
     retired.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     generated.push_str("pub(crate) mod retired {\n");
     for (_, module, body) in &retired {
-        writeln!(generated, "mod {module} {{\n{body}}}").unwrap();
+        let upper = module.to_ascii_uppercase();
+        writeln!(
+            generated,
+            "mod {module} {{\n{body}}}\n\
+             impl crate::RetiredExperimentKey {{\n    \
+             /// Typed key of the retired `{module}` experiment, for historical reports.\n    \
+             pub const {upper}: Self = Self::retired(&{module}::RETIRED, \"{module}\");\n}}\n\
+             const _: crate::RetiredExperimentKey = crate::RetiredExperimentKey::{upper};"
+        )
+        .unwrap();
     }
     generated.push_str("pub(crate) const GENERATED: &[crate::RetiredExperiment] = &[\n");
     for (_, module, _) in &retired {

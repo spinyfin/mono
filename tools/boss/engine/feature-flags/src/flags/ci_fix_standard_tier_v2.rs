@@ -82,7 +82,7 @@ mod tests {
             ExperimentRunPredicate::CiFixStandardReasoning.label(),
             "Standard CI-fix revision with failing-check evidence"
         );
-        let spec = experiment_spec(CI_FIX_STANDARD_TIER_V2_EXPERIMENT).expect("registered v2");
+        let spec = ExperimentKey::CI_FIX_STANDARD_TIER_V2.spec();
         assert_eq!(spec.focus.primary_stage, "ci_fix_revision");
         assert_eq!(spec.focus.qualification_source, QualificationSource::ExperimentMatches);
         assert_eq!(spec.focus.guardrail, Some(GuardrailSample::Families));

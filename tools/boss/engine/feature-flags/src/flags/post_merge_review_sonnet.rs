@@ -49,12 +49,12 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
 mod tests {
     use super::*;
     use crate::{
-        ExperimentArm, ExperimentState, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG, ab_split_flag_name, experiment_spec,
+        ExperimentArm, ExperimentKey, ExperimentState, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG, ab_split_flag_name,
     };
 
     #[test]
     fn post_merge_review_sonnet_ships_inert_splits_and_stops_cleanly() {
-        let spec = experiment_spec(POST_MERGE_REVIEW_SONNET_EXPERIMENT).expect("registered");
+        let spec = ExperimentKey::POST_MERGE_REVIEW_SONNET.spec();
         assert_eq!(spec.lane, Some(ExperimentLane::PostMergeReview));
         assert!(spec.requires.is_empty());
         assert!(spec.splits);

@@ -53,6 +53,8 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod experiment_key;
+pub use experiment_key::{ExperimentKey, KnownExperimentKey, RetiredExperimentKey, UnknownExperimentKey};
 mod experiments;
 pub use experiments::{
     ApplicableDrivers, BATCHED_SEARCH_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm,

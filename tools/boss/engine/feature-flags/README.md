@@ -100,6 +100,23 @@ by key) and
 `REGISTRY`. Lane precedence is the priority order, not file order.
 `primary_stage` must name a known pipeline stage; usage-report tests enforce this.
 
+**Typed experiment keys.** The file name must equal the experiment's key
+(`src/flags/<key>.rs`); the build fails otherwise. For each file declaring
+`EXPERIMENT` the build generates `ExperimentKey::<KEY>` (for example
+`ExperimentKey::YOUR_EXPERIMENT`), which carries the registry entry:
+`ExperimentKey::YOUR_EXPERIMENT.spec()` needs no lookup and cannot fail. Each
+`src/retired/<key>.rs` file likewise generates `RetiredExperimentKey::<KEY>`, a
+separate type for historical reports that never converts into an
+`ExperimentKey`. Retiring an experiment deletes its `EXPERIMENT` declaration, so
+its `ExperimentKey` constant disappears and every remaining reference stops
+compiling: the build and Clippy catch it, not a test run. Refer to registered
+experiments through `ExperimentKey`, never through `experiment_spec("…")` with
+`expect`. Text from outside the engine (CLI arguments, recorded arm sets,
+protocol input) becomes a key only through `ExperimentKey::parse`,
+`RetiredExperimentKey::parse` or `KnownExperimentKey::parse`, which return
+`UnknownExperimentKey` rather than panicking. The string-keyed functions and
+`*_EXPERIMENT` string constants remain while call sites migrate.
+
 Per-file modules are public under `boss_feature_flags::flags`. Declare constants
 with entry-specific names such as `YOUR_EXPERIMENT_EXPERIMENT` and
 `YOUR_EXPERIMENT_AB_SPLIT_FLAG` in the same file. Exported string and treatment
@@ -189,7 +206,8 @@ To add an experiment: create a per-file declaration with `EXPERIMENT`,
 `EXPERIMENT_PRIORITY` and flags with category `experiments` (a test fails if the two
 registries disagree), and add its section to the operator doc. A key names one
 treatment for its whole life: change a threshold under a new key, and never
-reuse a key. Retire an experiment by adding `src/retired/<key>.rs` with a
+reuse a key. Retire an experiment by removing its `EXPERIMENT` declaration (which
+removes `ExperimentKey::<KEY>`) and adding `src/retired/<key>.rs` with a
 `pub const RETIRED: RetiredExperiment` and a `pub const ORDER: u32` for its
 retirement order. Bazel and the Cargo fallback collect these files into
 `RETIRED_EXPERIMENTS`
