@@ -784,7 +784,7 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
     assert_eq!(
         payload["detail"],
         format!(
-            "{}\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+            "{REPAIR_UNCONFIRMED}\n{}\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
             review.primary_concern.as_deref().unwrap()
         )
     );
@@ -867,7 +867,7 @@ fn unclassified_review_does_not_claim_a_conflict_fix() {
     assert_eq!(
         result.detail,
         format!(
-            "{detail}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision."
+            "{REPAIR_UNCONFIRMED}\n{detail}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision."
         )
     );
     let review = result.repair_review.unwrap();
