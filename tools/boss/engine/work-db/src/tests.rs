@@ -670,7 +670,9 @@ mod sweep_read_budget_tests;
 mod wait_scale_fixture;
 #[cfg(boss_scale_tests)]
 mod wait_scale_tests;
-mod work_tree_read_budget;
+#[cfg(boss_scale_tests)]
+#[path = "tests/work_tree_read_budget.rs"]
+mod work_tree_scale_read_budget;
 #[cfg(boss_scale_tests)]
 mod work_tree_scale_tests;
 
