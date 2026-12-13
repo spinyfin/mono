@@ -17,8 +17,11 @@ mod command_error;
 use command_error::MergeMode;
 pub use command_error::{MergeFailure, MergeabilityUnsettled, WaitingForChecks};
 
+#[path = "merge_retry.rs"]
+mod retry;
 #[path = "merge_waiting.rs"]
 mod waiting;
+pub use retry::schedule_merge_retry;
 pub use waiting::resume_waiting_merge;
 
 /// Outcome of a successful merge-when-ready call, whichever mechanism
@@ -89,11 +92,14 @@ pub struct DirectMergeSuccess {
 /// request can try again, unlike a refusal (a head that moved, a PR that is
 /// not mergeable), which is GitHub's answer.
 #[derive(Debug)]
-pub struct MergeNotAnswered(String);
+pub struct MergeNotAnswered {
+    message: String,
+    pub head_sha: Option<String>,
+}
 
 impl std::fmt::Display for MergeNotAnswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -101,7 +107,10 @@ impl std::error::Error for MergeNotAnswered {}
 
 impl MergeNotAnswered {
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            head_sha: None,
+        }
     }
 }
 
@@ -727,11 +736,15 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
     .await
     .map_err(|err| {
         tracing::warn!(?err, "could not read PR before merge");
-        MergeFailure::ProbeUnavailable
+        MergeNotAnswered::new(format!("Could not read PR before merge: {err}"))
     })?;
     if !output.status.success() {
-        tracing::warn!(stderr = %String::from_utf8_lossy(&output.stderr), "could not read PR before merge");
-        let failure = MergeFailure::classify(&String::from_utf8_lossy(&output.stderr));
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(stderr = %diagnostic, "could not read PR before merge");
+        if is_transient_gh_failure(&diagnostic) {
+            return Err(MergeNotAnswered::new(diagnostic).into());
+        }
+        let failure = MergeFailure::classify(&diagnostic);
         if matches!(
             failure,
             MergeFailure::Permission | MergeFailure::Closed | MergeFailure::HeadChanged | MergeFailure::Conflict

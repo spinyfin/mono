@@ -1840,3 +1840,27 @@ fn legacy_plain_text_trailing_file_list_keeps_reason_in_status_detail() {
         review.detail
     );
 }
+
+#[test]
+fn temporary_github_failure_shows_reason_deadline_and_no_manual_retry_action() {
+    let mut task = card();
+    task.ci_required_state = Some("success".into());
+    task.ai_review_state = Some("reviewed_all_clear".into());
+    let detail = "GitHub rate limit; Boss will retry at 21:02 UTC";
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url(task.pr_url.as_deref().unwrap())
+            .status("active")
+            .reason("waiting_for_checks")
+            .detail(detail)
+            .requested_at("1")
+            .build(),
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: GitHub rate limit");
+    assert!(result.detail.contains(detail));
+    assert_eq!(result.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+    assert_ne!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
+}

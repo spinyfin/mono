@@ -55,3 +55,59 @@ pub(super) async fn accept(
         }
     }
 }
+
+/// Keep the exact head and confirmation that encountered a temporary refusal.
+pub(super) async fn accept_retry(
+    work_db: &WorkDb,
+    publisher: &dyn boss_execution_contracts::ExecutionPublisher,
+    event_bus: &EventBus,
+    identity: (&str, &str, &str),
+    reply: (&Arc<SessionSink>, &str),
+    (error, confirmation): (&merge_when_ready::MergeNotAnswered, &str),
+    reply_already_sent: bool,
+) {
+    let (product_id, work_item_id, pr_url) = identity;
+    let (sink, request_id) = reply;
+    // The DB falls back to its observed PR head when the initial probe could
+    // not run. A later different head still pauses for renewed approval.
+    let saved = work_db
+        .record_confirmed_waiting_merge_intent(
+            work_item_id,
+            pr_url,
+            error.head_sha.as_deref().unwrap_or(""),
+            confirmation,
+        )
+        .and_then(|intent| {
+            merge_when_ready::schedule_merge_retry(
+                work_db,
+                &intent.id,
+                error,
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            )
+        });
+    match saved {
+        Ok(true) => {
+            if !reply_already_sent {
+                send_response(
+                    sink,
+                    request_id,
+                    FrontendEvent::MergeWhenReadyAccepted {
+                        work_item_id: work_item_id.into(),
+                        pr_url: pr_url.into(),
+                        action: merge_when_ready::MergeAction::Requested.as_str().into(),
+                    },
+                );
+            }
+            publisher
+                .publish_work_item_changed(product_id, work_item_id, "merge_retry_scheduled")
+                .await;
+            event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.into() });
+        }
+        result => {
+            tracing::error!(?result, work_item_id, "could not schedule GitHub merge retry");
+            if !reply_already_sent {
+                refuse_merge_when_ready(sink, request_id, work_item_id, super::MERGE_REQUEST_SAVE_FAILED.into());
+            }
+        }
+    }
+}

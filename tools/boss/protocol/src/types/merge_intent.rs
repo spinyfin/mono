@@ -89,6 +89,8 @@ pub const MERGE_INTENT_REASON_ATTEMPT_ENDED: &str = "attempt_ended";
 /// The engine has re-requested the merge as often as it will for one
 /// request, and it still has not completed.
 pub const MERGE_INTENT_REASON_REMERGE_LIMIT: &str = "remerge_limit";
+/// GitHub remained rate-limited or unavailable through the bounded retry window.
+pub const MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED: &str = "github_retry_exhausted";
 /// GitHub refused the merge the engine re-requested.
 pub const MERGE_INTENT_REASON_REMERGE_REFUSED: &str = "remerge_refused";
 /// GitHub could not be reached to re-request the merge, repeatedly. Unlike

@@ -36,31 +36,57 @@ pub(super) async fn orchestrate(
         .filter(|s| !s.is_empty())
         .unwrap_or(&probe.head_ref_oid)
         .to_owned();
-    validate_probe(&probe, &head_sha)?;
-    if !ready(&probe) {
+    orchestrate_probed(client, pr_url, &probe, &head_sha)
+        .await
+        .map_err(|err| {
+            if let Some(MergeFailure::NotAnswered(message)) = err.downcast_ref::<MergeFailure>() {
+                MergeNotAnswered {
+                    message: message.clone(),
+                    head_sha: Some(head_sha),
+                }
+                .into()
+            } else {
+                err
+            }
+        })
+}
+
+async fn orchestrate_probed(
+    client: &dyn MergeClient,
+    pr_url: &str,
+    probe: &MergeProbe,
+    head_sha: &str,
+) -> Result<DirectMergeSuccess> {
+    validate_probe(probe, head_sha)?;
+    if !ready(probe) {
         // Do not arm auto-merge over known failed required checks.
         if let Ok(checks) = client.checks(pr_url).await {
             reject_failed_checks(&checks)?;
         }
     }
-    let accepted = match command_error::attempt_merge(ready(&probe), |mode| client.merge(pr_url, &head_sha, mode)).await
-    {
+    let accepted = match command_error::attempt_merge(ready(probe), |mode| client.merge(pr_url, head_sha, mode)).await {
         Ok(accepted) => accepted,
-        Err(failure) => return Err(settle_refusal(client, pr_url, &head_sha, failure).await),
+        Err(failure) => return Err(settle_refusal(client, pr_url, head_sha, failure).await),
     };
     if !accepted {
         // A policy refusal alone does not prove checks are pending. Refresh
         // after both commands before promising an engine-owned continuation.
-        if verify_waiting_for_checks(client, pr_url, &head_sha).await? {
-            return Err(WaitingForChecks { head_sha }.into());
+        if verify_waiting_for_checks(client, pr_url, head_sha).await? {
+            return Err(WaitingForChecks {
+                head_sha: head_sha.to_owned(),
+            }
+            .into());
         }
         // CI finished during verification. Honour the now-ready merge.
-        match client.merge(pr_url, &head_sha, MergeMode::Direct).await {
+        match client.merge(pr_url, head_sha, MergeMode::Direct).await {
             Ok(()) => {}
             Err(MergeFailure::Pending) => {
                 // Checks may have restarted during the final direct attempt.
-                if verify_waiting_for_checks(client, pr_url, &head_sha).await? {
-                    return Err(WaitingForChecks { head_sha }.into());
+                if verify_waiting_for_checks(client, pr_url, head_sha).await? {
+                    return Err(WaitingForChecks {
+                        head_sha: head_sha.to_owned(),
+                    }
+                    .into());
                 }
                 return Err(MergeFailure::BranchRules.into());
             }
@@ -68,7 +94,9 @@ pub(super) async fn orchestrate(
         }
     }
 
-    Ok(DirectMergeSuccess { head_sha })
+    Ok(DirectMergeSuccess {
+        head_sha: head_sha.to_owned(),
+    })
 }
 
 /// GitHub computes mergeability lazily, so a probe taken just before the

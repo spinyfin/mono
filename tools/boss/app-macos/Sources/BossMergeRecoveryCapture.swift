@@ -15,13 +15,40 @@ enum BossMergeRecoveryCapture {
                             deletedAt: nil, createdAt: "", updatedAt: "")
         task.reviewSection = .ready
         task.ciRequiredState = "success"
+        let retryState = CommandLine.arguments.first { $0.hasPrefix("--capture-merge-retry=") }
+            .map { String($0.dropFirst("--capture-merge-retry=".count)) }
+        if retryState == "after" || retryState == "network" {
+            let reason = retryState == "network" ? "GitHub temporarily unavailable" : "GitHub rate limit"
+            let detail = "\(reason); Boss will retry at 21:02 UTC"
+            task.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "abcdef123456",
+                                               reason: "waiting_for_checks", detail: detail)
+            task.mergePopoverStatus = WorkMergePopoverStatus(summary: retryState == "network" ? "Merge: GitHub unavailable" : "Merge: GitHub rate limit",
+                                                            detail: detail, tone: "progress")
+        }
+        if retryState == "exhausted" {
+            let detail = "Merge paused: GitHub rate limit after six attempts. Merge again to retry."
+            task.mergeIntent = WorkMergeIntent(status: "needs_review", reason: "github_retry_exhausted", detail: detail)
+            task.mergePopoverStatus = WorkMergePopoverStatus(summary: "Merge: retry limit reached",
+                                                            detail: detail, tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge")
+        }
         model.choresByProductID = ["product": [task]]
-        model.mergeWhenReady(for: task) // Disconnected send exercises the real error path.
+        if retryState == "before" {
+            model.mergeErrorNoticesByTaskID[task.id] = "This PR could not be merged; check it on GitHub and try again."
+        } else if retryState == nil {
+            model.mergeWhenReady(for: task) // Disconnected send exercises the real error path.
+        }
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+            column: .review, showsMergeWhenReady: true
+        ))
         let view = VStack(alignment: .leading, spacing: 20) {
-            Text("Ready review card after a failed send").font(.headline)
+            Text(retryState == nil ? "Ready review card after a failed send" : "Merge after a temporary GitHub failure").font(.headline)
             WorkBoardObservedCard(id: task.id, column: .review, style: .classic, model: model)
+            if retryState == "after" || retryState == "network" || retryState == "exhausted",
+               let status = snapshot.statuses.first(where: { $0.id == .merge }) {
+                WorkCardStatusPopoverContent(status: status)
+            }
         }.padding(24).frame(width: 420)
-        let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 400),
+        let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 520),
                                      styleMask: [.titled], backing: .buffered, defer: false)
         captureWindow.title = "Boss [agent capture]"
         captureWindow.contentView = NSHostingView(rootView: view)

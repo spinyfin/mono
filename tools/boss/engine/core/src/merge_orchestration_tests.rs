@@ -295,3 +295,21 @@ async fn an_unsettled_state_after_a_vague_refusal_holds_the_request_for_reconcil
         assert_eq!(unsettled.head_sha, "head");
     }
 }
+
+#[tokio::test]
+async fn temporary_merge_failure_retains_the_probed_head_without_fallback_calls() {
+    for ready in [true, false] {
+        let mut steps = vec![Step::Probe(if ready { "CLEAN" } else { "BLOCKED" })];
+        if !ready {
+            steps.push(Step::Checks("pass"));
+        }
+        steps.push(Step::Merge(
+            if ready { MergeMode::Direct } else { MergeMode::Auto },
+            Err(MergeFailure::NotAnswered("HTTP 429: API rate limit".into())),
+        ));
+        let error = run(steps).await.unwrap_err();
+        let temporary = error.downcast_ref::<MergeNotAnswered>().unwrap();
+        assert_eq!(temporary.head_sha.as_deref(), Some("head"));
+        assert!(temporary.to_string().contains("HTTP 429"));
+    }
+}

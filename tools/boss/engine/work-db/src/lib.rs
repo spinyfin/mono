@@ -904,6 +904,7 @@ mod merge_intent_audit;
 mod merge_intent_continuation;
 pub mod merge_intent_decision;
 mod merge_popover;
+mod merge_retry;
 mod metrics_db;
 mod navigator_projection;
 mod operator_answer_outcome;

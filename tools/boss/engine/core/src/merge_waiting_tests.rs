@@ -20,6 +20,7 @@ impl DirectMergeExecutor for Executor {
         self.heads.lock().unwrap().push(head.into());
         if let Some(failure) = self.failure {
             return Err(match failure {
+                "rate_limit" => super::super::MergeNotAnswered::new("API rate limit already exceeded").into(),
                 "permission" => super::super::MergeFailure::Permission.into(),
                 "conflict" => super::super::MergeFailure::Conflict.into(),
                 "policy" => super::super::MergeFailure::BranchRules.into(),
@@ -1051,5 +1052,108 @@ async fn waiting_ci_budget_exhausted_pause_stays_on_failing_later_head_and_clear
         db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_retains_intent_waits_for_deadline_and_merges_on_retry() {
+    let (dir, db, candidate, mut executor) = fixture();
+    executor.failure = Some("rate_limit");
+    let probe = probe(&candidate, OpenPrStatus::clean());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert!(
+        intent
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("GitHub rate limit; Boss will retry at ")
+    );
+    drop(db);
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    executor.failure = None;
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
+    assert_eq!(executor.heads.lock().unwrap().len(), 1, "no attempt before deadline");
+    // Move the persisted deadline into the past without bypassing the poller.
+    db.schedule_github_merge_retry(&intent.id, 0, 0, "GitHub rate limit")
+        .unwrap();
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
+    assert_eq!(
+        executor.heads.lock().unwrap().as_slice(),
+        ["approved-head", "approved-head"]
+    );
+    assert!(
+        db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn retry_backoff_honors_server_deadline_and_caps_attempts_across_reopen() {
+    let (dir, db, candidate, _) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.schedule_github_merge_retry(&intent.id, 100, 2000, "GitHub rate limit")
+            .unwrap()
+    );
+    assert!(!db.merge_retry_due(&intent.id, 1999).unwrap());
+    assert!(db.merge_retry_due(&intent.id, 2000).unwrap());
+    drop(db);
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    for delay in [120, 240, 480, 900] {
+        assert!(
+            db.schedule_github_merge_retry(&intent.id, 2000, 0, "GitHub rate limit")
+                .unwrap()
+        );
+        assert!(!db.merge_retry_due(&intent.id, 2000 + delay - 1).unwrap());
+        assert!(db.merge_retry_due(&intent.id, 2000 + delay).unwrap());
+    }
+    assert!(
+        !db.schedule_github_merge_retry(&intent.id, 3000, 0, "GitHub rate limit")
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn exhausted_github_retries_pause_with_the_rate_limit_reason() {
+    let (_dir, db, candidate, mut executor) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    for _ in 0..5 {
+        assert!(
+            db.schedule_github_merge_retry(&intent.id, 0, 0, "GitHub rate limit")
+                .unwrap()
+        );
+    }
+    executor.failure = Some("rate_limit");
+    let observed = probe(&candidate, OpenPrStatus::clean());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    assert!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_none()
+    );
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore")
+    };
+    assert_eq!(
+        task.merge_intent.as_ref().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED)
+    );
+    let status = task.merge_popover_status.unwrap();
+    assert!(status.detail.contains("GitHub rate limit after six attempts"));
+    assert!(!status.detail.contains("check why"));
+    assert_eq!(
+        status.action.as_deref(),
+        Some(boss_protocol::MERGE_POPOVER_ACTION_REQUEST_MERGE)
     );
 }

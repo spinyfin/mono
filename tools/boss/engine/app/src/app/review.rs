@@ -699,6 +699,21 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
             tracing::info!(request_id = %request_id, elapsed_ms = publication_started.elapsed().as_secs_f64() * 1000.0, "merge request board publication completed");
         }
+        Err(err) if err.is::<merge_when_ready::MergeNotAnswered>() => {
+            let error = err
+                .downcast_ref::<merge_when_ready::MergeNotAnswered>()
+                .expect("typed temporary error");
+            waiting::accept_retry(
+                &work_db,
+                publisher.as_ref(),
+                &event_bus,
+                (&product_id, &work_item_id, &pr_url),
+                (&sink, &request_id),
+                (error, &confirmation),
+                reply_already_sent,
+            )
+            .await;
+        }
         Err(err)
             if err.is::<merge_when_ready::WaitingForChecks>()
                 || err.is::<merge_when_ready::MergeabilityUnsettled>() =>
