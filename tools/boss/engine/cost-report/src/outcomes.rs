@@ -206,8 +206,8 @@ pub(super) fn resolve_qualification_source(
         .or_else(|| {
             options
                 .experiment
-                .and_then(boss_feature_flags::experiment_spec)
-                .map(|spec| spec.focus.qualification_source)
+                .and_then(boss_feature_flags::experiment_reporting_focus)
+                .map(|focus| focus.qualification_source)
         })
         .unwrap_or(default)
 }

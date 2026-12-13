@@ -428,9 +428,11 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             format!("until_epoch_s ({until}) must be greater than since_epoch_s ({since})"),
         );
     }
-    let spec = experiment.as_deref().and_then(boss_feature_flags::experiment_spec);
+    let focus = experiment
+        .as_deref()
+        .and_then(boss_feature_flags::experiment_reporting_focus);
     if reached_stage {
-        match (experiment.as_deref(), spec) {
+        match (experiment.as_deref(), focus) {
             (None, _) => {
                 return send_work_error(&sink, &request_id, "--reached-stage requires an experiment key");
             }
@@ -454,8 +456,8 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             Err(err) => return send_work_error(&sink, &request_id, &err),
         },
     };
-    let applicable_drivers = spec.and_then(|s| s.focus.applicable_drivers.drivers());
-    let run_predicate = spec.and_then(|s| s.focus.run_predicate);
+    let applicable_drivers = focus.and_then(|s| s.applicable_drivers.drivers());
+    let run_predicate = focus.and_then(|s| s.run_predicate);
     let listing = server_state.feature_flags.list_experiments();
     let expected_treatment_share = listing
         .iter()
@@ -474,12 +476,12 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         &records,
         &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
             event_records: Some(&event_records),
-            guardrail: spec.and_then(|s| s.focus.guardrail),
-            qualification_source: spec.map(|s| s.focus.qualification_source),
+            guardrail: focus.and_then(|s| s.guardrail),
+            qualification_source: focus.map(|s| s.qualification_source),
             expected_treatment_share,
             observed_at_epoch_s: Some(now),
             experiment: experiment.as_deref(),
-            primary_stage: spec.map(|s| s.focus.primary_stage),
+            primary_stage: focus.map(|s| s.primary_stage),
             run_predicate_label: run_predicate.map(|p| p.label()),
             has_run_predicate: run_predicate.is_some(),
             reached_stage,
@@ -1746,6 +1748,44 @@ mod tests {
         assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
         assert_eq!(report.outcomes.arms[1].outcomes.families, 0);
         assert_eq!(report.outcomes.not_applicable_families, 1);
+    }
+
+    #[tokio::test]
+    async fn retired_revision_gate_reports_primary_stage_and_merged_guardrail() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        seed_family(
+            &state,
+            &product,
+            "merged without revision",
+            r#"{"revision_gate_bar":"treatment"}"#,
+            true,
+        );
+        for reached in [false, true] {
+            let (_, payload) = ask_experiment_opts(
+                &state,
+                Some("revision_gate_bar"),
+                None,
+                None,
+                reached,
+                "req-retired-focus",
+            )
+            .await;
+            let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+                panic!("expected historical report, got {payload:?}");
+            };
+            assert_eq!(
+                report.outcomes.primary_stage.as_deref(),
+                Some("review_finding_revision")
+            );
+            assert_eq!(report.outcomes.reached_stage, reached);
+            assert_eq!(report.outcomes.arms[0].outcomes.families, if reached { 0 } else { 1 });
+            let health = report.outcomes.health.unwrap();
+            let guardrail = health.overall.arms[0].guardrail_projection.as_ref().unwrap();
+            assert_eq!(guardrail.unit, "merged families");
+            assert_eq!(guardrail.observed, 1);
+            assert!(!report.experiments.iter().any(|entry| entry.key == "revision_gate_bar"));
+        }
     }
 
     #[tokio::test]

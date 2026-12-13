@@ -5,6 +5,7 @@ use crate::{ApplicableDrivers, RetiredExperiment, RetiredExperimentOutcome};
 pub const ORDER: u32 = 65;
 
 pub const RETIRED: RetiredExperiment = RetiredExperiment {
+    reporting_focus: None,
     key: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
     applicable_drivers: ApplicableDrivers::All,
     on: "2026-12-05",

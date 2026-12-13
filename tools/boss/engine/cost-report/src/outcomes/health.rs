@@ -258,8 +258,8 @@ fn cohort(
         let sample = options.guardrail.or_else(|| {
             options
                 .experiment
-                .and_then(boss_feature_flags::experiment_spec)
-                .and_then(|spec| spec.focus.guardrail)
+                .and_then(boss_feature_flags::experiment_reporting_focus)
+                .and_then(|focus| focus.guardrail)
         });
         let guardrail = sample.map(|sample| {
             use boss_feature_flags::GuardrailSample;
@@ -440,9 +440,6 @@ mod tests {
         let options = ExperimentOutcomesOptions {
             experiment: Some("revision_gate_bar"),
             primary_stage: Some("review_finding_revision"),
-            // `revision_gate_bar` has no live experiment spec, so the merged-family
-            // guardrail sample is named explicitly.
-            guardrail: Some(boss_feature_flags::GuardrailSample::MergedFamilies),
             since_epoch_s: Some(0),
             until_epoch_s: Some(172_800),
             ..Default::default()

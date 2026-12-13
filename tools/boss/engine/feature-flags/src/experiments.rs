@@ -273,6 +273,14 @@ pub fn experiment_spec(key: &str) -> Option<ExperimentSpec> {
     EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).copied()
 }
 
+/// Immutable reporting metadata, preferring the live spec while it exists.
+/// Retired focus never registers flags, assigns arms, or occupies a lane.
+pub fn experiment_reporting_focus(key: &str) -> Option<ExperimentFocus> {
+    experiment_spec(key)
+        .map(|spec| spec.focus)
+        .or_else(|| retired_experiment(key).and_then(|entry| entry.reporting_focus))
+}
+
 /// Applicable drivers declared for a key in the complete experiment registry.
 pub fn experiment_applicable_drivers(key: &str) -> ApplicableDrivers {
     experiment_spec(key)
@@ -322,8 +330,11 @@ pub enum RetiredExperimentOutcome {
 /// An experiment that was adopted, dropped or restarted. Keys are never reused.
 /// [`crate::FeatureFlagsStore::list_experiments`] omits them; `boss cost
 /// experiment <key>` still reports recorded arms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct RetiredExperiment {
+    /// Snapshot of the live focus at retirement, when preserved for historical reports.
+    pub reporting_focus: Option<ExperimentFocus>,
     /// Drivers affected by the historical treatment; used when reading old arms.
     pub applicable_drivers: ApplicableDrivers,
     /// The key that was registered while the experiment ran.
