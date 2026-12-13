@@ -581,16 +581,7 @@ impl CompletionRequests for SlowRecheckHandler {
 
 fn waiting_human_execution(db: &WorkDb, product_id: &str, label: &str) -> String {
     let chore = create_test_chore_manual(db, product_id.to_owned(), format!("Recheck {label}"));
-    let exec = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url("git@github.com:foo/bar.git")
-                .build(),
-        )
-        .unwrap();
+    let exec = crate::work::test_support::request_manual_execution(db, chore.id.clone());
     let (exec, run) = db
         .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
         .unwrap();

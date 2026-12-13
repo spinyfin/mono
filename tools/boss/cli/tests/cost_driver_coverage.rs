@@ -8,8 +8,8 @@ use boss_client::BossClient;
 use boss_engine::run_cost::RunCostCapture;
 use boss_engine::work::ExecutionLaunchRecord;
 use boss_protocol::{
-    CreateChoreInput, CreateExecutionInput, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
-    EffortLevel, ExecutionKind, ExecutionStatus,
+    CreateChoreInput, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, EffortLevel,
+    RequestExecutionInput,
 };
 use common::{run_boss, run_boss_human};
 use harness::{TestEngine, create_chore_with, create_product};
@@ -276,11 +276,10 @@ async fn seed_run(
             .build(),
     )
     .await?;
-    let exec = db.create_execution(
-        CreateExecutionInput::builder()
+    let exec = db.request_execution(
+        RequestExecutionInput::builder()
             .work_item_id(&task.id)
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
+            .explicit_start(true)
             .build(),
     )?;
     let (effort_value, effort_source) = if seed.driver == DRIVER_SLUG_AGY {

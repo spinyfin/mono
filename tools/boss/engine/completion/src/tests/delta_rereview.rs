@@ -163,7 +163,9 @@ fn create_chore_in_arm(db: &WorkDb, product_id: &str, pr_url: &str, treated: boo
                     .product_id(product_id.to_owned())
                     .name(format!("delta-rereview-{treated}-{idx}"))
                     .description("Implement feature")
-                    .autostart(false)
+                    // Runs are admitted automatically; the PR is bound below,
+                    // after which an explicit start is refused.
+                    .autostart(true)
                     .build(),
             )
             .unwrap();

@@ -1653,6 +1653,7 @@ async fn rejected_dialog_spawn_parks_task_without_bouncing_to_todo() {
             .request_execution(
                 boss_protocol::RequestExecutionInput::builder()
                     .work_item_id(&task.id)
+                    .explicit_start(true)
                     .build(),
             )
             .unwrap();

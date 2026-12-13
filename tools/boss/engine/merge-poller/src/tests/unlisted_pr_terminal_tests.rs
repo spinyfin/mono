@@ -4,8 +4,8 @@
 
 use super::*;
 use boss_observation_contracts::{CompletionRequests, ReviewBatchEnqueuer, StopOutcome};
-use boss_protocol::WorkExecution;
-use boss_work_db::ReviewBatchDispatch;
+use boss_protocol::{ExecutionKind, WorkExecution};
+use boss_work_db::{CreateExecutionInput, ReviewBatchDispatch};
 
 const PR: &str = "https://github.com/acme/widget/pull/3907";
 const REPO: &str = "https://github.com/acme/widget.git";
@@ -109,16 +109,7 @@ fn task(db: &WorkDb, id: &str) -> boss_protocol::Task {
 }
 
 fn finished_implementation(db: &WorkDb, chore_id: &str) -> String {
-    let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(chore_id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url(REPO)
-                .build(),
-        )
-        .unwrap();
+    let execution = crate::work::test_support::request_manual_execution(db, chore_id);
     let (execution, run) = db
         .start_execution_run(&execution.id, "agent-1", "repo-1", "lease-1", "ws-1", "/ws/1")
         .unwrap();

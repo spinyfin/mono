@@ -6,8 +6,7 @@ use boss_client::BossClient;
 use boss_engine::run_cost::RunCostCapture;
 use boss_engine::work::ExecutionLaunchRecord;
 use boss_protocol::{
-    CreateChoreInput, CreateExecutionInput, DRIVER_SLUG_KIRO, EffortLevel, ExecutionKind, ExecutionStatus,
-    PROVIDER_CREDIT_UNIT_KIRO,
+    CreateChoreInput, DRIVER_SLUG_KIRO, EffortLevel, PROVIDER_CREDIT_UNIT_KIRO, RequestExecutionInput,
 };
 use common::{run_boss, run_boss_human};
 use harness::{TestEngine, create_chore_with, create_product};
@@ -86,11 +85,10 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
 
     // 1. Full Kiro run (uses `claude-sonnet-5-5` to verify USD is NEVER priced
     //    with Anthropic API rates even when the model name matches).
-    let kiro_exec = db.create_execution(
-        CreateExecutionInput::builder()
+    let kiro_exec = db.request_execution(
+        RequestExecutionInput::builder()
             .work_item_id(&kiro_task.id)
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
+            .explicit_start(true)
             .build(),
     )?;
     db.record_execution_launch(
@@ -105,11 +103,10 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     db.start_execution_run(&kiro_exec.id, "w-kiro-1", "mono", "lease-k1", "ws-k1", "/tmp/ws-k1")?;
 
     // 2. Auxiliary-only Kiro run (partial portions: main & delegated absent).
-    let kiro_partial_exec = db.create_execution(
-        CreateExecutionInput::builder()
+    let kiro_partial_exec = db.request_execution(
+        RequestExecutionInput::builder()
             .work_item_id(&kiro_partial_task.id)
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
+            .explicit_start(true)
             .build(),
     )?;
     db.record_execution_launch(
@@ -131,11 +128,10 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
 
     // 3. Claude run on the same model name (`claude-sonnet-5-5`), enrolled in the
     //    same experiment to verify Kiro is left out as `not_applicable`.
-    let claude_exec = db.create_execution(
-        CreateExecutionInput::builder()
+    let claude_exec = db.request_execution(
+        RequestExecutionInput::builder()
             .work_item_id(&claude_task.id)
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
+            .explicit_start(true)
             .build(),
     )?;
     db.record_execution_launch(
