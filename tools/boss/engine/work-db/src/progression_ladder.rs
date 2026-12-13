@@ -452,7 +452,6 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
                 NULLIF({error_sql}, ''),
                 CAST(x.created_at AS INTEGER),
                 {launch_failed},
-                {launch_failed},
                 x.driver,
                 x.model,
                 CAST(x.finished_at AS INTEGER),
