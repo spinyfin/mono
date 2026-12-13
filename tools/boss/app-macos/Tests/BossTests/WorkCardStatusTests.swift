@@ -95,6 +95,15 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(offered?.title, "Request merge")
         offered?.handler()
         XCTAssertEqual(requested, 1)
+
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: conflict fix failed",
+            "detail": "Automatic conflict fix failed (failed: product_decision_required).\nRequest merge to retry the conflict fix.",
+            "tone": "attention", "next_actor": "human", "next_step": "Waiting on you.", "action": "request_merge",
+        ])
+        let failed = status(card, .merge)
+        let retry = WorkCardMergeNextStep.offeredButton(status: failed, handlers: handlers)
+        XCTAssertEqual(retry?.title, "Merge (retries the conflict fix)")
         // A card that cannot serve the step shows no button for it, and still says who acts.
         XCTAssertNil(WorkCardMergeNextStep.offeredButton(status: merge, handlers: WorkMergeActionHandlers()))
         XCTAssertTrue(WorkCardMergeNextStep.hasContent(status: merge, handlers: WorkMergeActionHandlers()))

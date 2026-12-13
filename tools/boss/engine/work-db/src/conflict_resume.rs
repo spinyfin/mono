@@ -996,13 +996,13 @@ mod tests {
                 .expect("stopped conflict must project a merge_blocking_state");
             assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_CONFLICT);
             assert!(
-                blocking.badge_label.contains("needs a human"),
-                "badge_label should surface human action needed, got: {}",
+                blocking.badge_label.contains("fix failed"),
+                "badge_label should surface the failed conflict fix, got: {}",
                 blocking.badge_label
             );
             assert!(
-                blocking.status_line.contains("needs a human"),
-                "status_line should surface human action needed, got: {}",
+                blocking.status_line.contains("fix failed"),
+                "status_line should surface the failed conflict fix, got: {}",
                 blocking.status_line
             );
             assert_eq!(card.review_section, Some(ReviewSection::Blocked));
@@ -1032,13 +1032,7 @@ mod tests {
             WorkItem::Chore(t) | WorkItem::Task(t) => t,
             other => panic!("expected chore, got {other:?}"),
         };
-        assert!(
-            parent
-                .merge_blocking_state
-                .unwrap()
-                .badge_label
-                .contains("needs a human")
-        );
+        assert!(parent.merge_blocking_state.unwrap().badge_label.contains("fix failed"));
         db.close_moot_revision_task(
             &unrelated.id,
             ArchiveProvenance::new(ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION, "superseded"),
@@ -1046,7 +1040,7 @@ mod tests {
         .unwrap();
 
         // Filing a manual replacement revision and starting its worker (`status = 'active', autostart = 0`)
-        // must flip the card back from "needs a human" to "Resolving conflict" while the worker runs.
+        // must flip the card back from "fix failed" to "Resolving conflict" while the worker runs.
         let checker = FakePrStateChecker::always(PrOpenState::Open);
         let manual_rev = db
             .create_revision(

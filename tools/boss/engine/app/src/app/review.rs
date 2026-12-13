@@ -181,8 +181,9 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
             );
             return;
         }
-        let is_conflict_blocked =
-            task_status == TaskStatus::Blocked && blocked_reason.as_deref() == Some("merge_conflict");
+        let is_conflict_blocked = (task_status == TaskStatus::Blocked
+            && blocked_reason.as_deref() == Some("merge_conflict"))
+            || pr_mergeable_state.as_deref() == Some("conflicting");
         let ci_blocked_reason = if is_conflict_blocked {
             None
         } else if task_status == TaskStatus::InReview {

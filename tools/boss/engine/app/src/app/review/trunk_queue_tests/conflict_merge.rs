@@ -94,6 +94,29 @@ async fn press_merge(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEv
         .payload
 }
 
+/// Merge press that answers an open-revision confirmation when the engine asks.
+async fn press_merge_confirming(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEvent {
+    match press_merge(state, work_item_id).await {
+        FrontendEvent::MergeConfirmationRequired { revisions, .. } => {
+            let sink = make_session_sink();
+            handle_merge_when_ready(
+                dispatch_ctx(state, &sink),
+                FrontendRequest::MergeWhenReady {
+                    confirmed_revisions: revisions,
+                    work_item_id: work_item_id.to_owned(),
+                },
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(2), sink.next())
+                .await
+                .expect("the confirmed press must be answered")
+                .expect("a response should be enqueued")
+                .payload
+        }
+        other => other,
+    }
+}
+
 fn chore(state: &ServerState, id: &str) -> boss_protocol::Task {
     let WorkItem::Chore(task) = state.work_db.get_work_item(id).unwrap() else {
         panic!("expected a chore");
@@ -469,6 +492,146 @@ async fn an_untyped_refusal_only_releases_a_deferred_conflict() {
     let task = chore(&state, &plain);
     assert_ne!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
     assert!(task.merge_intent.is_none());
+}
+
+/// A failed conflict attempt whose revision is parked: merge press must
+/// re-dispatch that revision instead of waiting for a colliding insert.
+fn parked_failed_conflict_revision(state: &ServerState, product_id: &str, work_item_id: &str, pr: &str) -> String {
+    state
+        .work_db
+        .mark_chore_blocked_merge_conflict(work_item_id, pr)
+        .unwrap();
+    let attempt = state
+        .work_db
+        .insert_conflict_resolution(
+            boss_work_db::ConflictResolutionInsertInput::builder()
+                .product_id(product_id.to_owned())
+                .work_item_id(work_item_id.to_owned())
+                .pr_url(pr)
+                .pr_number(4276)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger("base-2")
+                .head_sha_before("head-2")
+                .build(),
+        )
+        .unwrap()
+        .expect("fresh attempt");
+    let revision = state
+        .work_db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(work_item_id)
+                .description("Resolve merge conflict against main")
+                .created_via(format!(
+                    "{}{}",
+                    boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+                    attempt.id
+                ))
+                .force_duplicate(true)
+                .build(),
+            &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
+        )
+        .unwrap();
+    state
+        .work_db
+        .set_conflict_resolution_revision_task_id(&attempt.id, &revision.id)
+        .unwrap();
+    state.work_db.reconcile_product_executions(product_id).unwrap();
+    state
+        .work_db
+        .mark_conflict_resolution_failed(&attempt.id, "product_decision_required")
+        .unwrap()
+        .expect("the live attempt flips to failed");
+    state.work_db.reconcile_product_executions(product_id).unwrap();
+    revision.id
+}
+
+fn revision_task(state: &ServerState, id: &str) -> boss_protocol::Task {
+    match state.work_db.get_work_item(id).unwrap() {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        other => panic!("expected a revision task, got {other:?}"),
+    }
+}
+
+/// A failed conflict attempt whose revision is parked: merge press must
+/// re-dispatch that revision instead of waiting for a colliding insert.
+#[tokio::test]
+async fn a_press_after_a_failed_conflict_fix_redispatches_the_parked_revision() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "retry-parked-conflict-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/4276";
+    let id = in_review_chore(&state.work_db, &product.id, "retry-parked-conflict", pr);
+    let revision_id = parked_failed_conflict_revision(&state, &product.id, &id, pr);
+
+    let parked = revision_task(&state, &revision_id);
+    assert_eq!(parked.status, TaskStatus::Blocked);
+    assert_eq!(
+        parked.blocked_reason.as_deref(),
+        Some("spawning_attempt_retired_unsuccessfully")
+    );
+    let attempts_before = state
+        .work_db
+        .list_conflict_resolutions(None, &[], Some(&id), None)
+        .unwrap();
+    assert_eq!(attempts_before.len(), 1);
+    assert_eq!(attempts_before[0].status, "failed");
+    assert_eq!(
+        state.work_db.open_conflict_revisions_of_ended_attempts(&id).unwrap(),
+        vec![revision_id.clone()]
+    );
+
+    assert_accepted(press_merge_confirming(&state, &id).await);
+
+    let attempts_after = state
+        .work_db
+        .list_conflict_resolutions(None, &[], Some(&id), None)
+        .unwrap();
+    assert_eq!(attempts_after.len(), 1, "retry reopens the parked attempt");
+    assert_eq!(attempts_after[0].id, attempts_before[0].id);
+    assert_eq!(attempts_after[0].status, "pending");
+    assert_eq!(
+        attempts_after[0].revision_task_id.as_deref(),
+        Some(revision_id.as_str())
+    );
+    assert!(
+        state
+            .work_db
+            .open_conflict_revisions_of_ended_attempts(&id)
+            .unwrap()
+            .is_empty(),
+        "the reopened attempt is live again"
+    );
+
+    let resumed = revision_task(&state, &revision_id);
+    assert_ne!(
+        resumed.blocked_reason.as_deref(),
+        Some("spawning_attempt_retired_unsuccessfully")
+    );
+    assert!(
+        matches!(resumed.status, TaskStatus::Todo | TaskStatus::Active),
+        "parked revision is dispatchable again, got {:?}",
+        resumed.status
+    );
+    let executions = state.work_db.list_executions(Some(&revision_id)).unwrap();
+    assert!(
+        executions.iter().any(|execution| {
+            matches!(
+                execution.status,
+                ExecutionStatus::Ready | ExecutionStatus::Running | ExecutionStatus::Claimed
+            )
+        }),
+        "retry must mint or reuse a live execution, got {executions:?}"
+    );
+
+    let task = chore(&state, &id);
+    assert!(task.merge_intent.is_some_and(|intent| intent.is_active()));
+    assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
 }
 
 fn live_conflict_revision(state: &ServerState, product_id: &str, work_item_id: &str, pr: &str, block: bool) -> String {

@@ -16,7 +16,9 @@ pub(super) use boss_engine_runtime::merge_conflict_handoff::ConflictEvidence;
 /// watcher turns into a revision and the merge poller continues from). It
 /// never creates a revision itself: the watcher does, and it declines when
 /// one is already running or queued, so a repeated press never duplicates
-/// one while the request stays attached.
+/// one while the request stays attached. A parked conflict-fix revision from
+/// a failed attempt is re-dispatched here, because the watcher's unique key
+/// would otherwise no-op on the same base and head.
 ///
 /// Returns `false` (and records nothing) when the card could not enter the
 /// resolving state or the standing merge request could not be recorded, so the
@@ -43,6 +45,7 @@ pub(super) async fn start_conflict_resolution_for_merge(
         resolution_already_running = handoff.resolution_already_running,
         "merge_when_ready: conflict on a merge request; resolution handed to the conflict watcher",
     );
+    redispatch_parked_conflict_fix(work_db, work_item_id);
     publisher
         .publish_work_item_changed(product_id, work_item_id, "merge_conflict_resolution_requested")
         .await;
@@ -50,6 +53,46 @@ pub(super) async fn start_conflict_resolution_for_merge(
         pr_url: pr_url.to_owned(),
     });
     true
+}
+
+/// Re-open a parked conflict-fix revision so merge press retries the same
+/// attempt instead of waiting for the watcher to insert a colliding row.
+fn redispatch_parked_conflict_fix(work_db: &WorkDb, work_item_id: &str) {
+    let ids = match work_db.open_conflict_revisions_of_ended_attempts(work_item_id) {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!(
+                %work_item_id,
+                ?err,
+                "merge_when_ready: could not list parked conflict-fix revisions"
+            );
+            return;
+        }
+    };
+    let Some(revision_id) = ids.into_iter().next() else {
+        return;
+    };
+    match work_db.request_execution(
+        RequestExecutionInput::builder()
+            .work_item_id(&revision_id)
+            .explicit_start(true)
+            .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+            .audit_basis("handle_merge_when_ready:retry_conflict_fix")
+            .build(),
+    ) {
+        Ok(execution) => tracing::info!(
+            %work_item_id,
+            %revision_id,
+            execution_id = %execution.id,
+            "merge_when_ready: redispatched parked conflict-fix revision"
+        ),
+        Err(err) => tracing::warn!(
+            %work_item_id,
+            %revision_id,
+            ?err,
+            "merge_when_ready: could not redispatch parked conflict-fix revision"
+        ),
+    }
 }
 
 /// A Merge press on a PR whose Trunk intent is parked (`superseded by
@@ -101,6 +144,7 @@ pub(super) async fn resume_trunk_conflict_resolution(
             },
         );
     }
+    redispatch_parked_conflict_fix(work_db, &work_item_id);
     if claim.is_some() {
         server_state
             .publisher

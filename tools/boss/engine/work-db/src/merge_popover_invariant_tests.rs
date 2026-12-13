@@ -757,6 +757,7 @@ fn no_card_state_leaves_a_blocked_merge_with_nobody_to_act() {
         "Merge: changes requested",
         "Merge: approval required",
         "Merge: conflict needs attention",
+        "Merge: conflict fix failed",
         "Merge: AI review needs attention",
         "Merge: AI review has not started",
         "Merge: waiting for AI review",
@@ -948,7 +949,6 @@ fn focus_hold_offers_explicit_review_and_future_holds_remain_owned_by_boss() {
 fn a_card_that_cannot_take_a_merge_request_is_sent_to_the_pull_request() {
     for (status, blocked_reason) in [
         (TaskStatus::Active, None),
-        (TaskStatus::Blocked, Some("merge_conflict")),
         (TaskStatus::Blocked, Some("review_feedback")),
     ] {
         let mut task = card();

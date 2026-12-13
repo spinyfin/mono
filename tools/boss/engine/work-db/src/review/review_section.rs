@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn blocked_causes_publish_actions_and_unknown_causes_do_not_block() {
         for (cause, action) in [
-            ("merge_conflict", "resolve the conflict"),
+            ("merge_conflict", "retry the conflict fix"),
             ("ci_failure", "retry or fix"),
             ("ci_failure_exhausted", "grant another attempt or fix"),
             ("review_feedback", "address the feedback"),

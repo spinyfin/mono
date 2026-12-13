@@ -501,6 +501,37 @@ enum BossCardStatusCapture {
             detail: "Boss fixed the merge conflict. Start AI review of the latest changes before merging.",
             tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "start_review"
         )
+
+        var conflictRunning = baseTask(id: "mp-conflict-running", name: "Conflict fix running", number: 4276)
+        conflictRunning.prMergeableState = "conflicting"
+        conflictRunning.mergeQueueState = "resolving_conflicts"
+        conflictRunning.mergeIntent = WorkMergeIntent(status: "active")
+        conflictRunning.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: resolving conflicts",
+            detail: "Boss is fixing the merge conflict (Resolve merge conflict against main is running). You do not need to do anything yet.",
+            tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
+        )
+
+        var conflictFailed = baseTask(id: "mp-conflict-failed", name: "Conflict fix failed", number: 4277)
+        conflictFailed.prMergeableState = "conflicting"
+        conflictFailed.status = "blocked"
+        conflictFailed.blockedReason = "merge_conflict"
+        conflictFailed.mergeIntent = WorkMergeIntent(status: "active")
+        conflictFailed.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: conflict fix failed",
+            detail: "Automatic conflict fix failed (failed: product_decision_required) on “Resolve merge conflict against main”.\nRequest merge to retry the conflict fix.",
+            tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge"
+        )
+
+        var conflictRetried = baseTask(id: "mp-conflict-retried", name: "Conflict fix retried", number: 4278)
+        conflictRetried.prMergeableState = "conflicting"
+        conflictRetried.mergeQueueState = "resolving_conflicts"
+        conflictRetried.mergeIntent = WorkMergeIntent(status: "active")
+        conflictRetried.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: resolving conflicts",
+            detail: "Boss is fixing the merge conflict (Resolve merge conflict against main is running). You do not need to do anything yet.",
+            tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
+        )
         return [
             ("0. In GitHub merge queue", WorkCardSnapshot.build(task: queued, context: defaultContext)),
             ("1. Findings addressed by R1 (clean head)", WorkCardSnapshot.build(task: addressed, context: addressedContext)),
@@ -517,6 +548,9 @@ enum BossCardStatusCapture {
             ("10. Waiting on Boss", WorkCardSnapshot.build(task: revising, context: defaultContext)),
             ("11. Waiting on required checks", WorkCardSnapshot.build(task: checks, context: defaultContext)),
             ("12. Unreviewed conflict fix: start AI review", WorkCardSnapshot.build(task: needsReview, context: defaultContext)),
+            ("13. Conflict fix running", WorkCardSnapshot.build(task: conflictRunning, context: defaultContext)),
+            ("14. Conflict fix failed; merge retries it", WorkCardSnapshot.build(task: conflictFailed, context: defaultContext)),
+            ("15. Conflict fix retried; running again", WorkCardSnapshot.build(task: conflictRetried, context: defaultContext)),
         ]
     }
 
@@ -555,7 +589,7 @@ enum BossCardStatusCapture {
             guard let blockerState else { return true }
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
-        let captureHeight: CGFloat = capabilityState != nil ? 620 : blockerState == nil ? 3800 : 430
+        let captureHeight: CGFloat = capabilityState != nil ? 620 : blockerState == nil ? 4600 : 430
         let mergeActions = WorkMergeActionHandlers(startReview: {}, requestMerge: {})
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())

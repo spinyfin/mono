@@ -256,8 +256,7 @@ pub(crate) struct MergeBlockingSignals {
     pub has_finished_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
     /// Set when the stopped attempt's own conflict-fix revision is parked by
-    /// the retired-attempt gate, so nothing will dispatch it until a person
-    /// starts it.
+    /// the retired-attempt gate. Requesting merge again re-dispatches it.
     pub stopped_conflict_fix: Option<StoppedConflictFix>,
     #[builder(default)]
     pub has_github_ci_eviction: bool,
@@ -979,8 +978,8 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     // resolution already matched rule 1.
     //
     // A conflict-fix revision parked after its attempt failed is the one
-    // thing that resumes the repair, so its start action outranks the
-    // generic eviction advice and matches what the revision itself says.
+    // thing that resumes the repair, so retry-via-merge outranks the
+    // generic eviction advice.
     if let Some(fix) = signals.and_then(|s| s.stopped_conflict_fix.as_ref())
         && (is_pr_conflicting || is_conflict_blocked || (has_github_conflict_eviction && !live_github_submission))
     {
@@ -1275,26 +1274,21 @@ fn resolve_ended_merge_intent(
 
 /// Prefix of the next step [`stopped_conflict_fix`] writes, so the merge
 /// popover can present the same single action.
-pub(crate) const START_CONFLICT_FIX_ACTION_PREFIX: &str = "Your action: start the conflict-fix revision";
+pub(crate) const START_CONFLICT_FIX_ACTION_PREFIX: &str = "Your action: request merge to retry the conflict fix";
 
-/// A stopped conflict whose conflict-fix revision is parked: nothing will
-/// dispatch it, and starting that revision is the one way to resume.
+/// A stopped conflict whose conflict-fix revision is parked: requesting merge
+/// again re-dispatches that revision.
 fn stopped_conflict_fix(fix: &StoppedConflictFix) -> MergeBlockingState {
     MergeBlockingState {
         kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
-        badge_label: "Conflict — needs a human".to_owned(),
-        status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
+        badge_label: "Conflict — fix failed".to_owned(),
+        status_line: "Automatic conflict fix failed".to_owned(),
         tooltip: format!(
-            "Boss's automatic conflict resolution ended ({}) before a fix landed, so the engine will not \
-             dispatch its conflict-fix revision on its own.",
-            fix.outcome
+            "Automatic conflict fix failed ({}) on “{}”.",
+            fix.outcome, fix.revision_name
         ),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some(format!(
-            "{START_CONFLICT_FIX_ACTION_PREFIX} “{}” — {} — to retry on the same branch.",
-            fix.revision_name,
-            crate::RETIRED_ATTEMPT_START_PATHS,
-        )),
+        next_step: Some(format!("{START_CONFLICT_FIX_ACTION_PREFIX}.")),
         popover_title: None,
     }
 }
@@ -1306,16 +1300,14 @@ fn stopped_conflict(task: &Task) -> MergeBlockingState {
         .map(str::trim)
         .filter(|detail| !detail.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| {
-            "Automatic conflict resolution stopped after repeated attempts and needs a human.".to_owned()
-        });
+        .unwrap_or_else(|| "Automatic conflict fix failed after repeated attempts.".to_owned());
     MergeBlockingState {
         kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
-        badge_label: "Conflict — needs a human".to_owned(),
-        status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
+        badge_label: "Conflict — fix failed".to_owned(),
+        status_line: "Automatic conflict fix failed".to_owned(),
         tooltip,
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: resolve the merge conflict manually, then merge again.".to_owned()),
+        next_step: Some("Your action: request merge to retry the conflict fix.".to_owned()),
         popover_title: None,
     }
 }
@@ -1547,7 +1539,7 @@ fn conflict() -> MergeBlockingState {
         status_line: "Pull request has merge conflicts".to_owned(),
         tooltip: "This pull request has merge conflicts with its base branch.".to_owned(),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
+        next_step: Some("Your action: request merge so Boss can resolve the conflict.".to_owned()),
         popover_title: None,
     }
 }
@@ -1585,7 +1577,7 @@ fn queue_rejected_conflict() -> MergeBlockingState {
         status_line: "Merge queue rejected due to a merge conflict".to_owned(),
         tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
+        next_step: Some("Your action: request merge to retry the conflict fix.".to_owned()),
         popover_title: None,
     }
 }

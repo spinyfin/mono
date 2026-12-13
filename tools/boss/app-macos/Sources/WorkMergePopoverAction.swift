@@ -16,9 +16,16 @@ enum WorkMergePopoverAction: String, CaseIterable {
     /// Label of the popover button. The pull request is opened by the link
     /// the popover already carries, so that step adds no second control.
     var buttonTitle: String? {
+        buttonTitle(summary: "")
+    }
+
+    /// Label of the popover button, using the engine summary when merge
+    /// retries a failed conflict fix.
+    func buttonTitle(summary: String) -> String? {
         switch self {
         case .startReview: "Start AI review"
-        case .requestMerge: "Request merge"
+        case .requestMerge:
+            summary.contains("conflict fix failed") ? "Merge (retries the conflict fix)" : "Request merge"
         case .openPullRequest: nil
         case .openRevision: "Show revisions"
         case .readReviewFindings: "Read findings"

@@ -364,7 +364,7 @@ struct WorkCardMergeNextStep: View {
     static func offeredButton(
         status: WorkCardStatus, handlers: WorkMergeActionHandlers
     ) -> (action: WorkMergePopoverAction, title: String, handler: () -> Void)? {
-        guard let action = status.mergeAction, let title = action.buttonTitle,
+        guard let action = status.mergeAction, let title = action.buttonTitle(summary: status.summary),
               let handler = handlers.handler(for: action) else { return nil }
         return (action, title, handler)
     }

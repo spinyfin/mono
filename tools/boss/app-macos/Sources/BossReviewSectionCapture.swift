@@ -11,7 +11,7 @@ enum BossReviewSectionCapture {
             ("Conflict fix awaits owner review", .ready, "Review the conflict fix before merging"),
             ("Owner review and failing CI", .ready, "Review the conflict fix before merging\nCI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
             ("CI failed", .blocked, "CI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
-            ("Merge queue rejected the change", .blocked, "Merge queue rejected due to a merge conflict — resolve the conflict, then merge again"),
+            ("Merge queue rejected the change", .blocked, "Merge queue rejected due to a merge conflict — request merge so Boss can retry the conflict fix"),
             ("Revision cannot continue", .blocked, "All open revisions are blocked — unblock the revision to continue"),
             ("Waiting without a known blocker", .pending, nil),
             ("Worker needs a decision", .needsAttention, "Answer to continue: Proceed with the split?"),
@@ -54,7 +54,7 @@ enum BossReviewSectionCapture {
             if index == 3 {
                 task.mergeBlockingState = WorkMergeBlockingState(
                     kind: MergeBlockingKind.queueRejectedConflict, badgeLabel: "Queue rejected: conflict",
-                    statusLine: "Merge queue rejected due to a merge conflict", tooltip: "Resolve the conflict, then merge again"
+                    statusLine: "Merge queue rejected due to a merge conflict", tooltip: "Request merge to retry the conflict fix"
                 )
             }
             if index == 4 {

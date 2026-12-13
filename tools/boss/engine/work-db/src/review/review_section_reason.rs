@@ -93,7 +93,7 @@ pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
             Some("ci_failure_exhausted") => {
                 Some("CI-fix budget used — grant another attempt or fix the failing checks")
             }
-            Some("merge_conflict") => Some("Merge conflict — resolve the conflict, then merge again"),
+            Some("merge_conflict") => Some("Merge conflict — request merge so Boss can retry the conflict fix"),
             Some("review_feedback") => Some("Reviewer requested changes — address the feedback, then request review"),
             Some("dependency") => Some("Waiting on dependency — complete the prerequisite to continue"),
             _ => None,

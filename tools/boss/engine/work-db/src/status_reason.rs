@@ -278,7 +278,7 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         "dependency" => Some(("pending", "waiting on dependency")),
         "human" => Some(("attention", "needs human action")),
         "review_feedback" => Some(("attention", "reviewer requested changes")),
-        "merge_conflict" => Some(("attention", "merge conflict needs attention")),
+        "merge_conflict" => Some(("attention", "conflict fix failed — request merge to retry")),
         "ci_failure" => Some(("pending", "CI failure repair in progress")),
         "ci_failure_exhausted" => Some(("attention", "CI auto-fix exhausted")),
         BLOCKED_REASON_CI_FLAKY_RETRIGGERED => Some(("pending", "CI re-run after flaky failure")),

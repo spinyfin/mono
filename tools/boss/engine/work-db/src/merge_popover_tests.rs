@@ -1,5 +1,5 @@
 use super::*;
-use boss_protocol::{MergeBlockingState, TaskKind, TaskStatus};
+use boss_protocol::{MERGE_POPOVER_ACTION_REQUEST_MERGE, MergeBlockingState, TaskKind, TaskStatus};
 
 fn card() -> Task {
     Task::builder()
@@ -37,7 +37,7 @@ fn repaired_queue_conflict_shows_current_review_wait_instead_of_manual_resolutio
         status_line: "Rejected".into(),
         tooltip: "The merge queue found a conflict".into(),
         next_actor: Some("human".into()),
-        next_step: Some("Your action: resolve the merge conflict, then merge again.".into()),
+        next_step: Some("Your action: request merge to retry the conflict fix.".into()),
         popover_title: None,
     }));
     let result = resolve(&task, None);
@@ -87,14 +87,35 @@ fn current_conflict_wins_over_historical_resolution_and_review() {
     assert_eq!(actual.summary, "Merge: conflict needs attention");
     assert_eq!(
         actual.detail,
-        "The pull request conflicts with its base branch.\nOpen the pull request’s conflict list and compare both versions of each listed file. Resolve the conflicts, then request the merge again."
+        "The pull request conflicts with its base branch.\nRequest merge so Boss can resolve the conflict."
     );
+    assert_eq!(actual.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
     assert!(!actual.detail.contains("0610e17"));
     assert!(!actual.detail.contains("cleared"));
     task.merge_queue_state = Some("resolving_conflicts".into());
     let resolving = resolve(&task, None);
     assert_eq!(resolving.summary, "Merge: resolving conflicts");
     assert!(!resolving.detail.contains("Resolve the conflict"));
+}
+
+#[test]
+fn standing_merge_request_on_a_conflict_offers_retry() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("conflicting".into());
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url("https://github.com/example/repo/pull/42")
+            .status("active")
+            .requested_at("1")
+            .build(),
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: conflict needs attention");
+    assert_eq!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
+    assert!(result.detail.contains("Request merge so Boss can resolve the conflict"));
+    assert!(!result.detail.contains("compare both versions"));
 }
 
 #[test]
@@ -979,11 +1000,12 @@ fn unrelated_revision_does_not_hide_stopped_conflict() {
         "conflict",
         "human",
         "Conflict resolution stopped",
-        "Your action: resolve the merge conflict manually, then merge again.",
+        "Your action: request merge to retry the conflict fix.",
     );
     let result = resolve(&task, None);
     assert_eq!(result.tone, "attention");
-    assert_eq!(result.summary, "Merge: conflict needs attention");
+    assert_eq!(result.summary, "Merge: conflict fix failed");
+    assert_eq!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
 }
 
 #[test]
@@ -1201,7 +1223,9 @@ fn conflict_and_blocked_states_identify_the_failure_and_where_to_look() {
     task.blocked_detail = Some("Both branches changed src/enrollment.rs enrollment rules.".into());
     let result = resolve(&task, None);
     assert!(result.detail.contains("src/enrollment.rs"));
-    assert!(result.detail.contains("conflict list"));
+    assert!(result.detail.contains("Request merge so Boss can resolve the conflict"));
+    assert!(!result.detail.contains("conflict list"));
+    assert!(!result.detail.contains("compare both versions"));
     task.pr_mergeable_state = Some("mergeable".into());
     task.status = TaskStatus::Blocked;
     intent(&mut task, "invalidated", None);
@@ -1235,7 +1259,8 @@ fn blocked_and_failed_repairs_preserve_the_specific_reason() {
     let result = resolve(&task, None);
     assert!(result.detail.contains("Automatic conflict resolution failed"));
     assert!(result.detail.contains("src/enrollment.rs could not be reconciled"));
-    assert!(result.detail.contains("Open the conflict revision"));
+    assert!(result.detail.contains("Request merge to retry the conflict fix"));
+    assert!(!result.detail.contains("Open the conflict revision"));
 }
 
 #[test]
