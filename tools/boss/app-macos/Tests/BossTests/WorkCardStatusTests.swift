@@ -240,20 +240,26 @@ final class WorkCardStatusTests: XCTestCase {
         var task = task()
         task.ciRequiredState = "success"
         let stopped = WorkCardSnapshotContext(column: .review, ciRepairStatus: "abandoned")
-        // The engine omits superseded queue failures; green wins over repair history.
+        // Passing PR checks stay green on `.ci`; merge-queue ejection belongs to `.merge`.
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
+        task.ciRequiredState = "fail"
+        task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
         task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
             badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
-        XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
+        XCTAssertEqual(status(task, .ci, context: stopped).summary, "CI: all required checks passed")
+        XCTAssertEqual(status(task, .merge, context: stopped).tone, .attention)
+        XCTAssertTrue(status(task, .merge, context: stopped).summary.contains("automatic repair stopped"))
         task.hasInProgressRevision = true
         task.hasInProgressCiFixRevision = true
-        XCTAssertEqual(status(task, .ci, context: stopped).tone, .pending)
-        XCTAssertTrue(status(task, .ci, context: stopped).summary.contains("repair in progress"))
-        XCTAssertFalse(status(task, .ci, context: stopped).summary.contains("stopped"))
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
+        XCTAssertEqual(status(task, .merge, context: stopped).tone, .pending)
+        XCTAssertTrue(status(task, .merge, context: stopped).summary.contains("repair in progress"))
+        XCTAssertFalse(status(task, .merge, context: stopped).summary.contains("stopped"))
         // Blocked CI-fix revision clears hasInProgressCiFixRevision on the engine side.
         task.inRevisionBlockedOnly = true
         task.hasInProgressCiFixRevision = false
-        XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+        XCTAssertEqual(status(task, .merge, context: stopped).tone, .attention)
     }
 
     func testUnrelatedRevisionDoesNotMaskQueueFailureOrStoppedRepair() {
@@ -263,15 +269,18 @@ final class WorkCardStatusTests: XCTestCase {
         // hasInProgressCiFixRevision.
         for label in ["active unrelated human", "queued unrelated human", "mismatched head/attempt"] {
             var queueTask = task()
-            queueTask.ciRequiredState = "success"
+            queueTask.ciRequiredState = "fail"
+            queueTask.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
             queueTask.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-                badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+                badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks",
+                tooltip: "Current head failed in queue")
             queueTask.hasInProgressRevision = true
             queueTask.inRevisionBlockedOnly = false
             queueTask.hasInProgressCiFixRevision = false
-            let queueResult = status(queueTask, .ci)
+            XCTAssertEqual(status(queueTask, .ci).tone, .good, label)
+            let queueResult = status(queueTask, .merge)
             XCTAssertEqual(queueResult.tone, .attention, label)
-            XCTAssertTrue(queueResult.summary.contains("needs attention"), label)
+            XCTAssertTrue(queueResult.summary.contains("Merge queue rejected due to failing checks"), label)
 
             // Ended or abandoned automatic repair stays red when no matching CI-fix revision runs.
             for repairStatus in ["failed", "abandoned"] {
@@ -289,12 +298,15 @@ final class WorkCardStatusTests: XCTestCase {
 
         // A matching human or engine CI-fix revision turns both cases amber ("repair in progress").
         var matchingQueue = task()
-        matchingQueue.ciRequiredState = "success"
+        matchingQueue.ciRequiredState = "fail"
+        matchingQueue.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
         matchingQueue.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+            badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks",
+            tooltip: "Current head failed in queue")
         matchingQueue.hasInProgressRevision = true
         matchingQueue.hasInProgressCiFixRevision = true
-        let repairingQueue = status(matchingQueue, .ci)
+        XCTAssertEqual(status(matchingQueue, .ci).tone, .good)
+        let repairingQueue = status(matchingQueue, .merge)
         XCTAssertEqual(repairingQueue.tone, .pending)
         XCTAssertTrue(repairingQueue.summary.contains("repair in progress"))
 
@@ -390,18 +402,31 @@ final class WorkCardStatusTests: XCTestCase {
 
     func testQueuePositionAndCIRejectionAreNotDuplicateMergeFailures() {
         var task = task()
+        task.ciRequiredState = "success"
         task.mergeQueueState = "queued"
         task.mergeQueueDetail = #"{"position":1,"state":"AWAITING_CHECKS"}"#
         XCTAssertEqual(status(task, .merge).position, 1)
         XCTAssertTrue(status(task, .merge).summary.contains("position 1"))
         task.mergeQueueState = nil
+        task.ciRequiredState = "fail"
         task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Build failed")
-        task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1"}]"#
-        XCTAssertEqual(status(task, .merge).tone, .neutral)
-        XCTAssertEqual(status(task, .ci).tone, .attention)
-        XCTAssertEqual(status(task, .ci).builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
-        task.mergeBlockingState?.kind = MergeBlockingKind.queueRejected
+            badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks",
+            tooltip: "Build failed")
+        task.ciRequiredDetail = #"[{"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/example/builds/0"},{"name":"merge-group","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1","surface":"merge_queue","pr_head_ci_state":"success"}]"#
+        let ciStatus = status(task, .ci)
+        XCTAssertEqual(ciStatus.tone, .good)
+        XCTAssertEqual(ciStatus.checks.count, 1)
+        XCTAssertEqual(ciStatus.checks.first?.state, .passed)
+        XCTAssertEqual(ciStatus.checks.first?.statusLabel, "passed")
+        XCTAssertEqual(ciStatus.checks.first?.url?.absoluteString, "https://buildkite.com/example/builds/0")
+        XCTAssertEqual(ciStatus.distinctBlocker?.text, "Merge queue: rejected due to failing merge-group checks")
+        XCTAssertEqual(ciStatus.distinctBlocker?.builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
+        XCTAssertEqual(status(task, .merge).tone, .attention)
+        XCTAssertEqual(status(task, .merge).symbol, "nosign")
+        XCTAssertEqual(status(task, .merge).builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
+        XCTAssertTrue(status(task, .merge).detail.contains("Current head checks passed on the pull request."))
+        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejected,
+            badgeLabel: "Rejected", statusLine: "Removed by policy", tooltip: "Build failed")
         XCTAssertEqual(status(task, .merge).tone, .attention)
         XCTAssertEqual(status(task, .merge).symbol, "nosign")
         task.mergeIntent = WorkMergeIntent(status: "active")
@@ -616,9 +641,9 @@ final class WorkCardStatusTests: XCTestCase {
         }
         task.mergeIntent = nil
         task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Build failed")
-        XCTAssertEqual(status(task, .merge).tone, .neutral)
-        XCTAssertEqual(status(task, .merge).summary, "Merge: not requested")
+            badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks", tooltip: "Build failed")
+        XCTAssertEqual(status(task, .merge).tone, .attention)
+        XCTAssertEqual(status(task, .merge).summary, "Merge: Merge queue rejected due to failing checks")
         task.mergeBlockingState = nil
         task.mergeQueueDetail = #"{"state":"merged"}"#
         XCTAssertEqual(status(task, .merge).summary, "Merge: merged")
