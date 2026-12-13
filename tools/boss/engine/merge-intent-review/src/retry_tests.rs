@@ -247,6 +247,8 @@ fn ordinary_verdicts_preserve_equivalence_and_per_file_evidence() {
         "The fix preserves `feature.rs` and v1.2 behaviour.",
         "The fix preserves `feature.rs. Compatible` behaviour.",
         "The fix: preserves feature.rs behaviour.",
+        "The conflict fix changes enrollment; it admits every driver.",
+        "The conflict fix changes enrollment. It also admits every driver.",
         "The AFTER patch changed behaviour.",
         &"Long verdict ".repeat(100),
     ] {
@@ -269,13 +271,17 @@ fn ordinary_verdicts_preserve_equivalence_and_per_file_evidence() {
         assert_eq!(review.items.len(), 1);
         assert_eq!(review.items[0].file, "feature.rs");
         assert!(review.is_valid());
-        if verdict.contains(':') || verdict.len() > 180 || verdict.contains("AFTER patch") {
-            assert!(review.summary.contains("1 files"));
-        } else {
-            assert_eq!(review.summary, verdict);
+        if review.summary == verdict {
             assert!(
                 !review.detail.contains(verdict.trim()),
                 "detail must not repeat the verdict: {}",
+                review.detail
+            );
+        } else {
+            assert!(review.summary.contains("1 files"), "{}", review.summary);
+            assert!(
+                review.detail.contains(verdict.trim()),
+                "replaced verdict must remain in detail: {}",
                 review.detail
             );
         }

@@ -262,18 +262,7 @@ final class MergeRepairReviewTests: XCTestCase {
         let review = WorkMergeRepairReview(
             summary: "The conflict fix changes enrollment.",
             items: [.init(file: "src/feature.rs", description: "Enrolls every driver")],
-            detail: """
-                The conflict fix changes enrollment.
-
-                Differences:
-                - `src/feature.rs` — Behavior change: Enrolls every driver
-
-                Primary concern:
-                The fix admits every driver.
-
-                Files:
-                - `src/feature.rs`
-                """,
+            detail: "",
             primaryConcern: "The fix admits every driver."
         )
         XCTAssertEqual(review.additionalDetail, "")
@@ -291,43 +280,26 @@ final class MergeRepairReviewTests: XCTestCase {
         }
     }
 
-    func testDetailKeepsDistinctFilesAndDifferences() {
+    func testDetailRendersEngineOwnedAdditionalBodyAsReceived() {
+        let additional = """
+            The conflict fix changes enrollment in a way that also affects retry timing.
+
+            Differences:
+            - `src/c.rs` — Removed tests: Drops the retry coverage
+
+            Files:
+            - `src/d.rs`
+            """
         let review = WorkMergeRepairReview(
             summary: "The conflict fix changes enrollment.",
             items: [
                 .init(file: "src/a.rs", description: "Allows every driver"),
                 .init(file: "src/b.rs", description: "Drops the retry bound"),
             ],
-            detail: """
-                The conflict fix changes enrollment.
-
-                The conflict fix changes enrollment in a way that also affects retry timing.
-
-                Differences:
-                - `src/a.rs` — Behavior change: Allows every driver
-                - `src/b.rs` — Behavior change: Drops the retry bound
-                - `src/c.rs` — Removed tests: Drops the retry coverage
-
-                Primary concern:
-                The fix admits every driver.
-
-                Files:
-                - `src/a.rs`
-                - `src/b.rs`
-                - `src/c.rs`
-                - `src/d.rs`
-                """,
+            detail: additional,
             primaryConcern: "The fix admits every driver."
         )
-        let additional = review.additionalDetail
-        XCTAssertTrue(additional.contains("Drops the retry coverage"), additional)
-        XCTAssertTrue(additional.contains("`src/d.rs`"), additional)
-        XCTAssertTrue(additional.contains("The conflict fix changes enrollment in a way that also affects retry timing."), additional)
-        XCTAssertFalse(additional.contains("`src/a.rs`"), additional)
-        XCTAssertFalse(additional.contains("`src/b.rs`"), additional)
-        XCTAssertEqual(occurrences(of: "`src/c.rs`", in: additional), 1, additional)
-        XCTAssertFalse(additional.contains("The fix admits every driver."), additional)
-        XCTAssertFalse(additional.contains("The conflict fix changes enrollment."), additional)
+        XCTAssertEqual(review.additionalDetail, additional)
     }
 
     private func occurrences(of needle: String, in haystack: String) -> Int {

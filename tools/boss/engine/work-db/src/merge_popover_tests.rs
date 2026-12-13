@@ -292,7 +292,8 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     );
     let review = result.repair_review.as_ref().unwrap();
     assert!(review.items.is_empty());
-    assert_eq!(review.detail, finding.trim());
+    assert_eq!(review.primary_concern.as_deref(), Some(finding.trim()));
+    assert!(review.detail.is_empty(), "{}", review.detail);
     assert!(!result.detail.contains("Review before merging"));
     block(
         &mut task,
@@ -812,7 +813,9 @@ fn unclassified_review_does_not_claim_a_conflict_fix() {
             "{detail}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision."
         )
     );
-    assert_eq!(result.repair_review.unwrap().detail, detail);
+    let review = result.repair_review.unwrap();
+    assert_eq!(review.primary_concern.as_deref(), Some(detail));
+    assert!(review.detail.is_empty(), "{}", review.detail);
 }
 
 #[test]
@@ -1806,5 +1809,17 @@ fn legacy_plain_text_trailing_file_list_keeps_reason_in_status_detail() {
     );
     let review = result.repair_review.expect("structured review");
     assert_eq!(review.items.len(), 2);
-    assert_eq!(review.detail, review.primary_concern.as_deref().unwrap_or_default());
+    assert!(
+        review
+            .primary_concern
+            .as_deref()
+            .is_some_and(|concern| concern.contains("too large to compare automatically")),
+        "{:?}",
+        review.primary_concern
+    );
+    assert!(
+        !review.detail.contains("too large to compare automatically"),
+        "{}",
+        review.detail
+    );
 }

@@ -440,6 +440,11 @@ async fn comparison_size_boundary_preserves_complete_patches_and_fails_closed() 
             assert!(
                 matches!(decision, Decision::StructuredNeedsReview(ref review) if review.primary_concern.as_deref().is_some_and(|c| c.contains("too large")))
             );
+            if let Decision::StructuredNeedsReview(review) = &decision {
+                let concern = review.primary_concern.as_deref().unwrap();
+                assert_eq!(concern.matches("too large").count(), 1, "{concern}");
+                assert!(!review.detail.contains("too large"), "{}", review.detail);
+            }
             assert!(prompts.is_empty());
         }
     }

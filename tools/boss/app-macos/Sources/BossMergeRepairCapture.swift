@@ -59,7 +59,7 @@ enum BossMergeRepairCapture {
                 .init(file: "tools/boss/engine/work-db/src/merge_blocking.rs",
                       description: "Changed since approval; compare the conflict fix with the approved behavior"),
             ],
-            detail: "The approved and repaired patches are too large to compare automatically (1450000 bytes). (tools/boss/engine/work-db/src/merge_popover.rs, tools/boss/engine/work-db/src/merge_blocking.rs)",
+            detail: "",
             primaryConcern: "The approved and repaired patches are too large to compare automatically (1450000 bytes)."
         )
         task.mergePopoverStatus = WorkMergePopoverStatus(
@@ -80,7 +80,7 @@ enum BossMergeRepairCapture {
         let review = WorkMergeRepairReview(
             summary: "Automatic merge review paused without recorded file details.",
             items: [],
-            detail: concern + " Compare the conflict-fix commits on the pull request with the approved changes, then accept the fix and request the merge or request a revision.",
+            detail: "Compare the conflict-fix commits on the pull request with the approved changes, then accept the fix and request the merge or request a revision.",
             primaryConcern: concern
         )
         task.mergePopoverStatus = WorkMergePopoverStatus(
@@ -98,6 +98,41 @@ enum BossMergeRepairCapture {
             let detailWindow = MergeRepairReviewWindow.makeWindow(
                 review: reportedReview, prURL: URL(string: "https://github.com/spinyfin/mono/pull/4502"),
                 actions: MergeRepairReviewActions(workItemID: "fixture", presentConfirmation: {}, merge: {}, requestRevision: {})
+            )
+            capture(detailWindow, path: path)
+            return
+        }
+        if CommandLine.arguments.contains("--capture-merge-review-held-detail") {
+            let held = WorkMergeRepairReview(
+                summary: "Automatic review could not produce a usable result.",
+                items: [
+                    .init(file: "tools/boss/engine/work-db/src/merge_popover.rs",
+                          description: "Changed since approval; compare the conflict fix with the approved behavior"),
+                    .init(file: "tools/boss/engine/work-db/src/merge_blocking.rs",
+                          description: "Changed since approval; compare the conflict fix with the approved behavior"),
+                ],
+                detail: "",
+                primaryConcern: "The approved and repaired patches are too large to compare automatically (1450000 bytes). Merging is paused because the conflict fix has not been verified."
+            )
+            let detailWindow = MergeRepairReviewWindow.makeWindow(
+                review: held, prURL: URL(string: "https://github.com/spinyfin/mono/pull/4494"),
+                actions: MergeRepairReviewActions(workItemID: "fixture", presentConfirmation: {}, merge: {}, requestRevision: {})
+            )
+            capture(detailWindow, path: path)
+            return
+        }
+        if CommandLine.arguments.contains("--capture-merge-review-legacy-detail") {
+            let detailWindow = MergeRepairReviewWindow.makeWindow(
+                review: legacyRecoveredStatus().repairReview!,
+                prURL: URL(string: "https://github.com/spinyfin/mono/pull/4494")
+            )
+            capture(detailWindow, path: path)
+            return
+        }
+        if CommandLine.arguments.contains("--capture-merge-review-missing-detail") {
+            let detailWindow = MergeRepairReviewWindow.makeWindow(
+                review: missingDetailStatus().repairReview!,
+                prURL: URL(string: "https://github.com/spinyfin/mono/pull/4494")
             )
             capture(detailWindow, path: path)
             return
@@ -307,18 +342,7 @@ enum BossMergeRepairCapture {
         return WorkMergeRepairReview(
             summary: "The conflict fix retained structured repair reviews.",
             items: zip(paths, descriptions).map { .init(file: $0.0, description: $0.1) },
-            detail: """
-                Check whether retaining `repair_review` on `MergePopoverStatus` and its rendering in `WorkCardStatus.swift` is intended before accepting the conflict fix.
-
-                Differences:
-                - `tools/boss/protocol/src/types/task.rs` — Retains `repair_review` on `MergePopoverStatus`
-                - `tools/boss/app-macos/Sources/WorkCardStatus.swift` — Keeps structured review presentation on merge icons
-
-                Files:
-                - `tools/boss/protocol/src/types/task.rs`
-                - `tools/boss/app-macos/Sources/Models.swift`
-                - `tools/boss/app-macos/Sources/WorkCardStatus.swift`
-                """,
+            detail: "Check whether retaining `repair_review` on `MergePopoverStatus` and its rendering in `WorkCardStatus.swift` is intended before accepting the conflict fix.",
             primaryConcern: "The conflict fix kept main’s repair review field and rendering, which this PR removed."
         )
     }

@@ -444,7 +444,7 @@ fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     };
     let detail = format!("{lead}\nReview these changes, then request the merge again.");
     let mut status = build(task, "Merge: review needed", detail, "attention", ASK_AGAIN);
-    status.repair_review = Some(review);
+    status.repair_review = Some(review.normalized());
     status
 }
 
@@ -471,7 +471,7 @@ fn review_status_for_kind(
         review.primary_concern.as_deref().unwrap_or(&review.summary)
     );
     let mut status = build(task, "Merge: review needed", detail, "attention", ASK_AGAIN);
-    status.repair_review = Some(review);
+    status.repair_review = Some(review.normalized());
     status
 }
 
