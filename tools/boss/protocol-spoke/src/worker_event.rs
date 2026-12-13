@@ -69,6 +69,12 @@ pub fn to_wire(event: &Domain) -> v1::WorkerEvent {
                 response_json: json_to_bytes(tool_response),
             }),
         ),
+        Domain::PostToolBatch { session_id, agent_id } => (
+            session_id,
+            Event::PostToolBatch(v1::PostToolBatch {
+                agent_id: agent_id.clone(),
+            }),
+        ),
         Domain::Stop {
             session_id,
             stop_hook_active,
@@ -152,6 +158,10 @@ fn decode_event(wire: v1::WorkerEvent) -> Result<Domain, ConversionError> {
             tool_name: tool.name,
             tool_input: json_from_bytes("tool.input_json", &tool.input_json)?,
             tool_response: json_from_bytes("tool.response_json", &tool.response_json)?,
+        },
+        Event::PostToolBatch(batch) => Domain::PostToolBatch {
+            session_id,
+            agent_id: batch.agent_id.filter(|id| !id.is_empty()),
         },
         Event::Stop(stop) => Domain::Stop {
             session_id,
@@ -269,6 +279,14 @@ mod tests {
                 tool_name: "Bash".into(),
                 tool_input: json!({"command": "ls", "n": [1, 2, {"deep": null}]}),
                 tool_response: json!({"stdout": "a\nb", "ok": true}),
+            },
+            Domain::PostToolBatch {
+                session_id: "s".into(),
+                agent_id: Some("child".into()),
+            },
+            Domain::PostToolBatch {
+                session_id: "s".into(),
+                agent_id: None,
             },
             Domain::Stop {
                 session_id: "s".into(),

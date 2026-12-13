@@ -218,6 +218,7 @@ async fn grok_parallel_hook_ids_reach_the_reducer_and_prevent_a_false_hang() {
             },
             &incoming.event,
             incoming.tool_call_id.as_deref(),
+            incoming.agent_id.as_deref(),
         );
     }
     let state = live.get(1).unwrap();
@@ -245,6 +246,7 @@ async fn grok_parallel_hook_ids_reach_the_reducer_and_prevent_a_false_hang() {
             tool_response: serde_json::json!({}),
         },
         Some("B"),
+        None,
     );
     assert!(
         hung_since(
@@ -275,7 +277,7 @@ async fn guard_denial_forwards_a_terminal_call_through_the_real_shim() {
     let command =
         boss_engine_driver::guard_with_call_completion(boss_engine_driver::claude::BOSS_LAUNCH_GUARD_COMMAND, &config);
     assert!(command.len() < 128 * 1024, "guard must fit Linux's per-argument limit");
-    let mut client = tokio::task::spawn_blocking(move || {
+    let client = tokio::task::spawn_blocking(move || {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let mut child = Command::new("/bin/sh")
@@ -300,16 +302,70 @@ async fn guard_denial_forwards_a_terminal_call_through_the_real_shim() {
             .unwrap();
         child.wait_with_output().unwrap()
     });
-    let (stream, _) = tokio::select! {
-        connection = listener.accept() => connection.unwrap(),
-        result = &mut client => panic!("guard exited without forwarding: {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("guard did not connect"),
-    };
+    let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
+        .await
+        .expect("detached close event did not connect")
+        .unwrap();
     let incoming = handle_connection(stream, &registry, &db).await.unwrap().unwrap();
     assert_eq!(incoming.run_id.as_deref(), Some(run.as_str()));
     assert_eq!(incoming.tool_call_id.as_deref(), Some("denied-call"));
     assert!(matches!(incoming.event, WorkerEvent::PostToolUse { ref session_id, .. } if session_id == "session"));
     let result = client.await.unwrap();
+    assert!(result.status.success());
+    let decision: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(decision["decision"], "block");
+}
+
+#[tokio::test]
+async fn guard_denial_returns_before_an_unreachable_events_socket_connects() {
+    let (_dir, _db, run) = db_with_started_execution(Some("claude"));
+    let workspace = TempDir::new().unwrap();
+    let config = boss_engine_driver::ProgressObservationConfig {
+        events_socket_path: workspace.path().join("missing.sock"),
+        lease_id: "fixture".into(),
+        run_id: run,
+        workspace_path: workspace.path().into(),
+        forwarder_binary: std::env::var("BOSS_TEST_EVENT_SHIM").unwrap().into(),
+    };
+    let command =
+        boss_engine_driver::guard_with_call_completion(boss_engine_driver::claude::BOSS_LAUNCH_GUARD_COMMAND, &config);
+    assert!(
+        command.contains("BOSS_RUN_ID="),
+        "plaintext run identity must remain visible to leaked-hook detectors"
+    );
+    let started = std::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env_remove("BOSS_EVENT_SPOOL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                serde_json::json!({
+                    "hook_event_name": "PreToolUse", "session_id": "session", "tool_use_id": "denied-call",
+                    "tool_name": "Bash", "tool_input": {"command": "open -a Boss"}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "deny must not wait on events-socket connect retries: {:?}",
+        started.elapsed()
+    );
     assert!(result.status.success());
     let decision: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(decision["decision"], "block");

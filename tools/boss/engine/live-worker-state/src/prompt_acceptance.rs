@@ -24,6 +24,7 @@ pub fn turn_evidence_kind(event: &WorkerEvent) -> Option<&'static str> {
         WorkerEvent::UserPromptSubmit { .. } => Some("user_prompt_submit"),
         WorkerEvent::PreToolUse { .. } => Some("pre_tool_use"),
         WorkerEvent::PostToolUse { .. } => Some("post_tool_use"),
+        WorkerEvent::PostToolBatch { .. } => Some("post_tool_batch"),
         WorkerEvent::Stop { .. } => Some("stop"),
         WorkerEvent::ToolPoll { .. } => Some("tool_poll"),
         WorkerEvent::ModelProgress { .. } => Some("model_progress"),

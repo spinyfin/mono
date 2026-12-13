@@ -27,6 +27,10 @@ impl ServerState {
             "Boss has observed no recent progress and flagged a suspected hang. If you are deliberately waiting, declare that wait so Boss can distinguish it from a stuck driver.{}",
             boss_engine_completion::WORKER_WAIT_NUDGE_DIRECTIVE,
         );
+        // Buffers drivers take a non-interrupting write at the next tool
+        // boundary. Rejects drivers (Grok) drop mid-turn pane input, so the
+        // only in-turn delivery path is the driver's interrupt plan.
+        let interrupt = self.run_mid_turn_pane_input(run) == boss_engine_driver::MidTurnPaneInput::Rejects;
         let probe_id = self.queue_probe_inner(
             run.to_owned(),
             text,
@@ -34,7 +38,7 @@ impl ServerState {
             false,
             QueueOptions {
                 origin: ProbeOrigin::HungWait,
-                interrupt: false,
+                interrupt,
                 requires_turn_boundary: false,
             },
         );
@@ -43,7 +47,11 @@ impl ServerState {
             item,
             Some(&probe_id),
             Outcome::Ok,
-            "queued: non-interrupting wait declaration probe",
+            if interrupt {
+                "queued: interrupting wait declaration probe"
+            } else {
+                "queued: non-interrupting wait declaration probe"
+            },
         )
         .await;
         let state = Arc::clone(self);
@@ -126,6 +134,7 @@ mod tests {
                 boss_engine_live_worker_state::HookOrigin::default(),
                 &event,
                 id,
+                None,
             );
         }
         let snapshot = state.live_worker_states.get(1).unwrap();
@@ -209,7 +218,10 @@ mod tests {
         assert_eq!(state.pending_probe_count("run"), 1);
         let probe = state.pop_pending_probe("run").unwrap();
         assert!(probe.text.contains("propose wait"));
-        assert!(!probe.interrupt);
+        assert!(
+            probe.interrupt,
+            "Grok rejects mid-turn pane input, so a hung-wait probe must interrupt"
+        );
         assert_eq!(
             state.probe_record(&probe.probe_id).unwrap().state,
             ProbeDeliveryState::Queued
@@ -231,5 +243,50 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hung_wait_probe_interrupts_a_working_grok_worker() {
+        let (state, _dir) = test_server_state();
+        let run_id = crate::app::tests::register_working_worker_with_driver(&state, 1, Some("grok"));
+        crate::app::tests::install_live_tmux_delivery(&state, &run_id, 1, "boss-hung-wait");
+        assert_eq!(
+            state.run_mid_turn_pane_input(&run_id),
+            boss_engine_driver::MidTurnPaneInput::Rejects
+        );
+        let probe_id = state.queue_probe_inner(
+            run_id.clone(),
+            "declare that wait".into(),
+            false,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::HungWait,
+                interrupt: true,
+                requires_turn_boundary: false,
+            },
+        );
+        assert!(state.next_probe_interrupts(&run_id));
+        let outcome = dispatch_probe_now(&state, &run_id).await;
+        assert_eq!(
+            outcome,
+            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected),
+            "a Rejects driver must take a hung-wait probe mid-turn via interrupt"
+        );
+        assert_eq!(
+            state.probe_record(&probe_id).unwrap().state,
+            ProbeDeliveryState::Injected
+        );
+        tokio::task::yield_now().await;
+        let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+            .unwrap()
+            .events;
+        assert!(
+            events.iter().any(|event| {
+                event.details["action"] == "hung_wait_probe"
+                    && event.details["probe_id"] == probe_id
+                    && event.details["reason"].as_str().unwrap().contains("lifecycle")
+            }),
+            "terminal hung-wait probe delivery must be recorded: {events:?}"
+        );
     }
 }

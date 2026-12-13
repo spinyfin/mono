@@ -503,6 +503,9 @@ impl LiveWorkerStateRegistry {
         entry.meta.semantic_progress_at = Some(checkpoint.progress_at.clone());
         entry.meta.semantic_tool_condition = checkpoint.tool_condition;
         entry.meta.semantic_turn_condition = checkpoint.turn_condition;
+        if checkpoint.tool_condition == crate::semantic_progress::SemanticToolCondition::InFlight {
+            entry.meta.open_tools.mark_restored_in_flight();
+        }
         entry.meta.declaration_activity_at = Some(checkpoint.progress_at.clone());
         // The turn condition, not the tool condition, decides busy vs idle:
         // the tool condition is `Idle` while thinking between completed tools.

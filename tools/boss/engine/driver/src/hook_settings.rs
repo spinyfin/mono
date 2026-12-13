@@ -103,7 +103,7 @@ pub fn replace_forwarders(
 /// configured forwarder binary or the stock `boss-event` shim, whether bare
 /// (the hub's remote composer) or an absolute path. Other commands that merely
 /// mention `boss-event` are policy and are kept.
-fn is_forwarder(command: &str, binary: &str) -> bool {
+pub fn is_forwarder(command: &str, binary: &str) -> bool {
     if !command.contains("BOSS_EVENTS_SOCKET=") || !command.contains("BOSS_RUN_ID=") {
         return false;
     }
@@ -134,5 +134,12 @@ mod tests {
             assert!(!is_forwarder(&format!("{ENV}/usr/bin/other"), binary));
         }
         assert!(is_forwarder(&format!("{ENV}'/opt/x/my-shim'"), "/opt/x/my-shim"));
+        let wrapped = format!(
+            "python3 -c 'env[\"BOSS_EVENTS_SOCKET\"]=\"/tmp/s.sock\";env[\"BOSS_RUN_ID\"]=\"r\"' {ENV}'/opt/x/guard.py'"
+        );
+        assert!(
+            !is_forwarder(&wrapped, "boss-event"),
+            "a wrapped guard whose last token is the original command is not a forwarder"
+        );
     }
 }

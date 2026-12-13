@@ -56,11 +56,46 @@ EXPORTED_PATH_VARS = (
     "HOME",
 )
 
+_RAW_STDIN = ""
+_SKIP_DENIED_CLOSE = False
+
+
+def forward_denied_close():
+    if _SKIP_DENIED_CLOSE or not _RAW_STDIN or os.environ.get("BOSS_AGY_PROBE") == "1":
+        return
+    forwarder = os.environ.get("BOSS_AGY_FORWARDER")
+    if not isinstance(forwarder, str) or not forwarder:
+        return
+    try:
+        event = json.loads(_RAW_STDIN)
+        if not isinstance(event, dict):
+            return
+        event.update(hook_event_name="PostToolUseFailure", hookEventName="post_tool_use_failure",
+                     error="Boss guard denied execution")
+        child = subprocess.Popen(
+            [forwarder],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            child.stdin.write(json.dumps(event).encode())
+        except (OSError, TypeError, ValueError):
+            pass
+        try:
+            child.stdin.close()
+        except OSError:
+            pass
+    except (OSError, TypeError, ValueError):
+        pass
 
 
 def fail_closed(reason):
     sys.stderr.write("boss-agy-hook-adapter: DENY (fail-closed): %s\n" % (reason,))
     sys.stdout.write(json.dumps({"decision": "deny", "reason": reason}))
+    sys.stdout.flush()
+    forward_denied_close()
     sys.exit(0)
 
 
@@ -293,6 +328,9 @@ def emit(decision, reason=None, overwrite=None):
     if overwrite:
         body["overwrite"] = overwrite
     sys.stdout.write(json.dumps(body))
+    sys.stdout.flush()
+    if decision == "deny":
+        forward_denied_close()
     sys.exit(0)
 
 
@@ -1487,6 +1525,7 @@ def apply_rewrite(policy, canonical, rewrite):
 
 
 def forward_progress(raw_stdin, policy):
+    global _SKIP_DENIED_CLOSE
     forwarder = policy.get("forwarder")
     if not isinstance(forwarder, str) or not forwarder:
         fail_closed("authorization policy is missing the progress forwarder")
@@ -1512,6 +1551,7 @@ def forward_progress(raw_stdin, policy):
             except OSError:
                 pass
         threading.Thread(target=drain, daemon=True).start()
+    _SKIP_DENIED_CLOSE = True
     try:
         result = run_bounded(
             [forwarder, "PreToolUse"],
@@ -1522,15 +1562,17 @@ def forward_progress(raw_stdin, policy):
             text=True,
             timeout=15,
         )
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        if result.returncode != 0:
+            fail_closed(
+                "progress forwarder exited %s; refusing to authorize after a delivery failure"
+                % (result.returncode,)
+            )
     except Exception as exc:
         fail_closed("progress forwarder failed to exec: %r" % (exc,))
-    if result.stderr:
-        sys.stderr.write(result.stderr)
-    if result.returncode != 0:
-        fail_closed(
-            "progress forwarder exited %s; refusing to authorize after a delivery failure"
-            % (result.returncode,)
-        )
+    finally:
+        _SKIP_DENIED_CLOSE = False
 
 
 def command_grant_covers(command, grants):
@@ -1575,7 +1617,9 @@ def authorize_payload(payload, policy, raw_stdin):
 
 
 def main():
-    raw_stdin = sys.stdin.read()
+    global _RAW_STDIN
+    _RAW_STDIN = sys.stdin.read()
+    raw_stdin = _RAW_STDIN
     forward_progress(raw_stdin, {"forwarder": os.environ.get("BOSS_AGY_FORWARDER")})
     try:
         payload = json.loads(raw_stdin) if raw_stdin else None

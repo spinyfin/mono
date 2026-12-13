@@ -239,12 +239,31 @@ fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload
         batch.iter().map(|(_, body, _)| decision(body)).collect::<Vec<_>>(),
         ["auto_approve", "deny", "auto_approve"]
     );
-    let observed: Vec<Value> = fs::read_to_string(&forwarded)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let observed = loop {
+        let observed: Vec<Value> = fs::read_to_string(&forwarded)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if observed
+            .iter()
+            .any(|event| event.get("hook_event_name") == Some(&Value::String("PostToolUseFailure".into())))
+        {
+            break observed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "denied call did not forward a call-scoped close in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let pres: Vec<_> = observed
+        .iter()
+        .filter(|event| event.get("hook_event_name") != Some(&Value::String("PostToolUseFailure".into())))
+        .cloned()
         .collect();
-    assert_eq!(observed, payloads);
+    assert_eq!(pres, payloads);
     for (payload, result) in payloads.iter().zip(batch) {
         assert_eq!(result, authorize(&fx.process_home, payload));
     }

@@ -759,6 +759,7 @@ fn decode_incoming_event(
     )
     .with_agent_id(crate::driver::hook_agent_id(&raw))
     .with_subagent_origin(from_subagent);
+    incoming.agent_id = crate::driver::hook_agent_id(&raw);
     incoming.driver_resolution.preceding_events = events;
     Ok(Some(incoming))
 }

@@ -124,9 +124,10 @@ pub fn tool_condition_signal(event: &WorkerEvent) -> Option<SemanticToolConditio
             SemanticToolCondition::InFlight
         }),
         WorkerEvent::PreToolUse { .. } => Some(SemanticToolCondition::InFlight),
-        WorkerEvent::PostToolUse { .. } | WorkerEvent::UserPromptSubmit { .. } | WorkerEvent::Stop { .. } => {
-            Some(SemanticToolCondition::Idle)
-        }
+        WorkerEvent::PostToolUse { .. }
+        | WorkerEvent::PostToolBatch { .. }
+        | WorkerEvent::UserPromptSubmit { .. }
+        | WorkerEvent::Stop { .. } => Some(SemanticToolCondition::Idle),
         WorkerEvent::ModelProgress { .. }
         | WorkerEvent::SessionStart { .. }
         | WorkerEvent::SessionEnd { .. }
@@ -151,9 +152,10 @@ pub fn tool_condition_signal(event: &WorkerEvent) -> Option<SemanticToolConditio
 /// is not a tool signal above.
 pub fn turn_condition_signal(event: &WorkerEvent) -> Option<SemanticTurnCondition> {
     match event {
-        WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. } | WorkerEvent::UserPromptSubmit { .. } => {
-            Some(SemanticTurnCondition::InTurn)
-        }
+        WorkerEvent::PreToolUse { .. }
+        | WorkerEvent::PostToolUse { .. }
+        | WorkerEvent::PostToolBatch { .. }
+        | WorkerEvent::UserPromptSubmit { .. } => Some(SemanticTurnCondition::InTurn),
         WorkerEvent::Stop { .. } => Some(SemanticTurnCondition::Ended),
         WorkerEvent::ToolPoll { .. }
         | WorkerEvent::ModelProgress { .. }

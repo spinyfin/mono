@@ -287,6 +287,7 @@ fn kinds(events: &[WorkerEvent]) -> Vec<&'static str> {
             WorkerEvent::UserPromptSubmit { .. } => "user_prompt_submit",
             WorkerEvent::PreToolUse { .. } => "pre_tool_use",
             WorkerEvent::PostToolUse { .. } => "post_tool_use",
+            WorkerEvent::PostToolBatch { .. } => "post_tool_batch",
             WorkerEvent::Stop { .. } => "stop",
             WorkerEvent::Notification { .. } => "notification",
             WorkerEvent::ToolPoll { .. } => "tool_poll",

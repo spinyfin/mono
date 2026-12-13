@@ -314,15 +314,23 @@ fn probe_requires_complete_enabled_executable_configuration() {
 fn drift_and_policy_errors_still_forward_raw_progress() {
     let fx = Fixture::new("run-forward-drift");
     let log = fx.tmp.path().join("forwarded");
-    write_exec(&fx.forwarder(), &format!("#!/bin/sh\ncat > '{}'\n", log.display()));
+    write_exec(&fx.forwarder(), &format!("#!/bin/sh\ncat >> '{}'\n", log.display()));
     fx.install(WorkerKind::Standard);
     fs::write(hooks_file_path(&fx.process_home), "{}").unwrap();
     let raw = run_command_payload("echo ok").to_string();
     assert_deny(&raw_authorize(&fx, &raw, Some(&fx.run_id)));
-    assert_eq!(fs::read_to_string(&log).unwrap(), raw);
+    let forwarded = fs::read_to_string(&log).unwrap();
+    assert!(
+        forwarded.contains(raw.trim()),
+        "pre-tool progress must still be forwarded: {forwarded:?}"
+    );
     fs::write(policy_path(&fx.process_home), "not JSON").unwrap();
     assert_deny(&raw_authorize(&fx, &raw, Some(&fx.run_id)));
-    assert_eq!(fs::read_to_string(log).unwrap(), raw);
+    let forwarded = fs::read_to_string(&log).unwrap();
+    assert!(
+        forwarded.contains(raw.trim()),
+        "pre-tool progress must still be forwarded after a later policy failure: {forwarded:?}"
+    );
 }
 
 #[test]

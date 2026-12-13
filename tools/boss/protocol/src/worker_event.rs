@@ -27,7 +27,11 @@ pub fn hook_tool_call_id(raw: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Read the native agent identity; main-session hooks omit it.
+/// Native agent identity on a hook payload, when the driver named one.
+///
+/// Claude stamps `agent_id` on hooks that fire inside a subagent and omits it
+/// for the main session. Carried beside the call id rather than smuggled into
+/// `tool_input`.
 pub fn hook_agent_id(raw: &serde_json::Value) -> Option<String> {
     raw.get("agent_id")
         .and_then(serde_json::Value::as_str)
@@ -35,7 +39,7 @@ pub fn hook_agent_id(raw: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+>>>>>>> Conflict 1 of 1 ends#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerEvent {
     /// A yielded command returned control to the model, or a continuation began waiting.
@@ -72,6 +76,12 @@ pub enum WorkerEvent {
         tool_name: String,
         tool_input: serde_json::Value,
         tool_response: serde_json::Value,
+    },
+    /// Claude's end-of-batch hook: close outstanding calls for one agent in
+    /// this session without pretending a tool completed.
+    PostToolBatch {
+        session_id: String,
+        agent_id: Option<String>,
     },
     Stop {
         session_id: String,
@@ -165,18 +175,16 @@ pub fn normalize_hook_event(raw: &serde_json::Value) -> Result<WorkerEvent, Norm
         "PreToolUse" => WorkerEvent::PreToolUse {
             session_id,
             tool_name: string_or_empty(obj.get("tool_name")),
-            tool_input: scoped_tool_input(obj),
+            tool_input: obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null),
         },
-        "PostToolBatch" => WorkerEvent::PostToolUse {
+        "PostToolBatch" => WorkerEvent::PostToolBatch {
             session_id,
-            tool_name: String::new(),
-            tool_input: scoped_tool_input(obj),
-            tool_response: serde_json::json!({"terminal_hook": "PostToolBatch"}),
+            agent_id: optional_nonempty_string(obj.get("agent_id")),
         },
         "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => WorkerEvent::PostToolUse {
             session_id,
             tool_name: string_or_empty(obj.get("tool_name")),
-            tool_input: scoped_tool_input(obj),
+            tool_input: obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null),
             tool_response: if event_name == "PostToolUse" {
                 obj.get("tool_response").cloned().unwrap_or(serde_json::Value::Null)
             } else {
@@ -198,19 +206,6 @@ pub fn normalize_hook_event(raw: &serde_json::Value) -> Result<WorkerEvent, Norm
         },
         other => return Err(NormalizeError::UnknownEvent(other.to_owned())),
     })
-}
-
-// Retain native agent identity for batch reconciliation without changing the
-// public tool event shape. The reserved key is used only for hook correlation.
-fn scoped_tool_input(obj: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
-    let mut input = obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null);
-    if let Some(agent) = obj.get("agent_id").and_then(serde_json::Value::as_str) {
-        if !input.is_object() {
-            input = serde_json::json!({});
-        }
-        input["_boss_hook_agent_id"] = agent.into();
-    }
-    input
 }
 
 /// Pulls the session-identity string out of a raw hook payload.
@@ -419,6 +414,34 @@ mod tests {
         assert_eq!(tool_name, "Read");
         assert_eq!(tool_input["file_path"], "/tmp/x");
         assert_eq!(tool_response["content"], "hello");
+    }
+
+    #[test]
+    fn post_tool_batch_is_its_own_event_and_keeps_agent_id() {
+        let raw = json!({
+            "session_id": "sess-1",
+            "hook_event_name": "PostToolBatch",
+            "agent_id": "child",
+        });
+        assert_eq!(
+            normalize_hook_event(&raw).unwrap(),
+            WorkerEvent::PostToolBatch {
+                session_id: "sess-1".into(),
+                agent_id: Some("child".into()),
+            }
+        );
+        assert_eq!(hook_agent_id(&raw).as_deref(), Some("child"));
+        let main = json!({
+            "session_id": "sess-1",
+            "hook_event_name": "PostToolBatch",
+        });
+        assert_eq!(
+            normalize_hook_event(&main).unwrap(),
+            WorkerEvent::PostToolBatch {
+                session_id: "sess-1".into(),
+                agent_id: None,
+            }
+        );
     }
 
     #[test]

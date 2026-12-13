@@ -10,6 +10,10 @@ pub(super) struct OpenTools {
     calls: Vec<OpenCall>,
     closed: HashSet<(String, String)>,
     reset_seq: Option<u64>,
+    /// After an engine restart the checkpoint restores `InFlight` without the
+    /// call identities. Keep that condition until a turn or batch boundary so
+    /// an unmatched `PostToolUse` cannot forget a still-running sibling.
+    restored_in_flight: bool,
 }
 
 #[derive(bon::Builder)]
@@ -21,12 +25,18 @@ struct OpenCall {
     input: serde_json::Value,
     yielded: bool,
     seq: Option<u64>,
+    agent_id: Option<String>,
 }
 
 impl OpenTools {
+    pub(super) fn mark_restored_in_flight(&mut self) {
+        self.restored_in_flight = true;
+    }
+
     pub(super) fn clear(&mut self) {
         self.calls.clear();
         self.closed.clear();
+        self.restored_in_flight = false;
     }
 
     pub(super) fn end_earlier_turn(&mut self, seq: u64) {
@@ -44,7 +54,7 @@ impl OpenTools {
     }
 
     pub(super) fn condition(&self) -> Option<SemanticToolCondition> {
-        if self.calls.iter().any(|call| !call.yielded) {
+        if self.calls.iter().any(|call| !call.yielded) || self.restored_in_flight {
             Some(SemanticToolCondition::InFlight)
         } else if !self.calls.is_empty() {
             Some(SemanticToolCondition::Yielded)
@@ -53,7 +63,7 @@ impl OpenTools {
         }
     }
 
-    pub(super) fn apply(&mut self, event: &WorkerEvent, id: Option<&str>, seq: Option<u64>) {
+    pub(super) fn apply(&mut self, event: &WorkerEvent, id: Option<&str>, seq: Option<u64>, agent_id: Option<&str>) {
         if seq.zip(self.reset_seq).is_some_and(|(seq, reset)| seq <= reset) {
             return;
         }
@@ -80,24 +90,28 @@ impl OpenTools {
                         .input(tool_input.clone())
                         .yielded(false)
                         .maybe_seq(seq)
+                        .maybe_agent_id(agent_id.map(str::to_owned))
                         .build(),
                 );
+            }
+            WorkerEvent::PostToolBatch {
+                session_id,
+                agent_id: batch_agent,
+            } => {
+                self.restored_in_flight = false;
+                let agent = batch_agent.as_deref().or(agent_id);
+                self.calls.retain(|call| {
+                    call.session != *session_id
+                        || call.agent_id.as_deref() != agent
+                        || seq.zip(call.seq).is_some_and(|(end, start)| start > end)
+                });
             }
             WorkerEvent::PostToolUse {
                 session_id,
                 tool_name,
                 tool_input,
-                tool_response,
+                tool_response: _,
             } => {
-                if tool_response.get("terminal_hook").and_then(serde_json::Value::as_str) == Some("PostToolBatch") {
-                    let agent = tool_input.get("_boss_hook_agent_id");
-                    self.calls.retain(|call| {
-                        call.session != *session_id
-                            || call.input.get("_boss_hook_agent_id") != agent
-                            || seq.zip(call.seq).is_some_and(|(end, start)| start > end)
-                    });
-                    return;
-                }
                 // A delayed result cannot close a call the worker started after
                 // emitting it. Identity-bearing results still match by id: that
                 // is the same call, reordered.
@@ -186,6 +200,7 @@ mod tests {
             },
             &tool(name, post),
             Some(id),
+            None,
         );
     }
 
@@ -199,14 +214,24 @@ mod tests {
             }))
             .unwrap()
         };
-        tools.apply(&normalize("PreToolUse", "main"), Some("denied"), Some(1));
-        tools.apply(&normalize("PreToolUse", "child"), Some("child-call"), Some(2));
-        tools.apply(&normalize("PreToolUse", "main"), Some("allowed"), Some(3));
-        tools.apply(&normalize("PostToolUse", "main"), Some("allowed"), Some(4));
-        tools.apply(&normalize("PostToolBatch", "main"), None, Some(5));
+        tools.apply(&normalize("PreToolUse", "main"), Some("denied"), Some(1), Some("main"));
+        tools.apply(
+            &normalize("PreToolUse", "child"),
+            Some("child-call"),
+            Some(2),
+            Some("child"),
+        );
+        tools.apply(&normalize("PreToolUse", "main"), Some("allowed"), Some(3), Some("main"));
+        tools.apply(
+            &normalize("PostToolUse", "main"),
+            Some("allowed"),
+            Some(4),
+            Some("main"),
+        );
+        tools.apply(&normalize("PostToolBatch", "main"), None, Some(5), Some("main"));
         assert_eq!(tools.calls.len(), 1);
         assert_eq!(tools.calls[0].id.as_deref(), Some("child-call"));
-        tools.apply(&normalize("PostToolBatch", "child"), None, Some(6));
+        tools.apply(&normalize("PostToolBatch", "child"), None, Some(6), Some("child"));
         assert_eq!(tools.condition(), None);
 
         let reg = LiveWorkerStateRegistry::new();
@@ -216,20 +241,29 @@ mod tests {
             HookOrigin::default(),
             &normalize("PreToolUse", "main"),
             Some("denied"),
+            Some("main"),
         );
         reg.apply_tool_hook_event(
             1,
             HookOrigin::default(),
             &normalize("PreToolUse", "main"),
             Some("allowed"),
+            Some("main"),
         );
         reg.apply_tool_hook_event(
             1,
             HookOrigin::default(),
             &normalize("PostToolUse", "main"),
             Some("allowed"),
+            Some("main"),
         );
-        reg.apply_tool_hook_event(1, HookOrigin::default(), &normalize("PostToolBatch", "main"), None);
+        reg.apply_tool_hook_event(
+            1,
+            HookOrigin::default(),
+            &normalize("PostToolBatch", "main"),
+            None,
+            Some("main"),
+        );
         assert_eq!(
             reg.semantic_progress_for_slot(1).unwrap().tool_condition,
             SemanticToolCondition::Idle
@@ -315,6 +349,7 @@ mod tests {
                     awaiting_model: true,
                 },
                 Some("A"),
+                None,
             );
             assert_eq!(reg.semantic_progress_for_slot(1).unwrap().tool_condition, expected);
         }
@@ -351,6 +386,7 @@ mod tests {
                 },
                 &tool(name, post),
                 None,
+                None,
             );
         }
         assert!(unnamed.get(1).unwrap().current_tool.is_none());
@@ -369,6 +405,7 @@ mod tests {
             },
             &tool("Bash", false),
             None,
+            None,
         );
         later.apply_tool_hook_event(
             1,
@@ -377,6 +414,7 @@ mod tests {
                 ..HookOrigin::default()
             },
             &tool("Bash", true),
+            None,
             None,
         );
         assert_eq!(later.get(1).unwrap().current_tool.as_deref(), Some("Bash"));
@@ -396,6 +434,7 @@ mod tests {
                 awaiting_model: true,
             },
             Some("A"),
+            None,
         );
         assert_eq!(
             reg.semantic_progress_for_slot(1).unwrap().tool_condition,
@@ -405,6 +444,90 @@ mod tests {
         assert_eq!(
             reg.semantic_progress_for_slot(1).unwrap().tool_condition,
             SemanticToolCondition::Yielded
+        );
+    }
+
+    #[test]
+    fn a_denied_call_closes_so_a_later_completion_can_leave_the_worker_idle() {
+        let mut tools = OpenTools::default();
+        tools.apply(&tool("Bash", false), Some("denied"), Some(1), None);
+        tools.apply(&tool("Bash", true), Some("denied"), Some(2), None);
+        tools.apply(&tool("Read", false), Some("allowed"), Some(3), None);
+        tools.apply(&tool("Read", true), Some("allowed"), Some(4), None);
+        assert_eq!(tools.condition(), None);
+    }
+
+    #[test]
+    fn restored_in_flight_survives_an_unmatched_post_until_a_turn_boundary() {
+        let mut tools = OpenTools::default();
+        tools.mark_restored_in_flight();
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
+        tools.apply(&tool("Bash", true), Some("A"), Some(1), None);
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
+        tools.apply(
+            &WorkerEvent::Stop {
+                session_id: "session".into(),
+                stop_hook_active: false,
+                stop_reason: boss_protocol::StopReason::Completed,
+            },
+            None,
+            Some(2),
+            None,
+        );
+        assert_eq!(tools.condition(), None);
+
+        let mut batch = OpenTools::default();
+        batch.mark_restored_in_flight();
+        batch.apply(
+            &WorkerEvent::PostToolBatch {
+                session_id: "session".into(),
+                agent_id: None,
+            },
+            None,
+            Some(1),
+            None,
+        );
+        assert_eq!(batch.condition(), None);
+    }
+
+    #[test]
+    fn a_restarted_inflight_checkpoint_keeps_a_sibling_after_an_unmatched_post() {
+        let live = LiveWorkerStateRegistry::new();
+        live.register_spawn(1, "run", "grok", 42, None);
+        apply(&live, "todo_write", "A", 1, false);
+        apply(&live, "run_terminal_command", "B", 2, false);
+        let checkpoint = live.semantic_progress_for_slot(1).unwrap();
+        assert_eq!(checkpoint.tool_condition, SemanticToolCondition::InFlight);
+
+        let restarted = LiveWorkerStateRegistry::new();
+        restarted.register_spawn(1, "run", "grok", 42, None);
+        restarted.seed_semantic_progress(1, &checkpoint);
+        assert_eq!(
+            restarted.semantic_progress_for_slot(1).unwrap().tool_condition,
+            SemanticToolCondition::InFlight
+        );
+        apply(&restarted, "todo_write", "A", 3, true);
+        assert_eq!(
+            restarted.semantic_progress_for_slot(1).unwrap().tool_condition,
+            SemanticToolCondition::InFlight
+        );
+        restarted.apply_tool_hook_event(
+            1,
+            HookOrigin {
+                ingress_seq: Some(4),
+                ..HookOrigin::default()
+            },
+            &WorkerEvent::Stop {
+                session_id: "session".into(),
+                stop_hook_active: false,
+                stop_reason: boss_protocol::StopReason::Completed,
+            },
+            None,
+            None,
+        );
+        assert_eq!(
+            restarted.semantic_progress_for_slot(1).unwrap().tool_condition,
+            SemanticToolCondition::Idle
         );
     }
 }

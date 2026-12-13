@@ -251,6 +251,7 @@ pub fn normalize_session_id(mut event: WorkerEvent, session_id: &str) -> WorkerE
         WorkerEvent::UserPromptSubmit { session_id: s, .. }
         | WorkerEvent::PreToolUse { session_id: s, .. }
         | WorkerEvent::PostToolUse { session_id: s, .. }
+        | WorkerEvent::PostToolBatch { session_id: s, .. }
         | WorkerEvent::Stop { session_id: s, .. }
         | WorkerEvent::Notification { session_id: s, .. }
         | WorkerEvent::ToolPoll { session_id: s, .. }
@@ -744,6 +745,7 @@ mod sticky_session_tests {
             | WorkerEvent::UserPromptSubmit { session_id, .. }
             | WorkerEvent::PreToolUse { session_id, .. }
             | WorkerEvent::PostToolUse { session_id, .. }
+            | WorkerEvent::PostToolBatch { session_id, .. }
             | WorkerEvent::Stop { session_id, .. }
             | WorkerEvent::Notification { session_id, .. }
             | WorkerEvent::ToolPoll { session_id, .. }

@@ -187,6 +187,7 @@ impl ServerState {
             WorkerEvent::UserPromptSubmit { .. }
             | WorkerEvent::PreToolUse { .. }
             | WorkerEvent::PostToolUse { .. }
+            | WorkerEvent::PostToolBatch { .. }
             | WorkerEvent::ToolPoll { .. }
             | WorkerEvent::ModelProgress { .. } => SpokeTurn::Working,
             WorkerEvent::SessionStart { .. } | WorkerEvent::Notification { .. } | WorkerEvent::SessionEnd { .. } => {
