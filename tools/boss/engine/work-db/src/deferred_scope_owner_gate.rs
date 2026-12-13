@@ -233,12 +233,32 @@ fn collect_count_candidates(text: &str) -> Vec<CountCandidate> {
     let mut candidates = Vec::new();
     // Remainder and shipped lookaround must not cross clause punctuation, or a
     // later clause can retag an earlier ratio (for example "5 of 102 skills
-    // published; the remaining slots are unfilled").
-    for clause in text.split(['.', ';', ',', '\n', '!', '?']) {
+    // published; the remaining slots are unfilled"). Split only when the
+    // punctuation is followed by whitespace or the end of the text, so a
+    // thousands separator in `1 of 1,200` stays inside one clause.
+    for clause in split_clauses(text) {
         collect_of_counts(clause, &mut candidates);
         collect_slash_counts(clause, &mut candidates);
     }
     candidates
+}
+
+fn split_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        if !matches!(ch, '.' | ';' | ',' | '\n' | '!' | '?') {
+            continue;
+        }
+        let next = idx + ch.len_utf8();
+        if next == bytes.len() || bytes[next].is_ascii_whitespace() {
+            clauses.push(&text[start..idx]);
+            start = next;
+        }
+    }
+    clauses.push(&text[start..]);
+    clauses
 }
 
 /// Pick one ratio from matches in worker prose.
@@ -263,14 +283,33 @@ fn select_deferred_counts(candidates: &[CountCandidate]) -> Option<DeferredCount
 }
 
 fn parse_count_token(raw: &str) -> Option<u64> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // Reject leading-zero fragments like `01/02` or `09/12` (dates / codes).
-    if raw.len() > 1 && raw.starts_with('0') {
-        return None;
-    }
-    raw.parse::<u64>().ok()
+    let digits = if raw.contains(',') {
+        let mut parts = raw.split(',');
+        let first = parts.next()?;
+        if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if first.len() > 1 && first.starts_with('0') {
+            return None;
+        }
+        let mut rebuilt = first.to_owned();
+        for part in parts {
+            if part.len() != 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            rebuilt.push_str(part);
+        }
+        rebuilt
+    } else {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if raw.len() > 1 && raw.starts_with('0') {
+            return None;
+        }
+        raw.to_owned()
+    };
+    digits.parse().ok()
 }
 
 fn trim_word(raw: &str) -> &str {
@@ -334,6 +373,91 @@ fn is_of_qualifier(word: &str) -> bool {
         )
 }
 
+fn is_shipped_filler(word: &str) -> bool {
+    matches!(word, "only" | "the" | "first")
+}
+
+fn is_copula(word: &str) -> bool {
+    matches!(
+        word,
+        "were" | "are" | "was" | "is" | "have" | "has" | "been" | "already"
+    )
+}
+
+fn is_coordinator(word: &str) -> bool {
+    matches!(word, "and" | "but" | "or")
+}
+
+fn is_negation(word: &str) -> bool {
+    matches!(word, "not" | "never" | "neither")
+}
+
+fn is_remainder_prefix(word: &str) -> bool {
+    matches!(word, "deferred" | "deferring")
+}
+
+/// Skip `only` / `the` / `first` immediately before a count so `shipped the first 5`
+/// and `shipped only 5` still bind the verb to the ratio.
+fn skip_bound_fillers_before(words: &[String], number_index: usize) -> usize {
+    let mut i = number_index;
+    while i > 0 && is_shipped_filler(&words[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+fn shipped_verb_bound_before(words: &[String], number_index: usize) -> bool {
+    let i = skip_bound_fillers_before(words, number_index);
+    i > 0 && is_shipped_prefix(&words[i - 1])
+}
+
+fn remainder_bound_before(words: &[String], number_index: usize) -> bool {
+    let i = skip_bound_fillers_before(words, number_index);
+    i > 0 && is_remainder_prefix(&words[i - 1])
+}
+
+/// Words after a ratio, stopping before a coordinator or another number so
+/// `shipped 5 of 102 and deferred 97` does not retag the first ratio.
+fn after_ratio_span(after: &[String]) -> &[String] {
+    let coordinator_at = after.iter().position(|word| is_coordinator(word));
+    let number_at = after.iter().position(|word| parse_count_token(word).is_some());
+    let end = match (coordinator_at, number_at) {
+        (Some(c), Some(n)) => c.min(n),
+        (Some(c), None) => c,
+        (None, Some(n)) => n,
+        (None, None) => after.len(),
+    };
+    &after[..end]
+}
+
+fn shipped_verb_bound_after(after: &[String]) -> bool {
+    let span = after_ratio_span(after);
+    let mut i = 0;
+    while i < span.len() {
+        if is_negation(&span[i]) {
+            return false;
+        }
+        if is_copula(&span[i]) {
+            i += 1;
+            continue;
+        }
+        if is_shipped_prefix(&span[i]) {
+            // `verified comparison slots` is attributive; `skills shipped` is a
+            // predicate because the verb is the last bound word.
+            let attributive = span
+                .get(i + 1)
+                .is_some_and(|next| !is_remainder_word(next) && !is_copula(next) && !is_negation(next));
+            return !attributive;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn remainder_bound_after(after: &[String]) -> bool {
+    after_ratio_span(after).iter().any(|word| is_remainder_word(word))
+}
+
 fn collect_of_counts(text: &str, out: &mut Vec<CountCandidate>) {
     let words: Vec<String> = text
         .split_whitespace()
@@ -375,13 +499,10 @@ fn collect_of_counts(text: &str, out: &mut Vec<CountCandidate>) {
             continue;
         }
         let after = &words[cursor + 1..];
-        let shipped_before = words[..i].iter().any(|word| is_shipped_prefix(word));
-        let shipped_after = after.iter().any(|word| is_shipped_prefix(word));
-        let remainder_after = after
-            .iter()
-            .take_while(|word| parse_count_token(word).is_none())
-            .any(|word| is_remainder_word(word));
-        let is_remainder = has_remainder_qualifier || remainder_after;
+        let shipped_before = shipped_verb_bound_before(&words, i);
+        let shipped_after = shipped_verb_bound_after(after);
+        let remainder_after = remainder_bound_after(after);
+        let is_remainder = has_remainder_qualifier || remainder_after || remainder_bound_before(&words, i);
         let is_shipped = shipped_before || shipped_after;
         if is_remainder && is_shipped {
             // Both directions in the same clause: do not guess.
@@ -413,7 +534,7 @@ fn collect_slash_counts(text: &str, out: &mut Vec<CountCandidate>) {
             left_end -= 1;
         }
         let mut left_start = left_end;
-        while left_start > 0 && bytes[left_start - 1].is_ascii_digit() {
+        while left_start > 0 && (bytes[left_start - 1].is_ascii_digit() || bytes[left_start - 1] == b',') {
             left_start -= 1;
         }
         // Walk right over optional horizontal spaces to find M.
@@ -422,7 +543,7 @@ fn collect_slash_counts(text: &str, out: &mut Vec<CountCandidate>) {
             right_start += 1;
         }
         let mut right_end = right_start;
-        while right_end < bytes.len() && bytes[right_end].is_ascii_digit() {
+        while right_end < bytes.len() && (bytes[right_end].is_ascii_digit() || bytes[right_end] == b',') {
             right_end += 1;
         }
 
@@ -445,14 +566,10 @@ fn collect_slash_counts(text: &str, out: &mut Vec<CountCandidate>) {
                     .map(|w| trim_word(w).to_ascii_lowercase())
                     .filter(|w| !w.is_empty())
                     .collect();
-                let nearest = before_words.last().cloned().unwrap_or_default();
-                let shipped_before = before_words.iter().any(|word| is_shipped_prefix(word));
-                let shipped_after = after_words.iter().any(|word| is_shipped_prefix(word));
-                let remainder_context = is_remainder_word(&nearest)
-                    || after_words
-                        .iter()
-                        .take_while(|word| parse_count_token(word).is_none() && !word.contains('/'))
-                        .any(|word| is_remainder_word(word));
+                let shipped_before = shipped_verb_bound_before(&before_words, before_words.len());
+                let shipped_after = shipped_verb_bound_after(&after_words);
+                let remainder_context =
+                    remainder_bound_before(&before_words, before_words.len()) || remainder_bound_after(&after_words);
                 let is_shipped = shipped_before || shipped_after;
                 if !(remainder_context && is_shipped) {
                     out.push(CountCandidate {
@@ -753,7 +870,7 @@ pub(crate) enum MajorDeferralRoute {
     /// Originating item is deleted or terminal; caller may auto-file a follow-up.
     OriginUnavailable,
     /// An unrelated open worker question holds the origin's slot. The
-    /// declaration is recorded and raised when that question is answered.
+    /// declaration is recorded and raised when that question closes.
     Queued { origin_task_id: String },
 }
 
@@ -767,7 +884,7 @@ pub(crate) fn pending_major_deferral_ref(origin_task_id: &str) -> String {
 /// Route a major deferred-scope declaration to the repo owner as a question on
 /// the originating item instead of automatically creating a follow-up.
 pub(crate) fn route_major_deferral_to_owner_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     pending: &mut PendingEvents,
     preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     input: &RouteMajorDeferral<'_>,
@@ -925,7 +1042,7 @@ fn merge_or_restate_scope(existing: &mut MajorDeferralDecision, incoming: MajorD
 }
 
 fn persist_merged_decision(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     pending: &mut PendingEvents,
     origin_task_id: &str,
     decision: &MajorDeferralDecision,
@@ -1064,9 +1181,11 @@ pub(crate) fn has_open_question_for_item_or_root(conn: &Connection, work_item_id
 }
 
 /// Raise major deferrals that were recorded while another owner question was
-/// open on `origin_task_id`.
+/// open on `origin_task_id`. Call this from every path that closes a worker
+/// question on the origin (answer, dismiss, withdrawal, dependency-edge
+/// close), not only the answer path.
 pub(crate) fn raise_pending_major_deferrals_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     pending: &mut PendingEvents,
     origin_task_id: &str,
 ) -> Result<()> {
@@ -1144,6 +1263,17 @@ pub(crate) fn raise_pending_major_deferrals_in_tx(
         }
     }
     Ok(())
+}
+
+/// Raise queued major deferrals for `work_item_id`'s chain root after a
+/// worker question on that item has closed.
+pub(crate) fn raise_pending_major_deferrals_after_question_close(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+) -> Result<()> {
+    let origin_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
+    raise_pending_major_deferrals_in_tx(conn, pending, &origin_id)
 }
 
 #[work_db_boundary::instrument]

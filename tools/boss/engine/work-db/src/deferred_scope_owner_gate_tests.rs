@@ -277,6 +277,73 @@ fn shipped_the_first_n_of_m_inverts_to_the_remainder() {
 }
 
 #[test]
+fn attributive_or_negated_shipped_words_do_not_retag_a_remainder_ratio() {
+    for summary in [
+        "97 of 102 verified comparison slots remain unfilled",
+        "97/102 verified comparison slots remain unfilled",
+        "97 of 102 verified comparison items remain",
+        "97/102 verified comparison items remain",
+        "deferred 97 of 102 verified comparisons",
+        "deferred 97/102 verified comparisons",
+        "97 of 102 comparisons were not published",
+        "97/102 comparisons were not published",
+    ] {
+        let detected = detect_major_deferral(summary, "batch limit").unwrap_or_else(|| {
+            panic!("expected major deferral for `{summary}`");
+        });
+        assert_eq!(
+            detected.counts,
+            Some(DeferredCounts {
+                deferred: 97,
+                target: 102,
+            }),
+            "wrong counts for `{summary}`"
+        );
+    }
+}
+
+#[test]
+fn shipped_ratio_then_deferred_conjunct_inverts_the_shipped_count() {
+    for summary in ["shipped 5 of 102 and deferred 97", "shipped 5/102 and deferred 97"] {
+        let detected = detect_major_deferral(summary, "batch size").unwrap_or_else(|| {
+            panic!("expected major deferral for `{summary}`");
+        });
+        assert_eq!(
+            detected.counts,
+            Some(DeferredCounts {
+                deferred: 97,
+                target: 102,
+            }),
+            "wrong counts for `{summary}`"
+        );
+    }
+}
+
+#[test]
+fn thousands_separator_is_not_a_clause_split() {
+    assert!(
+        detect_major_deferral("1 of 1,200 deferred", "batch size").is_none(),
+        "1 of 1,200 is a minor remainder, not 1 of 1"
+    );
+    let detected = detect_major_deferral("1,100 of 1,200 deferred", "batch size").unwrap();
+    assert_eq!(
+        detected.counts,
+        Some(DeferredCounts {
+            deferred: 1100,
+            target: 1200,
+        })
+    );
+    let slash = detect_major_deferral("1,100/1,200 deferred", "batch size").unwrap();
+    assert_eq!(
+        slash.counts,
+        Some(DeferredCounts {
+            deferred: 1100,
+            target: 1200,
+        })
+    );
+}
+
+#[test]
 fn remainder_lookaround_stops_at_clause_punctuation() {
     let detected = detect_major_deferral(
         "5 of 102 skills published; the remaining slots are unfilled",
@@ -805,7 +872,7 @@ fn other_open_question_records_major_deferral_instead_of_auto_filing() {
             .decision_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("already has an open owner question")
-                && reason.contains("will be raised when that question is answered")),
+                && reason.contains("will be raised when that question closes")),
         "queued declaration must tell the worker to finish, got {:?}",
         outcome.proposal.decision_reason
     );
@@ -817,6 +884,67 @@ fn other_open_question_records_major_deferral_instead_of_auto_filing() {
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].question.id, "oq_other");
     assert_eq!(questions[0].status, OperatorQuestionStatus::Open);
+}
+
+fn open_major_deferral_after_queued_other_question(db: &WorkDb) -> (String, String, String) {
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(db, "Publish 102 verified comparisons");
+    insert_unrelated_open_question(db, &chore_id, &exec_id);
+    let outcome = submit_deferral(
+        db,
+        &exec_id,
+        &chore_id,
+        "97 of 102 comparison slots remain unfilled",
+        "batch size limit",
+        "blocked-by-other-question",
+        ProposalApplyFlags::default(),
+    );
+    assert_eq!(
+        outcome.proposal.applied_ref.as_deref(),
+        Some(crate::deferred_scope_owner_gate::pending_major_deferral_ref(&chore_id).as_str())
+    );
+    (product_id, chore_id, exec_id)
+}
+
+fn assert_queued_major_deferral_was_raised(db: &WorkDb, product_id: &str, chore_id: &str) {
+    let raised: Vec<_> = db
+        .list_operator_questions(chore_id)
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.status == OperatorQuestionStatus::Open)
+        .collect();
+    assert_eq!(
+        raised.len(),
+        1,
+        "closing the other question must raise the recorded major deferral"
+    );
+    assert_ne!(raised[0].question.id, "oq_other");
+    assert!(
+        raised[0].question.text.contains("102") && raised[0].question.text.contains("97"),
+        "raised question must describe the deferred counts: {}",
+        raised[0].question.text
+    );
+    assert!(deferred_scope_followups(db, product_id).is_empty());
+}
+
+#[test]
+fn dismissing_the_other_question_raises_the_queued_major_deferral() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, _) = open_major_deferral_after_queued_other_question(&db);
+    db.dismiss_operator_question_from(&chore_id, None, Some("not this"), "human", None)
+        .unwrap();
+    assert_queued_major_deferral_was_raised(&db, &product_id, &chore_id);
+}
+
+#[test]
+fn withdrawing_the_other_question_raises_the_queued_major_deferral() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, _) = open_major_deferral_after_queued_other_question(&db);
+    db.update_work_item(
+        &chore_id,
+        boss_protocol::WorkItemPatch::builder().status("todo").build(),
+    )
+    .unwrap();
+    assert_queued_major_deferral_was_raised(&db, &product_id, &chore_id);
 }
 
 #[test]

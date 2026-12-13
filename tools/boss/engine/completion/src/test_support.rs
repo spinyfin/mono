@@ -219,6 +219,34 @@ pub fn counting_source_collector(calls: Arc<AtomicUsize>, packet: SourcePacket) 
     SourcePacketCollector::fixture(collect, fixture_packet)
 }
 
+/// Open the major deferred-scope owner question used by completion tests that
+/// hold review admission while that question is unanswered.
+pub fn open_major_deferred_question(db: &WorkDb, execution_id: &str, work_item_id: &str) {
+    let payload = serde_json::json!({
+        "summary": "97 of 102 comparison slots remain unfilled",
+        "reason": "batch limit",
+    })
+    .to_string();
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id,
+        work_item_id,
+        kind: boss_protocol::ProposalKind::DeferredScope,
+        payload_json: &payload,
+        idempotency_key: "major-deferred-question",
+    })
+    .unwrap()
+    .expect("major deferral must apply");
+}
+
+/// Review-admission markers filed while a major deferred-scope question is open.
+pub fn admission_deferred_markers(db: &WorkDb, work_item_id: &str) -> Vec<boss_protocol::WorkAttentionItem> {
+    db.list_attention_items_for_work_item(work_item_id)
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.kind == crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+        .collect()
+}
+
 /// Poll until a source-capture row exists for `root`, or panic after 2s.
 pub async fn wait_for_source_capture(db: &WorkDb, root: &str) {
     let started = std::time::Instant::now();

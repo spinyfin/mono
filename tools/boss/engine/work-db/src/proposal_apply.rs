@@ -1134,7 +1134,7 @@ fn apply_deferred_scope(
                     ApplyOutcome::builder()
                         .applied_ref(crate::deferred_scope_owner_gate::pending_major_deferral_ref(&origin_task_id))
                         .decision_reason(
-                            "This item already has an open owner question. The major deferred-scope declaration was recorded and will be raised when that question is answered. Finish this run; do not try to answer the open question.",
+                            "This item already has an open owner question. The major deferred-scope declaration was recorded and will be raised when that question closes. Finish this run; do not try to answer the open question.",
                         )
                         .post_commit_audit_line(audit_line)
                         .pending_events(pending_events)

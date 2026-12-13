@@ -2193,31 +2193,6 @@ mod observation_seam_tests {
         check_parked_completion(true).await;
     }
 
-    fn open_major_deferred_question(db: &WorkDb, execution_id: &str, work_item_id: &str) {
-        let payload = serde_json::json!({
-            "summary": "97 of 102 comparison slots remain unfilled",
-            "reason": "batch limit",
-        })
-        .to_string();
-        db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
-            execution_id,
-            work_item_id,
-            kind: boss_protocol::ProposalKind::DeferredScope,
-            payload_json: &payload,
-            idempotency_key: "major-deferred-pr-transition",
-        })
-        .unwrap()
-        .expect("major deferral must apply");
-    }
-
-    fn admission_deferred_markers(db: &WorkDb, work_item_id: &str) -> Vec<boss_protocol::WorkAttentionItem> {
-        db.list_attention_items_for_work_item(work_item_id)
-            .unwrap()
-            .into_iter()
-            .filter(|item| item.kind == crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
-            .collect()
-    }
-
     #[tokio::test]
     async fn eligible_completion_with_open_deferred_scope_question_files_marker_without_enqueueing() {
         let (dir, db) = open_db_arc();
