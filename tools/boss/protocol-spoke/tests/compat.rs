@@ -269,6 +269,7 @@ fn a_known_body_from_a_newer_peer_still_validates() {
     let event = v1::WorkerEvent {
         from_subagent: false,
         tool_call_id: None,
+        agent_id: None,
         session_id: "s".into(),
         event: Some(v1::worker_event::Event::Notification("n".into())),
     };

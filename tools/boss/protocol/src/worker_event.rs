@@ -27,6 +27,14 @@ pub fn hook_tool_call_id(raw: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Read the native agent identity; main-session hooks omit it.
+pub fn hook_agent_id(raw: &serde_json::Value) -> Option<String> {
+    raw.get("agent_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerEvent {
@@ -246,6 +254,22 @@ fn optional_nonempty_string(value: Option<&serde_json::Value>) -> Option<String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hook_agent_identity_requires_a_nonempty_string() {
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"agent_id": null}),
+            serde_json::json!({"agent_id": ""}),
+            serde_json::json!({"agent_id": 1}),
+        ] {
+            assert_eq!(super::hook_agent_id(&raw), None);
+        }
+        assert_eq!(
+            super::hook_agent_id(&serde_json::json!({"agent_id": "child"})).as_deref(),
+            Some("child")
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

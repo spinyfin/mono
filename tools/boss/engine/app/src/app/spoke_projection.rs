@@ -256,6 +256,7 @@ impl ObservationApplier for ServerApplier {
             None,
             observation.tool_call_id.clone(),
         )
+        .with_agent_id(observation.agent_id.clone())
         .with_subagent_origin(observation.from_subagent)
         .with_ingress_seq(ingress_seq)
         .with_observed_at_ms(observation.origin.observed.wall_unix_ms);

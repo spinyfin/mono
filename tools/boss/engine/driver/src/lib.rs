@@ -1515,7 +1515,7 @@ sys.exit(result.returncode)
     )
 }
 
-pub use boss_protocol::hook_tool_call_id;
+pub use boss_protocol::{hook_agent_id, hook_tool_call_id};
 
 /// Mutable normalizer owned by one progress ingress.
 ///

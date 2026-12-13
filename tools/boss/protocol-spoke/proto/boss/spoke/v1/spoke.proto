@@ -418,6 +418,8 @@ message WorkerEvent {
   // Subagent events are progress evidence, never parent turn boundaries.
   bool from_subagent = 2;
   optional string tool_call_id = 3;
+  // Native agent identity; absent for main-session hooks and older peers.
+  optional string agent_id = 4;
   oneof event {
     SessionStart session_start = 10;
     string user_prompt = 11;

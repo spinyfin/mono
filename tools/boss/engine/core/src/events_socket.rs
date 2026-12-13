@@ -112,6 +112,8 @@ pub struct IncomingHookEvent {
     pub transcript_path: Option<String>,
     pub event: WorkerEvent,
     pub tool_call_id: Option<String>,
+    /// Native agent identity retained independently of the tool input.
+    pub agent_id: Option<String>,
     driver_resolution: DriverHookResolution,
 }
 
@@ -212,6 +214,12 @@ impl IncomingHookEvent {
             .maybe_tool_call_id(tool_call_id)
             .driver_resolution(driver_resolution)
             .build()
+    }
+
+    /// Attach native agent identity before ingress fan-out.
+    pub fn with_agent_id(mut self, agent_id: Option<String>) -> Self {
+        self.agent_id = agent_id;
+        self
     }
 
     /// Expand a normalized hook batch in emission order. Internal notifications
@@ -749,6 +757,7 @@ fn decode_incoming_event(
         peer_pid_value,
         tool_call_id,
     )
+    .with_agent_id(crate::driver::hook_agent_id(&raw))
     .with_subagent_origin(from_subagent);
     incoming.driver_resolution.preceding_events = events;
     Ok(Some(incoming))
