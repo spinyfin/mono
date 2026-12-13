@@ -186,6 +186,13 @@ pub enum GatekeeperResolution {
         #[serde(default)]
         question: Option<Box<super::proposal::OperatorQuestion>>,
     },
+    ProjectPlanReview {
+        verdict: crate::ProjectPlanReviewVerdict,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        findings: Vec<String>,
+        #[serde(default)]
+        question: Option<Box<super::proposal::OperatorQuestion>>,
+    },
     Answer {
         /// Omit only when an audited dependency link has handled a bare blocker.
         #[serde(default)]
@@ -490,6 +497,7 @@ pub enum GatekeeperTriggerKind {
     FollowupProposals,
     DeferredScope,
     CandidateReview,
+    ProjectPlanReview,
 }
 
 impl GatekeeperTriggerKind {
@@ -505,6 +513,7 @@ impl GatekeeperTriggerKind {
         Self::FollowupProposals,
         Self::DeferredScope,
         Self::CandidateReview,
+        Self::ProjectPlanReview,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -520,6 +529,7 @@ impl GatekeeperTriggerKind {
             Self::FollowupProposals => "followup_proposals",
             Self::DeferredScope => "deferred_scope",
             Self::CandidateReview => "candidate_review",
+            Self::ProjectPlanReview => "project_plan_review",
         }
     }
 
@@ -557,6 +567,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             "followup_proposals" => Ok(Self::FollowupProposals),
             "deferred_scope" => Ok(Self::DeferredScope),
             "candidate_review" => Ok(Self::CandidateReview),
+            "project_plan_review" => Ok(Self::ProjectPlanReview),
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }
     }

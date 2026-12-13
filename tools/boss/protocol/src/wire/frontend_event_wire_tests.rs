@@ -1280,6 +1280,7 @@ fn tag_cases() -> Vec<TagCase> {
             event: FrontendEvent::PlannerRunsList {
                 project_id: "proj_1".into(),
                 runs: vec![],
+                project_plan: None,
             },
             expected_tag: "planner_runs_list",
         },

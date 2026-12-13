@@ -566,8 +566,18 @@ impl Populator {
         run_id: Option<&str>,
         max_tasks: usize,
     ) -> anyhow::Result<PlanAttempt> {
-        // 3. Gather context. The design-doc pointer was written by
-        //    `on_design_pr_merged` before this pass; read it back.
+        // 3. Stored structured project plan (deterministic source of truth).
+        //    When a design task has submitted a project plan, materialisation
+        //    uses ONLY that stored plan once editorial review has approved it —
+        //    never an unapproved plan, and never an LLM fallback that bypasses
+        //    editorial review.
+        if let Some(stored) = db.project_plan_for_project(project_id)? {
+            return Self::attempt_stored_project_plan(db, project_id, project_tasks, run_id, max_tasks, stored);
+        }
+
+        // 3b. Gather context for legacy design docs without a stored plan. The
+        //     design-doc pointer was written by `on_design_pr_merged` before
+        //     this pass; read it back.
         let project = db.get_project(project_id)?;
         let product = db.get_product(product_id)?;
 
@@ -761,8 +771,102 @@ impl Populator {
         }
 
         // 6. Validate the structured proposal.
+        Ok(Self::validate_plan_output(output, max_tasks))
+    }
+
+    /// Deterministically validate and prepare a stored [`boss_protocol::ProjectPlanRecord`]
+    /// for materialisation. Refuses any plan whose editorial review status is
+    /// not [`boss_protocol::ProjectPlanReviewStatus::Approved`] without calling
+    /// the LLM planner.
+    fn attempt_stored_project_plan(
+        db: &WorkDb,
+        project_id: &str,
+        project_tasks: &[(String, String, String)],
+        run_id: Option<&str>,
+        max_tasks: usize,
+        stored: boss_protocol::ProjectPlanRecord,
+    ) -> anyhow::Result<PlanAttempt> {
+        use boss_protocol::ProjectPlanReviewStatus;
+        if stored.review.status != ProjectPlanReviewStatus::Approved {
+            let round = stored.review.round.max(1);
+            let reason = match stored.review.status {
+                ProjectPlanReviewStatus::Pending => format!(
+                    "stored project plan for design task {} is still pending background coordinator editorial review (round {round})",
+                    stored.design_task_id
+                ),
+                ProjectPlanReviewStatus::ChangesRequested => {
+                    let findings = if stored.review.findings.is_empty() {
+                        stored
+                            .review
+                            .summary
+                            .as_deref()
+                            .unwrap_or("unresolved editorial review findings")
+                            .to_owned()
+                    } else {
+                        stored.review.findings.join("; ")
+                    };
+                    format!(
+                        "stored project plan for design task {} has unresolved editorial review findings (round {round}): {findings}",
+                        stored.design_task_id
+                    )
+                }
+                ProjectPlanReviewStatus::Escalated => format!(
+                    "stored project plan for design task {} was escalated for an owner decision after reaching the editorial review cap (round {round})",
+                    stored.design_task_id
+                ),
+                ProjectPlanReviewStatus::Approved => unreachable!(),
+            };
+            tracing::warn!(project_id, %reason, "populator: refusing to materialize unapproved stored project plan");
+            return Ok(PlanAttempt::Terminal {
+                outcome: PopulateOutcome::RejectedInvalidBreakdown,
+                patch: PlannerRunPatch::builder()
+                    .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
+                    .model("stored_project_plan")
+                    .result_summary(format!("refused: {reason}"))
+                    .build(),
+                title: "Auto-populate refused: project plan awaiting editorial approval",
+                body: format!(
+                    "No tasks were created. Materialisation uses only an approved stored project plan: {reason}."
+                ),
+            });
+        }
+
+        let existing_tasks: Vec<TaskBrief> = project_tasks
+            .iter()
+            .filter(|(_, _, kind)| kind != TaskKind::Design.as_str())
+            .map(|(id, name, _)| TaskBrief {
+                id: id.clone(),
+                name: name.clone(),
+            })
+            .collect();
+        let output = stored.plan.to_planner_output(&existing_tasks);
+        if let Some(run_id) = run_id {
+            let raw_output = serde_json::to_string(&output).unwrap_or_else(|e| format!("<unserializable: {e}>"));
+            let input_summary = format!(
+                "stored_project_plan design_task={}, entries={}, edges={}, review_round={}, reviewed_by={}",
+                stored.design_task_id,
+                stored.plan.entries.len(),
+                stored.plan.edges.len(),
+                stored.review.round,
+                stored.review.reviewed_by.as_deref().unwrap_or("unknown"),
+            );
+            let _ = db.update_planner_run(
+                run_id,
+                PlannerRunPatch::builder()
+                    .model("stored_project_plan")
+                    .input_summary(input_summary)
+                    .raw_output(raw_output)
+                    .notes(output.notes.clone())
+                    .effort_audit(output.effort_audit.join("\n"))
+                    .build(),
+            );
+        }
+        Ok(Self::validate_plan_output(output, max_tasks))
+    }
+
+    fn validate_plan_output(output: PlannerOutput, max_tasks: usize) -> PlanAttempt {
         match validate(&output, max_tasks) {
-            ValidationResult::NoBreakdown => Ok(PlanAttempt::Terminal {
+            ValidationResult::NoBreakdown => PlanAttempt::Terminal {
                 outcome: PopulateOutcome::NoBreakdown,
                 patch: PlannerRunPatch::builder()
                     .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
@@ -773,8 +877,8 @@ impl Populator {
                        so no tasks were created. Plan manually, or add a breakdown and re-run \
                        `boss project plan <project>`."
                     .to_owned(),
-            }),
-            ValidationResult::EmptyBreakdown => Ok(PlanAttempt::Terminal {
+            },
+            ValidationResult::EmptyBreakdown => PlanAttempt::Terminal {
                 outcome: PopulateOutcome::EmptyBreakdown,
                 patch: PlannerRunPatch::builder()
                     .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
@@ -784,38 +888,31 @@ impl Populator {
                 body: "The planner found a task-breakdown section but extracted no tasks from it. \
                        No tasks were created. Re-run `boss project plan <project>` or plan manually."
                     .to_owned(),
-            }),
-            ValidationResult::RejectedTooMany { count, max } => Ok(PlanAttempt::Terminal {
+            },
+            ValidationResult::RejectedTooMany { count, max } => PlanAttempt::Terminal {
                 outcome: PopulateOutcome::RejectedTooMany { count, max },
                 patch: PlannerRunPatch::builder()
                     .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
                     .result_summary(format!("rejected: proposed {count} tasks, cap is {max}"))
                     .build(),
                 title: "Auto-populate rejected: too many tasks",
-                // Both the merge-trigger attention item and the operator
-                // CLI (including `--dry-run`) share this body. Naming the
-                // real `--cap` flag makes the remedy copy-pasteable; the
-                // merge trigger cannot take a flag itself, but a manual
-                // re-run after a terminal rejection works because
-                // `rejected_too_many` does not hold the live gate.
                 body: format!(
                     "The planner proposed {count} tasks, over the cap of {max}. The whole \
                      proposal was rejected (nothing is silently truncated) and no tasks were \
                      created. Split the project, or re-run `boss project plan <project> --cap \
                      {count}` (or higher)."
                 ),
-            }),
+            },
             ValidationResult::RejectedDuplicateHandle { handle } => {
-                Ok(Self::bad_graph_attempt(format!("duplicate task handle: {handle}")))
+                Self::bad_graph_attempt(format!("duplicate task handle: {handle}"))
             }
-            ValidationResult::RejectedUnknownHandle { handle } => Ok(Self::bad_graph_attempt(format!(
-                "edge references unknown handle: {handle}"
-            ))),
-            ValidationResult::RejectedCycle { cycle } => Ok(Self::bad_graph_attempt(format!(
-                "dependency cycle: {}",
-                cycle.join(" → ")
-            ))),
-            ValidationResult::Valid { low_confidence } => Ok(PlanAttempt::Valid { output, low_confidence }),
+            ValidationResult::RejectedUnknownHandle { handle } => {
+                Self::bad_graph_attempt(format!("edge references unknown handle: {handle}"))
+            }
+            ValidationResult::RejectedCycle { cycle } => {
+                Self::bad_graph_attempt(format!("dependency cycle: {}", cycle.join(" → ")))
+            }
+            ValidationResult::Valid { low_confidence } => PlanAttempt::Valid { output, low_confidence },
         }
     }
 
@@ -2060,5 +2157,197 @@ mod tests {
             PreviewOutcome::AlreadyPopulated { outcome } => assert_eq!(outcome, PLANNER_OUTCOME_STAGED),
             other => panic!("expected AlreadyPopulated, got {other:?}"),
         }
+    }
+
+    struct PanicIfLlmCalledSteps;
+
+    #[async_trait]
+    impl PopulatorSteps for PanicIfLlmCalledSteps {
+        async fn fetch_doc(&self, _repo: &str, _path: &str, _git_ref: &str) -> DocFetchOutcome {
+            panic!("materialising a stored project plan must not fetch the design doc for LLM planning");
+        }
+
+        async fn plan(&self, _input: &PlannerInput) -> PlannerOutcome {
+            panic!("materialising a stored project plan must stay deterministic and never invoke the LLM planner");
+        }
+    }
+
+    fn seed_stored_plan(db: &WorkDb, design_id: &str, title_a: &str, title_b: &str) -> String {
+        let exec = db
+            .create_execution(
+                crate::work::CreateExecutionInput::builder()
+                    .work_item_id(design_id)
+                    .kind(boss_protocol::ExecutionKind::ProjectDesign)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let plan = boss_protocol::ProjectPlan {
+            entries: vec![
+                boss_protocol::ProjectPlanEntry {
+                    handle: Some("storage".into()),
+                    title: title_a.into(),
+                    kind: TaskKind::ProjectTask,
+                    deliverables: vec!["Persist review records".into()],
+                    likely_changed_files: vec!["src/storage.rs".into()],
+                    estimated_changed_files: 2,
+                    estimated_changed_lines: 180,
+                    generated_deletions: None,
+                    effort: EffortLevel::Small,
+                    reasoning: "Bounded storage unit.".into(),
+                    description: "Add storage schema and queries.".into(),
+                    ordinal: Some(1),
+                    deferred: false,
+                },
+                boss_protocol::ProjectPlanEntry {
+                    handle: Some("cli".into()),
+                    title: title_b.into(),
+                    kind: TaskKind::ProjectTask,
+                    deliverables: vec!["Expose review CLI".into()],
+                    likely_changed_files: vec!["src/cli.rs".into()],
+                    estimated_changed_files: 2,
+                    estimated_changed_lines: 120,
+                    generated_deletions: None,
+                    effort: EffortLevel::Small,
+                    reasoning: "Bounded CLI unit.".into(),
+                    description: "Wire CLI commands.".into(),
+                    ordinal: Some(2),
+                    deferred: false,
+                },
+            ],
+            edges: vec![ProposedEdge {
+                dependent: "cli".into(),
+                prerequisite: "storage".into(),
+            }],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "Two capability-scoped units.".into(),
+        };
+        let payload = boss_protocol::ProjectPlanProposalPayload {
+            design_task_id: design_id.to_owned(),
+            submitted_execution_id: exec.id.clone(),
+            pr_url: Some("https://github.com/owner/repo/pull/1".into()),
+            pr_head_sha: Some("head-sha".into()),
+            plan,
+        };
+        let proposal = db
+            .submit_worker_proposal_with_apply_flags(
+                crate::work::SubmitWorkerProposalInput {
+                    execution_id: &exec.id,
+                    work_item_id: design_id,
+                    kind: boss_protocol::ProposalKind::ProjectPlan,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: &format!("plan-{title_a}"),
+                },
+                crate::work::ProposalApplyFlags::default().with_background_coordinator(true),
+            )
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(proposal.state, boss_protocol::ProposalState::Applied);
+        exec.id
+    }
+
+    #[tokio::test]
+    async fn project_plan_materialisation_uses_only_approved_stored_plan_without_calling_llm() {
+        let db = open();
+        let (product_id, project_id, design_id) = seed(&db);
+        seed_stored_plan(&db, &design_id, "Storage capability", "CLI capability");
+
+        // 1. Pending stored plan is refused without calling the LLM.
+        let pending_outcome = Populator::run(
+            &db,
+            &PanicIfLlmCalledSteps,
+            &ctx(&product_id, &project_id, &design_id),
+            DEFAULT_MAX_TASKS,
+            &RecordingPublisher::default(),
+        )
+        .await;
+        assert_eq!(pending_outcome, PopulateOutcome::RejectedInvalidBreakdown);
+        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
+
+        // 2. ChangesRequested stored plan is also refused without calling the LLM.
+        let event = db.get_active_gatekeeper_event_for_item(&design_id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("tok-bg")).unwrap();
+        let binding = boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: event.id,
+            spawn_token: "tok-bg".into(),
+        };
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &boss_protocol::GatekeeperOutcome {
+                situation: "Submitted plan has an editorial issue.".into(),
+                decision: "Request changes.".into(),
+                reason: "Size estimate needs justification.".into(),
+                actions: vec!["Returned findings.".into()],
+            },
+            boss_protocol::GatekeeperResolution::ProjectPlanReview {
+                verdict: boss_protocol::ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec!["Clarify CLI scope.".into()],
+                question: None,
+            },
+        )
+        .unwrap();
+        let changes_outcome = Populator::run(
+            &db,
+            &PanicIfLlmCalledSteps,
+            &ctx(&product_id, &project_id, &design_id),
+            DEFAULT_MAX_TASKS,
+            &RecordingPublisher::default(),
+        )
+        .await;
+        assert_eq!(changes_outcome, PopulateOutcome::RejectedInvalidBreakdown);
+        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
+
+        // 3. Resubmit and approve -> deterministic materialisation succeeds with zero LLM calls.
+        seed_stored_plan(&db, &design_id, "Storage slice", "CLI slice");
+        let event2 = db.get_active_gatekeeper_event_for_item(&design_id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event2.id, Some("tok-bg")).unwrap();
+        let binding2 = boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: event2.id,
+            spawn_token: "tok-bg".into(),
+        };
+        db.resolve_structured_gatekeeper_event(
+            &binding2,
+            &boss_protocol::GatekeeperOutcome {
+                situation: "Revised plan satisfies editorial criteria.".into(),
+                decision: "Approve.".into(),
+                reason: "Capability boundaries and sizes are sound.".into(),
+                actions: vec!["Approved stored plan.".into()],
+            },
+            boss_protocol::GatekeeperResolution::ProjectPlanReview {
+                verdict: boss_protocol::ProjectPlanReviewVerdict::Approve,
+                findings: vec![],
+                question: None,
+            },
+        )
+        .unwrap();
+
+        let approved_outcome = Populator::run(
+            &db,
+            &PanicIfLlmCalledSteps,
+            &ctx(&product_id, &project_id, &design_id),
+            DEFAULT_MAX_TASKS,
+            &RecordingPublisher::default(),
+        )
+        .await;
+        assert_eq!(
+            approved_outcome,
+            PopulateOutcome::Staged {
+                created: 2,
+                edges: 1,
+                skipped: 0,
+                low_confidence: false,
+            }
+        );
+        let tasks = db.list_tasks(&product_id, Some(&project_id), None, false).unwrap();
+        let impl_names: Vec<&str> = tasks
+            .iter()
+            .filter(|t| t.kind != TaskKind::Design)
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(impl_names, vec!["Storage slice", "CLI slice"]);
+        let runs = db.list_planner_runs_for_project(&project_id).unwrap();
+        assert_eq!(runs[0].model.as_deref(), Some("stored_project_plan"));
     }
 }

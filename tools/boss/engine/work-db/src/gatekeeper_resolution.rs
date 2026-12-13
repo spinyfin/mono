@@ -895,6 +895,11 @@ impl WorkDb {
                 let (kind, target, detail) = crate::candidate_review::resolve_in_tx(tx, pending, event, summary, &resolution)?;
                 return Ok(((), kind, target, detail));
             }
+            if event.trigger_kind == GatekeeperTriggerKind::ProjectPlanReview {
+                let (kind, target, detail) =
+                    crate::project_plans::resolve_project_plan_review_in_tx(tx, pending, event, summary, &resolution)?;
+                return Ok(((), kind, target, detail));
+            }
             if event.trigger_kind.is_ci_judgement() {
                 let (disposition, result_question, kind, target) =
                     resolve_ci_judgement_in_tx(tx, pending, event, ci_reason, &resolution, &now)?;
@@ -1199,12 +1204,13 @@ impl WorkDb {
                 }
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
+                | GatekeeperResolution::ProjectPlanReview { .. }
                 | GatekeeperResolution::CiClassify { .. }
                 | GatekeeperResolution::CiRefund { .. }
                 | GatekeeperResolution::CiGrantExtraAttempt { .. } => {
                     return Err(refuse(
                         Refusal::InvalidResolution,
-                        "CI judgement resolutions are only valid on CI judgement events.",
+                        "This resolution outcome is only valid on its matching event kind.",
                     ));
                 }
             }

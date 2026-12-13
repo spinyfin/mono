@@ -3,7 +3,7 @@ use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_eve
 use boss_protocol::{
     CandidateRejectReason, CandidateReviewVerdict, CiCoordinatorClassification, FollowupMemberOverride, FrontendEvent,
     FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, OperatorAnswer, OperatorAnswerType,
-    OperatorQuestion,
+    OperatorQuestion, ProjectPlanReviewVerdict,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -152,6 +152,7 @@ pub(crate) enum NotesCommand {
 enum Outcome {
     DeferredScope,
     CandidateReview,
+    ProjectPlanReview,
     Answer,
     PushBack,
     ReBrief,
@@ -174,10 +175,17 @@ pub(crate) struct ResolveArgs {
     event: String,
     #[arg(long)]
     outcome: Outcome,
-    /// Deferred-scope verdict: start, keep, reject, or raise.
-    /// Candidate-review verdict: keep, reject, or raise.
-    #[arg(long, value_parser = ["start", "keep", "reject", "raise"])]
+    /// Verdict for deferred-scope (`start`, `keep`, `reject`, `raise`),
+    /// candidate-review (`keep`, `reject`, `raise`), or project-plan-review
+    /// (`approve`, `request-changes`, `escalate`).
+    #[arg(long, value_parser = ["start", "keep", "reject", "raise", "approve", "request-changes", "escalate"])]
     verdict: Option<String>,
+    /// Repeatable editorial finding for `--outcome project-plan-review`.
+    #[arg(long = "finding")]
+    findings: Vec<String>,
+    /// File containing editorial findings (one per non-empty line) for `--outcome project-plan-review`.
+    #[arg(long = "findings-file")]
+    findings_file: Option<std::path::PathBuf>,
     /// Closed-set reject reason for `--outcome candidate-review --verdict reject`.
     #[arg(long)]
     reason: Option<String>,
@@ -322,6 +330,66 @@ impl ResolveArgs {
                 GatekeeperResolution::CandidateReview {
                     verdict,
                     reason,
+                    question,
+                }
+            }
+            Outcome::ProjectPlanReview => {
+                let verdict = match required(self.verdict, "verdict")?.as_str() {
+                    "approve" => ProjectPlanReviewVerdict::Approve,
+                    "request-changes" => ProjectPlanReviewVerdict::RequestChanges,
+                    "escalate" => ProjectPlanReviewVerdict::Escalate,
+                    _ => {
+                        return Err(CliError::usage(
+                            "Invalid project-plan-review verdict; use approve, request-changes, or escalate.",
+                        ));
+                    }
+                };
+                let mut findings = self.findings;
+                if let Some(path) = self.findings_file {
+                    let contents = read_file(&path)?;
+                    for line in contents.lines() {
+                        let trimmed = line.trim().trim_start_matches("- ").trim();
+                        if !trimmed.is_empty() {
+                            findings.push(trimmed.to_owned());
+                        }
+                    }
+                }
+                findings.retain(|item| !item.trim().is_empty());
+                match verdict {
+                    ProjectPlanReviewVerdict::Approve => {
+                        if !findings.is_empty() {
+                            return Err(CliError::usage("An approve verdict must not include --finding."));
+                        }
+                        if self.question.is_some() || self.explanation_file.is_some() {
+                            return Err(CliError::usage("Only ESCALATE accepts an owner question."));
+                        }
+                    }
+                    ProjectPlanReviewVerdict::RequestChanges => {
+                        if findings.is_empty() {
+                            return Err(CliError::usage(
+                                "request-changes requires at least one --finding or --findings-file.",
+                            ));
+                        }
+                        if self.question.is_some() || self.explanation_file.is_some() {
+                            return Err(CliError::usage("Only ESCALATE accepts an owner question."));
+                        }
+                    }
+                    ProjectPlanReviewVerdict::Escalate => {}
+                }
+                let question = if verdict == ProjectPlanReviewVerdict::Escalate {
+                    let question = OperatorQuestion {
+                        text: required(self.question, "question")?,
+                        explanation: read_file(&required(self.explanation_file, "explanation-file")?)?,
+                        answer_type: OperatorAnswerType::YesNo,
+                    };
+                    boss_protocol::validate_gatekeeper_card(&question).map_err(CliError::usage)?;
+                    Some(Box::new(question))
+                } else {
+                    None
+                };
+                GatekeeperResolution::ProjectPlanReview {
+                    verdict,
+                    findings,
                     question,
                 }
             }
@@ -1085,5 +1153,104 @@ mod tests {
             panic!("ci-extra-attempt missing focus")
         };
         assert!(missing_focus.request().unwrap_err().to_string().contains("--focus"));
+    }
+
+    #[test]
+    fn project_plan_review_verdicts_parse_and_validate_findings_and_escalation() {
+        let GatekeeperCommand::Resolve(approve) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_plan_1",
+            "--outcome",
+            "project-plan-review",
+            "--verdict",
+            "approve",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected approve resolve")
+        };
+        assert!(matches!(
+            approve.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::ProjectPlanReview {
+                    verdict: ProjectPlanReviewVerdict::Approve,
+                    ref findings,
+                    question: None,
+                },
+                ..
+            } if findings.is_empty()
+        ));
+
+        let GatekeeperCommand::Resolve(request_changes) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_plan_2",
+            "--outcome",
+            "project-plan-review",
+            "--verdict",
+            "request-changes",
+            "--finding",
+            "Split along capability boundaries.",
+            "--finding",
+            "Drop speculative deferred row.",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected request-changes resolve")
+        };
+        assert!(matches!(
+            request_changes.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::ProjectPlanReview {
+                    verdict: ProjectPlanReviewVerdict::RequestChanges,
+                    ref findings,
+                    question: None,
+                },
+                ..
+            } if findings.len() == 2
+        ));
+
+        let GatekeeperCommand::Resolve(missing_finding) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_plan_3",
+            "--outcome",
+            "project-plan-review",
+            "--verdict",
+            "request-changes",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected missing finding resolve")
+        };
+        assert!(missing_finding.request().unwrap_err().to_string().contains("--finding"));
+
+        let GatekeeperCommand::Resolve(approve_with_finding) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_plan_4",
+            "--outcome",
+            "project-plan-review",
+            "--verdict",
+            "approve",
+            "--finding",
+            "Should not be allowed",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected approve with finding resolve")
+        };
+        assert!(
+            approve_with_finding
+                .request()
+                .unwrap_err()
+                .to_string()
+                .contains("must not include --finding")
+        );
     }
 }

@@ -332,6 +332,11 @@ impl GatekeeperTimeoutSweep {
             {
                 tracing::warn!(%error, "Could not enqueue stored candidate reviews");
             }
+            if self.is_feature_enabled(GatekeeperTriggerKind::ProjectPlanReview)
+                && let Err(error) = self.work_db.enqueue_project_plan_reviews()
+            {
+                tracing::warn!(%error, "Could not enqueue pending project plan editorial reviews");
+            }
             if !self.overdue_promotion_paused() {
                 let (basis, queued_bound, evaluation_deadline) = self.deadlines();
                 match self.work_db.promote_overdue_gatekeeper_events_with_basis(

@@ -920,6 +920,14 @@ pub(super) fn apply_item_answer_in_tx(
                 ctx.actor,
                 ctx.now,
             )? || crate::candidate_review::answer_raise_in_tx(pending, tx, &question.question.id, *value, ctx.now)?
+                || crate::project_plans::answer_escalation_in_tx(
+                    pending,
+                    tx,
+                    &question.question.id,
+                    *value,
+                    ctx.actor,
+                    ctx.now,
+                )?
         }
         _ => false,
     };

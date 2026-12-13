@@ -1205,11 +1205,14 @@ pub enum FrontendEvent {
     #[worker(passthrough)]
     PaneRetired { slot_id: u8 },
     /// Response to [`FrontendRequest::ListPlannerRuns`]: every
-    /// `planner_runs` audit row for the project, newest first.
+    /// `planner_runs` audit row for the project, newest first, plus the latest
+    /// stored project plan and its editorial review state when present.
     #[worker(passthrough)]
     PlannerRunsList {
         project_id: String,
         runs: Vec<crate::PlannerRun>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_plan: Option<crate::ProjectPlanRecord>,
     },
     /// Response to [`FrontendRequest::PlanProject`]. `outcome` is one of
     /// the `PLANNER_OUTCOME_*` tags (e.g. `"staged"`, `"no_breakdown"`,

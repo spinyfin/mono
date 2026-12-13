@@ -433,6 +433,15 @@ pub(crate) async fn run_project_command(command: ProjectCommand, ctx: &RunContex
             )
             .await?;
             let design_doc = resolve_project_design_doc(&mut client, &project.id).await?;
+            let project_plan = match client
+                .send_request(&FrontendRequest::ListPlannerRuns {
+                    project_id: project.id.clone(),
+                })
+                .await
+            {
+                Ok(FrontendEvent::PlannerRunsList { project_plan, .. }) => project_plan,
+                _ => None,
+            };
             let tasks: Vec<Task> = list_tasks(&mut client, &product.id, Some(&project.id), None, false)
                 .await?
                 .into_iter()
@@ -444,12 +453,16 @@ pub(crate) async fn run_project_command(command: ProjectCommand, ctx: &RunContex
                     "project": project,
                     "dependencies": detail,
                     "design_doc": design_doc,
+                    "project_plan": project_plan,
                     "tasks": tasks,
                 }),
                 || {
                     print_project_details("Project", &project, Some(&product), with_primary_id);
                     if let Some(line) = format_project_design_doc_line(&design_doc.state) {
                         println!("Design doc: {line}");
+                    }
+                    if let Some(plan) = &project_plan {
+                        print_project_plan_review_section(plan);
                     }
                     print_dependency_section(&detail);
                     println!("\nTasks:");
@@ -714,11 +727,21 @@ pub(crate) async fn run_project_command(command: ProjectCommand, ctx: &RunContex
         ProjectCommand::PlanRuns(args) => {
             let product = resolve_product_inferable(&mut client, args.product, Some(&args.selector), ctx).await?;
             let project = resolve_project(&mut client, &product.id, Some(args.selector), ctx).await?;
-            let runs = list_planner_runs(&mut client, &project.id).await?;
+            let (runs, project_plan) = list_planner_runs_with_plan(&mut client, &project.id).await?;
             print_entity(
                 ctx,
-                &serde_json::json!({ "project_id": project.id, "runs": runs }),
-                || print_planner_runs_table(&runs),
+                &serde_json::json!({
+                    "project_id": project.id,
+                    "runs": runs,
+                    "project_plan": project_plan,
+                }),
+                || {
+                    if let Some(plan) = &project_plan {
+                        print_project_plan_review_section(plan);
+                        println!();
+                    }
+                    print_planner_runs_table(&runs);
+                },
             )
         }
         ProjectCommand::Depend { command } => run_depend_command(command, &mut client, ctx).await,
@@ -1589,6 +1612,24 @@ pub(crate) async fn run_show_leaf(
             })
             .await,
     );
+    let project_plan = if item.kind == boss_protocol::TaskKind::Design
+        && let Some(project_id) = item.project_id.as_deref()
+    {
+        match client
+            .send_request(&FrontendRequest::ListPlannerRuns {
+                project_id: project_id.to_owned(),
+            })
+            .await
+        {
+            Ok(FrontendEvent::PlannerRunsList {
+                project_plan: Some(plan),
+                ..
+            }) if plan.design_task_id == item.id => Some(plan),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let merge_history = crate::merge_intent_history::history(&field_audit);
     let mut task_json = task_json_with_runtime(&item, &runtime)?;
     // These keys share a namespace with `Task`'s own serialized fields, so a
@@ -1643,6 +1684,12 @@ pub(crate) async fn run_show_leaf(
         if let Some(digest) = &background_activity {
             map.insert("background_activity".to_owned(), background_activity_json(digest));
         }
+        if let Some(plan) = &project_plan {
+            map.insert(
+                "project_plan".to_owned(),
+                serde_json::to_value(plan).map_err(CliError::internal)?,
+            );
+        }
     } else {
         return Err(CliError::internal(anyhow::anyhow!("task JSON was not an object")));
     }
@@ -1676,12 +1723,42 @@ pub(crate) async fn run_show_leaf(
         if let Some(digest) = &background_activity {
             print_background_activity_section(digest);
         }
+        if let Some(plan) = &project_plan {
+            print_project_plan_review_section(plan);
+        }
         print_runtime_section(&runtime);
         print_dependency_section(&detail);
         print_executions_section(&execution_runs, executions_total, &item.id);
         crate::merge_intent_history::print(&merge_history);
         print_field_audit_section(&field_audit);
     })
+}
+
+fn print_project_plan_review_section(plan: &boss_protocol::ProjectPlanRecord) {
+    println!(
+        "Project plan ({} entries, {} edges): review={} (round {}, verdict={}, by={})",
+        plan.plan.entries.len(),
+        plan.plan.edges.len(),
+        plan.review.status,
+        plan.review.round,
+        plan.review
+            .verdict
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        plan.review.reviewed_by.as_deref().unwrap_or("-"),
+    );
+    if let Some(summary) = &plan.review.summary {
+        println!("  Review summary: {summary}");
+    }
+    if let Some(question_id) = &plan.review.escalation_question_id {
+        println!("  Escalation decision card: {question_id}");
+    }
+    if !plan.review.findings.is_empty() {
+        println!("  Editorial findings:");
+        for finding in &plan.review.findings {
+            println!("    - {finding}");
+        }
+    }
 }
 
 /// Flag history is additive: an older engine, or a failed history read, must

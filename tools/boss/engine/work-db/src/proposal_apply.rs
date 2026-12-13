@@ -250,9 +250,14 @@ pub(super) fn apply_in_transaction(
         ProposalKind::PrCreated => {
             apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
         }
-        ProposalKind::ProjectPlan => {
-            super::project_plans::apply_project_plan(tx, execution_id, payload_json, proposal_id, &now_string())
-        }
+        ProposalKind::ProjectPlan => super::project_plans::apply_project_plan(
+            tx,
+            execution_id,
+            payload_json,
+            proposal_id,
+            &now_string(),
+            ctx.flags.background_coordinator,
+        ),
         ProposalKind::ReviewGuide => super::review_guide_submission::accept(
             tx,
             execution_id,
@@ -1643,6 +1648,18 @@ fn apply_run_done(
         payload.outcome,
         payload.question.as_ref(),
     )? {
+        return Ok(ApplyDecision::Rejected(reason));
+    }
+
+    // A design worker (or design-PR revision) with a submitted project plan
+    // cannot declare delivery until editorial review approves it.
+    if payload.outcome == boss_protocol::RunDoneOutcome::Delivered
+        && let Some(reason) = super::project_plans::refuse_unapproved_design_delivery_in_tx(
+            tx,
+            execution_id,
+            background_coordinator_enabled,
+        )?
+    {
         return Ok(ApplyDecision::Rejected(reason));
     }
 

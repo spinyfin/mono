@@ -970,6 +970,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: progression_network::migrate,
         },
         Migration {
+            id: project_plans::EDITORIAL_REVIEW_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: project_plans::migrate_editorial_review,
+        },
+        Migration {
             id: project_plans::MIGRATION_ID.into(),
             legacy_version: None,
             apply: project_plans::migrate,

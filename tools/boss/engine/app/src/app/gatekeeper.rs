@@ -185,10 +185,15 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         }
         FrontendRequest::ResolveGatekeeperEvent {
             resolution, outcome, ..
-        } => ctx
-            .work_db
-            .resolve_structured_gatekeeper_event(&binding, &outcome, resolution)
-            .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
+        } => {
+            let resolved = ctx
+                .work_db
+                .resolve_structured_gatekeeper_event(&binding, &outcome, resolution);
+            if let Ok(ref detail) = resolved {
+                deliver_project_plan_review_feedback(&ctx, detail);
+            }
+            resolved.map(|detail| FrontendEvent::GatekeeperEvent { detail })
+        }
         FrontendRequest::GatekeeperBossBug { action, .. } => ctx
             .work_db
             .gatekeeper_boss_bug(
@@ -366,4 +371,93 @@ async fn bind_published_pr(
     ctx.work_db
         .bind_gatekeeper_pr(binding, &proof)
         .map(|item| FrontendEvent::WorkItemUpdated { item })
+}
+
+/// Deliver background-coordinator project-plan editorial review feedback (or
+/// approval notice) to the running design worker through the engine's existing
+/// probe queue (`queue_probe` + `dispatch_probe_now`), without interrupting an
+/// in-flight probe or running tool call.
+fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::GatekeeperEventDetail) {
+    if detail.event.trigger_kind != boss_protocol::GatekeeperTriggerKind::ProjectPlanReview {
+        return;
+    }
+    let Some(action) = detail.actions.last() else {
+        return;
+    };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&action.detail_json) else {
+        return;
+    };
+    let review_status = data["review_status"].as_str().unwrap_or_default();
+    let review_round = data["review_round"].as_u64().unwrap_or(1);
+    let max_rounds = data["max_rounds"]
+        .as_u64()
+        .unwrap_or(u64::from(boss_protocol::DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS));
+    let message = match review_status {
+        "changes_requested" => {
+            let findings: Vec<String> = data["findings"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(|item| format!("- {item}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let summary = data["summary"].as_str().unwrap_or_default();
+            format!(
+                "[project-plan-review] Background coordinator editorial review (round {review_round}/{max_rounds}) returned findings for your submitted project plan.\n\
+                 Summary: {summary}\n\
+                 Findings:\n{}\n\
+                 Address every finding, update the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery.",
+                findings.join("\n")
+            )
+        }
+        "approved" => format!(
+            "[project-plan-review] Background coordinator editorial review approved your submitted project plan (round {review_round}/{max_rounds}). You may proceed with declaring delivery."
+        ),
+        _ => return,
+    };
+
+    let candidate_run_id = data["submitted_execution_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .filter(|run_id| ctx.server_state.run_can_take_queued_probes(run_id))
+        .or_else(|| {
+            ctx.server_state
+                .live_worker_states
+                .run_id_for_work_item(&detail.event.work_item_id)
+                .filter(|run_id| ctx.server_state.run_can_take_queued_probes(run_id))
+        });
+    let Some(run_id) = candidate_run_id else {
+        return;
+    };
+    let probe_id = ctx.server_state.queue_probe(run_id.clone(), message, false);
+    if !ctx.server_state.run_can_take_queued_probes(&run_id) {
+        ctx.server_state.abandon_pending_probes_for_terminated_run(
+            &run_id,
+            "run's pane was released while project-plan editorial review feedback was being queued",
+        );
+        return;
+    }
+    tracing::info!(
+        run_id = %run_id,
+        probe_id = %probe_id,
+        event_id = %detail.event.id,
+        review_status,
+        review_round,
+        "project-plan-review: queued editorial feedback for running design worker"
+    );
+    let server = ctx.server_state.clone();
+    boss_task_scope::spawn(async move {
+        if !server.has_in_flight_probe(&run_id) {
+            let outcome = super::worker_events::dispatch_probe_now(&server, &run_id).await;
+            tracing::debug!(
+                run_id = %run_id,
+                probe_id = %probe_id,
+                outcome = outcome.as_str(),
+                "project-plan-review: immediate feedback dispatch attempted"
+            );
+        }
+    });
 }
