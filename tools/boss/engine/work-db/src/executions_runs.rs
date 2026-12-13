@@ -41,6 +41,13 @@ pub enum ProviderLimitRequeue {
     AlreadySettled,
 }
 
+struct ProviderLimitResume<'a> {
+    driver: &'a str,
+    signal: &'a boss_engine_driver::ProviderLimitSignal,
+    now: i64,
+    observe_kiro_concurrency: bool,
+}
+
 impl ProviderLimitRequeue {
     /// The successor when this requeue created or adopted one.
     pub fn successor(self) -> Option<WorkExecution> {
@@ -587,7 +594,43 @@ impl WorkDb {
         now: i64,
         reason: &str,
     ) -> Result<ProviderLimitRequeue> {
-        self.resume_execution_with_limit(execution_id, 0, now, reason, Some((driver, signal, now)))
+        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, true)
+    }
+
+    /// Same as [`Self::requeue_provider_limit`], but the Kiro cap for this
+    /// stall was already applied (live refusal, then a failed in-place resume).
+    pub fn requeue_provider_limit_already_observed(
+        &self,
+        execution_id: &str,
+        driver: &str,
+        signal: &boss_engine_driver::ProviderLimitSignal,
+        now: i64,
+        reason: &str,
+    ) -> Result<ProviderLimitRequeue> {
+        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, false)
+    }
+
+    fn requeue_provider_limit_inner(
+        &self,
+        execution_id: &str,
+        driver: &str,
+        signal: &boss_engine_driver::ProviderLimitSignal,
+        now: i64,
+        reason: &str,
+        observe_kiro_concurrency: bool,
+    ) -> Result<ProviderLimitRequeue> {
+        self.resume_execution_with_limit(
+            execution_id,
+            0,
+            now,
+            reason,
+            Some(ProviderLimitResume {
+                driver,
+                signal,
+                now,
+                observe_kiro_concurrency,
+            }),
+        )
     }
 
     fn resume_execution_with_limit(
@@ -596,7 +639,7 @@ impl WorkDb {
         new_count: i64,
         dispatch_not_before_epoch: i64,
         reason: &str,
-        provider: Option<(&str, &boss_engine_driver::ProviderLimitSignal, i64)>,
+        provider: Option<ProviderLimitResume<'_>>,
     ) -> Result<ProviderLimitRequeue> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -604,7 +647,10 @@ impl WorkDb {
         let mut new_count = new_count;
         let mut dispatch_not_before_epoch = dispatch_not_before_epoch;
         let mut source = "failure_backoff";
-        if let Some((driver, signal, now)) = provider {
+        if let Some(provider) = provider.as_ref() {
+            let driver = provider.driver;
+            let signal = provider.signal;
+            let now = provider.now;
             let existing: Option<String> = tx.query_row(
                 "SELECT provider_resume_id FROM work_executions WHERE id=?1",
                 [dead_execution_id],
@@ -625,6 +671,16 @@ impl WorkDb {
                 dispatch_not_before_epoch =
                     now.saturating_add(i64::try_from(signal.wait_secs(now).unwrap_or(60)).unwrap_or(60));
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
+            }
+            if super::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
+                // Per-attempt retry hold. Allocation still admits other Kiro
+                // work up to the cap; this source is not cleared when that
+                // allocation succeeds.
+                dispatch_not_before_epoch = super::kiro_concurrency::successor_not_before(signal, now);
+                source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
+                if provider.observe_kiro_concurrency {
+                    super::kiro_concurrency::observe_in(&tx, dead_execution_id, &signal.provider_message, now)?;
+                }
             }
             tx.execute(
                 "UPDATE work_executions SET terminal_cause='provider_limit', last_error=?2 WHERE id=?1",
@@ -740,14 +796,14 @@ impl WorkDb {
                          WHERE id = ?1",
                         params![id, new_count, dispatch_not_before_epoch.to_string(), source],
                     )?;
-                    if let Some((driver, _, _)) = provider {
+                    if let Some(provider) = provider.as_ref() {
                         super::driver_exhaustion::link_provider_resume(
                             &tx,
                             &dead,
                             &id,
                             source,
                             dispatch_not_before_epoch,
-                            driver,
+                            provider.driver,
                         )?;
                     }
                     let successor = query_execution(&tx, &id)?.context("resume successor disappeared")?;
@@ -795,14 +851,14 @@ impl WorkDb {
             dead.kind.clone(),
             &now,
         )?;
-        if let Some((driver, _, _)) = provider {
+        if let Some(provider) = provider.as_ref() {
             super::driver_exhaustion::link_provider_resume(
                 &tx,
                 &dead,
                 &new_id,
                 source,
                 dispatch_not_before_epoch,
-                driver,
+                provider.driver,
             )?;
         }
 

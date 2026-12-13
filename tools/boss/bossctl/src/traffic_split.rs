@@ -151,6 +151,9 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
         if view.routing.all_unavailable {
             result["all_unavailable"] = serde_json::Value::Bool(true);
         }
+        if let Some(cap) = &view.routing.kiro_concurrency {
+            result["kiro_concurrency"] = serde_json::to_value(cap)?;
+        }
         Ok(serde_json::to_string(&result)?)
     } else {
         let mut lines = vec![
@@ -181,6 +184,21 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
             }
         }
         lines.extend(exclusions);
+        if let Some(cap) = &view.routing.kiro_concurrency {
+            lines.push(format!(
+                "Kiro concurrency: limited to {} (occupancy {})",
+                cap.limit, cap.occupancy
+            ));
+            lines.push(format!(
+                "Last rate-limit signal: {} at {}",
+                cap.last_signal,
+                boss_engine_utils::iso8601::format_epoch_iso8601(cap.last_signal_epoch_s)
+            ));
+            lines.push(format!(
+                "Next increase: {}",
+                boss_engine_utils::iso8601::format_epoch_iso8601(cap.next_increase_epoch_s)
+            ));
+        }
         Ok(lines.join("\n"))
     }
 }
@@ -308,6 +326,7 @@ mod tests {
                 effective: Some(DriverTrafficSplit::new(0, 100, 0, 0)),
                 exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: false,
+                kiro_concurrency: None,
             },
         };
         let text = render(&view, false).unwrap();
@@ -330,6 +349,7 @@ mod tests {
                 effective: None,
                 exclusions: vec!["claude excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: true,
+                kiro_concurrency: None,
             },
         };
         let text = render(&view, false).unwrap();
@@ -340,6 +360,45 @@ mod tests {
         assert_eq!(json["claude"], 25);
         assert!(json.get("effective").is_none());
         assert_eq!(json["all_unavailable"], true);
+    }
+
+    #[test]
+    fn render_shows_the_kiro_concurrency_cap_without_rewriting_shares() {
+        let view = TrafficSplitView {
+            split: DriverTrafficSplit {
+                kiro: 20,
+                claude: 80,
+                ..DriverTrafficSplit::new(0, 0, 0, 0)
+            },
+            routing: DriverEffectiveRouting {
+                effective: Some(DriverTrafficSplit {
+                    kiro: 20,
+                    claude: 80,
+                    ..DriverTrafficSplit::new(0, 0, 0, 0)
+                }),
+                exclusions: Vec::new(),
+                all_unavailable: false,
+                kiro_concurrency: Some(boss_protocol::KiroConcurrencyLimit {
+                    limit: 7,
+                    occupancy: 7,
+                    last_signal_epoch_s: 1_000,
+                    next_increase_epoch_s: 1_600,
+                    last_signal: "CREDIT_CONSUMPTION_RATE_EXCEEDED".into(),
+                }),
+            },
+        };
+        let text = render(&view, false).unwrap();
+        assert!(text.contains("kiro: 20%"), "{text}");
+        assert!(text.contains("Kiro concurrency: limited to 7 (occupancy 7)"), "{text}");
+        assert!(
+            text.contains("Last rate-limit signal: CREDIT_CONSUMPTION_RATE_EXCEEDED"),
+            "{text}"
+        );
+        assert!(text.contains("Next increase:"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&render(&view, true).unwrap()).unwrap();
+        assert_eq!(json["kiro"], 20);
+        assert_eq!(json["kiro_concurrency"]["limit"], 7);
+        assert_eq!(json["kiro_concurrency"]["occupancy"], 7);
     }
 
     #[test]

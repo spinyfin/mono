@@ -14,12 +14,15 @@
 //!   (`PreStartStreakTracker::active_alerts`).
 //! - `ci_infrastructure_failure` — infrastructure-classified CI failures (`verdict = 'infra'`)
 //!   across currently open PRs (`WorkDb::list_active_ci_infra_classifications`).
+//! - `kiro_concurrency_limited` — Kiro's adaptive credit-rate cap is active
+//!   (`DriverAvailability::kiro_concurrency`). Kiro stays eligible; new allocated
+//!   work overflows onto other drivers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_feature_flags::CURRENT_CONDITIONS_FEED_FLAG;
 use boss_protocol::{
-    CiFailureClassification, ConditionKind, ConditionScope, DriverQuotaFailureKind, DriverQuotaLimit,
+    CiFailureClassification, ConditionKind, ConditionScope, DRIVER_SLUG_KIRO, DriverQuotaFailureKind, DriverQuotaLimit,
     DriverQuotaOutcome, DriverQuotaSnapshot, DriverTrafficSplit, EngineCondition, SpawnFailureStreak,
 };
 use boss_work_db::{DriverAvailability, DriverExhaustion};
@@ -251,6 +254,32 @@ pub(super) fn aggregate_conditions(
                     .build(),
             );
         }
+    }
+
+    if let Some(availability) = inputs.availability
+        && let Some(cap) = &availability.kiro_concurrency
+    {
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::KiroConcurrencyLimited)
+                .scope(ConditionScope::Driver(DRIVER_SLUG_KIRO.to_owned()))
+                .since_epoch_s(cap.last_signal_epoch_s)
+                .last_seen_epoch_s(cap.last_signal_epoch_s.max(now_epoch_s))
+                .evidence(format!(
+                    "Kiro concurrency limited to {} (occupancy {}). Last signal {}: {}. Next increase {}.",
+                    cap.limit,
+                    cap.occupancy,
+                    boss_engine_utils::iso8601::format_epoch_iso8601(cap.last_signal_epoch_s),
+                    cap.last_signal,
+                    boss_engine_utils::epoch_time::due_phrase(cap.next_increase_epoch_s, now_epoch_s),
+                ))
+                .recommended_handling(
+                    "Dispatch overflows new allocated work onto other eligible drivers until the cap \
+                     steps up. Do not cancel running Kiro workers, do not lower Kiro's traffic share, \
+                     and do not pin work off Kiro by hand.",
+                )
+                .build(),
+        );
     }
 
     // 2. Provider quota snapshot: credential failures (`NotAuthenticated`) and near-limit windows.
@@ -513,7 +542,7 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::DriverCredentialFailure | ConditionKind::DriverCliAdmissionRefused => 1,
         ConditionKind::DriverSpawnFailureStreak => 2,
         ConditionKind::HostDiskHeadroom => 3,
-        ConditionKind::DriverQuotaExhausted => 4,
+        ConditionKind::DriverQuotaExhausted | ConditionKind::KiroConcurrencyLimited => 4,
         ConditionKind::DriverQuotaNearLimit => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
