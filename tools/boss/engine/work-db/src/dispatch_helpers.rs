@@ -705,8 +705,10 @@ pub(crate) fn compute_task_runtime_with_walk(
             };
             let dispatch_wait_since = if wait.reason.is_some()
                 && wait.reason == execution.dispatch_wait_reason
-                && matches!(execution.status, ExecutionStatus::Ready | ExecutionStatus::Claimed)
-            {
+                && matches!(
+                    execution.status,
+                    ExecutionStatus::Ready | ExecutionStatus::Claimed | ExecutionStatus::WaitingDependency
+                ) {
                 execution.dispatch_wait_since.clone()
             } else {
                 None

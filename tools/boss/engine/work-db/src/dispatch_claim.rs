@@ -78,6 +78,47 @@ pub(crate) fn claim_execution_in_tx(
     })
 }
 
+/// Atomically move a `ready` or `claimed` execution back to `waiting_dependency`.
+/// When `blocker_id` names the gating prerequisite, persists `waiting_dependency`
+/// and that blocker so diagnose, CLI, and cards report the real wait instead of
+/// leaving a stale startup phase (`dispatching` / `preparing_workspace`). When
+/// `blocker_id` is `None`, clears any stale dispatch-wait columns.
+pub(crate) fn demote_execution_to_waiting_dependency_on(
+    conn: &Connection,
+    execution_id: &str,
+    blocker_id: Option<&str>,
+) -> Result<bool> {
+    let affected = if let Some(blocker_id) = blocker_id {
+        let now = now_string();
+        let reason = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WAITING_DEPENDENCY;
+        conn.execute(
+            "UPDATE work_executions
+             SET status = 'waiting_dependency',
+                 dispatch_wait_since = CASE
+                     WHEN dispatch_wait_reason IS ?2 AND dispatch_wait_blocker_id IS ?4 THEN dispatch_wait_since
+                     ELSE ?3
+                 END,
+                 dispatch_wait_reason = ?2,
+                 dispatch_wait_blocker_id = ?4
+             WHERE id = ?1
+               AND status IN ('ready', 'claimed')",
+            params![execution_id, reason, now, blocker_id],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE work_executions
+             SET status = 'waiting_dependency',
+                 dispatch_wait_reason = NULL,
+                 dispatch_wait_since = NULL,
+                 dispatch_wait_blocker_id = NULL
+             WHERE id = ?1
+               AND status IN ('ready', 'claimed')",
+            params![execution_id],
+        )?
+    };
+    Ok(affected > 0)
+}
+
 /// Final admission runs in the same write transaction as claim/start. A
 /// checkout-free diagnostic run must still be able to inspect blocked work.
 pub(crate) fn demote_gated_execution(
@@ -88,15 +129,17 @@ pub(crate) fn demote_gated_execution(
     let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
     if !matches!(execution.status, ExecutionStatus::Ready | ExecutionStatus::Claimed)
         || !execution.kind.holds_cube_lease()
-        || deps::gating_prereqs_for(conn, &execution.work_item_id)?.is_empty()
     {
         return Ok(false);
     }
+    let prereqs = deps::gating_prereqs_for(conn, &execution.work_item_id)?;
+    if prereqs.is_empty() {
+        return Ok(false);
+    }
     // Unlike background reconciliation, this is the owner of the claim.
-    conn.execute(
-        "UPDATE work_executions SET status = 'waiting_dependency' WHERE id = ?1 AND status IN ('ready', 'claimed')",
-        [execution_id],
-    )?;
+    if !demote_execution_to_waiting_dependency_on(conn, execution_id, prereqs.first().map(String::as_str))? {
+        return Ok(false);
+    }
     let demoted = query_execution(conn, execution_id).require("execution", execution_id)?;
     stage_execution_status_changed(pending, &demoted);
     Ok(true)

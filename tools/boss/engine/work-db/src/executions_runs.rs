@@ -2641,6 +2641,9 @@ pub(super) fn cancel_execution_in_tx_with_provenance(
         "UPDATE work_executions
              SET status = 'cancelled',
                  finished_at = ?2,
+                 dispatch_wait_reason = NULL,
+                 dispatch_wait_since = NULL,
+                 dispatch_wait_blocker_id = NULL,
                 last_error = CASE WHEN ?3 THEN ?4 ELSE last_error END,
                 cancel_source = ?5,
                 cancel_actor = ?6,

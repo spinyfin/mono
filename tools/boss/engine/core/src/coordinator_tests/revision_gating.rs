@@ -1657,14 +1657,42 @@ async fn gating_prereqs_guard_emits_terminal_host_selected_error() {
         "gating_prereqs_blocked must not produce stage_stalled; got {stages:?}",
     );
 
-    // Post-condition: downgraded to waiting_dependency (not abandoned) so it can
-    // be re-promoted when the prerequisite clears.
+    // Post-condition: downgraded to waiting_dependency (not abandoned) with
+    // `dispatch_wait_reason = waiting_dependency` and `blocker_id = prereq.id`
+    // (never stale `dispatching`), so diagnose, CLI, and cards name the prereq.
     let after = db.get_execution(&gated_exec.id).unwrap();
     assert_eq!(
         after.status,
         ExecutionStatus::WaitingDependency,
         "gated execution must be downgraded to waiting_dependency; got {:?}",
         after.status,
+    );
+    assert_eq!(
+        after.dispatch_wait_reason.as_deref(),
+        Some("waiting_dependency"),
+        "gating_prereqs_blocked must persist waiting_dependency reason, not dispatching; got {:?}",
+        after.dispatch_wait_reason,
+    );
+    assert_eq!(
+        after.dispatch_wait_blocker_id.as_deref(),
+        Some(prereq.id.as_str()),
+        "gating_prereqs_blocked must record the prerequisite as blocker_id; got {:?}",
+        after.dispatch_wait_blocker_id,
+    );
+    assert!(after.dispatch_wait_since.is_some());
+    let runtime = db.get_task_runtime(&dep.id).unwrap();
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("waiting_dependency"));
+    assert_eq!(
+        runtime.dispatch_wait_blocker.as_ref().map(|b| b.work_item_id.as_str()),
+        Some(prereq.id.as_str())
+    );
+    assert!(
+        runtime
+            .dispatch_wait_label
+            .as_deref()
+            .is_some_and(|label| label.contains("Prereq (still active)")),
+        "runtime label must name the prerequisite; got {:?}",
+        runtime.dispatch_wait_label,
     );
 
     // No cube workspace was touched.
@@ -2095,4 +2123,328 @@ async fn two_revision_writers_never_run_concurrently_on_one_pr_then_second_dispa
         .release_worker_and_kick(&claimed_worker_id, &r1_exec.id, None)
         .await;
     wait_for_execution_status(db.as_ref(), &r2_exec.id, ExecutionStatus::Running).await;
+}
+
+/// End-to-end regression for review-batch members rejected at host selection
+/// for `gating_prereqs_blocked`:
+/// 1. Both pre-merge review-batch members (claude_reviewer, codex_reviewer) on
+///    an `in_review` PR with `autostart = false` record
+///    `dispatch_wait_reason = waiting_dependency` and `blocker_id = prereq.id`
+///    (never `dispatching` with no blocker), and `TaskRuntime` names the prereq.
+/// 2. When the prerequisite transitions to `done`, both members are immediately
+///    re-queued to `ready` and dispatch on the very next drain pass without
+///    waiting for any periodic sweep.
+#[tokio::test]
+async fn gating_prereqs_host_selection_rejection_records_wait_and_dispatches_review_batch_when_prereq_done() {
+    use boss_protocol::{ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile};
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    for driver in ["claude", "codex"] {
+        crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
+    }
+    let product = create_test_product(&db);
+    let prereq = create_test_chore(&db, product.id.clone(), "Prerequisite feature PR");
+    let dep = create_test_chore_manual(&db, product.id.clone(), "Dependent reviewed PR");
+    let pr_url = "https://github.com/spinyfin/mono/pull/4329";
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', autostart = 0, pr_url = ?2, pr_head_sha = 'cee113c' WHERE id = ?1",
+            rusqlite::params![dep.id, pr_url],
+        )
+        .unwrap();
+    }
+
+    // Create pre-merge review batch with both reviewers (ready before the prereq edge hits).
+    let classification = ReviewClassification::builder()
+        .changed_files(vec![
+            "tools/boss/engine/dispatch/src/coordinator/execution.rs".to_owned(),
+        ])
+        .complexity_flags(vec![])
+        .has_production_code(true)
+        .metadata_missing(vec![])
+        .production_languages(vec![ReviewLanguageBucket::Rust])
+        .profile(ReviewProfile::Standard)
+        .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+        .additions(12)
+        .deletions(3)
+        .build();
+    let crate::work::ReviewBatchDispatch::Created { executions, .. } = db
+        .create_pre_merge_review_batch(
+            crate::work::ReviewBatchCreateInput::builder()
+                .cycle_root_id(dep.id.clone())
+                .pr_url(pr_url)
+                .pr_number(4329)
+                .phase(ReviewBatchPhase::PreMerge)
+                .base_sha("base000")
+                .target_sha("cee113c")
+                .classification(classification)
+                .build(),
+            "https://github.com/spinyfin/mono.git",
+        )
+        .unwrap()
+    else {
+        panic!("expected pre-merge review batch to be created");
+    };
+    assert_eq!(executions.len(), 2);
+
+    // Claim both executions before the blocks edge arrives so schedule_execution
+    // reaches the post-`dispatching` host-selection gating check.
+    for exec in &executions {
+        assert_eq!(
+            db.claim_execution_for_dispatch(&exec.id).unwrap(),
+            crate::work::DispatchClaimOutcome::Won
+        );
+    }
+    db.add_dependency(AddDependencyInput {
+        dependent: dep.id.clone(),
+        prerequisite: prereq.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    let cube = Arc::new(FakeCubeClient::default());
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let review_pool = WorkerPool::new_review(2);
+    let mut coordinator = ExecutionCoordinator::new(db.clone(), WorkerPool::new(2), cube.clone(), runner.clone())
+        .with_dispatch_events(recording.clone())
+        .with_pre_start_retry_delays(Vec::new());
+    coordinator.set_review_pool(review_pool.clone());
+    let coordinator = Arc::new(coordinator);
+
+    // Reject both review-batch members at host selection.
+    for exec in &executions {
+        let worker_id = review_pool
+            .claim_worker(&exec.id, None)
+            .await
+            .expect("review slot available");
+        let _err = coordinator
+            .schedule_execution_for_test(exec, &worker_id, DispatchAdmission::Queued)
+            .await
+            .expect_err("gated review execution must be refused");
+        review_pool.release_worker(&worker_id, None).await;
+
+        let events = recording.events_for(&exec.id).await;
+        let host_selected = events
+            .iter()
+            .find(|e| e.stage == "host_selected" && e.outcome == "error")
+            .unwrap_or_else(|| panic!("expected host_selected:error for {}; got {events:#?}", exec.id));
+        assert_eq!(
+            host_selected.details.get("reason").and_then(|v| v.as_str()),
+            Some("gating_prereqs_blocked"),
+            "got {:?}",
+            host_selected.details
+        );
+
+        let after = db.get_execution(&exec.id).unwrap();
+        assert_eq!(after.status, ExecutionStatus::WaitingDependency);
+        assert_eq!(after.dispatch_wait_reason.as_deref(), Some("waiting_dependency"));
+        assert_eq!(after.dispatch_wait_blocker_id.as_deref(), Some(prereq.id.as_str()));
+        assert!(after.dispatch_wait_since.is_some());
+    }
+
+    // Card / diagnose projection names the prerequisite rather than unclassified or dispatching.
+    let runtime = db.get_task_runtime(&dep.id).unwrap();
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("waiting_dependency"));
+    assert_eq!(
+        runtime.dispatch_wait_blocker.as_ref().map(|b| b.work_item_id.as_str()),
+        Some(prereq.id.as_str())
+    );
+    assert!(
+        runtime
+            .dispatch_wait_label
+            .as_deref()
+            .is_some_and(|label| label.contains("Prerequisite feature PR")),
+        "expected label naming prereq, got {:?}",
+        runtime.dispatch_wait_label
+    );
+
+    // Prerequisite merges / becomes done: both review executions re-queue immediately
+    // and dispatch on the very next drain pass (no periodic sweep).
+    db.update_work_item(
+        &prereq.id,
+        crate::work::WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..crate::work::WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    for exec in &executions {
+        let ready = db.get_execution(&exec.id).unwrap();
+        assert_eq!(ready.status, ExecutionStatus::Ready);
+        assert_eq!(ready.dispatch_wait_reason, None);
+        assert_eq!(ready.dispatch_wait_blocker_id, None);
+    }
+
+    coordinator.drain_ready_queue_for_test().await;
+    for exec in &executions {
+        wait_for_execution_status(db.as_ref(), &exec.id, ExecutionStatus::Running).await;
+    }
+}
+
+/// Other host-selection error paths after stamping `dispatching` must never
+/// leave `dispatch_wait_reason = "dispatching"` behind:
+/// - `chain_serialized_backstop` records the real chain-serialization reason + blocker;
+/// - `redundant_spawn` clears wait columns on the abandoned row;
+/// - `work_item_unresolved` permanent fail clears wait columns on the failed row.
+#[tokio::test]
+async fn other_host_selection_error_paths_do_not_leave_dispatching_reason() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let product = create_test_product(&db);
+    let pr_url = "https://github.com/spinyfin/mono/pull/4331";
+
+    // 1. chain_serialized_backstop: live sibling on the same PR chain.
+    let root = create_test_chore(&db, product.id.clone(), "Chain root PR");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![root.id, pr_url],
+        )
+        .unwrap();
+    }
+    let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+    let rev1 = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description("Rev 1")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    let rev2 = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description("Rev 2")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    // Clear the automatic rev2 -> rev1 blocks edge so rev2 reaches the
+    // chain_serialized_backstop guard rather than the gating-prereqs guard.
+    db.remove_dependency(crate::work::RemoveDependencyInput {
+        dependent: rev2.id.clone(),
+        prerequisite: rev1.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    let rev1_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(rev1.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .repo_remote_url("https://github.com/spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let _ = rev1_exec;
+    let rev2_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(rev2.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url("https://github.com/spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+
+    // 2. redundant_spawn: live execution on the exact same work item.
+    let dup_chore = create_test_chore(&db, product.id.clone(), "Dup chore");
+    let _live = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(dup_chore.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Running)
+                .repo_remote_url("https://github.com/spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let redundant_exec = create_ready_chore_execution(&db, dup_chore.id.clone());
+
+    // 3. work_item_unresolved: execution whose task row was deleted before host selection.
+    let gone_chore = create_test_chore(&db, product.id.clone(), "Gone chore");
+    let unresolved_exec = create_ready_chore_execution(&db, gone_chore.id.clone());
+    db.connect()
+        .unwrap()
+        .execute("DELETE FROM tasks WHERE id = ?1", [&gone_chore.id])
+        .unwrap();
+
+    let cube = Arc::new(FakeCubeClient::default());
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let coordinator = Arc::new(
+        ExecutionCoordinator::new(db.clone(), WorkerPool::new(3), cube, runner).with_pre_start_retry_delays(Vec::new()),
+    );
+
+    // Exercise chain_serialized_backstop.
+    let w1 = coordinator
+        .worker_pool()
+        .claim_worker(&rev2_exec.id, None)
+        .await
+        .unwrap();
+    assert!(
+        coordinator
+            .schedule_execution_for_test(&rev2_exec, &w1, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let rev2_after = db.get_execution(&rev2_exec.id).unwrap();
+    assert_eq!(rev2_after.status, ExecutionStatus::Ready);
+    assert_ne!(rev2_after.dispatch_wait_reason.as_deref(), Some("dispatching"));
+    assert!(
+        rev2_after.dispatch_wait_reason.is_some(),
+        "chain_serialized_backstop must persist a real wait reason"
+    );
+    assert_eq!(
+        rev2_after.dispatch_wait_blocker_id.as_deref(),
+        Some(rev1.id.as_str()),
+        "chain_serialized_backstop must record the live sibling work item as blocker"
+    );
+
+    // Exercise redundant_spawn.
+    let w2 = coordinator
+        .worker_pool()
+        .claim_worker(&redundant_exec.id, None)
+        .await
+        .unwrap();
+    assert!(
+        coordinator
+            .schedule_execution_for_test(&redundant_exec, &w2, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let redundant_after = db.get_execution(&redundant_exec.id).unwrap();
+    assert_eq!(redundant_after.status, ExecutionStatus::Abandoned);
+    assert_eq!(redundant_after.dispatch_wait_reason, None);
+    assert_eq!(redundant_after.dispatch_wait_blocker_id, None);
+
+    // Exercise work_item_unresolved (permanent fail because retry delays are empty).
+    let w3 = coordinator
+        .worker_pool()
+        .claim_worker(&unresolved_exec.id, None)
+        .await
+        .unwrap();
+    assert!(
+        coordinator
+            .schedule_execution_for_test(&unresolved_exec, &w3, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let unresolved_after = db.get_execution(&unresolved_exec.id).unwrap();
+    assert_eq!(unresolved_after.status, ExecutionStatus::Failed);
+    assert_eq!(unresolved_after.dispatch_wait_reason, None);
+    assert_eq!(unresolved_after.dispatch_wait_blocker_id, None);
 }

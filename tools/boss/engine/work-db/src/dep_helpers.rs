@@ -1088,6 +1088,14 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
             } else {
                 reconcile_work_item_execution(conn, &mut reconcile_result, dependent_id, kind, ExecutionStatus::Ready)?;
             }
+            if reconcile_result
+                .created
+                .iter()
+                .chain(reconcile_result.updated.iter())
+                .any(|e| e.status == ExecutionStatus::Ready)
+            {
+                pending.push(Event::DispatchReady);
+            }
         } else {
             tracing::info!(
                 dependent_id,
@@ -1141,28 +1149,252 @@ pub fn cascade_dependents_after_prereq_status_change(
         return Ok(());
     }
     let dependents = deps::dependents_of(conn, prereq_id, Some("blocks"))?;
+    let parked_items = waiting_work_items_blocked_on(conn, prereq_id)?;
     for cleared_dependent_id in deps::clear_satisfied_same_chain_revision_edges_for_prereq(conn, prereq_id)? {
         stage_task_board_change(pending, conn, &cleared_dependent_id)?;
     }
     if deps::status_satisfies(new_prereq_status) {
         deps::drop_stale_blocks_edges(conn, prereq_id)?;
     }
+    let mut visited = std::collections::HashSet::new();
     for edge in dependents {
-        repair_stale_dependency_graph(pending, conn, &edge.dependent_id, now_epoch)?;
+        if visited.insert(edge.dependent_id.clone()) {
+            repair_stale_dependency_graph(pending, conn, &edge.dependent_id, now_epoch)?;
+        }
+    }
+    for work_item_id in parked_items {
+        if visited.insert(work_item_id.clone()) {
+            repair_stale_dependency_graph(pending, conn, &work_item_id, now_epoch)?;
+        }
     }
     Ok(())
 }
 
+/// Distinct work items that currently have a `waiting_dependency` execution
+/// parked with `dispatch_wait_blocker_id = prereq_id`. Capturing these
+/// alongside `work_item_dependencies` dependents ensures an execution rejected
+/// at host selection for `prereq_id` is always revisited when `prereq_id`
+/// settles, even if the edge was already cleared.
+fn waiting_work_items_blocked_on(conn: &Connection, prereq_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT work_item_id FROM work_executions
+         WHERE status = 'waiting_dependency'
+           AND kind <> 'progression'
+           AND dispatch_wait_blocker_id = ?1
+         ORDER BY work_item_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([prereq_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Re-queue every eligible `waiting_dependency` execution on `work_item_id`
+/// once all of its gating prerequisites are satisfied, and emit
+/// `Event::DispatchReady` so the next drain pass picks them up immediately.
+///
+/// Covers every execution kind — including pre-merge / post-merge review-batch
+/// members (`pr_review`, `pr_review_guide`) on `in_review` or `done` tasks
+/// whose single-shot `autostart` flag was already consumed by implementation —
+/// and parked writers on `active` / `in_review` / `todo` tasks.
+///
+/// When another prerequisite still gates `work_item_id`, refreshes any stale
+/// `dispatch_wait_blocker_id` that pointed at a now-satisfied prerequisite so
+/// diagnose, CLI, and cards keep naming a live blocker.
+pub(crate) fn wake_waiting_executions_for_unblocked_item(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    work_item_id: &str,
+) -> Result<usize> {
+    let waiting: Vec<WorkExecution> = {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {} FROM work_executions we
+             WHERE we.work_item_id = ?1
+               AND we.status = 'waiting_dependency'
+               AND we.kind <> 'progression'
+             ORDER BY we.created_at ASC, we.id ASC",
+            crate::executions_runs::EXECUTION_COLUMNS
+        ))?;
+        let rows = stmt.query_map([work_item_id], map_execution)?;
+        collect_rows(rows)?
+    };
+    if waiting.is_empty() {
+        return Ok(0);
+    }
+
+    let gating = deps::gating_prereqs_for(conn, work_item_id)?;
+    if !gating.is_empty() {
+        let next_blocker = gating[0].as_str();
+        let now = now_string();
+        let reason = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WAITING_DEPENDENCY;
+        for exec in &waiting {
+            let needs_refresh = exec.dispatch_wait_reason.as_deref() == Some(reason)
+                && exec
+                    .dispatch_wait_blocker_id
+                    .as_deref()
+                    .is_none_or(|id| !gating.iter().any(|g| g == id));
+            if needs_refresh {
+                conn.execute(
+                    "UPDATE work_executions
+                     SET dispatch_wait_blocker_id = ?2,
+                         dispatch_wait_since = ?3
+                     WHERE id = ?1 AND status = 'waiting_dependency'",
+                    params![exec.id, next_blocker, now],
+                )?;
+            }
+        }
+        return Ok(0);
+    }
+
+    let Some(task) = query_task(conn, work_item_id)? else {
+        return Ok(0);
+    };
+    if task.status == TaskStatus::Archived
+        || parking::is_parked(conn, work_item_id)?
+        || !parking::upkeep_eligible(conn, work_item_id)?
+    {
+        return Ok(0);
+    }
+
+    let non_auto_work = work_item_is_human_driven(conn, work_item_id)? || work_item_is_deferred(conn, work_item_id)?;
+    let mut has_live_or_ready_writer: Option<bool> = None;
+    let mut project_order_blocked: Option<bool> = None;
+    let mut promoted = 0usize;
+    let mut promoted_ready = false;
+
+    for exec in &waiting {
+        if matches!(exec.kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
+            let batch_status: Option<String> = conn
+                .query_row(
+                    "SELECT b.status FROM pr_review_batch_members m
+                     JOIN pr_review_batches b ON b.id = m.batch_id
+                     WHERE m.execution_id = ?1",
+                    [&exec.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if matches!(batch_status.as_deref(), Some("completed" | "failed")) {
+                continue;
+            }
+            if let Some(ready) = update_execution_status(conn, &exec.id, ExecutionStatus::Ready)? {
+                stage_execution_status_changed(pending, &ready);
+                promoted += 1;
+                promoted_ready = true;
+            }
+            continue;
+        }
+
+        if non_auto_work {
+            continue;
+        }
+        let parked_by_dispatch_gate = exec.dispatch_wait_blocker_id.is_some();
+        match task.status {
+            TaskStatus::Done | TaskStatus::Archived | TaskStatus::Blocked => continue,
+            TaskStatus::Todo => {
+                if !task.autostart && !parked_by_dispatch_gate {
+                    continue;
+                }
+                let blocked_by_order = match project_order_blocked {
+                    Some(v) => v,
+                    None => {
+                        let v = super::queued_wait::project_order_head(conn, &task)?.is_some();
+                        project_order_blocked = Some(v);
+                        v
+                    }
+                };
+                if blocked_by_order {
+                    continue;
+                }
+            }
+            TaskStatus::Active => {}
+            TaskStatus::InReview => {
+                if exec.kind != ExecutionKind::RevisionImplementation && !parked_by_dispatch_gate {
+                    continue;
+                }
+            }
+        }
+
+        let writer_occupied = match has_live_or_ready_writer {
+            Some(v) => v,
+            None => {
+                let v: bool = conn.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM work_executions
+                         WHERE work_item_id = ?1
+                           AND kind NOT IN ('progression', 'pr_review', 'pr_review_guide')
+                           AND status IN ('ready', 'claimed', 'running', 'waiting_human')
+                     )",
+                    [work_item_id],
+                    |row| row.get(0),
+                )?;
+                has_live_or_ready_writer = Some(v);
+                v
+            }
+        };
+        if writer_occupied {
+            continue;
+        }
+
+        let target_status = if task.status == TaskStatus::Todo && !parked_by_dispatch_gate {
+            if crate::dispatch_admission::automatic_ready_admission_available(conn, work_item_id, &exec.kind, None)? {
+                ExecutionStatus::Ready
+            } else {
+                ExecutionStatus::Queued
+            }
+        } else {
+            ExecutionStatus::Ready
+        };
+
+        if let Some(updated) = update_execution_status(conn, &exec.id, target_status)? {
+            let updated = if updated.status == ExecutionStatus::Queued {
+                crate::dispatch_admission::apply_admission_wait(conn, updated)?
+            } else {
+                crate::dispatch_admission::note_main_pool_occupancy_delta(1);
+                promoted_ready = true;
+                updated
+            };
+            stage_execution_status_changed(pending, &updated);
+            promoted += 1;
+            has_live_or_ready_writer = Some(true);
+        }
+    }
+
+    if promoted > 0 {
+        stage_task_board_change(pending, conn, work_item_id)?;
+        if promoted_ready {
+            pending.push(Event::DispatchReady);
+        }
+        tracing::info!(
+            work_item_id,
+            promoted,
+            "engine: re-queued waiting_dependency execution(s) after gating prerequisite satisfied",
+        );
+    }
+    Ok(promoted)
+}
+
 /// Drop finished waits and same-chain owner↔revision cycles on `work_item_id`,
-/// cancel a leftover waiting execution the item will not auto-start, and
-/// unblock when gating is now empty. Also repairs the other end of each
-/// dropped edge.
+/// unblock when gating is now empty, re-queue any eligible parked executions,
+/// and cancel a leftover waiting execution the item will not auto-start. Also
+/// repairs the other end of each dropped edge.
 pub(crate) fn repair_stale_dependency_graph(
     pending: &mut PendingEvents,
     conn: &Connection,
     work_item_id: &str,
     now_epoch: &str,
 ) -> Result<DependencyUnblockOutcome> {
+    Ok(repair_stale_dependency_graph_with_wakes(pending, conn, work_item_id, now_epoch)?.0)
+}
+
+/// Like [`repair_stale_dependency_graph`], also returning the number of
+/// `waiting_dependency` executions re-queued on `work_item_id` (and any
+/// repaired peers).
+pub(crate) fn repair_stale_dependency_graph_with_wakes(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    work_item_id: &str,
+    now_epoch: &str,
+) -> Result<(DependencyUnblockOutcome, usize)> {
     let mut peers = Vec::new();
     for edge in deps::list_edges_touching(conn, work_item_id)? {
         if edge.relation != deps::RELATION_BLOCKS {
@@ -1182,12 +1414,14 @@ pub(crate) fn repair_stale_dependency_graph(
     }
     let _dropped = deps::drop_stale_blocks_edges(conn, work_item_id)?;
     let outcome = maybe_engine_unblock_dependent(pending, conn, work_item_id, now_epoch)?;
+    let mut woke = wake_waiting_executions_for_unblocked_item(pending, conn, work_item_id)?;
     cancel_ineligible_waiting_occupancy(pending, conn, work_item_id)?;
     for peer in peers {
         maybe_engine_unblock_dependent(pending, conn, &peer, now_epoch)?;
+        woke += wake_waiting_executions_for_unblocked_item(pending, conn, &peer)?;
         cancel_ineligible_waiting_occupancy(pending, conn, &peer)?;
     }
-    Ok(outcome)
+    Ok((outcome, woke))
 }
 
 fn waiting_occupancy_should_promote(conn: &Connection, work_item_id: &str) -> Result<bool> {

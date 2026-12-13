@@ -806,7 +806,12 @@ impl ExecutionCoordinator {
         }
     }
 
-    fn chain_serialized_wait_reason(&self, sibling: &WorkExecution, review_held: bool, queue_len: usize) -> String {
+    pub(super) fn chain_serialized_wait_reason(
+        &self,
+        sibling: &WorkExecution,
+        review_held: bool,
+        queue_len: usize,
+    ) -> String {
         // A narrow label read, not the full `get_work_item` projection: this
         // runs for every chain-serialized execution on every drain pass and
         // needs three columns (see `work/sweep_reads.rs`). A chain sibling

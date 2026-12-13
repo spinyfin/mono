@@ -2251,6 +2251,7 @@ impl WorkDb {
         let now = now_string();
         let mut pending = PendingEvents::new();
         maybe_engine_unblock_dependent(&mut pending, &tx, dependent_id, &now)?;
+        crate::dep_helpers::wake_waiting_executions_for_unblocked_item(&mut pending, &tx, dependent_id)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(removed)
     }
@@ -2366,6 +2367,7 @@ impl WorkDb {
             if maybe_engine_unblock_dependent(&mut pending, &tx, &dependent_id, &now)?.is_unblocked() {
                 dependents_unblocked += 1;
             }
+            crate::dep_helpers::wake_waiting_executions_for_unblocked_item(&mut pending, &tx, &dependent_id)?;
         }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok((edges_cleared, dependents_unblocked))
@@ -2414,10 +2416,14 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let now = now_string();
-        for work_item_id in &waiting {
-            crate::dep_helpers::repair_stale_dependency_graph(&mut pending, &tx, work_item_id, &now)?;
-        }
         let mut promoted = Vec::new();
+        for work_item_id in &waiting {
+            let (_, woke) =
+                crate::dep_helpers::repair_stale_dependency_graph_with_wakes(&mut pending, &tx, work_item_id, &now)?;
+            if woke > 0 && !promoted.contains(work_item_id) {
+                promoted.push(work_item_id.clone());
+            }
+        }
         for work_item_id in candidates {
             if !deps::gating_prereqs_for(&tx, &work_item_id)?.is_empty() {
                 continue;
