@@ -917,6 +917,8 @@ pub trait CompletionRequests: Send + Sync {
     /// generated. The default does nothing, so hosts that do not generate
     /// guides need not implement it.
     fn review_guide_ready_from_probe(&self, _root_task_id: &str, _pr_url: &str, _head_sha: &str) {}
+    /// Reconcile missed review admission after persisting an open PR's head.
+    async fn reconcile_observed_head_review(&self, _root: &str, _pr_url: &str, _head: &str) {}
     fn speculative_conflict_prediction_enabled(&self) -> bool;
     fn stacked_pr_auto_structuring_enabled(&self) -> bool;
     fn mechanical_rebase_enabled(&self) -> bool;
@@ -1105,6 +1107,10 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
 
     fn review_guide_ready_from_probe(&self, root_task_id: &str, pr_url: &str, head_sha: &str) {
         T::review_guide_ready_from_probe(self.as_ref(), root_task_id, pr_url, head_sha);
+    }
+
+    async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {
+        T::reconcile_observed_head_review(self.as_ref(), root, pr_url, head).await;
     }
 
     fn speculative_conflict_prediction_enabled(&self) -> bool {

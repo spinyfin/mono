@@ -47,7 +47,7 @@ fn test_classification(profile: ReviewProfile) -> ReviewClassification {
 /// trigger sites, never in the enqueuer.
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
-struct ModeAwareStubEnqueuer {
+pub(super) struct ModeAwareStubEnqueuer {
     head_sha: String,
     #[builder(default = 24)]
     additions: i64,
@@ -60,7 +60,7 @@ struct ModeAwareStubEnqueuer {
 }
 
 impl ModeAwareStubEnqueuer {
-    fn new(head_sha: &str) -> Arc<Self> {
+    pub(super) fn new(head_sha: &str) -> Arc<Self> {
         Arc::new(Self {
             head_sha: head_sha.to_owned(),
             additions: 24,

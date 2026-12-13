@@ -732,6 +732,10 @@ impl CompletionRequests for WorkerCompletionHandler {
         WorkerCompletionHandler::review_guide_ready_from_probe(self, root_task_id, pr_url, head_sha);
     }
 
+    async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {
+        WorkerCompletionHandler::reconcile_observed_head_review(self, root, pr_url, head).await;
+    }
+
     fn speculative_conflict_prediction_enabled(&self) -> bool {
         WorkerCompletionHandler::speculative_conflict_prediction_enabled(self)
     }

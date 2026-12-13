@@ -167,6 +167,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.startAIReviewCycleLimitPopover(path: path)
             return
         }
+        if state == "review-head" {
+            BossReviewHeadCapture.start(path: path)
+            return
+        }
         if state == "badge-width" {
             BossBadgeWidthCapture.start(path: path)
             return

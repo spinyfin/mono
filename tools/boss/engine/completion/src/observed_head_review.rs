@@ -1,0 +1,107 @@
+//! Reconcile an open PR whose observed head outlived its last review.
+
+use crate::*;
+
+impl WorkerCompletionHandler {
+    pub(crate) async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {
+        if let Err(error) = self.admit_observed_head_review(root, pr_url, head).await {
+            // Every open-PR probe retries this check, including after restart.
+            // No skip or successful admission is recorded on a failed read.
+            tracing::warn!(
+                root,
+                pr_url,
+                head,
+                ?error,
+                "could not reconcile review of moved PR head"
+            );
+        }
+    }
+
+    async fn admit_observed_head_review(&self, root: &str, pr_url: &str, head: &str) -> anyhow::Result<()> {
+        if self
+            .work_db
+            .moved_head_review_candidate(root, pr_url, head, self.enable_revision_triggered_reviews)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let repo = self.work_db.resolve_repo_for_task(root)?.unwrap_or_default();
+        let (_, reviewed_head) = self.work_db.get_task_review_cycle_state(root)?;
+        let baseline = crate::review_skip::clean_skip_baseline(
+            self.branch_verifier.as_ref(),
+            &repo,
+            pr_url,
+            "pure_rebase",
+            reviewed_head.as_deref(),
+            Some(head),
+        )
+        .await;
+        // Network reads may overlap a new writer or a completion's skip.
+        let Some((review_execution, cycle)) =
+            self.work_db
+                .moved_head_review_candidate(root, pr_url, head, self.enable_revision_triggered_reviews)?
+        else {
+            return Ok(());
+        };
+        if let Some(baseline) = baseline {
+            crate::review_skip::record_skip(
+                &self.work_db,
+                self.feature_flags.is_enabled("review_skip_settlement"),
+                &review_execution,
+                root,
+                Some(head),
+                crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                Some(&baseline),
+            )?;
+            self.work_db.release_review_hold(root, None)?;
+        } else if cycle as usize >= self.max_review_cycles {
+            crate::review_skip::record_skip(
+                &self.work_db,
+                self.feature_flags.is_enabled("review_skip_settlement"),
+                &review_execution,
+                root,
+                Some(head),
+                crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                None,
+            )?;
+            self.work_db.release_review_hold(root, None)?;
+        } else {
+            anyhow::ensure!(!repo.is_empty(), "PR owner has no repository");
+            let decision = crate::pr_transition::delta_rereview_decision(&self.work_db, root);
+            let eligible = || {
+                self.work_db
+                    .moved_head_review_candidate(root, pr_url, head, self.enable_revision_triggered_reviews)
+                    .is_ok_and(|candidate| {
+                        candidate.is_some_and(|(_, cycle)| (cycle as usize) < self.max_review_cycles)
+                    })
+            };
+            let Some(dispatch) = self
+                .review_batch_enqueuer
+                .enqueue_guarded(
+                    &self.work_db,
+                    root,
+                    &repo,
+                    pr_url,
+                    self.review_pool_size,
+                    boss_observation_contracts::ReviewAdmission {
+                        decision,
+                        eligible: Some(&eligible),
+                    },
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            if matches!(dispatch, crate::work::ReviewBatchDispatch::AdmissionDeferred) {
+                file_admission_deferred_attention(&self.work_db, root, pr_url);
+            } else {
+                self.publisher.kick_scheduler();
+            }
+        }
+        let item = self.work_db.get_work_item(root)?;
+        self.publisher
+            .publish_work_item_changed(item.product_id(), root, "moved_head_review_reconciled")
+            .await;
+        Ok(())
+    }
+}

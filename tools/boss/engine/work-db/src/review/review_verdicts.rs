@@ -1,5 +1,8 @@
 use crate::*;
 
+#[path = "head_reconciliation.rs"]
+mod head_reconciliation;
+
 enum SkipRecording<'a> {
     Legacy,
     Settled(Option<&'a str>),
@@ -20,8 +23,8 @@ pub(crate) fn migrate_held_back_finding_ids(conn: &Connection) -> Result<()> {
 /// warranted per the severity gate, and (barring a later
 /// `revision_creation_failed` amendment) one was created.
 pub const REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS: &str = "completed_with_findings";
-/// The reviewer completed with no qualifying findings — a genuinely clean
-/// pass, not an absence of a verdict.
+/// The reviewer completed with no revision warranted. Non-blocking findings
+/// may still be present; consult `findings_count` before describing it as clean.
 pub const REVIEW_GATE_OUTCOME_COMPLETED_CLEAN: &str = "completed_clean";
 /// The auto-nudge breaker tripped before the reviewer ever produced a
 /// parseable `ReviewResult`; the engine gave up re-prompting it. No findings

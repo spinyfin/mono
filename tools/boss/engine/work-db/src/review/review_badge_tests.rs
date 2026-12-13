@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn non_blocking_findings_are_not_clean_even_after_the_head_moves() {
+    for count in [0, 1, 4] {
+        let history = ReviewBadgeHistory::builder()
+            .head("new")
+            .reviewed_sha("old")
+            .verdict(("completed_clean".into(), "0".into(), count))
+            .build();
+        let current = badge_presentation(AI_REVIEW_STATE_REVIEWED_ALL_CLEAR, None, Some(&history), "card");
+        let stale = badge_presentation(AI_REVIEW_STATE_REVIEW_NOT_REQUIRED, None, Some(&history), "card");
+        if count == 0 {
+            assert_eq!(current.label, "AI review: clean");
+            assert!(stale.tooltip.contains(": clean."));
+        } else {
+            assert!(current.label.contains(&format!("{count} non-blocking finding")));
+            assert_eq!(current.finding_count, Some(count as u32));
+            assert!(stale.tooltip.contains(&format!("{count} non-blocking finding")));
+            assert!(!current.label.contains("clean"));
+            assert!(!stale.tooltip.contains(": clean."));
+        }
+    }
+}
+
+#[test]
+fn non_blocking_findings_remain_readable_without_a_revision() {
+    let history = ReviewBadgeHistory::builder()
+        .verdict(("completed_clean".into(), "0".into(), 1))
+        .verdict_payload(
+            serde_json::json!({"batch_id": "batch", "verdict": {
+                "batch_id": "batch", "pr_url": "https://github.com/spinyfin/mono/pull/1",
+                "target_sha": "head", "phase": "pre_merge", "summary": "No revision needed",
+                "revision_warranted": false, "contradictions": [], "rejected": [],
+                "findings": [{"id": "f1", "severity": "low", "category": "readability",
+                    "confidence": "high", "file": "src/lib.rs", "title": "Unclear comment",
+                    "detail": "Clarify the comment when next editing this function", "sources": ["c1"]}]
+            }})
+            .to_string(),
+        )
+        .build();
+    let document = findings_markdown(&history, AI_REVIEW_STATE_REVIEWED_ALL_CLEAR)
+        .unwrap()
+        .unwrap();
+    assert!(document.contains("Unclear comment"));
+}
+
+#[test]
 fn review_family_uses_parent_index_and_preserves_cycle_semantics() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
@@ -78,8 +123,16 @@ fn review_badge_labels_and_icons_cover_every_state() {
             "AI review: 2 findings",
             "exclamationmark.circle.fill",
         ),
-        ("reviewed_all_clear", "AI review: clean", "checkmark.seal.fill"),
-        ("reviewed_clean_pending", "AI review: clean", "checkmark.seal.fill"),
+        (
+            "reviewed_all_clear",
+            "AI review: 2 non-blocking findings",
+            "text.bubble",
+        ),
+        (
+            "reviewed_clean_pending",
+            "AI review: 2 non-blocking findings",
+            "text.bubble",
+        ),
         ("review_not_required", "No AI review scheduled", "minus.circle"),
     ] {
         let badge = badge_presentation(state, None, Some(&history), "card");
