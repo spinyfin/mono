@@ -2334,13 +2334,13 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
             .map_err(|e| e.to_string())
     }
 
-    async fn resume_credit_worker(&self, run_id: &str, text: String, interrupted: bool) -> Result<(), String> {
+    async fn resume_failed_turn_worker(&self, run_id: &str, text: String, skip_interrupt: bool) -> Result<(), String> {
         let control = self
             .boundary_control_for_run(run_id)
             .ok_or("no native boundary control")?;
         if !control.input_ready().map_err(|error| error.to_string())? {
             let mut pane = self.capture_worker(run_id).await?;
-            if !interrupted && boss_engine_driver::kiro::credit_rate_limit::from_pane(&pane).is_none() {
+            if !skip_interrupt && boss_engine_driver::kiro::turn_failure::from_pane(&pane).is_none() {
                 self.interrupt_worker_pane(run_id)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -2349,7 +2349,9 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
                 }
                 pane = self.capture_worker(run_id).await?;
             }
-            control.prepare_credit_retry(&pane).map_err(|error| error.to_string())?;
+            control
+                .prepare_failed_turn_retry(&pane)
+                .map_err(|error| error.to_string())?;
         }
         self.nudge_worker(run_id, text).await
     }

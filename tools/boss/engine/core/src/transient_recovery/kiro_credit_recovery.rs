@@ -1,8 +1,19 @@
-//! Back off live Kiro credit-rate refusals, then continue the same session.
+//! Observe Kiro turn failures and continue the same session after backoff.
+
+mod network;
+
+pub(super) enum RecoveryResult {
+    Unhandled,
+    Handled,
+    RetryableFailure(String),
+}
 
 use super::*;
-use crate::driver::kiro::credit_rate_limit::{from_pane, is_credit_rate_limit};
+use crate::driver::kiro::credit_rate_limit::is_credit_rate_limit;
 use crate::driver::kiro::retry_log::{self, RetryEvidence};
+use crate::driver::kiro::turn_failure::{
+    from_pane, is_network_failure, is_recoverable, pane_is_busy, pane_observation,
+};
 use crate::driver::{ProviderLimitKind, ProviderLimitSignal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,6 +47,11 @@ struct Recovery {
     latest_failure_at: Option<String>,
     #[serde(default)]
     evidence_disappeared: bool,
+    #[serde(default)]
+    #[builder(default)]
+    network_attempts: u32,
+    #[serde(default)]
+    network_turn: Option<String>,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -58,12 +74,12 @@ pub(super) async fn recover(
     now: i64,
     outcome: &mut TransientRecoveryOutcome,
     occupancy: Option<&dyn WorkspaceOccupancy>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<RecoveryResult> {
     let Some(driver) = crate::driver_transcript::driver_for_spawned_execution(cx.work_db, &execution.id) else {
-        return Ok(false);
+        return Ok(RecoveryResult::Unhandled);
     };
     if driver.descriptor().name != "kiro" {
-        return Ok(false);
+        return Ok(RecoveryResult::Unhandled);
     }
     let inspection = match cx.work_db.latest_transcript_path(&execution.id)? {
         Some(path) => inspect_normalized_transcript_tail(cx.work_db, &execution.id, &path).await,
@@ -88,16 +104,25 @@ pub(super) async fn recover(
     };
     // Structured, flagged provider errors take precedence. Pane matching is
     // only a fallback when the native tail supplies no error at all.
+    // Recovered records must not keep forcing pane captures or metadata writes.
+    let network_pending = recovery
+        .as_ref()
+        .is_some_and(|previous| is_network_failure(&previous.evidence) && !previous.recovered);
     let retry = {
         let mut throttle = cx.throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         retry_look(&execution.id, &inspection.lines, recovery.as_ref(), now, &mut throttle)
     };
     let mut pane_absent = false;
+    let mut pane_busy = false;
     let evidence = match retry {
         RetryLook::Hit(hit) => Some((hit.evidence, hit.identity, hit.latest_failure_at)),
-        RetryLook::Skipped if !should_inspect(state.activity) => None,
+        RetryLook::Skipped
+            if !should_inspect(state.activity) && !network_pending && inspection.trailing_error.is_none() =>
+        {
+            None
+        }
         RetryLook::Miss | RetryLook::Skipped => match inspection.trailing_error.as_deref() {
-            Some(error) if is_credit_rate_limit(error) => {
+            Some(error) if is_recoverable(error) => {
                 let idle = should_inspect(state.activity)
                     || cx
                         .nudger
@@ -107,7 +132,7 @@ pub(super) async fn recover(
                         .and_then(|text| from_pane(&text))
                         .is_some();
                 if !idle && recovery.is_none() {
-                    return Ok(false);
+                    return Ok(RecoveryResult::Unhandled);
                 }
                 let identity = inspection
                     .lines
@@ -119,30 +144,72 @@ pub(super) async fn recover(
                 Some((error.to_owned(), identity, String::new()))
             }
             Some(_) => None,
-            None if !should_inspect(state.activity) && !pane_capture_due(cx.throttle, &execution.id, now) => None,
-            None => cx
-                .nudger
-                .capture_worker(&execution.id)
-                .await
-                .ok()
-                .and_then(|text| {
-                    let refusal = from_pane(&text);
-                    pane_absent = refusal.is_none();
-                    refusal
-                })
-                .map(|text| (text.clone(), text, String::new())),
+            None if !network_pending
+                && !should_inspect(state.activity)
+                && !pane_capture_due(cx.throttle, &execution.id, now) =>
+            {
+                None
+            }
+            None => match cx.nudger.capture_worker(&execution.id).await.ok() {
+                Some(text) => {
+                    note_pane_capture(cx.throttle, &execution.id, now);
+                    pane_busy = pane_is_busy(&text);
+                    let observation = pane_observation(&text);
+                    pane_absent = observation.is_none();
+                    observation.map(|(text, pane_identity)| {
+                        let identity = if is_network_failure(&text) {
+                            format!(
+                                "{pane_identity}:{}",
+                                inspection
+                                    .lines
+                                    .iter()
+                                    .rev()
+                                    .find(|line| line["subtype"] == "turn_start")
+                                    .map(Value::to_string)
+                                    .unwrap_or_default()
+                            )
+                        } else {
+                            text.clone()
+                        };
+                        (text, identity, String::new())
+                    })
+                }
+                None => None,
+            },
         },
     };
+    if pane_absent
+        && let Some(previous) = recovery.as_mut()
+        && !previous.evidence_disappeared
+    {
+        previous.evidence_disappeared = true;
+        cx.work_db.set_metadata(&key, &serde_json::to_string(previous)?)?;
+    }
+    if evidence
+        .as_ref()
+        .is_some_and(|(message, _, _)| is_network_failure(message))
+        || (evidence.is_none() && network_pending)
+    {
+        return network::recover(
+            cx,
+            execution,
+            &inspection,
+            network::Observation {
+                evidence: evidence.map(|(message, identity, _)| (message, identity)),
+                pane_busy,
+            },
+            recovery,
+            now,
+            outcome,
+        )
+        .await;
+    }
     let same_identity = |previous: &Recovery, message: &str, identity: &str| {
         identity == previous.identity
             || (inspection.trailing_error.is_none()
                 && !identity.starts_with("kiro-retry-turn:")
                 && message == previous.evidence)
     };
-    if pane_absent && let Some(previous) = recovery.as_mut() {
-        previous.evidence_disappeared = true;
-        cx.work_db.set_metadata(&key, &serde_json::to_string(previous)?)?;
-    }
     if let Some(previous) = recovery.as_mut()
         && !previous.recovered
         && !watermark.is_empty()
@@ -214,14 +281,22 @@ pub(super) async fn recover(
         );
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
     }
-    let Some(mut recovery) = recovery else { return Ok(false) };
+    let Some(mut recovery) = recovery else {
+        return Ok(RecoveryResult::Unhandled);
+    };
     if recovery.recovered {
         // Keep the observation while this execution is live so stale pane
         // history cannot arm it again; settlement/teardown deletes the key.
-        return Ok(inspection.trailing_error.as_deref().is_none_or(is_credit_rate_limit));
+        return Ok(
+            if inspection.trailing_error.as_deref().is_none_or(is_credit_rate_limit) {
+                RecoveryResult::Handled
+            } else {
+                RecoveryResult::Unhandled
+            },
+        );
     }
     if now < recovery.retry_at {
-        return Ok(true);
+        return Ok(RecoveryResult::Handled);
     }
     if recovery.resume_at.is_none()
         && recovery.identity.starts_with("kiro-retry-turn:")
@@ -237,11 +312,11 @@ pub(super) async fn recover(
             execution_id = execution.id,
             "Kiro silent retry loop ended before the deadline; skipping reap"
         );
-        return Ok(true);
+        return Ok(RecoveryResult::Handled);
     }
     if let Some(resumed) = recovery.resume_at {
         if now < resumed + RESUME_GRACE_SECS {
-            return Ok(true);
+            return Ok(RecoveryResult::Handled);
         }
     } else {
         recovery.resume_at = Some(now);
@@ -257,12 +332,12 @@ pub(super) async fn recover(
         } else {
             false
         };
-        match cx.nudger.resume_credit_worker(&execution.id,
+        match cx.nudger.resume_failed_turn_worker(&execution.id,
             "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into(), interrupted).await {
             Ok(()) => {
                 outcome.nudged += 1;
                 tracing::info!(execution_id = execution.id, "Kiro credit-rate backoff elapsed; resume sent in place");
-                return Ok(true);
+                return Ok(RecoveryResult::Handled);
             }
             Err(error) => tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume failed; requeueing provider limit"),
         }
@@ -289,7 +364,7 @@ pub(super) async fn recover(
     if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {
         cx.work_db.delete_metadata(&key)?;
     }
-    Ok(true)
+    Ok(RecoveryResult::Handled)
 }
 
 enum RetryLook {
@@ -334,6 +409,11 @@ fn pane_capture_due(throttle: &std::sync::Mutex<CreditRecoveryThrottle>, id: &st
     throttle.capture_due(id, now)
 }
 
+fn note_pane_capture(throttle: &std::sync::Mutex<CreditRecoveryThrottle>, id: &str, now: i64) {
+    let mut throttle = throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    throttle.note_capture(id, now);
+}
+
 fn classified_limit(driver: &dyn crate::driver::AgentDriver, evidence: &str, now: i64) -> ProviderLimitSignal {
     driver.extract_provider_limit(evidence, now).unwrap_or_else(|| {
         tracing::warn!(
@@ -350,10 +430,7 @@ fn classified_limit(driver: &dyn crate::driver::AgentDriver, evidence: &str, now
 }
 
 impl CreditRecoveryThrottle {
-    fn due(map: &mut BTreeMap<String, i64>, id: &str, now: i64) -> bool {
-        if map.get(id).is_some_and(|previous| now < previous + IO_THROTTLE_SECS) {
-            return false;
-        }
+    fn stamp(map: &mut BTreeMap<String, i64>, id: &str, now: i64) {
         if map.len() >= IO_THROTTLE_CAP
             && !map.contains_key(id)
             && let Some(oldest) = map
@@ -364,6 +441,13 @@ impl CreditRecoveryThrottle {
             map.remove(&oldest);
         }
         map.insert(id.to_owned(), now);
+    }
+
+    fn due(map: &mut BTreeMap<String, i64>, id: &str, now: i64) -> bool {
+        if map.get(id).is_some_and(|previous| now < previous + IO_THROTTLE_SECS) {
+            return false;
+        }
+        Self::stamp(map, id, now);
         true
     }
 
@@ -373,6 +457,10 @@ impl CreditRecoveryThrottle {
 
     fn log_due(&mut self, id: &str, now: i64) -> bool {
         Self::due(&mut self.log, id, now)
+    }
+
+    fn note_capture(&mut self, id: &str, now: i64) {
+        Self::stamp(&mut self.capture, id, now);
     }
 }
 

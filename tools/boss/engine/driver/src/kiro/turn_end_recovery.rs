@@ -47,10 +47,10 @@ impl BoundaryControl for KiroControl {
         KiroBinding(self.0.clone()).verify_boundary()
     }
 
-    fn prepare_credit_retry(&self, pane: &str) -> anyhow::Result<()> {
+    fn prepare_failed_turn_retry(&self, pane: &str) -> anyhow::Result<()> {
         ensure!(
-            super::credit_rate_limit::from_pane(pane).is_some(),
-            "Kiro credit retry requires refusal and idle prompt"
+            super::turn_failure::from_pane(pane).is_some(),
+            "Kiro failed-turn retry requires refusal and idle prompt"
         );
         let control = home::control_dir_for_run(&self.0)?;
         pending_input::inspect(&control, |state| {
@@ -62,7 +62,7 @@ impl BoundaryControl for KiroControl {
             let active = native_records::read(&self.0, |records, complete| {
                 ensure!(
                     complete && !records.pending_user && records.ledger.turns.len() as u64 == state.admitted,
-                    "Kiro credit retry has pending admission or incomplete native records"
+                    "Kiro failed-turn retry has pending admission or incomplete native records"
                 );
                 Ok(records.ledger.active.clone())
             })?;

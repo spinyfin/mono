@@ -65,6 +65,7 @@ pub mod retry_log;
 mod transcript;
 mod turn_boundary;
 mod turn_end_recovery;
+pub mod turn_failure;
 
 #[cfg(test)]
 mod approval_watch_tests;

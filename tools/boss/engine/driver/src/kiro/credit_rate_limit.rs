@@ -7,41 +7,8 @@ pub fn is_credit_rate_limit(text: &str) -> bool {
     text.contains(MESSAGE) || text.to_ascii_lowercase().contains("credit_consumption_rate_exceeded")
 }
 
-/// CLI qualification has no captured native record for this interactive
-/// refusal. Accept only its terminal-shaped error, credit footer, and empty
-/// prompt, never generic errors or ordinary idle. Collapse terminal wrapping.
 pub fn from_pane(text: &str) -> Option<String> {
-    let text = super::composer_text::composer_stable(text);
-    let lines: Vec<_> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    let prompt = lines.iter().rposition(|line| {
-        [">", "›", "❯"].iter().any(|prefix| {
-            line.strip_prefix(prefix)
-                .is_some_and(|rest| rest.trim() == "ask a question or describe a task")
-        })
-    })?;
-    // Busy chrome after a prompt means the capture is no longer idle.
-    if lines[prompt + 1..]
-        .iter()
-        .any(|line| line.contains("Kiro is working") || line.contains("esc to cancel"))
-    {
-        return None;
-    }
-    let error = lines[..prompt]
-        .iter()
-        .rposition(|line| line.starts_with("• You're using credits"))?;
-    let tail = lines[error..prompt].join(" ");
-    let (error, footer) = tail.split_once("▸ Credits:")?;
-    let (credits, elapsed) = footer.split_once("Time:")?;
-    if !credits.contains("session") || !elapsed.chars().all(|c| c.is_ascii_digit() || " hms:.".contains(c)) {
-        return None;
-    }
-    let error = error.strip_prefix("• ")?.trim();
-    let suffix = error.strip_prefix(MESSAGE)?.trim();
-    if !suffix.is_empty() && !(suffix.starts_with("(Request ID: ") && suffix.ends_with(')') && !suffix.contains(" > "))
-    {
-        return None;
-    }
-    Some(error.to_owned())
+    super::turn_failure::from_pane(text).filter(|text| is_credit_rate_limit(text))
 }
 
 #[cfg(test)]

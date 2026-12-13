@@ -515,3 +515,6 @@ async fn a_pane_refusal_after_later_progress_starts_a_new_backoff() {
 
 #[path = "kiro_credit_regression_tests.rs"]
 mod regressions;
+
+#[path = "kiro_network_recovery_tests.rs"]
+mod network_tests;

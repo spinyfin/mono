@@ -176,8 +176,10 @@ const ERROR_CLIP_BYTES: usize = 240;
 pub trait WorkerNudger: Send + Sync {
     async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String>;
 
-    /// Resume a corroborated credit refusal through the driver's admission control.
-    async fn resume_credit_worker(&self, run_id: &str, text: String, _interrupted: bool) -> Result<(), String> {
+    /// Resume a corroborated turn failure through the driver's admission control.
+    /// Skip interruption when cancellation was already sent or the failure must
+    /// only be retried at its observed idle prompt.
+    async fn resume_failed_turn_worker(&self, run_id: &str, text: String, _skip_interrupt: bool) -> Result<(), String> {
         self.nudge_worker(run_id, text).await
     }
 
@@ -520,27 +522,42 @@ async fn process_state(
         }
     }
 
-    // Kiro's interactive rate refusal may not emit a native Stop. Inspect
+    // Kiro's interactive turn failures may not emit a native Stop. Inspect
     // its specific idle-prompt evidence even if the last hook says Working.
-    match kiro_credit_recovery::recover(cx, &execution, &state, now_epoch_secs, outcome, occupancy).await {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(execution_id, %error, "Kiro credit-rate recovery failed; retrying next sweep");
-            return;
-        }
-    }
-    if !should_inspect(state.activity) {
+    let network_failure =
+        match kiro_credit_recovery::recover(cx, &execution, &state, now_epoch_secs, outcome, occupancy).await {
+            Ok(kiro_credit_recovery::RecoveryResult::Handled) => return,
+            Ok(kiro_credit_recovery::RecoveryResult::Unhandled) => None,
+            Ok(kiro_credit_recovery::RecoveryResult::RetryableFailure(error)) => {
+                // In-place retries are exhausted. Use the normal bounded transient
+                // requeue policy, without another nudge or a provider quota hold.
+                nudged_executions.insert(execution_id.clone());
+                Some(error)
+            }
+            Err(error) => {
+                tracing::warn!(execution_id, %error, "Kiro turn recovery failed; retrying next sweep");
+                return;
+            }
+        };
+    if network_failure.is_none() && !should_inspect(state.activity) {
         return;
     }
 
     // Ground truth: the transcript. No path → no signal → leave it
     // for the other reconcilers.
-    let Some(transcript_path) = work_db.latest_transcript_path(&execution_id).ok().flatten() else {
-        outcome.no_error_skipped += 1;
-        return;
+    let inspection = if let Some(error) = network_failure {
+        NormalizedTranscriptInspection {
+            lines: vec![],
+            trailing_error: Some(error),
+            driver: crate::driver_transcript::driver_for_spawned_execution(work_db, &execution_id),
+        }
+    } else {
+        let Some(transcript_path) = work_db.latest_transcript_path(&execution_id).ok().flatten() else {
+            outcome.no_error_skipped += 1;
+            return;
+        };
+        inspect_normalized_transcript_tail(work_db, &execution_id, &transcript_path).await
     };
-    let inspection = inspect_normalized_transcript_tail(work_db, &execution_id, &transcript_path).await;
     let lines = inspection.lines;
     let prior_attempts = execution.transient_failure_count.max(0) as u32;
 

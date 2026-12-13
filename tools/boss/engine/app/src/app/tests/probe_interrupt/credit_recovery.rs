@@ -24,6 +24,25 @@ async fn pass(state: &Arc<ServerState>, now: i64) -> boss_engine_runtime::transi
 
 #[tokio::test(start_paused = true)]
 async fn missing_stop_credit_refusal_resumes_through_real_native_admission_without_reaping() {
+    exercise_missing_stop_recovery(concat!(
+        "• You're using credits faster than your rate limit allows. Please wait a few minutes before trying again.\n",
+        "▸ Credits: turn 16.92 • session 16.92 | Time: 55m 45s\n> ask a question or describe a task"
+    ), 300).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_stop_network_failure_resumes_through_real_native_admission_without_reaping() {
+    exercise_missing_stop_recovery(
+        concat!(
+            "• Kiro cannot reach the network. Check your connection and try again.\n",
+            "▸ Credits: turn 6.01 • session 6.01 | Time: 55m 49s\n> ask a question or describe a task"
+        ),
+        30,
+    )
+    .await;
+}
+
+async fn exercise_missing_stop_recovery(pane: &'static str, delay: i64) {
     let (state, dir) = test_server_state();
     let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
     state
@@ -51,10 +70,6 @@ async fn missing_stop_credit_refusal_resumes_through_real_native_admission_witho
         .work_db
         .set_run_transcript_path_if_unset(&run, fixture.messages.to_str().unwrap())
         .unwrap();
-    let pane = concat!(
-        "• You're using credits faster than your rate limit allows. Please wait a few minutes before trying again.\n",
-        "▸ Credits: turn 16.92 • session 16.92 | Time: 55m 45s\n> ask a question or describe a task"
-    );
     let runner = Arc::new(
         RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token").capture_text(pane),
     );
@@ -64,12 +79,12 @@ async fn missing_stop_credit_refusal_resumes_through_real_native_admission_witho
     assert!(!control.input_ready().unwrap());
     assert!(
         control
-            .prepare_credit_retry("> ask a question or describe a task")
+            .prepare_failed_turn_retry("> ask a question or describe a task")
             .is_err()
     );
     assert_eq!(pass(&state, now).await.nudged, 0);
     assert!(runner.text_writes().is_empty());
-    assert_eq!(pass(&state, now + 300).await.nudged, 1);
+    assert_eq!(pass(&state, now + delay).await.nudged, 1);
     assert_eq!(
         runner.text_writes().len(),
         1,
@@ -84,6 +99,12 @@ async fn missing_stop_credit_refusal_resumes_through_real_native_admission_witho
     admission["admitted"] = serde_json::json!(2);
     std::fs::write(&path, admission.to_string()).unwrap();
     fixture.append("turn_start", "continued", None);
+    let working_runner = Arc::new(
+        RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
+            .capture_text("Kiro is working"),
+    );
+    *state.pane.delivery_tmux_override.write().unwrap() =
+        Some(super::super::tmux_stub::tmux_with_runner(working_runner));
     assert_eq!(pass(&state, now + 361).await.resumed, 0);
     assert_eq!(pass(&state, now + 900).await.resumed, 0);
     assert_eq!(runner.text_writes().len(), 1);
@@ -112,7 +133,7 @@ async fn missing_stop_credit_refusal_resumes_through_real_native_admission_witho
     ));
     *state.pane.delivery_tmux_override.write().unwrap() =
         Some(super::super::tmux_stub::tmux_with_runner(ready_runner.clone()));
-    boss_engine_runtime::transient_recovery::WorkerNudger::resume_credit_worker(
+    boss_engine_runtime::transient_recovery::WorkerNudger::resume_failed_turn_worker(
         state.as_ref(),
         &run,
         "Continue after the native Stop".into(),
@@ -136,7 +157,7 @@ async fn credit_resume_does_not_interrupt_again_while_cancel_boundary_is_unflush
     *state.pane.delivery_tmux_override.write().unwrap() =
         Some(super::super::tmux_stub::tmux_with_runner(runner.clone()));
     assert!(!state.boundary_control_for_run(&run).unwrap().input_ready().unwrap());
-    let result = boss_engine_runtime::transient_recovery::WorkerNudger::resume_credit_worker(
+    let result = boss_engine_runtime::transient_recovery::WorkerNudger::resume_failed_turn_worker(
         state.as_ref(),
         &run,
         "Continue".into(),
