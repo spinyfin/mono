@@ -409,6 +409,7 @@ fn compose_execution_prompt_body(
             prompt.push_str(check_bypass_prohibition(slim_worker_brief));
         }
         ExecutionKind::RevisionImplementation => {
+            prompt.push_str(&design::project_plan_submission_block());
             prompt.push_str(&compose_revision_directive(
                 execution,
                 work_item,
