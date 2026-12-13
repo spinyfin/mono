@@ -629,6 +629,12 @@ final class EngineProcessController: @unchecked Sendable {
         if let stored = APIKeyStore.readAnthropicApiKey() {
             env["ANTHROPIC_API_KEY"] = stored
         }
+        // Same override contract for the Bedrock bearer token. The value
+        // is written only into the child environment; it is never placed
+        // on argv or logged.
+        if let stored = APIKeyStore.readBedrockBearerToken() {
+            env["BOSS_BEDROCK_BEARER_TOKEN"] = stored
+        }
         proc.environment = env
         let output = Pipe()
         let shellError = Pipe()

@@ -667,6 +667,11 @@ final class ChatViewModel: ObservableObject {
     /// so the banner doesn't flash on a transient reconnect.
     @Published var engineAnthropicApiKeyPresent: Bool = true
 
+    /// Optional mirror of `bedrock_token_present` on the same health
+    /// reply. `nil` means the engine omitted the field (an older build)
+    /// or has not answered yet — Settings renders that as "Unknown".
+    @Published var engineBedrockTokenPresent: Bool? = nil
+
     /// Current driver traffic split: how eligible, `standard`-reasoning
     /// implementation work is allocated between the `grok`, `claude`, `codex`,
     /// `agy`, `agy-3p`, and `kiro` shares. Sourced from `driver_traffic_split_result`, fetched

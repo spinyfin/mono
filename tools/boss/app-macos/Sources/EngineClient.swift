@@ -78,6 +78,21 @@ final class EngineClient: @unchecked Sendable {
         guard let kind = payload["type"] as? String else { return false }
         return userMutationKinds.contains(kind)
     }
+
+    /// Decode an optional JSON bool that an older engine may omit.
+    /// Missing, null, or a non-bool value all yield `nil` ("unknown").
+    /// Accepts both `NSNumber` (JSONSerialization) and Swift `Bool`
+    /// (hand-built test dictionaries).
+    static func optionalBool(from report: [String: Any], key: String) -> Bool? {
+        switch report[key] {
+        case let number as NSNumber:
+            return number.boolValue
+        case let flag as Bool:
+            return flag
+        default:
+            return nil
+        }
+    }
     private var buffer = Data()
     /// Connection whose read loop is suspended by decode backpressure.
     private var readPause = ReadLoopPauseGate<NWConnection>()
@@ -1576,7 +1591,13 @@ final class EngineClient: @unchecked Sendable {
             let issues = rawIssues.compactMap(parseEngineHealthIssue)
             let rawConditions = report["conditions"] as? [[String: Any]] ?? []
             let conditions = rawConditions.compactMap(EngineCondition.decode)
-            emit(.engineHealthResult(apiKeyPresent: apiKeyPresent, issues: issues, conditions: conditions, conditionsEnabled: report["conditions_enabled"] as? Bool ?? false))
+            emit(.engineHealthResult(
+                apiKeyPresent: apiKeyPresent,
+                issues: issues,
+                conditions: conditions,
+                conditionsEnabled: report["conditions_enabled"] as? Bool ?? false,
+                bedrockTokenPresent: Self.optionalBool(from: report, key: "bedrock_token_present")
+            ))
         case "driver_traffic_split_result":
             let raw = payload["split"] as? [String: Any] ?? [:]
             // Require the complete atomic value, including zero shares.

@@ -570,8 +570,9 @@ extension ChatViewModel {
                     background: updatedBg
                 )
             }
-        case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled):
+        case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled, let bedrockTokenPresent):
             engineAnthropicApiKeyPresent = apiKeyPresent
+            engineBedrockTokenPresent = bedrockTokenPresent
             engineHealthIssues = issues
             engineConditions = conditions
             engineConditionsEnabled = conditionsEnabled

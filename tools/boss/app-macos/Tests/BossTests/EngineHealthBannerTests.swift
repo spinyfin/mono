@@ -398,6 +398,75 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertTrue(model.engineConditions.isEmpty)
     }
 
+    func testBedrockTokenPresentDecodesAsOptionalUnknownWhenOmitted() {
+        XCTAssertNil(EngineClient.optionalBool(from: ["anthropic_api_key_present": true], key: "bedrock_token_present"))
+
+        let missingJSON = try! JSONSerialization.jsonObject(
+            with: Data(#"{"anthropic_api_key_present":true}"#.utf8)
+        ) as! [String: Any]
+        XCTAssertNil(EngineClient.optionalBool(from: missingJSON, key: "bedrock_token_present"))
+
+        let presentJSON = try! JSONSerialization.jsonObject(
+            with: Data(#"{"bedrock_token_present":true}"#.utf8)
+        ) as! [String: Any]
+        XCTAssertEqual(EngineClient.optionalBool(from: presentJSON, key: "bedrock_token_present"), true)
+
+        let absentJSON = try! JSONSerialization.jsonObject(
+            with: Data(#"{"bedrock_token_present":false}"#.utf8)
+        ) as! [String: Any]
+        XCTAssertEqual(EngineClient.optionalBool(from: absentJSON, key: "bedrock_token_present"), false)
+
+        let model = makeModel()
+        XCTAssertNil(model.engineBedrockTokenPresent)
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: []))
+        XCTAssertNil(model.engineBedrockTokenPresent)
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [],
+            bedrockTokenPresent: true
+        ))
+        XCTAssertEqual(model.engineBedrockTokenPresent, true)
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [],
+            bedrockTokenPresent: false
+        ))
+        XCTAssertEqual(model.engineBedrockTokenPresent, false)
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [],
+            bedrockTokenPresent: nil
+        ))
+        XCTAssertNil(model.engineBedrockTokenPresent)
+    }
+
+    func testBedrockTokenPresenceStatusLabels() {
+        XCTAssertEqual(
+            BedrockTokenPresence.statusLabel(stored: false, enginePresent: nil),
+            "Unknown"
+        )
+        XCTAssertEqual(
+            BedrockTokenPresence.statusLabel(stored: true, enginePresent: nil),
+            "Stored — engine status unknown"
+        )
+        XCTAssertEqual(
+            BedrockTokenPresence.statusLabel(stored: true, enginePresent: true),
+            "Detected (from Settings)"
+        )
+        XCTAssertEqual(
+            BedrockTokenPresence.statusLabel(stored: false, enginePresent: true),
+            "Detected"
+        )
+        XCTAssertEqual(
+            BedrockTokenPresence.statusLabel(stored: false, enginePresent: false),
+            "Not set"
+        )
+        XCTAssertEqual(
+            BedrockTokenPresence.statusLabel(stored: true, enginePresent: false),
+            "Stored — restart engine to apply"
+        )
+    }
+
     private static func streakIssue(title: String, body: String) -> EngineHealthIssue {
         EngineHealthIssue(
             kind: "pre_start_spawn_failure_streak",

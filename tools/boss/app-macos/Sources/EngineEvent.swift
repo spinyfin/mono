@@ -257,7 +257,8 @@ enum EngineEvent {
         apiKeyPresent: Bool,
         issues: [EngineHealthIssue],
         conditions: [EngineCondition] = [],
-        conditionsEnabled: Bool = false
+        conditionsEnabled: Bool = false,
+        bedrockTokenPresent: Bool? = nil
     )
     /// Response to `get_driver_traffic_split` / `set_driver_traffic_split`
     /// — `split` is the stored configured allocation (shares always sum

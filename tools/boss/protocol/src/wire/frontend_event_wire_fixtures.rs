@@ -291,6 +291,7 @@ pub(super) fn live_status_debug_report() -> crate::LiveStatusDebugReport {
         engine_binary_fingerprint: "def456".into(),
         engine_process_started_at: "2026-01-01T00:00:00Z".into(),
         anthropic_api_key_present: true,
+        bedrock_token_present: None,
         tracked_slot_count: 0,
         disabled_slot_count: 0,
         review_guide_reenqueue: None,

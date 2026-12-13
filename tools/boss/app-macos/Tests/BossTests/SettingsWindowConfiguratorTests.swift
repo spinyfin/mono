@@ -58,6 +58,18 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         XCTAssertNil(BossSettingsCapture.parseTab(from: ["Boss", "--capture-settings"]))
     }
 
+    func testSettingsCaptureBedrockStateFlag() {
+        XCTAssertEqual(
+            BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-bedrock-state=present"]),
+            "present"
+        )
+        XCTAssertEqual(
+            BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-bedrock-state", "unknown"]),
+            "unknown"
+        )
+        XCTAssertNil(BossSettingsCapture.parseBedrockState(from: ["Boss", "--capture-settings"]))
+    }
+
     private func largestScrollSize(_ view: NSView?) -> NSSize {
         guard let view else { return .zero }
         let sizes = view.subviews.map { largestScrollSize($0) }
