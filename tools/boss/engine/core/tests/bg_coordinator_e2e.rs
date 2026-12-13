@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -727,9 +727,15 @@ async fn default_flag_is_off_and_flag_off_opens_the_card_immediately() -> Result
 
 #[tokio::test]
 async fn flag_on_parks_pending_gatekeeper_then_timeout_sweep_fails_open() -> Result<()> {
+    // Deadlines are whole epoch seconds, so a 1s bound can fire while the
+    // coordinator is still lazily launching its session, before the mock host
+    // sees `session/prompt`. Hold overdue promotion until the prompt is in,
+    // then release so the real sweep still exercises the timeout disposition.
+    let pause_overdue_promotion = Arc::new(AtomicBool::new(true));
     let stack = FullStackEngine::spawn(BgCoordinatorOverrides {
         sweep_interval: Some(Duration::from_millis(100)),
         evaluation_deadline_secs: Some(1),
+        pause_overdue_promotion: Some(pause_overdue_promotion.clone()),
         ..Default::default()
     })
     .await?;
@@ -758,6 +764,7 @@ async fn flag_on_parks_pending_gatekeeper_then_timeout_sweep_fails_open() -> Res
     // holds the turn open without resolving so the real GatekeeperTimeoutSweep
     // promotes it to PassthroughTimeout.
     let (_host, _req_id, _event_id) = stack.wait_for_turn(1).await?;
+    pause_overdue_promotion.store(false, Ordering::Release);
 
     let after = human
         .wait_task(&chore.id, |t| {
