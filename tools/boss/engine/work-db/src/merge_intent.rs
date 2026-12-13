@@ -687,6 +687,32 @@ pub(crate) fn query_active(conn: &Connection, work_item_id: &str, pr_url: &str) 
     )
 }
 
+/// An ended request already absorbed this merge-conflict dequeue, or ended at
+/// or after the event. Timeline replay must not rewrite the task columns the
+/// end trigger or backfill cleared. A later event still records.
+fn ended_intent_already_handled_conflict_dequeue(
+    conn: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    event_created_at: i64,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM merge_intents
+                 WHERE work_item_id = ?1 AND pr_url = ?2
+                   AND status != '{MERGE_INTENT_ACTIVE}'
+                   AND (
+                       last_dequeue_at >= ?3
+                       OR (ended_at IS NOT NULL AND CAST(ended_at AS INTEGER) >= ?3)
+                   )
+             )"
+        ),
+        params![work_item_id, pr_url, event_created_at],
+        |row| row.get(0),
+    )?)
+}
+
 /// The merge poller observed `pr_url` merge or close. Runs before the card
 /// moves to `done`, so the intent records which of the two happened rather
 /// than the trigger's generic `task_finished`. Scoped to the PR observed: a
@@ -1356,14 +1382,24 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let reason = queue_reason.to_ascii_lowercase();
         let Some(intent) = query_active(&tx, work_item_id, pr_url)? else {
-            crate::merge_blocking::persist_github_queue_departure(
-                &tx,
-                work_item_id,
-                pr_url,
-                &reason,
-                event_created_at,
-                head_sha,
-            )?;
+            // The active-intent path consults `last_dequeue_at` before
+            // persisting. With no standing request, a merge-conflict replay
+            // of an event the ended request already handled (or that predates
+            // `ended_at`, covering backfill without a watermark) must not
+            // restore `github_dequeue_*`. Other reasons, including
+            // `failed_checks`, still persist.
+            let persist = reason != "merge_conflict"
+                || !ended_intent_already_handled_conflict_dequeue(&tx, work_item_id, pr_url, event_created_at)?;
+            if persist {
+                crate::merge_blocking::persist_github_queue_departure(
+                    &tx,
+                    work_item_id,
+                    pr_url,
+                    &reason,
+                    event_created_at,
+                    head_sha,
+                )?;
+            }
             tx.commit()?;
             return Ok(MergeQueueDeparture::NoIntent);
         };

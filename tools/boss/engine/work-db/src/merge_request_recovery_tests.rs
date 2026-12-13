@@ -13,6 +13,29 @@ fn rejected(db: &WorkDb, id: &str, head: Option<&str>) {
         .unwrap();
 }
 
+fn assert_conflict_dequeue_stays_cleared_after_replay(db: &WorkDb, product: &str, id: &str, head: Option<&str>) {
+    db.note_merge_intent_left_queue_at_head(id, PR, "merge_conflict", 2, head)
+        .unwrap();
+    let (reason, at, pr, sha): (Option<String>, Option<i64>, Option<String>, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT github_dequeue_reason, github_dequeue_at, github_dequeue_pr_url, github_dequeue_head_sha
+             FROM tasks WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((reason, at, pr, sha), (None, None, None, None));
+    assert_ne!(
+        get_chore(db, product, id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some("queue_rejected_conflict")
+    );
+}
+
 #[test]
 fn clean_replacement_head_reconciles_rejection_and_schedules_review() {
     let db = test_db();
@@ -225,6 +248,7 @@ fn trigger_ended_merge_request_clears_conflict_dequeue_without_new_head() {
         after.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
         Some("queue_rejected_conflict")
     );
+    assert_conflict_dequeue_stays_cleared_after_replay(&db, &product, &id, Some("original"));
 
     // 2. Trigger via `merge_intents_end_on_revision` (non-remediation revision) with no new head.
     let db = test_db();
@@ -259,13 +283,41 @@ fn trigger_ended_merge_request_clears_conflict_dequeue_without_new_head() {
             .map(|s| s.kind.as_str()),
         Some("queue_rejected_conflict")
     );
+    assert_conflict_dequeue_stays_cleared_after_replay(&db, &product, &id, Some("original"));
+
+    let ended_at: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT CAST(ended_at AS INTEGER) FROM merge_intents WHERE work_item_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.note_merge_intent_left_queue_at_head(&id, PR, "merge_conflict", ended_at + 1, Some("original"))
+        .unwrap();
+    let later: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT github_dequeue_reason FROM tasks WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(later.as_deref(), Some("merge_conflict"));
+    assert_eq!(
+        get_chore(&db, &product, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some("queue_rejected_conflict")
+    );
 }
 
 #[test]
 fn clear_dequeue_migration_backfills_ended_rows_and_reconcile_clears_orphan_intent_reason() {
     // Pre-existing row already in ended state before migration runs.
     let db = test_db();
-    let (_product, id) = seed_review_chore(&db, "backfill-ended-dequeue");
+    let (product, id) = seed_review_chore(&db, "backfill-ended-dequeue");
     rejected(&db, &id, Some("original"));
     let conn = db.connect().unwrap();
     conn.execute_batch("DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end;")
@@ -294,6 +346,16 @@ fn clear_dequeue_migration_backfills_ended_rows_and_reconcile_clears_orphan_inte
     assert_eq!(after_reason, None);
     assert_eq!(watermark, Some(2));
     drop(conn);
+    assert_conflict_dequeue_stays_cleared_after_replay(&db, &product, &id, Some("original"));
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET last_dequeue_at = NULL WHERE work_item_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert_conflict_dequeue_stays_cleared_after_replay(&db, &product, &id, Some("original"));
 
     // Orphan intent.last_dequeue_reason when tasks.github_dequeue_reason is already NULL.
     let db = test_db();
