@@ -29,15 +29,14 @@ use super::connect;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ReviewAction {
-    /// Re-enqueue the automated review pipeline for an open PR.
+    /// Start or re-evaluate the automated review pipeline for a PR.
     ///
-    /// Enqueues a fresh `pr_review` execution against the work item bound
-    /// to `--pr`, the same dispatch path the engine's dead-review
-    /// auto-recovery sweep uses. Useful for post-hoc review after an
-    /// incident (a prior reviewer died without producing findings, e.g.
-    /// dispatched to a broken host) or a deliberate re-review after
-    /// significant new commits. Refuses if the PR is merged/closed, the
-    /// work item is terminal, or an execution is already live on it.
+    /// Admits a batch for the current head, or re-evaluates the existing
+    /// batch's pending members immediately after driver availability changes.
+    /// Existing reports and running members are retained. Current quota,
+    /// refusal, pool capacity, and unrelated retry holds still apply.
+    /// For a merged PR, only re-evaluates an existing post-merge batch for
+    /// that merge commit; never starts a new pre-merge review.
     Start {
         /// GitHub PR number (e.g. `1758` for `.../pull/1758`).
         #[arg(long = "pr")]
@@ -1117,8 +1116,8 @@ pub(crate) async fn review_start(
             } else if let (Some(batch_id), Some(batch_generation)) = (batch_id, batch_generation) {
                 if already_active {
                     println!(
-                        "an active review batch already covers this head (batch {batch_id}, generation \
-                         {batch_generation}); nothing started"
+                        "re-evaluated existing review batch {batch_id} (generation {batch_generation}); \
+                         eligible pending members queued for dispatch"
                     );
                 } else {
                     println!(

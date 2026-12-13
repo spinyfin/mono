@@ -3,6 +3,113 @@ use super::*;
 #[path = "review_focus_tests.rs"]
 mod focus;
 
+#[tokio::test]
+async fn repeated_review_start_reevaluates_park_without_duplicating_members() {
+    let (state, _dir) = state();
+    let id = seed(&state, "example/repo", 42);
+    triggered(request(&state, 42, None, Ok(metadata("head"))).await);
+    let existing = batch(&state, &id, "head");
+    let members = state.work_db.review_batch_members(&existing.id).unwrap();
+    let ids: Vec<_> = members
+        .iter()
+        .filter_map(|member| member.execution_id.clone())
+        .collect();
+    state.work_db.set_review_quota_hold(false).unwrap();
+    seed_stale_quota_park(&state, &existing.id);
+    triggered_with_batch(
+        request(&state, 42, None, Ok(metadata("head"))).await,
+        Some(&existing),
+        &ids,
+        true,
+    );
+    let current = state.work_db.review_batch(&existing.id).unwrap().unwrap();
+    assert_eq!(current.quota_parked_reason, None);
+    assert_eq!(current.quota_parked_until, None);
+    assert_eq!(state.work_db.review_batch_members(&existing.id).unwrap(), members);
+    assert!(
+        ids.iter()
+            .all(|id| state.work_db.get_execution(id).unwrap().dispatch_not_before.is_none())
+    );
+}
+
+fn seed_stale_quota_park(state: &ServerState, batch_id: &str) {
+    let conn = state.work_db.connect().unwrap();
+    conn.execute(
+        "UPDATE pr_review_batches SET quota_parked_reason='waiting for reviewer driver: claude: quota exhausted',
+         quota_parked_until=?2 WHERE id=?1",
+        rusqlite::params![batch_id, boss_engine_utils::epoch_time::now_epoch_secs() + 86400],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET dispatch_not_before=?2, dispatch_not_before_source='driver_quota',
+         dispatch_wait_reason='waiting for reviewer driver: claude: quota exhausted'
+         WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id=?1)",
+        rusqlite::params![
+            batch_id,
+            (boss_engine_utils::epoch_time::now_epoch_secs() + 86400).to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+}
+
+#[tokio::test]
+async fn review_start_reevaluates_only_the_matching_live_post_merge_batch() {
+    let (state, _dir) = state();
+    let root = seed(&state, "example/repo", 42);
+    let mut input = boss_engine_completion::review_batch_input_from_metadata(
+        &state.work_db,
+        &root,
+        "https://github.com/example/repo/pull/42",
+        metadata("merge"),
+    )
+    .unwrap();
+    input.phase = ReviewBatchPhase::PostMerge;
+    input.merge_sha = Some("merge".into());
+    input.classification.profile = boss_protocol::ReviewProfile::Deep;
+    let boss_work_db::ReviewBatchDispatch::Created { batch, executions } = state
+        .work_db
+        .create_post_merge_review_batch(input, "example/repo")
+        .unwrap()
+    else {
+        panic!("expected post-merge batch");
+    };
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status='done' WHERE id=?1", [&root])
+        .unwrap();
+    state.work_db.set_review_quota_hold(false).unwrap();
+    seed_stale_quota_park(&state, &batch.id);
+    let mut merged = metadata("head");
+    merged["state"] = "MERGED".into();
+    merged["mergeCommit"] = serde_json::json!({"oid": "another-merge"});
+    rejected(request(&state, 42, None, Ok(merged.clone())).await, "PR is MERGED");
+    assert!(
+        state
+            .work_db
+            .review_batch(&batch.id)
+            .unwrap()
+            .unwrap()
+            .quota_parked_reason
+            .is_some()
+    );
+    merged["mergeCommit"] = serde_json::json!({"oid": "merge"});
+    let ids: Vec<_> = executions.iter().map(|execution| execution.id.clone()).collect();
+    triggered_with_batch(request(&state, 42, None, Ok(merged)).await, Some(&batch), &ids, true);
+    assert_eq!(
+        state
+            .work_db
+            .review_batch(&batch.id)
+            .unwrap()
+            .unwrap()
+            .quota_parked_reason,
+        None
+    );
+    assert_eq!(state.work_db.review_batches_for_cycle_root(&root).unwrap().len(), 1);
+}
+
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
 use boss_protocol::{
     ProposalKind, ReviewBatch, ReviewBatchMemberRole, ReviewBatchPhase, ReviewBatchStatus, WorkExecution,

@@ -379,6 +379,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
             }
+            if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG {
+                server_state.execution_coordinator.kick();
+            }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
             {
@@ -499,6 +502,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
+            }
+            if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG {
+                server_state.execution_coordinator.kick();
             }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)

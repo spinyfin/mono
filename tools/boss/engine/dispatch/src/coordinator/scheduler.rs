@@ -162,12 +162,6 @@ impl ExecutionCoordinator {
             loop {
                 coordinator.note_heartbeat_beat();
                 coordinator.spawn_in_doubt_reconcile();
-                if let Err(err) = coordinator.work_db.reconcile_review_batches_for_quota() {
-                    tracing::warn!(
-                        ?err,
-                        "scheduler heartbeat: failed to reconcile review batches for driver availability"
-                    );
-                }
                 // A deadline can pass without a DB write (including while dispatch
                 // is paused). Publish changed engine projections, never ask clients
                 // to guess the next hold or run their own countdown timers.
@@ -954,6 +948,15 @@ impl ExecutionCoordinator {
     /// automation run at once. See [`crate::dispatch_spillover`] for the
     /// policy and its rationale.
     pub(crate) async fn drain_ready_queue(self: &Arc<Self>) -> DrainOutcome {
+        // Re-evaluate before reading the deadline-filtered ready queue. A flag
+        // change, quota recovery, or freed reservation must not wait for the
+        // old provider deadline (or the next heartbeat) to admit reviews.
+        if let Err(err) = self.work_db.reconcile_review_batches_for_quota() {
+            tracing::warn!(
+                ?err,
+                "drain: failed to reconcile review batches for driver availability"
+            );
+        }
         if let Some(reason) = self.dispatch_preflight_block_reason() {
             // A probe still in flight is the expected first seconds of every
             // boot, not a failure; a failed runtime preflight is.

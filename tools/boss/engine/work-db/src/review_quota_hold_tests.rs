@@ -220,6 +220,24 @@ fn supervisor_and_deep_post_merge_reviews_wait_on_weekly_quota() {
     let member = db.review_batch_members(&batch.id).unwrap().remove(0);
     assert_eq!(member.resolved_model, "opus");
     assert_held(&db, member.execution_id.as_deref().unwrap(), "claude", reset);
+    db.set_review_quota_hold(false).unwrap();
+    for execution_id in [
+        supervisor.execution_id.as_deref().unwrap(),
+        member.execution_id.as_deref().unwrap(),
+    ] {
+        assert!(
+            db.list_ready_executions()
+                .unwrap()
+                .iter()
+                .any(|execution| execution.id == execution_id)
+        );
+        assert_eq!(
+            db.claim_execution_for_dispatch(execution_id).unwrap(),
+            DispatchClaimOutcome::Won
+        );
+        db.check_provider_before_launch(execution_id, "claude").unwrap();
+    }
+    assert_eq!(db.review_batch(&batch.id).unwrap().unwrap().quota_parked_reason, None);
 }
 
 #[test]

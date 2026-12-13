@@ -116,7 +116,7 @@ async fn review_start_renders_admitted_active_and_legacy_reviews() {
         (
             true,
             true,
-            "an active review batch already covers this head (batch batch-example, generation 2); nothing started",
+            "re-evaluated existing review batch batch-example (generation 2); eligible pending members queued for dispatch",
         ),
         (false, false, "re-enqueued review for PR #42"),
     ] {

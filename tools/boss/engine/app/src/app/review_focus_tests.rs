@@ -50,6 +50,35 @@ async fn wait_running(state: &ServerState, id: &str) {
 }
 
 #[tokio::test]
+async fn drain_rechecks_parked_reviews_before_future_deadline() {
+    let (state, _dir) = focused_state();
+    let root = seed(&state, "example/repo", 42);
+    let boss_work_db::ReviewBatchDispatch::Created { batch, executions } =
+        boss_engine_completion::review_admission::admit_review(
+            &state.work_db,
+            &root,
+            Some("https://github.com/example/repo/pull/42"),
+            usize::from(state.review_pool_size),
+            |_| async { Ok(metadata("head")) },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected batch");
+    };
+    state.work_db.set_review_quota_hold(false).unwrap();
+    seed_stale_quota_park(&state, &batch.id);
+    assert!(state.work_db.list_ready_executions().unwrap().is_empty());
+    state.execution_coordinator.drain_ready_queue_for_test().await;
+    for execution in executions {
+        wait_running(&state, &execution.id).await;
+    }
+    let current = state.work_db.review_batch(&batch.id).unwrap().unwrap();
+    assert_eq!(current.quota_parked_reason, None);
+    assert_eq!(current.quota_parked_until, None);
+}
+
+#[tokio::test]
 async fn explicit_review_start_dispatches_every_member_outside_focus() {
     let (state, _dir) = focused_state();
     let root = seed(&state, "example/repo", 42);
