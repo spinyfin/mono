@@ -1842,11 +1842,7 @@ mod tests {
         assert!(item.body_markdown.contains("bazel E0583"));
     }
 
-    /// `deferred_scope` auto-applies both legacy-path effects: an attention
-    /// item (atomic with the proposal row, in the same transaction) plus a
-    /// durable audit line on the work item's description (best-effort,
-    /// appended just after commit — see the module doc on
-    /// `crate::proposal_apply` for why that half can't be atomic too).
+    /// Historical follow-ups do not require a classified marker.
     #[test]
     fn historical_followup_has_no_classification_parse_warning() {
         let (_dir, db) = open_db();

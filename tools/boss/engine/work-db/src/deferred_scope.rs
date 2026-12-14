@@ -37,8 +37,8 @@
 use anyhow::{Context, Result, bail};
 use boss_engine_utils::quoted_field::extract_quoted;
 use boss_protocol::{
-    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, DeferredScopeBlockerKind, DeferredScopeCategory,
-    DeferredScopeProposalPayload, Task, TaskKind, WorkAttentionItem,
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, DeferredScopeBlockerKind, DeferredScopeCategory, Task,
+    TaskKind, WorkAttentionItem,
 };
 use rusqlite::{Connection, params};
 
@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn legacy_markers_roundtrip_sanitized_fields_without_warnings() {
         for finding in [None, Some("  F-9 \"scope\"\tcheck ")] {
-            let marker = DeferredScopeProposalPayload::builder()
+            let marker = boss_protocol::DeferredScopeProposalPayload::builder()
                 .summary("  wire \"third\"\n\tdata   source ")
                 .reason("needs\n\"new\"  pipeline")
                 .maybe_finding(finding)
