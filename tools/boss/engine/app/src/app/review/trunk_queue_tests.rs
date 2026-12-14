@@ -1796,7 +1796,7 @@ async fn direct_merge_rate_limit_refuses_immediately_when_transient_retry_kill_s
     .await;
     assert!(matches!(
         sink.next().await.unwrap().payload,
-        FrontendEvent::Error { .. }
+        FrontendEvent::WorkError { .. }
     ));
     assert!(state.work_db.active_merge_intent(&chore.id, url).unwrap().is_none());
 }

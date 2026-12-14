@@ -908,10 +908,6 @@ pub(super) struct TrunkQueueMergeRequest {
     /// was already sent before the rebase started.
     #[builder(default)]
     pub reply_already_sent: bool,
-    /// Mirrors the `merge_transient_retry` feature flag. When false, temporary
-    /// GitHub failures refuse the request immediately without scheduling a retry.
-    #[builder(default = merge_when_ready::merge_transient_retry_enabled())]
-    pub transient_retry_enabled: bool,
 }
 
 /// The `trunk_queue` branch of [`handle_merge_when_ready`]: submit the PR
