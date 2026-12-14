@@ -1464,6 +1464,18 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         return;
     }
 
+    if work_db
+        .has_open_major_deferred_scope_question(work_item_id)
+        .unwrap_or(false)
+    {
+        tracing::info!(
+            work_item_id,
+            "run_done post-effects: major deferred-scope question is open; persisting review obligation until the owner answers",
+        );
+        file_admission_deferred_attention(work_db, work_item_id, pr_url);
+        return;
+    }
+
     let decision = super::pr_transition::delta_rereview_decision(work_db, work_item_id);
     match review_batch_enqueuer
         .enqueue_with_mode(

@@ -175,6 +175,10 @@ enum BossRevealCapture {
             BossOperatorQuestionCapture.start(path: path)
             return
         }
+        if state == "major-deferred-scope" {
+            BossOperatorQuestionCapture.startMajorDeferredScope(path: path)
+            return
+        }
         if state == "navigator-attention" {
             BossNavigatorAttentionCapture.start(path: path)
             return

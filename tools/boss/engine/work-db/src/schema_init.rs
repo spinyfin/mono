@@ -1769,6 +1769,10 @@ mod floor_tests {
             Box::new(|c| super::super::deferred_scope_triage::migrate(c).unwrap()),
         ));
         steps.push((
+            super::super::deferred_scope_owner_gate::MIGRATION_ID,
+            Box::new(|c| super::super::deferred_scope_owner_gate::migrate(c).unwrap()),
+        ));
+        steps.push((
             super::super::candidate_review::MIGRATION_ID,
             Box::new(|c| super::super::candidate_review::migrate(c).unwrap()),
         ));

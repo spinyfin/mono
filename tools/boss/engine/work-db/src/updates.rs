@@ -916,6 +916,8 @@ impl WorkDb {
         let mut updated = query_task(tx, id).require("task", id)?;
         // Audit the stored status before applying the board presentation.
         boothby::capture_task_update(tx, self, actor, &before, &updated, &task.updated_at)?;
+        crate::deferred_scope_owner_gate::raise_pending_major_deferrals_after_question_close(tx, pending, id)?;
+        updated = query_task(tx, id).require("task", id)?;
         // Same single-item projection `get_work_item` runs, so SetStatus's
         // WorkItemUpdated does not flicker derived flags to mapper zeros
         // for the 150 ms until the invalidation refetch lands.

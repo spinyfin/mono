@@ -759,6 +759,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: legacy_store_cleanup::migrate,
         },
         Migration {
+            id: deferred_scope_owner_gate::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: deferred_scope_owner_gate::migrate,
+        },
+        Migration {
             id: merge_blocking::MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_blocking::migrate,

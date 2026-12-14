@@ -497,6 +497,11 @@ impl WorkDb {
                 &now,
             )?;
         }
+        crate::deferred_scope_owner_gate::raise_pending_major_deferrals_after_question_close(
+            &tx,
+            &mut pending,
+            &task.id,
+        )?;
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "answer_operator_question");
         commit_and_publish(tx, pending, &self.event_bus)?;

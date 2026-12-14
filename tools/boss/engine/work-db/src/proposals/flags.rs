@@ -1,5 +1,5 @@
 /// Feature flags threaded from the engine into synchronous proposal apply.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ProposalApplyFlags {
     #[builder(default)]
@@ -14,6 +14,14 @@ pub struct ProposalApplyFlags {
     pub auto_apply_effort_escalation: bool,
     #[builder(default)]
     pub file_count_small_overage_allowance: bool,
+    #[builder(default = true)]
+    pub major_deferred_scope_owner_gate: bool,
+}
+
+impl Default for ProposalApplyFlags {
+    fn default() -> Self {
+        Self::builder().build()
+    }
 }
 
 impl ProposalApplyFlags {
@@ -38,6 +46,12 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_file_count_small_overage_allowance(mut self, enabled: bool) -> Self {
         self.file_count_small_overage_allowance = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_major_deferred_scope_owner_gate(mut self, enabled: bool) -> Self {
+        self.major_deferred_scope_owner_gate = enabled;
         self
     }
 }

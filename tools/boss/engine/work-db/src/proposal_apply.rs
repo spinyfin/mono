@@ -243,9 +243,14 @@ pub(super) fn apply_in_transaction(
             ctx.flags.background_coordinator,
         )
         .map(ApplyDecision::Applied),
-        ProposalKind::DeferredScope => {
-            apply_deferred_scope(tx, execution_id, proposal_id, payload_json).map(ApplyDecision::Applied)
-        }
+        ProposalKind::DeferredScope => apply_deferred_scope(
+            tx,
+            execution_id,
+            proposal_id,
+            payload_json,
+            ctx.flags.major_deferred_scope_owner_gate,
+            ctx.preserved_attentions,
+        ),
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
         ProposalKind::PrCreated => {
             apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
@@ -1082,7 +1087,9 @@ fn apply_deferred_scope(
     execution_id: &str,
     proposal_id: &str,
     payload_json: &str,
-) -> Result<ApplyOutcome> {
+    major_owner_gate_enabled: bool,
+    preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+) -> Result<ApplyDecision> {
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
     let marker_line = match payload.finding.as_deref() {
@@ -1090,6 +1097,59 @@ fn apply_deferred_scope(
         None => crate::deferred_scope::marker_line(&payload.summary, &payload.reason),
     };
     let mut pending_events = PendingEvents::new();
+    let item = crate::deferred_scope::DeferredScopeItem {
+        marker_line: marker_line.clone(),
+        parse_warning: None,
+    };
+    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+    let audit_line = crate::deferred_scope::render_audit_line(epoch, &item);
+
+    if major_owner_gate_enabled
+        && payload.finding.is_none()
+        && let Some(detection) =
+            crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
+    {
+        match crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
+            tx,
+            &mut pending_events,
+            preserved_attentions,
+            &crate::deferred_scope_owner_gate::RouteMajorDeferral {
+                execution_id,
+                proposal_id,
+                marker_line: &marker_line,
+                summary: &payload.summary,
+                reason: &payload.reason,
+                detection: &detection,
+            },
+        )? {
+            crate::deferred_scope_owner_gate::MajorDeferralRoute::Gated { question_id } => {
+                return Ok(ApplyDecision::Applied(
+                    ApplyOutcome::builder()
+                        .applied_ref(question_id)
+                        .decision_reason(
+                            "Major deferred scope routed to the repo owner as a question on the originating item instead of filing an automatic follow-up.",
+                        )
+                        .post_commit_audit_line(audit_line)
+                        .pending_events(pending_events)
+                        .build(),
+                ));
+            }
+            crate::deferred_scope_owner_gate::MajorDeferralRoute::Queued { origin_task_id } => {
+                return Ok(ApplyDecision::Applied(
+                    ApplyOutcome::builder()
+                        .applied_ref(crate::deferred_scope_owner_gate::pending_major_deferral_ref(&origin_task_id))
+                        .decision_reason(
+                            "This item already has an open owner question. The major deferred-scope declaration was recorded and will be raised when that question closes. Finish this run; do not try to answer the open question.",
+                        )
+                        .post_commit_audit_line(audit_line)
+                        .pending_events(pending_events)
+                        .build(),
+                ));
+            }
+            crate::deferred_scope_owner_gate::MajorDeferralRoute::OriginUnavailable => {}
+        }
+    }
+
     let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
         Some(existing) => existing,
         None => {
@@ -1104,16 +1164,13 @@ fn apply_deferred_scope(
         }
     };
 
-    let item = crate::deferred_scope::DeferredScopeItem {
-        marker_line,
-        parse_warning: None,
-    };
-    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
-    Ok(ApplyOutcome::builder()
-        .applied_ref(followup_id)
-        .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
-        .pending_events(pending_events)
-        .build())
+    Ok(ApplyDecision::Applied(
+        ApplyOutcome::builder()
+            .applied_ref(followup_id)
+            .post_commit_audit_line(audit_line)
+            .pending_events(pending_events)
+            .build(),
+    ))
 }
 
 /// `followup_task` is [`ProposalApplyPolicy::Gated`] — task creation always

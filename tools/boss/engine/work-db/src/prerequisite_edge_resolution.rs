@@ -237,6 +237,12 @@ pub(crate) fn resolve_matching_link_question(
         return Ok(None);
     };
     release_task_for_resolved_link_question(conn, dependent_id, now_epoch, actor)?;
+    let mut pending = PendingEvents::new();
+    crate::deferred_scope_owner_gate::raise_pending_major_deferrals_after_question_close(
+        conn,
+        &mut pending,
+        dependent_id,
+    )?;
     Ok(Some(question))
 }
 

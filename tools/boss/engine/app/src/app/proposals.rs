@@ -815,6 +815,9 @@ pub(super) async fn submit_for_caller(
     let file_count_small_overage_allowance_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG);
+    let major_deferred_scope_owner_gate_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG);
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -832,6 +835,7 @@ pub(super) async fn submit_for_caller(
                 bg_coordinator_followup_triage: bg_coordinator_followup_triage_enabled,
                 auto_apply_effort_escalation: auto_apply_effort_escalation_enabled,
                 file_count_small_overage_allowance: file_count_small_overage_allowance_enabled,
+                major_deferred_scope_owner_gate: major_deferred_scope_owner_gate_enabled,
             },
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
@@ -1060,6 +1064,20 @@ pub(super) async fn submit_for_caller(
                         );
                     }
                 }
+            }
+            if !already_submitted
+                && kind == ProposalKind::DeferredScope
+                && proposal.state == boss_protocol::ProposalState::Applied
+                && let Some(applied_ref) = proposal.applied_ref.as_deref()
+                && applied_ref.starts_with("oq_")
+                && let Ok(questions) = work_db.list_operator_questions(applied_ref)
+                && let Some(record) = questions.into_iter().next()
+                && let Ok(product_id) = product_id_for_attention_publish(work_db, &record.work_item_id)
+            {
+                server_state
+                    .publisher
+                    .publish_work_item_changed(&product_id, &record.work_item_id, "major_deferred_scope_owner_gate")
+                    .await;
             }
             if !already_submitted && let Some(applied) = effort_escalation_applied {
                 // Audit is staged transactionally in work-db (`push_audit`);

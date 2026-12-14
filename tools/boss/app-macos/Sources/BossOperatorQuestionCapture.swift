@@ -377,4 +377,101 @@ enum BossOperatorQuestionCapture {
         }
         return question
     }
+
+    /// Quiet, isolated fixture for `--capture-reveal-state=major-deferred-scope --capture-to`:
+    /// renders the exact 3-choice owner question emitted by `deferred_scope_owner_gate`
+    /// in both the inline card (`WorkBoardCardOperatorQuestion`) and the full sheet
+    /// (`OperatorQuestionFullView`).
+    static func startMajorDeferredScope(path: String) {
+        let choices = [
+            "Do the rest in this PR",
+            "Ship this and file the rest as a follow-up",
+            "Accept the reduced scope permanently",
+        ]
+        let countsQuestion = OperatorQuestionPresentation(
+            questionID: "major-deferred-scope-counts",
+            text: "This work asked for 102, shipped 5, and deferred 97. How should we proceed?",
+            explanation: """
+            Context:
+            What was asked: 102. What shipped: 5. What is deferred: 97 (97 of 102 comparison slots remain unfilled).
+
+            Worker's reason: batch size limit
+
+            The worker also noted that the original requirement or target was revised or reduced.
+            Do the rest in this PR:
+            Resumes work on this pull request to finish the remaining scope under the same checks and limits.
+            Ship this and file the rest as a follow-up:
+            Keeps what shipped and files the deferred remainder as a follow-up item.
+            Accept the reduced scope permanently:
+            Keeps what shipped and accepts the reduced scope with no follow-up.
+            Recommendation:
+            Decide whether to finish the remaining scope in this pull request, split it into a follow-up, or accept the reduced scope permanently.
+            """,
+            askedAt: "2026-12-12T22:00:00Z",
+            answerInFlight: false,
+            errorMessage: nil,
+            choices: choices
+        )
+        let revisedQuestion = OperatorQuestionPresentation(
+            questionID: "major-deferred-scope-revised",
+            text: "The worker revised or reduced the deliverable requirement instead of completing it as asked. How should we proceed?",
+            explanation: """
+            Context:
+            What is deferred: remaining comparison slots
+
+            Worker's reason: revises the two-per-skill coverage requirement
+
+            The worker stated that the requirement or target itself was revised or reduced, which is a scope change for you to decide rather than an automatic follow-up.
+            Do the rest in this PR:
+            Resumes work on this pull request to finish the remaining scope under the same checks and limits.
+            Ship this and file the rest as a follow-up:
+            Keeps what shipped and files the deferred remainder as a follow-up item.
+            Accept the reduced scope permanently:
+            Keeps what shipped and accepts the reduced scope with no follow-up.
+            Recommendation:
+            Decide whether to finish the remaining scope in this pull request, split it into a follow-up, or accept the reduced scope permanently.
+            """,
+            askedAt: "2026-12-12T22:05:00Z",
+            answerInFlight: false,
+            errorMessage: nil,
+            choices: choices
+        )
+        let view = HStack(alignment: .top, spacing: 28) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Inline board cards").font(.headline)
+                WorkBoardCardOperatorQuestion(slice: .init(presentation: countsQuestion))
+                WorkBoardCardOperatorQuestion(slice: .init(presentation: revisedQuestion))
+            }
+            .frame(width: 340)
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Full question sheet (97 of 102 deferred)").font(.headline)
+                    OperatorQuestionFullView(question: countsQuestion)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Full question sheet (requirement revised)").font(.headline)
+                    OperatorQuestionFullView(question: revisedQuestion)
+                }
+            }
+            .frame(width: 520)
+        }
+        .padding(24)
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 1480),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.title = "Major deferred scope — owner decision"
+        captureWindow.appearance = NSAppearance(named: .aqua)
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("major deferred scope capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
 }

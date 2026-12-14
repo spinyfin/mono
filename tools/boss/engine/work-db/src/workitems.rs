@@ -1010,6 +1010,12 @@ impl WorkDb {
                     let after = query_task(&tx, id).require("task", id)?;
                     boothby::capture_task_update(&tx, self, actor, &before, &after, &now)?;
                 }
+                let mut pending = PendingEvents::new();
+                crate::deferred_scope_owner_gate::raise_pending_major_deferrals_after_question_close(
+                    &tx,
+                    &mut pending,
+                    id,
+                )?;
                 tx.commit()?;
                 let mut tombstoned_ids = vec![id.to_owned()];
                 tombstoned_ids.extend(revision_ids);

@@ -894,6 +894,11 @@ pub(super) fn apply_item_answer_in_tx(
     } else {
         None
     };
+    let major_deferred_scope_decision = if ctx.is_canonical {
+        crate::deferred_scope_owner_gate::decision_for_question(tx, &question.question.id)?
+    } else {
+        None
+    };
     let attribution = crate::task_status_audit::WriteAttribution {
         actor: ctx.actor,
         provenance: ctx.provenance,
@@ -969,6 +974,29 @@ pub(super) fn apply_item_answer_in_tx(
             effect.minted_execution = mismatch_effect.minted_execution;
             effect.touched_work_item_ids = mismatch_effect.touched;
             effect.dispatch_work_item_id = mismatch_effect.dispatch;
+        }
+        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
+            if major_deferred_scope_decision.is_some() =>
+        {
+            let decision = major_deferred_scope_decision.as_ref().expect("guarded");
+            let gate_effect = crate::deferred_scope_owner_gate::answer_in_tx(
+                pending,
+                tx,
+                crate::deferred_scope_owner_gate::AnswerMajorDeferral {
+                    task,
+                    question: &question.question,
+                    decision,
+                    choice: value,
+                    pr_checker: ctx.pr_checker,
+                    answered_at: ctx.answered_at,
+                    restart_options: RestartOptions::new(ctx.now, suppress_start)
+                        .with_background_admission(ctx.background_admission),
+                    attribution,
+                },
+            )?;
+            effect.minted_execution = gate_effect.minted_execution;
+            effect.dispatch_work_item_id = gate_effect.dispatch_work_item_id;
+            effect.touched_work_item_ids = gate_effect.touched_work_item_ids;
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::CreatePrerequisiteTask { .. })
             if question.question.answer_type.no_coherent_split().is_some() =>
