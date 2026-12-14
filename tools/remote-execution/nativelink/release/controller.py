@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 from bundle import digest, unpack, verify
-from config import capacity, inventory
+from config import capacity, hub_config, inventory
 from health import Scheduler, registration_slots
 from developer_tools import FIX as DEVELOPER_TOOLS_FIX
 from install import DEVELOPER_TOOLS_EXIT_CODE, RESTORED_EXIT_CODE, save
@@ -79,6 +79,59 @@ class Transport:
         self.command(host, ["python3", "-B", incoming / "bundle.py", "unpack", incoming / "bundle.tar.gz",
                             digest(archive), destination])
         return destination
+
+    @staticmethod
+    def _hub_target(hub_cfg):
+        return {"name": hub_cfg["host"], "user": hub_cfg["user"]}
+
+    def stage_hub(self, hub_cfg, archive, release, bootstrap):
+        target = self._hub_target(hub_cfg)
+        root = Path(hub_cfg["install_dir"])
+        destination = root / "releases" / release
+        incoming = root / "release-incoming"
+        self.command(target, ["mkdir", "-p", incoming])
+        self.copy(target, archive, incoming / "bundle.tar.gz")
+        self.copy(target, bootstrap, incoming / "bundle.py")
+        self.command(target, ["python3", "-B", incoming / "bundle.py", "unpack", incoming / "bundle.tar.gz",
+                              digest(archive), destination])
+        return destination
+
+    def record_latest(self, hub_cfg, kind, version, bootstrap, binary_version="",
+                      binary_sha256="", source=""):
+        target = self._hub_target(hub_cfg)
+        root = Path(hub_cfg["install_dir"])
+        incoming = root / "release-incoming"
+        self.command(target, ["mkdir", "-p", incoming])
+        self.copy(target, bootstrap, incoming / "bundle.py")
+        args = [
+            "python3", "-B", incoming / "bundle.py", "record-latest",
+            "--install-dir", root,
+            "--kind", kind,
+            "--version", version,
+        ]
+        if binary_version:
+            args += ["--binary-version", binary_version]
+        if binary_sha256:
+            args += ["--binary-sha256", binary_sha256]
+        if source:
+            args += ["--source", source]
+        self.command(target, args)
+
+    def hub_install(self, hub_cfg, command, release, pending_release=None, watch_seconds=None):
+        target = self._hub_target(hub_cfg)
+        args = ["python3", "-B", release / "runtime/hub_install.py", command, release]
+        if pending_release and pending_release != release:
+            args += ["--pending-release", pending_release]
+        if command == "deploy" and watch_seconds is not None:
+            args += ["--watch-seconds", str(watch_seconds)]
+        try:
+            self.command(target, args)
+        except subprocess.CalledProcessError as error:
+            if command == "deploy" and error.returncode == RESTORED_EXIT_CODE:
+                raise DeployRestoredError(
+                    f"Hub deploy failed on {hub_cfg['host']} and restored the previous hub"
+                ) from error
+            raise
 
     def install(self, host, command, release, team, pending_release=None):
         args = ["python3", "-B", release / "runtime/install.py", command,
@@ -237,19 +290,105 @@ def check_developer_tools(fleet, args, transport):
                            "see the output above for the reason and the fix") from error
 
 
+def rollout_hub(hub_cfg, release, transport, hub_state_path, worker_state_path=None,
+                watch_seconds=None):
+    if hub_state_path.exists():
+        raise RuntimeError(
+            f"Interrupted hub rollout recorded in {hub_state_path}; run rollback-hub first"
+        )
+    if worker_state_path is not None and worker_state_path.exists():
+        raise RuntimeError(
+            f"Interrupted worker rollout recorded in {worker_state_path}; roll back that host first"
+        )
+    transport.hub_install(hub_cfg, "preflight", release)
+    save(hub_state_path, {"host": hub_cfg["host"], "release": str(release)})
+    print(f"--- Deploying NativeLink hub on {hub_cfg['host']} from {release}", flush=True)
+    try:
+        transport.hub_install(hub_cfg, "deploy", release, watch_seconds=watch_seconds)
+    except DeployRestoredError:
+        hub_state_path.unlink(missing_ok=True)
+        raise
+    hub_state_path.unlink()
+
+
+def rollback_hub(hub_cfg, args, transport, hub_state_path):
+    pending = json.loads(hub_state_path.read_text()) if hub_state_path.exists() else None
+    release = args.release or (pending or {}).get("release")
+    if not release:
+        raise ValueError(
+            "No pending hub rollout recorded; pass --release naming an installed hub release directory"
+        )
+    path = Path(release)
+    if path.parent != Path(hub_cfg["install_dir"]) / "releases":
+        raise ValueError("Hub rollback must name an installed hub release directory")
+    pending_release = Path(pending["release"]) if pending else None
+    transport.hub_install(
+        hub_cfg,
+        "recover_pending" if pending else "rollback",
+        path,
+        pending_release=pending_release,
+    )
+    if pending:
+        hub_state_path.unlink()
+
+
+def _load_hub_cfg():
+    here = Path(__file__).resolve().parent
+    hub_json5 = (here.parent / "hub.json5").read_text()
+    return hub_config(here / "hub.json", hub_json5_text=hub_json5)
+
+
+def _verify_linux_artifact(artifacts_dir, temp_dir, fleet, expected_hub_cfg=None):
+    archive = artifacts_dir / "linux-x86_64.tar.gz"
+    checksum = archive.with_suffix(".gz.sha256").read_text().split()[0]
+    root = Path(temp_dir) / "linux-x86_64"
+    unpack(archive, checksum, root)
+    manifest = verify(root)
+    if manifest["version"] != artifacts_dir.name:
+        raise RuntimeError("Artifact version differs from selected release directory")
+    if manifest["platform"] != "linux-x86_64":
+        raise RuntimeError("Release platform is not linux-x86_64")
+    if inventory(root / "hosts.json") != fleet:
+        raise RuntimeError("Artifact inventory differs from controller checkout")
+    artifact_hub = hub_config(root / "hub.json", hub_json5_text=(root / "hub/hub.json5").read_text())
+    if expected_hub_cfg is not None and artifact_hub != expected_hub_cfg:
+        raise RuntimeError("Artifact hub config differs from controller checkout")
+    return archive, root, manifest, artifact_hub
+
+
+def _binary_version_best_effort(binary):
+    try:
+        proc = subprocess.run([str(binary), "--version"], check=True, text=True, capture_output=True)
+        return proc.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network",
-                                           "check-developer-tools"))
+    parser.add_argument(
+        "command",
+        choices=(
+            "deploy",
+            "rollback",
+            "grant-local-network",
+            "check-developer-tools",
+            "deploy-hub",
+            "rollback-hub",
+            "record-release",
+        ),
+    )
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
     parser.add_argument("--identity", required=True, type=Path)
     parser.add_argument("--known-hosts", required=True, type=Path)
-    parser.add_argument("--team", required=True)
+    parser.add_argument("--team", default="")
+    parser.add_argument("--watch-seconds", type=int, default=None)
     args = parser.parse_args(argv)
     fleet = inventory(Path(__file__).with_name("hosts.json"))
-    if not re.fullmatch(r"[A-Z0-9]{10}", args.team):
+    hub_commands = ("deploy-hub", "rollback-hub", "record-release")
+    if args.command not in hub_commands and not re.fullmatch(r"[A-Z0-9]{10}", args.team or ""):
         raise ValueError("Expected Apple team ID is required")
     if args.command == "grant-local-network":
         if not args.host or not args.release or not Path(args.release).is_absolute():
@@ -268,9 +407,64 @@ def main(argv=None):
     state_dir = controller_state_dir(fleet)
     state_dir.mkdir(exist_ok=True)
     state_path = state_dir / "pending.json"
+    hub_state_path = state_dir / "hub-pending.json"
+    bootstrap = Path(__file__).with_name("bundle.py")
     with (state_dir / "fleet.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         transport = Transport(args.identity, args.known_hosts)
+        if args.command == "rollback-hub":
+            rollback_hub(_load_hub_cfg(), args, transport, hub_state_path)
+            return
+        if args.command == "record-release":
+            if not args.artifacts:
+                raise ValueError("--artifacts is required")
+            hub_cfg = _load_hub_cfg()
+            with tempfile.TemporaryDirectory(dir=state_dir) as temp:
+                _, root, manifest, _ = _verify_linux_artifact(args.artifacts, temp, fleet, hub_cfg)
+                hub_bin = root / "hub/nativelink"
+                transport.record_latest(
+                    hub_cfg,
+                    "built",
+                    manifest["version"],
+                    bootstrap,
+                    binary_version=_binary_version_best_effort(hub_bin),
+                    binary_sha256=digest(hub_bin),
+                    source="main-build",
+                )
+            return
+        if args.command == "deploy-hub":
+            if not args.artifacts:
+                raise ValueError("--artifacts is required")
+            if state_path.exists():
+                raise RuntimeError("Recover pending worker host before deploying hub")
+            if hub_state_path.exists():
+                raise RuntimeError("Recover pending hub rollout before staging another release")
+            hub_cfg = _load_hub_cfg()
+            with tempfile.TemporaryDirectory(dir=state_dir) as temp:
+                archive, root, manifest, _ = _verify_linux_artifact(
+                    args.artifacts, temp, fleet, hub_cfg
+                )
+                hub_bin = root / "hub/nativelink"
+                version = manifest["version"]
+                staged = transport.stage_hub(hub_cfg, archive, version, bootstrap)
+                transport.record_latest(
+                    hub_cfg,
+                    "approved",
+                    version,
+                    bootstrap,
+                    binary_version=_binary_version_best_effort(hub_bin),
+                    binary_sha256=digest(hub_bin),
+                    source="hub",
+                )
+                rollout_hub(
+                    hub_cfg,
+                    staged,
+                    transport,
+                    hub_state_path,
+                    worker_state_path=state_path,
+                    watch_seconds=args.watch_seconds,
+                )
+            return
         scheduler = Scheduler(fleet["admin"])
         if args.command == "rollback":
             rollback_host(fleet, args, transport, state_path)
@@ -282,8 +476,12 @@ def main(argv=None):
             raise ValueError("--artifacts is required")
         if state_path.exists():
             raise RuntimeError("Recover pending host before staging another release")
+        if hub_state_path.exists():
+            raise RuntimeError("Recover pending hub rollout before staging another release")
         releases = {}
         version = None
+        hub_bin_ver = ""
+        hub_bin_sha = ""
         with tempfile.TemporaryDirectory(dir=state_dir) as temp:
             for platform in sorted({h["platform"] for h in fleet["hosts"]}):
                 archive = args.artifacts / f"{platform}.tar.gz"
@@ -298,13 +496,26 @@ def main(argv=None):
                 version = manifest["version"]
                 if inventory(root / "hosts.json") != fleet:
                     raise RuntimeError("Artifact inventory differs from controller checkout")
+                if platform == "linux-x86_64" and (root / "hub/nativelink").is_file():
+                    hub_bin_ver = _binary_version_best_effort(root / "hub/nativelink")
+                    hub_bin_sha = digest(root / "hub/nativelink")
             hosts = copy.deepcopy(fleet["hosts"])
             annotate_installed_slots(hosts, transport)
             fleet_ready(scheduler, hosts)
+            hub_cfg = _load_hub_cfg()
+            transport.record_latest(
+                hub_cfg,
+                "approved",
+                version,
+                bootstrap,
+                binary_version=hub_bin_ver,
+                binary_sha256=hub_bin_sha,
+                source="workers",
+            )
             for host in hosts:
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
                 releases[host["name"]] = transport.stage(
-                    host, archive, version, Path(__file__).with_name("bundle.py"))
+                    host, archive, version, bootstrap)
             rollout(hosts, releases, transport, scheduler, args.team, state_path)
 
 

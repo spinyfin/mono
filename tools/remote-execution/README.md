@@ -648,7 +648,7 @@ On a Mac worker the same helper applies to files that are installed unmodified (
 
 ### Updating the hub's binary
 
-The Linux gated release now includes a separately built and tested hub binary, reporting `nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire`. Follow the [hub zstd CAS rollout](nativelink/release/README.md#hub-zstd-cas-rollout): save and install the binary, config, environment, and exporter together during an owner-run maintenance window. The worker controller does not install the hub artifact. A binary-only update is insufficient because at-rest compression requires a new empty namespace. Keep the old raw CAS directories untouched for rollback.
+The Linux gated release includes a separately built and tested hub binary (`nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire`), `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. Approve **"Roll out NativeLink hub `<version>`?"** on a main release build to deploy them automatically through the [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout) (preflight diffs and disk budget, snapshot, declared one-time data-directory retirement, health/worker/probe verification, ByteStream watch window, and automatic rollback on failure; restarting the hub interrupts in-flight actions). The worker rollout gate stays independent and does not restart the hub.
 
 ### The hub unit and the host's memory
 

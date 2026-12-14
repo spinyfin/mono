@@ -3,11 +3,13 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import tarfile
 import tempfile
+import time
 
 
 def digest(path):
@@ -68,7 +70,7 @@ def unpack(archive, checksum, destination):
 
 
 def pack(repo, binaries, output, version, platform):
-    from config import inventory, render
+    from config import hub_config, inventory, render, render_hub_env
 
     source = repo / "tools/remote-execution/nativelink"
     fleet = inventory(source / "release/hosts.json")
@@ -78,12 +80,19 @@ def pack(repo, binaries, output, version, platform):
         for name in ("nativelink", "release-probe"):
             shutil.copy2(binaries / name, root / name)
         if platform == "linux-x86_64":
-            # The hub is a separate artifact, installed by the owner during a
-            # maintenance window. The worker controller never installs it.
+            # The hub is deployed by its own gated release step, independent of
+            # the worker rollout. Keep its binary, config, rendered hub.env,
+            # exporter, and Grafana alert rules in the checksummed bundle.
+            hub_json5_text = (source / "hub.json5").read_text()
+            hub_cfg = hub_config(source / "release/hub.json", hub_json5_text=hub_json5_text)
             (root / "hub").mkdir()
             shutil.copy2(binaries / "hub/nativelink", root / "hub/nativelink")
             for name in ("hub.json5", "worker-slots-exporter.py"):
                 shutil.copy2(source / name, root / "hub" / name)
+            (root / "hub/hub.env").write_bytes(render_hub_env(hub_cfg, hub_json5_text=hub_json5_text))
+            alerts_src = repo / "tools/remote-execution/grafana/alerting/nativelink-hub.yaml"
+            shutil.copy2(alerts_src, root / "hub/nativelink-hub-alerts.yaml")
+            shutil.copy2(source / "release/hub.json", root / "hub.json")
         # Preserve the pinned upstream's license with the binary.
         shutil.copy2(binaries / "LICENSE", root / "LICENSE")
         for path in (source / "release").glob("*.py"):
@@ -112,6 +121,52 @@ def pack(repo, binaries, output, version, platform):
         archive.with_suffix(".gz.sha256").write_text(f"{digest(archive)}  {archive.name}\n")
 
 
+def record_latest(install_dir, kind, version, binary_version="", binary_sha256="",
+                  source="", now=None):
+    """Monotonically record the latest built or approved release metadata for drift alerting."""
+    if kind not in ("built", "approved"):
+        raise ValueError(f"Invalid release-latest kind: {kind!r}")
+    match = re.fullmatch(r"([0-9]+)-([a-f0-9]{40})", str(version))
+    if not match:
+        raise ValueError(f"Invalid release version: {version!r}")
+    build_number, commit = int(match.group(1)), match.group(2)
+    root = Path(install_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"release-latest-{kind}.json"
+    existing = json.loads(path.read_text()) if path.exists() else {}
+    existing_build = int(existing.get("build_number") or 0)
+    ts = int(time.time() if now is None else now)
+    if existing_build > build_number:
+        return existing
+    if existing_build == build_number and existing.get("version") == version:
+        ts = int(existing.get("recorded_at") or ts)
+    payload = {
+        "version": version,
+        "build_number": build_number,
+        "commit": commit,
+        "recorded_at": ts,
+    }
+    if binary_version:
+        payload["binary_version"] = binary_version
+    elif existing.get("binary_version") and existing.get("version") == version:
+        payload["binary_version"] = existing["binary_version"]
+    if binary_sha256:
+        payload["binary_sha256"] = binary_sha256
+    elif existing.get("binary_sha256") and existing.get("version") == version:
+        payload["binary_sha256"] = existing["binary_sha256"]
+    if source:
+        payload["source"] = source
+    data = (json.dumps(payload, indent=2) + "\n").encode()
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as temp:
+        temp.write(data)
+        temp.flush()
+        os.fsync(temp.fileno())
+        tmp_name = temp.name
+    os.chmod(tmp_name, 0o644)
+    os.replace(tmp_name, path)
+    return payload
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -124,6 +179,19 @@ if __name__ == "__main__":
     extract.add_argument("archive", type=Path)
     extract.add_argument("checksum")
     extract.add_argument("destination", type=Path)
+    rec = commands.add_parser("record-latest")
+    rec.add_argument("--install-dir", required=True, type=Path)
+    rec.add_argument("--kind", required=True, choices=("built", "approved"))
+    rec.add_argument("--version", required=True)
+    rec.add_argument("--binary-version", default="")
+    rec.add_argument("--binary-sha256", default="")
+    rec.add_argument("--source", default="")
     args = vars(parser.parse_args())
     command = args.pop("command")
-    (pack if command == "pack" else unpack)(**args)
+    if command == "pack":
+        pack(**args)
+    elif command == "unpack":
+        unpack(**args)
+    else:
+        payload = record_latest(**args)
+        print(f"recorded latest {args['kind']} release: {payload['version']}", flush=True)

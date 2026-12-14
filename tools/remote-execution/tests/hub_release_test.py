@@ -1,0 +1,718 @@
+"""Unit and integration tests for gated NativeLink hub rollout, retirement, and rollback."""
+
+import contextlib
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+REPO = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
+SOURCE = REPO / "tools/remote-execution/nativelink"
+sys.path.insert(0, str(SOURCE / "release"))
+
+import bundle
+import config
+import controller
+import hub_install
+import install
+
+
+class FakeHubRuntime:
+    """In-memory service + journal adapter for deterministic hub rollout tests."""
+
+    def __init__(self, install_dir, alerts_file=None):
+        self.install_dir = Path(install_dir)
+        self.alerts_file = Path(alerts_file) if alerts_file else None
+        self.active = True
+        self.pid = 1000
+        self.exporter_up = True
+        self.running_sha = None
+        self.running_env_map = None
+        self.journal = []
+        self.events = []
+        self.preflight_error = None
+        self.start_hook = None
+        self.exporter_restart_error = None
+        self.alerts_sync_error = None
+
+    def preflight(self):
+        self.events.append("preflight")
+        if self.preflight_error:
+            raise self.preflight_error
+
+    def is_active(self):
+        return self.active
+
+    def main_pid(self):
+        return self.pid if self.active else 0
+
+    def running_binary_digest(self):
+        if self.running_sha is not None:
+            return self.running_sha
+        binary = self.install_dir / "nativelink"
+        return bundle.digest(binary) if binary.is_file() else None
+
+    def running_env(self):
+        if self.running_env_map is not None:
+            return dict(self.running_env_map)
+        env_path = self.install_dir / "hub.env"
+        return config.parse_hub_env(env_path.read_text()) if env_path.is_file() else None
+
+    def stop(self):
+        self.events.append("stop")
+        self.active = False
+
+    def start(self):
+        self.events.append("start")
+        self.active = True
+        self.pid += 1
+        self.running_sha = bundle.digest(self.install_dir / "nativelink")
+        self.running_env_map = config.parse_hub_env((self.install_dir / "hub.env").read_text())
+        if self.start_hook:
+            self.start_hook(self.pid)
+        return self.pid
+
+    def restart_exporter(self):
+        self.events.append("restart_exporter")
+        if self.exporter_restart_error:
+            raise self.exporter_restart_error
+        self.exporter_up = True
+
+    def exporter_active(self):
+        return self.exporter_up
+
+    def journal_cursor(self):
+        return len(self.journal)
+
+    def read_journal_since(self, cursor, since_epoch=None):
+        idx = int(cursor or 0)
+        return len(self.journal), list(self.journal[idx:])
+
+    def read_alerts(self, dest_path):
+        if self.alerts_file and self.alerts_file.exists():
+            return self.alerts_file.read_text()
+        return None
+
+    def sync_alerts(self, candidate_path, dest_path):
+        self.events.append("sync_alerts")
+        if self.alerts_sync_error:
+            raise self.alerts_sync_error
+        if not self.alerts_file:
+            return False
+        desired = Path(candidate_path).read_text()
+        if self.alerts_file.exists() and self.alerts_file.read_text() == desired:
+            return False
+        self.alerts_file.parent.mkdir(parents=True, exist_ok=True)
+        self.alerts_file.write_text(desired)
+        return True
+
+
+def _fake_statvfs(total_bytes, used_bytes):
+    block_size = 4096
+    blocks = total_bytes // block_size
+    used_blocks = used_bytes // block_size
+    bfree = max(0, blocks - used_blocks)
+    return types.SimpleNamespace(f_blocks=blocks, f_bfree=bfree, f_frsize=block_size)
+
+
+class HubReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.hub_json5_text = (SOURCE / "hub.json5").read_text()
+        self.fleet = config.inventory(SOURCE / "release/hosts.json")
+        self.hub_cfg = config.hub_config(
+            SOURCE / "release/hub.json", hub_json5_text=self.hub_json5_text
+        )
+
+    def _pack_linux(self, version="36610-" + "a" * 40, hub_bin_content="hub-bin-v2",
+                    hub_cfg_override=None, exporter_extra=""):
+        binaries = self.root / f"bins-{version}"
+        binaries.mkdir(exist_ok=True)
+        for name in ("nativelink", "release-probe", "LICENSE"):
+            (binaries / name).write_text("worker-" + version)
+        (binaries / "hub").mkdir(exist_ok=True)
+        (binaries / "hub/nativelink").write_text(hub_bin_content)
+        output = self.root / f"out-{version}"
+        bundle.pack(REPO, binaries, output, version, "linux-x86_64")
+        archive = output / "linux-x86_64.tar.gz"
+        release = self.root / f"releases/{version}"
+        bundle.unpack(archive, bundle.digest(archive), release)
+        if hub_cfg_override is not None or exporter_extra:
+            if hub_cfg_override is not None:
+                hub_json = release / "hub.json"
+                hub_json.chmod(0o644)
+                hub_json.write_text(json.dumps(hub_cfg_override, indent=2) + "\n")
+                (release / "hub/hub.env").write_bytes(
+                    config.render_hub_env(hub_cfg_override, hub_json5_text=self.hub_json5_text)
+                )
+            if exporter_extra:
+                exp = release / "hub/worker-slots-exporter.py"
+                exp.chmod(0o755)
+                exp.write_text(exp.read_text() + exporter_extra)
+            manifest = json.loads((release / "manifest.json").read_text())
+            manifest["files"] = {name: bundle.digest(release / name) for name in manifest["files"]}
+            (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        return archive, release
+
+    def _setup_installed_hub(self, binary_content="hub-bin-v1", env_override=None,
+                             retirements=None, alerts_content="apiVersion: 1\nold: true\n"):
+        install_dir = self.root / "installed-hub"
+        install_dir.mkdir(parents=True, exist_ok=True)
+        data_dir = self.root / "hub-data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "ac-content").mkdir(exist_ok=True)
+        (data_dir / "ac-content/keep").write_text("ac-entry")
+        cfg = copy.deepcopy(self.hub_cfg)
+        cfg["install_dir"] = str(install_dir)
+        cfg["data_dir"] = str(data_dir)
+        cfg["watch_window_seconds"] = 0
+        if retirements is not None:
+            cfg["data_retirements"] = retirements
+        (install_dir / "nativelink").write_text(binary_content)
+        (install_dir / "nativelink").chmod(0o755)
+        (install_dir / "hub.json5").write_bytes((SOURCE / "hub.json5").read_bytes())
+        if env_override is not None:
+            (install_dir / "hub.env").write_text(env_override)
+        else:
+            (install_dir / "hub.env").write_bytes(
+                config.render_hub_env(cfg, hub_json5_text=self.hub_json5_text)
+            )
+        (install_dir / "worker-slots-exporter.py").write_bytes(
+            (SOURCE / "worker-slots-exporter.py").read_bytes()
+        )
+        (install_dir / "worker-slots-exporter.py").chmod(0o755)
+        alerts_file = self.root / "grafana/nativelink-hub.yaml"
+        alerts_file.parent.mkdir(parents=True, exist_ok=True)
+        alerts_file.write_text(alerts_content)
+        cfg["alerts_dest"] = str(alerts_file)
+        runtime = FakeHubRuntime(install_dir, alerts_file=alerts_file)
+        return install_dir, data_dir, cfg, runtime, alerts_file
+
+    def _mock_scheduler(self, hosts=("headcrash", "anaplian")):
+        scheduler = Mock()
+        rows = [
+            {
+                "id": f"{name}-worker-1",
+                "max_inflight_tasks": 12,
+                "running_actions": 0,
+                "is_paused": False,
+                "is_draining": False,
+                "platform_properties": {
+                    "worker-host": name,
+                    "OSFamily": "linux" if name == "headcrash" else "macos",
+                },
+            }
+            for name in hosts
+        ]
+        scheduler.workers.return_value = rows
+        return scheduler
+
+    def test_hub_json_and_rendered_hub_env_match_declared_production_values(self):
+        env_bytes = config.render_hub_env(self.hub_cfg, hub_json5_text=self.hub_json5_text)
+        expected = (
+            "NL_HUB_DATA=/mnt/cache/nativelink\n"
+            "NL_HUB_CAS_LARGE_MAX_BYTES=3400000000000\n"
+            "NL_HUB_CLIENT_LISTEN=0.0.0.0:50051\n"
+            "NL_HUB_WORKER_LISTEN=0.0.0.0:50061\n"
+            "NL_HUB_ADMIN_LISTEN=127.0.0.1:50071\n"
+            "NL_HEALTH_EXPECTED_WORKERS=13\n"
+        ).encode()
+        self.assertEqual(env_bytes, expected)
+        self.assertNotIn(b"NL_HUB_CAS_MAX_BYTES", env_bytes)
+        env_map = config.parse_hub_env(env_bytes.decode())
+        for var in config.hub_config_env_refs(self.hub_json5_text):
+            self.assertIn(var, env_map)
+
+    def test_hub_config_rejects_unsafe_retirements_and_bad_settings(self):
+        cases = [
+            ("non-loopback admin", lambda c: c.update(admin_listen="0.0.0.0:50071"), "loopback"),
+            ("cap mismatch", lambda c: c.update(cas_small_max_bytes=123), "differs from hub.json5"),
+            ("ac cap mismatch", lambda c: c.update(ac_max_bytes=123), "differs from hub.json5"),
+            ("path traversal", lambda c: c.update(data_retirements=[{"id": "r1", "paths": ["../etc"]}]), "Unsafe hub data retirement"),
+            ("nested slash", lambda c: c.update(data_retirements=[{"id": "r1", "paths": ["a/b"]}]), "Unsafe hub data retirement"),
+            ("active store without opt-in", lambda c: c.update(data_retirements=[{"id": "r1", "paths": ["cas-zstd-small-content-v1"]}]), "allow_active_reset"),
+            ("ac-content without opt-in", lambda c: c.update(data_retirements=[{"id": "r1", "paths": ["ac-content"]}]), "allow_active_reset"),
+            ("duplicate retirement id", lambda c: c.update(data_retirements=[{"id": "r1", "paths": ["cas-tmp"]}, {"id": "r1", "paths": ["cas-content"]}]), "duplicate"),
+        ]
+        for label, mutate, pattern in cases:
+            with self.subTest(case=label):
+                bad = copy.deepcopy(self.hub_cfg)
+                mutate(bad)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    config.hub_config(bad, hub_json5_text=self.hub_json5_text)
+
+        # Explicit allow_active_reset=True is accepted for deliberate cold resets.
+        reset_ok = copy.deepcopy(self.hub_cfg)
+        reset_ok["data_retirements"] = [
+            {"id": "cold-reset", "paths": ["cas-zstd-small-content-v1"], "allow_active_reset": True}
+        ]
+        config.hub_config(reset_ok, hub_json5_text=self.hub_json5_text)
+
+    def test_linux_bundle_includes_checksummed_hub_env_config_and_alerts(self):
+        _, release = self._pack_linux()
+        manifest = bundle.verify(release)
+        for name in (
+            "hub.json",
+            "hub/nativelink",
+            "hub/hub.json5",
+            "hub/hub.env",
+            "hub/worker-slots-exporter.py",
+            "hub/nativelink-hub-alerts.yaml",
+        ):
+            self.assertIn(name, manifest["files"])
+        self.assertEqual(
+            (release / "hub/hub.env").read_bytes(),
+            config.render_hub_env(self.hub_cfg, hub_json5_text=self.hub_json5_text),
+        )
+        (release / "hub/hub.env").write_text("tampered\n")
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            bundle.verify(release)
+
+    def test_disk_budget_credits_retired_dirs_counts_active_once_and_fails_closed(self):
+        data_dir = self.root / "budget-data"
+        data_dir.mkdir()
+        for rel in ("cas-content", "cas-tmp", "ac-content", "cas-zstd-small-content-v1", "cas-zstd-large-content-v1"):
+            (data_dir / rel).mkdir()
+        layout = config.hub_store_layout(self.hub_json5_text)
+        fs_total = 3_936_818_806_784
+
+        # First rollout with 3.73 TB old raw CAS being retired: passes (<95%).
+        sizes = {
+            str(data_dir / "cas-content"): 3_734_750_000_000,
+            str(data_dir / "cas-tmp"): 1_560_000_000,
+            str(data_dir / "ac-content"): 5_200_000_000,
+        }
+        retire = [{"id": "retire-raw", "paths": ["cas-content", "cas-tmp"]}]
+        report = hub_install.check_disk_budget(
+            data_dir, self.hub_cfg, layout, retire,
+            statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_743_940_000_000),
+            du_fn=lambda p: sizes.get(str(p), 0),
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertLessEqual(report["projected"], report["limit"])
+
+        # Without retiring cas-content, projected usage explodes past 95% -> fails closed.
+        no_retire = hub_install.check_disk_budget(
+            data_dir, self.hub_cfg, layout, [],
+            statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_743_940_000_000),
+            du_fn=lambda p: sizes.get(str(p), 0),
+        )
+        self.assertFalse(no_retire["ok"])
+
+        # Subsequent rollout with warm zstd CAS (300 GB small + 3.4 TB large + 20 GB AC):
+        # active stores are counted once, not double-counted.
+        warm_sizes = {
+            str(data_dir / "cas-zstd-small-content-v1"): 300_000_000_000,
+            str(data_dir / "cas-zstd-large-content-v1"): 3_400_000_000_000,
+            str(data_dir / "ac-content"): 20_000_000_000,
+        }
+        warm = hub_install.check_disk_budget(
+            data_dir, self.hub_cfg, layout, [],
+            statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_723_000_000_000),
+            du_fn=lambda p: warm_sizes.get(str(p), 0),
+        )
+        self.assertTrue(warm["ok"], warm)
+
+        # Excessive large cap (>95%) fails closed.
+        oversized = copy.deepcopy(self.hub_cfg)
+        oversized["cas_large_max_bytes"] = 3_500_000_000_000
+        bad = hub_install.check_disk_budget(
+            data_dir, oversized, layout, [],
+            statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_723_000_000_000),
+            du_fn=lambda p: warm_sizes.get(str(p), 0),
+        )
+        self.assertFalse(bad["ok"])
+
+        # Colocated worker sharing the same st_dev reserves remaining worker cap growth.
+        worker_dir = self.root / "shared-worker"
+        worker_dir.mkdir()
+        shared = hub_install.check_disk_budget(
+            data_dir, self.hub_cfg, layout, [],
+            worker_host={"data": str(worker_dir), "store_cap": 150_000_000_000},
+            statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_723_000_000_000),
+            du_fn=lambda p: warm_sizes.get(str(p), 0),
+        )
+        self.assertTrue(shared["same_fs_worker"])
+        self.assertEqual(shared["worker_reserve"], 150_000_000_000)
+        self.assertFalse(shared["ok"])
+
+        # Worker on a separate filesystem (/mnt/ssd vs /mnt/cache) adds 0 reserve.
+        separate = hub_install.check_disk_budget(
+            data_dir, self.hub_cfg, layout, [],
+            worker_host={"data": str(worker_dir), "store_cap": 150_000_000_000},
+            statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_723_000_000_000),
+            du_fn=lambda p: warm_sizes.get(str(p), 0),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+        )
+        self.assertFalse(separate["same_fs_worker"])
+        self.assertEqual(separate["worker_reserve"], 0)
+        self.assertTrue(separate["ok"])
+
+    def test_bytestream_error_classifier_catches_all_2026_12_11_classes_and_ignores_not_found(self):
+        def jline(fields, level="ERROR", target="nativelink_service::bytestream_server"):
+            return json.dumps({"timestamp": "2026-12-11T22:04:30Z", "level": level, "target": target, "fields": fields})
+
+        cases = [
+            (jline({"error": 'code: \'Internal error\', message: "Error receiving first message in stream : Could not unwrap first stream message"'}),
+             "error_receiving_first_message"),
+            (jline({"error": 'code: \'Deadline expired before operation could complete\', message: "Compressed upload idle timeout (60s) elapsed waiting for the next WriteRequest : In ByteStreamServer::write_compressed"'}),
+             "compressed_upload_idle_timeout"),
+            (jline({"error": 'code: \'Client specified an invalid argument\', message: "Expected WriteRequest struct in stream (got None) : In ByteStreamServer::write_compressed"'}),
+             "expected_write_request_struct"),
+            (jline({"error": 'code: \'Client specified an invalid argument\', message: "Zstd decode failed in zstd store staging: decoded output exceeded digest size 10779 in zstd store : In ByteStreamServer::write_compressed"'}),
+             "zstd_decode_failed_staging"),
+            (jline({"error": 'code: \'Deadline expired before operation could complete\', message: "Upload deadline exceeded : In ByteStreamServer::write"'}),
+             "bytestream_deadline_expired"),
+            # Cold-cache NotFound is expected and must NOT trigger rollback.
+            (jline({"response": 'Error { code: NotFound, messages: ["abc-123 not found in filesystem store here"] }'}),
+             None),
+            # Non-ByteStream deadline message is not a ByteStream failure.
+            (jline({"message": "Deadline expired before operation could complete"}, target="nativelink_scheduler::simple_scheduler"),
+             None),
+        ]
+        for line, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(hub_install.classify_bytestream_error(line), expected)
+
+    def test_clean_noop_deploy_skips_restart_when_bytes_match_and_retirements_absent(self):
+        install_dir, data_dir, cfg, runtime, alerts_file = self._setup_installed_hub(
+            binary_content="hub-bin-same",
+            retirements=[{"id": "2026-12-14-raw-cas", "paths": ["cas-content", "cas-tmp"]}],
+        )
+        _, release = self._pack_linux(
+            version="36603-" + "a" * 40,
+            hub_bin_content="hub-bin-same",
+            hub_cfg_override=cfg,
+        )
+        scheduler = self._mock_scheduler()
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_200_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+zstd",
+            sleep_fn=lambda _: None,
+        )
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            inst.deploy()
+        out = stdout.getvalue()
+        self.assertIn("preflight hub binary unchanged", out)
+        self.assertIn("preflight hub config unchanged: hub.json5", out)
+        self.assertIn("preflight hub config unchanged: hub.env", out)
+        self.assertIn("ABSENT (no-op)", out)
+        self.assertIn("skipped hub restart", out)
+        self.assertNotIn("stop", runtime.events)
+        self.assertNotIn("start", runtime.events)
+        self.assertIn("sync_alerts", runtime.events)
+        self.assertTrue((data_dir / "ac-content/keep").exists())
+        saved = json.loads(inst.state_path.read_text())
+        self.assertEqual(saved["version"], "36603-" + "a" * 40)
+        self.assertEqual(saved["build_number"], 36603)
+        self.assertIn("2026-12-14-raw-cas", saved["applied_retirements"])
+
+    def test_deploy_retires_declared_dirs_once_preserves_ac_and_commits(self):
+        install_dir, data_dir, cfg, runtime, alerts_file = self._setup_installed_hub(
+            binary_content="hub-bin-old",
+            env_override=(
+                f"NL_HUB_DATA={self.root / 'hub-data'}\n"
+                "NL_HUB_CAS_MAX_BYTES=3734977866444\n"
+                "NL_HUB_CLIENT_LISTEN=0.0.0.0:50051\n"
+                "NL_HUB_WORKER_LISTEN=0.0.0.0:50061\n"
+                "NL_HUB_ADMIN_LISTEN=127.0.0.1:50071\n"
+                "NL_HEALTH_EXPECTED_WORKERS=13\n"
+            ),
+            retirements=[{"id": "2026-12-14-raw-cas", "paths": ["cas-content", "cas-tmp", "already-gone"]}],
+        )
+        (data_dir / "cas-content").mkdir()
+        (data_dir / "cas-content/blob").write_text("old-raw")
+        (data_dir / "cas-tmp").mkdir()
+        (data_dir / "cas-tmp/tmpblob").write_text("old-tmp")
+        (data_dir / "unrelated-dir").mkdir()
+        (data_dir / "unrelated-dir/keep").write_text("untouched")
+
+        _, release = self._pack_linux(
+            version="36610-" + "b" * 40,
+            hub_bin_content="hub-bin-new",
+            hub_cfg_override=cfg,
+        )
+        scheduler = self._mock_scheduler()
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 3_740_000_000_000),
+            du_fn=lambda p: 3_734_000_000_000 if Path(p).name == "cas-content" else 0,
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda p: "nativelink 1.8.6+new" if "36610" in str(p) else "nativelink 1.8.6+old",
+            sleep_fn=lambda _: None,
+        )
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            inst.deploy()
+        out = stdout.getvalue()
+        self.assertIn("NOTICE: Restarting the NativeLink hub interrupts in-flight remote actions", out)
+        self.assertIn("-installed: nativelink 1.8.6+old", out)
+        self.assertIn("+candidate: nativelink 1.8.6+new", out)
+        self.assertIn("-NL_HUB_CAS_MAX_BYTES=3734977866444", out)
+        self.assertIn("+NL_HUB_CAS_LARGE_MAX_BYTES=3400000000000", out)
+        self.assertIn("DELETE", out)
+        self.assertIn("ABSENT (no-op)", out)
+        self.assertEqual(runtime.events[:4], ["preflight", "stop", "start", "restart_exporter"])
+        self.assertFalse((data_dir / "cas-content").exists())
+        self.assertFalse((data_dir / "cas-tmp").exists())
+        self.assertTrue((data_dir / "ac-content/keep").exists())
+        self.assertTrue((data_dir / "unrelated-dir/keep").exists())
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-new")
+        self.assertIn("NL_HUB_CAS_LARGE_MAX_BYTES=3400000000000", (install_dir / "hub.env").read_text())
+        self.assertEqual(
+            alerts_file.read_text(),
+            (REPO / "tools/remote-execution/grafana/alerting/nativelink-hub.yaml").read_text(),
+        )
+
+        # Next release must NOT re-apply an already-committed retirement ID.
+        (data_dir / "cas-content").mkdir()
+        (data_dir / "cas-content/recreated").write_text("must-stay")
+        _, release2 = self._pack_linux(
+            version="36611-" + "c" * 40,
+            hub_bin_content="hub-bin-v3",
+            hub_cfg_override=cfg,
+        )
+        inst2 = hub_install.HubInstallation(
+            release2, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+v3",
+            sleep_fn=lambda _: None,
+        )
+        inst2.deploy()
+        self.assertTrue((data_dir / "cas-content/recreated").exists())
+
+    def test_bytestream_error_in_watch_window_triggers_automatic_rollback_and_reports_counts(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-good")
+        old_env = (install_dir / "hub.env").read_text()
+        _, release = self._pack_linux(
+            version="36620-" + "d" * 40,
+            hub_bin_content="hub-bin-bad",
+            hub_cfg_override=cfg,
+        )
+        starts = []
+
+        def on_start(pid):
+            starts.append(pid)
+            if len(starts) == 1:
+                runtime.journal.append(json.dumps({
+                    "timestamp": "2026-12-14T22:00:01Z",
+                    "level": "ERROR",
+                    "target": "nativelink_service::bytestream_server",
+                    "fields": {"response": 'Error { code: NotFound, messages: ["x not found in filesystem store here"] }'},
+                }))
+                runtime.journal.append(json.dumps({
+                    "timestamp": "2026-12-14T22:00:02Z",
+                    "level": "ERROR",
+                    "target": "nativelink_service::bytestream_server",
+                    "fields": {"error": 'code: \'Internal error\', message: "Error receiving first message in stream : Could not unwrap first stream message"'},
+                }))
+                runtime.journal.append(json.dumps({
+                    "timestamp": "2026-12-14T22:00:03Z",
+                    "level": "ERROR",
+                    "target": "nativelink_service::bytestream_server",
+                    "fields": {"error": 'code: \'Client specified an invalid argument\', message: "Zstd decode failed in zstd store staging: decoded output exceeded digest size 100"'},
+                }))
+
+        runtime.start_hook = on_start
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+            sleep_fn=lambda _: None,
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaisesRegex(
+                install.RestoredAfterFailure,
+                "error_receiving_first_message=1.*zstd_decode_failed_staging=1",
+            ):
+                inst.deploy()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-good")
+        self.assertEqual((install_dir / "hub.env").read_text(), old_env)
+        saved = json.loads(inst.state_path.read_text())
+        self.assertNotIn("pending", saved)
+        self.assertIn("ByteStream verification failed with 2 error(s)", stderr.getvalue())
+        self.assertEqual(len(starts), 2)
+
+    def test_failed_preflight_never_stops_hub_or_deletes_data(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(
+            binary_content="hub-bin-good",
+            retirements=[{"id": "r1", "paths": ["cas-content"]}],
+        )
+        (data_dir / "cas-content").mkdir()
+        (data_dir / "cas-content/blob").write_text("keep")
+        _, release = self._pack_linux(version="36630-" + "e" * 40, hub_bin_content="hub-bin-new", hub_cfg_override=cfg)
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(1_000_000_000_000, 900_000_000_000),
+            version_fn=lambda _: "nativelink 1.8.6+test",
+        )
+        with self.assertRaisesRegex(RuntimeError, "Hub disk budget exceeded"):
+            inst.deploy()
+        self.assertNotIn("stop", runtime.events)
+        self.assertTrue((data_dir / "cas-content/blob").exists())
+        self.assertFalse(inst.state_path.exists())
+
+    def test_manual_rollback_and_recover_pending_restore_previous_hub(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        _, rel1 = self._pack_linux(version="36640-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg)
+        scheduler = self._mock_scheduler()
+        inst = hub_install.HubInstallation(
+            rel1, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+            sleep_fn=lambda _: None,
+        )
+        inst.deploy()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v2")
+
+        # Explicit rollback restores v1, and repeating stays on v1.
+        for _ in range(2):
+            hub_install.HubInstallation(
+                rel1, cfg, self.fleet, runtime, scheduler=scheduler,
+                run_probe=False,
+                status_get_fn=lambda *_, **__: (200, "ok"),
+                version_fn=lambda _: "nativelink 1.8.6+test",
+                sleep_fn=lambda _: None,
+            ).rollback()
+            self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+
+        # Simulated crash leaving pending fence blocks next deploy until recover_pending runs.
+        snap = inst.snapshot()
+        state = json.loads(inst.state_path.read_text())
+        state["pending"] = snap
+        state["pending_release"] = str(rel1)
+        install.save(inst.state_path, state)
+        (install_dir / "nativelink").write_text("partial-write")
+        with self.assertRaisesRegex(RuntimeError, "Interrupted hub transaction"):
+            hub_install.HubInstallation(
+                rel1, cfg, self.fleet, runtime, scheduler=scheduler,
+                run_probe=False,
+                version_fn=lambda _: "nativelink 1.8.6+test",
+            ).deploy()
+        hub_install.HubInstallation(
+            rel1, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            version_fn=lambda _: "nativelink 1.8.6+test",
+            sleep_fn=lambda _: None,
+        ).recover_pending()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+        self.assertNotIn("pending", json.loads(inst.state_path.read_text()))
+
+    def test_controller_hub_rollout_cross_fences_and_clears_on_auto_restore(self):
+        hub_state = self.root / "hub-pending.json"
+        worker_state = self.root / "pending.json"
+        release = Path(self.hub_cfg["install_dir"]) / ("releases/36650-" + "a" * 40)
+
+        # Worker pending blocks hub rollout before preflight.
+        worker_state.write_text('{"host":"anaplian"}\n')
+        transport = Mock()
+        with self.assertRaisesRegex(RuntimeError, "Interrupted worker rollout"):
+            controller.rollout_hub(self.hub_cfg, release, transport, hub_state, worker_state)
+        transport.hub_install.assert_not_called()
+        worker_state.unlink()
+
+        # Preflight failure never writes hub-pending.json.
+        transport.hub_install.side_effect = subprocess.CalledProcessError(1, "ssh")
+        with self.assertRaises(subprocess.CalledProcessError):
+            controller.rollout_hub(self.hub_cfg, release, transport, hub_state, worker_state)
+        self.assertFalse(hub_state.exists())
+
+        # DeployRestoredError clears hub-pending.json so the owner can retry cleanly.
+        transport.hub_install.side_effect = [None, controller.DeployRestoredError("restored")]
+        with self.assertRaises(controller.DeployRestoredError):
+            controller.rollout_hub(self.hub_cfg, release, transport, hub_state, worker_state)
+        self.assertFalse(hub_state.exists())
+
+        # Unrecovered failure keeps hub-pending.json and rollback_hub recovers it.
+        transport.hub_install.side_effect = [None, RuntimeError("ssh dropped")]
+        with self.assertRaisesRegex(RuntimeError, "ssh dropped"):
+            controller.rollout_hub(self.hub_cfg, release, transport, hub_state, worker_state)
+        self.assertTrue(hub_state.exists())
+
+        transport.hub_install.reset_mock()
+        transport.hub_install.side_effect = None
+        args = types.SimpleNamespace(release=None)
+        controller.rollback_hub(self.hub_cfg, args, transport, hub_state)
+        transport.hub_install.assert_called_once_with(
+            self.hub_cfg, "recover_pending", release, pending_release=release
+        )
+        self.assertFalse(hub_state.exists())
+
+    def test_record_latest_is_monotonic_and_preserves_initial_timestamp(self):
+        d = self.root / "latest-meta"
+        first = bundle.record_latest(
+            d, "built", "36610-" + "a" * 40, binary_version="1.8.6+zstd", binary_sha256="11" * 32, now=1000
+        )
+        self.assertEqual(first["build_number"], 36610)
+        self.assertEqual(first["recorded_at"], 1000)
+
+        # Older build must not overwrite newer build.
+        older = bundle.record_latest(d, "built", "36600-" + "b" * 40, now=2000)
+        self.assertEqual(older["build_number"], 36610)
+        self.assertEqual(older["recorded_at"], 1000)
+
+        # Same version keeps its original timestamp so drift clock does not reset.
+        same = bundle.record_latest(d, "built", "36610-" + "a" * 40, now=3000)
+        self.assertEqual(same["recorded_at"], 1000)
+
+        # Newer build advances both version and timestamp.
+        newer = bundle.record_latest(d, "built", "36620-" + "c" * 40, now=4000)
+        self.assertEqual(newer["build_number"], 36620)
+        self.assertEqual(newer["recorded_at"], 4000)
+
+    def test_pipeline_has_independent_hub_approval_and_deploy_steps(self):
+        yml = (REPO / ".buildkite/pipeline-nativelink-release.yml").read_text()
+        self.assertIn('block: "Roll out NativeLink hub ${NATIVELINK_RELEASE_VERSION}?"', yml)
+        self.assertIn('key: "nativelink-hub-approve"', yml)
+        self.assertIn('key: "nativelink-hub-deploy"', yml)
+        self.assertIn('command: "bash .buildkite/steps/nativelink-release.sh deploy-hub"', yml)
+        self.assertIn('key: "nativelink-record-release"', yml)
+        self.assertIn('command: "bash .buildkite/steps/nativelink-release.sh record-release"', yml)
+        self.assertIn("interrupts in-flight remote actions", yml)
+
+        # Worker deploy must NOT depend on hub steps, and hub steps must NOT depend on worker/darwin steps.
+        worker_block = yml.split('key: "nativelink-approve"')[1].split('key: "nativelink-record-release"')[0]
+        self.assertNotIn("nativelink-hub", worker_block)
+        hub_block = yml.split('key: "nativelink-hub-approve"')[1]
+        self.assertNotIn("nativelink-approve", hub_block)
+        self.assertNotIn("nativelink-deploy", hub_block)
+        self.assertNotIn("nativelink-build-darwin", hub_block)
+
+        # Non-main builds cannot invoke deploy-hub or record-release.
+        script = REPO / ".buildkite/steps/nativelink-release.sh"
+        for subcmd in ("deploy-hub", "record-release"):
+            result = subprocess.run(
+                ["bash", str(script), subcmd],
+                capture_output=True,
+                env={**os.environ, "BUILDKITE": "true", "BUILDKITE_BRANCH": "feature"},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"require a main-branch", result.stderr)

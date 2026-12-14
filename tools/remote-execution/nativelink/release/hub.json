@@ -1,0 +1,26 @@
+{
+  "host": "headcrash",
+  "user": "bduff",
+  "home": "/home/bduff",
+  "install_dir": "/home/bduff/nativelink-macos-hub",
+  "service": "nativelink-macos-hub.service",
+  "exporter_service": "nativelink-worker-slots-exporter.service",
+  "data_dir": "/mnt/cache/nativelink",
+  "client_listen": "0.0.0.0:50051",
+  "worker_listen": "0.0.0.0:50061",
+  "admin_listen": "127.0.0.1:50071",
+  "expected_workers": 13,
+  "cas_small_max_bytes": 300000000000,
+  "cas_large_max_bytes": 3400000000000,
+  "ac_max_bytes": 20000000000,
+  "staging_reserve_bytes": 4294967296,
+  "disk_max_percent": 95,
+  "watch_window_seconds": 300,
+  "alerts_dest": "/etc/grafana/provisioning/alerting/nativelink-hub.yaml",
+  "data_retirements": [
+    {
+      "id": "2026-12-14-raw-cas",
+      "paths": ["cas-content", "cas-content.exec", "cas-tmp"]
+    }
+  ]
+}

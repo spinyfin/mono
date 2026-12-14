@@ -695,6 +695,121 @@
     },
     {
       "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Running NativeLink hub release build number vs the newest approved and main-built releases (exported by worker-slots-exporter.py). Alert nl-hub-version-drift fires when behind an approved release >6h or main build >24h.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Release drift"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "0": {
+                        "index": 0,
+                        "text": "UP TO DATE"
+                      },
+                      "1": {
+                        "index": 1,
+                        "text": "BEHIND"
+                      }
+                    },
+                    "type": "value"
+                  }
+                ]
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "id": 154,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "expr": "nativelink_hub_running_release_build_number",
+          "instant": true,
+          "legendFormat": "Running hub build",
+          "refId": "A"
+        },
+        {
+          "expr": "nativelink_hub_latest_approved_release_build_number",
+          "instant": true,
+          "legendFormat": "Latest approved build",
+          "refId": "B"
+        },
+        {
+          "expr": "nativelink_hub_latest_built_release_build_number",
+          "instant": true,
+          "legendFormat": "Latest main build",
+          "refId": "C"
+        },
+        {
+          "expr": "(max(nativelink_hub_version_behind_approved) == 1) or (max(nativelink_hub_version_behind_built) == 1) or vector(0)",
+          "instant": true,
+          "legendFormat": "Release drift",
+          "refId": "D"
+        }
+      ],
+      "title": "Hub release version & drift",
+      "type": "stat"
+    },
+    {
+      "datasource": {
         "type": "grafana",
         "uid": "-- Grafana --"
       },
@@ -702,7 +817,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 21
+        "y": 25
       },
       "id": 124,
       "title": "Execution",
@@ -728,7 +843,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 22
+        "y": 26
       },
       "id": 6,
       "options": {
@@ -778,7 +893,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 22
+        "y": 26
       },
       "id": 7,
       "options": {
@@ -829,7 +944,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 30
+        "y": 34
       },
       "id": 10,
       "options": {
@@ -872,7 +987,7 @@
         "h": 8,
         "w": 18,
         "x": 6,
-        "y": 30
+        "y": 34
       },
       "id": 11,
       "options": {
@@ -924,7 +1039,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 38
+        "y": 42
       },
       "id": 8,
       "options": {
@@ -973,7 +1088,7 @@
         "h": 8,
         "w": 18,
         "x": 6,
-        "y": 38
+        "y": 42
       },
       "id": 13,
       "options": {
@@ -1047,7 +1162,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 42
+        "y": 46
       },
       "id": 9,
       "options": {
@@ -1079,7 +1194,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 50
       },
       "id": 114,
       "title": "Cache",
@@ -1114,7 +1229,7 @@
         "h": 6,
         "w": 5,
         "x": 0,
-        "y": 47
+        "y": 51
       },
       "id": 115,
       "options": {
@@ -1163,7 +1278,7 @@
         "h": 6,
         "w": 4,
         "x": 5,
-        "y": 47
+        "y": 51
       },
       "id": 116,
       "options": {
@@ -1219,7 +1334,7 @@
         "h": 6,
         "w": 5,
         "x": 9,
-        "y": 47
+        "y": 51
       },
       "id": 117,
       "options": {
@@ -1267,7 +1382,7 @@
         "h": 6,
         "w": 5,
         "x": 14,
-        "y": 47
+        "y": 51
       },
       "id": 118,
       "options": {
@@ -1315,7 +1430,7 @@
         "h": 6,
         "w": 5,
         "x": 19,
-        "y": 47
+        "y": 51
       },
       "id": 119,
       "options": {
@@ -1350,7 +1465,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 53
+        "y": 57
       },
       "id": 120,
       "options": {
@@ -1399,7 +1514,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 53
+        "y": 57
       },
       "id": 122,
       "options": {
@@ -1452,7 +1567,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 61
+        "y": 65
       },
       "id": 121,
       "options": {
@@ -1532,7 +1647,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 61
+        "y": 65
       },
       "id": 125,
       "options": {
@@ -1571,7 +1686,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 69
+        "y": 73
       },
       "id": 131,
       "title": "Cache eviction",
@@ -1657,7 +1772,7 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 70
+        "y": 74
       },
       "id": 132,
       "options": {
@@ -1721,7 +1836,7 @@
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 70
+        "y": 74
       },
       "id": 133,
       "options": {
@@ -1779,7 +1894,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 70
+        "y": 74
       },
       "id": 134,
       "options": {
@@ -1822,7 +1937,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 76
+        "y": 80
       },
       "id": 135,
       "options": {
@@ -1876,7 +1991,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 76
+        "y": 80
       },
       "id": 136,
       "options": {
@@ -1930,7 +2045,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 84
+        "y": 88
       },
       "id": 137,
       "options": {
@@ -1974,7 +2089,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 84
+        "y": 88
       },
       "id": 138,
       "options": {
@@ -2026,7 +2141,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 92
+        "y": 96
       },
       "id": 140,
       "title": "Store health, timeouts & evictions",
@@ -2078,7 +2193,7 @@
         "h": 4,
         "w": 8,
         "x": 0,
-        "y": 93
+        "y": 97
       },
       "id": 141,
       "options": {
@@ -2130,7 +2245,7 @@
         "h": 4,
         "w": 8,
         "x": 8,
-        "y": 93
+        "y": 97
       },
       "id": 142,
       "options": {
@@ -2182,7 +2297,7 @@
         "h": 4,
         "w": 8,
         "x": 16,
-        "y": 93
+        "y": 97
       },
       "id": 143,
       "options": {
@@ -2237,7 +2352,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 97
+        "y": 101
       },
       "id": 144,
       "options": {
@@ -2281,7 +2396,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 97
+        "y": 101
       },
       "id": 145,
       "options": {
@@ -2335,7 +2450,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 105
+        "y": 109
       },
       "id": 146,
       "options": {
@@ -2394,7 +2509,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 105
+        "y": 109
       },
       "id": 147,
       "options": {
@@ -2436,7 +2551,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 113
+        "y": 117
       },
       "id": 148,
       "title": "Cache disk & hub host resources (headcrash)",
@@ -2477,7 +2592,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 114
+        "y": 118
       },
       "id": 149,
       "options": {
@@ -2543,7 +2658,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 114
+        "y": 118
       },
       "id": 150,
       "options": {
@@ -2592,7 +2707,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 122
+        "y": 126
       },
       "id": 151,
       "options": {
@@ -2636,7 +2751,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 122
+        "y": 126
       },
       "id": 152,
       "options": {

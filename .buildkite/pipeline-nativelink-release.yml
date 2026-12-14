@@ -47,3 +47,38 @@ steps:
     concurrency_group: "mono-nativelink-workers"
     retry:
       automatic: false
+
+  - label: ":bookmark: record NativeLink release"
+    key: "nativelink-record-release"
+    command: "bash .buildkite/steps/nativelink-release.sh record-release"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "nativelink-build-linux"
+    agents:
+      queue: "nativelink-grafana"
+    concurrency: 1
+    concurrency_group: "mono-nativelink-release-metadata"
+    retry:
+      automatic: false
+
+  - block: "Roll out NativeLink hub ${NATIVELINK_RELEASE_VERSION}?"
+    key: "nativelink-hub-approve"
+    prompt: "Deploy this build's checksummed hub binary, hub.json5, rendered hub.env, and exporter to headcrash. Restarting the hub interrupts in-flight remote actions (workers abort active actions and reconnect within ~30s). Preflight checks diffs and the disk budget before stopping; post-start verification watches live traffic for ByteStream errors and automatically rolls back on failure."
+    depends_on:
+      - "nativelink-build-linux"
+
+  - label: ":rocket: roll out NativeLink hub"
+    key: "nativelink-hub-deploy"
+    command: "bash .buildkite/steps/nativelink-release.sh deploy-hub"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "nativelink-hub-approve"
+      - "nativelink-build-linux"
+    agents:
+      queue: "nativelink-grafana"
+    concurrency: 1
+    concurrency_group: "mono-nativelink-hub"
+    retry:
+      automatic: false

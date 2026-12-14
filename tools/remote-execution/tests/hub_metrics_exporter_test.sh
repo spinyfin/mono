@@ -315,6 +315,62 @@ finally:
     srv.shutdown()
     srv.server_close()
 
+# --- Running hub version & release-drift metrics ---
+import hashlib
+with tempfile.TemporaryDirectory() as vtmp:
+    vroot = Path(vtmp)
+    fake_bin = vroot / "nativelink"
+    fake_bin.write_text("#!/bin/sh\necho nativelink 1.8.6+zstd-at-rest.size-partitioning\n")
+    fake_bin.chmod(0o755)
+    bin_sha = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
+    (vroot / "hub-release-state.json").write_text(json.dumps({
+        "version": "36603-" + "a" * 40,
+        "build_number": 36603,
+        "binary_sha256": bin_sha,
+        "deployed_at": 1797000000,
+    }))
+    (vroot / "release-latest-built.json").write_text(json.dumps({
+        "version": "36700-" + "b" * 40,
+        "build_number": 36700,
+        "binary_version": "1.8.6+zstd-at-rest.size-partitioning",
+        "recorded_at": 1797010000,
+    }))
+    (vroot / "release-latest-approved.json").write_text(json.dumps({
+        "version": "36603-" + "a" * 40,
+        "build_number": 36603,
+        "binary_version": "1.8.6+zstd-at-rest.size-partitioning",
+        "recorded_at": 1797000000,
+    }))
+    mod._version_cache["key"] = None
+    with patch.object(mod, "HUB_HOME", str(vroot)), \
+         patch.object(mod, "_hub_process_identity", return_value=(0, "")):
+        vtext = "\n".join(mod.version_metrics())
+    for expected in (
+        "nativelink_hub_version_info{binary_version=\"1.8.6+zstd-at-rest.size-partitioning\",release_version=\"36603-" + "a" * 40 + "\"} 1",
+        "nativelink_hub_running_release_build_number 36603",
+        "nativelink_hub_running_release_timestamp_seconds 1797000000",
+        "nativelink_hub_latest_built_release_build_number 36700",
+        "nativelink_hub_latest_built_release_timestamp_seconds 1797010000",
+        "nativelink_hub_version_behind_built 1",
+        "nativelink_hub_latest_approved_release_build_number 36603",
+        "nativelink_hub_version_behind_approved 0",
+    ):
+        assert expected in vtext, f"missing {expected!r} in:\n{vtext}"
+
+    # When running binary SHA differs from hub-release-state.json, report unmanaged (build 0).
+    fake_bin.write_text("#!/bin/sh\necho nativelink 1.8.6+compressed-restart\n")
+    mod._version_cache["key"] = None
+    with patch.object(mod, "HUB_HOME", str(vroot)), \
+         patch.object(mod, "_hub_process_identity", return_value=(0, "")):
+        utext = "\n".join(mod.version_metrics())
+    for expected in (
+        "nativelink_hub_version_info{binary_version=\"1.8.6+compressed-restart\",release_version=\"unmanaged\"} 1",
+        "nativelink_hub_running_release_build_number 0",
+        "nativelink_hub_version_behind_approved 1",
+        "nativelink_hub_version_behind_built 1",
+    ):
+        assert expected in utext, f"missing {expected!r} in:\n{utext}"
+
 print("worker-slots-exporter unit tests ok")
 ' "$slots_exporter"
 

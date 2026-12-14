@@ -36,6 +36,7 @@ case "${1:-}" in
       changed=0
       git -C "$repo" diff --quiet HEAD^ HEAD -- \
         tools/remote-execution/nativelink tools/remote-execution/tests \
+        tools/remote-execution/grafana/alerting/nativelink-hub.yaml \
         tools/boss/installer/sign-boss-app.sh tools/boss/installer/sign-standalone-tool.sh \
         .buildkite/steps/boss-signing-env.sh .buildkite/steps/nativelink-release.sh \
         .buildkite/pipeline-nativelink-release.yml .buildkite/pipeline.yml || changed=$?
@@ -124,5 +125,24 @@ case "${1:-}" in
     python3 "$release/controller.py" deploy --artifacts "$artifacts" \
       --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts" --team "$team"
     ;;
-  *) echo 'usage: nativelink-release.sh select|build <platform>|verify <platform>|verify-result|deploy' >&2; exit 1 ;;
+  record-release|deploy-hub)
+    [[ "$(hostname -s)" == headcrash ]] || { echo 'Rollout controller must run on headcrash' >&2; exit 1; }
+    buildkite-agent artifact download "nativelink-artifacts/${version}/linux-x86_64.tar.gz*" "$repo" --step nativelink-build-linux
+    source "${repo}/.buildkite/steps/boss-signing-env.sh"
+    credentials="$(mktemp -d)"
+    trap 'rm -rf -- "$credentials"' EXIT
+    umask 077
+    deploy_key="$(_read_secret NATIVELINK_DEPLOY_SSH_KEY)"
+    known_hosts="$(_read_secret NATIVELINK_DEPLOY_KNOWN_HOSTS)"
+    [[ -n "$deploy_key" && -n "$known_hosts" ]] || {
+      echo 'Missing NativeLink deployment key or pinned host keys' >&2
+      exit 1
+    }
+    printf '%s\n' "$deploy_key" >"${credentials}/identity"
+    printf '%s\n' "$known_hosts" >"${credentials}/known_hosts"
+    unset deploy_key known_hosts NATIVELINK_DEPLOY_SSH_KEY NATIVELINK_DEPLOY_KNOWN_HOSTS
+    python3 "$release/controller.py" "${1}" --artifacts "$artifacts" \
+      --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts"
+    ;;
+  *) echo 'usage: nativelink-release.sh select|build <platform>|verify <platform>|verify-result|deploy|deploy-hub|record-release' >&2; exit 1 ;;
 esac

@@ -184,11 +184,12 @@ class DashboardsTest(unittest.TestCase):
 
     def test_live_exports_and_queue_time(self):
         counts = [len(self.bundle[name]["panels"]) for name in DASHBOARDS]
-        self.assertEqual([44, 31, 51, 57], counts)
+        self.assertEqual([44, 31, 52, 57], counts)
         overview = self.bundle["nativelink-overview.json"]["panels"]
         workers = self.bundle["nativelink-workers.json"]["panels"]
         titles = [p.get("title") for p in overview]
         self.assertIn("Hub health", titles)
+        self.assertIn("Hub release version & drift", titles)
         self.assertIn("Cache eviction", titles)
         self.assertIn("Actions completed / min", titles)
         self.assertIn("Queue drain time", titles)
