@@ -217,6 +217,7 @@ struct WorkCardSnapshot: Equatable {
     let reviewCardSummary: String?
     let repoChip: RepoChipPresentation?
     let ciFailureBadge: CiFailureBadge?
+    let ciOperationalNotice: WorkCiOperationalNotice?
     let isFrontierHighlighted: Bool
     let designDocPresentation: ProjectDesignDocAffordancePresentation?
     let ciRequiredState: String?
@@ -520,6 +521,7 @@ struct WorkCardSnapshot: Equatable {
             reviewCardSummary: task.reviewCardSummary,
             repoChip: context.repoChip,
             ciFailureBadge: context.ciFailureBadge,
+            ciOperationalNotice: task.ciOperationalNotice,
             isFrontierHighlighted: context.isFrontierHighlighted,
             designDocPresentation: context.designDocPresentation,
             ciRequiredState: ciRequiredState,

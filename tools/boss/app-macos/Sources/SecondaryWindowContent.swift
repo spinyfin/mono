@@ -73,6 +73,11 @@ enum SecondaryWindowContent {
             .secondaryWindowConfiguration()
     }
 
+    static func operationalHealth() -> some View {
+        OperationalHealthView()
+            .secondaryWindowConfiguration()
+    }
+
     static func terminalLoop() -> some View {
         TerminalLoopViewer()
             .secondaryWindowConfiguration()

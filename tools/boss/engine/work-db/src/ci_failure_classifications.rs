@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use boss_protocol::CiFailureClassification;
+use boss_protocol::{CiFailureClassification, CiOperationalNotice};
 
 use super::*;
 
@@ -153,6 +153,7 @@ pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     if ids.is_empty() {
         return;
     }
+    let id_strings: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
     let Ok(ids_json) = serde_json::to_string(&ids) else {
         return;
     };
@@ -181,10 +182,29 @@ pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     })();
     match result {
         Ok(mut by_item) => {
-            for task in tasks.iter_mut().chain(chores.iter_mut()) {
-                if let Some(list) = by_item.remove(&task.id) {
-                    task.ci_failure_classifications = list;
+            // Card notices use the same active-condition predicate as the
+            // fleet condition, so closing a PR, advancing its head, turning
+            // the required checks green, or removing the check clears the
+            // card surface in the same projection.
+            let mut active_by_item: HashMap<String, Vec<CiFailureClassification>> = HashMap::new();
+            match active_ci_infra_in_conn(conn, Some(&id_strings)) {
+                Ok(active) => {
+                    for item in active {
+                        active_by_item.entry(item.work_item_id.clone()).or_default().push(item);
+                    }
                 }
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "{caller}: failed to resolve active CI operational notices; ignoring"
+                    )
+                }
+            }
+            for task in tasks.iter_mut().chain(chores.iter_mut()) {
+                task.ci_failure_classifications = by_item.remove(&task.id).unwrap_or_default();
+                task.ci_operational_notice = active_by_item
+                    .remove(&task.id)
+                    .and_then(|rows| CiOperationalNotice::from_active_classifications(&rows));
             }
         }
         Err(err) => tracing::warn!(?err, "{caller}: failed to attach ci_failure_classifications; ignoring"),
@@ -470,43 +490,7 @@ impl WorkDb {
     /// `ci_required_detail` lists active checks that no longer include `c.check_name`.
     pub fn list_active_ci_infra_classifications(&self) -> Result<Vec<CiFailureClassification>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
-                    c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
-                    c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
-                    c.created_at, t.ci_required_detail
-               FROM tasks t INDEXED BY tasks_open_pr_idx
-               CROSS JOIN ci_failure_classifications c
-                 ON c.work_item_id = t.id
-              WHERE t.status NOT IN ('done', 'archived')
-                AND t.deleted_at IS NULL
-                AND t.pr_url IS NOT NULL AND t.pr_url != ''
-                AND c.verdict = 'infra'
-                AND NOT EXISTS (
-                    SELECT 1 FROM ci_failure_classifications successor
-                     WHERE successor.work_item_id = c.work_item_id
-                       AND successor.head_sha = c.head_sha
-                       AND successor.job_id != c.job_id
-                       AND (successor.job_id = c.retry_job_id
-                            OR successor.retry_source_job_id = c.job_id)
-                )
-                AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
-                AND COALESCE(t.ci_required_state, '') != 'success'
-              ORDER BY c.created_at DESC, c.id DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let item = map_row(row)?;
-            let ci_detail: Option<String> = row.get(20)?;
-            Ok((item, ci_detail))
-        })?;
-        let mut active = Vec::new();
-        for row in rows {
-            let (item, ci_detail) = row?;
-            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
-                active.push(item);
-            }
-        }
-        Ok(active)
+        active_ci_infra_in_conn(&conn, None)
     }
 
     /// Recent classifications recorded for `check_name` across other PRs in the
@@ -747,6 +731,77 @@ pub(crate) fn coordinator_refund_used_in_tx(
 fn check_still_present_in_detail(check_name: &str, ci_detail: Option<&str>) -> bool {
     let names = crate::unscheduled_wait::ci_check_names(ci_detail);
     names.is_empty() || names.iter().any(|name| name == check_name)
+}
+
+/// Query active infrastructure classifications. When `work_item_ids` is
+/// supplied, the same active-condition predicate is scoped to those cards so
+/// the board projection clears a card exactly when the fleet condition clears.
+fn active_ci_infra_in_conn(
+    conn: &Connection,
+    work_item_ids: Option<&[String]>,
+) -> Result<Vec<CiFailureClassification>> {
+    if work_item_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let ids_json = work_item_ids.map(serde_json::to_string).transpose()?;
+    let scope_filter = if ids_json.is_some() {
+        "AND t.id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
+                c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
+                c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
+                c.created_at, t.ci_required_detail
+           FROM tasks t INDEXED BY tasks_open_pr_idx
+           CROSS JOIN ci_failure_classifications c
+             ON c.work_item_id = t.id
+          WHERE t.status NOT IN ('done', 'archived')
+            AND t.deleted_at IS NULL
+            AND t.pr_url IS NOT NULL AND t.pr_url != ''
+            AND c.verdict = 'infra'
+            AND NOT EXISTS (
+                SELECT 1 FROM ci_failure_classifications successor
+                 WHERE successor.work_item_id = c.work_item_id
+                   AND successor.head_sha = c.head_sha
+                   AND successor.job_id != c.job_id
+                   AND (successor.job_id = c.retry_job_id
+                        OR successor.retry_source_job_id = c.job_id)
+            )
+            AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
+            AND COALESCE(t.ci_required_state, '') != 'success'
+            {scope_filter}
+          ORDER BY c.created_at DESC, c.id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut active = Vec::new();
+    if let Some(ids_json) = ids_json {
+        let rows = stmt.query_map(params![ids_json], |row| {
+            let item = map_row(row)?;
+            let ci_detail: Option<String> = row.get(20)?;
+            Ok((item, ci_detail))
+        })?;
+        for row in rows {
+            let (item, ci_detail) = row?;
+            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
+                active.push(item);
+            }
+        }
+    } else {
+        let rows = stmt.query_map([], |row| {
+            let item = map_row(row)?;
+            let ci_detail: Option<String> = row.get(20)?;
+            Ok((item, ci_detail))
+        })?;
+        for row in rows {
+            let (item, ci_detail) = row?;
+            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
+                active.push(item);
+            }
+        }
+    }
+    Ok(active)
 }
 
 #[cfg(test)]
@@ -1027,5 +1082,68 @@ mod tests {
             .unwrap();
         }
         assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+    }
+
+    #[test]
+    fn card_operational_notice_clears_with_the_same_active_condition_predicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
+        let chore = create_test_chore_manual(&db, product.id.clone(), "Open PR chore");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/4310', pr_head_sha = 'sha1', ci_required_state = 'fail', ci_required_detail = ?2 WHERE id = ?1",
+                params![chore.id, r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE"}]"#],
+            )
+            .unwrap();
+        }
+        db.record_ci_failure_classification(
+            CiFailureClassificationInsertInput::builder()
+                .product_id(&product.id)
+                .work_item_id(&chore.id)
+                .pr_url("https://github.com/spinyfin/mono/pull/4310")
+                .head_sha("sha1")
+                .check_name("buildkite/mono/bazel-build-test")
+                .job_id("job-infra")
+                .host("rascal")
+                .verdict("infra")
+                .decision("retried")
+                .matched_signature("disk_full")
+                .signal_label("disk full")
+                .build(),
+        )
+        .unwrap();
+
+        let conn = db.connect().unwrap();
+        let mut task = chore.clone();
+        attach(&conn, std::slice::from_mut(&mut task), &mut [], "test");
+        let notice = task.ci_operational_notice.as_ref().expect("active card notice");
+        assert!(notice.summary.contains("host:rascal"));
+        assert!(notice.summary.contains("buildkite/mono/bazel-build-test"));
+        assert_eq!(notice.handling, "No action needed — retrying");
+        assert!(!notice.owner_action_required);
+
+        // The engine's active-condition predicate owns clearing: once the
+        // classified check disappears from required detail, the card notice
+        // clears even if the historical classification row remains attached.
+        conn.execute(
+            "UPDATE tasks SET ci_required_detail = ?2 WHERE id = ?1",
+            params![chore.id, r#"[{"name":"buildkite/mono/lint","conclusion":"FAILURE"}]"#],
+        )
+        .unwrap();
+        attach(&conn, std::slice::from_mut(&mut task), &mut [], "test");
+        assert!(task.ci_operational_notice.is_none());
+
+        conn.execute(
+            "UPDATE tasks SET ci_required_detail = ?2, ci_required_state = 'success' WHERE id = ?1",
+            params![
+                chore.id,
+                r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"SUCCESS"}]"#
+            ],
+        )
+        .unwrap();
+        attach(&conn, std::slice::from_mut(&mut task), &mut [], "test");
+        assert!(task.ci_operational_notice.is_none());
     }
 }

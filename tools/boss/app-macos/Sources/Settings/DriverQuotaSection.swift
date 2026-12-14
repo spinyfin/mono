@@ -371,7 +371,7 @@ extension DriverQuotaSnapshot {
     }
 }
 
-/// The "Driver Quota" section of the Engine settings pane: what each
+/// The "Driver Quota" section of the Operational Health window: what each
 /// driver's *provider* says is left of the maintainer's subscription window,
 /// each implemented driver side by side.
 ///

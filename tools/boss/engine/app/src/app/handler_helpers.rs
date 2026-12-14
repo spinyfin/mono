@@ -143,7 +143,10 @@ pub(super) fn build_engine_health_report_with_post_start(
 
     let anthropic_api_key_present = server_state.anthropic_api_key.is_some();
     let dispatch_paused = server_state.execution_coordinator.is_dispatch_paused();
+    let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
+    let current_conditions = conditions::build_current_conditions(server_state);
     let mut issues: Vec<EngineHealthIssue> = Vec::new();
+    issues.extend(conditions::owner_notice_health_issues(&current_conditions, now_epoch_s));
     issues.extend(server_state.bg_coordinator_health_issue());
 
     // Driver failure streaks: a (driver, worker kind) combination whose spawns
@@ -467,7 +470,7 @@ pub(super) fn build_engine_health_report_with_post_start(
         review_guide_reenqueue: server_state.review_guide_reenqueue_summary(),
         issues,
         spawn_failure_streaks,
-        conditions: conditions::build_current_conditions(server_state),
+        conditions: current_conditions,
         conditions_enabled: conditions::conditions_feed_enabled(server_state),
         post_bind_startup: server_state.post_bind_startup_ledger(),
         background_startup: server_state

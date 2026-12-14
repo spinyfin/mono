@@ -2,7 +2,7 @@
 //! runtime projection, and the inputs used to create tasks and chores.
 
 use super::attention::BlockedSignal;
-use super::ci::CiFailureClassification;
+use super::ci::{CiFailureClassification, CiOperationalNotice};
 use super::common::{
     EffortLevel, ReasoningMode, default_human_actor, default_priority, default_true, default_unknown_created_via,
     is_false, short_id_label,
@@ -1536,6 +1536,12 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub ci_failure_classifications: Vec<CiFailureClassification>,
+
+    /// Engine-owned operational context for this work item's active
+    /// infrastructure-classified CI failure. `None` when the engine has no
+    /// active condition for this item, which clears the card/PR-row notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_operational_notice: Option<CiOperationalNotice>,
 
     /// Engine's current structured view of this work item's PR CI state
     /// (overall state, per-check breakdown, observed head SHA, and

@@ -82,6 +82,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "ciRequiredState",
         "ciRequiredDetail",
         "ciFailureClassifications",
+        "ciOperationalNotice",
         "reviewRequiredState",
         "reviewRequiredDetail",
         "mergeQueueState",
@@ -891,6 +892,31 @@ final class WorkCardSnapshotTests: XCTestCase {
                             displaySummary: "Infrastructure failure on rascal (disk full): retried, no attempt used"
                         ),
                     ]
+                    return t
+                }
+            ),
+            Case(
+                name: "ciOperationalNotice",
+                context: review,
+                base: {
+                    var t = Self.makeTask(
+                        id: "task_1",
+                        status: "in_review",
+                        prURL: "https://github.com/x/y/pull/3"
+                    )
+                    t.ciRequiredState = "fail"
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.ciOperationalNotice = WorkCiOperationalNotice(
+                        summary: "host:rascal · buildkite/mono/bazel-build-test · 1 PR affected",
+                        detail: "Infrastructure failure on rascal (disk full): retried, no attempt used",
+                        explanation: nil,
+                        handling: "No action needed — retrying",
+                        ownerActionRequired: false,
+                        sinceEpochS: 1_796_590_000
+                    )
                     return t
                 }
             ),

@@ -22,10 +22,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_feature_flags::CURRENT_CONDITIONS_FEED_FLAG;
 use boss_protocol::{
-    CiFailureClassification, ConditionKind, ConditionScope, DRIVER_SLUG_KIRO, DriverQuotaFailureKind, DriverQuotaLimit,
-    DriverQuotaOutcome, DriverQuotaSnapshot, DriverTrafficSplit, EngineCondition, SpawnFailureStreak,
+    CiFailureClassification, CiOperationalNotice, ConditionKind, ConditionScope, DRIVER_SLUG_KIRO,
+    DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaSnapshot, DriverTrafficSplit,
+    EngineCondition, EngineHealthIssue, SpawnFailureStreak,
 };
 use boss_work_db::{DriverAvailability, DriverExhaustion};
+
+/// Human-attention design §13 ("Urgent escalation to the interactive
+/// coordinator"), "CI not moving" row: escalation is allowed once at least
+/// three PRs have required checks pending/blocked after automatic retries with
+/// no state change for 45 minutes. Retry exhaustion is an independent
+/// immediate owner-notice trigger (automatic remedies are exhausted).
+const SUSTAINED_MULTI_PR_MIN_PRS: usize = 3;
+const SUSTAINED_MULTI_PR_AFTER_SECS: i64 = 45 * 60;
 
 use super::*;
 
@@ -127,6 +136,38 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
         &server_state.condition_since_tracker,
         now_epoch_s,
     )
+}
+
+/// Owner-facing health notices for the subset of conditions that meets the
+/// human-attention interruption bar. Retry/wait conditions deliberately do
+/// not appear here: they remain available in the condition feed and on the
+/// affected cards, but they do not interrupt the owner.
+pub(super) fn owner_notice_health_issues(conditions: &[EngineCondition], now_epoch_s: i64) -> Vec<EngineHealthIssue> {
+    conditions
+        .iter()
+        .filter(|condition| condition.kind == ConditionKind::CiInfrastructureFailure && condition.owner_action_required)
+        .map(|condition| {
+            let since = boss_engine_utils::iso8601::format_paused_since_phrase(condition.since_epoch_s, now_epoch_s);
+            let title = if since.is_empty() {
+                condition.summary.clone()
+            } else {
+                format!("{} since {since}", condition.summary)
+            };
+            let mut body = condition.evidence.clone();
+            if let Some(explanation) = condition.explanation.as_deref().filter(|text| !text.is_empty()) {
+                body.push_str("\n\n");
+                body.push_str(explanation);
+            }
+            body.push_str("\n\nRecommended: ");
+            body.push_str(&condition.recommended_handling);
+            EngineHealthIssue {
+                kind: condition.kind.as_str().to_owned(),
+                severity: "error".to_owned(),
+                title,
+                body,
+            }
+        })
+        .collect()
 }
 
 pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
@@ -499,9 +540,16 @@ pub(super) fn aggregate_conditions(
             .map(|row| format!("{}: {}", row.job_id, row.decision))
             .collect::<Vec<_>>()
             .join(", ");
-        let retry_exhausted = rows
+        let condition_rows: Vec<CiFailureClassification> = rows.iter().map(|row| (*row).clone()).collect();
+        let retry_exhausted = condition_rows
             .iter()
             .any(|row| matches!(row.decision.as_str(), "fallback_retry_failed" | "fallback_retry_limit"));
+        let sustained_multi_pr = prs.len() >= SUSTAINED_MULTI_PR_MIN_PRS
+            && now_epoch_s.saturating_sub(last_seen) >= SUSTAINED_MULTI_PR_AFTER_SECS;
+        let (owner_action_required, handling_summary) =
+            CiOperationalNotice::handling_for_condition(&condition_rows, sustained_multi_pr);
+        let explanation = CiOperationalNotice::background_coordinator_explanation(&condition_rows);
+        let summary = CiOperationalNotice::summary_for_condition(&scope.to_string(), &condition_rows, prs.len());
         let evidence = format!(
             "{} across {} open PR(s) ({pr_list}) on check(s) {}; decisions: {decisions}{same_host_suffix}{excerpt_suffix}",
             signals.join(", "),
@@ -523,6 +571,10 @@ pub(super) fn aggregate_conditions(
                      this check, and do not escalate a retry request to the human unless retries fail \
                      across hosts and host-level repair is required."
                 })
+                .summary(summary)
+                .handling_summary(handling_summary)
+                .maybe_explanation(explanation)
+                .owner_action_required(owner_action_required)
                 .build(),
         );
     }

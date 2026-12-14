@@ -84,6 +84,7 @@ struct BossMacApp: App {
             }
             CommandGroup(after: .windowList) {
                 Divider()
+                OperationalHealthCommand()
                 LogViewerCommand()
                 MetricsCommand()
                 TokenUsageCommand()
@@ -202,6 +203,12 @@ struct BossMacApp: App {
         .environmentObject(chatModel)
         .defaultSize(width: 960, height: 680)
 
+        Window("Operational Health", id: "operational-health") {
+            SecondaryWindowContent.operationalHealth()
+        }
+        .environmentObject(chatModel)
+        .defaultSize(width: 760, height: 560)
+
         Window("UI Stalls", id: "ui-stalls") {
             SecondaryWindowContent.uiStalls()
         }
@@ -284,6 +291,16 @@ struct ActivityView: View {
         }
         .onAppear { isOpen = true }
         .onDisappear { isOpen = false }
+    }
+}
+
+private struct OperationalHealthCommand: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Operational Health") {
+            openWindow(id: "operational-health")
+        }
     }
 }
 
@@ -680,6 +697,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if let path = args.captureTo {
             if BossSettingsCapture.enabled {
                 BossSettingsCapture.schedule(delegate: self, to: path, after: args.captureAfter)
+            } else if BossOperationalHealthCapture.enabled {
+                BossOperationalHealthCapture.schedule(to: path, after: args.captureAfter)
             } else if BossMetricsCapture.enabled {
                 BossMetricsCapture.schedule(to: path, after: args.captureAfter)
             } else if TokenUsageCapture.enabled {

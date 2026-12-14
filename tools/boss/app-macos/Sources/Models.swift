@@ -104,6 +104,9 @@ struct WorkTask: Identifiable, Hashable {
     /// Pre-dispatch CI failure classifications recorded for the current PR head
     /// (freshest first). Populated by the engine; rendered in the CI popover.
     var ciFailureClassifications: [WorkCiFailureClassification] = []
+    /// Engine-owned operational context for an active infrastructure-classified
+    /// CI failure. `nil` once the engine clears the condition.
+    var ciOperationalNotice: WorkCiOperationalNotice? = nil
     /// Review-gating state at last merge-poller probe. One of:
     /// `"required"`, `"approved"`, `"changes_requested"`, `"unknown"`. `nil`
     /// until the first probe completes. Only rendered when `status == "in_review"`
@@ -1086,6 +1089,36 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
                 displaySummary: obj["display_summary"] as? String
             )
         }
+    }
+}
+
+/// Engine-owned operational context for one work item's active
+/// infrastructure-classified CI failure (`Task.ci_operational_notice`).
+struct WorkCiOperationalNotice: Hashable {
+    let summary: String
+    let detail: String
+    let explanation: String?
+    let handling: String
+    let ownerActionRequired: Bool
+    let sinceEpochS: Int
+
+    static func parse(_ payload: Any?) -> WorkCiOperationalNotice? {
+        guard let object = payload as? [String: Any],
+              let summary = object["summary"] as? String,
+              let detail = object["detail"] as? String,
+              let handling = object["handling"] as? String,
+              let sinceEpochS = (object["since_epoch_s"] as? NSNumber)?.intValue
+        else {
+            return nil
+        }
+        return WorkCiOperationalNotice(
+            summary: summary,
+            detail: detail,
+            explanation: object["explanation"] as? String,
+            handling: handling,
+            ownerActionRequired: object["owner_action_required"] as? Bool ?? false,
+            sinceEpochS: sinceEpochS
+        )
     }
 }
 

@@ -339,6 +339,21 @@ async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
     assert!(cond.evidence.contains("2 open PR(s)"));
     assert!(cond.evidence.contains("No space left on device"));
     assert!(cond.recommended_handling.contains("do not escalate"));
+    assert!(
+        !cond.owner_action_required,
+        "retry/wait is context, not an owner notice"
+    );
+    assert_eq!(cond.handling_summary, "No action needed — retrying");
+    assert!(cond.summary.contains("host:rascal"));
+    assert!(cond.summary.contains("buildkite/mono/bazel-build-test"));
+    assert!(cond.summary.contains("2 PRs affected"));
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == "ci_infrastructure_failure"),
+        "retry/wait must not raise an owner-facing banner"
+    );
 
     for decision in ["fallback_retry_failed", "fallback_retry_limit"] {
         state
@@ -360,6 +375,20 @@ async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
         assert!(conditions[0].recommended_handling.contains("escalate for host repair"));
         assert!(conditions[0].recommended_handling.contains("CI-fix fallback"));
         assert!(!conditions[0].recommended_handling.contains("do not escalate"));
+        assert!(conditions[0].owner_action_required);
+        assert_eq!(
+            conditions[0].handling_summary,
+            "Automatic retry exhausted — inspect the CI job and host"
+        );
+        let report = build_engine_health_report(&state);
+        let issue = report
+            .issues
+            .iter()
+            .find(|issue| issue.kind == "ci_infrastructure_failure")
+            .expect("retry exhaustion must raise the owner-facing health notice");
+        assert!(issue.title.contains("host:rascal"));
+        assert!(issue.title.contains("2 PRs affected"));
+        assert!(issue.title.contains("since"));
     }
 
     // Kill switch disables both build_current_conditions and EngineHealthReport.conditions.
@@ -386,6 +415,87 @@ async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
             .unwrap();
     }
     assert!(build_current_conditions(&state).is_empty());
+}
+
+#[test]
+fn ci_infra_sustained_multi_pr_threshold_matches_attention_design_escalation_bar() {
+    let tracker = ConditionSinceTracker::default();
+    let now = 1_796_590_000;
+    let row = |pr: u32, job: &str, age_secs: i64| {
+        CiFailureClassification::builder()
+            .id(format!("cfc_{job}"))
+            .work_item_id(format!("task_{pr}"))
+            .pr_url(format!("https://github.com/spinyfin/mono/pull/{pr}"))
+            .head_sha("sha")
+            .check_name("buildkite/mono/bazel-build-test")
+            .job_id(job)
+            .host("gravitas-3")
+            .verdict("infra")
+            .decision("retried")
+            .matched_signature("disk_full")
+            .signal_label("disk full")
+            .created_at((now - age_secs).to_string())
+            .build()
+    };
+    let empty_map = BTreeMap::<String, String>::new();
+    let exhaustion_entries = BTreeMap::<String, boss_work_db::DriverExhaustion>::new();
+    let empty_quota = DriverQuotaSnapshot::default();
+    fn inputs<'a>(
+        rows: &'a [CiFailureClassification],
+        cli_refusals: &'a BTreeMap<String, String>,
+        exhaustion_entries: &'a BTreeMap<String, boss_work_db::DriverExhaustion>,
+        quota_snapshot: &'a DriverQuotaSnapshot,
+    ) -> ConditionInputs<'a> {
+        ConditionInputs {
+            cli_refusals,
+            availability: None,
+            exhaustion_entries,
+            quota_snapshot,
+            spawn_streaks: &[],
+            active_ci_infra: rows,
+        }
+    }
+
+    // Human-attention design §13, "CI not moving": escalation is allowed
+    // from 45 minutes with at least three affected PRs.
+    let two_prs = [row(1, "job-1", 46 * 60), row(2, "job-2", 46 * 60)];
+    let two = aggregate_conditions(
+        inputs(&two_prs, &empty_map, &exhaustion_entries, &empty_quota),
+        &tracker,
+        now,
+    );
+    assert!(!two[0].owner_action_required, "two PRs stay below the escalation floor");
+
+    let three_recent = [
+        row(1, "job-1", 46 * 60),
+        row(2, "job-2", 46 * 60),
+        row(3, "job-3", 44 * 60),
+    ];
+    let recent = aggregate_conditions(
+        inputs(&three_recent, &empty_map, &exhaustion_entries, &empty_quota),
+        &tracker,
+        now,
+    );
+    assert!(
+        !recent[0].owner_action_required,
+        "a state change inside 45 minutes resets the sustained-blockage window"
+    );
+
+    let three_sustained = [
+        row(1, "job-1", 46 * 60),
+        row(2, "job-2", 46 * 60),
+        row(3, "job-3", 46 * 60),
+    ];
+    let sustained = aggregate_conditions(
+        inputs(&three_sustained, &empty_map, &exhaustion_entries, &empty_quota),
+        &tracker,
+        now,
+    );
+    assert!(sustained[0].owner_action_required);
+    assert_eq!(
+        sustained[0].handling_summary,
+        "Multiple PRs have been blocked for 45 minutes"
+    );
 }
 
 #[tokio::test]

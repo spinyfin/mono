@@ -158,6 +158,14 @@ struct WorkNavigatorRow: View {
             Image(systemName: presentation.symbol).frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.task.name).font(.system(size: textSize.isAccessibilitySize ? 17 : 13)).lineLimit(1)
+                if let notice = row.task.ciOperationalNotice {
+                    Text("\(notice.summary) · \(notice.handling)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(notice.ownerActionRequired ? Color.red : Color.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help("\(notice.summary) · \(notice.handling)")
+                }
                 if textSize.isAccessibilitySize {
                     Text(row.projection.reasonLabel).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
                 }

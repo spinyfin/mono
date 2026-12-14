@@ -10,8 +10,8 @@ extension ChatViewModel {
     }
 
     /// Health issues that still render as the chrome banner.
-    /// `automation_paused` stays in `engineHealthIssues` (and Settings)
-    /// but is not a banner kind.
+    /// `automation_paused` stays in `engineHealthIssues` (the toolbar
+    /// toggle is its presentation surface) but is not a banner kind.
     var bannerHealthIssues: [EngineHealthIssue] {
         engineHealthIssues.filter { $0.kind != EngineHealthIssue.automationPausedKind }
     }
