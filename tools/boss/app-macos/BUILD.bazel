@@ -741,9 +741,12 @@ genrule(
     cmd = """set -eu
 tmp="$@.tmp"
 trap 'rm -f "$$tmp"' EXIT
-sed -n 's/^pub const DRIVER_LABEL_AGY_3P: &str = \\(.*\\);$$/enum DriverRoutingLabels { static let agy3p = \\1 }/p' $(SRCS) > "$$tmp"
-if [ ! -s "$$tmp" ]; then
-    echo "error: failed to extract DRIVER_LABEL_AGY_3P from $(SRCS) (expected single-line 'pub const DRIVER_LABEL_AGY_3P: &str = \"...\";' in tools/boss/protocol/src/types/driver_split.rs)" >&2
+echo 'enum DriverRoutingLabels {' > "$$tmp"
+sed -n 's/^pub const DRIVER_LABEL_AGY_3P: &str = \\(.*\\);$$/    static let agy3p = \\1/p' $(SRCS) >> "$$tmp"
+sed -n 's/^pub const DRIVER_LABEL_BEDROCK: &str = \\(.*\\);$$/    static let bedrock = \\1/p' $(SRCS) >> "$$tmp"
+echo '}' >> "$$tmp"
+if [ "$$(wc -l < "$$tmp" | tr -d ' ')" -ne 4 ]; then
+    echo "error: failed to extract routing labels including DRIVER_LABEL_AGY_3P from $(SRCS) (expected single-line 'pub const DRIVER_LABEL_AGY_3P: &str = \"...\";' in tools/boss/protocol/src/types/driver_split.rs)" >&2
     exit 1
 fi
 mv "$$tmp" $@""",

@@ -1,4 +1,4 @@
-//! Tests for six-way driver traffic allocation.
+//! Tests for driver traffic allocation.
 //!
 //! The end-to-end cases deliberately go through `create_ready_chore_execution`
 //! (which funnels into `insert_execution`) rather than calling
@@ -7,7 +7,9 @@
 //! revalidation when a queued execution is claimed or launched.
 
 use super::*;
-use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
+use crate::test_support::{
+    create_ready_chore_execution, create_test_chore, create_test_product, create_test_product_named, open_db,
+};
 use boss_protocol::{
     CreateExecutionInput, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
     ExecutionStatus, WorkItemPatch,
@@ -1454,5 +1456,36 @@ fn kiro_can_be_allocated_only_after_explicitly_funding_its_share() {
         allocated_drivers(&db, &product.id, 20)
             .iter()
             .all(|driver| driver.as_deref() == Some("kiro"))
+    );
+}
+
+#[test]
+fn bedrock_defaults_to_zero_and_can_be_funded_without_changing_saved_legacy_shares() {
+    let (_dir, db) = open_db();
+    db.set_metadata(
+        METADATA_KEY_DRIVER_TRAFFIC_SPLIT,
+        r#"{"grok":10,"claude":20,"codex":30,"agy":15,"agy-3p":15,"kiro":10}"#,
+    )
+    .unwrap();
+    let legacy = db.get_driver_traffic_split().unwrap();
+    assert_eq!(legacy.bedrock, 0);
+    assert_eq!(legacy.total(), 100);
+    let product = create_test_product(&db);
+    assert!(
+        allocated_drivers(&db, &product.id, 100)
+            .iter()
+            .all(|driver| driver.as_deref() != Some("bedrock"))
+    );
+    let funded = DriverTrafficSplit {
+        bedrock: 100,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    };
+    db.set_driver_traffic_split(funded).unwrap();
+    assert_eq!(db.get_driver_traffic_split().unwrap(), funded);
+    let product = create_test_product_named(&db, "Bedrock funded");
+    assert!(
+        allocated_drivers(&db, &product.id, 20)
+            .iter()
+            .all(|driver| driver.as_deref() == Some("bedrock"))
     );
 }

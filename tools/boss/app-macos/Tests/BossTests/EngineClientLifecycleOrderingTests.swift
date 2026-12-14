@@ -7,7 +7,7 @@ import os
 /// asserting that lifecycle events (`.disconnected`, `.connected`) are
 /// delivered behind the replies already handed to the decoder.
 final class EngineClientLifecycleOrderingTests: XCTestCase {
-    func testEngineClientSendsAndReceivesTheCompleteSixWaySplit() throws {
+    func testEngineClientSendsAndReceivesTheCompleteSevenWaySplit() throws {
         let path = socketPath()
         defer { unlink(path) }
         let server = try TestSocketServer(path: path)
@@ -30,13 +30,13 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         let peer = try XCTUnwrap(server.accept(timeout: 5))
         defer { peer.close() }
         wait(for: [connected], timeout: 5)
-        let split = DriverTrafficSplit(grok: 10, claude: 20, codex: 30, agy: 20, agy3p: 10, kiro: 10)
+        let split = DriverTrafficSplit(grok: 10, claude: 20, codex: 30, agy: 15, agy3p: 10, kiro: 10, bedrock: 5)
         client.sendSetDriverTrafficSplit(split)
         let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(peer.readLine(timeout: 5))) as? [String: Any])
         let payload = try XCTUnwrap(envelope["payload"] as? [String: Any])
         XCTAssertEqual(payload["type"] as? String, "set_driver_traffic_split")
         let sent = try XCTUnwrap(payload["split"] as? [String: Any])
-        for (driver, share) in ["grok": 10, "claude": 20, "codex": 30, "agy": 20, "agy-3p": 10, "kiro": 10] {
+        for (driver, share) in ["grok": 10, "claude": 20, "codex": 30, "agy": 15, "agy-3p": 10, "kiro": 10, "bedrock": 5] {
             XCTAssertEqual(sent[driver] as? Int, share)
         }
         XCTAssertNil(sent["launch_enabled"])

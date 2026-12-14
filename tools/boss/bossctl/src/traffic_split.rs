@@ -2,8 +2,9 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    DRIVER_LABEL_AGY_3P, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
-    DRIVER_SLUG_KIRO, DriverEffectiveRouting, DriverTrafficSplit, FrontendEvent, FrontendRequest,
+    DRIVER_LABEL_AGY_3P, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE,
+    DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DriverEffectiveRouting, DriverTrafficSplit, FrontendEvent,
+    FrontendRequest,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -16,6 +17,7 @@ pub(crate) struct TrafficSplitArgs {
     pub(crate) agy: Option<u8>,
     pub(crate) agy_3p: Option<u8>,
     pub(crate) kiro: Option<u8>,
+    pub(crate) bedrock: Option<u8>,
 }
 
 impl TrafficSplitArgs {
@@ -34,6 +36,7 @@ impl TrafficSplitArgs {
             && self.agy.is_none()
             && self.agy_3p.is_none()
             && self.kiro.is_none()
+            && self.bedrock.is_none()
         {
             return Ok(None);
         }
@@ -45,6 +48,7 @@ impl TrafficSplitArgs {
             self.agy_3p.unwrap_or(0),
         );
         split.kiro = self.kiro.unwrap_or(0);
+        split.bedrock = self.bedrock.unwrap_or(0);
         split.validate()?;
         Ok(Some(split))
     }
@@ -63,6 +67,7 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
     let mut agy: Option<u8> = None;
     let mut agy_3p: Option<u8> = None;
     let mut kiro: Option<u8> = None;
+    let mut bedrock: Option<u8> = None;
     for entry in trimmed.split(',') {
         let Some((raw_driver, raw_pct)) = entry.split_once('=') else {
             bail!("invalid driver share '{entry}'; expected driver=percentage");
@@ -79,7 +84,8 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
             DRIVER_SLUG_AGY => &mut agy,
             DRIVER_SLUG_AGY_3P => &mut agy_3p,
             DRIVER_SLUG_KIRO => &mut kiro,
-            _ => bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro"),
+            DRIVER_SLUG_BEDROCK => &mut bedrock,
+            _ => bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock"),
         };
         if slot.is_some() {
             bail!("duplicate driver '{driver}' in --set");
@@ -94,6 +100,7 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
         agy_3p.unwrap_or(0),
     );
     split.kiro = kiro.unwrap_or(0);
+    split.bedrock = bedrock.unwrap_or(0);
     Ok(split)
 }
 
@@ -226,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn kiro_flags_and_set_preserve_all_six_explicit_shares() {
+    fn flags_and_set_preserve_all_seven_explicit_shares() {
         let cli = crate::Cli::try_parse_from([
             "bossctl",
             "dispatch",
@@ -242,7 +249,9 @@ mod tests {
             "--agy-3p",
             "15",
             "--kiro",
-            "10",
+            "5",
+            "--bedrock",
+            "5",
         ])
         .unwrap();
         let crate::Command::Dispatch {
@@ -255,6 +264,7 @@ mod tests {
                     agy,
                     agy_3p,
                     kiro,
+                    bedrock,
                 },
         } = cli.command
         else {
@@ -268,6 +278,7 @@ mod tests {
             .maybe_agy(agy)
             .maybe_agy_3p(agy_3p)
             .maybe_kiro(kiro)
+            .maybe_bedrock(bedrock)
             .build()
             .into_target_split()
             .unwrap()
@@ -275,15 +286,46 @@ mod tests {
         assert_eq!(
             split,
             DriverTrafficSplit {
-                kiro: 10,
+                kiro: 5,
+                bedrock: 5,
                 ..DriverTrafficSplit::with_agy_3p(10, 20, 30, 15, 15)
             }
         );
         assert_eq!(
-            parse_set_spec("grok=10,claude=20,codex=30,agy=15,agy-3p=15,kiro=10").unwrap(),
+            parse_set_spec("grok=10,claude=20,codex=30,agy=15,agy-3p=15,kiro=5,bedrock=5").unwrap(),
             split
         );
         assert!(parse_set_spec("kiro=50,kiro=50").is_err());
+        assert!(parse_set_spec("bedrock=50,bedrock=50").is_err());
+        assert!(
+            TrafficSplitArgs::builder()
+                .bedrock(101)
+                .build()
+                .into_target_split()
+                .is_err()
+        );
+        assert_eq!(
+            TrafficSplitArgs::builder()
+                .bedrock(100)
+                .build()
+                .into_target_split()
+                .unwrap()
+                .unwrap()
+                .bedrock,
+            100
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "bossctl",
+                "dispatch",
+                "traffic-split",
+                "--set",
+                "claude=100",
+                "--bedrock",
+                "0"
+            ])
+            .is_err()
+        );
         assert!(
             crate::Cli::try_parse_from([
                 "bossctl",
@@ -296,7 +338,7 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(render(&configured_view(split), false).unwrap().contains("kiro: 10%"));
+        assert!(render(&configured_view(split), false).unwrap().contains("bedrock: 5%"));
     }
 
     #[test]
@@ -415,6 +457,7 @@ mod tests {
                     agy: None,
                     agy_3p: None,
                     kiro: None,
+                    bedrock: None,
                 }
             }
         ));
@@ -449,6 +492,7 @@ mod tests {
                     agy,
                     agy_3p,
                     kiro,
+                    bedrock,
                 },
         } = cli.command
         else {
@@ -463,6 +507,7 @@ mod tests {
                 .maybe_agy(agy)
                 .maybe_agy_3p(agy_3p)
                 .maybe_kiro(kiro)
+                .maybe_bedrock(bedrock)
                 .build()
                 .into_target_split()
                 .unwrap(),
@@ -489,6 +534,7 @@ mod tests {
                     agy,
                     agy_3p,
                     kiro,
+                    bedrock,
                 },
         } = cli.command
         else {
@@ -503,6 +549,7 @@ mod tests {
                 .maybe_agy(agy)
                 .maybe_agy_3p(agy_3p)
                 .maybe_kiro(kiro)
+                .maybe_bedrock(bedrock)
                 .build()
                 .into_target_split()
                 .unwrap(),
@@ -520,6 +567,7 @@ mod tests {
                     agy,
                     agy_3p,
                     kiro,
+                    bedrock,
                 },
         } = cli.command
         else {
@@ -534,6 +582,7 @@ mod tests {
                 .maybe_agy(agy)
                 .maybe_agy_3p(agy_3p)
                 .maybe_kiro(kiro)
+                .maybe_bedrock(bedrock)
                 .build()
                 .into_target_split()
                 .unwrap(),

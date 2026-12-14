@@ -870,6 +870,10 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         );
     }
 
+    if !super::driver_allocation::bedrock_traffic_allocation_enabled(conn)? {
+        available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
+        exclusions.push("bedrock excluded: traffic allocation disabled".to_owned());
+    }
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),

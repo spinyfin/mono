@@ -9,6 +9,32 @@ import XCTest
 /// ever produce a valid split, and that every valid split is reachable
 /// through it without passing through a rejected intermediate.
 final class DriverTrafficSplitTests: XCTestCase {
+    func testBedrockDefaultsAndEditsPreserveLegacyShares() {
+        let raw: [String: Any] = ["grok": 10, "claude": 20, "codex": 30, "agy": 15, "agy-3p": 15, "kiro": 10]
+        let legacy = DriverTrafficSplit.decode(raw)!
+        XCTAssertEqual(legacy.bedrock, 0)
+        XCTAssertEqual(DriverTrafficSplit.engineDefault.bedrock, 0)
+        let edited = legacy.adjusting(.bedrock, to: 10)
+        XCTAssertEqual(edited.claude, 10)
+        XCTAssertEqual(edited.bedrock, 10)
+        XCTAssertEqual(edited.adjusting(.bedrock, to: 0), legacy)
+        for driver in DriverSlug.allCases where driver != .bedrock {
+            for target in 0...100 {
+                XCTAssertEqual(legacy.adjusting(driver, to: target).bedrock, 0)
+            }
+        }
+        var payload = raw
+        payload["bedrock"] = 10
+        payload["claude"] = 10
+        XCTAssertEqual(DriverTrafficSplit.decode(payload), edited)
+        let invalidValues: [Any] = ["invalid", -1, 101]
+        for invalid in invalidValues {
+            payload["bedrock"] = invalid
+            XCTAssertNil(DriverTrafficSplit.decode(payload))
+        }
+        XCTAssertEqual(DriverSlug.bedrock.displayName, "Bedrock")
+    }
+
     func testKiroDefaultsAndEditsPreserveExistingShares() {
         let old: [String: Any] = ["grok": 10, "claude": 20, "codex": 30, "agy": 25, "agy-3p": 15]
         let legacy = DriverTrafficSplit(grok: 10, claude: 20, codex: 30, agy: 25, agy3p: 15)
@@ -34,12 +60,18 @@ final class DriverTrafficSplitTests: XCTestCase {
     }
 
     @MainActor
-    func testSettingsRowHasSixSteppersNoTogglesAndUpdatesSnapshot() throws {
+    func testSettingsRowHasDriverSteppersNoTogglesAndUpdatesSnapshot() throws {
         let firstSplit = DriverTrafficSplit(grok: 35, claude: 10, codex: 20, agy: 35)
         let firstPng = try renderAndAssertStructure(
             split: firstSplit,
             outputFilename: "driver-split.png"
         )
+
+        let bedrockPng = try renderAndAssertStructure(
+            split: firstSplit.adjusting(.bedrock, to: 20),
+            outputFilename: "driver-split-bedrock-funded.png"
+        )
+        XCTAssertNotEqual(firstPng, bedrockPng, "Funding Bedrock must update the bar and its percentage")
 
         let zeroAgySplit = DriverTrafficSplit(grok: 54, claude: 16, codex: 30, agy: 0)
         let zeroPng = try renderAndAssertStructure(
@@ -81,6 +113,20 @@ final class DriverTrafficSplitTests: XCTestCase {
             outputFilename: "driver-split-agy-3p.png"
         )
         XCTAssertNotEqual(firstPng, agy3pPng, "Fifth share must change the rendered bar and stepper row")
+    }
+
+    @MainActor
+    func testQuotaStatesRenderForEveryDriver() throws {
+        for (name, snapshot) in [
+            ("empty", DriverQuotaSnapshot.empty),
+            ("readings", BossDriverQuotaCapture.snapshot(now: 1000)),
+            ("missing", DriverQuotaSnapshot.decode(["generated_at_epoch_s": 1000, "entries": []])),
+        ] {
+            _ = try renderAndAssertStructure(
+                split: .engineDefault, quota: snapshot,
+                outputFilename: "driver-quota-\(name).png"
+            )
+        }
     }
 
     func testAgy3pShareHasItsOwnTintAndDisplayName() {
@@ -147,13 +193,16 @@ final class DriverTrafficSplitTests: XCTestCase {
     private func renderAndAssertStructure(
         split: DriverTrafficSplit,
         routing: DriverEffectiveRouting = .empty,
+        quota: DriverQuotaSnapshot? = nil,
         outputFilename: String
     ) throws -> Data {
         let model = ChatViewModel(socketPath: "/tmp/boss-driver-split-\(UUID().uuidString).sock")
         model.driverTrafficSplit = split
         model.driverEffectiveRouting = routing
+        if let quota { model.driverQuota = quota }
+        let content = quota == nil ? AnyView(DriverTrafficSplitRow()) : AnyView(DriverQuotaSection())
         let view = AnyView(
-            DriverTrafficSplitRow().environmentObject(model)
+            content.id(UUID()).environmentObject(model)
                 .padding(16).frame(width: 620)
                 .background(Color(nsColor: .windowBackgroundColor))
         )
@@ -163,7 +212,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let height = host.fittingSize.height
         XCTAssertGreaterThan(height, 120)
-        XCTAssertLessThan(height, 440)
+        XCTAssertLessThan(height, quota == nil ? 440 : 1400)
         host.frame.size.height = height
         host.layoutSubtreeIfNeeded()
 
@@ -180,9 +229,17 @@ final class DriverTrafficSplitTests: XCTestCase {
             }
         }
         walkViews(host)
-        XCTAssertEqual(toggleCount, 0, "DriverTrafficSplitRow must have no launch-flag toggles")
-        XCTAssertEqual(stepperCount, 6, "DriverTrafficSplitRow must render one stepper per driver")
+        if quota == nil { XCTAssertEqual(toggleCount, 0, "DriverTrafficSplitRow must have no launch-flag toggles") }
+        XCTAssertEqual(stepperCount, quota == nil ? DriverSlug.allCases.count : 0, "DriverTrafficSplitRow must render one stepper per driver")
 
+        // Each capture must paint the whole host, including unchanged labels
+        // when two successive fixtures differ only in their percentages.
+        func invalidateDisplay(_ view: NSView) {
+            view.needsDisplay = true
+            for child in view.subviews { invalidateDisplay(child) }
+        }
+        invalidateDisplay(host)
+        host.display()
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
@@ -227,7 +284,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(start.adjusting(.claude, to: 0), DriverTrafficSplit(grok: 40, claude: 0, codex: 60, agy: 0))
     }
 
-    /// A driver can be taken to 100, zeroing the other five in one edit.
+    /// A driver can be taken to 100, zeroing the other six in one edit.
     func testRaisingToOneHundredZeroesTheOthers() {
         for driver in DriverSlug.allCases {
             let split = DriverTrafficSplit(grok: 33, claude: 33, codex: 34, agy: 0).adjusting(driver, to: 100)
@@ -239,7 +296,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         }
     }
 
-    /// Every valid split with Kiro at zero is reachable without an invalid step.
+    /// Every valid split with Kiro and Bedrock at zero is reachable without an invalid step.
     /// Four single-share edits are enough for those targets: Claude takes the
     /// remainder after setting Grok, both Antigravity shares, and Codex.
     func testEveryValidSplitIsReachableWithoutAnInvalidIntermediate() {
@@ -284,7 +341,7 @@ final class DriverTrafficSplitTests: XCTestCase {
 
     /// The bar and stepper list render in the engine's bucket-line order.
     func testDriverOrderMatchesTheEngineBucketLine() {
-        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy, .agy3p, .kiro])
+        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy, .agy3p, .kiro, .bedrock])
     }
 
     func testAntigravityOnlyReceivesTrafficWhenExplicitlyRaised() {

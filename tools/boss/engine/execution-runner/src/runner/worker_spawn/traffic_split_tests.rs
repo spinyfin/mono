@@ -15,6 +15,10 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
         ExecutionKind::PrReview,
     ] {
         for old_split in [
+            DriverTrafficSplit {
+                bedrock: 100,
+                ..DriverTrafficSplit::new(0, 0, 0, 0)
+            },
             DriverTrafficSplit::new(100, 0, 0, 0),
             DriverTrafficSplit::new(0, 100, 0, 0),
             DriverTrafficSplit::new(0, 0, 100, 0),

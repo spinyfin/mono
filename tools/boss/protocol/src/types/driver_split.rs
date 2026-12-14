@@ -1,5 +1,5 @@
 //! Global driver traffic allocation: how ordinary dispatch is split between
-//! the `grok`, `claude`, `codex`, `agy`, `agy-3p`, and `kiro` drivers.
+//! the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, and `bedrock` drivers.
 //!
 //! This generalises the earlier single "Codex percentage" (one integer, with
 //! an implicit remainder falling through to whatever the row would otherwise
@@ -17,7 +17,7 @@
 //!
 //! 2. **All-zero is rejected by the same rule that catches every other
 //!    bad split** — it does not sum to 100 — so there is no separate
-//!    "nowhere to dispatch" special case to forget. Up to *five*
+//!    "nowhere to dispatch" special case to forget. Up to *six*
 //!    shares may be zero; a zero share is a literally empty bucket (see
 //!    [`DriverTrafficSplit::driver_for_bucket`]), not a very small one.
 //!
@@ -37,13 +37,13 @@ pub const DRIVER_SLUG_CLAUDE: &str = "claude";
 pub const DRIVER_SLUG_GROK: &str = "grok";
 pub const DRIVER_SLUG_AGY: &str = "agy";
 pub const DRIVER_SLUG_AGY_3P: &str = "agy-3p";
-/// Codex CLI against Amazon Bedrock (Ergo). Pinnable; not a traffic-split share.
+/// Codex CLI against Amazon Bedrock (Ergo). Pinnable and allocatable; zero share by default.
 pub const DRIVER_SLUG_BEDROCK: &str = "bedrock";
 
 /// Routing label, independent of the vendor's broader third-party quota bucket.
 /// The macOS app generates its corresponding Swift constant from this source.
 pub const DRIVER_LABEL_AGY_3P: &str = "Antigravity (Claude)";
-pub const DRIVER_LABEL_BEDROCK: &str = "Amazon Bedrock";
+pub const DRIVER_LABEL_BEDROCK: &str = "Bedrock";
 
 /// `EngineHealthIssue.kind` for one exhausted or probe-held driver.
 pub const DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND: &str = "driver_quota_exhausted";
@@ -90,7 +90,7 @@ pub const GROK_DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 /// Environment override used by the Grok CLI and its quota probe.
 pub const GROK_BASE_URL_ENV: &str = "GROK_CLI_CHAT_PROXY_BASE_URL";
 
-/// A six-way allocation of eligible dispatch traffic. Shares are whole
+/// A seven-way allocation of eligible dispatch traffic. Shares are whole
 /// percentage points and MUST sum to exactly 100 — see the module doc.
 ///
 /// A share of **0 is off**: that driver receives no allocated work. Any
@@ -99,7 +99,7 @@ pub const GROK_BASE_URL_ENV: &str = "GROK_CLI_CHAT_PROXY_BASE_URL";
 /// still carry a `launch_enabled` object; it is ignored on decode. A stored
 /// four-share object without `agy-3p` decodes with that share at 0.
 ///
-/// [`Default`] is `claude = 100`, with `grok`, `codex`, `agy`, `agy-3p`, and `kiro`
+/// [`Default`] is `claude = 100`, with `grok`, `codex`, `agy`, `agy-3p`, `kiro`, and `bedrock`
 /// at zero. That is the behaviour-preserving state: `claude` is
 /// `boss_engine_effort::ENGINE_DEFAULT_DRIVER`, so an engine that has never
 /// had a split configured allocates exactly where it always did, and the
@@ -120,10 +120,14 @@ pub struct DriverTrafficSplit {
     /// Missing on stored four-share JSON; decode fills 0.
     #[serde(rename = "agy-3p", default)]
     pub agy_3p: u8,
-    /// Kiro is unregistered; missing legacy settings preserve zero allocation.
+    /// Missing legacy settings preserve zero Kiro allocation.
     #[serde(default)]
     #[builder(default)]
     pub kiro: u8,
+    /// Bedrock is appended to preserve every legacy bucket at its default of 0%.
+    #[serde(default)]
+    #[builder(default)]
+    pub bedrock: u8,
 }
 
 impl Default for DriverTrafficSplit {
@@ -135,6 +139,7 @@ impl Default for DriverTrafficSplit {
             agy: 0,
             agy_3p: 0,
             kiro: 0,
+            bedrock: 0,
         }
     }
 }
@@ -144,8 +149,8 @@ impl Default for DriverTrafficSplit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DriverTrafficSplitError {
     #[error(
-        "driver traffic split must sum to exactly 100 (got {total}: grok={grok}, claude={claude}, codex={codex}, agy={agy}, agy-3p={agy_3p}, kiro={kiro}); \
-         up to five shares may be 0, but the six together allocate all eligible traffic"
+        "driver traffic split must sum to exactly 100 (got {total}: grok={grok}, claude={claude}, codex={codex}, agy={agy}, agy-3p={agy_3p}, kiro={kiro}, bedrock={bedrock}); \
+         up to six shares may be 0, but the seven together allocate all eligible traffic"
     )]
     NotOneHundred {
         grok: u8,
@@ -154,6 +159,7 @@ pub enum DriverTrafficSplitError {
         agy: u8,
         agy_3p: u8,
         kiro: u8,
+        bedrock: u8,
         total: u16,
     },
 }
@@ -161,15 +167,16 @@ pub enum DriverTrafficSplitError {
 impl DriverTrafficSplit {
     /// The drivers in bucket-line order, low to high. The UI renders shares
     /// in this order too, so the on-screen bar reads left-to-right as the
-    /// same line the hash is compared against. `kiro` is last so a 0%
-    /// sixth share leaves every existing bucket assignment in place.
-    pub const DRIVERS_IN_BUCKET_ORDER: [&'static str; 6] = [
+    /// same line the hash is compared against. `bedrock` is last so a 0%
+    /// seventh share leaves every existing bucket assignment in place.
+    pub const DRIVERS_IN_BUCKET_ORDER: [&'static str; 7] = [
         DRIVER_SLUG_CODEX,
         DRIVER_SLUG_CLAUDE,
         DRIVER_SLUG_GROK,
         DRIVER_SLUG_AGY,
         DRIVER_SLUG_AGY_3P,
         DRIVER_SLUG_KIRO,
+        DRIVER_SLUG_BEDROCK,
     ];
 
     /// Four-share constructor; `agy-3p` is 0. Existing call sites keep compiling.
@@ -181,6 +188,7 @@ impl DriverTrafficSplit {
             agy,
             agy_3p: 0,
             kiro: 0,
+            bedrock: 0,
         }
     }
 
@@ -193,6 +201,7 @@ impl DriverTrafficSplit {
             agy,
             agy_3p,
             kiro: 0,
+            bedrock: 0,
         }
     }
 
@@ -233,6 +242,7 @@ impl DriverTrafficSplit {
                 DRIVER_SLUG_AGY => result.agy = share,
                 DRIVER_SLUG_AGY_3P => result.agy_3p = share,
                 DRIVER_SLUG_KIRO => result.kiro = share,
+                DRIVER_SLUG_BEDROCK => result.bedrock = share,
                 _ => unreachable!(),
             }
             previous = end;
@@ -240,7 +250,7 @@ impl DriverTrafficSplit {
         Ok(result)
     }
 
-    /// Sum of the six shares, in `u16` so a bad split (e.g. `100/100/100/100/100`)
+    /// Sum of the seven shares, in `u16` so a bad split (e.g. `100/100/100/100/100`)
     /// is reported at its real total instead of wrapping a `u8`.
     pub fn total(&self) -> u16 {
         u16::from(self.grok)
@@ -249,6 +259,7 @@ impl DriverTrafficSplit {
             + u16::from(self.agy)
             + u16::from(self.agy_3p)
             + u16::from(self.kiro)
+            + u16::from(self.bedrock)
     }
 
     /// `Ok(())` only when the shares sum to exactly 100. Never repairs,
@@ -266,6 +277,7 @@ impl DriverTrafficSplit {
                 agy: self.agy,
                 agy_3p: self.agy_3p,
                 kiro: self.kiro,
+                bedrock: self.bedrock,
                 total,
             })
         }
@@ -274,14 +286,15 @@ impl DriverTrafficSplit {
     /// Which driver owns `bucket`, where `bucket` is a stable hash of a work
     /// item's id in `[0, 100)`.
     ///
-    /// The line is laid out `codex | claude | grok | agy | agy-3p | kiro`, low to high:
+    /// The line is laid out `codex | claude | grok | agy | agy-3p | kiro | bedrock`, low to high:
     ///
     /// - `[0, codex)` → `codex`
     /// - `[codex, codex + claude)` → `claude`
     /// - `[codex + claude, codex + claude + grok)` → `grok`
-    /// - `[codex + claude + grok, 100 - agy_3p - kiro)` → `agy`
-    /// - `[100 - agy_3p - kiro, 100 - kiro)` → `agy-3p`
-    /// - `[100 - kiro, 100)` → `kiro`
+    /// - `[codex + claude + grok, 100 - agy_3p - kiro - bedrock)` → `agy`
+    /// - `[100 - agy_3p - kiro - bedrock, 100 - kiro - bedrock)` → `agy-3p`
+    /// - `[100 - kiro - bedrock, 100 - bedrock)` → `kiro`
+    /// - `[100 - bedrock, 100)` → `bedrock`
     ///
     /// Two properties fall out of half-open intervals on a sum-to-100 split
     /// and both are load-bearing:
@@ -309,10 +322,12 @@ impl DriverTrafficSplit {
             < u16::from(self.codex) + u16::from(self.claude) + u16::from(self.grok) + u16::from(self.agy)
         {
             DRIVER_SLUG_AGY
-        } else if u16::from(bucket) < self.total() - u16::from(self.kiro) {
+        } else if u16::from(bucket) < self.total() - u16::from(self.kiro) - u16::from(self.bedrock) {
             DRIVER_SLUG_AGY_3P
-        } else {
+        } else if u16::from(bucket) < self.total() - u16::from(self.bedrock) {
             DRIVER_SLUG_KIRO
+        } else {
+            DRIVER_SLUG_BEDROCK
         }
     }
 
@@ -326,6 +341,7 @@ impl DriverTrafficSplit {
             DRIVER_SLUG_AGY => Some(self.agy),
             DRIVER_SLUG_AGY_3P => Some(self.agy_3p),
             DRIVER_SLUG_KIRO => Some(self.kiro),
+            DRIVER_SLUG_BEDROCK => Some(self.bedrock),
             _ => None,
         }
     }
@@ -449,7 +465,7 @@ pub enum EligibleAllocationError {
     NoEligibleDriver,
     #[error(
         "every driver eligible for this work item holds a 0 share ({}): the split is \
-         grok={}, claude={}, codex={}, agy={}, agy-3p={}, kiro={} — raise one of the eligible drivers' shares, or make an \
+         grok={}, claude={}, codex={}, agy={}, agy-3p={}, kiro={}, bedrock={} — raise one of the eligible drivers' shares, or make an \
          already-funded driver eligible for this kind",
         .eligible.join(", "),
         .split.grok,
@@ -458,6 +474,7 @@ pub enum EligibleAllocationError {
         .split.agy,
         .split.agy_3p,
         .split.kiro,
+        .split.bedrock,
     )]
     EveryEligibleDriverAtZero {
         eligible: Vec<&'static str>,
@@ -470,6 +487,52 @@ pub enum EligibleAllocationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_six_share_json_preserves_every_bucket_and_bedrock_owns_only_the_appended_interval() {
+        let legacy: DriverTrafficSplit =
+            serde_json::from_str(r#"{"codex":30,"claude":20,"grok":10,"agy":15,"agy-3p":15,"kiro":10}"#).unwrap();
+        assert_eq!(legacy.bedrock, 0);
+        assert_eq!(DriverTrafficSplit::default().bedrock, 0);
+        let funded = DriverTrafficSplit {
+            kiro: 5,
+            bedrock: 5,
+            ..legacy
+        };
+        funded.validate().unwrap();
+        assert_eq!(
+            serde_json::from_value::<DriverTrafficSplit>(serde_json::to_value(funded).unwrap()).unwrap(),
+            funded
+        );
+        for bucket in 0..100 {
+            let expected = match bucket {
+                0..30 => DRIVER_SLUG_CODEX,
+                30..50 => DRIVER_SLUG_CLAUDE,
+                50..60 => DRIVER_SLUG_GROK,
+                60..75 => DRIVER_SLUG_AGY,
+                75..90 => DRIVER_SLUG_AGY_3P,
+                _ => DRIVER_SLUG_KIRO,
+            };
+            assert_eq!(legacy.driver_for_bucket(bucket), expected);
+            assert_eq!(
+                funded.driver_for_bucket(bucket),
+                if bucket >= 95 { DRIVER_SLUG_BEDROCK } else { expected }
+            );
+            assert_eq!(
+                funded
+                    .driver_for_bucket_among(bucket, &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER)
+                    .unwrap(),
+                funded.driver_for_bucket(bucket)
+            );
+        }
+        assert_eq!(
+            funded
+                .renormalised_over(&[DRIVER_SLUG_KIRO, DRIVER_SLUG_BEDROCK])
+                .unwrap()
+                .bedrock,
+            50
+        );
+    }
 
     #[test]
     fn kiro_defaults_preserve_legacy_buckets_and_extreme_shares_do_not_overflow() {
@@ -491,15 +554,16 @@ mod tests {
         }
         let extreme = DriverTrafficSplit {
             kiro: u8::MAX,
+            bedrock: u8::MAX,
             ..DriverTrafficSplit::with_agy_3p(255, 255, 255, 255, 255)
         };
-        assert_eq!(extreme.total(), 1530);
+        assert_eq!(extreme.total(), 1785);
         assert!(extreme.validate().is_err());
         let normalized = extreme
             .renormalised_over(&DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER)
             .unwrap();
         normalized.validate().unwrap();
-        assert_eq!(normalized.kiro, 17);
+        assert_eq!(normalized.bedrock, 15);
         for bucket in 0..100 {
             assert_eq!(extreme.driver_for_bucket(bucket), DRIVER_SLUG_CODEX);
         }
@@ -514,7 +578,11 @@ mod tests {
         assert_eq!(split, DriverTrafficSplit::new(35, 10, 20, 35));
         assert_eq!(
             split.zero_share_exclusions(),
-            ["agy-3p excluded: 0% share", "kiro excluded: 0% share"]
+            [
+                "agy-3p excluded: 0% share",
+                "kiro excluded: 0% share",
+                "bedrock excluded: 0% share"
+            ]
         );
         let folded = split
             .renormalised_over(&[DRIVER_SLUG_CODEX, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_GROK])
@@ -525,7 +593,8 @@ mod tests {
             [
                 "agy excluded: 0% share",
                 "agy-3p excluded: 0% share",
-                "kiro excluded: 0% share"
+                "kiro excluded: 0% share",
+                "bedrock excluded: 0% share"
             ]
         );
         assert_eq!(
@@ -615,6 +684,7 @@ mod tests {
                 agy: 0,
                 agy_3p: 0,
                 kiro: 0,
+                bedrock: 0,
                 total: 0,
             }
         );
@@ -794,6 +864,7 @@ mod tests {
                     (DRIVER_SLUG_AGY, split.agy),
                     (DRIVER_SLUG_AGY_3P, split.agy_3p),
                     (DRIVER_SLUG_KIRO, split.kiro),
+                    (DRIVER_SLUG_BEDROCK, split.bedrock),
                 ],
             );
         }
@@ -1008,9 +1079,18 @@ mod tests {
     }
 
     #[test]
-    fn six_way_renormalisation_covers_every_eligible_subset() {
+    fn seven_way_renormalisation_covers_every_eligible_subset() {
         let drivers = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER;
         for split in [
+            DriverTrafficSplit {
+                bedrock: 10,
+                kiro: 10,
+                ..DriverTrafficSplit::with_agy_3p(10, 10, 30, 15, 15)
+            },
+            DriverTrafficSplit {
+                bedrock: 100,
+                ..DriverTrafficSplit::new(0, 0, 0, 0)
+            },
             DriverTrafficSplit {
                 kiro: 10,
                 ..DriverTrafficSplit::with_agy_3p(10, 20, 30, 15, 15)
@@ -1026,7 +1106,7 @@ mod tests {
             DriverTrafficSplit::with_agy_3p(10, 20, 30, 25, 15),
             DriverTrafficSplit::with_agy_3p(0, 0, 0, 0, 100),
         ] {
-            for mask in 1..64 {
+            for mask in 1..(1 << drivers.len()) {
                 let eligible: Vec<_> = drivers
                     .iter()
                     .enumerate()
@@ -1037,7 +1117,7 @@ mod tests {
                     .iter()
                     .map(|driver| u16::from(split.share_for(driver).unwrap()))
                     .sum();
-                let mut counts = [0u16; 6];
+                let mut counts = [0u16; DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len()];
                 for bucket in 0..100 {
                     let result = split.driver_for_bucket_among(bucket, &eligible);
                     if total == 0 {

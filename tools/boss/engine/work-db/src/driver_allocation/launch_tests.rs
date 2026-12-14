@@ -70,7 +70,8 @@ fn zero_share_reallocates_queued_work_and_records_the_exclusion() {
         serde_json::json!([
             "agy excluded: 0% share",
             "agy-3p excluded: 0% share",
-            "kiro excluded: 0% share"
+            "kiro excluded: 0% share",
+            "bedrock excluded: 0% share"
         ])
     );
     assert!(snapshot.get("launch_enabled").is_none());
@@ -130,7 +131,8 @@ fn insertion_records_zero_share_exclusions() {
         serde_json::json!([
             "agy excluded: 0% share",
             "agy-3p excluded: 0% share",
-            "kiro excluded: 0% share"
+            "kiro excluded: 0% share",
+            "bedrock excluded: 0% share"
         ])
     );
 }
@@ -458,4 +460,58 @@ fn driverless_revalidation_clears_only_unlaunched_identity() {
     )
     .unwrap();
     assert_eq!(db.get_execution(&execution.id).unwrap().driver.as_deref(), Some("kiro"));
+}
+
+#[test]
+fn bedrock_kill_switch_rechecks_queued_work_but_keeps_explicit_pins_and_saved_shares() {
+    let (_dir, db) = open_db();
+    let configured = DriverTrafficSplit {
+        bedrock: 100,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    };
+    db.set_driver_traffic_split(configured).unwrap();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, &product.id, "Bedrock switch");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    assert_eq!(
+        db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+        Some("bedrock")
+    );
+    db.set_metadata("bedrock_traffic_allocation", "false").unwrap();
+    assert!(decide_execution_driver(&db.connect().unwrap(), &chore.id, ExecutionKind::ChoreImplementation).is_err());
+    assert_eq!(db.get_driver_traffic_split().unwrap(), configured);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&chore.id])
+        .unwrap();
+    let pinned =
+        decide_execution_driver(&db.connect().unwrap(), &chore.id, ExecutionKind::ChoreImplementation).unwrap();
+    assert_eq!(pinned.reason, REASON_EXPLICIT);
+    assert_eq!(pinned.driver.as_deref(), Some("bedrock"));
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver=NULL WHERE id=?1", [&chore.id])
+        .unwrap();
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock: 50,
+        ..DriverTrafficSplit::new(0, 50, 0, 0)
+    })
+    .unwrap();
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&execution.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    assert_eq!(
+        db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+        Some("claude")
+    );
+    db.set_metadata("bedrock_traffic_allocation", "true").unwrap();
+    db.set_driver_traffic_split(configured).unwrap();
+    assert_eq!(
+        decide_execution_driver(&db.connect().unwrap(), &chore.id, ExecutionKind::ChoreImplementation)
+            .unwrap()
+            .driver
+            .as_deref(),
+        Some("bedrock")
+    );
 }
