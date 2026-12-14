@@ -66,7 +66,8 @@ expect_resolve "--compilation_mode=opt" \
   "CI_BAZEL_CHECKLEFT=1" "CI_BAZEL_STEP_FLAGS=--compilation_mode=opt"
 
 # --- ci-env.sh wiring ---------------------------------------------------------
-# Execute the real flag block in a fresh bash, including its helper source.
+# Execute the real configure and flag blocks in a fresh bash. Stub only the
+# disk measurement helper so its arguments and cap propagation are observable.
 # Also call the real bazel_verify_only body to check its opt-in guard.
 
 steps="${workspace}/.buildkite/steps"
@@ -76,6 +77,12 @@ flag_fixture="$(mktemp -d "${TEST_TMPDIR:?}/flag-block.XXXXXX")"
 cp "$flags_sh" "${flag_fixture}/bazel-step-flags.sh"
 {
   printf '%s\n' 'set -euo pipefail'
+  printf '%s\n' \
+    'ci_disk_cache_gc_configure() {' \
+    '  printf "configure=%s\n" "$*"' \
+    '  CI_DISK_CACHE_GC_MAX_SIZE=137G' \
+    '}'
+  sed -n '/^CI_BAZELRC=/,/^fi$/p' "$env_sh"
   sed -n '/^export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE}/,/^ci_export_bazel_step_flags$/p' "$env_sh"
   printf '%s\n' \
     'printf "ci=%s\n" "$CI_BAZEL_FLAGS"' \
@@ -84,16 +91,33 @@ cp "$flags_sh" "${flag_fixture}/bazel-step-flags.sh"
     'printf "step=%s\n" "$CI_BAZEL_STEP_FLAGS"'
 } > "${flag_fixture}/ci-env.sh"
 
-base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
+base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=137G"
 verify_step_flags="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
 default_step_flags="--compilation_mode=fastbuild"
 
 # env -i prevents inherited functions or flags from masking missing wiring.
 # The child shell enforces errexit independently of expect_exports' conditional.
 export_with() {
-  env -i PATH="$PATH" OS_TYPE=linux CI_DISK_CACHE_GC_MAX_SIZE=100G \
+  env -i PATH="$PATH" OS_TYPE=linux \
     "$@" bash "${flag_fixture}/ci-env.sh"
 }
+
+# Both platforms must reach configure with the real rc path and retain its cap.
+for os in linux darwin; do
+  if output="$(export_with "OS_TYPE=$os")"; then
+    configure_args="$(printf '%s\n' "$output" | sed -n 's/^configure=//p')"
+    if [[ "$configure_args" != "$os .ci.bazelrc" ]]; then
+      fail "$os configure arguments: expected '$os .ci.bazelrc', got '$configure_args'"
+    fi
+    actual_flags="$(printf '%s\n' "$output" | sed -n 's/^ci=//p')"
+    expected_flags="--config=ci-${os} --experimental_disk_cache_gc_max_size=137G ${default_step_flags}"
+    if [[ "$actual_flags" != "$expected_flags" ]]; then
+      fail "$os configured cap: expected '$expected_flags', got '$actual_flags'"
+    fi
+  else
+    fail "$os configure and flag blocks failed"
+  fi
+done
 
 expect_exports() {
   local what="$1" expected_ci="$2" expected_repobin="$3" expected_build="$4" expected_step="$5"

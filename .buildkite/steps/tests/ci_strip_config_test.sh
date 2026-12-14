@@ -46,7 +46,8 @@ extract_analysis_flags() {
       --define=*) defines+=("$tok") ;;
     esac
   done
-  printf '%s\n' "${configs[@]}" "$comp_mode" "${defines[@]}"
+  # Bash 3.2 treats an empty array as unset under nounset.
+  printf '%s\n' ${configs[@]+"${configs[@]}"} "$comp_mode" ${defines[@]+"${defines[@]}"}
 }
 
 count_ci_strip() {
@@ -62,10 +63,8 @@ count_ci_strip() {
 if ! (
   export CI_BAZEL_VERIFY_ONLY=1
   unset CI_BAZEL_STEP_FLAGS
-  step_flags="$(ci_resolve_bazel_step_flags)"
-  CI_BAZEL_FLAGS="--config=ci-linux --experimental_disk_cache_gc_max_size=100G ${step_flags}"
-  REPOBIN_BAZEL_FLAGS="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
-  REPOBIN_BAZEL_BUILD_FLAGS="$step_flags"
+  CI_BAZEL_FLAGS="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
+  ci_export_bazel_step_flags
   CI_BAZEL_VERIFY_ONLY_FLAGS="--remote_download_minimal"
 
   # 1. Bootstrap: bazel build $CI_BAZEL_FLAGS //tools/repobin:repobin
