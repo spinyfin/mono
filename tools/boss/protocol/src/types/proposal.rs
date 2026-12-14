@@ -437,6 +437,35 @@ pub struct DeferredScopeProposalPayload {
     pub summary: String,
 }
 
+impl DeferredScopeProposalPayload {
+    /// Collapse whitespace and replace double quotes with single quotes so a
+    /// `[deferred-scope]` marker stays a single well-formed line.
+    pub fn sanitize_marker_field(raw: &str) -> String {
+        raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
+    }
+
+    /// Format a single-line `[deferred-scope]` marker from `summary`, `reason`,
+    /// and an optional review-finding link.
+    pub fn format_marker_line(summary: &str, reason: &str, finding: Option<&str>) -> String {
+        let mut out = String::from("[deferred-scope]");
+        out.push_str(&format!(
+            " summary=\"{}\" reason=\"{}\"",
+            Self::sanitize_marker_field(summary),
+            Self::sanitize_marker_field(reason),
+        ));
+        if let Some(finding) = finding {
+            out.push_str(&format!(" finding=\"{}\"", Self::sanitize_marker_field(finding)));
+        }
+        out
+    }
+
+    /// Render the canonical single-line `[deferred-scope]` marker carrying
+    /// `summary`, `reason`, and any optional review-finding link.
+    pub fn marker_line(&self) -> String {
+        Self::format_marker_line(&self.summary, &self.reason, self.finding.as_deref())
+    }
+}
+
 /// Payload for `ProposalKind::FollowupTask`. Gated: upserts a member into
 /// the originating task's `followup` attention group; task creation still
 /// requires the human batch-accept gesture (dedup/scoring verdicts run

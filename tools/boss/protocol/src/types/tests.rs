@@ -2173,6 +2173,28 @@ fn deferred_scope_payload_roundtrips() {
 }
 
 #[test]
+fn deferred_scope_marker_line_sanitizes_whitespace_and_quotes_and_preserves_finding() {
+    let without_finding = DeferredScopeProposalPayload {
+        finding: None,
+        summary: "  wire\t\"third\"\n\ndata   source ".into(),
+        reason: "needs \"new\"\ningestion\tpipeline".into(),
+    };
+    assert_eq!(
+        without_finding.marker_line(),
+        "[deferred-scope] summary=\"wire 'third' data source\" reason=\"needs 'new' ingestion pipeline\""
+    );
+
+    let with_finding = DeferredScopeProposalPayload {
+        finding: Some("  \"F-12\"\n\tscope  ".into()),
+        ..without_finding
+    };
+    assert_eq!(
+        with_finding.marker_line(),
+        "[deferred-scope] summary=\"wire 'third' data source\" reason=\"needs 'new' ingestion pipeline\" finding=\"'F-12' scope\""
+    );
+}
+
+#[test]
 fn work_execution_epoch_accessors_none_when_unset_or_unparseable() {
     let mut exec = sample_work_execution();
     // Unset optional timestamps.

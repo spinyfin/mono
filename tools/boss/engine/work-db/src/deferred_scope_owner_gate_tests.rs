@@ -1234,3 +1234,90 @@ fn shipping_after_delivery_admits_pre_merge_review() {
         "after the owner answers, the marker must not keep claiming the question is open"
     );
 }
+
+#[test]
+fn queued_major_deferral_reraise_preserves_canonical_marker_with_sanitized_fields_and_finding() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
+    insert_unrelated_open_question(&db, &chore_id, &exec_id);
+
+    let payload = boss_protocol::DeferredScopeProposalPayload {
+        finding: Some("F-42 \"scope\"\ncheck".into()),
+        summary: "97 of 102 \"comparison\"\n\tslots remain unfilled".into(),
+        reason: "batch \"size\"\nlimit   reached".into(),
+    };
+    let expected_marker = payload.marker_line();
+    let payload_json = serde_json::to_string(&payload).unwrap();
+    let pending_ref = crate::deferred_scope_owner_gate::pending_major_deferral_ref(&chore_id);
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO worker_proposals
+             (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, applied_ref, created_at)
+             VALUES (?1, ?2, ?3, 'deferred_scope', ?4, 'queued-with-finding', 'applied', ?5, ?6)",
+            params![
+                "prp_queued_marker",
+                exec_id,
+                chore_id,
+                payload_json,
+                pending_ref,
+                crate::now_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    db.dismiss_operator_question_from(&chore_id, None, Some("close blocker"), "human", None)
+        .unwrap();
+
+    let raised: Vec<_> = db
+        .list_operator_questions(&chore_id)
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.status == OperatorQuestionStatus::Open)
+        .collect();
+    assert_eq!(raised.len(), 1);
+    let question_id = raised[0].question.id.clone();
+
+    let stored_decision = {
+        let conn = db.connect().unwrap();
+        decision_for_question(&conn, &question_id)
+            .unwrap()
+            .expect("raised question must record a major deferral decision")
+    };
+    assert_eq!(stored_decision.marker_line, expected_marker);
+
+    db.record_worker_pr_completion(
+        &exec_id,
+        "https://github.com/owner/repo/pull/703",
+        None,
+        None,
+        WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap();
+    db.answer_operator_question_with(
+        &chore_id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_SHIP_AND_FOLLOWUP.to_owned(),
+        },
+        &StubOpenPrChecker,
+    )
+    .unwrap();
+
+    let followups = deferred_scope_followups(&db, &product_id);
+    assert_eq!(followups.len(), 1);
+    assert!(
+        followups[0].description.contains(&expected_marker),
+        "follow-up description must preserve the canonical marker line:\n{}",
+        followups[0].description
+    );
+    let parsed = crate::deferred_scope::detect_deferred_scope_items(&followups[0].description);
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].is_well_formed(), "warning: {:?}", parsed[0].parse_warning);
+    assert_eq!(parsed[0].marker_line, expected_marker);
+    assert_eq!(
+        crate::deferred_scope::marker_finding_id(&parsed[0].marker_line).as_deref(),
+        Some("F-42 'scope' check")
+    );
+}

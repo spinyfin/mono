@@ -1223,10 +1223,7 @@ pub(crate) fn raise_pending_major_deferrals_in_tx(
         let Some(detection) = detect_major_deferral(&payload.summary, &payload.reason) else {
             continue;
         };
-        let marker_line = match payload.finding.as_deref() {
-            Some(finding) => crate::deferred_scope::finding_marker_line(&payload.summary, &payload.reason, finding),
-            None => crate::deferred_scope::marker_line(&payload.summary, &payload.reason),
-        };
+        let marker_line = payload.marker_line();
         match route_major_deferral_to_owner_in_tx(
             tx,
             pending,
