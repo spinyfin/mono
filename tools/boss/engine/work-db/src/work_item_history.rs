@@ -566,6 +566,15 @@ impl WorkDb {
             .flatten()
         });
 
+        let origin = match root.origin_task_short_id {
+            Some(short_id) => {
+                let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE short_id = ?1");
+                conn.query_row(&sql, [short_id], map_history_task).optional()?
+            }
+            None => None,
+        };
+        let family_refs: Vec<&str> = family_ids.iter().map(String::as_str).collect();
+        let pr_title = crate::review_scope_gate::recorded_pr_title(&conn, &family_refs)?;
         let executions = load_executions(&conn, &family_ids)?;
         let execution_ids: Vec<String> = executions.iter().map(|e| e.id.clone()).collect();
         let runs = load_runs(&conn, &execution_ids)?;
@@ -592,6 +601,8 @@ impl WorkDb {
         Ok(WorkItemHistorySnapshot {
             requested_work_item_id: work_item_id.to_owned(),
             root,
+            origin,
+            pr_title,
             revisions,
             source_automation_name,
             executions,

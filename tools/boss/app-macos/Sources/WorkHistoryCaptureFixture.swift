@@ -1,0 +1,65 @@
+import Foundation
+
+enum WorkHistoryCaptureFixture {
+    static func history(task: WorkTask, state: String) -> WorkItemHistory {
+        let today = Calendar.current.startOfDay(for: Date())
+        let morning = Int64(today.timeIntervalSince1970) + 9 * 3600
+        let pr = WorkItemHistoryLink(kind: "pull_request", label: "Improve keyboard routing", target: task.prURL!)
+        let guide = WorkItemHistoryLink(kind: "review_guide", label: "Read review guide", target: "guide-fixture")
+        let origin = WorkItemHistoryLink(kind: "work_item", label: "Make navigation accessible", target: "origin-fixture")
+        let transcript = WorkItemHistoryLink(kind: "transcript", label: "View transcript", target: "/fixture/transcript.jsonl")
+        var events: [WorkItemHistoryEvent] = []
+        func append(_ kind: String, _ title: String, at: Int64?, links: [WorkItemHistoryLink] = [],
+                    actor: String? = nil, detail: String? = nil, execution: String? = nil) {
+            var metadata: [String: HistoryDetailValue] = [:]
+            if let execution {
+                metadata = ["execution_id": .string(execution), "driver": .string("codex"),
+                            "model": .string("gpt-6.2-sol"), "effort": .string("high")]
+            }
+            events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: kind,
+                                               title: title, links: links, metadata: metadata,
+                                               actor: actor, detail: detail, occurredAtEpochS: at))
+        }
+        append("work_item_created", "Created from Make navigation accessible", at: morning - 86400, links: [origin])
+        if state != "history-single" {
+            append("run_started", "codex implementation run started", at: morning - 3600,
+                   links: [transcript], actor: "codex", execution: "execution-0")
+            append("run_finished", "codex implementation run finished (delivered, 32 min)", at: morning - 1680,
+                   links: [transcript], actor: "codex", execution: "execution-0")
+            append("pr_opened", "Pull request opened", at: morning - 1600, links: [pr])
+            append("ci_result", "CI passed", at: morning - 1200, links: [pr])
+            for index in 1...3 {
+                append("review_completed", "Review by Codex: approved (0 findings)", at: morning + Int64(index * 600),
+                       links: [transcript], actor: "Codex", execution: "execution-\(index)")
+            }
+            append("review_guide_generated", "Review guide generated", at: morning + 2400, links: [guide])
+            append("review_guide_viewed", "Review guide viewed", at: morning + 2700, links: [guide])
+            append("merge_requested", "Merge requested", at: morning + 3000, links: [pr])
+            append("merge_deferred", "Merge deferred: waiting for required checks", at: morning + 3300, links: [pr],
+                   detail: "The merge request remains active while the final check finishes.")
+        }
+        if state == "history-undated" {
+            append("work_item_restored", "Work item restored", at: nil)
+        }
+        if state == "history-empty" { events = [] }
+        if state == "history-single" {
+            events = []
+            append("run_finished", "codex implementation run finished (delivered, 32 min)", at: morning,
+                   links: [transcript], actor: "codex", execution: "execution-0")
+        }
+        let runs = state == "history-empty" ? 0 : state == "history-single" ? 1 : 5
+        var cost = CostMeasurement.empty
+        cost.totalTokens = runs == 0 ? 0 : 21_090_855
+        cost.estimatedUsd = runs == 0 ? 0 : 8.42
+        cost.runsTotal = UInt32(runs)
+        cost.runsMeasured = UInt32(runs)
+        let report = TaskCostReport(workItemId: task.id, shortId: nil, byExecution: [],
+                                    generatedAtEpochS: morning + 3600, name: task.name, overall: cost,
+                                    pricingGaps: [], revisionsIncluded: 0)
+        return WorkItemHistory(workItemId: task.id, rootWorkItemId: task.id, events: events,
+                               generatedAtEpochS: morning + 3600, name: task.name,
+                               summary: WorkItemHistorySummary(cost: report, currentStatus: "in_review", deleted: false,
+                                                               runCount: runs,
+                                                               elapsedSecs: 90000), prUrl: task.prURL)
+    }
+}

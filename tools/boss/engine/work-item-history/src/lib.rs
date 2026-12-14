@@ -41,6 +41,15 @@ pub fn build_work_item_history(
         &snapshot.root,
         snapshot.source_automation_name.as_deref(),
     ));
+    if let Some(origin) = &snapshot.origin {
+        let created = &mut events[0];
+        created.title = format!("Created from {}", origin.name);
+        created.links.push(WorkItemHistoryLink {
+            kind: WorkItemHistoryLinkKind::WorkItem,
+            label: origin.name.clone(),
+            target: origin.id.clone(),
+        });
+    }
 
     // 2. Actual run starts & finishes.
     for run in &snapshot.runs {
@@ -291,6 +300,40 @@ pub fn build_work_item_history(
                 b.id.as_str(),
             ))
     });
+
+    // Prefer recorded titles over numeric PR labels. Legacy records may not
+    // have a PR title; the owning work item's title still identifies the work.
+    let costs_by_run: HashMap<&str, _> = snapshot
+        .cost_records
+        .iter()
+        .map(|row| (row.run_id.as_str(), row))
+        .collect();
+    for event in &mut events {
+        if let Some(cost) = event
+            .metadata
+            .get("run_id")
+            .and_then(Value::as_str)
+            .and_then(|id| costs_by_run.get(id))
+        {
+            event.metadata.insert(
+                "effort".into(),
+                json!(cost.effort_value.as_ref().or(cost.effort_level.as_ref())),
+            );
+            event.metadata.insert("input_tokens".into(), json!(cost.input_tokens));
+            event.metadata.insert("output_tokens".into(), json!(cost.output_tokens));
+            event
+                .metadata
+                .insert("cache_read_tokens".into(), json!(cost.cache_read_tokens));
+            event
+                .metadata
+                .insert("cache_creation_tokens".into(), json!(cost.cache_creation_tokens));
+        }
+        for link in &mut event.links {
+            if link.kind == WorkItemHistoryLinkKind::PullRequest {
+                link.label = snapshot.pr_title.as_deref().unwrap_or(&snapshot.root.name).to_owned();
+            }
+        }
+    }
 
     // Summary & cost aggregation (reusing boss-cost-report).
     let created_at_epoch_s = parse_timestamp(&snapshot.root.created_at).map(|t| t.epoch_s);
@@ -1510,6 +1553,40 @@ mod tests {
             .external_ref_raw("https://github.com/spinyfin/mono/issues/12")
             .external_ref_upstream_title("Add history timeline")
             .build()
+    }
+
+    #[test]
+    fn origin_and_pr_links_use_titles_without_changing_event_times() {
+        let mut origin = base_root();
+        origin.id = "origin".into();
+        origin.name = "Improve keyboard routing".into();
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(base_root())
+            .origin(origin)
+            .pr_title("Make keyboard navigation consistent")
+            .pr_family_opened_at("1790000100")
+            .build();
+        let history = build_work_item_history(&snapshot, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from Improve keyboard routing");
+        assert_eq!(created.occurred_at_epoch_s, Some(1_790_000_000));
+        assert!(
+            created
+                .links
+                .iter()
+                .any(|link| link.target == "origin" && link.label == "Improve keyboard routing")
+        );
+        let opened = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::PrOpened)
+            .unwrap();
+        assert_eq!(opened.links[0].label, "Make keyboard navigation consistent");
     }
 
     #[test]

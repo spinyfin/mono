@@ -93,6 +93,7 @@ extension ChatViewModel {
             openingReviewTerminalIDs.removeAll()
             openingLiveWorkspaceTerminalIDs.removeAll()
             failTokenUsageOnDisconnect()
+            disconnectWorkItemHistories()
             // The engine ends a capture with its session.
             remotePaneViewer.connectionLost()
             coordinatorChat.connectionLost()
@@ -346,6 +347,7 @@ extension ChatViewModel {
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
+            if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -506,6 +508,7 @@ extension ChatViewModel {
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
+            if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -674,6 +677,8 @@ extension ChatViewModel {
             receiveTopCostConsumers(report, requestId: requestId)
         case .workItemCostReport(let report, let requestId):
             receiveWorkItemCost(report, requestId: requestId)
+        case .workItemHistory(let history, let requestId):
+            receiveWorkItemHistory(history, requestId: requestId)
         case .projectDesignDocResolved(let output):
             applyResolvedProjectDesignDoc(output)
         case .executionLabelsResolved(let labels):

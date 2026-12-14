@@ -347,6 +347,7 @@ enum EngineEvent {
     case topCostConsumers(report: TopCostReport, requestId: String?)
     /// Reply to `get_work_item_cost_report`; same request-id rule as the rows reply.
     case workItemCostReport(report: TaskCostReport, requestId: String?)
+    case workItemHistory(history: WorkItemHistory, requestId: String?)
     /// Response to `list_attention_items_for_work_item` — open and
     /// resolved attention items for a given product/work-item id.
     case attentionItemsForWorkItemList(workItemID: String, items: [WorkAttentionItem])

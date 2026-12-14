@@ -12,6 +12,8 @@ use crate::CostRunRecord;
 pub struct WorkItemHistorySnapshot {
     pub requested_work_item_id: String,
     pub root: HistoryTaskRecord,
+    pub origin: Option<HistoryTaskRecord>,
+    pub pr_title: Option<String>,
     #[builder(default)]
     pub revisions: Vec<HistoryTaskRecord>,
     pub source_automation_name: Option<String>,

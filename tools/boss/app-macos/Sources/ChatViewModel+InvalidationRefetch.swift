@@ -154,6 +154,7 @@ extension ChatViewModel {
     private func fireRefetchBurst(productID: String) {
         pendingWorkTreeRefetchTasks.removeValue(forKey: productID)
         guard let burst = pendingRefetchBursts.removeValue(forKey: productID) else { return }
+        refreshVisibleWorkItemHistory(productID: productID)
         if burst.scope.contains(.tree) {
             engine.sendGetWorkTree(productId: productID, flow: burst.flow)
         } else if burst.scope.contains(.runtimePatch), productID == currentSelectedProductID {

@@ -744,6 +744,7 @@ final class ChatViewModel: ObservableObject {
     /// Per-work-item lifetime cost, keyed by work item id, for the cost section
     /// of the work-item detail views.
     @Published var workItemCosts: [String: WorkItemCostSessionState] = [:]
+    @Published var workItemHistories: [String: WorkItemHistoryState] = [:]
     /// A pending request to show one work item's runs in the Token Usage window.
     /// The window consumes it (sets it back to nil) when it applies it.
     @Published var tokenUsageFocus: TokenUsageFocusRequest?

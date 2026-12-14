@@ -324,7 +324,7 @@ struct NavigatorFallbackDetail: View {
 /// Compact tab strip for the Navigator detail panel. The Attention tab shows a
 /// prominent count pill while open items exist, so the count is visible from
 /// any tab.
-private struct NavigatorDetailTabBar: View {
+struct NavigatorDetailTabBar: View {
     let tabs: [NavigatorDetailSlot]
     @Binding var selection: NavigatorDetailSlot
     let actionCount: Int
