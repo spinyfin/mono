@@ -46,9 +46,10 @@
 //! removing a stale entry from the file is benign, and adding a new
 //! flag does not require migrating existing installs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -222,6 +223,14 @@ pub struct FeatureFlagSnapshot {
     /// clears it.
     #[builder(default)]
     pub overridden: bool,
+    /// Unix epoch seconds when the flag entered (or was first observed at)
+    /// its current effective value.
+    pub state_since_epoch_s: Option<i64>,
+    /// `true` when `state_since_epoch_s` is the exact time of the last
+    /// effective value change observed by the engine; `false` when it is a
+    /// lower bound (when the engine first saw the flag at its current value).
+    #[builder(default)]
+    pub state_since_exact: bool,
 }
 
 /// Thread-safe registry of capability IDs that are present in the
@@ -290,6 +299,63 @@ struct FileShape {
     flags: HashMap<String, bool>,
 }
 
+/// Persisted timestamp of when a flag entered (or was first observed at) its
+/// current effective value. Stored in a sibling `*-state.toml` sidecar so
+/// `feature-flags.toml` stays a flat `flag_name = bool` mapping for older
+/// engine builds and external hook scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct FlagStateRecord {
+    enabled: bool,
+    since_epoch_secs: i64,
+    exact: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StateFileShape {
+    #[serde(default)]
+    flags: BTreeMap<String, FlagStateRecord>,
+}
+
+#[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> i64 + Send + Sync>);
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock(..)")
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self(Arc::new(wall_epoch_secs))
+    }
+}
+
+fn wall_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn state_path_for(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let stem = path.file_stem()?.to_string_lossy();
+    Some(path.with_file_name(format!("{stem}-state.toml")))
+}
+
+/// Mutable runtime state of [`FeatureFlagsStore`], kept under a single mutex
+/// so override values, state-since records, and change generations always
+/// update atomically with no lock-ordering hazards.
+#[derive(Debug, Default)]
+struct StoreState {
+    overrides: HashMap<String, bool>,
+    state_since: HashMap<String, FlagStateRecord>,
+    generations: HashMap<String, u64>,
+}
+
 /// Thread-safe store. Holds an in-memory map of overrides keyed by
 /// flag name; falls back to the registry default for any flag not in
 /// the map. Backed by a TOML file the engine reads at boot and
@@ -297,10 +363,10 @@ struct FileShape {
 #[derive(Debug)]
 pub struct FeatureFlagsStore {
     path: PathBuf,
-    state: Mutex<HashMap<String, bool>>,
-    generations: Mutex<HashMap<String, u64>>,
+    inner: Mutex<StoreState>,
     flags: Vec<FeatureFlagSpec>,
     experiments: Vec<ExperimentSpec>,
+    clock: Clock,
 }
 
 impl FeatureFlagsStore {
@@ -319,16 +385,26 @@ impl FeatureFlagsStore {
     pub fn with_registries(path: PathBuf, flags: Vec<FeatureFlagSpec>, experiments: Vec<ExperimentSpec>) -> Self {
         Self {
             path,
-            state: Mutex::new(HashMap::new()),
-            generations: Mutex::new(HashMap::new()),
+            inner: Mutex::new(StoreState::default()),
             flags,
             experiments,
+            clock: Clock::default(),
         }
     }
 
-    /// A store at `path` that uses this store's registries.
+    /// Override the wall clock used for recording state-since timestamps.
+    /// Intended for deterministic tests.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = Clock(clock);
+        self
+    }
+
+    /// A store at `path` that uses this store's registries and clock.
     pub fn with_path(&self, path: PathBuf) -> Self {
-        Self::with_registries(path, self.flags.clone(), self.experiments.clone())
+        Self {
+            clock: self.clock.clone(),
+            ..Self::with_registries(path, self.flags.clone(), self.experiments.clone())
+        }
     }
 
     /// Flag specs this store resolves against.
@@ -348,9 +424,18 @@ impl FeatureFlagsStore {
         state_root.join("feature-flags.toml")
     }
 
-    /// Path the store reads/writes. Test-only callers can inspect it.
+    /// Path the store reads/writes for flag overrides. Test-only callers can inspect it.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Path to the sibling TOML file that persists per-flag state-since timestamps.
+    pub fn state_path(&self) -> Option<PathBuf> {
+        state_path_for(&self.path)
+    }
+
+    fn now_epoch_secs(&self) -> i64 {
+        (self.clock.0)()
     }
 
     /// Re-read the file into memory. Missing file = empty overrides
@@ -358,29 +443,75 @@ impl FeatureFlagsStore {
     /// `Err` without touching the in-memory map — callers should log
     /// and continue rather than crashing the engine on a malformed
     /// file.
+    ///
+    /// Also loads and reconciles the sibling state-since sidecar: any flag
+    /// whose effective value has not been recorded before (or differs from the
+    /// last recorded value because of an offline file edit or registry default
+    /// change) gets a lower-bound `exact: false` record at the current time.
     pub fn load(&self) -> Result<()> {
-        let contents = match std::fs::read_to_string(&self.path) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut guard = self.state.lock().expect("feature-flags lock poisoned");
-                guard.clear();
-                return Ok(());
+        let loaded_overrides = match std::fs::read_to_string(&self.path) {
+            Ok(contents) => {
+                let parsed: FileShape = toml::from_str(&contents)
+                    .with_context(|| format!("parse feature flags file: {}", self.path.display()))?;
+                parsed
+                    .flags
+                    .into_iter()
+                    .filter(|(key, _)| self.flags.iter().any(|spec| spec.name == key))
+                    .collect()
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(err) => {
                 return Err(err).with_context(|| format!("read feature flags file: {}", self.path.display()));
             }
         };
-        let parsed: FileShape =
-            toml::from_str(&contents).with_context(|| format!("parse feature flags file: {}", self.path.display()))?;
-        let mut guard = self.state.lock().expect("feature-flags lock poisoned");
-        guard.clear();
-        for (key, value) in parsed.flags {
-            // Drop entries that don't match any registry name. Keeps
-            // the in-memory map tidy and avoids hanging onto state for
-            // a flag that has been removed from the codebase.
-            if self.flags.iter().any(|spec| spec.name == key) {
-                guard.insert(key, value);
-            }
+
+        let (loaded_since, sidecar_existed) = match self.state_path() {
+            Some(ref sp) => match std::fs::read_to_string(sp) {
+                Ok(contents) => match toml::from_str::<StateFileShape>(&contents) {
+                    Ok(parsed) => (parsed.flags, true),
+                    // A corrupt sidecar must never break flag overrides.
+                    Err(_) => (BTreeMap::new(), false),
+                },
+                Err(_) => (BTreeMap::new(), false),
+            },
+            None => (BTreeMap::new(), false),
+        };
+
+        let now = self.now_epoch_secs();
+        let mut reconciled = HashMap::with_capacity(self.flags.len());
+        let mut changed = !sidecar_existed
+            || loaded_since
+                .keys()
+                .any(|key| !self.flags.iter().any(|spec| spec.name == key));
+        for spec in &self.flags {
+            let effective = loaded_overrides.get(spec.name).copied().unwrap_or(spec.default_enabled);
+            let record = match loaded_since.get(spec.name).copied() {
+                Some(existing) if existing.enabled == effective => existing,
+                _ => {
+                    changed = true;
+                    FlagStateRecord {
+                        enabled: effective,
+                        since_epoch_secs: now,
+                        exact: false,
+                    }
+                }
+            };
+            reconciled.insert(spec.name.to_owned(), record);
+        }
+
+        {
+            let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
+            inner.overrides = loaded_overrides;
+            inner.state_since = reconciled.clone();
+        }
+
+        if changed
+            && let Some(sp) = self.state_path()
+            && sp
+                .parent()
+                .is_none_or(|parent| parent.as_os_str().is_empty() || parent.exists())
+        {
+            let _ = self.write_state_to_disk(&sp, &reconciled);
         }
         Ok(())
     }
@@ -390,8 +521,8 @@ impl FeatureFlagsStore {
     /// `name` doesn't match any registered flag.
     pub fn get(&self, name: &str) -> Option<bool> {
         let spec = self.flags.iter().find(|spec| spec.name == name)?;
-        let guard = self.state.lock().expect("feature-flags lock poisoned");
-        Some(guard.get(name).copied().unwrap_or(spec.default_enabled))
+        let inner = self.inner.lock().expect("feature-flags lock poisoned");
+        Some(inner.overrides.get(name).copied().unwrap_or(spec.default_enabled))
     }
 
     /// Convenience for the consumer-side one-line check.
@@ -405,19 +536,15 @@ impl FeatureFlagsStore {
     /// Read a flag and its change generation together. Successful value changes
     /// remain observable even when a flag is toggled twice between reads.
     pub fn value_and_generation(&self, name: &str) -> (bool, u64) {
-        let state = self.state.lock().expect("feature-flags lock poisoned");
-        let generations = self
-            .generations
-            .lock()
-            .expect("feature-flags generations lock poisoned");
+        let inner = self.inner.lock().expect("feature-flags lock poisoned");
         let default = self
             .flags
             .iter()
             .find(|spec| spec.name == name)
             .is_some_and(|spec| spec.default_enabled);
         (
-            state.get(name).copied().unwrap_or(default),
-            generations.get(name).copied().unwrap_or(0),
+            inner.overrides.get(name).copied().unwrap_or(default),
+            inner.generations.get(name).copied().unwrap_or(0),
         )
     }
 
@@ -477,27 +604,57 @@ impl FeatureFlagsStore {
                 anyhow::bail!("unknown feature flag: {name}");
             }
         }
-        let mut guard = self.state.lock().expect("feature-flags lock poisoned");
-        let mut proposed = guard.clone();
-        for (name, enabled) in values {
-            proposed.insert((*name).to_owned(), *enabled);
-        }
-        self.write_map_to_disk(&proposed)?;
-        let mut generations = self
-            .generations
-            .lock()
-            .expect("feature-flags generations lock poisoned");
+        let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
+        let mut proposed = inner.overrides.clone();
+        let mut proposed_since = inner.state_since.clone();
+        let now = self.now_epoch_secs();
+        let mut since_changed = false;
         for (name, enabled) in values {
             let default = self
                 .flags
                 .iter()
                 .find(|spec| spec.name == *name)
                 .is_some_and(|spec| spec.default_enabled);
-            if guard.get(*name).copied().unwrap_or(default) != *enabled {
-                *generations.entry((*name).to_owned()).or_default() += 1;
+            let before_effective = inner.overrides.get(*name).copied().unwrap_or(default);
+            proposed.insert((*name).to_owned(), *enabled);
+            if before_effective != *enabled {
+                proposed_since.insert(
+                    (*name).to_owned(),
+                    FlagStateRecord {
+                        enabled: *enabled,
+                        since_epoch_secs: now,
+                        exact: true,
+                    },
+                );
+                since_changed = true;
+            } else if !proposed_since.contains_key(*name) {
+                proposed_since.insert(
+                    (*name).to_owned(),
+                    FlagStateRecord {
+                        enabled: *enabled,
+                        since_epoch_secs: now,
+                        exact: false,
+                    },
+                );
+                since_changed = true;
             }
         }
-        *guard = proposed;
+        self.write_map_to_disk(&proposed)?;
+        if since_changed && let Some(sp) = self.state_path() {
+            self.write_state_to_disk(&sp, &proposed_since)?;
+        }
+        for (name, enabled) in values {
+            let default = self
+                .flags
+                .iter()
+                .find(|spec| spec.name == *name)
+                .is_some_and(|spec| spec.default_enabled);
+            if inner.overrides.get(*name).copied().unwrap_or(default) != *enabled {
+                *inner.generations.entry((*name).to_owned()).or_default() += 1;
+            }
+        }
+        inner.overrides = proposed;
+        inner.state_since = proposed_since;
         Ok(())
     }
 
@@ -511,26 +668,38 @@ impl FeatureFlagsStore {
         if !self.flags.iter().any(|spec| spec.name == name) {
             anyhow::bail!("unknown feature flag: {name}");
         }
-        let mut guard = self.state.lock().expect("feature-flags lock poisoned");
-        if !guard.contains_key(name) {
+        let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
+        if !inner.overrides.contains_key(name) {
             return Ok(false);
         }
-        let mut proposed = guard.clone();
+        let mut proposed = inner.overrides.clone();
         proposed.remove(name);
-        self.write_map_to_disk(&proposed)?;
         let default = self
             .flags
             .iter()
             .find(|spec| spec.name == name)
             .is_some_and(|spec| spec.default_enabled);
-        if guard.get(name).copied() != Some(default) {
-            let mut generations = self
-                .generations
-                .lock()
-                .expect("feature-flags generations lock poisoned");
-            *generations.entry(name.to_owned()).or_default() += 1;
+        let effective_changed = inner.overrides.get(name).copied() != Some(default);
+        let mut proposed_since = inner.state_since.clone();
+        if effective_changed {
+            proposed_since.insert(
+                name.to_owned(),
+                FlagStateRecord {
+                    enabled: default,
+                    since_epoch_secs: self.now_epoch_secs(),
+                    exact: true,
+                },
+            );
         }
-        *guard = proposed;
+        self.write_map_to_disk(&proposed)?;
+        if effective_changed && let Some(sp) = self.state_path() {
+            self.write_state_to_disk(&sp, &proposed_since)?;
+        }
+        if effective_changed {
+            *inner.generations.entry(name.to_owned()).or_default() += 1;
+        }
+        inner.overrides = proposed;
+        inner.state_since = proposed_since;
         Ok(true)
     }
 
@@ -538,8 +707,8 @@ impl FeatureFlagsStore {
     /// registry default). `None` when `name` is not a registered flag.
     pub fn is_overridden(&self, name: &str) -> Option<bool> {
         self.flags.iter().find(|spec| spec.name == name)?;
-        let guard = self.state.lock().expect("feature-flags lock poisoned");
-        Some(guard.contains_key(name))
+        let inner = self.inner.lock().expect("feature-flags lock poisoned");
+        Some(inner.overrides.contains_key(name))
     }
 
     /// Current snapshot of every registered flag, sorted case-insensitively
@@ -567,14 +736,28 @@ impl FeatureFlagsStore {
         }
         let mut specs: Vec<_> = registry.iter().collect();
         specs.sort_by_cached_key(|spec| (categories[spec.category], spec.name.to_lowercase()));
-        let guard = self.state.lock().expect("feature-flags lock poisoned");
+        let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
+        let now = self.now_epoch_secs();
         specs
             .into_iter()
             .map(|spec| {
-                let enabled = guard.get(spec.name).copied().unwrap_or(spec.default_enabled);
+                let enabled = inner.overrides.get(spec.name).copied().unwrap_or(spec.default_enabled);
+                let overridden = inner.overrides.contains_key(spec.name);
                 let capability_present = spec
                     .capability_id
                     .map(|cap_id| capabilities.is_some_and(|reg| reg.is_present(cap_id)));
+                let record = match inner.state_since.get(spec.name).copied() {
+                    Some(existing) if existing.enabled == enabled => existing,
+                    _ => {
+                        let fallback = FlagStateRecord {
+                            enabled,
+                            since_epoch_secs: now,
+                            exact: false,
+                        };
+                        inner.state_since.insert(spec.name.to_owned(), fallback);
+                        fallback
+                    }
+                };
                 FeatureFlagSnapshot {
                     name: spec.name.to_owned(),
                     description: spec.description.to_owned(),
@@ -582,7 +765,9 @@ impl FeatureFlagsStore {
                     default_enabled: spec.default_enabled,
                     enabled,
                     capability_present,
-                    overridden: guard.contains_key(spec.name),
+                    overridden,
+                    state_since_epoch_s: Some(record.since_epoch_secs),
+                    state_since_exact: record.exact,
                 }
             })
             .collect()
@@ -591,12 +776,23 @@ impl FeatureFlagsStore {
     fn write_map_to_disk(&self, flags: &HashMap<String, bool>) -> Result<()> {
         let shape = FileShape { flags: flags.clone() };
         let serialized = toml::to_string_pretty(&shape).context("serialize feature flags to TOML")?;
+        Self::write_atomic_toml(&self.path, &serialized, "feature-flags")
+    }
 
-        if let Some(parent) = self.path.parent()
+    fn write_state_to_disk(&self, path: &Path, state_since: &HashMap<String, FlagStateRecord>) -> Result<()> {
+        let shape = StateFileShape {
+            flags: state_since.iter().map(|(key, record)| (key.clone(), *record)).collect(),
+        };
+        let serialized = toml::to_string_pretty(&shape).context("serialize feature flags state to TOML")?;
+        Self::write_atomic_toml(path, &serialized, "feature-flags state")
+    }
+
+    fn write_atomic_toml(path: &Path, serialized: &str, label: &str) -> Result<()> {
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
-                .with_context(|| format!("create feature-flags parent dir: {}", parent.display()))?;
+                .with_context(|| format!("create {label} parent dir: {}", parent.display()))?;
         }
 
         // Temp-then-rename: a concurrent reader either sees the old
@@ -604,11 +800,9 @@ impl FeatureFlagsStore {
         // `rename` is atomic on the same filesystem; the temp file
         // lives next to the target so the rename never crosses a
         // device boundary.
-        let tmp = self.path.with_extension("toml.tmp");
-        std::fs::write(&tmp, serialized)
-            .with_context(|| format!("write feature-flags temp file: {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("rename {} → {}", tmp.display(), self.path.display()))?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, serialized).with_context(|| format!("write {label} temp file: {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("rename {} → {}", tmp.display(), path.display()))?;
         Ok(())
     }
 }

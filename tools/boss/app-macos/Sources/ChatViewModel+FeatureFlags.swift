@@ -57,13 +57,16 @@ extension ChatViewModel {
     func setFeatureFlag(name: String, enabled: Bool) -> String? {
         if let idx = featureFlags.firstIndex(where: { $0.name == name }) {
             let prior = featureFlags[idx]
+            let valueChanged = enabled != prior.enabled
             featureFlags[idx] = FeatureFlag(
                 name: prior.name,
                 description: prior.description,
                 category: prior.category,
                 defaultEnabled: prior.defaultEnabled,
                 enabled: enabled,
-                capabilityPresent: prior.capabilityPresent
+                capabilityPresent: prior.capabilityPresent,
+                stateSinceEpochS: valueChanged ? Int64(Date().timeIntervalSince1970) : prior.stateSinceEpochS,
+                stateSinceExact: valueChanged ? true : prior.stateSinceExact
             )
         }
         return engine.sendSetFeatureFlag(name: name, enabled: enabled)

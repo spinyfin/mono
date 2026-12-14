@@ -39,16 +39,25 @@ enum BossFeatureFlagsCapture {
             let waiting = status.hasSuffix("waiting")
             model.featureFlags = model.featureFlags.map { flag in
                 guard flag.name == "ci_fix_standard_tier" || (waiting && flag.name == "token_experiments") else { return flag }
-                return FeatureFlag(name: flag.name, description: flag.description, category: flag.category,
-                                   defaultEnabled: flag.defaultEnabled, enabled: flag.name == "ci_fix_standard_tier", capabilityPresent: flag.capabilityPresent)
+                return FeatureFlag(
+                    name: flag.name,
+                    description: flag.description,
+                    category: flag.category,
+                    defaultEnabled: flag.defaultEnabled,
+                    enabled: flag.name == "ci_fix_standard_tier",
+                    capabilityPresent: flag.capabilityPresent,
+                    stateSinceEpochS: flag.stateSinceEpochS,
+                    stateSinceExact: flag.stateSinceExact
+                )
             }
             model.featureFlagExperiments = [ExperimentListEntry(
                 key: "ci_fix_standard_tier", state: waiting ? "off" : "held", lane: "worker_prompt",
                 heldBy: waiting ? nil : "blocking_waits"
             )]
         }
-        let query = FeatureFlagFilter.Query(text: "ci fix")
-        let matched = FeatureFlagFilter.matching(model.featureFlags, query: query)
+        let unfiltered = ProcessInfo.processInfo.arguments.contains("--capture-flag-query=all")
+        let query = unfiltered ? FeatureFlagFilter.Query() : FeatureFlagFilter.Query(text: "ci fix")
+        let matched = FeatureFlagFilter.matching(model.featureFlags, query: FeatureFlagFilter.Query(text: "ci fix"))
         precondition(matched.map(\.name) == [
             "ci_fix_standard_tier",
             "ci_fix_standard_tier_ab_split",
@@ -64,7 +73,7 @@ enum BossFeatureFlagsCapture {
             if let cleanupState, cleanupState != "rows" && cleanupState != "normal" {
                 FlagCleanupDialog(name: "ci_fix_standard_tier", refreshOnAppear: false)
             } else {
-                FeatureFlagsViewer(initialQuery: query, refreshOnAppear: false)
+                FeatureFlagsViewer(initialQuery: query, refreshOnAppear: false, referenceDate: fixtureReferenceDate)
             }
         }
         captureWindow.contentView = NSHostingView(
@@ -83,6 +92,11 @@ enum BossFeatureFlagsCapture {
         }
     }
 
+    /// Fixed reference instant (`2026-12-14T18:00:00Z`) so fixture durations
+    /// and local-date labels render deterministically across captures.
+    static let fixtureReferenceEpochS: Int64 = 1_797_271_200
+    static let fixtureReferenceDate = Date(timeIntervalSince1970: TimeInterval(fixtureReferenceEpochS))
+
     static let fixtureFlags: [FeatureFlag] = [
         FeatureFlag(
             name: "detect_pr_cold_fallback",
@@ -90,7 +104,9 @@ enum BossFeatureFlagsCapture {
             category: "completion",
             defaultEnabled: true,
             enabled: false,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 3 * 3_600,
+            stateSinceExact: true
         ),
         FeatureFlag(
             name: "editorial_controls",
@@ -98,7 +114,9 @@ enum BossFeatureFlagsCapture {
             category: "ui",
             defaultEnabled: false,
             enabled: false,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 12 * 86_400,
+            stateSinceExact: false
         ),
         FeatureFlag(
             name: "ci_fix_standard_tier",
@@ -106,7 +124,9 @@ enum BossFeatureFlagsCapture {
             category: "experiments",
             defaultEnabled: false,
             enabled: false,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 12 * 86_400,
+            stateSinceExact: false
         ),
         FeatureFlag(
             name: "ci_fix_standard_tier_ab_split",
@@ -114,7 +134,9 @@ enum BossFeatureFlagsCapture {
             category: "experiments",
             defaultEnabled: true,
             enabled: true,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 12 * 86_400,
+            stateSinceExact: false
         ),
         FeatureFlag(
             name: "token_experiments",
@@ -122,7 +144,9 @@ enum BossFeatureFlagsCapture {
             category: "experiments",
             defaultEnabled: false,
             enabled: true,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 12 * 86_400,
+            stateSinceExact: true
         ),
         FeatureFlag(
             name: "run_budget_alarm",
@@ -130,7 +154,9 @@ enum BossFeatureFlagsCapture {
             category: "cost",
             defaultEnabled: true,
             enabled: true,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 5 * 86_400,
+            stateSinceExact: true
         ),
         FeatureFlag(
             name: "coordinator_native_chat",
@@ -138,7 +164,9 @@ enum BossFeatureFlagsCapture {
             category: "ui",
             defaultEnabled: true,
             enabled: true,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 12 * 86_400,
+            stateSinceExact: false
         ),
         FeatureFlag(
             name: "blocking_waits",
@@ -146,7 +174,9 @@ enum BossFeatureFlagsCapture {
             category: "experiments",
             defaultEnabled: false,
             enabled: false,
-            capabilityPresent: nil
+            capabilityPresent: nil,
+            stateSinceEpochS: fixtureReferenceEpochS - 45 * 60,
+            stateSinceExact: true
         ),
     ]
 }

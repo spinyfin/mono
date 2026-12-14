@@ -535,13 +535,16 @@ extension ChatViewModel {
             // the value at this point — the patch is a UI mirror.
             if let idx = featureFlags.firstIndex(where: { $0.name == name }) {
                 let prior = featureFlags[idx]
+                let valueChanged = enabled != prior.enabled
                 featureFlags[idx] = FeatureFlag(
                     name: prior.name,
                     description: prior.description,
                     category: prior.category,
                     defaultEnabled: prior.defaultEnabled,
                     enabled: enabled,
-                    capabilityPresent: prior.capabilityPresent
+                    capabilityPresent: prior.capabilityPresent,
+                    stateSinceEpochS: valueChanged ? Int64(Date().timeIntervalSince1970) : prior.stateSinceEpochS,
+                    stateSinceExact: valueChanged ? true : prior.stateSinceExact
                 )
             }
             // Lane holds depend on the whole flag set; re-list so a

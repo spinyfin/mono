@@ -535,3 +535,195 @@ fn experiment_control_failed_persistence_changes_neither_flag() {
         );
     }
 }
+
+fn clocked_store(
+    flags: Vec<FeatureFlagSpec>,
+    experiments: Vec<ExperimentSpec>,
+    initial_epoch: i64,
+) -> (TempDir, FeatureFlagsStore, std::sync::Arc<std::sync::atomic::AtomicI64>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let now = Arc::new(AtomicI64::new(initial_epoch));
+    let clock = now.clone();
+    let store = FeatureFlagsStore::with_registries(tmp.path().join("feature-flags.toml"), flags, experiments)
+        .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+    (tmp, store, now)
+}
+
+fn snapshot_for<'a>(snaps: &'a [FeatureFlagSnapshot], name: &str) -> &'a FeatureFlagSnapshot {
+    snaps.iter().find(|s| s.name == name).unwrap()
+}
+
+#[test]
+fn unchanged_flag_records_first_seen_lower_bound_and_preserves_it_across_reloads() {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, store, clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_000_000);
+    store.load().unwrap();
+
+    let snap = store.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(flag.enabled);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_000_000));
+    assert!(!flag.state_since_exact);
+
+    // Advance the clock and reload in a fresh store: the original first-seen
+    // lower bound must persist instead of resetting to the new boot time.
+    clock.store(1_700_086_400, Ordering::SeqCst);
+    let reloaded = reopened(&store);
+    let snap2 = reloaded.snapshot_all(None);
+    let flag2 = snapshot_for(&snap2, LOCAL_FLAG);
+    assert_eq!(flag2.state_since_epoch_s, Some(1_700_000_000));
+    assert!(!flag2.state_since_exact);
+}
+
+#[test]
+fn pre_existing_override_without_sidecar_is_recorded_as_lower_bound() {
+    let (_tmp, store, _clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_010_000);
+    // Simulate an existing installation upgrading to state-since tracking.
+    std::fs::write(store.path(), format!("{LOCAL_FLAG} = false\n")).unwrap();
+    store.load().unwrap();
+
+    let snap = store.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(!flag.enabled);
+    assert!(flag.overridden);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_010_000));
+    assert!(
+        !flag.state_since_exact,
+        "pre-existing override has no recorded transition and must be a lower bound"
+    );
+}
+
+#[test]
+fn set_and_unset_record_exact_timestamps_only_when_effective_value_changes() {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, store, clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_000_000);
+    store.load().unwrap();
+
+    // Setting an explicit override to the SAME effective value (true -> true)
+    // must NOT rewrite state_since or claim an exact transition.
+    clock.store(1_700_001_000, Ordering::SeqCst);
+    store.set(LOCAL_FLAG, true).unwrap();
+    let snap = store.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(flag.overridden);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_000_000));
+    assert!(!flag.state_since_exact);
+
+    // Clearing that same-as-default override also does not change the effective value.
+    clock.store(1_700_002_000, Ordering::SeqCst);
+    assert!(store.unset(LOCAL_FLAG).unwrap());
+    let snap = store.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(!flag.overridden);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_000_000));
+    assert!(!flag.state_since_exact);
+
+    // Changing the effective value (true -> false) records an exact timestamp.
+    clock.store(1_700_003_000, Ordering::SeqCst);
+    store.set(LOCAL_FLAG, false).unwrap();
+    let snap = store.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(!flag.enabled);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_003_000));
+    assert!(flag.state_since_exact);
+
+    // Overrides file stays flat `flag = bool` (no nested tables).
+    let raw_overrides = std::fs::read_to_string(store.path()).unwrap();
+    assert!(
+        !raw_overrides.contains('['),
+        "feature-flags.toml must stay flat: {raw_overrides}"
+    );
+
+    // Persists across reload.
+    clock.store(1_700_004_000, Ordering::SeqCst);
+    let reloaded = reopened(&store);
+    let snap = reloaded.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_003_000));
+    assert!(flag.state_since_exact);
+
+    // Unsetting changes the effective value back (false -> true) and records an exact timestamp.
+    clock.store(1_700_005_000, Ordering::SeqCst);
+    assert!(reloaded.unset(LOCAL_FLAG).unwrap());
+    let snap = reloaded.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(flag.enabled);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_005_000));
+    assert!(flag.state_since_exact);
+
+    // Survives another reload.
+    clock.store(1_700_006_000, Ordering::SeqCst);
+    let reloaded2 = reopened(&reloaded);
+    let snap = reloaded2.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_005_000));
+    assert!(flag.state_since_exact);
+}
+
+#[test]
+fn set_experiment_state_updates_only_flags_whose_effective_value_changed() {
+    use std::sync::atomic::Ordering;
+
+    let flags = test_support::splitting_experiment_flags(LOCAL_EXPERIMENT, LOCAL_EXPERIMENT_SPLIT);
+    let (_tmp, store, clock) = clocked_store(flags, vec![experiment(LOCAL_EXPERIMENT, None)], 1_700_000_000);
+    store.load().unwrap();
+
+    // Moving off -> split flips LOCAL_EXPERIMENT (false -> true) but keeps
+    // LOCAL_EXPERIMENT_SPLIT at its default (true -> true).
+    clock.store(1_700_003_600, Ordering::SeqCst);
+    store.set_experiment_state(LOCAL_EXPERIMENT, "split").unwrap();
+    let snap = store.snapshot_all(None);
+    let exp = snapshot_for(&snap, LOCAL_EXPERIMENT);
+    let split = snapshot_for(&snap, LOCAL_EXPERIMENT_SPLIT);
+    assert_eq!(exp.state_since_epoch_s, Some(1_700_003_600));
+    assert!(exp.state_since_exact);
+    assert_eq!(split.state_since_epoch_s, Some(1_700_000_000));
+    assert!(!split.state_since_exact);
+
+    // Moving split -> all keeps LOCAL_EXPERIMENT true and flips LOCAL_EXPERIMENT_SPLIT (true -> false).
+    clock.store(1_700_007_200, Ordering::SeqCst);
+    store.set_experiment_state(LOCAL_EXPERIMENT, "all").unwrap();
+    let snap = store.snapshot_all(None);
+    let exp = snapshot_for(&snap, LOCAL_EXPERIMENT);
+    let split = snapshot_for(&snap, LOCAL_EXPERIMENT_SPLIT);
+    assert_eq!(exp.state_since_epoch_s, Some(1_700_003_600));
+    assert!(exp.state_since_exact);
+    assert_eq!(split.state_since_epoch_s, Some(1_700_007_200));
+    assert!(split.state_since_exact);
+}
+
+#[test]
+fn offline_override_change_and_corrupt_sidecar_fall_back_to_lower_bound() {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, store, clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_000_000);
+    store.load().unwrap();
+
+    // Simulate an offline edit to feature-flags.toml while the engine was stopped.
+    clock.store(1_700_050_000, Ordering::SeqCst);
+    std::fs::write(store.path(), format!("{LOCAL_FLAG} = false\n")).unwrap();
+    let reloaded = reopened(&store);
+    let snap = reloaded.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(!flag.enabled);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_050_000));
+    assert!(
+        !flag.state_since_exact,
+        "offline edit without an observed transition must be a lower bound"
+    );
+
+    // Corrupting the sidecar must not break loading overrides from feature-flags.toml.
+    clock.store(1_700_060_000, Ordering::SeqCst);
+    std::fs::write(reloaded.state_path().unwrap(), "not = valid = toml").unwrap();
+    let recovered = reopened(&reloaded);
+    let snap = recovered.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(!flag.enabled, "override must still be honoured when sidecar is corrupt");
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_060_000));
+    assert!(!flag.state_since_exact);
+}

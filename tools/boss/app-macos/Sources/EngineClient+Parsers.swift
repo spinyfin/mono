@@ -671,13 +671,17 @@ extension EngineClient {
             return nil
         }
         let capabilityPresent = (payload["capability_present"] as? NSNumber)?.boolValue
+        let stateSinceEpochS = (payload["state_since_epoch_s"] as? NSNumber)?.int64Value
+        let stateSinceExact = (payload["state_since_exact"] as? NSNumber)?.boolValue ?? false
         return FeatureFlag(
             name: name,
             description: description,
             category: category,
             defaultEnabled: defaultEnabled,
             enabled: enabled,
-            capabilityPresent: capabilityPresent
+            capabilityPresent: capabilityPresent,
+            stateSinceEpochS: stateSinceEpochS,
+            stateSinceExact: stateSinceExact
         )
     }
 
