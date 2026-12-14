@@ -173,8 +173,10 @@ struct CoordinatorChatAgentRow: View {
                             if coordinatorIsWaiting { ProgressView().controlSize(.mini) }
                             Text(agent.modeLabel(coordinatorIsWaiting: coordinatorIsWaiting))
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .help(agent.modeLabel(coordinatorIsWaiting: coordinatorIsWaiting))
                         }
-                        Text(agent.name).font(.callout).lineLimit(2)
+                        Text(agent.name).font(.callout).lineLimit(2, reservesSpace: true)
                         if agent.status == .running {
                             TimelineView(.periodic(from: .now, by: 1)) { context in
                                 statusLine(at: context.date)
@@ -182,10 +184,16 @@ struct CoordinatorChatAgentRow: View {
                         } else {
                             statusLine(at: .now)
                         }
-                        if let activity = agent.latestActivity ?? latestToolTitle {
-                            Text(activity).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
+                        // Keep the card's height constant when the first tool
+                        // starts and as command text and elapsed time change.
+                        let activity = agent.latestActivity ?? latestToolTitle
+                        Text(activity ?? " ")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1, reservesSpace: true)
+                            .help(activity ?? "")
+                            .accessibilityHidden(activity == nil)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
@@ -225,6 +233,7 @@ struct CoordinatorChatAgentRow: View {
     private func statusLine(at date: Date) -> some View {
         Text("\(agent.status.rawValue) · \(elapsed(at: date)) · \(toolCount) tool call\(toolCount == 1 ? "" : "s")")
             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            .lineLimit(1)
     }
 
     private var latestToolTitle: String? {

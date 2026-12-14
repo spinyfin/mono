@@ -96,14 +96,14 @@ final class CoordinatorChatFollowState {
             return
         }
         if isFollowing {
-            if next.isAtBottom
+            if next.offsetY >= next.bottomOffset
                 || !next.hasSameViewport(as: baseline)
                 || next.offsetY >= baseline.offsetY
             {
                 nonUserBaseline = next
                 liveScrollGeometry = nil
                 sawPrePhaseClipJump = false
-            } else if next.offsetY < baseline.offsetY - 20 {
+            } else if next.offsetY < baseline.offsetY {
                 liveScrollGeometry = next
                 sawPrePhaseClipJump = true
             }
@@ -122,23 +122,19 @@ final class CoordinatorChatFollowState {
             // view upward before SwiftUI delivers its phase transition.
             if let baseline = nonUserBaseline {
                 if isFollowing {
-                    if next.isAtBottom
+                    if next.offsetY >= next.bottomOffset
                         || !next.hasSameViewport(as: baseline)
                         || next.offsetY >= baseline.offsetY
                     {
                         nonUserBaseline = next
                         sawPrePhaseClipJump = false
                     }
-                } else if !next.hasSameViewport(as: baseline) || liveScrollGeometry == nil {
+                } else if !next.hasSameViewport(as: baseline) || next.contentSize != baseline.contentSize {
                     nonUserBaseline = next
                 }
             } else {
                 nonUserBaseline = next
             }
-            return
-        }
-        if next.isAtBottom {
-            setFollowing(true)
             return
         }
         guard let previous = geometry,
@@ -147,7 +143,7 @@ final class CoordinatorChatFollowState {
         applyUserMovement(from: previous, to: next)
     }
 
-    /// Single rule for a user-driven sample that is not at the bottom. A lazy
+    /// Single rule for a user-driven sample. A lazy
     /// height collapse only preserves intent that was already pinned; it never
     /// re-establishes it. Only upward movement that increases distance from
     /// the bottom unpins, even when contentSize changes in the same sample.
@@ -155,6 +151,17 @@ final class CoordinatorChatFollowState {
         from previous: CoordinatorChatScrollGeometry,
         to next: CoordinatorChatScrollGeometry
     ) {
+        // Proximity alone is not intent. Layout can clamp an unpinned clip
+        // view to the bottom during a gesture, and small upward wheel steps
+        // can remain inside the bottom tolerance. Only downward movement in
+        // an unchanged document resumes following; any upward reading
+        // movement below the old bottom releases it first.
+        if next.isAtBottom,
+           next.offsetY > previous.offsetY,
+           next.contentSize == previous.contentSize {
+            setFollowing(true)
+            return
+        }
         if isFollowing,
            next.contentSize.height < previous.contentSize.height,
            next.distanceFromBottom < previous.distanceFromBottom,
@@ -165,7 +172,7 @@ final class CoordinatorChatFollowState {
         }
         if next.offsetY < previous.offsetY,
            next.distanceFromBottom > previous.distanceFromBottom,
-           next.offsetY < previous.bottomOffset - 20
+           next.offsetY < previous.bottomOffset
         {
             setFollowing(false)
         }
@@ -176,11 +183,6 @@ final class CoordinatorChatFollowState {
         defer {
             geometry = next
             if !isUserScrolling { liveScrollGeometry = next }
-        }
-        if next.isAtBottom {
-            sawPrePhaseClipJump = false
-            setFollowing(true)
-            return
         }
         guard let previous = reference,
               previous.hasSameViewport(as: next),

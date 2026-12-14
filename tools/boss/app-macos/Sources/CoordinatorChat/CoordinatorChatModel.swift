@@ -596,16 +596,23 @@ final class CoordinatorChatModel: ObservableObject {
         transcriptBuildCount += 1
         let agents = items.compactMap(\.agent)
         let agentIds = Set(agents.map(\.sessionId))
-        let visible = items.filter { item in
-            if case .usage = item.kind { return false }
-            // Engine control messages (reset request, handoff authorization)
-            // are plumbing for the coordinator model. The engine flags them
-            // from its own record of the prompt's origin, never from text.
-            if case let .message(message) = item.kind, message.hiddenFromChat { return false }
-            if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
-            return true
-        }
+        let visible = items.filter { Self.isTranscriptRoot($0, agentIds: agentIds) }
         return CoordinatorChatTurnSource.transcript(visible, agents: agents)
+    }
+
+    /// Compare tail identity without eagerly building the rendered transcript
+    /// on every live event. Source grouping remains lazy and cached.
+    private var transcriptTailID: String? {
+        let agentIds = Set(items.compactMap { $0.agent?.sessionId })
+        return items.last { Self.isTranscriptRoot($0, agentIds: agentIds) }?.id
+    }
+
+    private static func isTranscriptRoot(_ item: CoordinatorChatItem, agentIds: Set<String>) -> Bool {
+        if case .usage = item.kind { return false }
+        // Engine control messages are plumbing, not visible transcript rows.
+        if case let .message(message) = item.kind, message.hiddenFromChat { return false }
+        if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
+        return true
     }
 
     private func hasUncheckedResolvedExternalBoundary() -> Bool {
@@ -673,8 +680,8 @@ final class CoordinatorChatModel: ObservableObject {
     /// The last Stop that could not be sent or was refused.
     @Published private(set) var stopErrorMessage: String?
 
-    /// Incremented on every visual change to `items` or `streamingDisplay` so
-    /// the scroll view can follow the tail cleanly without comparing full arrays.
+    /// New transcript rows and streaming text request tail-follow. In-place
+    /// status updates and replays do not move a resting viewport.
     @Published private(set) var scrollVersion: UInt64 = 0
 
     /// Explicit sends re-pin the transcript even while reading older replies.
@@ -1699,6 +1706,7 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func applyItem(_ item: CoordinatorChatItem) {
+        let previousTailID = transcriptTailID
         var updated = items
         if let existingIndex = updated.firstIndex(where: { $0.id == item.id }) {
             let existing = updated[existingIndex]
@@ -1723,7 +1731,9 @@ final class CoordinatorChatModel: ObservableObject {
                 clearStreaming()
             }
         }
-        bumpScrollVersion()
+        // Agent progress, nested tools, and replayed items update existing
+        // rows. Only a new visible tail requests a transcript scroll.
+        if transcriptTailID != previousTailID { bumpScrollVersion() }
     }
 
     private func applyDelta(_ delta: CoordinatorChatMessageDelta) {
@@ -1803,6 +1813,7 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func applyFetchSnapshot(_ snapshot: CoordinatorChatFetchOutcome, requestedAfterSeq: UInt64) {
+        let previousTailID = transcriptTailID
         let generationChanged = generation != nil && generation != snapshot.generation
         if generationChanged && requestedAfterSeq > 0 {
             // We requested an incremental fetch against an old generation; reset
@@ -1887,7 +1898,7 @@ final class CoordinatorChatModel: ObservableObject {
                 clearStreaming()
             }
         }
-        bumpScrollVersion()
+        if transcriptTailID != previousTailID { bumpScrollVersion() }
 
         if needsFollowUpFetch {
             needsFollowUpFetch = false
