@@ -1447,6 +1447,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         // Permission artifacts (Codex: hooks + trust attest into CODEX_HOME;
         // Claude: empty — settings still come from worker_setup).
         let permission_input = crate::driver::PermissionInput {
+            feature_flags_path: Some(self.feature_flags.path().to_path_buf()),
             worker_kind: match worker_kind {
                 crate::worker_setup::WorkerKind::Standard => crate::driver::WorkerKind::Standard,
                 crate::worker_setup::WorkerKind::Reviewer => crate::driver::WorkerKind::Reviewer,

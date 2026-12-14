@@ -438,6 +438,7 @@ fn review_guide_hook_chain_masks_literal_body_and_still_rejects_wrappers() {
     let script = script_dir.path().join(PATH_GUARD_SCRIPT_NAME);
     std::fs::write(&script, PATH_GUARD_SCRIPT).unwrap();
     let wiring = ClaudeDriver.tool_use_interception_wiring(&ToolUseInterceptionConfig {
+        feature_flags_path: None,
         data_dir: Some(data_dir.to_path_buf()),
         path_guard_script: Some(script),
         checkleft_guard_script: None,

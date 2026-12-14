@@ -107,6 +107,7 @@ async fn measure(root: PathBuf) -> anyhow::Result<()> {
             record(name, run, "workspace settings and hooks", began);
             let settings_dir = files.settings_path.parent().unwrap();
             let input = PermissionInput {
+                feature_flags_path: None,
                 worker_kind: WorkerKind::Standard,
                 workspace_path: workspace.clone(),
                 events_socket_path: root.join("events.sock"),

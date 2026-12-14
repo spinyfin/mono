@@ -1716,7 +1716,7 @@ fn materialize_guards_for(
         name: "github_repo_admin_guard",
         source: GuardSource::Inline(crate::github_repo_admin_guard::script().to_owned()),
         matcher: "Bash",
-        extra_env: crate::github_repo_admin_guard::codex_extra_env(config.data_dir.as_deref()),
+        extra_env: crate::github_repo_admin_guard::codex_extra_env(config.feature_flags_path.as_deref()),
     });
 
     // 3. Codex tool-surface guard — always on, and `.*` by necessity: it is

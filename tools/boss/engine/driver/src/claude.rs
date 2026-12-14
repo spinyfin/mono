@@ -1235,7 +1235,7 @@ impl AgentDriver for ClaudeDriver {
         //     `github_repo_admin_guard` feature flag (default ON).
         hooks.push(serde_json::json!({
             "matcher": "Bash",
-            "hooks": [{"type": "command", "command": crate::github_repo_admin_guard::hook_command(config.data_dir.as_deref())}],
+            "hooks": [{"type": "command", "command": crate::github_repo_admin_guard::hook_command(config.feature_flags_path.as_deref())}],
         }));
 
         // 3. PR redirect guard (Standard workers only, local AND remote). Blocks
@@ -1953,6 +1953,7 @@ mod tests {
 
     fn local_standard_config() -> ToolUseInterceptionConfig {
         ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: Some(PathBuf::from("/Library/Application Support/Boss")),
             path_guard_script: Some(PathBuf::from("/tmp/boss-settings/boss-path-guard.py")),
             checkleft_guard_script: Some(PathBuf::from("/tmp/boss-settings/boss-checkleft-push-guard.py")),
@@ -1968,6 +1969,7 @@ mod tests {
 
     fn remote_standard_config() -> ToolUseInterceptionConfig {
         ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: None,
             path_guard_script: None,
             checkleft_guard_script: None,
@@ -2127,6 +2129,7 @@ mod tests {
         command: &str,
     ) -> (String, String) {
         let config = ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: None,
             path_guard_script: None,
             checkleft_guard_script: None,
@@ -2230,6 +2233,7 @@ mod tests {
     #[test]
     fn reviewer_worker_skips_pr_redirect_and_checkleft() {
         let config = ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: Some(PathBuf::from("/Library/Boss")),
             path_guard_script: Some(PathBuf::from("/tmp/boss-path-guard.py")),
             checkleft_guard_script: Some(PathBuf::from("/tmp/boss-checkleft-push-guard.py")),

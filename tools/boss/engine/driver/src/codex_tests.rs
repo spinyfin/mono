@@ -1101,6 +1101,7 @@ fn materialize_guards_writes_executables() {
     let path_guard = tmp.path().join("path_guard.py");
     fs::write(&path_guard, "print('ok')\n").unwrap();
     let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
         data_dir: Some(tmp.path().to_path_buf()),
         path_guard_script: Some(path_guard),
         checkleft_guard_script: None,
@@ -1126,6 +1127,7 @@ fn materialize_guards_adds_static_analysis_guard_for_reviewer() {
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
     let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
         data_dir: None,
         path_guard_script: None,
         checkleft_guard_script: None,
@@ -1161,6 +1163,7 @@ fn full_interception(tmp: &Path) -> (PathBuf, ToolUseInterceptionConfig) {
     (
         home,
         ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: Some(tmp.to_path_buf()),
             path_guard_script: Some(path_guard),
             checkleft_guard_script: Some(checkleft),
@@ -1262,6 +1265,7 @@ fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
     let home = layout.dir.path().join("codex-home");
     fs::create_dir_all(&home).unwrap();
     let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
         data_dir: None,
         path_guard_script: None,
         checkleft_guard_script: None,
@@ -1333,7 +1337,9 @@ fn github_repo_admin_guard_is_armed_through_the_trace_shim_and_honors_kill_switc
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&workspace).unwrap();
+    let flags_path = tmp.path().join("custom flags.toml");
     let config = ToolUseInterceptionConfig {
+        feature_flags_path: Some(flags_path.clone()),
         data_dir: Some(data_dir.clone()),
         path_guard_script: None,
         checkleft_guard_script: None,
@@ -1367,7 +1373,7 @@ fn github_repo_admin_guard_is_armed_through_the_trace_shim_and_honors_kill_switc
     );
     assert_eq!(decision, "approve", "{reason}");
 
-    fs::write(data_dir.join("feature-flags.toml"), "github_repo_admin_guard = false\n").unwrap();
+    fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
     let (decision, reason) = run_codex_wrapper(
         &guard.command_path,
         "gh api --method=PATCH repos/spinyfin/mono/branches/main/protection/required_status_checks -F strict=true",
@@ -1897,6 +1903,7 @@ fn guide_permission_materialization_requires_socket_and_writes_named_profile() {
     let home = codex_home_for_run("guide-materialization").unwrap();
     fs::create_dir_all(&home).unwrap();
     let mut input = PermissionInput {
+        feature_flags_path: None,
         worker_kind: WorkerKind::ReviewGuide,
         workspace_path: tmp.path().to_path_buf(),
         events_socket_path: tmp.path().join("events.sock"),

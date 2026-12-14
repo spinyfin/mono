@@ -116,6 +116,8 @@ pub struct PermissionInput {
     /// directory for sandbox deny globs and the deterministic path-guard hook.
     /// Ignored (no sandbox installed) when `is_remote = true`.
     pub events_socket_path: PathBuf,
+    /// Resolved feature-flags override file. Not forwarded to remote workers.
+    pub feature_flags_path: Option<PathBuf>,
     /// Exact frontend socket allowed for a sandboxed guide's proposal submission.
     pub frontend_socket_path: Option<PathBuf>,
     /// Absolute path to the `boss-event` shim binary. Baked into every hook
@@ -1632,6 +1634,8 @@ pub struct ToolUseInterceptionConfig {
     /// path guard uses this to fence workers off the engine's runtime state.
     /// `None` for remote workers, which have no local Boss data to sandbox.
     pub data_dir: Option<PathBuf>,
+    /// Resolved feature-flags override file for runtime guard toggles.
+    pub feature_flags_path: Option<PathBuf>,
     /// Absolute path to the `boss-path-guard.py` script materialised next to
     /// the worker settings file. `None` for remote workers (the script is
     /// never shipped to the remote host).
@@ -1669,39 +1673,6 @@ pub struct ToolUseInterceptionConfig {
     /// Workspace path (Codex project trust / hooks observation cwd). Claude
     /// ignores this.
     pub workspace_path: Option<PathBuf>,
-}
-impl ToolUseInterceptionConfig {
-    pub fn from_permission_input(input: &PermissionInput) -> Self {
-        ToolUseInterceptionConfig {
-            data_dir: if input.is_remote {
-                None
-            } else {
-                input.events_socket_path.parent().map(|p| p.to_path_buf())
-            },
-            path_guard_script: if input.is_remote {
-                None
-            } else {
-                input.path_guard_script.clone()
-            },
-            checkleft_guard_script: if input.is_remote {
-                None
-            } else {
-                input.checkleft_guard_script.clone()
-            },
-            git_store_guard_script: if input.is_remote {
-                None
-            } else {
-                input.git_store_guard_script.clone()
-            },
-            is_revision: input.execution_kind == "revision_implementation"
-                || input.task_kind.as_deref() == Some("revision"),
-            is_standard_worker: input.worker_kind == WorkerKind::Standard,
-            is_reviewer: input.worker_kind == WorkerKind::Reviewer,
-            is_review_guide: input.worker_kind == WorkerKind::ReviewGuide,
-            run_id: Some(input.run_id.clone()),
-            workspace_path: Some(input.workspace_path.clone()),
-        }
-    }
 }
 
 /// The PreToolUse hook entries the driver wires for [`Capability::ToolUseInterception`].
