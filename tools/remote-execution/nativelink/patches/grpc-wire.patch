@@ -1046,7 +1046,7 @@ diff --git a/nativelink-store/tests/grpc_wire_test.rs b/nativelink-store/tests/g
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/grpc_wire_test.rs
-@@ -0,0 +1,773 @@
+@@ -0,0 +1,774 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -1173,7 +1173,8 @@ new file mode 100644
 +    ) -> Result<Response<ServerCapabilities>, Status> {
 +        self.capability_calls.fetch_add(1, Ordering::Relaxed);
 +        self.authorize(&request)?;
-+        if let Some(code) = self.capability_failures.lock().await.pop() {
++        let failure = self.capability_failures.lock().await.pop();
++        if let Some(code) = failure {
 +            return Err(Status::new(code, "transient capability failure"));
 +        }
 +        let Some(advertised) = self.advertised else {
