@@ -1731,6 +1731,7 @@ async fn human_dependency_and_question_writes_supersede_evaluating_events() {
             dependent: item.id.clone(),
             prerequisite: other.id.clone(),
             relation: Some("blocks".into()),
+            reason: None,
         })
         .unwrap();
     let reply = request(
@@ -2278,3 +2279,4 @@ async fn matching_notes_claim_is_preserved_without_a_warning() {
 }
 
 mod close_cards;
+mod dependency_edges;
