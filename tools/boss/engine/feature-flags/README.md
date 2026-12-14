@@ -237,3 +237,10 @@ flag) are dropped on load. Unknown flags are forward-compat: an older
 engine binary loading a file with a future flag silently ignores it. A
 malformed file makes `load` return an error rather than panic, so the
 engine can log and continue on its existing in-memory state.
+
+Per-flag state-duration metadata (`enabled`, `since_epoch_secs`, and
+whether the timestamp is `exact` or a first-seen lower bound) is
+persisted in a sibling `feature-flags-state.toml` sidecar next to
+`feature-flags.toml` using the same atomic temp-then-rename write path.
+Keeping timestamps in a sidecar leaves `feature-flags.toml` a flat
+`flag_name = bool` mapping for older engines and hook scripts.

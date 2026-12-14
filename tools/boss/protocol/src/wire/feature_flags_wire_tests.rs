@@ -89,6 +89,8 @@ fn feature_flag_snapshot_overridden_defaults_to_false_on_old_payload() {
     let json = r#"{"name":"x","description":"d","category":"c","default_enabled":true,"enabled":true}"#;
     let parsed: FeatureFlagSnapshot = serde_json::from_str(json).unwrap();
     assert!(!parsed.overridden);
+    assert_eq!(parsed.state_since_epoch_s, None);
+    assert!(!parsed.state_since_exact);
 }
 
 #[test]
@@ -101,6 +103,8 @@ fn feature_flags_list_event_round_trips() {
         enabled: false,
         capability_present: None,
         overridden: false,
+        state_since_epoch_s: Some(1_765_000_000),
+        state_since_exact: true,
     };
     let entry = crate::ExperimentListEntry::builder()
         .key("batched_search")
@@ -145,11 +149,17 @@ fn feature_flags_list_event_round_trips_with_capability_present() {
         enabled: true,
         capability_present: Some(false),
         overridden: false,
+        state_since_epoch_s: Some(1_765_100_000),
+        state_since_exact: false,
     };
     let json = serde_json::to_string(&snap).unwrap();
     assert!(json.contains("capability_present"));
+    assert!(json.contains("\"state_since_epoch_s\":1765100000"), "{json}");
+    assert!(json.contains("\"state_since_exact\":false"), "{json}");
     let parsed: FeatureFlagSnapshot = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.capability_present, Some(false));
+    assert_eq!(parsed.state_since_epoch_s, Some(1_765_100_000));
+    assert!(!parsed.state_since_exact);
 }
 
 #[test]

@@ -412,4 +412,107 @@ final class FeatureFlagFilterTests: XCTestCase {
             "2 of 8 flags"
         )
     }
+
+    func testDurationLabelFormatsExactDurationsAndLowerBoundsInLocalTimeZone() throws {
+        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        // 2026-12-14 18:00:00 UTC == 2026-12-14 12:00:00 CST
+        let nowEpoch: Int64 = 1_797_271_200
+        let now = Date(timeIntervalSince1970: TimeInterval(nowEpoch))
+
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: true, sinceEpochS: nowEpoch - 12 * 86_400, exact: true, now: now, timeZone: chicago),
+            "On for 12 days"
+        )
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: true, sinceEpochS: nowEpoch - 86_400, exact: true, now: now, timeZone: chicago),
+            "On for 1 day"
+        )
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: false, sinceEpochS: nowEpoch - 3 * 3_600, exact: true, now: now, timeZone: chicago),
+            "Off for 3 hours"
+        )
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: false, sinceEpochS: nowEpoch - 3_600, exact: true, now: now, timeZone: chicago),
+            "Off for 1 hour"
+        )
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: true, sinceEpochS: nowEpoch - 15 * 60, exact: true, now: now, timeZone: chicago),
+            "On for 15 minutes"
+        )
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: true, sinceEpochS: nowEpoch - 60, exact: true, now: now, timeZone: chicago),
+            "On for 1 minute"
+        )
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: false, sinceEpochS: nowEpoch - 20, exact: true, now: now, timeZone: chicago),
+            "Off for <1 minute"
+        )
+        // Lower bound in the same year omits the year ("Dec 2").
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: false, sinceEpochS: nowEpoch - 12 * 86_400, exact: false, now: now, timeZone: chicago),
+            "Off since at least Dec 2"
+        )
+        // Lower bound crossing a UTC day boundary uses the user's local calendar date.
+        // 2026-12-03 03:00:00 UTC is still Dec 2 at 21:00 CST in America/Chicago.
+        let utcDec3Early: Int64 = 1_796_266_800
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: false, sinceEpochS: utcDec3Early, exact: false, now: now, timeZone: chicago),
+            "Off since at least Dec 2"
+        )
+        // Lower bound from a prior year includes the year.
+        let priorYearEpoch: Int64 = 1_764_698_400 // 2025-12-02 18:00:00 UTC
+        XCTAssertEqual(
+            FeatureFlagDuration.label(enabled: true, sinceEpochS: priorYearEpoch, exact: false, now: now, timeZone: chicago),
+            "On since at least Dec 2, 2025"
+        )
+        // Older engine omitting state_since_epoch_s renders nothing.
+        XCTAssertNil(FeatureFlagDuration.label(enabled: true, sinceEpochS: nil, exact: false, now: now, timeZone: chicago))
+    }
+
+    func testDurationTooltipIncludesExactLocalTimeAndDistinguishesLowerBound() throws {
+        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        // 2026-12-02 18:30:00 UTC == Dec 2, 2026 at 12:30:00 PM CST
+        let epoch: Int64 = 1_796_236_200
+        let exactTip = try XCTUnwrap(
+            FeatureFlagDuration.tooltip(enabled: true, sinceEpochS: epoch, exact: true, timeZone: chicago)
+        )
+        XCTAssertTrue(exactTip.hasPrefix("Last changed to ON on "), exactTip)
+        XCTAssertTrue(exactTip.contains("Dec 2, 2026"), exactTip)
+        XCTAssertTrue(exactTip.contains("12:30:00"), exactTip)
+        XCTAssertTrue(exactTip.contains("CST"), exactTip)
+
+        let lowerTip = try XCTUnwrap(
+            FeatureFlagDuration.tooltip(enabled: false, sinceEpochS: epoch, exact: false, timeZone: chicago)
+        )
+        XCTAssertTrue(lowerTip.hasPrefix("First seen OFF on "), lowerTip)
+        XCTAssertTrue(lowerTip.contains("no change recorded since"), lowerTip)
+        XCTAssertTrue(lowerTip.contains("CST"), lowerTip)
+
+        XCTAssertNil(FeatureFlagDuration.tooltip(enabled: true, sinceEpochS: nil, exact: false, timeZone: chicago))
+    }
+
+    func testParseFeatureFlagDecodesStateSinceFieldsAndDefaultsMissingValues() {
+        let client = EngineClient(socketPath: "/tmp/boss-parse-flag-\(UUID().uuidString).sock")
+        let decoded = client.parseFeatureFlag([
+            "name": "editorial_controls",
+            "description": "Controls",
+            "category": "ui",
+            "default_enabled": false,
+            "enabled": true,
+            "state_since_epoch_s": 1_796_236_200,
+            "state_since_exact": true,
+        ])
+        XCTAssertEqual(decoded?.stateSinceEpochS, 1_796_236_200)
+        XCTAssertEqual(decoded?.stateSinceExact, true)
+
+        let legacy = client.parseFeatureFlag([
+            "name": "editorial_controls",
+            "description": "Controls",
+            "category": "ui",
+            "default_enabled": false,
+            "enabled": false,
+        ])
+        XCTAssertNil(legacy?.stateSinceEpochS)
+        XCTAssertEqual(legacy?.stateSinceExact, false)
+    }
 }

@@ -20,12 +20,15 @@ struct FeatureFlagsViewer: View {
     @FocusState private var searchFocused: Bool
     @State private var query: FeatureFlagFilter.Query
     private let refreshOnAppear: Bool
+    private let referenceDate: Date?
 
     init(
         initialQuery: FeatureFlagFilter.Query = FeatureFlagFilter.Query(),
-        refreshOnAppear: Bool = true
+        refreshOnAppear: Bool = true,
+        referenceDate: Date? = nil
     ) {
         self.refreshOnAppear = refreshOnAppear
+        self.referenceDate = referenceDate
         _query = State(initialValue: initialQuery)
     }
 
@@ -113,7 +116,8 @@ struct FeatureFlagsViewer: View {
                         FeatureFlagSection(
                             category: category,
                             flags: flagsInCategory,
-                            experiments: chatModel.featureFlagExperiments
+                            experiments: chatModel.featureFlagExperiments,
+                            referenceDate: referenceDate
                         ) { name, enabled in
                             chatModel.setFeatureFlag(name: name, enabled: enabled)
                         }
@@ -320,6 +324,7 @@ private struct FeatureFlagSection: View {
     let category: String
     let flags: [FeatureFlag]
     let experiments: [ExperimentListEntry]
+    let referenceDate: Date?
     let onToggle: (String, Bool) -> Void
 
     var body: some View {
@@ -333,7 +338,7 @@ private struct FeatureFlagSection: View {
                     if idx > 0 {
                         Divider().padding(.leading, 12)
                     }
-                    FeatureFlagRow(flag: flag, experiments: experiments) { enabled in
+                    FeatureFlagRow(flag: flag, experiments: experiments, referenceDate: referenceDate) { enabled in
                         onToggle(flag.name, enabled)
                     }
                 }
@@ -357,6 +362,7 @@ private struct FeatureFlagRow: View {
     }
     let flag: FeatureFlag
     let experiments: [ExperimentListEntry]
+    let referenceDate: Date?
     let onToggle: (Bool) -> Void
 
     var body: some View {
@@ -402,9 +408,23 @@ private struct FeatureFlagRow: View {
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
-                Text("default: \(flag.defaultEnabled ? "ON" : "OFF")")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    Text("default: \(flag.defaultEnabled ? "ON" : "OFF")")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    if flag.stateSinceEpochS != nil {
+                        Text("·")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        if let referenceDate {
+                            durationText(now: referenceDate)
+                        } else {
+                            TimelineView(.periodic(from: .now, by: 60)) { context in
+                                durationText(now: context.date)
+                            }
+                        }
+                    }
+                }
             }
             Spacer(minLength: 8)
             FlagCleanupButton(name: flag.name)
@@ -432,5 +452,15 @@ private struct FeatureFlagRow: View {
             }
         }
         .padding(12)
+    }
+
+    @ViewBuilder
+    private func durationText(now: Date) -> some View {
+        if let label = FeatureFlagDuration.label(for: flag, now: now) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .help(FeatureFlagDuration.tooltip(for: flag) ?? "")
+        }
     }
 }

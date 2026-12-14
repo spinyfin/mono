@@ -320,6 +320,32 @@ struct FeatureFlag: Identifiable, Hashable {
     /// `false` when the flag is enabled but its capability is absent
     /// from this build — the debug pane shows a warning badge.
     let capabilityPresent: Bool?
+    /// Unix epoch seconds when the flag entered (or was first observed at)
+    /// its current effective value. `nil` when talking to an older engine.
+    let stateSinceEpochS: Int64?
+    /// `true` when `stateSinceEpochS` is the exact time of the last effective
+    /// value change; `false` when it is a lower bound (first seen).
+    let stateSinceExact: Bool
+
+    init(
+        name: String,
+        description: String,
+        category: String,
+        defaultEnabled: Bool,
+        enabled: Bool,
+        capabilityPresent: Bool?,
+        stateSinceEpochS: Int64? = nil,
+        stateSinceExact: Bool = false
+    ) {
+        self.name = name
+        self.description = description
+        self.category = category
+        self.defaultEnabled = defaultEnabled
+        self.enabled = enabled
+        self.capabilityPresent = capabilityPresent
+        self.stateSinceEpochS = stateSinceEpochS
+        self.stateSinceExact = stateSinceExact
+    }
 }
 
 /// Snapshot of one engine metric (counter or gauge), decoded from a

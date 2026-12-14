@@ -64,6 +64,17 @@ pub struct FeatureFlagSnapshot {
     #[serde(default)]
     #[builder(default)]
     pub overridden: bool,
+    /// Unix epoch seconds when the flag entered (or was first observed at)
+    /// its current effective value. `None` only on payloads from older
+    /// engine builds that predate state-duration tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since_epoch_s: Option<i64>,
+    /// `true` when `state_since_epoch_s` is the exact time of the last
+    /// effective value change observed by the engine; `false` when it is a
+    /// lower bound (when the engine first saw the flag in its current value).
+    #[serde(default)]
+    #[builder(default)]
+    pub state_since_exact: bool,
 }
 
 /// Snapshot of one per-installation setting's static metadata + current

@@ -645,3 +645,55 @@ async fn light_review_fallback_switch_is_listed_and_mirrored_on_set_and_unset() 
     ));
     assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
 }
+
+#[tokio::test]
+async fn list_surfaces_lower_bound_then_exact_state_since_across_rpc_and_engine_mutations() {
+    let (state, _dir) = local_plain_state();
+    let sink = make_session_sink();
+
+    // Fresh flag: never changed, so state_since is a lower bound.
+    let initial = list(&state, &sink, "initial").await;
+    let flag = find(&initial, LOCAL_FLAG);
+    assert!(!flag.enabled);
+    let initial_since = flag
+        .state_since_epoch_s
+        .expect("list_feature_flags must include state_since_epoch_s");
+    assert!(!flag.state_since_exact);
+
+    // Changing through the RPC marks the timestamp exact.
+    set(&state, &sink, "enable", LOCAL_FLAG, true, Some("bossctl")).await;
+    let after_set = list(&state, &sink, "after-set").await;
+    let flag = find(&after_set, LOCAL_FLAG);
+    assert!(flag.enabled);
+    let set_since = flag.state_since_epoch_s.unwrap();
+    assert!(set_since >= initial_since);
+    assert!(flag.state_since_exact);
+
+    // Clearing the override back to default (false) also records an exact change.
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: LOCAL_FLAG.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: false, .. }
+    ));
+    let after_unset = list(&state, &sink, "after-unset").await;
+    let flag = find(&after_unset, LOCAL_FLAG);
+    assert!(!flag.enabled);
+    let unset_since = flag.state_since_epoch_s.unwrap();
+    assert!(unset_since >= set_since);
+    assert!(flag.state_since_exact);
+
+    // Engine-side direct store mutation (bypassing the CLI/RPC) is recorded too.
+    state.feature_flags.set(LOCAL_FLAG, true).unwrap();
+    let after_engine = list(&state, &sink, "after-engine").await;
+    let flag = find(&after_engine, LOCAL_FLAG);
+    assert!(flag.enabled);
+    assert!(flag.state_since_epoch_s.unwrap() >= unset_since);
+    assert!(flag.state_since_exact);
+}

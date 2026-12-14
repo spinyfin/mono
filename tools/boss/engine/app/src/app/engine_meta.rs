@@ -608,6 +608,8 @@ fn feature_flags_snapshot_to_wire(server_state: &ServerState) -> Vec<boss_protoc
             enabled: snap.enabled,
             capability_present: snap.capability_present,
             overridden: snap.overridden,
+            state_since_epoch_s: snap.state_since_epoch_s,
+            state_since_exact: snap.state_since_exact,
         })
         .collect()
 }

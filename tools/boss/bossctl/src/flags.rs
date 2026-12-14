@@ -161,6 +161,37 @@ fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
 
+fn format_compact_duration(elapsed_secs: i64) -> String {
+    let secs = elapsed_secs.max(0);
+    if secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_local_date(epoch_s: i64) -> String {
+    let formatted = boss_engine_utils::format_local::format_local_epoch(epoch_s);
+    formatted.split('T').next().unwrap_or(&formatted).to_owned()
+}
+
+fn format_state_column(flag: &FeatureFlagSnapshot, now_epoch_s: i64) -> String {
+    let state = on_off(flag.enabled);
+    let Some(since) = flag.state_since_epoch_s else {
+        return state.to_owned();
+    };
+    if flag.state_since_exact {
+        let duration = format_compact_duration(now_epoch_s.saturating_sub(since));
+        format!("{state} for {duration}")
+    } else {
+        format!("{state} since at least {}", format_local_date(since))
+    }
+}
+
 fn fallback_experiment_entries(flags: &[FeatureFlagSnapshot]) -> Vec<ExperimentListEntry> {
     let values: HashMap<&str, bool> = flags.iter().map(|flag| (flag.name.as_str(), flag.enabled)).collect();
     list_experiments(&EXPERIMENT_REGISTRY, &|name| values.get(name).copied().unwrap_or(false))
@@ -178,10 +209,17 @@ fn flag_json(flag: &FeatureFlagSnapshot) -> serde_json::Value {
         "overridden": flag.overridden,
         "description": flag.description,
         "capability_present": flag.capability_present,
+        "state_since": flag.state_since_epoch_s.map(boss_engine_utils::format_local::format_local_epoch),
+        "state_since_epoch_s": flag.state_since_epoch_s,
+        "state_since_exact": flag.state_since_epoch_s.map(|_| flag.state_since_exact),
     })
 }
 
 fn render_list(snapshot: &FlagsSnapshot, json: bool) -> Result<String> {
+    render_list_at(snapshot, json, boss_engine_utils::epoch_time::now_epoch_secs())
+}
+
+fn render_list_at(snapshot: &FlagsSnapshot, json: bool, now_epoch_s: i64) -> Result<String> {
     if json {
         return Ok(serde_json::to_string(&json!({
             "flags": snapshot.flags.iter().map(flag_json).collect::<Vec<_>>(),
@@ -189,6 +227,12 @@ fn render_list(snapshot: &FlagsSnapshot, json: bool) -> Result<String> {
         }))?);
     }
     let width = snapshot.flags.iter().map(|flag| flag.name.len()).max().unwrap_or(0);
+    let state_labels: HashMap<&str, String> = snapshot
+        .flags
+        .iter()
+        .map(|flag| (flag.name.as_str(), format_state_column(flag, now_epoch_s)))
+        .collect();
+    let state_width = state_labels.values().map(String::len).max().unwrap_or(3).max(3);
     let mut sections: Vec<&str> = Vec::new();
     for flag in &snapshot.flags {
         if !sections.contains(&flag.category.as_str()) {
@@ -199,10 +243,14 @@ fn render_list(snapshot: &FlagsSnapshot, json: bool) -> Result<String> {
     for section in sections {
         lines.push(format!("{section}:"));
         for flag in snapshot.flags.iter().filter(|flag| flag.category == section) {
+            let state_col = state_labels
+                .get(flag.name.as_str())
+                .map(String::as_str)
+                .unwrap_or_else(|| on_off(flag.enabled));
             let mut line = format!(
-                "  {:<width$}  {:<3}  default {:<3}",
+                "  {:<width$}  {:<state_width$}  default {:<3}",
                 flag.name,
-                on_off(flag.enabled),
+                state_col,
                 on_off(flag.default_enabled),
             );
             if flag.overridden {
@@ -250,6 +298,9 @@ fn render_change(before: &FeatureFlagSnapshot, after: &FlagsSnapshot, json: bool
             "enabled": flag.enabled,
             "default": flag.default_enabled,
             "overridden": flag.overridden,
+            "state_since": flag.state_since_epoch_s.map(boss_engine_utils::format_local::format_local_epoch),
+            "state_since_epoch_s": flag.state_since_epoch_s,
+            "state_since_exact": flag.state_since_epoch_s.map(|_| flag.state_since_exact),
             "experiment": entry,
         }))?);
     }
@@ -331,6 +382,8 @@ mod tests {
                                         enabled: snap.enabled,
                                         capability_present: snap.capability_present,
                                         overridden: snap.overridden,
+                                        state_since_epoch_s: snap.state_since_epoch_s,
+                                        state_since_exact: snap.state_since_exact,
                                     })
                                     .collect(),
                                 experiments: store
@@ -565,6 +618,8 @@ mod tests {
                     enabled: if *name == LOCAL_EXPERIMENT { enabled } else { true },
                     capability_present: None,
                     overridden: overridden && *name == LOCAL_EXPERIMENT,
+                    state_since_epoch_s: Some(1_765_000_000),
+                    state_since_exact: overridden && *name == LOCAL_EXPERIMENT,
                 })
                 .collect()
         };
@@ -605,6 +660,8 @@ mod tests {
                 enabled: true,
                 capability_present: None,
                 overridden: true,
+                state_since_epoch_s: Some(1_765_000_000),
+                state_since_exact: true,
             }],
             experiments: vec![
                 ExperimentListEntry::builder()
@@ -625,5 +682,104 @@ mod tests {
         let text = render_list(&snapshot, false).unwrap();
         assert!(text.contains("waiting on prereq_flag"), "{text}");
         assert!(text.contains("held by worker_autocompact"), "{text}");
+    }
+
+    #[test]
+    fn list_renders_exact_durations_lower_bounds_and_json_timestamps() {
+        let now = 1_765_695_600; // 2025-12-14T07:00:00Z
+        let snapshot = FlagsSnapshot {
+            flags: vec![
+                FeatureFlagSnapshot {
+                    name: "flag_days".into(),
+                    description: "exact days".into(),
+                    category: "completion".into(),
+                    default_enabled: false,
+                    enabled: true,
+                    capability_present: None,
+                    overridden: true,
+                    state_since_epoch_s: Some(now - 12 * 86_400),
+                    state_since_exact: true,
+                },
+                FeatureFlagSnapshot {
+                    name: "flag_hours".into(),
+                    description: "exact hours".into(),
+                    category: "completion".into(),
+                    default_enabled: true,
+                    enabled: false,
+                    capability_present: None,
+                    overridden: true,
+                    state_since_epoch_s: Some(now - 3 * 3_600),
+                    state_since_exact: true,
+                },
+                FeatureFlagSnapshot {
+                    name: "flag_minutes".into(),
+                    description: "exact minutes".into(),
+                    category: "completion".into(),
+                    default_enabled: false,
+                    enabled: true,
+                    capability_present: None,
+                    overridden: true,
+                    state_since_epoch_s: Some(now - 15 * 60),
+                    state_since_exact: true,
+                },
+                FeatureFlagSnapshot {
+                    name: "flag_lower_bound".into(),
+                    description: "never changed".into(),
+                    category: "completion".into(),
+                    default_enabled: false,
+                    enabled: false,
+                    capability_present: None,
+                    overridden: false,
+                    state_since_epoch_s: Some(now - 12 * 86_400),
+                    state_since_exact: false,
+                },
+                FeatureFlagSnapshot {
+                    name: "flag_legacy_engine".into(),
+                    description: "older engine without timestamp".into(),
+                    category: "completion".into(),
+                    default_enabled: true,
+                    enabled: true,
+                    capability_present: None,
+                    overridden: false,
+                    state_since_epoch_s: None,
+                    state_since_exact: false,
+                },
+            ],
+            experiments: vec![],
+        };
+
+        let text = render_list_at(&snapshot, false, now).unwrap();
+        assert!(text.contains("flag_days"), "{text}");
+        assert!(text.contains("on for 12d"), "{text}");
+        assert!(text.contains("off for 3h"), "{text}");
+        assert!(text.contains("on for 15m"), "{text}");
+        let expected_date = format_local_date(now - 12 * 86_400);
+        assert!(
+            text.contains(&format!("off since at least {expected_date}")),
+            "lower-bound flag must show 'since at least <date>':\n{text}"
+        );
+        // Legacy engine row falls back to bare on/off without a bogus duration.
+        let legacy_line = text.lines().find(|line| line.contains("flag_legacy_engine")).unwrap();
+        assert!(
+            !legacy_line.contains("for ") && !legacy_line.contains("since"),
+            "{legacy_line}"
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&render_list_at(&snapshot, true, now).unwrap()).unwrap();
+        let rows = json["flags"].as_array().unwrap();
+        let days = rows.iter().find(|r| r["name"] == "flag_days").unwrap();
+        assert_eq!(days["state_since_epoch_s"], now - 12 * 86_400);
+        assert_eq!(days["state_since_exact"], true);
+        assert_eq!(
+            days["state_since"],
+            boss_engine_utils::format_local::format_local_epoch(now - 12 * 86_400)
+        );
+        let lower = rows.iter().find(|r| r["name"] == "flag_lower_bound").unwrap();
+        assert_eq!(lower["state_since_exact"], false);
+        assert!(lower["state_since"].as_str().is_some());
+        let legacy = rows.iter().find(|r| r["name"] == "flag_legacy_engine").unwrap();
+        assert!(legacy["state_since"].is_null());
+        assert!(legacy["state_since_epoch_s"].is_null());
+        assert!(legacy["state_since_exact"].is_null());
     }
 }
