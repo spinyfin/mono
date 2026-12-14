@@ -60,7 +60,7 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
             var snapshot = ExperimentComparisonBuilder.buildExperiment(key: key, usageReport: nil,
                 outcomesReport: ExperimentOutcomesReport(masterSwitchOn: true, experiments: [], outcomes: outcomes), estimateUsd: false)
             snapshot.title = "Balance: \(scenario) (synthetic fixture)"
-            let rep = try render(snapshot: snapshot, appearance: .aqua)
+            let rep = try render(snapshot: snapshot, appearance: .aqua, healthExpanded: true)
             XCTAssertFalse(isUniformlyBlank(rep))
             let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
             try data.write(to: destinations.appendingPathComponent("balance-\(scenario).png"))
@@ -71,6 +71,12 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
         let destinations = try outputDirectory()
         for scenario in ["multiple", "single", "empty"] {
             var snapshot = ExperimentComparisonBuilder.previewSnapshotForDeltaColors()
+            let stageRow = ExperimentComparisonRow(id: "stage-runs-mean-tokens", metric: "Mean tokens / primary-stage run",
+                treatment: .known("80,000"), control: .known("100,000"), delta: .known("-20,000"))
+            snapshot.affectedStageRunRows = [stageRow]
+            for index in snapshot.driverBreakdowns.indices {
+                snapshot.driverBreakdowns[index].affectedStageRunRows = [stageRow]
+            }
             if scenario == "single" { snapshot.driverBreakdowns = Array(snapshot.driverBreakdowns.prefix(1)) }
             if scenario == "empty" { snapshot.driverBreakdowns = [] }
             let root = ExperimentDriverDeltaSummary(snapshot: snapshot)

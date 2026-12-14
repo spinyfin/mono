@@ -8,14 +8,18 @@ pub(super) fn lines(health: &ExperimentHealth, tz: &DisplayTz) -> Vec<String> {
     }
     for cohort in std::iter::once(&health.overall).chain(&health.by_driver) {
         let label = cohort.driver.as_deref().unwrap_or("overall");
-        let ratio = &cohort.sample_ratio;
-        let p = ratio
-            .two_sided_p_value
-            .map(|p| format!("{p:.6}"))
-            .unwrap_or_else(|| "unknown (no enrolled families)".into());
-        lines.push(format!("  Health ({label}): treatment {} / control {} families; expected {:.0}% treatment; two-sided binomial p={p}{}",
-            ratio.treatment_families, ratio.control_families, ratio.expected_treatment_share * 100.0,
-            if ratio.warning { " — WARNING: sample-ratio mismatch (p < 0.01)" } else { "" }));
+        if cohort.driver.is_none() || health.balance.is_none() {
+            let ratio = &cohort.sample_ratio;
+            let p = ratio
+                .two_sided_p_value
+                .map(|p| format!("{p:.6}"))
+                .unwrap_or_else(|| "unknown (no enrolled families)".into());
+            lines.push(format!("  Health ({label}): treatment {} / control {} families; expected {:.0}% treatment; two-sided binomial p={p}{}",
+                ratio.treatment_families, ratio.control_families, ratio.expected_treatment_share * 100.0,
+                if ratio.warning { " — WARNING: sample-ratio mismatch (p < 0.01)" } else { "" }));
+        } else {
+            lines.push(format!("  Health ({label}):"));
+        }
         for excluded in &cohort.excluded {
             lines.push(format!(
                 "    Left out: {} {} families ({})",
@@ -198,6 +202,20 @@ mod tests {
         assert!(text.contains("3 unassigned families (mixed)"));
         assert!(text.contains("0 known qualifying events, 0.00/day"));
         assert!(text.contains("not projected: 0 qualifying events in window"));
+        let mut with_balance = health.clone();
+        with_balance.balance = Some(boss_protocol::ExperimentBalance {
+            by_first_driver: vec![boss_protocol::ExperimentBalanceGroup {
+                key: Some("claude".into()),
+                label: "claude".into(),
+                sample_ratio: with_balance.by_driver[0].sample_ratio.clone(),
+            }],
+            by_product: vec![],
+        });
+        let balanced_text = lines(&with_balance, &super::super::resolve_display_tz(true)).join("\n");
+        assert!(balanced_text.contains("Health (claude):\n"));
+        assert!(balanced_text.contains("Balance by first-launch driver — claude: treatment 30 / control 10"));
+        assert_eq!(balanced_text.matches("two-sided binomial p=").count(), 2);
+        assert!(balanced_text.contains("3 unassigned families (mixed)"));
         let serialized = serde_json::to_value(health).unwrap();
         assert_eq!(
             serialized["overall"]["arms"][0]["comparison_projection"]["days_remaining"],

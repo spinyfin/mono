@@ -34,6 +34,18 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: "missing-metric", driver: claude), "unknown")
         XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: "outcome-estimated-usd-per-family", driver: claude), "— unknown")
         XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: "outcome-merge-rate", driver: codex), "not comparable")
+        let stageRow = ExperimentComparisonRow(id: "stage-runs-mean-tokens", metric: "Mean tokens / primary-stage run",
+            treatment: .known("80,000"), control: .known("100,000"), delta: .known("-20,000"))
+        var stageDriver = claude
+        stageDriver.affectedStageRunRows = [stageRow]
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: stageRow.id, driver: stageDriver), "-20,000")
+        stageDriver.affectedStageRunRows[0].delta = nil
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: stageRow.id, driver: stageDriver), "unknown")
+        stageDriver.affectedStageRunRows[0].delta = .unknown("unpriced runs")
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: stageRow.id, driver: stageDriver), "— unpriced runs")
+        stageDriver.showDeltaColumn = false
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: stageRow.id, driver: stageDriver), "not comparable")
+
     }
 
     func testVerdictTitlesCoverEveryWireStateAndUnknownFallback() throws {
