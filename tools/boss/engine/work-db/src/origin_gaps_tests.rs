@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_support::{create_active_chore, create_execution_started_now, create_product, open_db};
-use boss_protocol::{ChoiceDisposition, OperatorChoiceOption, TaskStatus};
+use boss_event_bus::{Event, EventKind, TopicFilter};
+use boss_protocol::{ChoiceDisposition, OperatorChoiceOption, OperatorQuestionStatus, TaskStatus};
 use rusqlite::params;
 
 const YES_NO_EXPLANATION: &str = "Context:\nChoose whether the blocked work may use the shared environment.\nYes:\nUse the shared environment.\nNo:\nLeave the work blocked.\nRecommendation:\nI recommend Yes because the environment is available.";
@@ -911,4 +912,153 @@ fn deleting_a_chain_root_keeps_live_revision_gaps_open_on_the_revision() {
         .unwrap();
     assert_eq!(question.status, boss_protocol::OperatorQuestionStatus::Open);
     assert_eq!(question.work_item_id, revision.id);
+}
+
+fn question_record(db: &WorkDb, origin: &str, question_id: &str) -> boss_protocol::OperatorQuestionRecord {
+    db.list_operator_questions(origin)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.question.id == question_id)
+        .unwrap_or_else(|| panic!("missing question {question_id}"))
+}
+
+#[test]
+fn retiring_an_open_gap_withdraws_its_question_and_promotes_the_next_pending() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Investigate records");
+    let mut first_input = intake(&origin, "retire-open", BlockerKind::OwnerDecision);
+    first_input.question = Some(yes_no_question());
+    let first = recorded(db.record_origin_gap(&first_input).unwrap());
+    let first_qid = open_question_id(&first);
+    let mut second_input = intake(&origin, "retire-pending", BlockerKind::OwnerDecision);
+    second_input.question = Some(multi_question());
+    let second = recorded(db.record_origin_gap(&second_input).unwrap());
+    assert_eq!(second.state, "pending");
+    assert!(second.question_id.is_none());
+
+    let mut sub = db
+        .event_bus()
+        .subscribe_unbounded(TopicFilter::kind(EventKind::WorkItemChanged));
+    assert!(
+        db.retire_origin_gap(&first.id, "fixed in this PR").unwrap(),
+        "an open gap should close"
+    );
+
+    let closed = reload_gap(&db, &first.id);
+    assert_eq!(closed.state, "closed");
+    assert_eq!(closed.closure_reason.as_deref(), Some("fixed in this PR"));
+    let withdrawn = question_record(&db, &origin, &first_qid);
+    assert_eq!(withdrawn.status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(
+        withdrawn.withdrawn_reason.as_deref(),
+        Some("scope_disposition_rejected")
+    );
+    assert!(withdrawn.answer.is_none());
+
+    let promoted = reload_gap(&db, &second.id);
+    assert_eq!(promoted.state, "open");
+    let promoted_qid = open_question_id(&promoted);
+    assert_ne!(promoted_qid, first_qid);
+    assert_eq!(
+        question_record(&db, &origin, &promoted_qid).status,
+        OperatorQuestionStatus::Open
+    );
+    assert_eq!(open_origin_gap_question_count(&db, &origin), 1);
+
+    let origin_task = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
+    assert!(
+        origin_task
+            .description
+            .contains(&format!("closed gap=\"{}\"", first.id))
+    );
+    assert!(origin_task.description.contains("reason=\"fixed in this PR\""));
+
+    let event = sub
+        .try_recv()
+        .expect("retiring a live gap must notify the origin board");
+    assert!(matches!(event, Event::WorkItemChanged { task_id, .. } if task_id == origin));
+}
+
+#[test]
+fn retiring_a_pending_gatekeeper_question_withdraws_it_without_an_answer() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Investigate records");
+    let mut input = intake(&origin, "retire-pending-gk", BlockerKind::OwnerDecision);
+    input.question = Some(yes_no_question());
+    let gap = recorded(db.record_origin_gap(&input).unwrap());
+    let qid = open_question_id(&gap);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'pending_gatekeeper' WHERE id = ?1",
+            [&qid],
+        )
+        .unwrap();
+    assert_eq!(
+        question_record(&db, &origin, &qid).status,
+        OperatorQuestionStatus::PendingGatekeeper
+    );
+
+    assert!(
+        db.retire_origin_gap(&gap.id, "owner declined the blocked work")
+            .unwrap()
+    );
+    let closed = reload_gap(&db, &gap.id);
+    assert_eq!(closed.state, "closed");
+    let withdrawn = question_record(&db, &origin, &qid);
+    assert_eq!(withdrawn.status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(
+        withdrawn.withdrawn_reason.as_deref(),
+        Some("scope_disposition_rejected")
+    );
+    assert!(withdrawn.answer.is_none());
+    assert_eq!(open_origin_gap_question_count(&db, &origin), 0);
+}
+
+#[test]
+fn retiring_a_terminal_gap_leaves_it_unchanged() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Investigate records");
+    let mut answered_input = intake(&origin, "retire-answered", BlockerKind::OwnerDecision);
+    answered_input.question = Some(yes_no_question());
+    let answered = recorded(db.record_origin_gap(&answered_input).unwrap());
+    db.answer_operator_question(&open_question_id(&answered), OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    let answered_before = reload_gap(&db, &answered.id);
+    assert_eq!(answered_before.state, "answered");
+
+    let mut dismissed_input = intake(&origin, "retire-dismissed", BlockerKind::OwnerDecision);
+    dismissed_input.question = Some(yes_no_question());
+    let dismissed = recorded(db.record_origin_gap(&dismissed_input).unwrap());
+    db.dismiss_operator_question_from(&open_question_id(&dismissed), None, Some("not now"), "human", None)
+        .unwrap();
+    let dismissed_before = reload_gap(&db, &dismissed.id);
+    assert_eq!(dismissed_before.state, "dismissed");
+
+    let access = recorded(
+        db.record_origin_gap(&intake(&origin, "retire-access", BlockerKind::Access))
+            .unwrap(),
+    );
+    assert!(db.retire_origin_gap(&access.id, "already fixed").unwrap());
+    let closed_before = reload_gap(&db, &access.id);
+    assert_eq!(closed_before.state, "closed");
+
+    let mut sub = db
+        .event_bus()
+        .subscribe_unbounded(TopicFilter::kind(EventKind::WorkItemChanged));
+    assert!(!db.retire_origin_gap(&answered.id, "should not close").unwrap());
+    assert!(!db.retire_origin_gap(&dismissed.id, "should not close").unwrap());
+    assert!(!db.retire_origin_gap(&access.id, "already closed").unwrap());
+    assert!(!db.retire_origin_gap("gap_missing", "missing").unwrap());
+    assert!(
+        matches!(sub.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)),
+        "terminal gaps must not stage a board change"
+    );
+
+    assert_eq!(reload_gap(&db, &answered.id), answered_before);
+    assert_eq!(reload_gap(&db, &dismissed.id), dismissed_before);
+    assert_eq!(reload_gap(&db, &access.id), closed_before);
 }

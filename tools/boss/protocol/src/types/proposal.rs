@@ -425,6 +425,63 @@ pub struct BlockedProposalPayload {
     pub reason: String,
 }
 
+/// Closed blocker vocabulary for a `blocked` deferred-scope declaration.
+/// Stored on origin-gap rows as snake_case text (`access`, `credentials`,
+/// `hardware_environment`, `owner_decision`, `other`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredScopeBlockerKind {
+    Access,
+    Credentials,
+    HardwareEnvironment,
+    OwnerDecision,
+    Other,
+}
+
+impl DeferredScopeBlockerKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Access,
+        Self::Credentials,
+        Self::HardwareEnvironment,
+        Self::OwnerDecision,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Access => "access",
+            Self::Credentials => "credentials",
+            Self::HardwareEnvironment => "hardware_environment",
+            Self::OwnerDecision => "owner_decision",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for DeferredScopeBlockerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DeferredScopeBlockerKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "access" => Ok(Self::Access),
+            "credentials" => Ok(Self::Credentials),
+            "hardware_environment" | "hardware/environment" | "hardware-environment" => Ok(Self::HardwareEnvironment),
+            "owner_decision" | "owner-decision" => Ok(Self::OwnerDecision),
+            "other" => Ok(Self::Other),
+            other => Err(format!(
+                "unknown deferred-scope blocker kind `{other}`; expected one of: \
+                 access, credentials, hardware_environment, owner_decision, other"
+            )),
+        }
+    }
+}
+
 /// Payload for `ProposalKind::DeferredScope`. Auto-applies to a gated
 /// follow-up work item plus a durable audit line on the originating item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
