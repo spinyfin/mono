@@ -575,6 +575,18 @@ struct DriverQuotaRow: View {
         }
     }
 
+    var inlineWeeklyWindows: [DriverQuotaLimit] {
+        guard case .reading(let reading) = entry.outcome else { return [] }
+        let summaryId = summaryWindow?.id
+        return reading.displayWindows.filter { $0.reading.window == .weekly && $0.id != summaryId }
+    }
+
+    var disclosureWindows: [DriverQuotaLimit] {
+        guard case .reading(let reading) = entry.outcome else { return [] }
+        let summaryId = summaryWindow?.id
+        return reading.displayWindows.filter { $0.reading.window != .weekly && $0.id != summaryId }
+    }
+
     var pauseUntil: Int? {
         let quotaReset: Int?
         if case .reading(let reading) = entry.outcome {
@@ -657,9 +669,10 @@ struct DriverQuotaRow: View {
                         .font(.caption).foregroundStyle(.orange)
                 }
                 if let window = summaryWindow { limitView(window) }
-                if reading.displayWindows.count > 1 {
+                ForEach(inlineWeeklyWindows) { window in limitView(window) }
+                if !disclosureWindows.isEmpty {
                     DisclosureGroup("All limits") {
-                        ForEach(reading.displayWindows) { window in limitView(window) }
+                        ForEach(disclosureWindows) { window in limitView(window) }
                     }
                     .disclosureGroupStyle(.fullRow)
                     .font(.caption)
