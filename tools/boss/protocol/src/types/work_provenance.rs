@@ -73,6 +73,12 @@ pub enum WorkProvenanceAvailability {
     Unavailable,
 }
 
+impl WorkProvenanceAvailability {
+    pub fn is_recorded(&self) -> bool {
+        matches!(self, Self::Recorded)
+    }
+}
+
 /// Typed reference to an entity that caused or produced a work item.
 ///
 /// Clients can link directly to each variant without parsing prose or URLs.
@@ -225,7 +231,7 @@ pub struct WorkProvenance {
     pub created_at: String,
     /// Engine-authored plain-language summary of how the item was created.
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "WorkProvenanceAvailability::is_recorded")]
     #[builder(default)]
     pub availability: WorkProvenanceAvailability,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1721,16 +1721,22 @@ fn build_provenance(
     creator_actor: Option<String>,
     reason: Option<String>,
 ) -> WorkProvenance {
+    // Omit `parts` when it would only duplicate `summary` as plain text (no
+    // inline source links or timestamps), keeping board snapshots compact.
+    let compact_parts = if parts.iter().any(|p| !matches!(p, WorkProvenancePart::Text { .. })) {
+        parts
+    } else {
+        Vec::new()
+    };
     WorkProvenance::builder()
         .creator_kind(creator_kind)
         .creator_label(creator_label)
         .created_at(&task.created_at)
         .summary(summary)
         .availability(availability)
-        .parts(parts)
+        .parts(compact_parts)
         .sources(sources)
         .maybe_creator_actor(creator_actor)
-        .maybe_created_via((!task.created_via.is_empty()).then(|| task.created_via.clone()))
         .maybe_reason(reason)
         .build()
 }

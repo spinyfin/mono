@@ -716,11 +716,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: file_count_allowance::migrate,
         },
         Migration {
-            id: work_provenance::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: work_provenance::migrate,
-        },
-        Migration {
             id: "20261204_2100_finding_decision_explanations".into(),
             legacy_version: None,
             apply: finding_decision::migrate,
@@ -1351,6 +1346,11 @@ pub(super) fn all() -> Vec<Migration> {
                 conn.execute_batch(WORK_EXECUTIONS_ITEM_KIND_STATUS_FINISHED_INDEX)?;
                 Ok(())
             },
+        },
+        Migration {
+            id: work_provenance::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: work_provenance::migrate,
         },
         Migration {
             id: cost_report_db::USAGE_WINDOW_INDEX_MIGRATION_ID.into(),

@@ -79,7 +79,7 @@ impl WorkDb {
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS work_item_creation_provenance (
-             work_item_id              TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+             work_item_id              TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE ON UPDATE CASCADE,
              creator_actor             TEXT NOT NULL,
              created_via               TEXT NOT NULL,
              source_kind               TEXT,

@@ -123,6 +123,15 @@ impl WorkDb {
                     // re-derived on the response copy rather than retained
                     // in the projection (see the retention loop below).
                     crate::revision_helpers::attach_review_guide_eligibility(&mut tree.tasks, &mut tree.chores);
+                    // Provenance is derived in a bounded batched pass on the
+                    // response copy rather than retained on every cached card
+                    // so large boards stay within `MAX_RETAINED_BYTES`.
+                    crate::work_provenance::attach(
+                        &conn,
+                        &mut tree.tasks,
+                        &mut tree.chores,
+                        "refresh_board_projection",
+                    );
                     return Ok((tree, Refresh::Incremental(count)));
                 }
                 Err(reason) => reason,
@@ -164,6 +173,7 @@ impl WorkDb {
             // re-derived on the response copy above.
             card.review_guide_eligible = None;
             card.review_guide_skip_reason = None;
+            card.provenance = None;
         }
         let retained_bytes = serde_json::to_vec(&retained)?.len() + 3;
         *projection = if retainable(&retained, retained_bytes, max_retained_bytes) {
@@ -293,6 +303,7 @@ fn incremental(
                 // response copy re-derives it from `kind`.
                 task.review_guide_eligible = None;
                 task.review_guide_skip_reason = None;
+                task.provenance = None;
             }
             _ => unreachable!("board patch contains only cards"),
         }
