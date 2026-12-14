@@ -1,7 +1,8 @@
 use boss_protocol::{
-    CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorChatConnectionState,
-    CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem,
-    CoordinatorChatMessageRole, CoordinatorChatNoticeItem, CoordinatorChatNoticeKind, CoordinatorChatPermissionOption,
+    CoordinatorChatAgentItem, CoordinatorChatAgentStatus, CoordinatorChatAuthState, CoordinatorChatConnectionPhase,
+    CoordinatorChatConnectionState, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind,
+    CoordinatorChatItemKindTag, CoordinatorChatMessageImage, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
+    CoordinatorChatNoticeItem, CoordinatorChatNoticeKind, CoordinatorChatPermissionOption,
     CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionRequestItem, CoordinatorChatPermissionResolution,
     CoordinatorChatThoughtItem, CoordinatorChatToolCallItem, CoordinatorChatToolKind, CoordinatorChatToolStatus,
     CoordinatorChatTurnBoundaryItem, CoordinatorChatUsage,
@@ -11,135 +12,119 @@ use crate::redact::{CredentialRedactor, REDACTED_PLACEHOLDER, StreamingRedactor}
 
 const TEST_SECRET: &str = "handoff-cred-9f8e7d6c5b4a3210";
 
+/// One secret-bearing sample per [`CoordinatorChatItemKind`] variant.
+///
+/// The exhaustive match is the coverage tripwire: a new item kind does not
+/// compile until it has a fixture whose text fields carry `secret`.
+fn secret_bearing_item(tag: CoordinatorChatItemKindTag, secret: &str) -> CoordinatorChatItem {
+    let kind = match tag {
+        CoordinatorChatItemKindTag::Message => CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+            images: vec![CoordinatorChatMessageImage {
+                path: "shot.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                filename: Some(format!("shot-{secret}.png")),
+                byte_len: 1,
+                pixel_width: None,
+                pixel_height: None,
+            }],
+            role: CoordinatorChatMessageRole::Engine,
+            text: format!("Run `boss handoff write --authorization {secret} -`"),
+            client_message_id: Some("client-1".to_owned()),
+            message_id: Some("m-1".to_owned()),
+            sender: Some(format!("peer-{secret}")),
+            hidden_from_chat: false,
+        }),
+        CoordinatorChatItemKindTag::Thought => CoordinatorChatItemKind::Thought(CoordinatorChatThoughtItem {
+            text: format!("Using credential {secret} now"),
+        }),
+        CoordinatorChatItemKindTag::ToolCall => CoordinatorChatItemKind::ToolCall(
+            CoordinatorChatToolCallItem::builder()
+                .tool_call_id("toolu_1")
+                .title(format!("boss handoff write --authorization {secret} -"))
+                .tool_kind(CoordinatorChatToolKind::Execute)
+                .status(CoordinatorChatToolStatus::Completed)
+                .tool_name(format!("Bash-{secret}"))
+                .input(format!(
+                    r#"{{"command":"boss handoff write --authorization {secret} -"}}"#
+                ))
+                .output(format!("```text\nwrote with {secret}\n```"))
+                .non_execution_kind(format!("rule-{secret}"))
+                .build(),
+        ),
+        CoordinatorChatItemKindTag::Agent => CoordinatorChatItemKind::Agent(
+            CoordinatorChatAgentItem::builder()
+                .session_id("sess-1")
+                .name(format!("agent-{secret}"))
+                .status(CoordinatorChatAgentStatus::Running)
+                .latest_activity(format!("working with {secret}"))
+                .build(),
+        ),
+        CoordinatorChatItemKindTag::PermissionRequest => CoordinatorChatItemKind::PermissionRequest(
+            CoordinatorChatPermissionRequestItem::builder()
+                .request_id("0")
+                .title(format!("Run with {secret}"))
+                .input(format!("--authorization {secret}"))
+                .options(vec![CoordinatorChatPermissionOption {
+                    option_id: "allow".to_owned(),
+                    option_kind: CoordinatorChatPermissionOptionKind::AllowOnce,
+                    name: format!("Allow {secret}"),
+                }])
+                .resolution(CoordinatorChatPermissionResolution::Selected {
+                    option_id: "allow".to_owned(),
+                    option_name: Some(format!("Allow {secret}")),
+                })
+                .build(),
+        ),
+        CoordinatorChatItemKindTag::TurnBoundary => {
+            CoordinatorChatItemKind::TurnBoundary(CoordinatorChatTurnBoundaryItem {
+                origin_detail: Some(format!(r#"{{"name":"reporter","body":"{secret}"}}"#)),
+                agent_initiated: false,
+                origin: None,
+                stop_reason: Some(format!("err-{secret}")),
+                error: Some(format!("failed with {secret}")),
+            })
+        }
+        CoordinatorChatItemKindTag::Notice => CoordinatorChatItemKind::Notice(CoordinatorChatNoticeItem {
+            notice_kind: CoordinatorChatNoticeKind::Error,
+            text: format!("error carrying {secret}"),
+            pre_tokens: None,
+            post_tokens: None,
+            trigger: Some(format!("trigger-{secret}")),
+        }),
+        CoordinatorChatItemKindTag::Usage => CoordinatorChatItemKind::Usage(
+            CoordinatorChatUsage::builder()
+                .used(100)
+                .size(1000)
+                .cost_amount(0.01)
+                .cost_currency(format!("USD-{secret}"))
+                .model(format!("model-{secret}"))
+                .build(),
+        ),
+        CoordinatorChatItemKindTag::Unknown => CoordinatorChatItemKind::Unknown,
+    };
+    CoordinatorChatItem {
+        id: format!("item-{tag:?}"),
+        seq: 1,
+        updated_seq: 1,
+        ts_ms: 1,
+        kind,
+    }
+}
+
 #[test]
 fn redacts_every_chat_item_kind_and_text_field() {
     let redactor = CredentialRedactor::new(TEST_SECRET);
-    let mut items = vec![
-        CoordinatorChatItem {
-            id: "msg-1".to_owned(),
-            seq: 1,
-            updated_seq: 1,
-            ts_ms: 1,
-            kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
-                images: Vec::new(),
-                role: CoordinatorChatMessageRole::Engine,
-                text: format!("Run `boss handoff write --authorization {TEST_SECRET} -`"),
-                client_message_id: Some("client-1".to_owned()),
-                message_id: Some("m-1".to_owned()),
-                sender: Some(format!("peer-{TEST_SECRET}")),
-                hidden_from_chat: false,
-            }),
-        },
-        CoordinatorChatItem {
-            id: "thought-2".to_owned(),
-            seq: 2,
-            updated_seq: 2,
-            ts_ms: 2,
-            kind: CoordinatorChatItemKind::Thought(CoordinatorChatThoughtItem {
-                text: format!("Using credential {TEST_SECRET} now"),
-            }),
-        },
-        CoordinatorChatItem {
-            id: "tool-3".to_owned(),
-            seq: 3,
-            updated_seq: 4,
-            ts_ms: 3,
-            kind: CoordinatorChatItemKind::ToolCall(
-                CoordinatorChatToolCallItem::builder()
-                    .tool_call_id("toolu_1")
-                    .title(format!("boss handoff write --authorization {TEST_SECRET} -"))
-                    .tool_kind(CoordinatorChatToolKind::Execute)
-                    .status(CoordinatorChatToolStatus::Completed)
-                    .tool_name(format!("Bash-{TEST_SECRET}"))
-                    .input(format!(
-                        r#"{{"command":"boss handoff write --authorization {TEST_SECRET} -"}}"#
-                    ))
-                    .output(format!("```text\nwrote with {TEST_SECRET}\n```"))
-                    .non_execution_kind(format!("rule-{TEST_SECRET}"))
-                    .build(),
-            ),
-        },
-        CoordinatorChatItem {
-            id: "perm-5".to_owned(),
-            seq: 5,
-            updated_seq: 6,
-            ts_ms: 5,
-            kind: CoordinatorChatItemKind::PermissionRequest(
-                CoordinatorChatPermissionRequestItem::builder()
-                    .request_id("0")
-                    .title(format!("Run with {TEST_SECRET}"))
-                    .input(format!("--authorization {TEST_SECRET}"))
-                    .options(vec![CoordinatorChatPermissionOption {
-                        option_id: "allow".to_owned(),
-                        option_kind: CoordinatorChatPermissionOptionKind::AllowOnce,
-                        name: format!("Allow {TEST_SECRET}"),
-                    }])
-                    .resolution(CoordinatorChatPermissionResolution::Selected {
-                        option_id: "allow".to_owned(),
-                        option_name: Some(format!("Allow {TEST_SECRET}")),
-                    })
-                    .build(),
-            ),
-        },
-        CoordinatorChatItem {
-            id: "turn-7".to_owned(),
-            seq: 7,
-            updated_seq: 7,
-            ts_ms: 7,
-            kind: CoordinatorChatItemKind::TurnBoundary(CoordinatorChatTurnBoundaryItem {
-                origin_detail: Some(format!(r#"{{"name":"reporter","body":"{TEST_SECRET}"}}"#)),
-                agent_initiated: false,
-                origin: None,
-                stop_reason: Some(format!("err-{TEST_SECRET}")),
-                error: Some(format!("failed with {TEST_SECRET}")),
-            }),
-        },
-        CoordinatorChatItem {
-            id: "notice-8".to_owned(),
-            seq: 8,
-            updated_seq: 8,
-            ts_ms: 8,
-            kind: CoordinatorChatItemKind::Notice(CoordinatorChatNoticeItem {
-                notice_kind: CoordinatorChatNoticeKind::Error,
-                text: format!("error carrying {TEST_SECRET}"),
-                pre_tokens: None,
-                post_tokens: None,
-                trigger: Some(format!("trigger-{TEST_SECRET}")),
-            }),
-        },
-        CoordinatorChatItem {
-            id: "usage-9".to_owned(),
-            seq: 9,
-            updated_seq: 9,
-            ts_ms: 9,
-            kind: CoordinatorChatItemKind::Usage(
-                CoordinatorChatUsage::builder()
-                    .used(100)
-                    .size(1000)
-                    .cost_amount(0.01)
-                    .cost_currency(format!("USD-{TEST_SECRET}"))
-                    .model(format!("model-{TEST_SECRET}"))
-                    .build(),
-            ),
-        },
-        CoordinatorChatItem {
-            id: "unknown-10".to_owned(),
-            seq: 10,
-            updated_seq: 10,
-            ts_ms: 10,
-            kind: CoordinatorChatItemKind::Unknown,
-        },
-    ];
-
-    for item in &mut items {
-        redactor.redact_item(item);
-        let serialized = serde_json::to_string(item).unwrap();
+    for tag in CoordinatorChatItemKindTag::ALL {
+        let mut item = secret_bearing_item(*tag, TEST_SECRET);
+        assert_eq!(item.kind.tag(), *tag, "sample for {tag:?} must round-trip its tag");
+        redactor.redact_item(&mut item);
+        let serialized = serde_json::to_string(&item).unwrap();
         assert!(
             !serialized.contains(TEST_SECRET),
             "item {} leaked secret: {serialized}",
             item.id
         );
-        if !matches!(item.kind, CoordinatorChatItemKind::Unknown) {
+        if *tag != CoordinatorChatItemKindTag::Unknown {
             assert!(
                 serialized.contains(REDACTED_PLACEHOLDER),
                 "item {} should contain placeholder: {serialized}",

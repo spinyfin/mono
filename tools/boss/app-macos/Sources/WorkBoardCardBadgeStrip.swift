@@ -89,8 +89,7 @@ struct WorkCardChipPresence: Equatable {
 
     init(task: WorkTask) {
         priority = WorkPriority.parse(task.priority)
-        let trimmed = task.effortLevel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        effortLevel = trimmed.isEmpty ? nil : task.effortLevel
+        effortLevel = EffortChipMapping.normalized(task.effortLevel)
         showsReasoning = task.reasoning == "investigation"
         showsDeferred = task.deferred
         showsHumanDriven = task.humanDriven

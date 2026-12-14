@@ -259,8 +259,7 @@ extension EngineClient {
             blockedStatusSummary: StatusReasonSummary.parse(payload["blocked_status_summary"]),
             hasInProgressCiFixRevision: (payload["has_in_progress_ci_fix_revision"] as? Bool) ?? false,
             hasAttachments: (payload["has_attachments"] as? Bool) ?? false,
-            effortLevel: (payload["effort_level"] as? String)
-                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
+            effortLevel: EffortChipMapping.normalized(payload["effort_level"] as? String),
             reasoning: (payload["reasoning"] as? String)
                 .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
             sourceAutomationId: payload["source_automation_id"] as? String,
