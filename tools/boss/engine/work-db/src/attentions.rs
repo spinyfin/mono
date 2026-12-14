@@ -1495,8 +1495,11 @@ fn detect_origin_dependency_cycle_in_tx(
                             )));
                         }
                         if let Some(ref task) = cur_task
-                            && let Some(owner) =
-                                crate::prerequisite_link::explicit_owner(conn, task, &question.answer_type)?
+                            && let Some(owner) = crate::prerequisite_link::explicit_owner_if_resolvable(
+                                conn,
+                                task,
+                                &question.answer_type,
+                            )?
                         {
                             if Some(owner.id.as_str()) == linked_target_id.as_deref()
                                 || (owner.deleted_at.is_none()
@@ -1672,7 +1675,12 @@ pub(crate) fn create_followup_task_for_member_in_tx(
     if wants_origin_dependency && let Some(source) = unfinished_source {
         if product_id == source.product_id {
             if source.can_block_same_product {
-                if let Some(cycle_reason) = detect_origin_dependency_cycle_in_tx(
+                if !selective_origin_gating {
+                    // Kill switch off restores the legacy unconditional
+                    // insertion path: no cycle traversal, no edge suppression,
+                    // no audit row.
+                    depends_on.push(source.prerequisite_task_id.clone());
+                } else if let Some(cycle_reason) = detect_origin_dependency_cycle_in_tx(
                     conn,
                     origin,
                     &source.prerequisite_task_id,
@@ -2042,6 +2050,15 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
     }
 }
 
+/// Options for [`WorkDb::action_attention_group_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct ActionAttentionGroupOptions<'a> {
+    pub skip_unanswered: bool,
+    pub actor: &'a str,
+    pub provenance: Option<&'a str>,
+    pub selective_origin_gating: bool,
+}
+
 /// Produce the downstream artifact for a **followup** group: one task/chore
 /// per accepted (answered) member, created in the originating task's
 /// product/project unless `overrides` re-parents it elsewhere. Skipped/
@@ -2060,21 +2077,14 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
 /// the effective project, or a chore when there is no project.
 ///
 /// When the source work item has an unmerged PR, same-product follow-ups gain
-/// an atomic `blocks` edge onto the PR-owning task (unless that task is already
-/// `archived`, which cannot serve as a `blocks` prerequisite) so they wait for
-/// it to reach a satisfied status (`done` / `archived`). Cross-product
-/// follow-ups (where dependency edges are forbidden) are created with
-/// `autostart = false` and a description note stating that work must wait for
-/// the source PR to merge.
-/// Options for [`WorkDb::action_attention_group_with_options`].
-#[derive(Debug, Clone, Copy)]
-pub struct ActionAttentionGroupOptions<'a> {
-    pub skip_unanswered: bool,
-    pub actor: &'a str,
-    pub provenance: Option<&'a str>,
-    pub selective_origin_gating: bool,
-}
-
+/// an atomic `blocks` edge onto the PR-owning task only when the member or its
+/// override sets `depends_on_origin`; with the `selective_followup_origin_gating`
+/// kill switch off, the legacy unconditional edge is restored. The edge is
+/// skipped with a durable audit row when the blocking-chain cycle guard finds
+/// it would close a cycle through a CI-fix revision or an existing blocker.
+/// Cross-product follow-ups (where dependency edges are forbidden) are created
+/// with `autostart = false` and a description note stating that work must wait
+/// for the source PR to merge.
 fn action_followup_group(
     conn: &Connection,
     group: &AttentionGroup,

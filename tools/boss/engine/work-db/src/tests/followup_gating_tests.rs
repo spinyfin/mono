@@ -1285,6 +1285,79 @@ fn acceptance_that_would_cycle_with_existing_ci_fix_or_blocker_skips_edge_and_re
     );
 }
 
+fn action_with_selective_origin_gating(db: &WorkDb, group_id: &str, selective_origin_gating: bool) -> String {
+    db.action_attention_group_with_options(
+        group_id,
+        &Default::default(),
+        &FakePrStateChecker::always(PrOpenState::Open),
+        crate::attentions::ActionAttentionGroupOptions {
+            skip_unanswered: false,
+            actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            provenance: None,
+            selective_origin_gating,
+        },
+    )
+    .unwrap()
+    .produced_work_item_ids[0]
+        .clone()
+}
+
+/// An in-review origin with an open PR and a CI-fix revision parked on an open
+/// `CreatePrerequisiteTask` question naming `fix_title`: the blocking-chain
+/// cycle the guard must suppress while the kill switch is on.
+fn origin_with_ci_fix_prerequisite_question(db_name: &str, fix_title: &str) -> (WorkDb, String, String, String) {
+    let db = WorkDb::open(temp_db_path(db_name)).unwrap();
+    let product = create_test_product(&db);
+    let origin = origin_task(&db, &product.id, "Unfinished origin");
+    set_state(
+        &db,
+        &origin.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/4850"),
+    );
+    let ci_fix_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(origin.id.clone())
+                .description("Fix CI failure")
+                .created_via(format!("{}kill_switch", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    ask(
+        &db,
+        &ci_fix_rev,
+        &OperatorQuestion {
+            text: format!("Create prerequisite task '{fix_title}'? This task will wait for it."),
+            answer_type: OperatorAnswerType::CreatePrerequisiteTask {
+                name: fix_title.to_owned(),
+                brief: "Cap board-rendering SQLite steps on main.".to_owned(),
+                existing_id: None,
+                existing_pr: None,
+                file_count_bypass: None,
+                option_labels: None,
+            },
+            explanation: "Context:\nMain has a deterministic step-count regression blocking CI.\nYes:\nCreate and wait for the main fix.\nNo:\nRedispatch without creating it.\nRecommendation:\nYes.".to_owned(),
+        },
+    );
+    let (attn, _) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .association_task_id(&origin.id)
+                .source_kind("task_transcript")
+                .source_task_id(&origin.id)
+                .proposed_name(fix_title)
+                .proposed_description("Legacy fallback check")
+                .proposed_depends_on_origin(true)
+                .build(),
+        )
+        .unwrap();
+    let group = db.answer_attention(&attn.id, None, false, false).unwrap();
+    (db, group.id, origin.id, ci_fix_rev.id)
+}
+
 #[test]
 fn selective_followup_origin_gating_kill_switch_restores_legacy_unconditional_edge() {
     let db = WorkDb::open(temp_db_path("followup-origin-gating-kill-switch")).unwrap();
@@ -1310,19 +1383,131 @@ fn selective_followup_origin_gating_kill_switch_restores_legacy_unconditional_ed
         )
         .unwrap();
     let group = db.answer_attention(&attn.id, None, false, false).unwrap();
+    let created = action_with_selective_origin_gating(&db, &group.id, false);
+    assert_eq!(prerequisite_ids(&db, &created), vec![origin.id]);
+
+    // With a matching blocker, flag on must skip and audit the edge while
+    // flag off must restore the legacy unconditional insertion path.
+    let fix_title = "Unspecified origin dependency followup";
+    let (db_on, group_on, _origin_on, ci_fix_rev_on) =
+        origin_with_ci_fix_prerequisite_question("followup-origin-gating-kill-switch-cycle-on", fix_title);
+    let created_on = action_with_selective_origin_gating(&db_on, &group_on, true);
+    assert!(
+        prerequisite_ids(&db_on, &created_on).is_empty(),
+        "flag on must suppress the edge that would close the blocking-chain cycle"
+    );
+    let audit_rows: Vec<_> = db_on
+        .list_task_field_audit(&created_on)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == crate::RECONCILIATION_PROPERTY)
+        .collect();
+    assert_eq!(
+        audit_rows.len(),
+        1,
+        "flag on must audit the skipped edge: {audit_rows:?}"
+    );
+    assert_eq!(
+        audit_rows[0].basis,
+        crate::attentions::FOLLOWUP_ORIGIN_CYCLE_SKIPPED_BASIS
+    );
+    assert!(
+        audit_rows[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains(&ci_fix_rev_on)),
+        "audit detail must name the CI-fix blocker: {:?}",
+        audit_rows[0].detail
+    );
+
+    let (db_off, group_off, origin_off, _ci_fix_rev_off) =
+        origin_with_ci_fix_prerequisite_question("followup-origin-gating-kill-switch-cycle-off", fix_title);
+    let created_off = action_with_selective_origin_gating(&db_off, &group_off, false);
+    assert_eq!(
+        prerequisite_ids(&db_off, &created_off),
+        vec![origin_off],
+        "flag off must restore the legacy unconditional origin edge"
+    );
+    assert!(
+        db_off
+            .list_task_field_audit(&created_off)
+            .unwrap()
+            .into_iter()
+            .all(|row| row.property != crate::RECONCILIATION_PROPERTY),
+        "flag off must not run the cycle guard or write its audit row"
+    );
+}
+
+#[test]
+fn cycle_guard_treats_unresolvable_explicit_prerequisite_as_non_matching() {
+    let db = WorkDb::open(temp_db_path("followup-cycle-stale-explicit-prereq")).unwrap();
+    let product = create_test_product(&db);
+    let origin = origin_task(&db, &product.id, "Unfinished origin");
+    set_state(
+        &db,
+        &origin.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/4851"),
+    );
+    let finished = origin_task(&db, &product.id, "Finished prerequisite");
+    set_state(&db, &finished.id, "done", None);
+
+    // A stored CreatePrerequisiteTask question whose explicit existing_id has
+    // since finished. Ingress would normally rewrite such a question; this
+    // simulates a row that did not go through that rewrite.
+    let ci_fix_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(origin.id.clone())
+                .description("Fix CI failure")
+                .created_via(format!("{}stale_ref", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    ask(
+        &db,
+        &ci_fix_rev,
+        &OperatorQuestion {
+            text: "Create prerequisite task 'Unrelated prerequisite'?".to_owned(),
+            answer_type: OperatorAnswerType::CreatePrerequisiteTask {
+                name: "Unrelated prerequisite".to_owned(),
+                brief: "Already finished elsewhere.".to_owned(),
+                existing_id: Some(finished.id.clone()),
+                existing_pr: None,
+                file_count_bypass: None,
+                option_labels: None,
+            },
+            explanation: "Context:\nThe named prerequisite already finished.\nYes:\nContinue without waiting.\nNo:\nKeep waiting.\nRecommendation:\nYes.".to_owned(),
+        },
+    );
+
+    let (attn, _) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .association_task_id(&origin.id)
+                .source_kind("task_transcript")
+                .source_task_id(&origin.id)
+                .proposed_name("Follow-up after stale reference")
+                .proposed_description("do the thing")
+                .proposed_depends_on_origin(true)
+                .build(),
+        )
+        .unwrap();
+    let group = db.answer_attention(&attn.id, None, false, false).unwrap();
     let created = &db
-        .action_attention_group_with_options(
+        .action_attention_group(
             &group.id,
+            false,
             &Default::default(),
             &FakePrStateChecker::always(PrOpenState::Open),
-            crate::attentions::ActionAttentionGroupOptions {
-                skip_unanswered: false,
-                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-                provenance: None,
-                selective_origin_gating: false,
-            },
         )
         .unwrap()
         .produced_work_item_ids[0];
-    assert_eq!(prerequisite_ids(&db, created), vec![origin.id]);
+    assert_eq!(
+        prerequisite_ids(&db, created),
+        vec![origin.id],
+        "a stale explicit prerequisite reference must be non-matching, not abort acceptance"
+    );
 }

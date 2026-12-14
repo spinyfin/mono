@@ -111,6 +111,22 @@ pub(super) fn explicit_owner(
     }
 }
 
+/// Lenient form of [`explicit_owner`] for callers that inspect stored questions
+/// rather than answer them: an explicit reference that no longer resolves to a
+/// live task (finished, deleted, cross-product, ...) is treated as "no owner"
+/// instead of aborting the caller. SQLite errors still propagate.
+pub(super) fn explicit_owner_if_resolvable(
+    conn: &Connection,
+    asking: &Task,
+    answer_type: &OperatorAnswerType,
+) -> Result<Option<Task>> {
+    let (id, pr) = answer_type.existing_prerequisite_refs();
+    if id.is_none() && pr.is_none() {
+        return Ok(None);
+    }
+    Ok(resolve_existing(conn, asking, id, pr, true)?.ok())
+}
+
 fn link_question(question: &OperatorQuestion, existing: &Task) -> OperatorQuestion {
     let pr_label = existing
         .pr_url
