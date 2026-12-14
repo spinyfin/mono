@@ -1,7 +1,9 @@
-//! Non-destructive warning for a silent driver between tool calls.
+//! Diagnostic warning for a silent driver between tool calls.
 //!
 //! Thresholds come from the October 2026 driver timing sample documented in
-//! worker-liveness-contract.md. Recovered stalls exist, so this never reaps.
+//! worker-liveness-contract.md. The diagnostic itself is non-destructive;
+//! `hung_wait_probe` escalates and recovers a worker only after repeated
+//! wait-probe delivery failures when `hung_wait_probe_retry_escalate` is on.
 
 use crate::driver::ProgressFidelity;
 use crate::semantic_progress::{SemanticProgressCheckpoint, SemanticToolCondition, SemanticTurnCondition};

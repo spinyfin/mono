@@ -2790,7 +2790,11 @@ impl ServerState {
 
     fn emit_hung_wait_probe_lifecycle(&self, probe_id: &str, record: &ProbeRecord) {
         use boss_dispatch_events::{DispatchEvent, Outcome, Stage};
-        let outcome = if record.state.is_delivered() || record.state.is_in_progress() {
+        let displaced = record.displaced_by_probe.is_some();
+        let outcome = if record.state.is_delivered()
+            || record.state.is_in_progress()
+            || (record.state == ProbeDeliveryState::Orphaned && displaced)
+        {
             Outcome::Ok
         } else if record
             .detail
@@ -2813,6 +2817,9 @@ impl ServerState {
         self.dispatch_events.emit_sync(event.with_details(serde_json::json!({
             "action": "hung_wait_probe",
             "probe_id": probe_id,
+            "probe_state": record.state.as_str(),
+            "displaced": displaced,
+            "detail": record.detail,
             "reason": reason,
         })));
     }

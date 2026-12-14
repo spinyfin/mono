@@ -391,12 +391,15 @@ worker parked at its prompt could remain attached indefinitely.
 ## Suspected hung drivers
 
 The engine publishes a separate `hung_since` diagnostic and a “Worker hung”
-attention. It does not change the hook-derived activity, execution status, or
-the two-hour idle reap. The app shows “Hung” on the Doing card and worker pane,
-so an operator can inspect, interrupt, or restart the session without treating
-silence as a confirmed failure. The ten-second activity sweep reconciles the
-warning; resumed progress, a running tool, a declared wait, an operator hold,
-or release of the worker clears it.
+attention. The diagnostic itself does not change the hook-derived activity or
+execution status, though `hung_wait_probe` retries failed wait-probe deliveries
+with backoff and escalates a still-hung worker through shared recovery after
+repeated delivery failures (gated by `hung_wait_probe_retry_escalate`, default
+on). The app shows “Hung” on the Doing card and worker pane, so an operator can
+inspect, interrupt, or restart the session without treating silence as a
+confirmed failure. The ten-second activity sweep reconciles the warning; resumed
+progress, a running tool, a declared wait, an operator hold, or release of the
+worker clears it.
 
 The diagnostic is calculated by `hung_worker::hung_since` from the registry's
 semantic checkpoint, using the stale-worker sweep's classifier. It is added
@@ -424,12 +427,14 @@ semantic progress (for example model output or a completed tool); arbitrary
 transcript text is not a liveness signal. Hook-only drivers do not expose every
 model token, so visible streaming text alone need not clear their warning.
 
-With fresh tool progress the two-hour classifier is healthy; a blocking or
+With fresh tool progress the stale-worker classifier is healthy; a blocking or
 yielded command is protected even with an old checkpoint. The idle-park sweep
 uses the same reducer's `Working` turn state and defers while it is mid-turn.
 Neither sweep consumes the app's retained `hung_since` field, so a stale warning
-alone cannot reap or idle-park a worker. A silent, tool-idle Rich worker can still
-reach the two-hour auto-reap deadline after the usual identity revalidation.
+alone cannot reap or idle-park a worker. A silent, tool-idle Rich worker reaches
+the token-verified auto-reap deadline once past `DEFAULT_AUTO_REAP_THRESHOLD_SECS`
+(matching `DEFAULT_STALE_THRESHOLD_SECS`, or the legacy two-hour
+`LEGACY_AUTO_REAP_THRESHOLD_SECS` when `hung_wait_probe_retry_escalate` is off).
 
 Only a Rich driver with a confirmed open turn and an idle or yielded tool state is
 eligible. Unknown state, ended turns, permission waits, and blocking tool calls

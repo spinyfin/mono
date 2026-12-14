@@ -419,7 +419,7 @@ pub(super) fn register_spawning_worker_with_driver(
 /// Seed a product → chore → execution chain whose `tasks.driver` is `driver`
 /// (`None` leaves it unset so the engine default, `claude`, applies), and
 /// return the execution id.
-fn execution_id_with_driver(server_state: &ServerState, driver: Option<&str>) -> String {
+pub(super) fn execution_id_with_driver(server_state: &ServerState, driver: Option<&str>) -> String {
     let product = boss_engine_runtime::test_support::create_test_product_with_repo(
         &server_state.work_db,
         "probe-posture-product",

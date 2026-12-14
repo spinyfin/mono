@@ -16,6 +16,14 @@ impl ServerState {
     /// One liveness pass for both the timer and explicit rechecks. The shared
     /// snapshot keeps persisted attention transitions consistent across callers.
     pub(super) async fn refresh_worker_liveness(self: &Arc<Self>) -> Result<bool, tokio::task::JoinError> {
+        self.refresh_worker_liveness_at(boss_engine_utils::epoch_time::now_epoch_secs())
+            .await
+    }
+
+    pub(super) async fn refresh_worker_liveness_at(
+        self: &Arc<Self>,
+        now_epoch_secs: i64,
+    ) -> Result<bool, tokio::task::JoinError> {
         let server = Arc::clone(self);
         let hung_result = tokio::task::spawn_blocking(move || {
             let mut previous = match server.hung_workers.lock() {
@@ -28,66 +36,23 @@ impl ServerState {
                     guard
                 }
             };
-            let before = previous.clone();
-            // Read before reconciliation creates any new warnings. Existing
-            // warnings survive engine restart and already own their episode's
-            // probe, even though the in-memory snapshot starts empty.
-            let warned_owners = match server
-                .work_db
-                .list_open_attention_items_of_kind(HUNG_WORKER_ATTENTION_KIND)
-            {
-                Ok(warnings) => warnings,
-                Err(error) => {
-                    tracing::warn!(
-                        ?error,
-                        "failed to load hung warnings for probe dedup; probing newly hung workers"
-                    );
-                    Vec::new()
-                }
-            };
             let changed = server.refresh_hung_workers(&mut previous);
-            let newly_hung = previous
-                .iter()
-                .filter(|(run, (_, since))| since.is_some() && before.get(*run).is_none_or(|(_, old)| old.is_none()))
-                .filter(|(_, (item, _))| {
-                    let owner = server.work_db.owning_work_item_id(item);
-                    !warned_owners
-                        .iter()
-                        .any(|warning| warning.work_item_id.as_ref() == Some(&owner))
-                })
-                .map(|(run, (item, _))| (run.clone(), item.clone()))
-                .collect::<Vec<_>>();
-            for (run, (item, since)) in previous.iter() {
-                if since.is_none() || before.get(run).is_some_and(|(_, old)| old.is_some()) {
-                    continue;
-                }
-                let owner = server.work_db.owning_work_item_id(item);
-                if !warned_owners
-                    .iter()
-                    .any(|warning| warning.work_item_id.as_ref() == Some(&owner))
-                {
-                    continue;
-                }
-                use boss_dispatch_events::{DispatchEvent, Outcome, Stage};
-                server.dispatch_events.emit_sync(
-                    DispatchEvent::new(Stage::ExecutionLivenessReconcile, Outcome::Skipped, run)
-                        .with_work_item(item)
-                        .with_details(serde_json::json!({
-                            "action": "hung_wait_probe",
-                            "probe_id": serde_json::Value::Null,
-                            "reason": "suppressed: open hung warning already owns this episode",
-                        })),
-                );
-            }
-            (changed, newly_hung)
+            let plan = server.plan_hung_wait_probes(&previous, now_epoch_secs);
+            (changed, plan)
         })
         .await;
         let hung_result = match hung_result {
-            Ok((changed, newly_hung)) => {
-                for (run, item) in newly_hung {
-                    self.probe_hung_worker(&run, &item).await;
+            Ok((changed, plan)) => {
+                for (run, item, since) in plan.to_probe {
+                    self.probe_hung_worker(&run, &item, &since).await;
                 }
-                Ok(changed)
+                let mut escalated_any = false;
+                for escalation in plan.to_escalate {
+                    if self.escalate_hung_probe_failures(&escalation, now_epoch_secs).await {
+                        escalated_any = true;
+                    }
+                }
+                Ok(changed || escalated_any)
             }
             Err(error) => Err(error),
         };
