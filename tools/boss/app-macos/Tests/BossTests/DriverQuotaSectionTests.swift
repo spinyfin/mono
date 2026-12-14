@@ -340,7 +340,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         let resets = dateFrom("2026-08-21T16:04:00-05:00")
         var r = reading(percent: 3)
         r.resetsAtEpochS = Int(resets.timeIntervalSince1970)
-        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Friday at 4:04 PM")
+        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Friday 4:04pm")
     }
 
     /// Beyond the coming week: a plain date, in one consistent style —
@@ -352,7 +352,64 @@ final class DriverQuotaSectionTests: XCTestCase {
         let resets = dateFrom("2026-08-25T18:59:00-05:00")
         var r = reading(percent: 3)
         r.resetsAtEpochS = Int(resets.timeIntervalSince1970)
-        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Aug 25, 2026")
+        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Aug 25, 6:59pm")
+    }
+
+    func testFriendlyResetDateBuckets() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let now = dateFrom("2026-12-14T09:00:00-06:00")
+        let cases = [
+            ("2026-12-14T10:55:00-06:00", "10:55 AM"),
+            ("2026-12-15T14:00:00-06:00", "Tomorrow 2pm"),
+            ("2026-12-17T14:00:00-06:00", "Thursday 2pm"),
+            ("2026-12-21T14:00:00-06:00", "Monday 2pm"),
+            ("2026-12-22T14:05:00-06:00", "Dec 22, 2:05pm"),
+            ("2026-12-28T14:00:00-06:00", "Dec 28, 2pm"),
+            ("2027-01-02T14:00:00-06:00", "Jan 2, 2027, 2pm"),
+            ("2026-12-13T14:00:00-06:00", "Dec 13, 2pm"),
+        ]
+        for (instant, expected) in cases {
+            XCTAssertEqual(DriverQuotaReading.formattedResetInstant(dateFrom(instant),
+                now: now, calendar: calendar), expected, instant)
+        }
+    }
+
+    func testFriendlyDatesUseLocalCalendarAcrossMidnightAndDaylightSaving() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        // A 23-hour day still counts as tomorrow, and UTC dates are not local dates.
+        XCTAssertEqual(DriverQuotaReading.formattedResetInstant(dateFrom("2026-03-09T04:30:00Z"),
+            now: dateFrom("2026-03-07T23:30:00-06:00"), calendar: calendar), "Tomorrow 11:30pm")
+        XCTAssertEqual(DriverQuotaReading.formattedResetInstant(dateFrom("2027-01-01T14:00:00-06:00"),
+            now: dateFrom("2026-12-31T09:00:00-06:00"), calendar: calendar), "Jan 1, 2027, 2pm")
+    }
+
+    func testRowResetAndPauseUseTheSameFriendlyText() {
+        let now = Date()
+        let reset = Calendar.current.date(byAdding: .day, value: 3, to: now)!
+        var r = reading(percent: 100)
+        r.resetsAtEpochS = Int(reset.timeIntervalSince1970)
+        let entry = DriverQuotaEntry(driver: "claude", observedAtEpochS: Int(now.timeIntervalSince1970), outcome: .reading(r))
+        let row = DriverQuotaRow(entry: entry, now: now, checking: false)
+        let friendly = DriverQuotaReading.formattedResetInstant(reset, now: now)
+        XCTAssertEqual(row.statusText, "Paused until \(friendly)")
+        XCTAssertEqual(row.detailLine(for: r), "resets \(friendly)")
+        XCTAssertTrue(row.explanation.contains("until \(friendly)"))
+        r.resetsAtEpochS = 0
+        XCTAssertNil(row.detailLine(for: r))
+        r.resetsAtEpochS = Int(now.timeIntervalSince1970) - 60
+        XCTAssertTrue(row.detailLine(for: r)!.hasPrefix("reset "))
+    }
+
+    func testAbsoluteResetTooltipIncludesSecondsYearAndTimeZone() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let epoch = Int(dateFrom("2026-12-17T14:05:37-06:00").timeIntervalSince1970)
+        XCTAssertEqual(DriverQuotaReading.absoluteResetInstant(epoch, calendar: calendar),
+            "Dec 17, 2026 at 2:05:37 PM GMT-06:00")
+        XCTAssertNil(DriverQuotaReading.absoluteResetInstant(0, calendar: calendar))
+        XCTAssertNil(DriverQuotaReading.absoluteResetInstant(nil, calendar: calendar))
     }
 
     private func dateFrom(_ iso: String) -> Date {
