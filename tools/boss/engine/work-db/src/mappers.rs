@@ -1025,7 +1025,8 @@ pub(crate) fn map_attention_group(row: &Row<'_>) -> rusqlite::Result<AttentionGr
 ///  question_type(7), prompt_text(8), choice_options(9), answer(10),
 ///  proposed_name(11), proposed_description(12), proposed_effort(13),
 ///  proposed_work_kind(14), rationale(15), confidence_source(16),
-///  score(17), linked_work_item_id(18), source_proposal_id(19)`.
+///  score(17), linked_work_item_id(18), source_proposal_id(19),
+///  proposed_depends_on_origin(20)`.
 pub(crate) fn map_attention(row: &Row<'_>) -> rusqlite::Result<Attention> {
     Ok(Attention {
         id: row.get(0)?,
@@ -1048,6 +1049,7 @@ pub(crate) fn map_attention(row: &Row<'_>) -> rusqlite::Result<Attention> {
         score: row.get(17)?,
         linked_work_item_id: row.get(18)?,
         source_proposal_id: row.get(19)?,
+        proposed_depends_on_origin: row.get::<_, Option<i64>>(20)?.map(|v| v != 0),
     })
 }
 

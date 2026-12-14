@@ -38,7 +38,8 @@ const GROUP_COLS: &str = "id, product_id, short_id, kind, \
 const ATTN_COLS: &str = "id, group_id, ordinal, source_anchor, answer_state, \
      created_at, answered_at, question_type, prompt_text, choice_options, answer, \
      proposed_name, proposed_description, proposed_effort, proposed_work_kind, \
-     rationale, confidence_source, score, linked_work_item_id, source_proposal_id";
+     rationale, confidence_source, score, linked_work_item_id, source_proposal_id, \
+     proposed_depends_on_origin";
 
 /// A group in `actioned`/`dismissed` is terminal: members can no longer be
 /// changed and new attentions for the same key form a fresh generation.
@@ -331,12 +332,12 @@ fn insert_member(conn: &Connection, group_id: &str, ordinal: i64, input: &Create
              id, group_id, ordinal, source_anchor, answer_state, created_at, answered_at,
              question_type, prompt_text, choice_options, answer,
              proposed_name, proposed_description, proposed_effort, proposed_work_kind,
-             rationale, confidence_source, source_proposal_id
+             rationale, confidence_source, source_proposal_id, proposed_depends_on_origin
          ) VALUES (
              ?1, ?2, ?3, ?4, 'open', ?5, NULL,
              ?6, ?7, ?8, NULL,
              ?9, ?10, ?11, ?12,
-             ?13, ?14, ?15
+             ?13, ?14, ?15, ?16
          )",
         params![
             id,
@@ -354,6 +355,7 @@ fn insert_member(conn: &Connection, group_id: &str, ordinal: i64, input: &Create
             input.rationale,
             confidence_source,
             input.source_proposal_id,
+            input.proposed_depends_on_origin.map(i64::from),
         ],
     )?;
 
@@ -452,6 +454,15 @@ pub(super) const ANSWER_ACTOR_MIGRATION_ID: &str = "20261202_1300_attention_answ
 pub(super) fn migrate_answer_actor(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "attentions", "answer_actor")? {
         conn.execute_batch("ALTER TABLE attentions ADD COLUMN answer_actor TEXT NOT NULL DEFAULT 'human'")?;
+    }
+    Ok(())
+}
+
+pub(super) const PROPOSED_DEPENDS_ON_ORIGIN_MIGRATION_ID: &str = "20261214_0415_attention_proposed_depends_on_origin";
+
+pub(super) fn migrate_proposed_depends_on_origin(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "attentions", "proposed_depends_on_origin")? {
+        conn.execute_batch("ALTER TABLE attentions ADD COLUMN proposed_depends_on_origin INTEGER")?;
     }
     Ok(())
 }
@@ -1214,6 +1225,11 @@ fn describe_followup_override(
     {
         changes.push(format!("re-parented to project {project_id}"));
     }
+    if let Some(depends_on_origin) = override_.depends_on_origin
+        && Some(depends_on_origin) != member.proposed_depends_on_origin
+    {
+        changes.push(format!("depends_on_origin -> {depends_on_origin}"));
+    }
     if changes.is_empty() {
         None
     } else {
@@ -1321,12 +1337,244 @@ fn find_duplicate_followup_target_in_tx(
     Ok(row)
 }
 
+/// Basis and `reason_code` recorded in `task_status_audit`
+/// (`property = "reconciliation"`) when follow-up acceptance skips a `blocks`
+/// dependency edge onto its originating item because adding that edge would
+/// form a cycle in the blocking chain with an existing CI-fix or blocker
+/// relationship.
+pub const FOLLOWUP_ORIGIN_CYCLE_SKIPPED_BASIS: &str = "followup_origin_cycle_skipped";
+
 /// Origin, dependency, and write attribution shared by follow-up creation modes.
 pub(crate) struct FollowupCreationContext<'a> {
     pub origin: &'a Task,
     pub unfinished_source: Option<&'a UnfinishedSource>,
     pub actor: &'a str,
     pub provenance: Option<&'a str>,
+    pub selective_origin_gating: bool,
+}
+
+pub(crate) struct CreatedFollowupTask {
+    pub task: Task,
+    pub decision_reason: String,
+    pub skipped_origin_dependency_reason: Option<String>,
+}
+
+fn non_terminal_revisions_of_in_tx(conn: &Connection, root_id: &str) -> Result<Vec<(String, String, bool)>> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE chain(id) AS (
+             SELECT id FROM tasks WHERE kind = 'revision' AND parent_task_id = ?1 AND deleted_at IS NULL
+             UNION
+             SELECT t.id FROM tasks t JOIN chain c ON t.parent_task_id = c.id
+             WHERE t.kind = 'revision' AND t.deleted_at IS NULL
+         )
+         SELECT id, created_via, status NOT IN ('done', 'archived')
+           FROM tasks WHERE id IN (SELECT id FROM chain)",
+    )?;
+    let rows = stmt
+        .query_map([root_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Detect whether adding a `blocks` dependency edge from a follow-up being
+/// accepted (`effective_name`, `target_project_id`, `linked_work_item_id`) onto
+/// `source_prerequisite_id` would form a cycle in the blocking chain with an
+/// existing CI-fix or blocker relationship.
+fn detect_origin_dependency_cycle_in_tx(
+    conn: &Connection,
+    origin: &Task,
+    source_prerequisite_id: &str,
+    product_id: &str,
+    effective_name: &str,
+    target_project_id: Option<&str>,
+    linked_work_item_id: Option<&str>,
+) -> Result<Option<String>> {
+    use std::collections::VecDeque;
+
+    let linked_target_id = match linked_work_item_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(resolve_friendly_work_item_id(conn, raw)?.unwrap_or_else(|| raw.to_owned())),
+        None => None,
+    };
+
+    let mut origin_chain_ids = HashSet::from([source_prerequisite_id.to_owned(), origin.id.clone()]);
+    let mut cursor = origin.parent_task_id.clone();
+    for _ in 0..crate::MAX_CHAIN_DEPTH {
+        let Some(parent_id) = cursor else { break };
+        if !origin_chain_ids.insert(parent_id.clone()) {
+            break;
+        }
+        cursor = query_task(conn, &parent_id)?.and_then(|t| t.parent_task_id);
+    }
+
+    let mut queue = VecDeque::from([(
+        source_prerequisite_id.to_owned(),
+        format!("originating item {source_prerequisite_id}"),
+    )]);
+    if origin.id != source_prerequisite_id {
+        queue.push_back((origin.id.clone(), format!("proposing item {}", origin.id)));
+    }
+    let mut expanded_roots = HashSet::from([source_prerequisite_id.to_owned()]);
+    for (rev_id, rev_via, active) in non_terminal_revisions_of_in_tx(conn, source_prerequisite_id)? {
+        origin_chain_ids.insert(rev_id.clone());
+        if active {
+            queue.push_back((
+                rev_id.clone(),
+                format!("revision {rev_id} ({rev_via}) on {source_prerequisite_id}"),
+            ));
+        }
+    }
+
+    if let Some(ref linked_id) = linked_target_id
+        && origin_chain_ids.contains(linked_id)
+    {
+        return Ok(Some(format!(
+            "follow-up links to {linked_id}, which belongs to originating chain {source_prerequisite_id}"
+        )));
+    }
+
+    let mut visited = HashSet::new();
+    while let Some((cur_id, via)) = queue.pop_front() {
+        if !visited.insert(cur_id.clone()) {
+            continue;
+        }
+        if let Some(target_proj) = target_project_id
+            && cur_id == target_proj
+            && Some(target_proj) != origin.project_id.as_deref()
+        {
+            return Ok(Some(format!(
+                "target project {target_proj} is already in the blocking chain of {source_prerequisite_id} ({via})"
+            )));
+        }
+        if let Some(ref linked_id) = linked_target_id
+            && cur_id == *linked_id
+        {
+            return Ok(Some(format!(
+                "linked work item {linked_id} is already in the blocking chain of {source_prerequisite_id} ({via})"
+            )));
+        }
+        let cur_task = if cur_id.starts_with("task_") {
+            query_task(conn, &cur_id)?
+        } else {
+            None
+        };
+        if !origin_chain_ids.contains(&cur_id)
+            && let Some(ref task) = cur_task
+            && task.deleted_at.is_none()
+            && !matches!(task.status, TaskStatus::Done | TaskStatus::Archived)
+            && task.product_id == product_id
+            && task.name.trim().eq_ignore_ascii_case(effective_name.trim())
+        {
+            return Ok(Some(format!(
+                "existing blocker {} ({:?}) in the blocking chain of {source_prerequisite_id} ({via}) already tracks this fix",
+                task.id, task.name
+            )));
+        }
+
+        if cur_id.starts_with("task_") {
+            let mut q_stmt = conn.prepare(
+                "SELECT question_json FROM operator_questions
+                  WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+                 UNION ALL
+                 SELECT COALESCE(l.question_json, q.question_json)
+                   FROM operator_question_links l
+                   JOIN operator_questions q ON q.id = l.canonical_question_id
+                  WHERE l.work_item_id = ?1 AND l.status = 'open' AND q.status IN ('open', 'pending_gatekeeper')",
+            )?;
+            let jsons: Vec<String> = q_stmt
+                .query_map([&cur_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for raw_json in jsons {
+                let Ok(question) = serde_json::from_str::<boss_protocol::OperatorQuestion>(&raw_json) else {
+                    continue;
+                };
+                match &question.answer_type {
+                    boss_protocol::OperatorAnswerType::CreatePrerequisiteTask { name: prereq_name, .. } => {
+                        if prereq_name.trim().eq_ignore_ascii_case(effective_name.trim()) {
+                            return Ok(Some(format!(
+                                "{cur_id} ({via}) is blocked waiting to create prerequisite {prereq_name:?}"
+                            )));
+                        }
+                        if let Some(ref task) = cur_task
+                            && let Some(owner) =
+                                crate::prerequisite_link::explicit_owner(conn, task, &question.answer_type)?
+                        {
+                            if Some(owner.id.as_str()) == linked_target_id.as_deref()
+                                || (owner.deleted_at.is_none()
+                                    && !matches!(owner.status, TaskStatus::Done | TaskStatus::Archived)
+                                    && owner.name.trim().eq_ignore_ascii_case(effective_name.trim()))
+                            {
+                                return Ok(Some(format!(
+                                    "{cur_id} ({via}) is blocked waiting on prerequisite {} ({:?})",
+                                    owner.id, owner.name
+                                )));
+                            }
+                            if !visited.contains(&owner.id) {
+                                queue.push_back((owner.id, format!("pending prerequisite of {cur_id}")));
+                            }
+                        }
+                    }
+                    boss_protocol::OperatorAnswerType::LinkPrerequisiteTask { work_item_id, .. } => {
+                        if Some(work_item_id.as_str()) == linked_target_id.as_deref() {
+                            return Ok(Some(format!(
+                                "{cur_id} ({via}) is blocked waiting to link prerequisite {work_item_id}"
+                            )));
+                        }
+                        if let Some(target_task) = query_task(conn, work_item_id)?
+                            && target_task.deleted_at.is_none()
+                            && !matches!(target_task.status, TaskStatus::Done | TaskStatus::Archived)
+                            && target_task.name.trim().eq_ignore_ascii_case(effective_name.trim())
+                        {
+                            return Ok(Some(format!(
+                                "{cur_id} ({via}) is blocked waiting to link prerequisite {} ({:?})",
+                                target_task.id, target_task.name
+                            )));
+                        }
+                        if !visited.contains(work_item_id) {
+                            queue.push_back((work_item_id.clone(), format!("pending link-prerequisite of {cur_id}")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for edge in
+            crate::work_dependencies::prerequisites_of(conn, &cur_id, Some(crate::work_dependencies::RELATION_BLOCKS))?
+        {
+            let prereq_active = if edge.prerequisite_id.starts_with("task_") {
+                query_task(conn, &edge.prerequisite_id)?.is_some_and(|t| {
+                    t.deleted_at.is_none() && !matches!(t.status, TaskStatus::Done | TaskStatus::Archived)
+                })
+            } else if edge.prerequisite_id.starts_with("proj_") {
+                query_project(conn, &edge.prerequisite_id)?
+                    .is_some_and(|p| !matches!(p.status, ProjectStatus::Done | ProjectStatus::Archived))
+            } else {
+                false
+            };
+            if prereq_active && !visited.contains(&edge.prerequisite_id) {
+                queue.push_back((edge.prerequisite_id, format!("blocks prerequisite of {cur_id}")));
+            }
+        }
+
+        if let Some(ref task) = cur_task {
+            if task.kind == TaskKind::Revision
+                && let Some(ref parent_id) = task.parent_task_id
+                && !visited.contains(parent_id)
+            {
+                queue.push_back((parent_id.clone(), format!("revision parent of {cur_id}")));
+            }
+            let root_id = chain_root(conn, &cur_id)?;
+            if expanded_roots.insert(root_id.clone()) {
+                for (rev_id, rev_via, active) in non_terminal_revisions_of_in_tx(conn, &root_id)? {
+                    if active && !visited.contains(&rev_id) {
+                        queue.push_back((rev_id.clone(), format!("revision {rev_id} ({rev_via}) on {root_id}")));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// Shared single-member task/chore creation path for follow-up proposals.
@@ -1339,12 +1587,13 @@ pub(crate) fn create_followup_task_for_member_in_tx(
     m: &Attention,
     override_: &FollowupMemberOverride,
     mode: FollowupAcceptMode<'_>,
-) -> Result<(Task, String)> {
+) -> Result<CreatedFollowupTask> {
     let FollowupCreationContext {
         origin,
         unfinished_source,
         actor,
         provenance,
+        selective_origin_gating,
     } = context;
     let name = override_
         .name
@@ -1408,12 +1657,45 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         bail!("duplicate follow-up proposal: work item {label} already exists with title {name:?}");
     }
 
+    let wants_origin_dependency = if selective_origin_gating {
+        override_
+            .depends_on_origin
+            .or(m.proposed_depends_on_origin)
+            .unwrap_or(false)
+    } else {
+        true
+    };
+
     let mut depends_on = Vec::new();
+    let mut skipped_origin_dependency_reason = None;
     let mut autostart = matches!(mode, FollowupAcceptMode::Human);
-    if let Some(source) = unfinished_source {
+    if wants_origin_dependency && let Some(source) = unfinished_source {
         if product_id == source.product_id {
             if source.can_block_same_product {
-                depends_on.push(source.prerequisite_task_id.clone());
+                if let Some(cycle_reason) = detect_origin_dependency_cycle_in_tx(
+                    conn,
+                    origin,
+                    &source.prerequisite_task_id,
+                    &product_id,
+                    &name,
+                    project_id.as_deref(),
+                    m.linked_work_item_id.as_deref(),
+                )? {
+                    let note = format!(
+                        "Skipped blocks dependency edge onto originating item {}: {cycle_reason}",
+                        source.prerequisite_task_id
+                    );
+                    tracing::info!(
+                        followup_name = %name,
+                        origin_id = %origin.id,
+                        prerequisite_id = %source.prerequisite_task_id,
+                        reason = %cycle_reason,
+                        "skipped follow-up origin dependency edge to avoid blocking-chain cycle"
+                    );
+                    skipped_origin_dependency_reason = Some(note);
+                } else {
+                    depends_on.push(source.prerequisite_task_id.clone());
+                }
             }
         } else {
             autostart = false;
@@ -1524,10 +1806,30 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         }
     };
 
+    if let Some(ref audit_detail) = skipped_origin_dependency_reason {
+        conn.execute(
+            "INSERT INTO task_status_audit
+                (work_item_id, property, actor, changed_at, basis, reason_code, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                created.id,
+                crate::task_status_audit::RECONCILIATION_PROPERTY,
+                actor,
+                now_string(),
+                FOLLOWUP_ORIGIN_CYCLE_SKIPPED_BASIS,
+                FOLLOWUP_ORIGIN_CYCLE_SKIPPED_BASIS,
+                audit_detail,
+            ],
+        )?;
+    }
+
     let decision_reason = match mode {
         FollowupAcceptMode::Human => {
-            let reason = describe_followup_override(m, &name, override_, origin, "human")
+            let mut reason = describe_followup_override(m, &name, override_, origin, "human")
                 .unwrap_or_else(|| "accepted as proposed".to_owned());
+            if let Some(ref skipped) = skipped_origin_dependency_reason {
+                reason.push_str(&format!("; {skipped}"));
+            }
             mark_followup_proposal_decided_in_tx(
                 conn,
                 m.source_proposal_id.as_deref(),
@@ -1543,6 +1845,9 @@ pub(crate) fn create_followup_task_for_member_in_tx(
             if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
                 reason.push_str(&format!("; {note}"));
             }
+            if let Some(ref skipped) = skipped_origin_dependency_reason {
+                reason.push_str(&format!("; {skipped}"));
+            }
             mark_followup_proposal_decided_in_tx(
                 conn,
                 m.source_proposal_id.as_deref(),
@@ -1554,7 +1859,11 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         }
         FollowupAcceptMode::BackgroundCoordinatorForwardCard => {
             // Leave `worker_proposals` in `proposed` until the human answers the card.
-            "forwarded to human as decision card".to_owned()
+            let mut reason = "forwarded to human as decision card".to_owned();
+            if let Some(ref skipped) = skipped_origin_dependency_reason {
+                reason.push_str(&format!("; {skipped}"));
+            }
+            reason
         }
     };
 
@@ -1562,7 +1871,11 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         "INSERT INTO followup_materializations (attention_id, task_id) VALUES (?1, ?2)",
         params![m.id, created.id],
     )?;
-    Ok((created, decision_reason))
+    Ok(CreatedFollowupTask {
+        task: created,
+        decision_reason,
+        skipped_origin_dependency_reason,
+    })
 }
 
 /// Reconcile a `followup` attention group's state and `produced_artifact_ref`
@@ -1753,14 +2066,23 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
 /// follow-ups (where dependency edges are forbidden) are created with
 /// `autostart = false` and a description note stating that work must wait for
 /// the source PR to merge.
+/// Options for [`WorkDb::action_attention_group_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct ActionAttentionGroupOptions<'a> {
+    pub skip_unanswered: bool,
+    pub actor: &'a str,
+    pub provenance: Option<&'a str>,
+    pub selective_origin_gating: bool,
+}
+
 fn action_followup_group(
     conn: &Connection,
     group: &AttentionGroup,
     members: &[Attention],
     overrides: &std::collections::HashMap<String, FollowupMemberOverride>,
     pr_checker: &dyn PrStateChecker,
-    actor: &str,
-    provenance: Option<&str>,
+    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    selective_origin_gating: bool,
 ) -> Result<(String, String, Vec<String>)> {
     let empty_override = FollowupMemberOverride::default();
     let accepted: Vec<&Attention> = members.iter().filter(|m| m.answer_state == "answered").collect();
@@ -1782,7 +2104,19 @@ fn action_followup_group(
         .with_context(|| format!("followup group {} has no originating task", group.id))?;
     let origin = query_task(conn, origin_id)?
         .with_context(|| format!("followup group {} references a missing task {origin_id}", group.id))?;
-    let unfinished_source = resolve_unfinished_source(conn, &origin, pr_checker)?;
+    let any_needs_origin_source = !selective_origin_gating
+        || accepted.iter().any(|m| {
+            overrides
+                .get(&m.id)
+                .and_then(|o| o.depends_on_origin)
+                .or(m.proposed_depends_on_origin)
+                .unwrap_or(false)
+        });
+    let unfinished_source = if any_needs_origin_source {
+        resolve_unfinished_source(conn, &origin, pr_checker)?
+    } else {
+        None
+    };
 
     let mut created_ids = Vec::with_capacity(accepted.len());
     let mut created_refs: Vec<serde_json::Value> = group
@@ -1804,18 +2138,20 @@ fn action_followup_group(
             continue;
         }
         let override_ = overrides.get(&m.id).unwrap_or(&empty_override);
-        let (created, _decision_reason) = create_followup_task_for_member_in_tx(
+        let outcome = create_followup_task_for_member_in_tx(
             conn,
             FollowupCreationContext {
                 origin: &origin,
                 unfinished_source: unfinished_source.as_ref(),
-                actor,
-                provenance,
+                actor: attribution.actor,
+                provenance: attribution.provenance,
+                selective_origin_gating,
             },
             m,
             override_,
             FollowupAcceptMode::Human,
         )?;
+        let created = outcome.task;
         created_refs.push(serde_json::json!({
             "task_id": created.id,
             "short_id": created.short_id,
@@ -1924,6 +2260,32 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<ActionedAttentionGroup> {
+        self.action_attention_group_with_options(
+            id,
+            member_overrides,
+            pr_checker,
+            ActionAttentionGroupOptions {
+                skip_unanswered,
+                actor,
+                provenance,
+                selective_origin_gating: true,
+            },
+        )
+    }
+
+    pub fn action_attention_group_with_options(
+        &self,
+        id: &str,
+        member_overrides: &std::collections::HashMap<String, FollowupMemberOverride>,
+        pr_checker: &dyn PrStateChecker,
+        options: ActionAttentionGroupOptions<'_>,
+    ) -> Result<ActionedAttentionGroup> {
+        let ActionAttentionGroupOptions {
+            skip_unanswered,
+            actor,
+            provenance,
+            selective_origin_gating,
+        } = options;
         // Probe outside the write transaction. The transaction still rechecks the
         // group and chain; a changed PR URL requires a fresh submission.
         let question_submission;
@@ -2040,8 +2402,15 @@ impl WorkDb {
                     }
                 }
                 "followup" => {
-                    let (kind, reference, ids) =
-                        action_followup_group(&tx, &group, &members, member_overrides, pr_checker, actor, provenance)?;
+                    let (kind, reference, ids) = action_followup_group(
+                        &tx,
+                        &group,
+                        &members,
+                        member_overrides,
+                        pr_checker,
+                        crate::task_status_audit::WriteAttribution { actor, provenance },
+                        selective_origin_gating,
+                    )?;
                     (kind, reference, ids, false, worker_questions::QuestionSuccessor::NoPr)
                 }
                 other => bail!("cannot action attention group {} of kind {other:?}", group.id),

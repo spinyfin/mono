@@ -349,7 +349,9 @@ pub fn compose_turn_prompt(
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
          verifying each proposal against current source and existing work items first. Before accept or forward, \
          assess PR and changed-file counts using product guidance, reshape multi-PR or oversized work as a project \
-         and single-PR projects as chores, and supply the required shape assessment flags. Include each shape check \
+         and single-PR projects as chores, supply the required shape assessment flags, and set \
+         `--depends-on-origin=<true|false>` (`true` only when the follow-up builds on unmerged code from the \
+         originating PR; `false` for `main` fixes or independent work). Include each shape check \
          in the outcome reason, then close the event with \
          `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`."
     } else if infra_ci_rerun_enabled {
@@ -543,6 +545,7 @@ mod followup_prompt_tests {
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
         assert!(prompt.starts_with(&format!("{HEADER}{}\n", event.id)));
         assert!(prompt.contains("boss gatekeeper followup accept|reject|forward"));
+        assert!(prompt.contains("--depends-on-origin=<true|false>"));
         assert!(prompt.contains("Extract shared parser"));
         assert!(prompt.contains("<untrusted-worker-evidence nonce="));
 
@@ -552,6 +555,7 @@ mod followup_prompt_tests {
         assert!(sys.contains("boss gatekeeper followup reject"));
         assert!(sys.contains("boss gatekeeper followup accept"));
         assert!(sys.contains("boss gatekeeper followup forward"));
+        assert!(sys.contains("--depends-on-origin=<true|false>"));
     }
 
     #[test]

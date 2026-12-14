@@ -926,6 +926,16 @@ impl WorkDb {
         member_id: &str,
         action: GatekeeperFollowupAction,
     ) -> Result<FollowupTriageOutcome> {
+        self.triage_followup_proposal_with_origin_gating(binding, member_id, action, true)
+    }
+
+    pub fn triage_followup_proposal_with_origin_gating(
+        &self,
+        binding: &GatekeeperBinding,
+        member_id: &str,
+        action: GatekeeperFollowupAction,
+        selective_origin_gating: bool,
+    ) -> Result<FollowupTriageOutcome> {
         let (group, members, created_task_id) = self.gatekeeper_transaction(binding, |tx, pending, event| {
             let group_id = followup_event_group_id(event)?;
             let group = crate::attentions::load_attention_group_in_tx(tx, &group_id)?
@@ -974,15 +984,28 @@ impl WorkDb {
                             "Follow-up acceptance must stay in the event's product.",
                         ));
                     }
-                    let unfinished_source = crate::attentions::resolve_unfinished_source_in_tx(
-                        tx,
-                        &origin,
-                        self.pr_state_checker.as_ref(),
-                    )?;
-                    let (created, decision_reason) = crate::attentions::create_followup_task_for_member_in_tx(
+                    let needs_origin_source = !selective_origin_gating
+                        || overrides
+                            .depends_on_origin
+                            .or(member.proposed_depends_on_origin)
+                            .unwrap_or(false);
+                    let unfinished_source = if needs_origin_source {
+                        crate::attentions::resolve_unfinished_source_in_tx(
+                            tx,
+                            &origin,
+                            self.pr_state_checker.as_ref(),
+                        )?
+                    } else {
+                        None
+                    };
+                    let outcome = crate::attentions::create_followup_task_for_member_in_tx(
                         tx,
                         crate::attentions::FollowupCreationContext {
-                            origin: &origin, unfinished_source: unfinished_source.as_ref(), actor: ACTOR, provenance: Some(&event.id),
+                            origin: &origin,
+                            unfinished_source: unfinished_source.as_ref(),
+                            actor: ACTOR,
+                            provenance: Some(&event.id),
+                            selective_origin_gating,
                         },
                         &member,
                         &overrides,
@@ -991,6 +1014,9 @@ impl WorkDb {
                         },
                     )
                     .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
+                    let created = outcome.task;
+                    let decision_reason = outcome.decision_reason;
+                    let skipped_origin_dependency_reason = outcome.skipped_origin_dependency_reason;
                     tx.execute(
                         "UPDATE attentions
                          SET answer_state = 'answered', answered_at = ?2, answer_actor = ?3
@@ -1006,11 +1032,14 @@ impl WorkDb {
                     )?;
                     let updated_members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
                     stage_task_board_change(pending, tx, &created.id)?;
-                    let summary = format!(
+                    let mut summary = format!(
                         "Accepted follow-up {:?} as {} (autostart off); {shape_summary}",
                         created.name,
                         created.short_label()
                     );
+                    if let Some(ref skipped) = skipped_origin_dependency_reason {
+                        summary.push_str(&format!("; {skipped}"));
+                    }
                     let detail = serde_json::json!({
                         "summary": summary,
                         "group_id": group.id,
@@ -1018,6 +1047,7 @@ impl WorkDb {
                         "proposal_id": member.source_proposal_id,
                         "created_task_id": created.id,
                         "decision_reason": decision_reason,
+                        "origin_dependency_skipped": skipped_origin_dependency_reason,
                         "overrides": overrides,
                         "shape": shape,
                     });
@@ -1106,19 +1136,34 @@ impl WorkDb {
                             "A forwarded follow-up card must ask a yes/no decision.",
                         ));
                     }
-                    let unfinished_source = crate::attentions::resolve_unfinished_source_in_tx(
-                        tx, &origin, self.pr_state_checker.as_ref(),
-                    )?;
-                    let (card_task, _) = crate::attentions::create_followup_task_for_member_in_tx(
+                    let needs_origin_source = !selective_origin_gating
+                        || overrides
+                            .depends_on_origin
+                            .or(member.proposed_depends_on_origin)
+                            .unwrap_or(false);
+                    let unfinished_source = if needs_origin_source {
+                        crate::attentions::resolve_unfinished_source_in_tx(
+                            tx, &origin, self.pr_state_checker.as_ref(),
+                        )?
+                    } else {
+                        None
+                    };
+                    let outcome = crate::attentions::create_followup_task_for_member_in_tx(
                         tx,
                         crate::attentions::FollowupCreationContext {
-                            origin: &origin, unfinished_source: unfinished_source.as_ref(), actor: ACTOR, provenance: Some(&event.id),
+                            origin: &origin,
+                            unfinished_source: unfinished_source.as_ref(),
+                            actor: ACTOR,
+                            provenance: Some(&event.id),
+                            selective_origin_gating,
                         },
                         &member,
                         &overrides,
                         crate::attentions::FollowupAcceptMode::BackgroundCoordinatorForwardCard,
                     )
                     .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
+                    let card_task = outcome.task;
+                    let skipped_origin_dependency_reason = outcome.skipped_origin_dependency_reason;
                     let question_id = next_id("oq");
                     tx.execute(
                         "INSERT INTO operator_questions
@@ -1154,10 +1199,13 @@ impl WorkDb {
                     )?;
                     let updated_members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
                     stage_task_board_change(pending, tx, &card_task.id)?;
-                    let summary = format!(
+                    let mut summary = format!(
                         "Forwarded follow-up {:?} as human decision card ({question_id}); {shape_summary}",
                         card_task.name
                     );
+                    if let Some(ref skipped) = skipped_origin_dependency_reason {
+                        summary.push_str(&format!("; {skipped}"));
+                    }
                     let detail = serde_json::json!({
                         "summary": summary,
                         "group_id": group.id,
@@ -1165,6 +1213,7 @@ impl WorkDb {
                         "proposal_id": member.source_proposal_id,
                         "question_id": question_id,
                         "card_task_id": card_task.id,
+                        "origin_dependency_skipped": skipped_origin_dependency_reason,
                         "question": question,
                         "overrides": overrides,
                         "shape": shape,

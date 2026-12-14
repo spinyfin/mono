@@ -1216,6 +1216,7 @@ pub fn stage_followup_task_in_transaction(
         .proposed_description(payload.proposed_description)
         .maybe_proposed_effort(payload.proposed_effort.map(|e| e.as_str().to_owned()))
         .maybe_proposed_work_kind(payload.proposed_work_kind)
+        .maybe_proposed_depends_on_origin(payload.depends_on_origin)
         .rationale(payload.rationale)
         .confidence_source("structured")
         .source_proposal_id(proposal_id.to_owned())

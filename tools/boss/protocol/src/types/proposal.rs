@@ -470,7 +470,8 @@ impl DeferredScopeProposalPayload {
 /// the originating task's `followup` attention group; task creation still
 /// requires the human batch-accept gesture (dedup/scoring verdicts run
 /// there, not at submission).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct FollowupTaskProposalPayload {
     pub proposed_description: String,
     pub proposed_name: String,
@@ -481,6 +482,12 @@ pub struct FollowupTaskProposalPayload {
     /// (`"chore"`, matching `CreateChoreInput`'s historical default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_work_kind: Option<String>,
+    /// Whether this follow-up builds on unmerged changes introduced by the
+    /// originating PR and must wait for it to merge. `None` / `Some(false)` →
+    /// independent of the originating PR (e.g. fixes `main`), so no `blocks`
+    /// edge onto the originating item is created on acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on_origin: Option<bool>,
 }
 
 /// Payload for `ProposalKind::AutomationOutcome`. Internally tagged on

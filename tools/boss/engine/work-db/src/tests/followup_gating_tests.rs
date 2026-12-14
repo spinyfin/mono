@@ -12,6 +12,7 @@ fn followup_input(task_id: &str, name: &str) -> CreateAttentionInput {
         .source_task_id(task_id)
         .proposed_name(name)
         .proposed_description("do the thing")
+        .proposed_depends_on_origin(true)
         .build()
 }
 
@@ -809,4 +810,519 @@ fn cli_add_dependency_records_human_for_link_resolve_and_engine_for_auto_block()
         )
         .unwrap();
     assert_eq!(ready_resolve_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+}
+
+// ── Selective follow-up origin gating & blocking-chain cycle guard ───────────
+
+fn start_execution_for(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) -> String {
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(work_item_id)
+                .kind(kind)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
+                .build(),
+        )
+        .unwrap();
+    db.start_execution_run(&exec.id, "worker-fu", "repo-fu", "lease-fu", "ws-fu", "/tmp/ws-fu")
+        .unwrap();
+    exec.id
+}
+
+fn submit_staged_followup_proposal(
+    db: &WorkDb,
+    execution_id: &str,
+    work_item_id: &str,
+    key: &str,
+    name: &str,
+    depends_on_origin: Option<bool>,
+) -> crate::SubmitWorkerProposalOutcome {
+    let payload = serde_json::to_string(
+        &boss_protocol::FollowupTaskProposalPayload::builder()
+            .proposed_name(name)
+            .proposed_description("Fix deterministic regression or extend feature.")
+            .rationale("Found while reviewing or implementing.")
+            .proposed_work_kind("chore")
+            .maybe_depends_on_origin(depends_on_origin)
+            .build(),
+    )
+    .unwrap();
+    db.submit_worker_proposal_with_apply_flags(
+        crate::SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id,
+            kind: boss_protocol::ProposalKind::FollowupTask,
+            payload_json: &payload,
+            idempotency_key: key,
+        },
+        crate::ProposalApplyFlags {
+            background_coordinator: true,
+            bg_coordinator_followup_triage: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn claim_followup_event(db: &WorkDb, work_item_id: &str, token: &str) -> crate::gatekeeper_guard::GatekeeperBinding {
+    let event = db
+        .get_active_gatekeeper_event_for_item(work_item_id)
+        .unwrap()
+        .expect("queued followup_proposals event must exist");
+    db.mark_gatekeeper_event_evaluating(&event.id, Some(token))
+        .unwrap()
+        .unwrap();
+    crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: event.id,
+        spawn_token: token.to_owned(),
+    }
+}
+
+#[test]
+fn followup_fixing_main_accepted_from_review_item_creates_no_edge_and_unblocks_ci_fix_link() {
+    let db = WorkDb::open(temp_db_path("followup-main-fix-from-review")).unwrap();
+    let product = create_test_product(&db);
+    let pr_root = origin_task(&db, &product.id, "Feature PR under review");
+    let pr_url = "https://github.com/spinyfin/mono/pull/4838";
+    set_state(&db, &pr_root.id, "in_review", Some(pr_url));
+
+    let open_checker = FakePrStateChecker::always(PrOpenState::Open);
+    let review_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(pr_root.id.clone())
+                .description("Address PR review")
+                .created_via(format!("{}exec_rev_1", boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX))
+                .build(),
+            &open_checker,
+        )
+        .unwrap();
+    let ci_fix_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(pr_root.id.clone())
+                .description("Repair red CI on PR")
+                .created_via(format!("{}rem_1", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                .build(),
+            &open_checker,
+        )
+        .unwrap();
+
+    // 1. Background coordinator accepts a main-fix follow-up proposed from the review item
+    //    (default `depends_on_origin: None` -> no edge).
+    let review_exec = start_execution_for(&db, &review_rev.id, ExecutionKind::RevisionImplementation);
+    let p_main = submit_staged_followup_proposal(
+        &db,
+        &review_exec,
+        &review_rev.id,
+        "fu-main-fix",
+        "Fix board-rendering SQLite step count regression on main",
+        None,
+    );
+    // Coordinator override `--depends-on-origin=false` also clears a mistaken `true` from a worker.
+    let p_overridden = submit_staged_followup_proposal(
+        &db,
+        &review_exec,
+        &review_rev.id,
+        "fu-main-overridden",
+        "Fix secondary flake on main",
+        Some(true),
+    );
+    let binding = claim_followup_event(&db, &review_rev.id, "tok-review-main-fix");
+
+    let accepted_main = db
+        .triage_followup_proposal(
+            &binding,
+            &p_main.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
+                overrides: Default::default(),
+                reason: Some("Independent main regression".to_owned()),
+            },
+        )
+        .unwrap()
+        .created_task_id
+        .unwrap();
+    assert!(
+        prerequisite_ids(&db, &accepted_main).is_empty(),
+        "main-fix follow-up accepted from a review item must get no dependency edge"
+    );
+    assert_eq!(task(&db, &accepted_main).status, TaskStatus::Todo);
+
+    let accepted_overridden = db
+        .triage_followup_proposal(
+            &binding,
+            &p_overridden.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
+                overrides: boss_protocol::FollowupMemberOverride::builder()
+                    .depends_on_origin(false)
+                    .build(),
+                reason: Some("Verified independent of originating PR diff".to_owned()),
+            },
+        )
+        .unwrap()
+        .created_task_id
+        .unwrap();
+    assert!(
+        prerequisite_ids(&db, &accepted_overridden).is_empty(),
+        "coordinator depends_on_origin=false override must prevent a spurious origin edge"
+    );
+
+    // Because the main-fix chore has no edge onto PR #4838, PR #4838's CI-fix revision
+    // can now link the main-fix chore as its prerequisite without hitting a cycle.
+    add_edge(&db, &ci_fix_rev.id, &accepted_main);
+    assert!(prerequisite_ids(&db, &ci_fix_rev.id).contains(&accepted_main));
+
+    // 2. Human batch-accept of an unspecified follow-up from an open-PR review item
+    //    also defaults to no edge (and does not even invoke a live PR checker).
+    struct UncalledPrStateChecker;
+    impl crate::PrStateChecker for UncalledPrStateChecker {
+        fn check(&self, url: &str) -> anyhow::Result<PrOpenState> {
+            panic!("independent follow-up acceptance must not probe live PR state for {url}");
+        }
+    }
+    let (human_attn, _) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .association_task_id(&review_rev.id)
+                .source_kind("task_transcript")
+                .source_task_id(&review_rev.id)
+                .proposed_name("Fix another main-branch test regression")
+                .proposed_description("Independent main fix")
+                .build(),
+        )
+        .unwrap();
+    let human_group = db.answer_attention(&human_attn.id, None, false, false).unwrap();
+    let human_created = db
+        .action_attention_group(&human_group.id, false, &Default::default(), &UncalledPrStateChecker)
+        .unwrap()
+        .produced_work_item_ids;
+    assert_eq!(human_created.len(), 1);
+    assert!(prerequisite_ids(&db, &human_created[0]).is_empty());
+    assert_eq!(task(&db, &human_created[0]).status, TaskStatus::Todo);
+}
+
+#[test]
+fn followup_building_on_originating_pr_changes_creates_blocks_edge() {
+    let db = WorkDb::open(temp_db_path("followup-builds-on-origin-pr")).unwrap();
+    let product = create_test_product(&db);
+    let pr_root = origin_task(&db, &product.id, "Add batch cursor transport");
+    set_state(
+        &db,
+        &pr_root.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/4840"),
+    );
+
+    let open_checker = FakePrStateChecker::always(PrOpenState::Open);
+    let review_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(pr_root.id.clone())
+                .description("Review batch cursor transport")
+                .created_via(format!("{}exec_rev_2", boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX))
+                .build(),
+            &open_checker,
+        )
+        .unwrap();
+    let review_exec = start_execution_for(&db, &review_rev.id, ExecutionKind::RevisionImplementation);
+
+    // Worker explicitly marks `depends_on_origin: true`; coordinator also upgrades an
+    // unspecified proposal to `depends_on_origin: true` after inspecting the PR diff.
+    let p_worker = submit_staged_followup_proposal(
+        &db,
+        &review_exec,
+        &review_rev.id,
+        "fu-builds-1",
+        "Add pagination metrics to new batch cursor transport",
+        Some(true),
+    );
+    let p_coord = submit_staged_followup_proposal(
+        &db,
+        &review_exec,
+        &review_rev.id,
+        "fu-builds-2",
+        "Extend batch cursor retry policy",
+        None,
+    );
+    let binding = claim_followup_event(&db, &review_rev.id, "tok-builds-on-pr");
+    let event = db.get_gatekeeper_event(&binding.event_id).unwrap().unwrap();
+    let batch_json: serde_json::Value = serde_json::from_str(&event.original_payload_json).unwrap();
+    assert_eq!(
+        batch_json["proposals"][0]["proposed_depends_on_origin"],
+        serde_json::json!(true)
+    );
+
+    let created_worker = db
+        .triage_followup_proposal(
+            &binding,
+            &p_worker.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
+                overrides: Default::default(),
+                reason: Some("Touches new transport module added in PR".to_owned()),
+            },
+        )
+        .unwrap()
+        .created_task_id
+        .unwrap();
+    assert_eq!(prerequisite_ids(&db, &created_worker), vec![pr_root.id.clone()]);
+    assert_eq!(task(&db, &created_worker).status, TaskStatus::Blocked);
+    assert_eq!(task(&db, &created_worker).blocked_reason.as_deref(), Some("dependency"));
+
+    let created_coord = db
+        .triage_followup_proposal(
+            &binding,
+            &p_coord.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
+                overrides: boss_protocol::FollowupMemberOverride::builder()
+                    .depends_on_origin(true)
+                    .build(),
+                reason: Some("Modifies retry struct introduced in originating PR".to_owned()),
+            },
+        )
+        .unwrap()
+        .created_task_id
+        .unwrap();
+    assert_eq!(prerequisite_ids(&db, &created_coord), vec![pr_root.id.clone()]);
+    assert_eq!(task(&db, &created_coord).status, TaskStatus::Blocked);
+}
+
+#[test]
+fn acceptance_that_would_cycle_with_existing_ci_fix_or_blocker_skips_edge_and_records_audit() {
+    // Case 1: CI-fix revision on the originating PR is already blocked waiting to create
+    // the prerequisite task (`CreatePrerequisiteTask`), and a proposal from the review item
+    // mistakenly requests `depends_on_origin = true`.
+    let db = WorkDb::open(temp_db_path("followup-cycle-ci-fix-prereq-question")).unwrap();
+    let product = create_test_product(&db);
+    let pr_root = origin_task(&db, &product.id, "PR blocked by main regression");
+    set_state(
+        &db,
+        &pr_root.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/4838"),
+    );
+
+    let open_checker = FakePrStateChecker::always(PrOpenState::Open);
+    let fix_title = "Fix wait_scale_tests board_steps regression on main";
+    let review_exec = start_execution_for(&db, &pr_root.id, ExecutionKind::PrReview);
+    let proposal =
+        submit_staged_followup_proposal(&db, &review_exec, &pr_root.id, "fu-would-cycle", fix_title, Some(true));
+
+    let ci_fix_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(pr_root.id.clone())
+                .description("Fix CI failure")
+                .created_via(format!("{}rem_cycle", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                .build(),
+            &open_checker,
+        )
+        .unwrap();
+    ask(
+        &db,
+        &ci_fix_rev,
+        &OperatorQuestion {
+            text: format!("Create prerequisite task '{fix_title}'? This task will wait for it."),
+            answer_type: OperatorAnswerType::CreatePrerequisiteTask {
+                name: fix_title.to_owned(),
+                brief: "Cap board-rendering SQLite steps on main.".to_owned(),
+                existing_id: None,
+                existing_pr: None,
+                file_count_bypass: None,
+                option_labels: None,
+            },
+            explanation: "Context:\nMain has a deterministic step-count regression blocking CI.\nYes:\nCreate and wait for the main fix.\nNo:\nRedispatch without creating it.\nRecommendation:\nYes.".to_owned(),
+        },
+    );
+
+    let binding = claim_followup_event(&db, &pr_root.id, "tok-cycle-guard");
+    let outcome = db
+        .triage_followup_proposal(
+            &binding,
+            &proposal.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
+                overrides: boss_protocol::FollowupMemberOverride::builder()
+                    .depends_on_origin(true)
+                    .build(),
+                reason: Some("Accepted fix chore".to_owned()),
+            },
+        )
+        .unwrap();
+    let created_fix_id = outcome.created_task_id.unwrap();
+
+    // Edge must be skipped so the main fix does NOT depend on the PR whose CI fix needs it.
+    assert!(
+        prerequisite_ids(&db, &created_fix_id).is_empty(),
+        "would-be cycle with CI-fix prerequisite blocker must skip the origin blocks edge"
+    );
+    assert_eq!(task(&db, &created_fix_id).status, TaskStatus::Todo);
+
+    // Durable audit entry recorded in `task_status_audit` (`list_task_field_audit`),
+    // `worker_proposals.decision_reason`, and `gatekeeper_actions.detail_json`.
+    let audit_rows: Vec<_> = db
+        .list_task_field_audit(&created_fix_id)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == crate::RECONCILIATION_PROPERTY)
+        .collect();
+    assert_eq!(
+        audit_rows.len(),
+        1,
+        "expected reconciliation audit entry: {audit_rows:?}"
+    );
+    assert_eq!(
+        audit_rows[0].basis,
+        crate::attentions::FOLLOWUP_ORIGIN_CYCLE_SKIPPED_BASIS
+    );
+    let audit_detail = audit_rows[0].detail.as_deref().unwrap_or_default();
+    assert!(
+        audit_detail.contains(&pr_root.id) && audit_detail.contains(&ci_fix_rev.id),
+        "audit detail must identify the originating item and CI-fix blocker: {audit_detail}"
+    );
+
+    let decided_proposals = db
+        .list_worker_proposals(None, Some(&pr_root.id), None, None, None)
+        .unwrap();
+    let decided_reason = decided_proposals[0].decision_reason.as_deref().unwrap_or_default();
+    assert!(
+        decided_reason.contains("Skipped blocks dependency edge"),
+        "proposal decision_reason must record skipped cycle edge: {decided_reason}"
+    );
+    let gk_action = &outcome.detail.actions[0];
+    let gk_detail: serde_json::Value = serde_json::from_str(&gk_action.detail_json).unwrap();
+    assert!(
+        gk_detail["origin_dependency_skipped"]
+            .as_str()
+            .is_some_and(|s| s.contains(&ci_fix_rev.id)),
+        "gatekeeper action detail must record skipped origin dependency: {gk_detail}"
+    );
+
+    // Approving the CI-fix revision's prerequisite question now links cleanly to `created_fix_id`
+    // without creating a cycle or a duplicate task.
+    db.answer_operator_question(&ci_fix_rev.id, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert!(prerequisite_ids(&db, &ci_fix_rev.id).contains(&created_fix_id));
+
+    // Case 2: Existing `blocks` dependency edge from the CI-fix revision to an existing blocker
+    // chore, and human batch-accept actions a follow-up referencing that blocker with
+    // `proposed_depends_on_origin = true`.
+    let db2 = WorkDb::open(temp_db_path("followup-cycle-existing-blocks-edge")).unwrap();
+    let product2 = create_test_product(&db2);
+    let pr_root2 = origin_task(&db2, &product2.id, "Second PR blocked on main fix");
+    set_state(
+        &db2,
+        &pr_root2.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/4839"),
+    );
+    let ci_fix2 = db2
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(pr_root2.id.clone())
+                .description("CI fix waiting on existing main fix")
+                .created_via(format!("{}rem_2", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                .build(),
+            &open_checker,
+        )
+        .unwrap();
+    let existing_blocker = origin_task(&db2, &product2.id, "Repair main SQLite step cap");
+    add_edge(&db2, &ci_fix2.id, &existing_blocker.id);
+
+    let (attn, _) = db2
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .association_task_id(&pr_root2.id)
+                .source_kind("task_transcript")
+                .source_task_id(&pr_root2.id)
+                .proposed_name("Follow-up for main SQLite step cap")
+                .proposed_description("Fix main regression")
+                .proposed_depends_on_origin(true)
+                .build(),
+        )
+        .unwrap();
+    db2.connect()
+        .unwrap()
+        .execute(
+            "UPDATE attentions SET linked_work_item_id = ?2 WHERE id = ?1",
+            rusqlite::params![attn.id, existing_blocker.id],
+        )
+        .unwrap();
+    let group2 = db2.answer_attention(&attn.id, None, false, false).unwrap();
+    let created2 = &db2
+        .action_attention_group(&group2.id, false, &Default::default(), &open_checker)
+        .unwrap()
+        .produced_work_item_ids[0];
+    assert!(
+        prerequisite_ids(&db2, created2).is_empty(),
+        "edge must be skipped when linked blocker already blocks the originating PR's CI-fix revision"
+    );
+    let audit_rows2: Vec<_> = db2
+        .list_task_field_audit(created2)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == crate::RECONCILIATION_PROPERTY)
+        .collect();
+    assert_eq!(audit_rows2.len(), 1);
+    assert_eq!(
+        audit_rows2[0].basis,
+        crate::attentions::FOLLOWUP_ORIGIN_CYCLE_SKIPPED_BASIS
+    );
+    assert!(
+        audit_rows2[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains(&existing_blocker.id)),
+        "audit entry must name the existing blocker: {:?}",
+        audit_rows2[0].detail
+    );
+}
+
+#[test]
+fn selective_followup_origin_gating_kill_switch_restores_legacy_unconditional_edge() {
+    let db = WorkDb::open(temp_db_path("followup-origin-gating-kill-switch")).unwrap();
+    let product = create_test_product(&db);
+    let origin = origin_task(&db, &product.id, "Unfinished origin");
+    set_state(
+        &db,
+        &origin.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/4850"),
+    );
+
+    let (attn, _) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .association_task_id(&origin.id)
+                .source_kind("task_transcript")
+                .source_task_id(&origin.id)
+                .proposed_name("Unspecified origin dependency followup")
+                .proposed_description("Legacy fallback check")
+                .build(),
+        )
+        .unwrap();
+    let group = db.answer_attention(&attn.id, None, false, false).unwrap();
+    let created = &db
+        .action_attention_group_with_options(
+            &group.id,
+            &Default::default(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+            crate::attentions::ActionAttentionGroupOptions {
+                skip_unanswered: false,
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+                selective_origin_gating: false,
+            },
+        )
+        .unwrap()
+        .produced_work_item_ids[0];
+    assert_eq!(prerequisite_ids(&db, created), vec![origin.id]);
 }

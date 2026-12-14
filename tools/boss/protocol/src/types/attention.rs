@@ -51,6 +51,9 @@ pub struct Attention {
     /// `"task"` | `"chore"` | `"project"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_work_kind: Option<String>,
+    /// Whether the follow-up builds on unmerged changes from the originating PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_depends_on_origin: Option<bool>,
     /// Why the agent suggested this followup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
@@ -197,6 +200,11 @@ pub struct FollowupMemberOverride {
     pub product_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Override whether the created follow-up waits on the originating item's
+    /// unfinished PR (`Some(true)` adds the `blocks` edge; `Some(false)` omits
+    /// it even if the proposal set `depends_on_origin = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on_origin: Option<bool>,
 }
 
 /// One row of the `attention_merges` provenance ledger. Records every fold
@@ -320,6 +328,11 @@ pub struct CreateAttentionInput {
     pub proposed_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_work_kind: Option<String>,
+    /// Whether the proposed follow-up builds on unmerged changes introduced by
+    /// the originating PR (`None` / `Some(false)` creates no origin `blocks`
+    /// edge on acceptance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_depends_on_origin: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
     /// `"structured"` or `"extracted"`. Defaults to `"structured"` when

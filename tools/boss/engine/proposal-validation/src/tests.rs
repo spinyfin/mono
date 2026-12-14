@@ -149,6 +149,7 @@ fn canonical_payloads_deserialize_as_their_payload_struct() {
     assert_eq!(parsed.proposed_name, "Add retry to the X client");
     assert_eq!(parsed.proposed_effort, None);
     assert_eq!(parsed.proposed_work_kind, None);
+    assert_eq!(parsed.depends_on_origin, None);
 
     let canonical = ok(
         ProposalKind::AutomationOutcome,
@@ -384,6 +385,21 @@ fn unknown_work_kind_lists_the_accepted_values() {
     payload["proposed_work_kind"] = json!("epic");
     let message = message_for(&errs(ProposalKind::FollowupTask, payload), "proposed_work_kind");
     assert!(message.contains("task, chore, project"), "{message}");
+}
+
+#[test]
+fn followup_task_depends_on_origin_accepts_boolean_and_rejects_non_boolean() {
+    for expected in [true, false] {
+        let mut payload = valid_payload_for(ProposalKind::FollowupTask);
+        payload["depends_on_origin"] = json!(expected);
+        let parsed: FollowupTaskProposalPayload =
+            serde_json::from_str(&ok(ProposalKind::FollowupTask, payload)).unwrap();
+        assert_eq!(parsed.depends_on_origin, Some(expected));
+    }
+    let mut bad = valid_payload_for(ProposalKind::FollowupTask);
+    bad["depends_on_origin"] = json!("yes");
+    let message = message_for(&errs(ProposalKind::FollowupTask, bad), "depends_on_origin");
+    assert!(message.contains("expected a boolean"), "{message}");
 }
 
 // ── automation_outcome's tag-dependent field set ────────────────────────────

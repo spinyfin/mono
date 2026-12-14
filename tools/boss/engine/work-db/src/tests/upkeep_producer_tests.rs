@@ -1122,7 +1122,7 @@ mod followup_triage_tests {
                     GatekeeperFollowupAction::Forward {
                         shape: crate::tests::small_followup_shape(),
                         question: Box::new(sample_question("Approve this follow-up?")),
-                        overrides: Default::default(),
+                        overrides: FollowupMemberOverride::builder().depends_on_origin(true).build(),
                     },
                 )
                 .unwrap()
@@ -1233,19 +1233,24 @@ mod followup_triage_tests {
         .enumerate()
         {
             let proposal = if index == 0 { proposal.clone() } else { second.clone() };
-            let (task, _) = crate::attentions::create_followup_task_for_member_in_tx(
+            let outcome = crate::attentions::create_followup_task_for_member_in_tx(
                 &conn,
                 crate::attentions::FollowupCreationContext {
                     origin: &origin,
                     unfinished_source: source.as_ref(),
                     actor: "bg_coordinator",
                     provenance: None,
+                    selective_origin_gating: true,
                 },
                 &proposal,
-                &FollowupMemberOverride::builder().product_id(&other.id).build(),
+                &FollowupMemberOverride::builder()
+                    .product_id(&other.id)
+                    .depends_on_origin(true)
+                    .build(),
                 mode,
             )
             .unwrap();
+            let task = outcome.task;
             assert_eq!(task.origin_task_short_id, None);
             assert!(!task.autostart);
             assert!(task.description.contains("Wait for source PR"));

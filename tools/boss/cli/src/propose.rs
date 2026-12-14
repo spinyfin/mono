@@ -549,6 +549,17 @@ pub(crate) struct FollowupTaskArgs {
     #[arg(long, required_unless_present = "list")]
     rationale: Option<String>,
 
+    /// Set true only when this follow-up builds on unmerged changes introduced
+    /// by the originating PR and must wait for it to merge. Omit or pass false
+    /// for fixes on `main` or work independent of the originating PR.
+    #[arg(
+        long = "depends-on-origin",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    depends_on_origin: Option<bool>,
+
     #[command(flatten)]
     common: IdempotencyArgs,
 }
@@ -1192,13 +1203,16 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             let proposed_description = resolve_text_or_file("description", args.description, args.description_file)?;
             (
                 ProposalKind::FollowupTask,
-                serde_json::to_value(FollowupTaskProposalPayload {
-                    proposed_name: name,
-                    proposed_description,
-                    rationale,
-                    proposed_effort: args.effort.map(EffortLevel::from),
-                    proposed_work_kind: args.work_kind.map(|k| k.as_str().to_owned()),
-                })
+                serde_json::to_value(
+                    FollowupTaskProposalPayload::builder()
+                        .proposed_name(name)
+                        .proposed_description(proposed_description)
+                        .rationale(rationale)
+                        .maybe_proposed_effort(args.effort.map(EffortLevel::from))
+                        .maybe_proposed_work_kind(args.work_kind.map(|k| k.as_str().to_owned()))
+                        .maybe_depends_on_origin(args.depends_on_origin)
+                        .build(),
+                )
                 .map_err(CliError::internal)?,
                 args.common.idempotency_key,
             )
@@ -1905,6 +1919,7 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::FollowupTask, "rationale") => Some("--rationale"),
         (ProposalKind::FollowupTask, "proposed_effort") => Some("--effort"),
         (ProposalKind::FollowupTask, "proposed_work_kind") => Some("--work-kind"),
+        (ProposalKind::FollowupTask, "depends_on_origin") => Some("--depends-on-origin"),
         (ProposalKind::AutomationOutcome, "outcome") => Some("--produced-task / --skip"),
         (ProposalKind::AutomationOutcome, "task_id") => Some("--produced-task"),
         (ProposalKind::AutomationOutcome, "reason") => Some("--reason"),

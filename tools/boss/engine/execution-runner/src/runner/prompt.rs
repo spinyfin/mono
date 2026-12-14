@@ -1353,7 +1353,8 @@ fn followups_emission_block(output_path: &str) -> String {
     out.push_str("- `--description` / `--description-file` (required, exactly one): one paragraph of scope. Prefer `--description-file` for anything with backticks, quotes, or multiple lines.\n");
     out.push_str("- `--rationale` (required): why it is worth doing.\n");
     out.push_str("- `--effort` (optional): one of `trivial` | `small` | `medium` | `large` | `max`.\n");
-    out.push_str("- `--work-kind` (optional): one of `task` | `chore` | `project` (defaults to `chore`).\n\n");
+    out.push_str("- `--work-kind` (optional): one of `task` | `chore` | `project` (defaults to `chore`).\n");
+    out.push_str("- `--depends-on-origin` (optional, defaults to `false`): pass `--depends-on-origin` only when the follow-up builds on unmerged changes introduced by this PR; omit it (or pass `--depends-on-origin=false`) for fixes on `main` or changes independent of this PR.\n\n");
     out.push_str("Example:\n\n```\n\"$BOSS_BIN\" propose followup-task --name \"Add retry/backoff to the X client\" --description \"The X client fails hard on transient 5xx; add bounded retry with jitter.\" --effort small --work-kind task --rationale \"Observed flakes during this task.\"\n```\n\n");
     out.push_str(
         "Do NOT call this at all if you have no followups — never calling it means \"no followups\", which is the normal case. Calling it does not block this PR — it upserts into the originating task's followup group for the human to review; task creation still requires the human's own batch-accept gesture.\n\n",
