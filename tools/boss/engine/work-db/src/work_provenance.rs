@@ -103,7 +103,18 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
                  ON gatekeeper_actions (target_id, action_kind);",
         )?;
     }
-    install_journal_triggers(conn)
+    for (table, column) in [
+        ("pr_review_batches", "final_verdict_proposal_id"),
+        ("pr_review_verdicts", "revision_task_id"),
+        ("followup_materializations", "task_id"),
+    ] {
+        if table_exists(conn, table)? {
+            conn.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS idx_{table}_provenance_{column} ON {table} ({column});"
+            ))?;
+        }
+    }
+    crate::board_projection_schema::refine_triggers(conn)
 }
 
 /// Board-change invalidation triggers for provenance tables. Named

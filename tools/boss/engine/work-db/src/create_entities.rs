@@ -622,6 +622,8 @@ impl WorkDb {
                 boss_checksum
             ],
         )?;
+        let mut chore = query_task(&tx, &chore.id)?.context("missing imported chore")?;
+        crate::work_provenance::attach_single(&tx, &mut chore, "import_chore_with_external_ref");
         tx.commit()?;
         Ok(chore)
     }

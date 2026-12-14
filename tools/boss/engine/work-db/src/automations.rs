@@ -1309,6 +1309,7 @@ impl WorkDb {
         insert_task_targets_in_tx(&tx, &task.id, target_files, target_symbols)?;
         tx.commit()?;
         task.source_automation_id = Some(automation_id.to_owned());
+        crate::work_provenance::attach_single(&conn, &mut task, "create_automation_task");
         Ok(task)
     }
 }

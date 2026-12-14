@@ -109,5 +109,7 @@ pub(crate) fn create_project_seed(
     for prerequisite in input.depends_on {
         crate::dep_helpers::insert_validated_dependency_edge(conn, &seed_id, &prerequisite, "blocks", &now_string())?;
     }
-    query_task(conn, &seed_id)?.context("Missing follow-up project design seed")
+    let mut task = query_task(conn, &seed_id)?.context("Missing follow-up project design seed")?;
+    crate::work_provenance::attach_single(conn, &mut task, "finalize_creation");
+    Ok(task)
 }

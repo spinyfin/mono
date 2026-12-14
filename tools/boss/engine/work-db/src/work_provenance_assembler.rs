@@ -94,6 +94,7 @@ struct FollowupMatRow {
 #[derive(Default, bon::Builder)]
 struct Prefetch {
     creation: HashMap<String, StoredCreationRow>,
+    legacy_actors: HashMap<String, String>,
     automations: HashMap<String, String>,
     ideas: HashMap<String, String>,
     gk_by_event: HashMap<String, GatekeeperEventRow>,
@@ -168,6 +169,32 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
         }
     }
 
+    // Only insertion audit rows prove creation attribution; migration baselines
+    // reflect mutable state observed later and cannot identify the creator.
+    let legacy_ids: Vec<&str> = all_ids
+        .iter()
+        .copied()
+        .filter(|id| !pf.creation.contains_key(*id))
+        .collect();
+    if !legacy_ids.is_empty() && table_exists(conn, "task_status_audit")? {
+        let mut stmt = conn.prepare_cached(
+            "SELECT work_item_id, actor FROM task_status_audit
+             WHERE id IN (
+                 SELECT (SELECT id FROM task_status_audit
+                         WHERE work_item_id = requested.value AND property = 'status'
+                           AND old_value IS NULL AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'
+                         ORDER BY id LIMIT 1)
+                 FROM json_each(?1) requested
+             )",
+        )?;
+        for row in stmt.query_map([id_array(&legacy_ids)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (id, actor) = row?;
+            pf.legacy_actors.entry(id).or_insert(actor);
+        }
+    }
+
     // 2. Collect secondary IDs needed for this batch.
     let mut automation_ids = HashSet::new();
     let mut idea_ids = HashSet::new();
@@ -218,18 +245,16 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
             {
                 gk_target_ids.insert(task.id.clone());
             }
-        } else if let Some(prop_id) = via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
-            if !prop_id.is_empty() {
-                review_proposal_ids.insert(prop_id.to_owned());
+        } else if via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) {
+            let (key, root, scope, post_merge) = review_stamp(via);
+            if let Some(root) = root {
+                ref_item_ids.insert(root.to_owned());
             }
-        } else if let Some(rest) = via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX) {
-            if let Some(rest) = rest.strip_prefix("scope:") {
-                if !rest.is_empty() {
-                    review_proposal_ids.insert(rest.to_owned());
+            if let Some(key) = key {
+                review_proposal_ids.insert(key.to_owned());
+                if !scope && !post_merge {
+                    review_exec_ids.insert(key.to_owned());
                 }
-            } else if !rest.is_empty() {
-                review_proposal_ids.insert(rest.to_owned());
-                review_exec_ids.insert(rest.to_owned());
             }
             review_rev_ids.insert(task.id.clone());
         } else if let Some(ci_id) = via.strip_prefix(CREATED_VIA_CI_FIX_PREFIX) {
@@ -719,21 +744,43 @@ fn work_item_source(id: &str, pf: &Prefetch) -> (WorkProvenanceSource, String) {
     }
 }
 
+fn review_stamp(via: &str) -> (Option<&str>, Option<&str>, bool, bool) {
+    use crate::review_scope_gate::{CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX, CREATED_VIA_PREFIX};
+    if let Some(rest) = via.strip_prefix(CREATED_VIA_PREFIX) {
+        let (root, proposal) = rest.rsplit_once(':').unwrap_or(("", rest));
+        return (Some(proposal), (!root.is_empty()).then_some(root), true, false);
+    }
+    if let Some(proposal) = via
+        .strip_prefix(CREATED_VIA_ACCEPTED_PREFIX)
+        .or_else(|| via.strip_prefix(CREATED_VIA_FOLLOWUP_PREFIX))
+    {
+        return (Some(proposal), None, true, false);
+    }
+    if let Some(proposal) = via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
+        return (Some(proposal), None, false, true);
+    }
+    (
+        via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX).filter(|s| !s.is_empty()),
+        None,
+        false,
+        false,
+    )
+}
+
 fn pr_source(url: Option<String>, number: Option<i64>) -> Option<(WorkProvenanceSource, String)> {
     let url = url.filter(|u| !u.trim().is_empty());
     let number = number.or_else(|| {
         url.as_deref()
-            .and_then(|u| u.rsplit('/').next())
-            .and_then(|n| n.parse::<i64>().ok())
+            .and_then(boss_github::pr_url::pr_number_from_url)
+            .and_then(|n| i64::try_from(n).ok())
     });
     if url.is_none() && number.is_none() {
         return None;
     }
-    let repo = url.as_deref().and_then(|u| {
-        u.strip_prefix("https://github.com/")
-            .and_then(|rest| rest.split("/pull/").next())
-            .map(str::to_owned)
-    });
+    let repo = url
+        .as_deref()
+        .and_then(boss_github::pr_url::repo_from_pr_url_lenient)
+        .map(str::to_owned);
     let label = match number {
         Some(n) => format!("PR #{n}"),
         None => "pull request".to_owned(),
@@ -743,12 +790,18 @@ fn pr_source(url: Option<String>, number: Option<i64>) -> Option<(WorkProvenance
 
 fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
     let created = pf.creation.get(&task.id);
-    let creator_actor = created.map(|r| r.creator_actor.clone());
+    let creator_actor = created
+        .map(|r| r.creator_actor.clone())
+        .or_else(|| pf.legacy_actors.get(&task.id).cloned());
     let via = task.created_via.as_str();
     let mut sources: Vec<WorkProvenanceSource> = Vec::new();
     let mut parts: Vec<WorkProvenancePart> = Vec::new();
     let mut reason = created.and_then(|r| r.reason.clone());
-    let mut availability = WorkProvenanceAvailability::Recorded;
+    let mut availability = if created.is_none() && pf.legacy_actors.contains_key(&task.id) {
+        WorkProvenanceAvailability::Recovered
+    } else {
+        WorkProvenanceAvailability::Recorded
+    };
 
     let push_text = |parts: &mut Vec<WorkProvenancePart>, text: &str| {
         if !text.is_empty() {
@@ -928,33 +981,53 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         );
     }
 
-    // 3. PR review (post-merge, scope, pre-merge, pr-comment).
-    if via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) || via.starts_with("pr-comment:") {
-        let is_post_merge = via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX);
-        let is_scope = via.starts_with("pr_review:scope:");
-        let raw_key = via
-            .strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX)
-            .or_else(|| via.strip_prefix("pr_review:scope:"))
-            .or_else(|| via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX))
-            .or_else(|| via.strip_prefix("pr-comment:"))
-            .filter(|s| !s.is_empty());
+    // A PR comment is human feedback, independent of automated review batches.
+    if let Some(stamp) = via.strip_prefix("pr-comment:") {
+        let summary = "Human-requested revision from PR comment".to_owned();
+        push_text(&mut parts, &summary);
+        if let Some((pr, comment_id)) = stamp.rsplit_once(':')
+            && let Some((repo, number)) = pr.rsplit_once('#')
+            && let Ok(number) = number.parse::<i64>()
+        {
+            let url = format!("https://github.com/{repo}/pull/{number}");
+            if let Some((src, _)) = pr_source(Some(url.clone()), Some(number)) {
+                sources.push(src);
+            }
+            sources.push(WorkProvenanceSource::PrComment {
+                url: format!("{url}#issuecomment-{comment_id}"),
+                comment_id: comment_id.to_owned(),
+            });
+        }
+        return build_provenance(
+            task,
+            WorkProvenanceCreatorKind::HumanPrComment,
+            "PR comment",
+            summary,
+            availability,
+            parts,
+            sources,
+            creator_actor,
+            reason,
+        );
+    }
+
+    // 3. PR review (post-merge, scope, pre-merge).
+    if via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) {
+        let (raw_key, scope_root, is_scope, is_post_merge) = review_stamp(via);
         let review = raw_key
             .and_then(|k| pf.review_by_proposal.get(k).or_else(|| pf.review_by_execution.get(k)))
             .or_else(|| pf.review_by_revision.get(&task.id));
         let phase = if is_post_merge {
             Some("post_merge".to_owned())
-        } else if is_scope {
-            Some("scope".to_owned())
         } else {
             review
                 .and_then(|r| r.phase.clone())
-                .or_else(|| Some("pre_merge".to_owned()))
+                .or_else(|| (!is_scope).then(|| "pre_merge".to_owned()))
         };
         let finding_count = review.and_then(|r| r.finding_count);
-        let origin_row = task
-            .parent_task_id
-            .as_deref()
+        let origin_row = scope_root
             .and_then(|id| pf.items_by_id.get(id))
+            .or_else(|| task.parent_task_id.as_deref().and_then(|id| pf.items_by_id.get(id)))
             .or_else(|| {
                 review
                     .and_then(|r| r.cycle_root_id.as_deref())
@@ -1388,8 +1461,16 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         );
         return build_provenance(
             task,
-            WorkProvenanceCreatorKind::FileLimitSplit,
-            "File-limit split",
+            if is_file_limit {
+                WorkProvenanceCreatorKind::FileLimitSplit
+            } else {
+                WorkProvenanceCreatorKind::Prerequisite
+            },
+            if is_file_limit {
+                "File-limit split"
+            } else {
+                "Prerequisite"
+            },
             format!("{prefix}{label}"),
             availability,
             parts,
@@ -1525,8 +1606,9 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
     }
 
     // 14. Interactive coordinator (distinguished from user CLI via immutable creation actor).
-    let is_coordinator_created = creator_actor.as_deref() == Some(LAST_STATUS_ACTOR_BOSS)
-        || created.is_some_and(|r| r.coordinator_generation_id.is_some());
+    let is_coordinator_created = via != CREATED_VIA_ENGINE_AUTO
+        && (creator_actor.as_deref() == Some(LAST_STATUS_ACTOR_BOSS)
+            || created.is_some_and(|r| r.coordinator_generation_id.is_some()));
     if is_coordinator_created {
         let transport = created.and_then(|r| r.coordinator_transport.clone());
         let label = match transport.as_deref() {
@@ -1538,7 +1620,14 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         } else {
             format!("Created by {label}")
         };
-        push_text(&mut parts, "Created by ");
+        push_text(
+            &mut parts,
+            if task.kind == TaskKind::Revision {
+                "Revision created by "
+            } else {
+                "Created by "
+            },
+        );
         push_source(
             &mut sources,
             &mut parts,
@@ -1602,7 +1691,9 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             reason,
         );
     }
-    if via == CREATED_VIA_CLI || via == CREATED_VIA_BOSSCTL {
+    if (via == CREATED_VIA_CLI || via == CREATED_VIA_BOSSCTL)
+        && creator_actor.as_deref() == Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+    {
         let surface = if via == CREATED_VIA_BOSSCTL { "bossctl" } else { "CLI" };
         let summary = if task.kind == TaskKind::Revision {
             revision_summary_with_parent(
@@ -1721,6 +1812,18 @@ fn build_provenance(
     creator_actor: Option<String>,
     reason: Option<String>,
 ) -> WorkProvenance {
+    let summary = if parts.is_empty() {
+        summary
+    } else {
+        parts
+            .iter()
+            .map(|part| match part {
+                WorkProvenancePart::Text { text } => text.as_str(),
+                WorkProvenancePart::Source { label, .. } => label.as_str(),
+                WorkProvenancePart::Timestamp { value } => value.as_str(),
+            })
+            .collect::<String>()
+    };
     // Omit `parts` when it would only duplicate `summary` as plain text (no
     // inline source links or timestamps), keeping board snapshots compact.
     let compact_parts = if parts.iter().any(|p| !matches!(p, WorkProvenancePart::Text { .. })) {
@@ -1736,7 +1839,29 @@ fn build_provenance(
         .availability(availability)
         .parts(compact_parts)
         .sources(sources)
+        .maybe_created_via((!task.created_via.trim().is_empty()).then(|| task.created_via.clone()))
         .maybe_creator_actor(creator_actor)
         .maybe_reason(reason)
         .build()
+}
+
+#[cfg(test)]
+#[test]
+fn pr_sources_use_shared_parser_for_suffixes_and_invalid_shapes() {
+    for suffix in ["/files", "?diff=split", "#discussion_r42"] {
+        let (source, label) = pr_source(Some(format!("https://github.com/acme/widget/pull/42{suffix}")), None).unwrap();
+        assert_eq!(label, "PR #42");
+        assert!(
+            matches!(source, WorkProvenanceSource::PullRequest { number: Some(42), repo: Some(repo), .. } if repo == "acme/widget")
+        );
+    }
+    let (source, _) = pr_source(Some("https://github.com/acme/widget/issues/42".into()), None).unwrap();
+    assert!(matches!(
+        source,
+        WorkProvenanceSource::PullRequest {
+            number: None,
+            repo: None,
+            ..
+        }
+    ));
 }

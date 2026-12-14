@@ -2401,7 +2401,9 @@ pub fn insert_design_task_for_project_in_tx(
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_design_task_for_project_in_tx",
     )?;
-    query_task(conn, &id)?.with_context(|| format!("missing design task after insert: {id}"))
+    let mut task = query_task(conn, &id)?.with_context(|| format!("missing design task after insert: {id}"))?;
+    crate::work_provenance::attach_single(conn, &mut task, "finalize_creation");
+    Ok(task)
 }
 
 /// Resolve the caller-supplied `created_via` to a stored string. A

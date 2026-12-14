@@ -2229,3 +2229,74 @@ pub(super) async fn handle_set_task_doc_pointer(ctx: Dispatch, req: FrontendRequ
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn coordinator_rpc_resolves_actor_session_and_creation_response() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let pid = std::process::id() as libc::pid_t;
+        state.set_boss_pid(pid);
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("RPC provenance")
+                    .build(),
+            )
+            .unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(
+            shutdown_tx,
+            crate::app::frontend_metrics::test_registry(),
+        ));
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("coordinator-session")
+            .request_id("create-provenance")
+            .peer_pid(pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_chore(
+            ctx,
+            FrontendRequest::CreateChore {
+                input: boss_protocol::CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Coordinator-created chore")
+                    .created_via(boss_protocol::CREATED_VIA_CLI)
+                    .autostart(false)
+                    .build(),
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let created = match response.payload {
+            FrontendEvent::WorkItemCreated {
+                item: WorkItem::Chore(task),
+            } => task,
+            other => panic!("expected creation response: {other:?}"),
+        };
+        let prov = created.provenance.as_ref().unwrap();
+        assert_eq!(
+            prov.creator_kind,
+            boss_protocol::WorkProvenanceCreatorKind::CoordinatorChat
+        );
+        assert_eq!(
+            prov.creator_actor.as_deref(),
+            Some(boss_protocol::LAST_STATUS_ACTOR_BOSS)
+        );
+        assert!(prov.sources.iter().any(|source| matches!(source,
+            boss_protocol::WorkProvenanceSource::CoordinatorChat { session_id: Some(session), message_id: None, transport: Some(transport), .. }
+            if session == "coordinator-session" && transport == "terminal")));
+        let read = match state.work_db.get_work_item(&created.id).unwrap() {
+            WorkItem::Chore(task) => task,
+            other => panic!("expected chore: {other:?}"),
+        };
+        assert_eq!(created.provenance, read.provenance);
+    }
+}

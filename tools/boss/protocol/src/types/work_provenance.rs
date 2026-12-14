@@ -17,6 +17,8 @@ pub enum WorkProvenanceCreatorKind {
     HumanCli,
     /// Human operator using the macOS application.
     HumanApp,
+    /// Human operator requesting a revision through a GitHub PR comment.
+    HumanPrComment,
     /// Interactive coordinator session (native chat or terminal coordinator).
     CoordinatorChat,
     /// Unattended background coordinator (bug filing, follow-up triage, or
@@ -24,7 +26,7 @@ pub enum WorkProvenanceCreatorKind {
     BackgroundCoordinator,
     /// Scheduled or event-driven automation triage.
     Automation,
-    /// Automated PR review (pre-merge, post-merge, scope decision, or PR comment).
+    /// Automated PR review (pre-merge, post-merge, or scope decision).
     PrReview,
     /// Automatic CI-failure remediation.
     CiFix,
@@ -34,6 +36,8 @@ pub enum WorkProvenanceCreatorKind {
     Followup,
     /// Prerequisite split created for a change exceeding the file-count limit.
     FileLimitSplit,
+    /// Owner-approved prerequisite split.
+    Prerequisite,
     /// Follow-up created from a worker's declared deferred scope.
     DeferredScope,
     /// Work item graduated from an idea.
@@ -108,6 +112,8 @@ pub enum WorkProvenanceSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
     },
+    /// Human feedback that requested a revision.
+    PrComment { url: String, comment_id: String },
     /// A background coordinator gatekeeper / digest event, together with the
     /// work item the coordinator was handling when it acted.
     DigestEvent {

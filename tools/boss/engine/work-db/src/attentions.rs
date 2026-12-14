@@ -1015,7 +1015,9 @@ fn insert_seeded_design_task_in_tx(
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_seeded_design_task_in_tx",
     )?;
-    query_task(conn, &id)?.with_context(|| format!("missing seeded design task after insert: {id}"))
+    let mut task = query_task(conn, &id)?.with_context(|| format!("missing seeded design task after insert: {id}"))?;
+    crate::work_provenance::attach_single(conn, &mut task, "finalize_creation");
+    Ok(task)
 }
 
 /// Produce the downstream artifact for a **question** group. Returns
@@ -1457,7 +1459,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
     // Preserve inherited project placement when no kind was specified.
     let as_chore = work_kind == Some("chore") || project_id.is_none();
 
-    let created = if work_kind == Some("project") {
+    let mut created = if work_kind == Some("project") {
         crate::followup_shape::create_project_seed(
             conn,
             CreateChoreInput::builder()
@@ -1562,6 +1564,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         "INSERT INTO followup_materializations (attention_id, task_id) VALUES (?1, ?2)",
         params![m.id, created.id],
     )?;
+    crate::work_provenance::attach_single(conn, &mut created, "create_followup_task_for_member_in_tx");
     Ok((created, decision_reason))
 }
 
@@ -2609,4 +2612,31 @@ mod tests {
         assert!(without_path.contains("about this design"));
         assert!(!without_path.contains('`'));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn seeded_design_creation_response_matches_later_provenance() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = crate::test_support::create_test_product_named(&db, "Seed provenance");
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Design parent")
+                .build(),
+        )
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let created = insert_seeded_design_task_in_tx(
+        &conn,
+        &product.id,
+        &project.id,
+        "Answered design",
+        "Answers",
+        LAST_STATUS_ACTOR_HUMAN,
+        None,
+    )
+    .unwrap();
+    crate::work_provenance_tests::assert_creation_matches_reads(&db, &created);
 }
