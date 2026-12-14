@@ -985,9 +985,8 @@ macro_rules! remaining_requests {
             /// Read-only cube workspace-pool snapshot. See [`FrontendEvent::WorkspacePoolSummaryResult`].
             WorkspacePoolSummary,
             WriteGatekeeperNotes {
-                event_id: String,
-                spawn_token: String,
-                body: String,
+                #[serde(flatten)]
+                input: crate::WriteGatekeeperNotesInput,
             },
         }
     };

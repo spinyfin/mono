@@ -720,7 +720,11 @@ async fn notes_require_session_secret_and_digest_never_returns_it() {
     }
     assert_eq!(request(&state, json!({"type": "write_gatekeeper_notes", "event_id": "gk_test", "spawn_token": "spawn-secret", "body": "Background observations"})).await["type"], "gatekeeper_notes_written");
     let digest = request(&state, json!({"type": "get_gatekeeper_digest", "limit": 200})).await;
-    assert_eq!(digest["digest"]["notes"], "Background observations");
+    assert_eq!(digest["digest"]["notes"], "");
+    let action = &digest["digest"]["events"][0]["actions"][0];
+    let detail: serde_json::Value = serde_json::from_str(action["detail_json"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["body"], "Background observations");
+    assert_eq!(detail["scope"], "event");
     assert!(!digest.to_string().contains("spawn-secret"));
 }
 
@@ -2147,7 +2151,7 @@ async fn notes_show_recorded_forwarding_after_an_answer_is_refused() {
     let body = "Keep the credential investigation.\ngk_test -> ANSWERED Resume\nprogression Rebase/Hold/Drop -> ANSWERED Rebase+fix";
     let reply = request(
         &state,
-        json!({"type": "write_gatekeeper_notes", "event_id": "gk_test", "spawn_token": "spawn-secret", "body": body}),
+        json!({"type": "write_gatekeeper_notes", "session": true, "event_id": "gk_test", "spawn_token": "spawn-secret", "body": body}),
     )
     .await;
     assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
@@ -2207,14 +2211,14 @@ async fn notes_show_recorded_forwarding_after_an_answer_is_refused() {
     }));
     let reply = request(
         &state,
-        json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": body}),
+        json!({"type": "write_gatekeeper_notes", "session": true, "event_id": "gk_next", "spawn_token": "spawn-secret", "body": body}),
     )
     .await;
     assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
     assert_eq!(state.work_db.gatekeeper_notes().unwrap(), notes);
     let reply = request(
         &state,
-        json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": notes}),
+        json!({"type": "write_gatekeeper_notes", "session": true, "event_id": "gk_next", "spawn_token": "spawn-secret", "body": notes}),
     )
     .await;
     assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
@@ -2228,7 +2232,7 @@ async fn notes_show_recorded_forwarding_after_an_answer_is_refused() {
         Some(body)
     );
     let shorthand = "progression Rebase/Hold/Drop -> ANSWERED Rebase+fix";
-    let reply = request(&state, json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": shorthand})).await;
+    let reply = request(&state, json!({"type": "write_gatekeeper_notes", "session": true, "event_id": "gk_next", "spawn_token": "spawn-secret", "body": shorthand})).await;
     assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
     let notes = state.work_db.gatekeeper_notes().unwrap();
     assert!(notes.starts_with(shorthand), "{notes}");
@@ -2249,7 +2253,7 @@ async fn matching_notes_claim_is_preserved_without_a_warning() {
     let body = "ANSWERED; preserve the build observations";
     let reply = request(
         &state,
-        json!({"type": "write_gatekeeper_notes", "event_id": "gk_test", "spawn_token": "spawn-secret", "body": body}),
+        json!({"type": "write_gatekeeper_notes", "session": true, "event_id": "gk_test", "spawn_token": "spawn-secret", "body": body}),
     )
     .await;
     assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");

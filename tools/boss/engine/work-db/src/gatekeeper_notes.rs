@@ -145,13 +145,17 @@ fn attributed_claim_line(line: &str) -> bool {
 pub(crate) fn render(conn: &Connection, product_id: Option<&str>, work_item_id: Option<&str>) -> Result<String> {
     let body: String = conn
         .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [BG_COORDINATOR_NOTES_KEY],
+            "SELECT value FROM metadata WHERE key = ?1 AND ?2 IS NULL AND ?3 IS NULL",
+            params![BG_COORDINATOR_NOTES_KEY, product_id, work_item_id],
             |row| row.get(0),
         )
         .optional()?
         .unwrap_or_default();
-    let sources = claim_sources(conn)?;
+    let sources = if product_id.is_none() && work_item_id.is_none() {
+        claim_sources(conn)?
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let ids: std::collections::BTreeSet<_> = body
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .filter(|word| word.starts_with("gk_"))
@@ -357,7 +361,7 @@ mod tests {
         assert!(
             render(&conn, Some("product"), Some("target"))
                 .unwrap()
-                .contains("engine recorded forwarded")
+                .contains("- gk_relevant (item): forwarded")
         );
     }
 
@@ -425,9 +429,12 @@ mod tests {
         )
         .unwrap();
         let scoped = render(&conn, Some("other_product"), None).unwrap();
-        assert_eq!(scoped, "gk_relevant -> FORWARDED");
+        assert!(scoped.is_empty());
         assert!(!scoped.contains("unverified"));
         assert!(!scoped.contains(OUTCOMES_HEADER));
+        let item_notes = render(&conn, None, Some("item")).unwrap();
+        assert!(!item_notes.contains("gk_relevant -> FORWARDED"));
+        assert!(item_notes.contains("- gk_relevant (item): forwarded"));
     }
 
     #[test]

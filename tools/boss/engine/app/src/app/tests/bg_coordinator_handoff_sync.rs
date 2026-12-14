@@ -651,7 +651,7 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
         assert_eq!(reply["payload"]["reason"], "scope", "{reply}");
     }
 
-    // Exact 8 KiB write succeeds, then replace with concise situational note.
+    // Exact 8 KiB event note succeeds; subsequent notes retain their own audit rows.
     let exact_cap = child_requests(
         state.clone(),
         &[json!({"type": "write_gatekeeper_notes", "event_id": "gk_sync", "spawn_token": "bg-gen-secret", "body": "x".repeat(MAX_GATEKEEPER_NOTES_BYTES)})],
@@ -670,6 +670,12 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
     assert_eq!(bg_actions[0]["payload"]["type"], "gatekeeper_notes_written");
     assert_eq!(bg_actions[1]["payload"]["type"], "work_item_created");
     let prereq_id = bg_actions[1]["payload"]["item"]["id"].as_str().unwrap().to_owned();
+
+    let session_write = child_requests(
+        state.clone(),
+        &[json!({"type": "write_gatekeeper_notes", "event_id": "gk_sync", "spawn_token": "bg-gen-secret", "body": "Cross-cutting session observation", "session": true})],
+    ).await;
+    assert_eq!(session_write[0]["payload"]["type"], "gatekeeper_notes_written");
 
     let link_and_resolve = child_requests(
         state.clone(),
@@ -711,16 +717,33 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
             "notes credential must never leak in reads: {reply}"
         );
         let notes = reply["payload"]["digest"]["notes"].as_str().unwrap();
-        if index == 3 {
-            assert_eq!(notes, "- Two workers hit missing Bazel rule in shared_lib");
-            continue;
-        }
-        let (scratchpad, outcomes) = notes.split_once("\n\n## Engine-recorded event outcomes\n").unwrap();
-        assert_eq!(scratchpad, "- Two workers hit missing Bazel rule in shared_lib");
-        assert!(
-            outcomes.ends_with(&format!("- gk_sync ({}): answered\n", asking.id)),
-            "{notes}"
+        let scratchpad = notes.split("\n\n## Engine-recorded event outcomes\n").next().unwrap();
+        assert_eq!(
+            scratchpad,
+            if index == 0 {
+                "Cross-cutting session observation"
+            } else {
+                ""
+            }
         );
+        if index < 3 {
+            assert!(
+                notes.ends_with(&format!("- gk_sync ({}): answered\n", asking.id)),
+                "{notes}"
+            );
+        } else {
+            assert!(notes.is_empty());
+        }
+    }
+    let item_note = "Two workers hit missing Bazel rule in shared_lib";
+    assert!(interactive_reads[0].to_string().contains(item_note));
+    assert!(interactive_reads[1].to_string().contains(item_note));
+    for reply in &interactive_reads[1..] {
+        assert!(!reply.to_string().contains("Cross-cutting session observation"));
+    }
+    // Even a related item that shares this event must not inherit its note.
+    for reply in &interactive_reads[2..] {
+        assert!(!reply.to_string().contains(item_note));
     }
     // Global, asking item, and created prerequisite all see gk_sync; unrelated item does not.
     assert_eq!(

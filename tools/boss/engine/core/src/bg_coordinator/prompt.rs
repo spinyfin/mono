@@ -109,11 +109,18 @@ pub fn compose_bg_start_brief(inputs: BgStartBriefInputs<'_>) -> String {
 
     out.push_str(&format!(
         "\n## Background coordinator notes (`bg_coordinator.notes`, {MAX_GATEKEEPER_NOTES_BYTES}-byte cap)\n\n\
-         Maintain cross-event situational observations in your own rolling scratchpad (surfaced to the \
-         interactive coordinator as background-authored; never alters `coordinator.handoff`).\n\
-         `boss gatekeeper notes write` replaces the entire `bg_coordinator.notes` document. Before \
-         rewriting, read and merge with any existing observations below (or run `boss gatekeeper notes show` \
-         to re-read the latest stored notes) so prior generations' observations are not silently dropped.\n\
+         Ordinary notes are stored on the active event and its work item, and appear only in that item's \
+         activity. Put the complete useful content in the note itself, never a reference to a scratch file: \
+         other people and sessions cannot read your scratch directory. Read prior event notes with \
+         `boss gatekeeper show <gk_id>`.\n\
+         Use `--session` only for genuinely cross-cutting state. It replaces the shared session document, \
+         shown on global surfaces rather than item activity. Before replacing it, read and merge existing \
+         observations below (or run `boss gatekeeper notes show`).\n\
+         Before recommending any follow-up, check the item's dependencies and current engine state: an \
+         existing dependency wait, queued continuation, or other engine mechanism may already cover it. \
+         Do not leave restart instructions for work the engine will resume automatically. If a follow-up \
+         genuinely needs the user, raise a decision card with `boss gatekeeper resolve --outcome raise-card` \
+         (or forward the existing card); a note is not an actionable request.\n\
          Engine-recorded event outcomes and engine annotations are read-only sections added on read. \
          They are removed automatically on notes writes and regenerated from the ledger. The rendered \
          additions have a separate 8 KiB cap. Include the event id in any outcome claim; only the \
