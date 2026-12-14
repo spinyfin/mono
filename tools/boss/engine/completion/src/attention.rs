@@ -76,6 +76,24 @@ impl WorkerCompletionHandler {
         Ok(())
     }
 
+    pub(super) async fn stop_for_missing_project_plan(&self, execution_id: &str, err: &anyhow::Error) -> StopOutcome {
+        let execution = match self.work_db.get_execution(execution_id) {
+            Ok(execution) => execution,
+            Err(_) => return StopOutcome::DbError,
+        };
+        let instructions = err.to_string();
+        on_heap(|| {
+            self.nudge_or_park(
+                &execution,
+                &instructions,
+                "missing_project_plan",
+                execution.pr_url.as_deref(),
+                StopOutcome::AwaitingInput,
+            )
+        })
+        .await
+    }
+
     /// Surface a missing review-outcome set as incomplete instead of a DB retry.
     pub(super) async fn stop_for_missing_review_outcomes(
         &self,

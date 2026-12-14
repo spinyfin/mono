@@ -50,6 +50,8 @@ use tool_use::worker_wait_protocol_directive;
 #[derive(bon::Builder)]
 pub(super) struct ExecutionPromptParams<'a> {
     pub review_signal_checks: fn(&str) -> &'static [&'static str],
+    #[builder(default)]
+    revision_parent_is_design: bool,
     execution: &'a WorkExecution,
     work_item: &'a WorkItem,
     workspace_path: &'a Path,
@@ -225,6 +227,7 @@ fn compose_execution_prompt_body(
 ) -> String {
     let ExecutionPromptParams {
         review_signal_checks,
+        revision_parent_is_design,
         execution,
         work_item,
         parent_project,
@@ -416,6 +419,7 @@ fn compose_execution_prompt_body(
                 (conflict_attempt, ci_attempt),
                 merge_order_preservation,
                 RevisionDirectiveOpts::builder()
+                    .revision_parent_is_design(revision_parent_is_design)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .maybe_bazel_workspace(bazel_workspace)
@@ -1412,6 +1416,8 @@ fn compose_investigation_directive() -> String {
 /// directive rather than duplicated across three nearly-identical prompts.
 #[derive(bon::Builder)]
 struct RevisionDirectiveOpts {
+    #[builder(default)]
+    revision_parent_is_design: bool,
     recovered_work: bool,
     run_done_proposals_seam_enabled: bool,
     bazel_workspace: Option<bool>,
@@ -1433,6 +1439,7 @@ fn compose_revision_directive(
 ) -> String {
     let (conflict_attempt, ci_attempt) = attempts;
     let RevisionDirectiveOpts {
+        revision_parent_is_design,
         recovered_work,
         run_done_proposals_seam_enabled,
         bazel_workspace,
@@ -1456,6 +1463,9 @@ fn compose_revision_directive(
     let is_conflict_resolution = conflict_attempt.is_some();
     let mut out = String::new();
     out.push_str("Expected outcome for this run:\n");
+    if revision_parent_is_design {
+        out.push_str(&design::project_plan_submission_block());
+    }
     out.push_str("- This is a **REVISION** task. Your deliverable is an update to an EXISTING pull request — typically a new commit on the PR branch, or a rebase if that is all that is needed. A revision never opens a new PR. The engine preserves unpublished workspace edits at teardown.\n");
     out.push_str(&format!("- The parent PR is #{pr_number} at {parent_pr_url}.\n"));
     out.push_str("- Implement the requested changes in the Task description at the end of this prompt.\n");

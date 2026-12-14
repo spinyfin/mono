@@ -1639,6 +1639,11 @@ fn apply_run_done(
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
+    if flags.design_plan_completion_gate
+        && let Some(reason) = super::project_plans::refuse_completion_without_plan(tx, execution_id, payload.outcome)?
+    {
+        return Ok(ApplyDecision::Rejected(reason));
+    }
     let allowance_kind = matches!(
         execution.kind,
         boss_protocol::ExecutionKind::TaskImplementation

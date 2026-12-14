@@ -117,6 +117,66 @@ pub(super) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A successful design cannot finish until its implementation plan is accepted.
+#[derive(Debug)]
+pub struct ProjectPlanMissing(pub String);
+
+impl std::fmt::Display for ProjectPlanMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProjectPlanMissing {}
+
+pub(super) fn require_complete(conn: &Connection, execution_id: &str) -> Result<()> {
+    if let Some(reason) = refuse_completion_without_plan(conn, execution_id, boss_protocol::RunDoneOutcome::Delivered)?
+    {
+        return Err(ProjectPlanMissing(reason).into());
+    }
+    Ok(())
+}
+
+/// Refuse successful design completion until a validated plan is stored.
+/// Revisions share their parent design's plan; postmortems and other work
+/// have no implementation-plan requirement. Failed/waiting runs remain free
+/// to report their actual outcome without manufacturing a plan.
+pub(super) fn refuse_completion_without_plan(
+    conn: &Connection,
+    execution_id: &str,
+    outcome: boss_protocol::RunDoneOutcome,
+) -> Result<Option<String>> {
+    if !matches!(
+        outcome,
+        boss_protocol::RunDoneOutcome::Delivered | boss_protocol::RunDoneOutcome::NoChangesNeeded
+    ) {
+        return Ok(None);
+    }
+    let missing: bool = conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM work_executions we
+             JOIN tasks owner ON owner.id = we.work_item_id
+             JOIN tasks design ON design.id = CASE
+                 WHEN owner.kind = 'revision' THEN owner.parent_task_id ELSE owner.id END
+             WHERE we.id = ?1 AND design.kind = 'design'
+             AND we.kind IN ('project_design', 'revision_implementation')
+             AND NOT EXISTS (SELECT 1 FROM project_plan_proposals plan
+                             WHERE plan.design_task_id = design.id)
+         )",
+        [execution_id],
+        |row| row.get(0),
+    )?;
+    Ok(missing.then(|| {
+        format!(
+            "Design completion requires a stored project plan. Run `{boss} propose project-plan --file <plan.json>`, \
+         fix any validation errors, then render the same JSON with \
+         `{boss} propose project-plan --file <plan.json> --render-markdown <breakdown.md>` and use that \
+         output as the design document's final implementation breakdown. Publish the document and retry completion.",
+            boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION
+        )
+    }))
+}
+
 /// Resolve a design execution or a revision of a design task.
 pub(super) fn validation_context_for_execution(
     conn: &Connection,
@@ -1001,6 +1061,22 @@ pub(crate) fn project_plan_requires_editorial_approval_in_tx(
 type PendingPlanReviewRow = (String, String, String, String, i64, String, i64, Option<String>);
 
 impl WorkDb {
+    /// Snapshot the runtime completion gate for this database handle's operation.
+    /// Clones share storage, but retain their own gate setting.
+    pub fn with_design_plan_completion_gate(mut self, enabled: bool) -> Self {
+        self.design_plan_completion_gate = enabled;
+        self
+    }
+
+    /// Read-only admission check; terminal writes repeat it transactionally.
+    pub fn require_project_plan_for_completion(&self, execution_id: &str) -> Result<()> {
+        if self.design_plan_completion_gate {
+            let conn = self.connect()?;
+            require_complete(&conn, execution_id)?;
+        }
+        Ok(())
+    }
+
     /// Whether `stored` must be approved by editorial review before it may
     /// complete or materialise under the current `background_coordinator` flag.
     pub fn project_plan_requires_editorial_approval(

@@ -103,6 +103,7 @@ pub(super) fn compose_design_directive(parent_project: Option<&Project>, design_
     out.push_str("  - **Chosen approach** — the design itself, with enough detail that a follow-up implementation task can be filed against it.\n");
     out.push_str("  - **Risks / open questions** — anything the author wants a human reviewer to land on before implementation starts.\n");
     out.push_str("  - **Proposed implementation task breakdown** — this section is **required** and must be the final section of the doc. It is the machine-findable handoff to scheduling (see below).\n");
+    out.push_str(&project_plan_submission_block());
     out.push_str(&design_discipline_block());
     out.push_str("- the **Proposed implementation task breakdown** section must:\n");
     out.push_str("  - use exactly that heading (`## Proposed implementation task breakdown`) so a downstream parser can locate it reliably.\n");
@@ -239,4 +240,35 @@ fn canonical_design_doc_path_line(parent_project: Option<&Project>) -> Option<St
     Some(format!(
         "- the project's `design_doc_path` pointer is not yet set. Place the doc at `docs/designs/{slug}.md`; if the repository already has an established design-doc layout, use that layout instead. After you create the file, set the pointer with `{boss} project set-design-doc --project <id> --path <path>` so the next run resolves it directly.\n",
     ))
+}
+
+/// The JSON submitted to storage is also the source of the doc's breakdown.
+pub(super) fn project_plan_submission_block() -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    format!(
+        r#"
+- **Store and render the implementation plan before completing a design.** This also applies when revising a design PR; it does not apply to design postmortems or implementation PRs. Successful design completion requires a validated plan stored for the design task.
+  1. Write a temporary JSON plan (do not commit it) with `entries`, `edges`, `merge_order_hints`, `confidence`, and `notes`. Each entry requires `title`, `kind` (`project_task` or `investigation`), `deliverables` (strings), `likely_changed_files` (strings), `estimated_changed_files`, `estimated_changed_lines`, `effort`, `reasoning`, and `description`. Optional fields are `handle`, `ordinal`, `deferred` (default false), and `generated_deletions` (`lines` and `paths`). Use `notes` to explain the breakdown size. Edges contain `dependent` and `prerequisite` entry titles or handles (or existing project task ids); merge-order hints contain `task_a`, `task_b`, and `reason`. Confidence is `high`, `medium`, or `low`.
+  2. Submit with `{boss} propose project-plan --file <plan.json>`. Wait for acceptance and fix every validation error before proceeding. Submission stores a plan; it does not create implementation tasks. Re-submitting replaces the design task's previous plan, including from a revision.
+  3. Render the **same JSON** with `{boss} propose project-plan --file <plan.json> --render-markdown <breakdown.md>`. Rendering alone does not submit or validate the plan. Use the generated Markdown verbatim as the document's final `## Proposed implementation task breakdown` section; do not maintain a second handwritten breakdown.
+  4. If the plan changes during review, edit the JSON, submit it again, and regenerate the section before publishing the updated design. Then declare completion normally. A missing stored plan rejects both `delivered` and `no-changes-needed`; blocked and prerequisite-wait outcomes remain available.
+"#
+    )
+}
+
+#[cfg(test)]
+mod plan_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn design_requires_submission_and_rendering_but_postmortem_does_not() {
+        let directive = compose_design_directive(None, None);
+        let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+        assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
+        assert!(directive.contains("--render-markdown <breakdown.md>"));
+        assert!(directive.contains("same JSON"));
+        assert!(
+            !compose_design_postmortem_directive(None, "/tmp/followups.json", None).contains("propose project-plan")
+        );
+    }
 }

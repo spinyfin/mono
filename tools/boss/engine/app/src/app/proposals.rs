@@ -836,6 +836,7 @@ pub(super) async fn submit_for_caller(
                 auto_apply_effort_escalation: auto_apply_effort_escalation_enabled,
                 file_count_small_overage_allowance: file_count_small_overage_allowance_enabled,
                 major_deferred_scope_owner_gate: major_deferred_scope_owner_gate_enabled,
+                design_plan_completion_gate: server_state.feature_flags.is_enabled("design_plan_completion_gate"),
             },
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),

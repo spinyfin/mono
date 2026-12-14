@@ -675,20 +675,20 @@ impl WorkerCompletionHandler {
             self.work_db
                 .record_worker_superseded_pr_completion(&execution.id, &pr_url, superseding, None)
         } else {
-            self.work_db.record_worker_pr_completion(
-                &execution.id,
-                &pr_url,
-                delivered_head.as_deref(),
-                None,
-                target,
-                None,
-            )
+            self.work_db
+                .as_ref()
+                .clone()
+                .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
+                .record_worker_pr_completion(&execution.id, &pr_url, delivered_head.as_deref(), None, target, None)
         };
         let completion = match completion_result {
             Ok(Some(completion)) => completion,
             Ok(None) => {
                 self.spawn_ci_repair_bandaid_fill(execution, &pr_url);
                 return StopOutcome::AlreadyTerminal;
+            }
+            Err(err) if err.is::<crate::work::ProjectPlanMissing>() => {
+                return self.stop_for_missing_project_plan(&execution.id, &err).await;
             }
             Err(err) if err.is::<crate::work::ReviewRemediationIncomplete>() => {
                 return self.stop_for_missing_review_outcomes(&execution.id, &err).await;

@@ -1836,8 +1836,20 @@ pub async fn compose_worker_spawn(
                 );
                 Vec::new()
             });
+        let revision_parent_is_design = match work_item {
+            WorkItem::Task(task) | WorkItem::Chore(task) if task.kind == TaskKind::Revision => {
+                match task.parent_task_id.as_deref() {
+                    Some(id) => {
+                        matches!(work_db.get_work_item(id)?, WorkItem::Task(parent) | WorkItem::Chore(parent) if parent.kind == TaskKind::Design)
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        };
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
+                .revision_parent_is_design(revision_parent_is_design)
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)
                 .work_item(prompt_work_item)
