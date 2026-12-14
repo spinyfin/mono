@@ -67,7 +67,7 @@ pub struct OrphanedRevisionChain {
 /// Execution kinds that never push to a PR branch, as the body of an SQL
 /// `IN` list. Mirrors [`ExecutionKind::never_writes_pr_branch`]; a test
 /// holds the two together.
-const READ_ONLY_EXECUTION_KINDS_SQL: &str = "'pr_review', 'pr_review_guide', 'progression'";
+pub(crate) const READ_ONLY_EXECUTION_KINDS_SQL: &str = "'pr_review', 'pr_review_guide', 'progression'";
 
 /// SQL predicate matching an unfinished execution of `work_item_expr` whose
 /// kind can still push to the PR branch.
@@ -76,7 +76,7 @@ const READ_ONLY_EXECUTION_KINDS_SQL: &str = "'pr_review', 'pr_review_guide', 'pr
 /// terminal transitions ([`WorkDb::observe_chore_pr_merged`] and
 /// [`WorkDb::mark_chore_pr_closed_unmerged`]) so list-time filtering and
 /// write-lock re-checks stay identical.
-fn unfinished_writer_exists_sql(work_item_expr: &str) -> String {
+pub(crate) fn unfinished_writer_exists_sql(work_item_expr: &str) -> String {
     let unfinished = super::recurring_read_indexes::unfinished_execution_statuses_sql();
     format!(
         "EXISTS (
@@ -375,6 +375,25 @@ mod tests {
                 kind.never_writes_pr_branch(),
                 listed.contains(&kind.as_str()),
                 "{kind} disagrees with the SQL list"
+            );
+        }
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        let expected_clause = format!("NEW.kind NOT IN ({READ_ONLY_EXECUTION_KINDS_SQL})");
+        for trigger in [
+            "auto_merge_decision_guard_writer",
+            "auto_merge_decision_guard_writer_state",
+        ] {
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    [trigger],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                sql.contains(&expected_clause),
+                "{trigger} SQL drifted from READ_ONLY_EXECUTION_KINDS_SQL: {sql}"
             );
         }
     }
