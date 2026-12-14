@@ -67,6 +67,14 @@ fn review_guide_kind_renders_read_only_claude_md_without_pr_mandate() {
         !rendered.contains("`grep`"),
         "review-guide CLAUDE.md must not advertise grep, which the command guard denies; got:\n{rendered}",
     );
+    assert!(
+        rendered.contains("Follow the repo's instruction files at the reviewed head"),
+        "review-guide CLAUDE.md must tell the guide to follow repo rules; got:\n{rendered}",
+    );
+    assert!(
+        rendered.contains("Screenshot evidence lives in Boss attachments"),
+        "review-guide CLAUDE.md must name attach-only screenshot evidence; got:\n{rendered}",
+    );
     for command in ["`cat`", "`nl`", "`head`", "`tail`", "`wc -l`", "`sed -n`"] {
         assert!(
             rendered.contains(command),

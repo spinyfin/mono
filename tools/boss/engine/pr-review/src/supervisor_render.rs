@@ -150,6 +150,8 @@ pub fn render_supervisor_initial_prompt(
         crate::blocks::render_verdict_submission_block(&destination.batch_id, &destination.body_path);
     let brief_block = crate::brief::render_brief_packet_block(brief);
     let brief_conformance = crate::brief::render_brief_conformance_rubric();
+    let repo_rule_precedence = crate::blocks::REPO_RULE_PRECEDENCE_GUIDANCE;
+    let supervisor_repo_rule_drop = crate::blocks::SUPERVISOR_REPO_RULE_DROP_GUIDANCE;
 
     format!(
         "# PR review consolidation\n\
@@ -173,9 +175,13 @@ pub fn render_supervisor_initial_prompt(
          **PR:** {pr_url}\n\
          \n\
          {brief_conformance}\
+         {repo_rule_precedence}\
+         {supervisor_repo_rule_drop}\
          Do not drop a leaf's brief-conformance / missing-deliverable / \
          unresolved-input finding during consolidation — those are blocking, \
-         the same class as a correctness bug.\n\
+         the same class as a correctness bug — except when that finding would \
+         require the worker to violate a repo rule; then drop it (see **Repo \
+         rules take precedence**).\n\
          \n\
          {missing_block}\
          ## Leaf reviewer reports\n\
@@ -302,6 +308,8 @@ pub fn render_supervisor_initial_prompt(
         repo_slug = repo_slug,
         brief_block = brief_block,
         brief_conformance = brief_conformance,
+        repo_rule_precedence = repo_rule_precedence,
+        supervisor_repo_rule_drop = supervisor_repo_rule_drop,
         pr_url = destination.pr_url,
         missing_block = missing_block,
         leaf_reports_block = leaf_reports_block,
@@ -458,6 +466,65 @@ mod tests {
         assert!(agy_prompt.contains("agy did not report"));
         assert!(agy_prompt.contains("### claude reviewer"));
         assert!(agy_prompt.contains("### codex reviewer"));
+    }
+
+    /// Same fixture as the reviewer prompt: a brief that asks for screenshots
+    /// "on the PR" must not let the supervisor keep a leaf finding that
+    /// demands GitHub images. The prompt has to carry both the shared
+    /// repo-rule/screenshot text and the supervisor drop rule.
+    #[test]
+    fn supervisor_prompt_carries_repo_rule_precedence_and_screenshot_rule() {
+        let fixture_brief = "Add a screenshot of each new view in the Token Usage window to the PR.";
+        let destination = ReviewerReportDestination::builder()
+            .batch_id("rvb_1")
+            .pr_url("https://github.com/org/repo/pull/4771")
+            .target_sha("head_7")
+            .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+            .body_path("/tmp/boss-worker-output/exec_sup.verdict.json")
+            .build();
+        let reports = vec![
+            sample_report(SupervisorSourceRole::Claude),
+            sample_report(SupervisorSourceRole::Codex),
+        ];
+        let prompt = render_supervisor_initial_prompt(
+            "Show provider quota history",
+            fixture_brief,
+            &destination,
+            &reports,
+            "org/repo",
+        );
+        assert!(
+            prompt.contains(fixture_brief),
+            "fixture brief must be embedded:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("the repo rule wins"),
+            "supervisor prompt must state repo-rule precedence:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Screenshot evidence lives in Boss attachments"),
+            "supervisor prompt must state the attach-only screenshot rule:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Do not demand images or image URLs in the PR body"),
+            "supervisor prompt must forbid demanding GitHub images:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("say so as a coverage limitation"),
+            "supervisor prompt must treat unseen attachments as a limitation:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Drop any leaf finding that contradicts a repo rule"),
+            "supervisor must be told to drop findings that contradict a repo rule:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("cited repo rule is not re-raised"),
+            "supervisor must not re-raise a worker's cited-rule rejection:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("except when that finding would"),
+            "brief-conformance findings that violate a repo rule must be droppable:\n{prompt}"
+        );
     }
 
     #[test]

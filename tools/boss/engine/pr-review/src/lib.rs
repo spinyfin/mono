@@ -50,7 +50,10 @@ mod supervisor_render;
 mod supervisor_types;
 mod types;
 
-pub use blocks::{render_boss_construct_sweep_block, render_supersession_flag_block};
+pub use blocks::{
+    REPO_RULE_PRECEDENCE_GUIDANCE, SUPERVISOR_REPO_RULE_DROP_GUIDANCE, render_boss_construct_sweep_block,
+    render_supersession_flag_block,
+};
 pub use brief::{
     BreakdownSection, DesignDocSection, DroppedScopeFinding, RejectedFindingContext, ReviewBriefPacket,
     UnresolvedReviewInput, locate_design_section, locate_design_section_with_breakdown,

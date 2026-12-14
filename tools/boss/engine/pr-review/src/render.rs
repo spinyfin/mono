@@ -496,6 +496,14 @@ pub(crate) fn render_review_worker_claude_md(
          \n\
          {intro}\n\
          \n\
+         ## Repo instruction files\n\
+         \n\
+         Follow the repo's instruction files at the reviewed head (`AGENTS.md`, \
+         `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and equivalents). A finding \
+         must never require the worker to violate those rules. Screenshot evidence \
+         lives in Boss attachments; see **Repo rules take precedence** in your \
+         task prompt.\n\
+         \n\
          ## Read-only mandate (HARD CONSTRAINT)\n\
          \n\
          **You MUST NOT change the PR or its branch in any way.**\n\
@@ -675,6 +683,7 @@ pub fn render_reviewer_initial_prompt(
     let rubric = render_rubric_section(&scope);
     let brief_block = crate::brief::render_brief_packet_block(brief);
     let brief_conformance = crate::brief::render_brief_conformance_rubric();
+    let repo_rule_precedence = crate::blocks::REPO_RULE_PRECEDENCE_GUIDANCE;
 
     // Extended PR metadata block — only present when we have pre-fetched context.
     let pr_metadata_block = match ctx {
@@ -825,6 +834,7 @@ pub fn render_reviewer_initial_prompt(
          {supersession_flag_block}\
          {boss_construct_sweep_block}\
          {brief_conformance}\
+         {repo_rule_precedence}\
          ## Review steps\n\
          \n\
          1. Your workspace is already checked out to the PR head — read \
@@ -921,6 +931,7 @@ pub fn render_reviewer_initial_prompt(
            inside Boss.\n",
         brief_block = brief_block,
         brief_conformance = brief_conformance,
+        repo_rule_precedence = repo_rule_precedence,
         scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
         pr_url = pr_url,
         output_path = output_path,
@@ -1384,6 +1395,14 @@ mod tests {
             "reviewer CLAUDE.md must authorise the solo-reviewer \"$BOSS_BIN\" propose review-verdict call"
         );
         assert!(
+            rendered.contains("Follow the repo's instruction files at the reviewed head"),
+            "reviewer CLAUDE.md must tell the reviewer to follow repo rules"
+        );
+        assert!(
+            rendered.contains("Screenshot evidence lives in Boss attachments"),
+            "reviewer CLAUDE.md must point at attach-only screenshot evidence"
+        );
+        assert!(
             !rendered.contains("**The one permitted write** is your `ReviewResult`"),
             "reviewer CLAUDE.md must not categorically name ReviewResult as the only permitted write, \
              which reads as forbidding the \"$BOSS_BIN\" propose delivery a batch member's task prompt requires"
@@ -1427,6 +1446,69 @@ mod tests {
         assert!(
             prompt.contains("Do **not** trust the PR body"),
             "conformance check must forbid trusting the PR body:\n{prompt}"
+        );
+    }
+
+    /// Incident 2026-12-12: a brief that said "add a screenshot of each new
+    /// view to the PR" was read as requiring images in the GitHub PR body,
+    /// contradicting the attach-only repo rule. The fixture brief uses that
+    /// wording; the prompt must still carry repo-rule precedence and the
+    /// screenshot evidence rule so the reviewer interprets the brief in
+    /// that light rather than raising a missing-screenshot finding.
+    #[test]
+    fn reviewer_prompt_carries_repo_rule_precedence_and_screenshot_rule() {
+        let fixture_brief = "Add a screenshot of each new view in the Token Usage window to the PR.";
+        let prompt = render_reviewer_initial_prompt(
+            "Show provider quota history",
+            fixture_brief,
+            "https://github.com/org/repo/pull/4771",
+            "/tmp/bwo/exec.json",
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(
+            prompt.contains(fixture_brief),
+            "fixture brief must be embedded so the reviewer sees the conflicting wording:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("the repo rule wins"),
+            "reviewer prompt must state repo-rule precedence:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Screenshot evidence lives in Boss attachments"),
+            "reviewer prompt must state the attach-only screenshot rule:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Do not demand images or image URLs in the PR body"),
+            "reviewer prompt must forbid demanding GitHub images:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("say so as a coverage limitation"),
+            "reviewer prompt must treat unseen attachments as a limitation, not a finding:\n{prompt}"
+        );
+        let batch = render_batch_reviewer_initial_prompt(
+            "Show provider quota history",
+            fixture_brief,
+            &ReviewerReportDestination::builder()
+                .batch_id("rvb_1")
+                .pr_url("https://github.com/org/repo/pull/4771")
+                .target_sha("head")
+                .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+                .body_path("/tmp/boss-worker-output/exec.report.json")
+                .build(),
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(batch.contains("the repo rule wins"), "{batch}");
+        assert!(
+            batch.contains("Screenshot evidence lives in Boss attachments"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("Missing GitHub images are not a missing deliverable"),
+            "brief conformance must treat attach-only captions as delivery:\n{batch}"
         );
     }
 

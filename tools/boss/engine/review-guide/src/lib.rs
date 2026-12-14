@@ -88,7 +88,7 @@ Keep (or, if the previous guide has no `## Orientation`, add) `## Orientation` a
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v7");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v16");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v17");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "dde0bd967e97a5da6d5b371c80c7028800ead8922d2cb904b9a7d3aa80a4bdfe"
@@ -138,7 +138,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v16";
+pub const PROMPT_VERSION: &str = "review-guide-v17";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -195,7 +195,9 @@ In the tests section, distinguish added, modified, and removed tests. Name the i
 
 In the Evidence section, report the validation the authors performed, from the PR description: state each as \"the author ran X; result Y\" or \"the revision added test Z\", including commands and results, repeated-run counts for flake fixes, measurements, and before/after observations where supplied. Include known failing tests or open risks the authors called out, attributed to them. If the PR description reports no validation, write \"No validation reported.\" The guide is not a validator: do not grade, second-guess, or qualify the evidence, and do not add sections or sentences about limits, missing evidence, unverified claims, or what the guide itself did or did not check.
 
-Use the Registered screenshots manifest to report the screenshots the authors attached. If present, list them by caption, retaining attachment ids and dimensions where useful; if none, say no screenshots are registered. Mention reclaimed images as unavailable. Do not inline images or include attachment URLs or localhost links.
+Follow the repo's instruction files at the reviewed head (`AGENTS.md`, `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and equivalents). A brief that asks for screenshots \"on the PR\" is satisfied by Boss attachments listed by caption in the PR body; the repo rule wins over the brief's wording. Do not demand images or image URLs in the GitHub PR body.
+
+Use the Registered screenshots manifest to report the screenshots the authors attached. If present, list them by caption, retaining attachment ids and dimensions where useful; if none, say no screenshots are registered. Mention reclaimed images as unavailable. Do not inline images or include attachment URLs or localhost links. An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing. If you cannot see the attachments, report the captions the PR body lists and do not treat the images as absent.
 
 Use the complete revised PR comparison if this is a regenerated guide. Do not describe only the latest incremental commit. Existing comments may provide context, but the explanation must match the actual current source revisions.
 
@@ -205,7 +207,7 @@ Submit the finished Markdown guide using `\"$BOSS_BIN\" propose review-guide --b
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "6a3bb7a88cbf704c0142cf6bb92c846b9d7f804f3ec8dd365a54e243617ef4e1";
+pub const PROMPT_TEMPLATE_SHA256: &str = "88bc3ca1e9bf1afa93a3947e0317b9d96e191721986d98e53777d9ae1e4d6d7c";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -783,9 +785,24 @@ mod tests {
             "No validation reported.",
             "attributed to them",
             "say no screenshots are registered",
+            "the repo rule wins over the brief's wording",
+            "Do not demand images or image URLs in the GitHub PR body",
+            "An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing",
             "third person",
         ] {
             assert!(PROMPT_TEMPLATE.contains(instruction), "missing: {instruction}");
+        }
+    }
+
+    #[test]
+    fn single_call_prompt_carries_repo_rule_and_screenshot_rule() {
+        for instruction in [
+            "Screenshot evidence lives in Boss attachments",
+            "the repo rule wins over the brief's wording",
+            "Do not demand images or image URLs in the GitHub PR body",
+            "An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing",
+        ] {
+            assert!(SINGLE_CALL_INSTRUCTIONS.contains(instruction), "missing: {instruction}");
         }
     }
 
@@ -1128,7 +1145,7 @@ mod tests {
 
     #[test]
     fn prompt_requires_post_merge_followup_opening_block() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v16");
+        assert_eq!(PROMPT_VERSION, "review-guide-v17");
         assert!(PROMPT_TEMPLATE.contains("The original change (#"));
         assert!(PROMPT_TEMPLATE.contains("A post-merge review found these issues:"));
         assert!(PROMPT_TEMPLATE.contains("This PR addresses them by:"));
@@ -1149,7 +1166,7 @@ mod tests {
 
     #[test]
     fn prompt_directs_the_model_to_its_pinned_workspace() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v16");
+        assert_eq!(PROMPT_VERSION, "review-guide-v17");
         assert!(PROMPT_TEMPLATE.contains("read-only checkout of the repository"));
         assert!(PROMPT_TEMPLATE.contains("git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>"));
         assert!(PROMPT_TEMPLATE.contains(

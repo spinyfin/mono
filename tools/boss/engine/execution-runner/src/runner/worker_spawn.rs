@@ -2029,10 +2029,12 @@ pub async fn compose_worker_spawn(
         None => prompt_text,
     };
 
-    // The repo's own `BOSS.md`, for coding executions only, sits directly
-    // under the product dispatch preamble below. It is resolved here, after
-    // every fallible step above, so that a slow or failing GitHub read
-    // cannot be the reason a spawn is refused: `resolve_block` never errors.
+    // The repo's own `BOSS.md`, for coding executions and for PR-review /
+    // review-guide executions that must apply the same repo rules, sits
+    // directly under the product dispatch preamble below. It is resolved
+    // here, after every fallible step above, so that a slow or failing
+    // GitHub read cannot be the reason a spawn is refused: `resolve_block`
+    // never errors.
     let prompt_text = match crate::repo_guidance::resolve_block(
         repo_guidance.as_deref(),
         &execution.kind,

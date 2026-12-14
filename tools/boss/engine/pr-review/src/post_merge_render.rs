@@ -101,6 +101,7 @@ pub fn render_post_merge_reviewer_initial_prompt(
     let rubric = render_rubric_section(&scope);
     let brief_block = crate::brief::render_brief_packet_block(brief);
     let brief_conformance = crate::brief::render_brief_conformance_rubric();
+    let repo_rule_precedence = crate::blocks::REPO_RULE_PRECEDENCE_GUIDANCE;
     let merge_sha = destination.target_sha.as_str();
     let pr_ref = destination
         .pr_url
@@ -166,6 +167,7 @@ pub fn render_post_merge_reviewer_initial_prompt(
          \n\
          {embedded_diff_section}\
          {brief_conformance}\
+         {repo_rule_precedence}\
          {rubric}\n\
          ## `revision_warranted`\n\
          \n\
@@ -213,6 +215,7 @@ pub fn render_post_merge_reviewer_initial_prompt(
         repo_slug = repo_slug,
         brief_block = brief_block,
         brief_conformance = brief_conformance,
+        repo_rule_precedence = repo_rule_precedence,
         pr_url = destination.pr_url,
         merge_sha = merge_sha,
         pr_ref = pr_ref,
@@ -291,6 +294,14 @@ mod tests {
         assert!(prompt.contains("[\"claude\"]"));
         assert!(prompt.contains("jj file show"));
         assert!(prompt.contains("already merged"));
+        assert!(
+            prompt.contains("the repo rule wins"),
+            "post-merge prompt must state repo-rule precedence:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Screenshot evidence lives in Boss attachments"),
+            "post-merge prompt must state the attach-only screenshot rule:\n{prompt}"
+        );
     }
 
     #[test]
