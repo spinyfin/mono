@@ -336,7 +336,7 @@ fn remove_generation_auth_copy(home: &Path) {
     }
 }
 
-/// Adopt a mid-generation OAuth refresh back into the operator source, then
+/// Adopt a mid-generation OAuth refresh back into the source auth file, then
 /// delete the generation's credential copy. Missing provision metadata is a
 /// no-op so older generations remain adoptable as live sessions.
 pub(super) fn adopt_generation_auth(generation_dir: &Path) -> Result<Option<AdoptOutcome>> {

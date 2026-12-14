@@ -83,11 +83,11 @@ fn only_missing_or_invalid_auth_is_reported_as_login_required() {
         },
         boss_codex_auth::CodexAuthError::Io {
             path: PathBuf::from("/auth.json"),
-            source: std::io::Error::new(std::io::ErrorKind::Other, "disk full"),
+            source: std::io::Error::other("disk full"),
         },
         boss_codex_auth::CodexAuthError::Lock {
             path: PathBuf::from("/auth.json.boss-lock"),
-            source: std::io::Error::new(std::io::ErrorKind::Other, "busy"),
+            source: std::io::Error::other("busy"),
         },
     ] {
         let classified = classify_snapshot_error(error);
