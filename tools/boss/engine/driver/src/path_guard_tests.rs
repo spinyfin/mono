@@ -914,3 +914,281 @@ fn copying_or_extracting_out_of_scratch_is_not_a_placement() {
         );
     }
 }
+
+struct HeldBazelLock {
+    child: std::process::Child,
+}
+
+impl HeldBazelLock {
+    fn acquire(lock_path: &Path, client_pid_text: u32, workspace: &Path) -> Self {
+        use std::io::BufRead;
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            lock_path,
+            format!("pid={client_pid_text}\nowner=client\ncwd={}\n", workspace.display()),
+        )
+        .unwrap();
+        let holder_py = r#"
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 4096, 0)
+sys.stdout.write("LOCKED\n")
+sys.stdout.flush()
+sys.stdin.read()
+"#;
+        let mut child = Command::new("python3")
+            .args(["-c", holder_py])
+            .arg(lock_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "LOCKED", "helper must acquire fcntl write lock");
+        Self { child }
+    }
+}
+
+impl Drop for HeldBazelLock {
+    fn drop(&mut self) {
+        let _ = self.child.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn verdict_with_env(data: &Path, brain: &Path, extra_env: &[(&str, &Path)], payload: Value) -> (String, String) {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", PATH_GUARD_SCRIPT])
+        .env("BOSS_DATA_DIR", data)
+        .env("BOSS_AGY_SCRATCH_ROOT", brain)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    (
+        result["decision"].as_str().unwrap().to_owned(),
+        result["reason"].as_str().unwrap_or("").to_owned(),
+    )
+}
+
+#[test]
+fn bazel_concurrent_edit_guard_blocks_workspace_edits_while_lock_is_held_and_honors_kill_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("boss-data");
+    std::fs::create_dir_all(&data).unwrap();
+    let brain = tmp.path().join("brain");
+    std::fs::create_dir_all(brain.join("c1/scratch")).unwrap();
+
+    // Two independent Bazel workspaces: `ws` (discovered via `bazel-out` symlink)
+    // and `sibling_ws` (unlocked, plus tested via MD5 output_user_root).
+    let ws = tmp.path().join("mono-agent-101");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("MODULE.bazel"), "module(name = \"ws\")\n").unwrap();
+    let src_file = ws.join("src/lib.rs");
+    std::fs::write(&src_file, "pub fn f() {}\n").unwrap();
+
+    let out_base = tmp.path().join("output-bases/ws-base");
+    let exec_bazel_out = out_base.join("execroot/_main/bazel-out");
+    std::fs::create_dir_all(&exec_bazel_out).unwrap();
+    std::os::unix::fs::symlink(&exec_bazel_out, ws.join("bazel-out")).unwrap();
+    let lock_path = out_base.join("lock");
+
+    let sibling_ws = tmp.path().join("mono-agent-102");
+    std::fs::create_dir_all(sibling_ws.join("src")).unwrap();
+    std::fs::write(sibling_ws.join("MODULE.bazel"), "module(name = \"sibling\")\n").unwrap();
+    let sibling_file = sibling_ws.join("src/lib.rs");
+    std::fs::write(&sibling_file, "pub fn g() {}\n").unwrap();
+
+    let outside_file = tmp.path().join("notes.txt");
+    let scratch_file = brain.join("c1/scratch/helper.py");
+
+    // 1. Unlocked residual `lock` file on disk (after a finished Bazel run) allows edits.
+    std::fs::write(&lock_path, "pid=42424\nowner=client\n").unwrap();
+    let (dec, _) = verdict_with_env(
+        &data,
+        &brain,
+        &[],
+        json!({"session_id": "c1", "cwd": ws, "tool_name": "Edit", "tool_input": {"file_path": src_file}}),
+    );
+    assert_eq!(dec, "approve", "unlocked lock file must not block edits");
+
+    // 2. Active Bazel client holding F_WRLCK on `<output_base>/lock` blocks workspace mutations.
+    let held = HeldBazelLock::acquire(&lock_path, 42424, &ws);
+
+    for (label, payload) in [
+        (
+            "Edit tool",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Edit", "tool_input": {"file_path": src_file}}),
+        ),
+        (
+            "Write tool",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Write", "tool_input": {"file_path": ws.join("src/new.rs")}}),
+        ),
+        (
+            "NotebookEdit tool",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "NotebookEdit", "tool_input": {"notebook_path": ws.join("nb.ipynb")}}),
+        ),
+        (
+            "Codex apply_patch",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "apply_patch", "tool_input": {"command": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-pub fn f() {}\n+pub fn f() { 1 }\n*** End Patch\n"}}),
+        ),
+        (
+            "bin/checkleft fix",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": "bin/checkleft fix"}}),
+        ),
+        (
+            "rustfmt",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": format!("rustfmt '{}'", src_file.display())}}),
+        ),
+        (
+            "jj rebase",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": "jj rebase -d main@origin"}}),
+        ),
+        (
+            "jj restore",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": "jj restore src/lib.rs"}}),
+        ),
+        (
+            "cube workspace local-rebase",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": "\"$CUBE_BIN\" workspace local-rebase --base main --json"}}),
+        ),
+        (
+            "shell redirection into workspace",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": format!("echo '// edit' >> '{}'", src_file.display())}}),
+        ),
+        (
+            "sed -i in workspace",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": format!("sed -i '' 's/f/g/' '{}'", src_file.display())}}),
+        ),
+    ] {
+        let (decision, reason) = verdict_with_env(&data, &brain, &[], payload);
+        assert_eq!(decision, "block", "{label} must be blocked while Bazel lock is held");
+        assert!(
+            reason.contains("42424") && reason.contains("REMOTE_ERROR"),
+            "{label} reason must name client pid and REMOTE_ERROR hazard: {reason}"
+        );
+    }
+
+    // 3. Reads, wait declarations, process cancellation, VCS metadata/status,
+    //    scratch/outside writes, and sibling unlocked workspaces stay allowed.
+    for (label, payload) in [
+        (
+            "Read in locked workspace",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Read", "tool_input": {"file_path": src_file}}),
+        ),
+        (
+            "Grep in locked workspace",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Grep", "tool_input": {"path": ws, "pattern": "fn"}}),
+        ),
+        (
+            "propose wait",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": "\"$BOSS_BIN\" propose wait --reason 'bazel test' --duration 30m"}}),
+        ),
+        (
+            "jj status and diff and describe",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": "jj status && jj diff -r @ && jj describe -m 'msg'"}}),
+        ),
+        (
+            "kill running build",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": "kill 42424"}}),
+        ),
+        (
+            "rustfmt --check read-only",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Bash", "tool_input": {"command": format!("rustfmt --check '{}'", src_file.display())}}),
+        ),
+        (
+            "write outside workspace (/tmp)",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Write", "tool_input": {"file_path": outside_file}}),
+        ),
+        (
+            "write in conversation scratch",
+            json!({"session_id": "c1", "cwd": ws, "tool_name": "Write", "tool_input": {"file_path": scratch_file}}),
+        ),
+        (
+            "edit in unlocked sibling workspace",
+            json!({"session_id": "c1", "cwd": sibling_ws, "tool_name": "Edit", "tool_input": {"file_path": sibling_file}}),
+        ),
+    ] {
+        let (decision, reason) = verdict_with_env(&data, &brain, &[], payload);
+        assert_eq!(decision, "approve", "{label} must remain allowed ({reason})");
+    }
+
+    // 4. Runtime kill switch (`bazel_concurrent_edit_guard = false` in feature-flags.toml)
+    //    disables blocking immediately with no restart, and re-enabling restores it.
+    let flags_file = data.join("feature-flags.toml");
+    std::fs::write(&flags_file, "bazel_concurrent_edit_guard = false\n").unwrap();
+    let (dec_off, _) = verdict_with_env(
+        &data,
+        &brain,
+        &[],
+        json!({"session_id": "c1", "cwd": ws, "tool_name": "Edit", "tool_input": {"file_path": src_file}}),
+    );
+    assert_eq!(dec_off, "approve", "kill switch false must allow edit immediately");
+
+    std::fs::write(&flags_file, "bazel_concurrent_edit_guard = true\n").unwrap();
+    let (dec_on, _) = verdict_with_env(
+        &data,
+        &brain,
+        &[],
+        json!({"session_id": "c1", "cwd": ws, "tool_name": "Edit", "tool_input": {"file_path": src_file}}),
+    );
+    assert_eq!(dec_on, "block", "kill switch true must re-enable blocking immediately");
+
+    // 5. Releasing the lock immediately unblocks edits in `ws`.
+    drop(held);
+    let (dec_after, _) = verdict_with_env(
+        &data,
+        &brain,
+        &[],
+        json!({"session_id": "c1", "cwd": ws, "tool_name": "Edit", "tool_input": {"file_path": src_file}}),
+    );
+    assert_eq!(
+        dec_after, "approve",
+        "releasing Bazel lock must immediately unblock edits"
+    );
+
+    // 6. Cold workspace without `bazel-out` symlink is still protected via MD5 output_user_root.
+    let user_root = tmp.path().join("bazel-user-root");
+    let canonical_sibling = sibling_ws.canonicalize().unwrap();
+    let md5_hex = {
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                "import hashlib,sys; print(hashlib.md5(sys.argv[1].encode()).hexdigest())",
+            ])
+            .arg(&canonical_sibling)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let cold_lock = user_root.join(md5_hex).join("lock");
+    let _cold_held = HeldBazelLock::acquire(&cold_lock, 51515, &canonical_sibling);
+    let (dec_cold, reason_cold) = verdict_with_env(
+        &data,
+        &brain,
+        &[("BOSS_BAZEL_OUTPUT_USER_ROOT", &user_root)],
+        json!({"session_id": "c1", "cwd": canonical_sibling, "tool_name": "Edit", "tool_input": {"file_path": canonical_sibling.join("src/lib.rs")}}),
+    );
+    assert_eq!(
+        dec_cold, "block",
+        "cold workspace without bazel-out must still match MD5 output_base"
+    );
+    assert!(reason_cold.contains("51515"), "{reason_cold}");
+}

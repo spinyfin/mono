@@ -131,8 +131,19 @@ static AGY_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     },
 };
 
-const AGY_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
-    agent_rules_preamble!("via Antigravity hooks under an engine-owned per-run HOME.", "");
+const AGY_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
+    "via Antigravity hooks under an engine-owned per-run HOME.",
+    "\n\
+     \n\
+     `run_command` backgrounds any command that exceeds `WaitMsBeforeAsync` (at\n\
+     most 10 seconds) and prompts you to either proceed to other work or end the\n\
+     turn and wait. Whenever a `bazel` command (`bazel build`, `bazel test`,\n\
+     `bazel run`, or a `bin/checkleft` invocation that builds via Bazel) moves to\n\
+     the background, always choose to wait and end the turn (or cancel the\n\
+     background task with `manage_task` `kill` first): do NOT call `edit_file`,\n\
+     `write_file`, formatters, working-copy `jj` commands, or workspace-editing\n\
+     child agents while that task is still running."
+);
 
 /// Google Antigravity CLI driver.
 ///

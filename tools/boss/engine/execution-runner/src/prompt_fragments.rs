@@ -221,7 +221,7 @@ pub(crate) fn execution_kind_has_bound_pr(execution_kind: &str, existing_pr_url:
 /// ([`boss_engine_worker_bin::WORKER_BOSS_INVOCATION`]).
 pub fn background_wait_declaration(boss: &str) -> String {
     format!(
-        "If you do background a long-running command, declare it with `{boss} propose wait --reason \"<what you are waiting on>\" --duration <bound>` before ending your turn, and never idle in a wait-loop without that declaration."
+        "If you do background a long-running command, declare it with `{boss} propose wait --reason \"<what you are waiting on>\" --duration <bound>` before ending your turn, and never idle in a wait-loop without that declaration. Do not edit, format, or rebase workspace files while a background Bazel command is still running — wait for it to finish, or cancel it first."
     )
 }
 

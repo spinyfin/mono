@@ -1243,7 +1243,6 @@ fn interception_uses_resolved_feature_flags_path_only_for_local_workers() {
             .is_none()
     );
 }
-
 #[test]
 fn disable_ci_polling_guard_defaults_false_and_propagates_for_local_and_remote() {
     let mut input = crate::PermissionInput::builder()
@@ -1280,5 +1279,37 @@ fn disable_ci_polling_guard_defaults_false_and_propagates_for_local_and_remote()
             off_cfg.disable_ci_polling_guard,
             "explicit-off disable_ci_polling_guard must propagate (is_remote={is_remote})"
         );
+    }
+}
+
+#[test]
+fn every_driver_preamble_forbids_editing_while_bazel_is_running() {
+    let registry = registry::DriverRegistry::default();
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).expect("slug came from the registry");
+        let preamble = driver.agent_rules_preamble(true);
+        assert!(
+            preamble.contains("Never edit, format, or rewrite files in the workspace while a `bazel` build"),
+            "{slug}: preamble must forbid editing while Bazel is running:\n{preamble}"
+        );
+        assert!(
+            preamble.contains("never issue file edits in parallel with a Bazel command"),
+            "{slug}: preamble must forbid parallel edits with Bazel:\n{preamble}"
+        );
+        if slug.starts_with("agy") {
+            assert!(
+                preamble.contains("WaitMsBeforeAsync")
+                    && preamble.contains("always choose to wait and end the turn")
+                    && preamble.contains("edit_file"),
+                "{slug}: Antigravity preamble must override the 10s run_command background prompt:\n{preamble}"
+            );
+        }
+        if slug.starts_with("codex") {
+            assert!(
+                preamble.contains("While a `bazel` session (`session_id` without")
+                    && preamble.contains("do not call `apply_patch`"),
+                "{slug}: Codex preamble must forbid apply_patch while a Bazel session_id is still running:\n{preamble}"
+            );
+        }
     }
 }

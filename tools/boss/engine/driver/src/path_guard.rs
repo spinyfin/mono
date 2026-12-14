@@ -449,6 +449,7 @@ def emit(decision, reason=None):
         crate::render_nested_shell_bodies!(),
         crate::render_scratch_safe_programs!(),
         crate::render_placement_commands!(),
+        include_str!("bazel_concurrent_edit_guard.py"),
         r#"
 # Heredoc bodies fed to these programs are data. Every other consumer (a
 # shell, an interpreter, `source`, `xargs`, awk, sqlite3, a script, anything
@@ -818,6 +819,13 @@ def main():
         for needle in needles:
             if needle and (needle in raw_command or needle in unescaped):
                 emit("block", RECOVERY)
+
+    # Third, independent boundary: refuse workspace-mutating tool calls and
+    # shell commands while a Bazel client holds that workspace's output-base
+    # lock (controlled by `bazel_concurrent_edit_guard` in feature-flags.toml).
+    final_scratch = conversation_scratch_base(
+        os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
+    _check_bazel_concurrent_edits(tool, tool_input, bash_groups, cwd, data_dir, final_scratch)
 
     emit("approve")
 

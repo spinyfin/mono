@@ -165,6 +165,15 @@ build:macos --strategy=TestRunner=local
 # against any other, Bazel 9.1 fails the first action that touches the remote
 # cache.
 #
+# `--guard_against_concurrent_changes` is deliberately left at Bazel 9.3.3's
+# `lite` default (and not raised to `full`). On Bazel 9.3.3 that flag is
+# consulted only in `RemoteExecutionService.uploadOutputs` after a *locally*
+# executed action finishes; `RemoteExecutionService.uploadInputsIfNotPresent`
+# does not check `wasModifiedSinceDigest` under any mode (`off`, `lite`, or
+# `full`), so modifying a workspace source file while a remote build is still
+# uploading inputs fails `ByteStream.Write` with `REMOTE_ERROR` regardless of
+# the mode. Keep workspace files immutable while a Bazel command is running.
+#
 # The endpoint is machine configuration and is deliberately not written here.
 # Without those lines `dev-remote-endpoint` is the two empty defaults below and
 # nothing changes. That is the case on every CI agent, where

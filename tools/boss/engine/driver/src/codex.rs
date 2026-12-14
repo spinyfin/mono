@@ -594,7 +594,10 @@ const CODEX_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
      rerun the same command under the same cap. A job you deliberately leave\n\
      running rather than polling it to completion must be declared with\n\
      `\"$BOSS_BIN\" propose wait --reason \"<what you are waiting on>\" --duration <bound>`\n\
-     before you end the turn.\n\
+     before you end the turn. While a `bazel` session (`session_id` without\n\
+     `exit_code`) is still running in this workspace, do not call `apply_patch`\n\
+     or run commands that modify, format, or rebase workspace files — poll that\n\
+     session to `exit_code` or terminate it before editing.\n\
      \n\
      Every `boss propose ...` command, including `boss propose pr-created ...`,\n\
      `propose wait`, and terminal `propose done`, MUST run to completion.\n\
