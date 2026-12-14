@@ -50,9 +50,10 @@ pub const BATCHED_SEARCH_EXPERIMENT: &str = "batched_search";
 /// key is never reused; launch records still carry it for historical reads.
 pub const WORKER_AUTOCOMPACT_EXPERIMENT: &str = "worker_autocompact";
 
-/// A surface on which at most one splitting experiment occupies the lane at a
-/// time. An experiment treating every family does not hold the lane, so a later
-/// split can run on top of it.
+/// A surface on which at most one splitting experiment or trial occupies the
+/// lane at a time. An experiment treating every family does not hold the lane,
+/// so a later split can run on top of it. A trial is always a split at its
+/// compiled-in share, so one trial occupies [`Self::Routing`] at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
 /// review, cannot be told apart by any amount of careful assignment, because
@@ -68,6 +69,10 @@ pub enum ExperimentLane {
     PostMergeReview,
     /// How the coordinator's context is bounded.
     CoordinatorContext,
+    /// A measured share of eligible work for a new driver, model, or role.
+    /// Occupied by declared [`crate::RouteTrialSpec`]s; one trial splits in
+    /// this lane at a time.
+    Routing,
 }
 
 impl ExperimentLane {
@@ -78,6 +83,7 @@ impl ExperimentLane {
             Self::PreMergeReview => "pre_merge_review",
             Self::PostMergeReview => "post_merge_review",
             Self::CoordinatorContext => "coordinator_context",
+            Self::Routing => "routing",
         }
     }
 }
