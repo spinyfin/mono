@@ -67,6 +67,9 @@ mod transcript;
 mod turn_boundary;
 mod turn_end_recovery;
 pub mod turn_failure;
+mod workspace;
+#[cfg(test)]
+mod workspace_tests;
 
 #[cfg(test)]
 mod approval_watch_tests;
@@ -171,9 +174,14 @@ const KIRO_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
     agent_rules_preamble!("via Kiro hooks under an engine-owned per-run KIRO_HOME.", "");
 
 /// Qualified Kiro CLI V3 worker driver with zero default allocation.
-#[derive(Default)]
 pub struct KiroDriver {
-    _private: (),
+    reclaim_workspace: bool,
+}
+
+impl Default for KiroDriver {
+    fn default() -> Self {
+        Self::with_workspace_reclamation(true)
+    }
 }
 
 pub fn refuse_kiro_spawn(reason: &str) -> String {
@@ -192,6 +200,12 @@ fn refuse_kiro_plan(env: Vec<EnvDirective>, reason: &str) -> SpawnPlan {
 }
 
 impl KiroDriver {
+    pub fn with_workspace_reclamation(enabled: bool) -> Self {
+        Self {
+            reclaim_workspace: enabled,
+        }
+    }
+
     /// Build a [`SpawnPlan`] for resuming an existing parent `session_id` with
     /// `--resume-id`, rerunning the full pre-brief integrity gate and confirming
     /// in-session effort when the model advertises a ladder.
@@ -556,8 +570,10 @@ impl AgentDriver for KiroDriver {
             composer_text::composer_stable(prompt_text),
             run_id.to_owned(),
         );
+        let reclaim_workspace = self.reclaim_workspace;
         let runtime = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let runtime = home::provision_kiro_home_with_kind(&ws, &prompt, &run, kind, false)?;
+            let runtime =
+                home::provision_with_workspace_reclamation(&ws, &prompt, &run, kind, false, reclaim_workspace)?;
             pending_input::initialize(&runtime.control_dir, &prompt)?;
             fs::create_dir_all(runtime.kiro_home.join("sessions"))?;
             Ok(runtime)
@@ -579,7 +595,7 @@ impl AgentDriver for KiroDriver {
         };
         let runtime = KiroRuntimeState::from_driver_runtime_state(state)?;
         crate::BoundaryControl::stop_delivery(&turn_end_recovery::KiroControl::new(run_id.to_owned()))?;
-        home::reclaim_kiro_run(&runtime)
+        home::reclaim_with_workspace(&runtime, self.reclaim_workspace)
     }
 
     async fn write_permission_config(

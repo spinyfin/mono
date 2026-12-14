@@ -80,6 +80,9 @@ pub struct KiroRuntimeState {
     pub runtime_dir: PathBuf,
     pub tmp_dir: PathBuf,
     pub workspace_path: PathBuf,
+    /// Durable receipt location, retained independently of temporary homes.
+    #[serde(default)]
+    pub workspace_ownership_root: Option<PathBuf>,
     pub binary_identity: KiroBinaryIdentity,
 }
 
@@ -468,6 +471,17 @@ pub fn provision_kiro_home_with_kind(
     kind: ExecutionWorkspaceKind,
     is_remote: bool,
 ) -> anyhow::Result<KiroRuntimeState> {
+    provision_with_workspace_reclamation(workspace, prompt_text, run_id, kind, is_remote, true)
+}
+
+pub(super) fn provision_with_workspace_reclamation(
+    workspace: &Path,
+    prompt_text: &str,
+    run_id: &str,
+    kind: ExecutionWorkspaceKind,
+    is_remote: bool,
+    reclaim_workspace: bool,
+) -> anyhow::Result<KiroRuntimeState> {
     refuse_remote_host(is_remote, "provision_workspace")?;
 
     let homes_root = kiro_homes_root();
@@ -513,8 +527,15 @@ pub fn provision_kiro_home_with_kind(
     )?;
 
     let workspace_abs = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    // Fail early before spawning a pane if the workspace itself carries foreign Kiro configuration.
-    super::integrity::verify_workspace_scopes(&workspace_abs)?;
+    let (workspace_ownership_root, workspace_agents_identity) = if reclaim_workspace {
+        let root = super::workspace::prepare(&workspace_abs, run_id)?;
+        let owned = super::workspace::owned_agents(&workspace_abs)?;
+        super::integrity::verify_workspace_scopes_with_ownership(&workspace_abs, owned.as_ref())?;
+        (Some(root), owned)
+    } else {
+        super::integrity::verify_workspace_scopes_with_ownership(&workspace_abs, None)?;
+        (None, None)
+    };
 
     fs::write(
         workspace_path_stamp(&control_dir),
@@ -559,6 +580,7 @@ pub fn provision_kiro_home_with_kind(
             .binary_identity(&binary_identity)
             .handshake_token(&handshake_token)
             .expected_model(DEFAULT_PROFILE_MODEL)
+            .maybe_workspace_agents_identity(workspace_agents_identity)
             .build(),
     )?;
 
@@ -574,6 +596,7 @@ pub fn provision_kiro_home_with_kind(
         .runtime_dir(runtime_dir)
         .tmp_dir(tmp_dir)
         .workspace_path(workspace_abs)
+        .maybe_workspace_ownership_root(workspace_ownership_root)
         .binary_identity(binary_identity)
         .build())
 }
@@ -625,7 +648,16 @@ pub fn assert_kiro_home_safe_to_delete(path: &Path) -> anyhow::Result<()> {
 /// the work brief) while preserving forensic session records (`messages.jsonl`,
 /// `session.json`), logs and `control/`.
 pub fn reclaim_kiro_run(state: &KiroRuntimeState) -> anyhow::Result<()> {
+    reclaim_with_workspace(state, true)
+}
+
+pub(super) fn reclaim_with_workspace(state: &KiroRuntimeState, reclaim_workspace: bool) -> anyhow::Result<()> {
     assert_kiro_home_safe_to_delete(&state.container_dir)?;
+    let workspace_result = if reclaim_workspace && let Some(root) = &state.workspace_ownership_root {
+        super::workspace::reclaim(&state.workspace_path, Some(&state.run_id), root)
+    } else {
+        Ok(())
+    };
     if state.process_home.exists() && state.kiro_home.exists() {
         let _ = record_credential_inventory(&state.process_home, &state.kiro_home, &state.control_dir, "teardown");
     }
@@ -640,7 +672,7 @@ pub fn reclaim_kiro_run(state: &KiroRuntimeState) -> anyhow::Result<()> {
                 .with_context(|| format!("removing Kiro run directory {}", transient.display()))?;
         }
     }
-    Ok(())
+    workspace_result
 }
 
 /// Out-of-band credential recovery probe for Kiro: exercises the same binary

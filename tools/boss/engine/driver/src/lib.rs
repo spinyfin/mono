@@ -2280,8 +2280,10 @@ pub trait AgentDriver: Send + Sync {
     /// Tear down whatever per-run state the driver created *outside* the cube
     /// workspace — a per-worker config/cache dir, a socket, a temp credential
     /// file. Paired with [`AgentDriver::provision_workspace`], but not its
-    /// mirror: this must NOT touch anything under `workspace` itself, since
-    /// cube owns that checkout's lifecycle.
+    /// mirror: cube owns the checkout's lifecycle. The sole workspace cleanup
+    /// exception is Kiro's recorded, identity-checked empty configuration
+    /// directories and unchanged Boss-created gitignore, gated by the runtime
+    /// workspace-reclamation flag. Never remove repository or foreign files.
     ///
     /// `workspace` is informational only (some implementations may use it to
     /// namespace their own state). `run_id` identifies the execution. The

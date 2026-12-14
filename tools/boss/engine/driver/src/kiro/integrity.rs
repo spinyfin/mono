@@ -116,6 +116,8 @@ pub struct KiroIntegrityManifest {
     pub rules_sha256: Option<String>,
     /// Canonical durable sessions directory `$KIRO_HOME/sessions` must target.
     pub durable_sessions_dir: PathBuf,
+    #[serde(default)]
+    pub workspace_agents_identity: Option<super::workspace::WorkspaceDirectories>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +374,7 @@ pub struct KiroIntegrityArtifactsInput<'a> {
     pub expected_model: &'a str,
     pub expected_effort: Option<&'a str>,
     pub resume_session_id: Option<&'a str>,
+    pub workspace_agents_identity: Option<super::workspace::WorkspaceDirectories>,
 }
 
 pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> anyhow::Result<KiroIntegrityManifest> {
@@ -433,6 +436,7 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
         .posture(KiroWorkerPosture::for_kind(input.worker_kind))
         .workspace_path(workspace_abs)
         .workspace_key(ws_key)
+        .maybe_workspace_agents_identity(input.workspace_agents_identity.clone())
         .kiro_home(input.kiro_home.to_path_buf())
         .process_home(input.process_home.to_path_buf())
         .control_dir(input.control_dir.to_path_buf())
@@ -738,6 +742,13 @@ pub fn verify_digests_and_profile(manifest: &KiroIntegrityManifest) -> anyhow::R
 /// allowing root repository instruction files (`AGENTS.md`, `CLAUDE.md`) and
 /// the engine's own `.kiro/.gitignore` (`*\n`).
 pub fn verify_workspace_scopes(workspace: &Path) -> anyhow::Result<()> {
+    verify_workspace_scopes_with_ownership(workspace, super::workspace::owned_agents(workspace)?.as_ref())
+}
+
+pub(super) fn verify_workspace_scopes_with_ownership(
+    workspace: &Path,
+    owned: Option<&super::workspace::WorkspaceDirectories>,
+) -> anyhow::Result<()> {
     let dot_kiro = workspace.join(".kiro");
     if fs::symlink_metadata(&dot_kiro).is_ok() {
         let meta = fs::symlink_metadata(&dot_kiro)?;
@@ -753,7 +764,13 @@ pub fn verify_workspace_scopes(workspace: &Path) -> anyhow::Result<()> {
                 dot_kiro.display()
             );
         }
-        verify_workspace_dot_kiro_dir(&dot_kiro, &dot_kiro)?;
+        verify_workspace_dot_kiro_dir(
+            &dot_kiro,
+            &dot_kiro,
+            owned
+                .filter(|dirs| dirs.root.matches(&dot_kiro))
+                .map(|dirs| &dirs.agents),
+        )?;
     }
 
     let agents_skills = workspace.join(".agents/skills");
@@ -768,7 +785,11 @@ pub fn verify_workspace_scopes(workspace: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn verify_workspace_dot_kiro_dir(root_dot_kiro: &Path, current: &Path) -> anyhow::Result<()> {
+fn verify_workspace_dot_kiro_dir(
+    root_dot_kiro: &Path,
+    current: &Path,
+    owned_agents: Option<&super::workspace::DirectoryIdentity>,
+) -> anyhow::Result<()> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
@@ -786,10 +807,12 @@ fn verify_workspace_dot_kiro_dir(root_dot_kiro: &Path, current: &Path) -> anyhow
             }
         }
         if meta.is_dir() {
-            verify_workspace_dot_kiro_dir(root_dot_kiro, &path)?;
-            // Even an empty `.kiro/hooks` or `.kiro/agents` directory is harmless only if empty,
-            // but refusing non-empty content above catches every file; refuse foreign subdirs too
-            // so planted scope directories are named immediately.
+            verify_workspace_dot_kiro_dir(root_dot_kiro, &path, owned_agents)?;
+            if path == root_dot_kiro.join("agents") && owned_agents.is_some_and(|identity| identity.matches(&path)) {
+                continue;
+            }
+            // Empty directories still need an external Boss ownership receipt.
+            // Never infer ownership from a directory name or the gitignore.
             bail!(
                 "kiro configuration integrity mismatch (scope=workspace): foreign workspace Kiro directory {}",
                 path.display()
@@ -845,7 +868,7 @@ pub fn verify_on_disk_scopes(manifest: &KiroIntegrityManifest) -> anyhow::Result
     check_private_tree(&manifest.control_dir, &manifest.run_id)?;
 
     // 1. Workspace scopes (repository root AGENTS.md / CLAUDE.md stay allowed).
-    verify_workspace_scopes(&manifest.workspace_path)?;
+    verify_workspace_scopes_with_ownership(&manifest.workspace_path, manifest.workspace_agents_identity.as_ref())?;
 
     // 2. Scoped process HOME non-relocated user paths (`~/.kiro`, `~/.agents/skills`).
     for (rel, label) in [
@@ -2056,6 +2079,14 @@ def verify_on_disk_scopes(manifest: dict) -> None:
         for child in dot_kiro.iterdir():
             if child.name == ".gitignore" and child.is_file() and not child.is_symlink():
                 if child.read_text(errors="replace") == "*\n":
+                    continue
+            owned = manifest.get("workspace_agents_identity")
+            if owned and child.name == "agents" and child.is_dir() and not child.is_symlink():
+                observed = child.stat()
+                root_stat = dot_kiro.stat()
+                same_root = (root_stat.st_dev, root_stat.st_ino) == (owned["root"]["dev"], owned["root"]["ino"])
+                same_agents = (observed.st_dev, observed.st_ino) == (owned["agents"]["dev"], owned["agents"]["ino"])
+                if same_root and same_agents and not any(child.iterdir()):
                     continue
             raise IntegrityError(f"(scope=workspace): foreign workspace Kiro configuration {child}")
 

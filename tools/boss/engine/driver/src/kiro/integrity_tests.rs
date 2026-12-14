@@ -78,25 +78,12 @@ async fn nested_repo_tracked_agents_md_files_pass_rust_python_and_real_launcher(
     let run_id = "run-nested-agents-ok";
     let secret_brief = "NESTED_AGENTS_BRIEF_OK_7104";
 
-    let state = driver
-        .provision_workspace(&fx.workspace, secret_brief, run_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-    driver
-        .write_permission_config(
-            &fx.permission_input(run_id, WorkerKind::Standard, false),
-            fx._temp.path(),
-        )
-        .await
-        .unwrap();
-
     // 1. Unit parity check across Rust and Python before full PTY launch:
     let unit_run = "run-nested-agents-unit";
-    driver
+    let unit_state = driver
         .provision_workspace(&fx.workspace, "brief", unit_run)
         .await
+        .unwrap()
         .unwrap();
     driver
         .write_permission_config(
@@ -119,8 +106,26 @@ async fn nested_repo_tracked_agents_md_files_pass_rust_python_and_real_launcher(
         "python gate stderr: {}",
         String::from_utf8_lossy(&py_out.stderr)
     );
+    driver
+        .teardown_workspace(Some(&fx.workspace), unit_run, Some(&unit_state))
+        .await
+        .unwrap();
 
     // 2. Full end-to-end PTY launch against stand-in Kiro 3.8.2 emitting nested steering URIs:
+    // A leased workspace has one owner at a time; finish the parity run first.
+    let state = driver
+        .provision_workspace(&fx.workspace, secret_brief, run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
     let plan = driver.spawn_invocation(
         SpawnRequest::builder()
             .model(KIRO_SONNET_MODEL)
