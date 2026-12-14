@@ -1149,7 +1149,7 @@ impl HostAdapter for SshHostAdapter {
                 result_summary: Some(format!("Review deferred: {reason}")),
                 attention: None,
                 slot_id: None,
-                spawn_config: Some(spawn_config),
+                spawn_config: None,
             });
         }
         let remote_socket = remote_events_socket_path(&run_id);
@@ -2841,16 +2841,16 @@ mod tests {
             db: db.clone(),
             calls: AtomicUsize::new(0),
         });
+        let sink = crate::dispatch_events::RecordingDispatchEventSink::new();
         let mut coord = crate::coordinator::ExecutionCoordinator::new(
             db.clone(),
             boss_execution_contracts::WorkerPool::new(1),
             Arc::new(crate::test_support::AlwaysSucceedsCube),
             runner.clone(),
         );
+        coord.set_dispatch_events(Arc::new(sink.clone()));
         coord.set_review_pool(boss_execution_contracts::WorkerPool::new_review(1));
         let coordinator = Arc::new(coord);
-
-        let sink = crate::dispatch_events::RecordingDispatchEventSink::new();
         // The ordinary scheduler holds the review before any lease or runner
         // call while traffic is paused.
         coordinator.drain_ready_queue_for_test().await;
@@ -2919,6 +2919,24 @@ mod tests {
         assert!(
             held.cube_lease_id.is_none(),
             "deferral must release the lease: {held:?}"
+        );
+        let deferred_events = sink.events_for(&execution.id).await;
+        assert!(
+            !deferred_events
+                .iter()
+                .any(|event| event.stage == "pane_spawned" && event.outcome == "ok"),
+            "deferral must not look like a successful pane spawn: {deferred_events:?}"
+        );
+        assert!(
+            deferred_events
+                .iter()
+                .any(|event| event.stage == "pane_spawned" && event.outcome == "skipped"),
+            "deferral must emit pane_spawned/skipped: {deferred_events:?}"
+        );
+        assert_eq!(
+            db.launched_driver_slug(&execution.id).unwrap(),
+            None,
+            "deferral must not persist a launch record"
         );
         assert_eq!(
             db.list_executions(Some(&task.id)).unwrap().len(),

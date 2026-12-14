@@ -124,6 +124,78 @@ async fn commit_status_rate_limit_is_an_error_and_stops_remaining_lookups() {
         .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn pausing_between_graphql_and_commit_status_leaves_the_probe_unanswered() {
+    struct RestoreThreadOverride;
+    impl Drop for RestoreThreadOverride {
+        fn drop(&mut self) {
+            boss_github::set_github_traffic_enabled_for_thread_for_test(None);
+        }
+    }
+    let _restore = RestoreThreadOverride;
+
+    let rest_calls = Arc::new(AtomicUsize::new(0));
+    let probe = probe_with(Arc::new({
+        let rest_calls = rest_calls.clone();
+        move |args| {
+            let result = if let Some(query) = graphql_query(&args) {
+                let query = query.clone();
+                boss_github::set_github_traffic_enabled_for_thread_for_test(Some(false));
+                output(
+                    true,
+                    answer(&query, |n| {
+                        let mut node = open_node(n);
+                        node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] =
+                            serde_json::json!([]);
+                        node
+                    }),
+                    "",
+                )
+            } else {
+                rest_calls.fetch_add(1, Ordering::SeqCst);
+                output(true, serde_json::json!({"state": "success", "total_count": 1}), "")
+            };
+            Box::pin(async move { result })
+        }
+    }));
+    let results = probe.probe_batch(&urls(1)).await;
+    let result = results.values().next().expect("one PR");
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|err| boss_github::is_github_paused_message(err)),
+        "paused commit-status lookup must fail as unanswered, got {result:?}"
+    );
+    assert_eq!(
+        rest_calls.load(Ordering::SeqCst),
+        0,
+        "output() must fail the REST spawn at the pause gate before the test runner"
+    );
+}
+
+/// The merge probe wrapper must not bypass availability observation when
+/// the process-wide pause short-circuits it before `gh_output`.
+#[tokio::test]
+async fn paused_output_is_recorded_as_an_unobserved_github_call() {
+    let probe = CommandMergeProbe::new();
+    let observation = Arc::new(boss_github::availability::Observation::default());
+    boss_github::with_github_traffic_enabled_for_test(false, async {
+        boss_github::availability::observe(observation.clone(), async {
+            let err = probe
+                .output(&["pr", "view", "https://github.com/spinyfin/mono/pull/4837"])
+                .await
+                .expect_err("paused traffic must short-circuit the merge probe");
+            assert!(boss_github::is_github_paused_io(&err));
+        })
+        .await;
+    })
+    .await;
+    assert!(
+        observation.unreachable(),
+        "a pause observed through the merge-probe wrapper must interrupt the pass"
+    );
+}
+
 fn merged_node(number: u64) -> serde_json::Value {
     serde_json::json!({
         "state": "MERGED",

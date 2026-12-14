@@ -1278,7 +1278,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 result_summary: Some(format!("Review deferred: {reason}")),
                 attention: None,
                 slot_id: None,
-                spawn_config: Some(spawn_config),
+                spawn_config: None,
             });
         }
 

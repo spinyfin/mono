@@ -398,6 +398,37 @@ impl ExecutionCoordinator {
                 // is false for this outcome (slot_id = None), so the tail
                 // below frees the pool slot idempotently.
             }
+            // Compose observed a hold (paused GitHub traffic) and returned
+            // without spawning a pane. Park the row back at `ready` and
+            // skip launch admission, pre-start success, and launch-config
+            // persistence — none of those apply to a run that never started.
+            Ok(outcome) if outcome.wait_state == RunWaitState::Deferred => {
+                if let Err(err) = self
+                    .record_run_completion(&execution, &run, &lease, &worker_id, outcome, &adapter)
+                    .await
+                {
+                    tracing::error!(
+                        ?err,
+                        execution_id = %execution.id,
+                        run_id = %run.id,
+                        worker_id = %worker_id,
+                        "failed to record deferred execution completion"
+                    );
+                }
+                self.dispatch_events
+                    .emit(
+                        DispatchEvent::new(Stage::PaneSpawned, DispatchOutcome::Skipped, &execution.id)
+                            .with_work_item(&execution.work_item_id)
+                            .with_worker(&worker_id)
+                            .with_cube_lease(&lease.lease_id)
+                            .with_cube_workspace(&lease.workspace_id)
+                            .with_details(serde_json::json!({
+                                "run_id": run.id,
+                                "deferred": true,
+                            })),
+                    )
+                    .await;
+            }
             Ok(outcome) => {
                 if let Err(error) = self.work_db.record_verified_cli_launch(&streak_key.driver) {
                     tracing::warn!(?error, "successful launch admission could not be stored");
