@@ -353,7 +353,7 @@ impl WorkDb {
     ///     (design §Q1 "Probe-pool extension").
     pub fn list_chores_blocked_on_ci_failure(&self) -> Result<Vec<PendingMergeCheck>> {
         self.query_pending_merge_checks(
-            "t.status = 'blocked' AND t.blocked_reason IN ('ci_failure', 'ci_failure_exhausted')",
+            "t.status = 'blocked' AND t.blocked_reason IN ('ci_failure', 'ci_failure_exhausted', 'waiting_main_ci')",
         )
     }
 
@@ -2561,7 +2561,7 @@ pub(crate) fn clear_blocked_ci_failure_in_tx(
                 updated_at         = ?3
           WHERE id = ?1
             AND status = 'blocked'
-            AND blocked_reason IN ('ci_failure', 'ci_failure_exhausted')
+            AND blocked_reason IN ('ci_failure', 'ci_failure_exhausted', 'waiting_main_ci')
             AND (?4 = 0 OR blocked_reason = 'ci_failure_exhausted')
             AND pr_url = ?2
             AND deleted_at IS NULL",

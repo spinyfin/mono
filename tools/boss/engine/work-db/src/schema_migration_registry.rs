@@ -407,6 +407,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: ci_main_red_wait::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: ci_main_red_wait::migrate,
+        },
+        Migration {
             id: ci_merge_rebase::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_merge_rebase::migrate,

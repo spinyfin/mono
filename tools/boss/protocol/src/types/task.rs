@@ -1967,6 +1967,13 @@ pub struct StatusReasonSummary {
     /// Dispatch reason behind an open revision summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_wait_reason: Option<String>,
+    /// Optional external URL explaining the block/wait (e.g. a failing `main`
+    /// CI build when waiting for `main` to go green).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_url: Option<String>,
+    /// Optional label for `link_url` (e.g. `"Failing main build"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_label: Option<String>,
 }
 
 /// Input to the `SetTaskDocPointer` RPC: point a work item at its

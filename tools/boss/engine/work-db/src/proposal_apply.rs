@@ -1685,6 +1685,11 @@ fn apply_run_done(
     {
         return Ok(ApplyDecision::Rejected(err.to_string()));
     }
+    if boss_protocol::run_done_main_red_claim(payload_json).is_some()
+        && let Err(err) = super::ci_main_red_wait::validate_claim_for_execution(tx, &execution)
+    {
+        return Ok(ApplyDecision::Rejected(err.to_string()));
+    }
     let progression_run = execution.kind == boss_protocol::ExecutionKind::Progression;
     if progression_run
         && let Some(reason) = super::progression_done::refuse_progression_done(tx, &execution, &payload, payload_json)?

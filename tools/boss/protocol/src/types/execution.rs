@@ -360,6 +360,11 @@ pub const EXECUTION_KIND_ANSWER_AGENT: &str = "answer_agent";
 /// attempt supersedes the verdict.
 pub const BLOCKED_REASON_CI_FLAKY_RETRIGGERED: &str = "ci_flaky_retriggered";
 
+/// `tasks.blocked_reason` literal stamped when a CI-fix revision (or a PR
+/// whose only failing check is known-red on `main`) is waiting for a later
+/// `main` build to pass the failing check before resuming.
+pub const BLOCKED_REASON_WAITING_MAIN_CI: &str = "waiting_main_ci";
+
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CreateExecutionInput {

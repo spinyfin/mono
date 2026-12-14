@@ -1843,6 +1843,10 @@ mod floor_tests {
                     .unwrap();
             }),
         ));
+        steps.push((
+            super::super::ci_main_red_wait::MIGRATION_ID,
+            Box::new(|c| super::super::ci_main_red_wait::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

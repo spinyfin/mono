@@ -4,14 +4,33 @@ pub(crate) fn revision_conflict_notice(
     db: &crate::work::WorkDb,
     execution: &crate::work::WorkExecution,
 ) -> anyhow::Result<String> {
+    let mut notice = String::new();
     let root = db
         .get_revision_chain_root_task_id(&execution.work_item_id)
         .unwrap_or_else(|| execution.work_item_id.clone());
+    if let Some(wait) = db.latest_resolved_main_red_wait_for_item(&execution.work_item_id)?
+        && let Some(green_sha) = wait.resolved_main_sha.as_deref()
+    {
+        let short_fail = wait.failing_main_sha.get(..12).unwrap_or(&wait.failing_main_sha);
+        let short_green = green_sha.get(..12).unwrap_or(green_sha);
+        let build_ref = wait
+            .resolved_main_build_url
+            .as_deref()
+            .map(|url| format!(" ({url})"))
+            .unwrap_or_default();
+        notice.push_str(&format!(
+            "**Resumed after `main` went green:** this revision waited for `main` to pass `{}` \
+             (previously failing on `{short_fail}`). `main` passed `{}` at `{short_green}`{build_ref}. \
+             Rebase this PR onto the new `main` with `\"$CUBE_BIN\" workspace local-rebase --pr <bound-pr-number> --json` \
+             before pushing or verifying CI.\n\n",
+            wait.check_name, wait.check_name
+        ));
+    }
     let Some(snapshot) = db.get_pr_status_snapshot(&root)? else {
-        return Ok(String::new());
+        return Ok(notice);
     };
     if snapshot.mergeable.as_deref() != Some("CONFLICTING") && snapshot.merge_state_status.as_deref() != Some("DIRTY") {
-        return Ok(String::new());
+        return Ok(notice);
     }
     let files = db.revision_conflicting_files(&execution.work_item_id)?;
     let files = if files.is_empty() {
@@ -19,9 +38,10 @@ pub(crate) fn revision_conflict_notice(
     } else {
         format!("Previously diagnosed conflicting files: {}.", files.join(", "))
     };
-    Ok(format!(
+    notice.push_str(&format!(
         "**Conflict known at dispatch:** the engine's last observation of this PR reports a conflict with its base branch. {files} Rebase first, preserve both sides, and verify the pushed PR is mergeable before declaring delivery.\n\n"
-    ))
+    ));
+    Ok(notice)
 }
 
 pub(super) const REBASE_FIRST: &str = r#"

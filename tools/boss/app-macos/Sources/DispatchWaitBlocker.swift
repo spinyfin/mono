@@ -124,6 +124,8 @@ struct StatusReasonSummary: Hashable {
     let waitChain: [WaitBlockerRef]
     let nextActor: String?
     let reasonUnknown: Bool
+    let linkURL: String?
+    let linkLabel: String?
 
     init(
         tone: String,
@@ -132,7 +134,9 @@ struct StatusReasonSummary: Hashable {
         blockers: [WaitBlockerRef] = [],
         waitChain: [WaitBlockerRef] = [],
         nextActor: String? = nil,
-        reasonUnknown: Bool = false
+        reasonUnknown: Bool = false,
+        linkURL: String? = nil,
+        linkLabel: String? = nil
     ) {
         self.tone = tone
         self.summary = summary
@@ -141,6 +145,17 @@ struct StatusReasonSummary: Hashable {
         self.waitChain = waitChain
         self.nextActor = nextActor
         self.reasonUnknown = reasonUnknown
+        self.linkURL = linkURL
+        self.linkLabel = linkLabel
+    }
+
+    var parsedLinkURL: URL? {
+        guard let raw = linkURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? "")
+        else { return nil }
+        return url
     }
 
     static func parse(_ raw: Any?) -> Self? {
@@ -159,7 +174,9 @@ struct StatusReasonSummary: Hashable {
             blockers: blockers,
             waitChain: waitChain,
             nextActor: payload["next_actor"] as? String,
-            reasonUnknown: (payload["reason_unknown"] as? Bool) ?? false
+            reasonUnknown: (payload["reason_unknown"] as? Bool) ?? false,
+            linkURL: payload["link_url"] as? String,
+            linkLabel: payload["link_label"] as? String
         )
     }
 }

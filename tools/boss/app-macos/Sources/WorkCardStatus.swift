@@ -439,9 +439,22 @@ struct WorkCardStatus: Equatable, Identifiable {
                         result.grantCiFixDisabledReason = "A CI-fix revision is already queued or running"
                     }
                 }
-                if task.hasInProgressCiFixRevision {
+                if task.blockedReason == "waiting_main_ci", let summary = task.blockedStatusSummary {
+                    result.tone = .pending
+                    result.summary = "CI: \(summary.summary)"
+                    if let url = summary.parsedLinkURL {
+                        result.blockerLinks.append(
+                            BuildLink(name: summary.linkLabel ?? "Failing main build", url: url)
+                        )
+                    }
+                } else if task.hasInProgressCiFixRevision {
                     result.ciFixRevisionStatus = task.inProgressRevisionStatus?.summary
                         ?? "CI-fix revision is queued"
+                    if let rev = task.inProgressRevisionStatus, let url = rev.parsedLinkURL {
+                        result.blockerLinks.append(
+                            BuildLink(name: rev.linkLabel ?? "Failing main build", url: url)
+                        )
+                    }
                 }
             case "in_progress":
                 result = Self(id: .ci, tone: .progress, symbol: "clock", summary: "CI: checks running")
@@ -1259,6 +1272,11 @@ struct WorkCardStatus: Equatable, Identifiable {
                 link: pr
             )
             result.blockerLinks = blockerLinks(from: engineStatus.blockers)
+            if let url = engineStatus.parsedLinkURL {
+                result.blockerLinks.append(
+                    BuildLink(name: engineStatus.linkLabel ?? "Failing main build", url: url)
+                )
+            }
             return result
         }
         let blocked = active && task.inRevisionBlockedOnly

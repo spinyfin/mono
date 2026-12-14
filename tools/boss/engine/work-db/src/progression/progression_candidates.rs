@@ -438,7 +438,12 @@ fn classify_sql(a: &str, root: &str, attention: ClassifyAttention<'_>, include_c
            WHEN {recovery} THEN 'S14_worker_recovery'
            WHEN {a}.status = 'in_review' AND {a}.pr_mergeable_state = 'conflicting'
                 AND NOT ({open_deferral}) THEN 'S5_merge_conflict'
-           WHEN {a}.status = 'in_review' AND {a}.ci_required_state = 'fail' THEN 'S6_ci_failure'
+           WHEN {a}.status = 'in_review' AND {a}.ci_required_state = 'fail'
+                AND NOT EXISTS (
+                    SELECT 1 FROM ci_main_red_waits mw
+                     WHERE mw.status = 'waiting'
+                       AND (mw.work_item_id = {a}.id OR mw.parent_work_item_id = {a}.id)
+                ) THEN 'S6_ci_failure'
            WHEN {a}.status = 'in_review' AND {review_churn} THEN 'S16_review_churn'
            ELSE NULL
          END"

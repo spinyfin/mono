@@ -22,8 +22,8 @@ use boss_github::pr_url::repo_pr_label;
 use boss_metrics::population_timing::{PopulationTrace, elapsed_ms, segment};
 use boss_protocol::{
     BLOCKED_REASON_AWAITING_GATEKEEPER, BLOCKED_REASON_CI_FLAKY_RETRIGGERED, BLOCKED_REASON_EXECUTION_RECOVERY_FAILED,
-    DispatchWaitBlocker, ExecutionStatus, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, StatusReasonSummary, Task, TaskKind,
-    TaskRuntime, TaskStatus, WaitBlockerRef,
+    BLOCKED_REASON_WAITING_MAIN_CI, DispatchWaitBlocker, ExecutionStatus, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT,
+    StatusReasonSummary, Task, TaskKind, TaskRuntime, TaskStatus, WaitBlockerRef,
 };
 
 use super::wait_root::{WaitRoot, resolve_among};
@@ -192,7 +192,7 @@ pub(super) fn blocked_state(reason: Option<&str>) -> (String, &'static str) {
         .map(short_blocked_label)
         .unwrap_or_else(|| "blocked: reason unknown".to_owned());
     let actor = match reason {
-        Some(BLOCKED_REASON_CI_FLAKY_RETRIGGERED) => NEXT_ACTOR_EXTERNAL,
+        Some(BLOCKED_REASON_CI_FLAKY_RETRIGGERED | BLOCKED_REASON_WAITING_MAIN_CI) => NEXT_ACTOR_EXTERNAL,
         Some("ci_failure" | "dependency") => NEXT_ACTOR_BOSS,
         _ => NEXT_ACTOR_HUMAN,
     };
@@ -283,6 +283,7 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         "ci_failure" => Some(("pending", "CI failure repair in progress")),
         "ci_failure_exhausted" => Some(("attention", "CI auto-fix exhausted")),
         BLOCKED_REASON_CI_FLAKY_RETRIGGERED => Some(("pending", "CI re-run after flaky failure")),
+        BLOCKED_REASON_WAITING_MAIN_CI => Some(("pending", "waiting for main CI")),
         "deletion_signoff" => Some(("attention", "awaiting deletion sign-off")),
         "awaiting_operator_answer" => Some(("attention", "awaiting your answer")),
         BLOCKED_REASON_AWAITING_GATEKEEPER => Some(("attention", "awaiting gatekeeper decision")),
@@ -591,6 +592,7 @@ fn classify_blocked_task(
     gating_ids: Option<&[String]>,
     blocker_rows: &HashMap<String, BlockerRow>,
     walked: Option<&WaitRoot>,
+    main_red_waits: &HashMap<String, CiMainRedWait>,
     for_revision_surface: bool,
 ) -> StatusReasonSummary {
     let raw_reason = task.blocked_reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -602,6 +604,37 @@ fn classify_blocked_task(
         .map(str::to_owned);
 
     match raw_reason {
+        Some(BLOCKED_REASON_WAITING_MAIN_CI) => {
+            if let Some(wait) = main_red_waits.get(&task.id) {
+                let short_sha = wait.failing_main_sha.get(..12).unwrap_or(&wait.failing_main_sha);
+                let summary = format!("waiting for main to pass {}", wait.check_name);
+                let detail_text = format!("main red: {} on {short_sha}", wait.check_name);
+                let link_label = wait
+                    .failing_main_build_url
+                    .as_ref()
+                    .map(|_| format!("Failing main build ({})", wait.check_name));
+                return StatusReasonSummary::builder()
+                    .tone("pending")
+                    .summary(summary)
+                    .detail(detail_text)
+                    .next_actor(NEXT_ACTOR_EXTERNAL)
+                    .maybe_link_url(wait.failing_main_build_url.clone())
+                    .maybe_link_label(link_label)
+                    .build();
+            }
+            let summary = detail
+                .as_deref()
+                .and_then(|d| d.strip_prefix("main red: "))
+                .filter(|c| !c.is_empty())
+                .map(|check| format!("waiting for main to pass {check}"))
+                .unwrap_or_else(|| "waiting for main CI".to_owned());
+            StatusReasonSummary::builder()
+                .tone("pending")
+                .summary(summary)
+                .maybe_detail(detail)
+                .next_actor(NEXT_ACTOR_EXTERNAL)
+                .build()
+        }
         Some("dependency") => {
             let mut blockers = Vec::new();
             let mut missing_ids = Vec::new();
@@ -695,6 +728,7 @@ fn summarize_open_revisions(
     gating_by_item: &HashMap<String, Vec<String>>,
     blocker_rows: &HashMap<String, BlockerRow>,
     wait_roots: &HashMap<String, WaitRoot>,
+    main_red_waits: &HashMap<String, CiMainRedWait>,
 ) -> StatusReasonSummary {
     let blocked: Vec<&Task> = revisions
         .iter()
@@ -718,6 +752,7 @@ fn summarize_open_revisions(
                     gating_by_item.get(&rev.id).map(Vec::as_slice),
                     blocker_rows,
                     wait_roots.get(&rev.id),
+                    main_red_waits,
                     true,
                 );
                 (*rev, summary)
@@ -912,9 +947,13 @@ pub(crate) fn attach(
     //    blocker ids already named on open revisions' runtimes.
     let mut dep_item_ids: Vec<String> = Vec::new();
     let mut blocker_ids: Vec<String> = Vec::new();
+    let mut main_red_ids: Vec<String> = Vec::new();
     for t in tasks.iter().chain(chores.iter()) {
         if t.status == TaskStatus::Blocked && t.blocked_reason.as_deref() == Some("dependency") {
             dep_item_ids.push(t.id.clone());
+        } else if t.status == TaskStatus::Blocked && t.blocked_reason.as_deref() == Some(BLOCKED_REASON_WAITING_MAIN_CI)
+        {
+            main_red_ids.push(t.id.clone());
         } else if t.kind == TaskKind::Revision
             && t.status.can_still_change_pr()
             && let Some(rt) = runtimes.get(t.id.as_str())
@@ -929,6 +968,11 @@ pub(crate) fn attach(
     }
     dep_item_ids.sort();
     dep_item_ids.dedup();
+    main_red_ids.sort();
+    main_red_ids.dedup();
+
+    let main_red_refs: Vec<&str> = main_red_ids.iter().map(String::as_str).collect();
+    let main_red_waits = crate::ci_main_red_wait::active_waits_by_work_item(conn, &main_red_refs)?;
 
     let started = Instant::now();
     let needs_lookups = !dep_item_ids.is_empty() || !blocker_ids.is_empty();
@@ -964,7 +1008,14 @@ pub(crate) fn attach(
     let mut root_rev_summaries: HashMap<String, StatusReasonSummary> = HashMap::new();
     for (root_id, rev_indices) in &open_revs_by_root {
         let revs: Vec<&Task> = rev_indices.iter().map(|&idx| &tasks[idx]).collect();
-        let summary = summarize_open_revisions(&revs, runtimes, &gating_by_item, &blocker_rows, &wait_roots);
+        let summary = summarize_open_revisions(
+            &revs,
+            runtimes,
+            &gating_by_item,
+            &blocker_rows,
+            &wait_roots,
+            &main_red_waits,
+        );
         root_rev_summaries.insert(root_id.clone(), summary);
     }
 
@@ -977,6 +1028,7 @@ pub(crate) fn attach(
                 gating_by_item.get(&task.id).map(Vec::as_slice),
                 &blocker_rows,
                 wait_roots.get(&task.id),
+                &main_red_waits,
                 false,
             )));
         } else {
@@ -1042,6 +1094,7 @@ mod tests {
         "ci_failure",
         "ci_failure_exhausted",
         BLOCKED_REASON_CI_FLAKY_RETRIGGERED,
+        BLOCKED_REASON_WAITING_MAIN_CI,
         "deletion_signoff",
         "awaiting_operator_answer",
         BLOCKED_REASON_AWAITING_GATEKEEPER,
@@ -1608,5 +1661,70 @@ mod tests {
         let reason = card.review_blocked_reason.as_deref().unwrap();
         assert!(reason.contains("conflict fix failed"), "{reason}");
         assert!(reason.contains("request merge to retry the conflict fix"), "{reason}");
+    }
+
+    #[test]
+    fn waiting_main_ci_projects_wait_reason_and_failing_main_build_link() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let product = make_product(&db, "MainRed");
+        let parent = make_chore(&db, &product.id, "Unrelated PR");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/brianduff/isse/pull/77', ci_required_state = 'fail' WHERE id = ?1",
+                [&parent.id],
+            )
+            .unwrap();
+        }
+        let rev = make_revision(&db, &parent.id, "Fix bazel-build-test");
+        let exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&rev.id)
+                    .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .repo_remote_url("https://github.com/brianduff/isse.git")
+                    .pr_url("https://github.com/brianduff/isse/pull/77")
+                    .build(),
+            )
+            .unwrap();
+        let claim = boss_protocol::MainRedClaim {
+            main_commit: "98d12bff94ab1234567890abcdef1234567890ab".to_owned(),
+            check_name: "bazel-build-test".to_owned(),
+        };
+        db.record_main_red_wait(
+            &exec.id,
+            &claim,
+            "brianduff/isse",
+            "98d12bff94ab1234567890abcdef1234567890ab",
+            Some("https://buildkite.com/brianduff/isse/builds/36089"),
+            "Reproduces on unmodified main",
+        )
+        .unwrap();
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let rev_card = tree.tasks.iter().find(|t| t.id == rev.id).unwrap();
+        let rev_summary = rev_card.blocked_status_summary.as_ref().expect("rev summary");
+        assert_eq!(rev_summary.tone, "pending");
+        assert_eq!(rev_summary.summary, "waiting for main to pass bazel-build-test");
+        assert_eq!(
+            rev_summary.link_url.as_deref(),
+            Some("https://buildkite.com/brianduff/isse/builds/36089")
+        );
+        assert_eq!(
+            rev_summary.link_label.as_deref(),
+            Some("Failing main build (bazel-build-test)")
+        );
+
+        let parent_card = tree.chores.iter().find(|t| t.id == parent.id).unwrap();
+        let in_prog = parent_card
+            .in_progress_revision_status
+            .as_ref()
+            .expect("parent reflects waiting revision");
+        assert_eq!(in_prog.summary, "waiting for main to pass bazel-build-test");
+        assert_eq!(
+            in_prog.link_url.as_deref(),
+            Some("https://buildkite.com/brianduff/isse/builds/36089")
+        );
     }
 }

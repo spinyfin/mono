@@ -1719,6 +1719,7 @@ fn compose_revision_directive(
             bazel_workspace,
             ci_fix_detailed_brief,
             slim_worker_brief,
+            run_done_proposals_seam_enabled,
             applications,
         ));
         if let WorkItem::Task(task) | WorkItem::Chore(task) = work_item
@@ -2220,6 +2221,7 @@ fn compose_ci_remediation_fragment(
         bazel_workspace,
         detailed,
         slim_worker_brief,
+        true,
         &mut Default::default(),
     )
 }
@@ -2229,6 +2231,7 @@ fn compose_ci_remediation_fragment_with_evidence(
     bazel_workspace: Option<bool>,
     detailed: bool,
     slim_worker_brief: bool,
+    run_done_proposals_seam_enabled: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
@@ -2499,6 +2502,18 @@ fn compose_ci_remediation_fragment_with_evidence(
                 `\"$BOSS_BIN\" engine ci mark-failed --attempt-id <attempt-id> --reason <reason>` \
                 and stop. Do NOT push.\n",
         );
+        if run_done_proposals_seam_enabled {
+            out.push_str(
+                "   - **Failure reproduces on unmodified `main`** → do NOT relax assertions or weaken \
+                    tests. Confirm the failure reproduces on unmodified `main`, then end the run with \
+                    `\"$BOSS_BIN\" propose done --outcome blocked --main-red-commit <main-sha> \
+                    --main-red-check \"<failing-check-name>\" --summary \"<one-line explanation>\"` \
+                    (do NOT pass `--question` and do NOT push). The engine verifies `main`'s own CI \
+                    status for that check; when `main` is actually red, the revision waits without \
+                    spending CI-fix budget or asking the owner, and automatically resumes rebased on \
+                    the new `main` once `main` passes that check.\n",
+            );
+        }
         out.push_str("2. No `test_command` context is available here; rely on CI to verify the push.\n");
         out.push_str(&format!(
             "3. Push your fix via step 5 of the revision directive (push to the parent branch \
