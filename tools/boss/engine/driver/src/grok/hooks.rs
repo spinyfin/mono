@@ -659,7 +659,7 @@ mod tests {
             "revision PR-redirect must set {PR_REDIRECT_REVISION_ENV}: {}",
             guards[2].command
         );
-        assert_eq!(guards[2].command, REVISION_PR_GUARD_COMMAND);
+        assert_eq!(guards[3].command, REVISION_PR_GUARD_COMMAND);
     }
 
     #[test]
