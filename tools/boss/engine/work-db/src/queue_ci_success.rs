@@ -57,7 +57,7 @@ impl WorkDb {
         let evidence = payload
             .queue_ci_evidence
             .as_ref()
-            .context(queue_ci_evidence::REQUIRED)?;
+            .context(queue_ci_evidence::required_message())?;
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
             verify(github, jobs, &attempt, evidence),

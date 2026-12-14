@@ -1489,9 +1489,9 @@ impl ServerState {
         merge_when_ready::set_merge_transient_retry_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG),
         );
-        boss_work_db::queue_ci_evidence::set_worker_merge_engine_handoff_enabled(
-            feature_flags.is_enabled(boss_feature_flags::WORKER_MERGE_ENGINE_HANDOFF_FLAG),
-        );
+        let worker_merge_handoff = feature_flags.is_enabled(boss_feature_flags::WORKER_MERGE_ENGINE_HANDOFF_FLAG);
+        boss_work_db::queue_ci_evidence::set_worker_merge_engine_handoff_enabled(worker_merge_handoff);
+        boss_engine_driver::claude::set_worker_merge_engine_handoff_enabled(worker_merge_handoff);
         boss_engine_merge_poller::set_sweep_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_SWEEP_FLAG),
         );

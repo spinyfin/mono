@@ -40,10 +40,24 @@ pub(crate) async fn with_merge_transient_retry_enabled<F: std::future::Future>(e
 /// Schedule through the existing poller. Each attempt uses the normal executor
 /// and gh_output budget accounting; there is no unmetered retry loop.
 pub fn schedule_merge_retry(db: &WorkDb, intent_id: &str, error: &MergeNotAnswered, now: i64) -> Result<bool> {
+    schedule_merge_retry_not_before(db, intent_id, error, now, now)
+}
+
+/// Like [`schedule_merge_retry`], clamping the scheduled retry to be no earlier
+/// than `min_not_before` (for example an active engine-wide rate-limit cooldown
+/// end) so persisted retry timestamps agree with the cooldown gate.
+pub fn schedule_merge_retry_not_before(
+    db: &WorkDb,
+    intent_id: &str,
+    error: &MergeNotAnswered,
+    now: i64,
+    min_not_before: i64,
+) -> Result<bool> {
     if !merge_transient_retry_enabled() {
         return Ok(false);
     }
-    db.schedule_github_merge_retry(intent_id, now, merge_retry_not_before(error, now), error.retry_reason())
+    let not_before = merge_retry_not_before(error, now).max(min_not_before);
+    db.schedule_github_merge_retry(intent_id, now, not_before, error.retry_reason())
 }
 
 /// Earliest time this error may be retried, using deadlines annotated into

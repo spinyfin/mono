@@ -411,3 +411,35 @@ fn rate_limited_required_check_read_is_unanswered() {
         Some(MergeFailure::NotAnswered(_))
     ));
 }
+
+#[tokio::test]
+async fn unanswered_required_checks_read_aborts_only_when_rate_limit_guard_is_on() {
+    // Guard ON: abort before calling merge when required-checks read is unanswered.
+    let guard_on = Script(Mutex::new(
+        vec![Step::Probe("BLOCKED"), Step::ChecksUnanswered("HTTP 502: Bad Gateway")].into(),
+    ));
+    let err = orchestrate_with_guard(&guard_on, "https://github.com/example/repo/pull/42", None, true)
+        .await
+        .unwrap_err();
+    assert!(guard_on.0.lock().unwrap().is_empty(), "unused GitHub calls");
+    assert!(
+        err.downcast_ref::<MergeNotAnswered>()
+            .is_some_and(|e| e.to_string().contains("HTTP 502")),
+        "{err:#}"
+    );
+
+    // Guard OFF: ignore the unanswered required-checks read and proceed to arm auto-merge.
+    let guard_off = Script(Mutex::new(
+        vec![
+            Step::Probe("BLOCKED"),
+            Step::ChecksUnanswered("HTTP 502: Bad Gateway"),
+            Step::Merge(MergeMode::Auto, Ok(())),
+        ]
+        .into(),
+    ));
+    let ok = orchestrate_with_guard(&guard_off, "https://github.com/example/repo/pull/42", None, false)
+        .await
+        .unwrap();
+    assert!(guard_off.0.lock().unwrap().is_empty(), "unused GitHub calls");
+    assert_eq!(ok.head_sha, "head");
+}

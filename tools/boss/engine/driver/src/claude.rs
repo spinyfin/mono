@@ -624,7 +624,8 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
 
 mod pr_guards;
 pub use pr_guards::{
-    PR_REDIRECT_GUARD_COMMAND, PR_REDIRECT_REVISION_ENV, REVISION_PR_GUARD_COMMAND, pr_redirect_guard_command,
+    PR_REDIRECT_ALLOW_MERGE_ENV, PR_REDIRECT_GUARD_COMMAND, PR_REDIRECT_REVISION_ENV, REVISION_PR_GUARD_COMMAND,
+    pr_redirect_guard_command, set_worker_merge_engine_handoff_enabled, worker_merge_engine_handoff_enabled,
 };
 
 /// Inline Python decision hook for static-analysis-only reviewer sessions.

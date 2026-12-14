@@ -296,8 +296,9 @@ async fn rate_limited_remerge_backs_off_under_merge_mutation_rate_limit_guard() 
     let cooldown = boss_engine_merge_poller::Cooldown::new();
 
     // First attempt hits GitHub, receives rate limit, activates cooldown,
-    // schedules a persisted retry with the card's rate-limit status, and keeps
+    // schedules a persisted retry no earlier than the cooldown end, and keeps
     // the standing merge request intact without lapsing it.
+    let now_before = boss_engine_utils::epoch_time::now_epoch_secs();
     let first = remerge_with_guard(
         &db,
         &candidate,
@@ -322,6 +323,11 @@ async fn rate_limited_remerge_backs_off_under_merge_mutation_rate_limit_guard() 
         .active_merge_intent(id, PR)
         .unwrap()
         .expect("rate limit must not cancel the standing request");
+    let cooldown_secs = boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs() as i64;
+    assert!(
+        !db.merge_retry_due(&active.id, now_before + cooldown_secs - 1).unwrap(),
+        "scheduled retry must not be due before the rate-limit cooldown ends"
+    );
     let detail = active
         .detail
         .as_deref()

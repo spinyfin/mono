@@ -186,7 +186,7 @@ pub(super) async fn handle_mark_ci_remediation_retriggered(ctx: Dispatch, req: F
                          use `boss engine ci mark-failed --attempt-id {attempt_id} --reason <reason> \
                          --queue-ci-evidence-file <path>`. {required}",
                         kind = failure_kind.as_deref().unwrap_or("queue-side"),
-                        required = boss_work_db::queue_ci_evidence::REQUIRED,
+                        required = boss_work_db::queue_ci_evidence::required_message(),
                     ),
                 },
             );

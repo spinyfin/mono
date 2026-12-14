@@ -24,7 +24,8 @@ mod waiting;
 #[cfg(test)]
 pub(crate) use retry::with_merge_transient_retry_enabled;
 pub use retry::{
-    merge_retry_not_before, merge_transient_retry_enabled, schedule_merge_retry, set_merge_transient_retry_enabled,
+    merge_retry_not_before, merge_transient_retry_enabled, schedule_merge_retry, schedule_merge_retry_not_before,
+    set_merge_transient_retry_enabled,
 };
 pub use waiting::resume_waiting_merge;
 

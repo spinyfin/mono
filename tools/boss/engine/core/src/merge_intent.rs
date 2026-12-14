@@ -29,7 +29,7 @@ use boss_protocol::{
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{
     DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
-    merge_transient_retry_enabled, schedule_merge_retry,
+    merge_transient_retry_enabled, schedule_merge_retry_not_before,
 };
 use crate::work::{
     MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm,
@@ -1147,7 +1147,7 @@ async fn remerge_with_guard(
         {
             let error = err.downcast_ref::<MergeNotAnswered>().expect("typed temporary error");
             let rate_limited = guard.enabled && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}"));
-            if rate_limited {
+            let min_not_before = if rate_limited {
                 guard.cooldown.start(
                     std::time::Instant::now(),
                     boss_engine_merge_poller::MERGE_DISARM_COOLDOWN,
@@ -1160,7 +1160,10 @@ async fn remerge_with_guard(
                     error = %error,
                     "merge intent: GitHub rate limited automatic merge; standing down until cooldown ends",
                 );
-            }
+                now.saturating_add(boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs() as i64)
+            } else {
+                now
+            };
             if merge_transient_retry_enabled() {
                 if !rate_limited {
                     tracing::warn!(
@@ -1171,7 +1174,7 @@ async fn remerge_with_guard(
                         "merge intent: GitHub did not answer the merge requested again for a standing request",
                     );
                 }
-                if schedule_merge_retry(db, &intent.id, error, now)? {
+                if schedule_merge_retry_not_before(db, &intent.id, error, now, min_not_before)? {
                     return Ok(Some(Settled::RetryScheduled));
                 }
                 forget_unanswered_remerges(&intent.id);

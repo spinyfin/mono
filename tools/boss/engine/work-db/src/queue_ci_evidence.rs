@@ -55,11 +55,25 @@ pub const EVIDENCE_UNAVAILABLE: &str = r#"
 Evidence-unavailable escalation: if an undeclared job has no accepted evidence command, declare the run `"$BOSS_BIN" propose done --outcome blocked --summary "evidence-unavailable: <job, refused command, exit code and error output>"` without `--queue-ci-evidence-file`. An accepted declaration records no CI verdict and parks the work for a human. Never substitute a printed marker for a proposal. This is not a delivery path: `delivered` and `engine ci mark-failed` still require verification evidence. If the blocked section of this run prompt gives only `propose blocked` (completion declarations are off), call that with the same detail and stop your turn instead.
 "#;
 
-pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, declare the run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"evidence-unavailable: <job, refused command, exit code and error output>\"` without --queue-ci-evidence-file. That records no CI verdict and parks the work for a human; it does not permit delivery or `engine ci mark-failed`, which still require evidence. Never substitute a printed marker for a proposal. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged verified heads to the engine via `\"$BOSS_BIN\" propose done --outcome delivered --summary <summary> --queue-ci-evidence-file <path>` and must never run `gh pr merge`, arm auto-merge, or call `enqueuePullRequest` directly; no queue receipt is required for this handoff (the engine owns merge-queue resubmission through its standing merge-request path and respects withdrawn requests). For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
+macro_rules! required_guidance {
+    ($handoff:expr) => {
+        concat!(
+            "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, declare the run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"evidence-unavailable: <job, refused command, exit code and error output>\"` without --queue-ci-evidence-file. That records no CI verdict and parks the work for a human; it does not permit delivery or `engine ci mark-failed`, which still require evidence. Never substitute a printed marker for a proposal. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). ",
+            $handoff,
+            " For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.",
+        )
+    };
+}
+
+pub const REQUIRED: &str = required_guidance!(
+    "Workers hand both changed and unchanged verified heads to the engine via `\"$BOSS_BIN\" propose done --outcome delivered --summary <summary> --queue-ci-evidence-file <path>` and must never run `gh pr merge`, arm auto-merge, or call `enqueuePullRequest` directly; no queue receipt is required for this handoff (the engine owns merge-queue resubmission through its standing merge-request path and respects withdrawn requests)."
+);
 
 /// Legacy verification guidance restored when `worker_merge_engine_handoff` is
 /// disabled via its runtime kill switch.
-pub const REQUIRED_LEGACY: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, declare the run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"evidence-unavailable: <job, refused command, exit code and error output>\"` without --queue-ci-evidence-file. That records no CI verdict and parks the work for a human; it does not permit delivery or `engine ci mark-failed`, which still require evidence. Never substitute a printed marker for a proposal. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt. For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
+pub const REQUIRED_LEGACY: &str = required_guidance!(
+    "Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt."
+);
 
 /// Active queue-CI verification guidance for the current value of the
 /// `worker_merge_engine_handoff` kill switch.
@@ -278,6 +292,7 @@ fn validate_evidence_with_ci(
     evidence: &QueueCiEvidence,
     verified_ci: Option<&super::queue_ci_success::VerifiedQueueCi>,
 ) -> Result<()> {
+    let required_msg = required_message();
     let ci_passed = verified_ci.is_some_and(|ci| ci.covers(attempt, evidence));
     for sha in [
         &evidence.main_sha,
@@ -287,7 +302,7 @@ fn validate_evidence_with_ci(
     ] {
         anyhow::ensure!(
             sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "{REQUIRED} Use full commit SHAs."
+            "{required_msg} Use full commit SHAs."
         );
     }
     if attempt.failure_kind.as_deref() == Some("merge_queue_rebounce")
@@ -295,12 +310,12 @@ fn validate_evidence_with_ci(
     {
         anyhow::ensure!(
             *queue_sha == evidence.queue_sha,
-            "{REQUIRED} queue_sha must identify the failing queue commit."
+            "{required_msg} queue_sha must identify the failing queue commit."
         );
     }
     anyhow::ensure!(
         !evidence.runs.is_empty() || ci_passed,
-        "{REQUIRED} No verification results supplied."
+        "{required_msg} No verification results supplied."
     );
     let checks: Vec<serde_json::Value> = serde_json::from_str(&attempt.failed_checks).unwrap_or_default();
     for run in &evidence.runs {
@@ -322,25 +337,25 @@ fn validate_evidence_with_ci(
                 && !run.output.trim().is_empty()
                 && !run.coverage.trim().is_empty()
                 && run.source_url.starts_with("https://"),
-            "{REQUIRED} Every run must report a successful complete invocation declared for its job, or for undeclared jobs (a Bazel build/test of the job's targets, `checkleft run` for a lint job, or the job's own npm/pnpm/yarn build/test script; cargo, go, make, and other undocumented invocations are not evidence; no test filters), its output and coverage."
+            "{required_msg} Every run must report a successful complete invocation declared for its job, or for undeclared jobs (a Bazel build/test of the job's targets, `checkleft run` for a lint job, or the job's own npm/pnpm/yarn build/test script; cargo, go, make, and other undocumented invocations are not evidence; no test filters), its output and coverage."
         );
     }
     if let Some(base) = &attempt.queue_base_sha {
         anyhow::ensure!(
             evidence.queue_base_sha == *base,
-            "{REQUIRED} queue_base_sha differs from the captured queue base."
+            "{required_msg} queue_base_sha differs from the captured queue base."
         );
     }
     // Malformed captures require resolving the build, like missing captures.
     if checks.is_empty() {
         anyhow::ensure!(
             evidence.runs.iter().any(|r| is_test_run(&r.command)),
-            "{REQUIRED} Incomplete captures require test evidence for the resolved queue build."
+            "{required_msg} Incomplete captures require test evidence for the resolved queue build."
         );
     }
     for check in checks {
         let url = check["target_url"].as_str().filter(|s| !s.is_empty());
-        let name = check["name"].as_str().filter(|s| !s.is_empty()).context(REQUIRED)?;
+        let name = check["name"].as_str().filter(|s| !s.is_empty()).context(required_msg)?;
         if let Some(contract) = check.get("verification") {
             let job_key = check["job_key"]
                 .as_str()
@@ -361,7 +376,7 @@ fn validate_evidence_with_ci(
                 required
                     .iter()
                     .all(|required| runs.iter().any(|r| r.command.trim() == required.command.trim())),
-                "{REQUIRED} Missing or mismatched declared command for {name} (job {job_key})."
+                "{required_msg} Missing or mismatched declared command for {name} (job {job_key})."
             );
             continue;
         }
@@ -380,7 +395,7 @@ fn validate_evidence_with_ci(
             (!needs.lint || covering().any(|c| c.lint))
                 && (!needs.test || covering().any(|c| c.test))
                 && (!needs.build || covering().any(|c| c.build)),
-            "{REQUIRED} Missing complete verification for check {name} (source: {url:?})."
+            "{required_msg} Missing complete verification for check {name} (source: {url:?})."
         );
     }
     Ok(())
@@ -890,9 +905,8 @@ mod tests {
         assert!(check(RunDoneOutcome::NoChangesNeeded, unavailable).is_err());
         payload.outcome = RunDoneOutcome::Delivered;
         payload.queue_ci_evidence = Some(proof.clone());
-        // Legacy attempts without prior standing-request history no longer force
-        // workers to run `enqueuePullRequest`: delivery succeeds without a queue
-        // receipt and adopts a standing merge intent on the engine side.
+        // With no standing-request history, delivery needs no queue receipt and
+        // adopts a standing merge intent on the engine side.
         db.connect()
             .unwrap()
             .execute("DELETE FROM merge_intents WHERE work_item_id = ?1", [&revision.id])
@@ -1066,6 +1080,17 @@ mod tests {
                 rejected.state,
                 ProposalState::Rejected,
                 "kill switch off must restore the legacy queue-receipt requirement"
+            );
+            let bad_sha = QueueCiEvidence {
+                main_sha: "short".into(),
+                ..proof.clone()
+            };
+            let err = validate_evidence_with_ci(&attempt, &bad_sha, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(REQUIRED_LEGACY) && !err.contains(REQUIRED),
+                "kill switch off must use legacy guidance in evidence validation errors, got: {err}"
             );
 
             proof.queue_entry_id = Some("MQE_receipt".into());

@@ -1083,10 +1083,12 @@ async fn rate_limit_retains_intent_waits_for_deadline_and_merges_on_retry() {
         .await
         .unwrap();
     assert_eq!(executor.heads.lock().unwrap().len(), 1, "no attempt before deadline");
-    // Move the persisted deadline into the past without bypassing the poller.
+    // Move the persisted deadline into the past without bypassing the poller,
+    // and use a fresh cooldown to simulate time advancing past the cooldown.
     db.schedule_github_merge_retry(&intent.id, 0, 0, "GitHub rate limit")
         .unwrap();
-    resume(&db, &candidate, &probe, &executor, true, &cooldown)
+    let elapsed_cooldown = Cooldown::new();
+    resume(&db, &candidate, &probe, &executor, true, &elapsed_cooldown)
         .await
         .unwrap();
     assert_eq!(

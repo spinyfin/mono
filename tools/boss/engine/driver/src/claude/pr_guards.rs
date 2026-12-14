@@ -1,6 +1,36 @@
 //! Inline Python PreToolUse guards for bare VCS pushes, PR creation, and direct
 //! GitHub merge mutations.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static WORKER_MERGE_ENGINE_HANDOFF_ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Mirror the `worker_merge_engine_handoff` engine feature flag for remote
+/// worker spawns where `BOSS_FEATURE_FLAGS_PATH` is not available on the host.
+pub fn set_worker_merge_engine_handoff_enabled(enabled: bool) {
+    WORKER_MERGE_ENGINE_HANDOFF_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether `worker_merge_engine_handoff` is currently enabled in the engine.
+pub fn worker_merge_engine_handoff_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE.with(|cell| cell.get()) {
+        return override_val;
+    }
+    WORKER_MERGE_ENGINE_HANDOFF_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Env var that disables the merge-mutation refusal inside
+/// [`PR_REDIRECT_GUARD_COMMAND`]. Prefixed at spawn time for remote workers
+/// (which have no local `BOSS_FEATURE_FLAGS_PATH`) when
+/// `worker_merge_engine_handoff` is turned off.
+pub const PR_REDIRECT_ALLOW_MERGE_ENV: &str = "BOSS_ALLOW_WORKER_MERGE_MUTATIONS";
+
 /// Env var that switches [`PR_REDIRECT_GUARD_COMMAND`] onto the revision
 /// rejection. Set to `1` on revision sessions so a blocked `gh pr create`
 /// never recommends `cube pr create` (the next step the revision PR guard
@@ -26,6 +56,8 @@ pub const PR_REDIRECT_REVISION_ENV: &str = "BOSS_REVISION_WORKER";
 pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
     crate::render_command_tokenizer!("", ""),
     "def _merge_handoff_disabled():\n",
+    "    if os.environ.get('BOSS_ALLOW_WORKER_MERGE_MUTATIONS')=='1':\n",
+    "        return True\n",
     "    p=os.environ.get('BOSS_FEATURE_FLAGS_PATH')\n",
     "    if not p:\n",
     "        return False\n",
@@ -136,8 +168,10 @@ pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
 
 /// Hook command for [`PR_REDIRECT_GUARD_COMMAND`]. Revision sessions prefix
 /// [`PR_REDIRECT_REVISION_ENV`] so the rejection never recommends
-/// `cube pr create`. Local workers also receive `BOSS_FEATURE_FLAGS_PATH` so
-/// the `worker_merge_engine_handoff` kill switch takes effect at runtime.
+/// `cube pr create`. Local workers receive `BOSS_FEATURE_FLAGS_PATH` so the
+/// `worker_merge_engine_handoff` kill switch takes effect at runtime; remote
+/// workers (where `feature_flags_path` is `None`) evaluate the flag at spawn
+/// time and receive [`PR_REDIRECT_ALLOW_MERGE_ENV`]`=1` when it is off.
 pub fn pr_redirect_guard_command(is_revision: bool, feature_flags_path: Option<&std::path::Path>) -> String {
     let mut prefixes = Vec::new();
     if let Some(flags_path) = feature_flags_path {
@@ -146,6 +180,8 @@ pub fn pr_redirect_guard_command(is_revision: bool, feature_flags_path: Option<&
             crate::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV,
             boss_ssh_transport::shell_quote(&flags_path.display().to_string()),
         ));
+    } else if !worker_merge_engine_handoff_enabled() {
+        prefixes.push(format!("{PR_REDIRECT_ALLOW_MERGE_ENV}=1"));
     }
     if is_revision {
         prefixes.push(format!("{PR_REDIRECT_REVISION_ENV}=1"));
@@ -218,3 +254,90 @@ pub const REVISION_PR_GUARD_COMMAND: &str = python_command_guard!(
     "    _block(msg)\n",
     "_approve()\n",
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn with_handoff_enabled<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        let prev = TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
+        let _reset = Reset(prev);
+        f()
+    }
+
+    fn run_guard(guard_cmd: &str, bash_command: &str) -> String {
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": bash_command },
+        })
+        .to_string();
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(guard_cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh for guard");
+        child.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON for {bash_command:?}: {e}\nstdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        parsed["decision"].as_str().unwrap_or("missing").to_owned()
+    }
+
+    #[test]
+    fn remote_worker_without_feature_flags_path_honors_spawn_time_handoff_flag() {
+        let guard_off = with_handoff_enabled(false, || pr_redirect_guard_command(false, None));
+        assert!(
+            guard_off.starts_with(&format!("{PR_REDIRECT_ALLOW_MERGE_ENV}=1 ")),
+            "expected remote flag-off env prefix, got: {guard_off}"
+        );
+        for merge_cmd in [
+            "gh pr merge 42 --auto --squash",
+            r#"gh api graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { mergeQueueEntry { id } } }'"#,
+            "gh api -X PUT repos/o/r/pulls/42/merge",
+        ] {
+            assert_eq!(
+                run_guard(&guard_off, merge_cmd),
+                "approve",
+                "remote worker with handoff flag off must approve: {merge_cmd}"
+            );
+        }
+        assert_eq!(
+            run_guard(&guard_off, "git push origin main"),
+            "block",
+            "bare push must stay blocked when handoff flag is off"
+        );
+        assert_eq!(
+            run_guard(&guard_off, "gh pr create --title x --body y"),
+            "block",
+            "gh pr create must stay blocked when handoff flag is off"
+        );
+
+        let guard_on = with_handoff_enabled(true, || pr_redirect_guard_command(false, None));
+        assert!(
+            !guard_on.starts_with(&format!("{PR_REDIRECT_ALLOW_MERGE_ENV}=1 ")),
+            "flag-on remote guard must not disable merge refusal"
+        );
+        assert_eq!(
+            run_guard(&guard_on, "gh pr merge 42 --auto --squash"),
+            "block",
+            "remote worker with handoff flag on must block direct merge commands"
+        );
+    }
+}

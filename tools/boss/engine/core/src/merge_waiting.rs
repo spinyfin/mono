@@ -78,8 +78,9 @@ pub async fn resume_waiting_merge(
     probe: &PrLifecycleProbe,
     executor: &dyn DirectMergeExecutor,
 ) -> bool {
-    match resume(
+    resume_waiting_merge_with_guard(
         db,
+        publisher,
         candidate,
         probe,
         executor,
@@ -87,7 +88,18 @@ pub async fn resume_waiting_merge(
         boss_engine_merge_poller::merge_mutation_cooldown(),
     )
     .await
-    {
+}
+
+async fn resume_waiting_merge_with_guard(
+    db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    executor: &dyn DirectMergeExecutor,
+    guard_enabled: bool,
+    cooldown: &boss_engine_merge_poller::Cooldown,
+) -> bool {
+    match resume(db, candidate, probe, executor, guard_enabled, cooldown).await {
         Ok(ResumeOutcome::Progressed) => {
             publisher
                 .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "waiting_merge_progress")
@@ -263,13 +275,7 @@ async fn resume(
         return Ok(ResumeOutcome::Unchanged);
     }
     if guard_enabled && cooldown.active(std::time::Instant::now()) {
-        let retrying = intent
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("Boss will retry at"));
-        if !(super::merge_transient_retry_enabled() && db.merge_retry_due(&intent.id, now)? && retrying) {
-            return Ok(ResumeOutcome::Unchanged);
-        }
+        return Ok(ResumeOutcome::Unchanged);
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
     let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
@@ -319,8 +325,10 @@ async fn resume(
             );
             if super::merge_transient_retry_enabled() {
                 let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");
-                if super::schedule_merge_retry(db, &intent.id, error, boss_engine_utils::epoch_time::now_epoch_secs())? {
-                    return Ok(ResumeOutcome::Unchanged);
+                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let cooldown_end = now.saturating_add(boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs() as i64);
+                if super::schedule_merge_retry_not_before(db, &intent.id, error, now, cooldown_end)? {
+                    return Ok(ResumeOutcome::Progressed);
                 }
                 return pause(
                     MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
