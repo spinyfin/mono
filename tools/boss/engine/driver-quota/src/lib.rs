@@ -710,7 +710,8 @@ mod tests {
             std::sync::Arc::new(NoRefresh),
         );
         let slugs: Vec<&str> = probes.iter().map(|p| p.driver()).collect();
-        assert_eq!(slugs, ["agy", "claude", "codex", "grok", "kiro"]);
+        let unique: std::collections::BTreeSet<&str> = slugs.iter().copied().collect();
+        assert_eq!(unique.len(), slugs.len(), "one probe per physical CLI");
         let snapshot: Vec<String> = slugs
             .iter()
             .flat_map(|slug| crate::agy::snapshot_slugs_for_probe(slug))

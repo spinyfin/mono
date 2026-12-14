@@ -1052,13 +1052,27 @@ mod tests {
     }
 
     #[test]
-    fn share_for_covers_exactly_the_five_drivers() {
-        let split = DriverTrafficSplit::with_agy_3p(10, 40, 30, 15, 5);
-        assert_eq!(split.share_for(DRIVER_SLUG_GROK), Some(10));
-        assert_eq!(split.share_for(DRIVER_SLUG_CLAUDE), Some(40));
-        assert_eq!(split.share_for(DRIVER_SLUG_CODEX), Some(30));
-        assert_eq!(split.share_for(DRIVER_SLUG_AGY), Some(15));
-        assert_eq!(split.share_for(DRIVER_SLUG_AGY_3P), Some(5));
+    fn share_for_covers_every_bucket_driver() {
+        let split = DriverTrafficSplit {
+            grok: 10,
+            claude: 40,
+            codex: 20,
+            agy: 15,
+            agy_3p: 5,
+            kiro: 6,
+            bedrock: 4,
+        };
+        let serialized = serde_json::to_value(split).unwrap();
+        let fields = serialized.as_object().unwrap();
+        assert_eq!(fields.len(), DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len());
+        for slug in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+            let expected = fields
+                .get(slug)
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or_else(|| panic!("serialized split missing u8 share for {slug}: {serialized}"));
+            assert_eq!(split.share_for(slug), Some(expected), "{slug}");
+        }
         assert_eq!(split.share_for("copilot"), None);
     }
 

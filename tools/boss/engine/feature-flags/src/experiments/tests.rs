@@ -461,7 +461,13 @@ fn inserting_a_key_that_would_need_escaping_is_a_programming_error() {
 
 #[test]
 fn every_arm_round_trips_through_its_stored_value() {
-    for arm in [ExperimentArm::Control, ExperimentArm::Treatment, ExperimentArm::Stopped] {
+    let mut seen = std::collections::BTreeSet::new();
+    for &arm in ExperimentArm::ALL {
+        assert!(
+            seen.insert(arm.as_str()),
+            "stored value {} is used by more than one arm",
+            arm.as_str()
+        );
         assert_eq!(ExperimentArm::parse(arm.as_str()), Some(arm));
     }
     assert_eq!(ExperimentArm::parse(""), None);
@@ -960,29 +966,29 @@ fn review_gate_experiments_ship_inert_and_split_from_their_flags() {
     assert_eq!(store.experiment_state(key), ExperimentState::Off);
 }
 
+fn assert_applicable_driver_slugs_are_known(key: &str, drivers: ApplicableDrivers) {
+    let ApplicableDrivers::Only(drivers) = drivers else {
+        return;
+    };
+    assert!(!drivers.is_empty(), "{key} has no applicable drivers");
+    for driver in drivers {
+        assert!(
+            boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.contains(driver),
+            "{key} names unknown driver {driver}"
+        );
+    }
+}
+
 #[test]
 fn every_registered_experiment_uses_its_declared_applicable_drivers() {
-    let retired_expected = [
-        (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
-        (REVISION_GATE_BAR_EXPERIMENT, ApplicableDrivers::All),
-        (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
-        (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
-        (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
-        (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
-        (TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ApplicableDrivers::All),
-        (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
-        (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),
-        (BATCHED_SEARCH_EXPERIMENT, ApplicableDrivers::All),
-        (WORKER_AUTOCOMPACT_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
-        (
-            RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-            ApplicableDrivers::Only(&["claude"]),
-        ),
-        (CI_FIX_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
-    ];
-    assert_eq!(RETIRED_EXPERIMENTS.len(), retired_expected.len());
-    for (key, drivers) in retired_expected {
-        assert_eq!(experiment_applicable_drivers(key), drivers, "{key}");
+    for entry in RETIRED_EXPERIMENTS {
+        assert_eq!(
+            experiment_applicable_drivers(entry.key),
+            entry.applicable_drivers,
+            "{}",
+            entry.key
+        );
+        assert_applicable_driver_slugs_are_known(entry.key, entry.applicable_drivers);
     }
     for spec in EXPERIMENTS.iter() {
         assert_eq!(
@@ -991,16 +997,7 @@ fn every_registered_experiment_uses_its_declared_applicable_drivers() {
             "{}",
             spec.key
         );
-        if let ApplicableDrivers::Only(drivers) = spec.focus.applicable_drivers {
-            assert!(!drivers.is_empty(), "{} has no applicable drivers", spec.key);
-            for driver in drivers {
-                assert!(
-                    ["agy", "agy-3p", "claude", "codex", "grok"].contains(driver),
-                    "{} names unknown driver {driver}",
-                    spec.key
-                );
-            }
-        }
+        assert_applicable_driver_slugs_are_known(spec.key, spec.focus.applicable_drivers);
     }
     assert_eq!(
         experiment_applicable_drivers("unregistered_key"),

@@ -617,8 +617,29 @@ mod tests {
 
     #[test]
     fn order_covers_every_implemented_driver_exactly_once() {
-        let mut sorted = DRIVER_QUOTA_ORDER;
-        sorted.sort_unstable();
-        assert_eq!(sorted, ["agy", "agy-3p", "claude", "codex", "grok", "kiro"]);
+        use std::collections::BTreeSet;
+        let unique: BTreeSet<&str> = DRIVER_QUOTA_ORDER.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            DRIVER_QUOTA_ORDER.len(),
+            "quota order slugs must be unique"
+        );
+        let mut alphabetical = DRIVER_QUOTA_ORDER;
+        alphabetical.sort_unstable();
+        assert_eq!(DRIVER_QUOTA_ORDER, alphabetical, "quota pane order is alphabetical");
+        let split: BTreeSet<&str> = crate::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+            .iter()
+            .copied()
+            .collect();
+        assert!(
+            unique.is_subset(&split),
+            "every quota slug must be a traffic-split driver"
+        );
+        let extra: Vec<&str> = split.difference(&unique).copied().collect();
+        assert_eq!(
+            extra,
+            [crate::DRIVER_SLUG_BEDROCK],
+            "bedrock shares the Codex CLI quota, so it has no pane row of its own"
+        );
     }
 }

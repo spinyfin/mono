@@ -389,6 +389,22 @@ impl ExperimentState {
     }
 }
 
+/// Declares [`ExperimentArm`] and its `ALL` list from one variant list, so
+/// a new variant cannot be left out of `ALL`.
+macro_rules! experiment_arm_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every stored arm, generated from the enum definition so a new
+            /// variant is covered the day it is added.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+        }
+    };
+}
+
+experiment_arm_enum! {
 /// One arm of one experiment for one PR family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExperimentArm {
@@ -405,6 +421,7 @@ pub enum ExperimentArm {
     /// experiment's [`ApplicableDrivers`]. Never treated and never counted as
     /// control.
     NotApplicable,
+}
 }
 
 impl ExperimentArm {

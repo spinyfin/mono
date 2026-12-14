@@ -691,7 +691,14 @@ impl AgentDriver for KiroDriver {
     }
 
     fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
-        KIRO_AGENT_RULES_PREAMBLE_TEMPLATE.replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+        self.agent_rules_preamble_with_options(checkleft_pinned, &crate::LaunchOptions::default())
+    }
+
+    fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &crate::LaunchOptions) -> String {
+        KIRO_AGENT_RULES_PREAMBLE_TEMPLATE.replace(
+            "{checkleft}",
+            crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
+        )
     }
 
     fn attest_worker_rules(&self, run_id: &str) -> std::io::Result<()> {

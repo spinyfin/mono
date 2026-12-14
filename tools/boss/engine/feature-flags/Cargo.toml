@@ -11,4 +11,5 @@ serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }
 
 [dev-dependencies]
+boss-protocol = { path = "../../protocol" }
 tempfile = { workspace = true }
