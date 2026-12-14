@@ -393,6 +393,12 @@ fn setup_pre_start_spawn_failure(db: &WorkDb, chore_id: &str, workspace_id: &str
             .build(),
     )
     .unwrap();
+    assert!(
+        db.claim_execution_workspace_release(&exec.id, &format!("lease-{workspace_id}"))
+            .unwrap()
+    );
+    db.finish_execution_workspace_release(&db.get_execution(&exec.id).unwrap())
+        .unwrap();
     let conn = db.connect().unwrap();
     conn.execute(
         "UPDATE work_executions SET preferred_workspace_id = ?2 WHERE id = ?1",
@@ -441,55 +447,77 @@ fn sample_retry_outcome() -> boss_protocol::GatekeeperOutcome {
 
 #[test]
 fn retry_workspace_withdraws_question_files_defect_attention_and_queues_excluded_execution() {
-    let (_dir, db) = open_db();
-    let product = create_test_product(&db);
-    let chore = create_test_chore(&db, product.id, "Upper comparison job");
-    let execution = setup_pre_start_spawn_failure(&db, &chore.id, "isse-agent-002");
-    let question = sample_question("Have you moved the leftover Kiro folder out of the isse workspace?");
-    submit_run_done_question(&db, &execution, &chore.id, &question, true, "ws-defect-q");
-    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
-    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
-        .unwrap()
+    for before_run_start in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id, "Upper comparison job");
+        let execution = if before_run_start {
+            let exec = create_ready_chore_execution(&db, chore.id.clone());
+            db.restore_execution_workspace(&exec.id, "lease", Some("isse-agent-002"), Some("/tmp/ws"))
+                .unwrap();
+            assert!(db.claim_execution_workspace_release(&exec.id, "lease").unwrap());
+            db.finish_execution_workspace_release(&db.get_execution(&exec.id).unwrap())
+                .unwrap();
+            db.record_pre_start_failure_on_workspace(
+                &exec.id,
+                "w",
+                None,
+                Some("isse-agent-002"),
+                "foreign .kiro/agents",
+                &[],
+            )
+            .unwrap();
+            exec.id
+        } else {
+            setup_pre_start_spawn_failure(&db, &chore.id, "isse-agent-002")
+        };
+        assert!(db.get_execution(&execution).unwrap().cube_workspace_id.is_none());
+        let question = sample_question("Have you moved the leftover Kiro folder out of the isse workspace?");
+        submit_run_done_question(&db, &execution, &chore.id, &question, true, "ws-defect-q");
+        let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+            .unwrap()
+            .unwrap();
+        db.resolve_structured_gatekeeper_event(
+            &GatekeeperBinding {
+                event_id: event.id.clone(),
+                spawn_token: "session".into(),
+            },
+            &sample_retry_outcome(),
+            GatekeeperResolution::RetryWorkspace {
+                exclude_workspace_id: "isse-agent-002".to_owned(),
+                reason: "kiro configuration integrity mismatch: foreign .kiro/agents".to_owned(),
+            },
+        )
         .unwrap();
-    db.resolve_structured_gatekeeper_event(
-        &GatekeeperBinding {
-            event_id: event.id.clone(),
-            spawn_token: "session".into(),
-        },
-        &sample_retry_outcome(),
-        GatekeeperResolution::RetryWorkspace {
-            exclude_workspace_id: "isse-agent-002".to_owned(),
-            reason: "kiro configuration integrity mismatch: foreign .kiro/agents".to_owned(),
-        },
-    )
-    .unwrap();
 
-    // Owner question must be withdrawn, never published as open.
-    let questions = db.list_operator_questions(&chore.id).unwrap();
-    assert!(
-        questions.iter().all(|q| q.status == OperatorQuestionStatus::Withdrawn),
-        "workspace-state triage must withdraw the owner question: {questions:?}"
-    );
+        // Owner question must be withdrawn, never published as open.
+        let questions = db.list_operator_questions(&chore.id).unwrap();
+        assert!(
+            questions.iter().all(|q| q.status == OperatorQuestionStatus::Withdrawn),
+            "workspace-state triage must withdraw the owner question: {questions:?}"
+        );
 
-    // Engine-defect attention must be open and visible on the work item.
-    let attentions = db.list_attention_items_for_work_item(&chore.id).unwrap();
-    let defect = attentions
-        .iter()
-        .find(|a| a.kind == boss_engine_storage_values::attention_kinds::WORKSPACE_STATE_DEFECT_ATTENTION_KIND)
-        .expect("expected workspace_state_defect attention");
-    assert_eq!(defect.status, "open");
-    assert!(defect.title.contains("isse-agent-002"));
+        // Engine-defect attention must be open and visible on the work item.
+        let attentions = db.list_attention_items_for_work_item(&chore.id).unwrap();
+        let defect = attentions
+            .iter()
+            .find(|a| a.kind == boss_engine_storage_values::attention_kinds::WORKSPACE_STATE_DEFECT_ATTENTION_KIND)
+            .expect("expected workspace_state_defect attention");
+        assert_eq!(defect.status, "open");
+        assert!(defect.title.contains("isse-agent-002"));
 
-    // Task must be unblocked/ready with dispatch_failed_reason cleared and a new Ready execution
-    // that excludes the bad workspace and does not pin it.
-    let latest = db.latest_execution_for_work_item(&chore.id).unwrap().unwrap();
-    assert_ne!(latest.id, execution);
-    assert_eq!(latest.status, ExecutionStatus::Ready);
-    assert_eq!(latest.preferred_workspace_id, None);
-    assert_eq!(
-        db.excluded_workspaces_for_execution(&latest.id).unwrap(),
-        vec!["isse-agent-002".to_owned()]
-    );
+        // Task must be unblocked/ready with dispatch_failed_reason cleared and a new Ready execution
+        // that excludes the bad workspace and does not pin it.
+        let latest = db.latest_execution_for_work_item(&chore.id).unwrap().unwrap();
+        assert_ne!(latest.id, execution);
+        assert_eq!(latest.status, ExecutionStatus::Ready);
+        assert_eq!(latest.preferred_workspace_id, None);
+        assert_eq!(
+            db.excluded_workspaces_for_execution(&latest.id).unwrap(),
+            vec!["isse-agent-002".to_owned()]
+        );
+    }
 }
 
 #[test]
@@ -498,7 +526,7 @@ fn retry_workspace_allows_progression_card_with_self_start_action_and_refuses_ot
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Progression self-start job");
     let other_chore = create_test_chore(&db, product.id, "Other job");
-    let _failed = setup_pre_start_spawn_failure(&db, &chore.id, "isse-agent-002");
+    let failed = setup_pre_start_spawn_failure(&db, &chore.id, "isse-agent-002");
 
     // Progression run raises a Yes/No card with `yes=start <chore.id>`.
     let prog_exec = start_progression_execution(&db, &chore.id);
@@ -553,6 +581,15 @@ fn retry_workspace_allows_progression_card_with_self_start_action_and_refuses_ot
             .all(|q| q.status == OperatorQuestionStatus::Withdrawn)
     );
     let retried = db.latest_execution_for_work_item(&chore.id).unwrap().unwrap();
+    let defect = db
+        .list_attention_items_for_work_item(&chore.id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == boss_engine_storage_values::attention_kinds::WORKSPACE_STATE_DEFECT_ATTENTION_KIND)
+        .unwrap();
+    assert!(defect.body_markdown.contains(&format!("(execution `{failed}`)")));
+    assert!(!defect.body_markdown.contains(&format!("(execution `{prog_exec}`)")));
+    assert!(defect.body_markdown.contains("queued a retry"));
     assert_eq!(retried.status, ExecutionStatus::Ready);
     assert_eq!(
         db.excluded_workspaces_for_execution(&retried.id).unwrap(),
@@ -620,11 +657,23 @@ fn retry_workspace_allows_progression_card_with_self_start_action_and_refuses_ot
 fn retry_workspace_refuses_without_matching_spawn_failure_or_with_owner_only_dispositions_or_when_unqueueable() {
     use boss_protocol::{ChoiceDisposition, GatekeeperRefusal, OperatorChoiceOption};
 
-    // 1. Unrelated product decision with no pre-start spawn failure.
+    // 1. A transient failure followed by a successful spawn does not make a product decision retryable.
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Product decision");
-    let execution = start_chore_execution(&db, &chore.id);
+    let ready = create_ready_chore_execution(&db, chore.id.clone());
+    db.record_pre_start_failure_on_workspace(
+        &ready.id,
+        "w",
+        None,
+        Some("ws-a"),
+        "transient positioning failure",
+        &[std::time::Duration::ZERO],
+    )
+    .unwrap();
+    db.start_execution_run(&ready.id, "w", "s", "lease-b", "ws-b", "/tmp/ws-b")
+        .unwrap();
+    let execution = ready.id;
     let question = sample_question("Should we ship option A or B?");
     submit_run_done_question(&db, &execution, &chore.id, &question, true, "prod-decision");
     let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
@@ -639,7 +688,7 @@ fn retry_workspace_refuses_without_matching_spawn_failure_or_with_owner_only_dis
             },
             &sample_retry_outcome(),
             GatekeeperResolution::RetryWorkspace {
-                exclude_workspace_id: "ws".to_owned(),
+                exclude_workspace_id: "ws-b".to_owned(),
                 reason: "bogus workspace defect".to_owned(),
             },
         )

@@ -622,14 +622,12 @@ fn has_pre_start_spawn_failure_on_workspace(
               WHERE e.id = ?1
                 AND e.work_item_id = ?2
                 AND e.kind <> 'progression'
-                AND (
-                    e.cube_workspace_id = ?3
-                    OR EXISTS (
-                        SELECT 1 FROM work_runs r
-                         WHERE r.execution_id = e.id
-                           AND r.cube_workspace_id = ?3
-                           AND r.status = 'failed'
-                    )
+                AND e.status = 'failed'
+                AND EXISTS (
+                    SELECT 1 FROM work_runs r
+                     WHERE r.execution_id = e.id
+                       AND r.cube_workspace_id = ?3
+                       AND r.status = 'failed'
                 )
                 AND (
                     e.pre_start_failure_count > 0
@@ -1929,9 +1927,10 @@ impl WorkDb {
                 )?;
             }
         }
-        let Some(latest) =
-            query_latest_execution_for_work_item(tx, &task.id)?.filter(|exec| !exec.status.is_terminal())
-        else {
+        let Some(latest) = query_latest_execution_for_work_item(tx, &task.id)?.filter(|exec| {
+            matches!(exec.status, ExecutionStatus::Ready | ExecutionStatus::WaitingDependency)
+                && Some(exec.id.as_str()) != failed_exec_id
+        }) else {
             return Err(refuse(
                 Refusal::InvalidResolution,
                 "Retry-workspace could not queue a replacement execution for this work item (it may be closed, awaiting review, or missing a repository).",
@@ -1969,11 +1968,9 @@ impl WorkDb {
         )?;
 
         let defect_title = format!("Workspace `{exclude_ws}` unusable for spawn");
-        let exec_clause = if event.execution_id.is_empty() {
-            String::new()
-        } else {
-            format!(" (execution `{}`)", event.execution_id)
-        };
+        let exec_clause = failed_exec_id
+            .map(|id| format!(" (execution `{id}`)"))
+            .unwrap_or_default();
         let dispatch_clause = if latest.status == ExecutionStatus::WaitingDependency {
             format!(
                 "Excluded `{exclude_ws}` on queued retry execution `{}` (waiting on prerequisites).",
@@ -1981,7 +1978,7 @@ impl WorkDb {
             )
         } else {
             format!(
-                "Excluded `{exclude_ws}` for the retried execution (`{}`) and re-dispatched onto a different workspace.",
+                "Excluded `{exclude_ws}` for the retried execution (`{}`) and queued a retry on a different workspace.",
                 latest.id
             )
         };

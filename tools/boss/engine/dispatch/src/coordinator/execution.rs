@@ -1414,6 +1414,10 @@ impl ExecutionCoordinator {
         // Record the lease before any fallible work so a later cube-release
         // failure still leaves columns the leftover-lease sweep can retry.
         self.persist_acquired_lease(execution, &lease);
+        // Keep the attempt workspace after release clears the database columns.
+        let mut leased_execution = execution.clone();
+        leased_execution.cube_workspace_id = Some(lease.workspace_id.clone());
+        let execution = &leased_execution;
         self.record_dispatch_wait_reason(
             execution,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PREPARING_WORKSPACE,
@@ -2677,8 +2681,14 @@ impl ExecutionCoordinator {
                 &refusal_message,
             )
         } else {
-            self.work_db
-                .record_pre_start_failure(&execution.id, worker_id, cube_repo_id, &error_text, retry_delays)
+            self.work_db.record_pre_start_failure_on_workspace(
+                &execution.id,
+                worker_id,
+                cube_repo_id,
+                execution.cube_workspace_id.as_deref(),
+                &error_text,
+                retry_delays,
+            )
         };
         let (execution, run, outcome) = match transition {
             Ok(recorded) => recorded,

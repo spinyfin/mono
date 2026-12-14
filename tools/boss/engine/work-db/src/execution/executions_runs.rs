@@ -1808,9 +1808,17 @@ impl WorkDb {
         tx.execute(
             "INSERT INTO work_runs (
                 id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
-                artifacts_path, created_at, started_at, finished_at, host_id, tmux_hosted
-             ) VALUES (?1, ?2, ?3, 'active', NULL, NULL, NULL, NULL, ?4, ?4, NULL, ?5, ?6)",
-            params![run_id, execution_id, agent_id, now, host_id, tmux_hosted],
+                artifacts_path, created_at, started_at, finished_at, host_id, tmux_hosted, cube_workspace_id
+             ) VALUES (?1, ?2, ?3, 'active', NULL, NULL, NULL, NULL, ?4, ?4, NULL, ?5, ?6, ?7)",
+            params![
+                run_id,
+                execution_id,
+                agent_id,
+                now,
+                host_id,
+                tmux_hosted,
+                cube_workspace_id
+            ],
         )?;
 
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;

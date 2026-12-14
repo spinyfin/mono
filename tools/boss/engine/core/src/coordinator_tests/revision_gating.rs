@@ -1971,6 +1971,8 @@ async fn workspace_state_spawn_failure_triage_redispatches_to_another_workspace_
         db.claim_execution_workspace_release(&failed_exec.id, "lease-bad")
             .unwrap()
     );
+    db.finish_execution_workspace_release(&db.get_execution(&failed_exec.id).unwrap())
+        .unwrap();
 
     // Progression or worker raises an owner question about moving the leftover folder.
     let question = OperatorQuestion {
@@ -2135,6 +2137,8 @@ async fn workspace_state_spawn_failure_retries_despite_same_workspace_streak_and
             db.claim_execution_workspace_release(&exec_id, &format!("lease-bad-{attempt}"))
                 .unwrap()
         );
+        db.finish_execution_workspace_release(&db.get_execution(&exec_id).unwrap())
+            .unwrap();
         last_failed_exec_id = exec_id;
     }
 
