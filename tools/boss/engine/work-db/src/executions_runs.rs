@@ -1816,6 +1816,9 @@ impl WorkDb {
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let overflow = personas::allocate(&tx, &run_id)?;
         let run = query_run(&tx, &run_id)?.with_context(|| format!("missing run after insert: {run_id}"))?;
+        // Reuse the buffer that parent reconcile (and any earlier staging in
+        // this transaction) already filled. A second `PendingEvents::new()`
+        // here would drop the parent's board update on commit.
         stage_execution_status_changed(&mut pending, &execution);
         commit_and_publish(tx, pending, self.event_bus())?;
         self.record_persona_overflow(u64::from(overflow));
