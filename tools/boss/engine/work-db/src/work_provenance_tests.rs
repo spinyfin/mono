@@ -952,11 +952,10 @@ fn upgrade_replaces_old_metadata_triggers_and_uses_indexed_history_lookups() {
     }
     let plan: Vec<String> = conn
         .prepare(
-            "EXPLAIN QUERY PLAN SELECT work_item_id, actor FROM task_status_audit
+            "EXPLAIN QUERY PLAN SELECT work_item_id, actor, id FROM task_status_audit
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND property = 'status' AND old_value IS NULL
-           AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'
-         ORDER BY id",
+           AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'",
         )
         .unwrap()
         .query_map(["[\"requested\"]"], |r| r.get(3))

@@ -94,7 +94,7 @@ struct FollowupMatRow {
 #[derive(Default, bon::Builder)]
 struct Prefetch {
     creation: HashMap<String, StoredCreationRow>,
-    legacy_actors: HashMap<String, String>,
+    legacy_actors: HashMap<String, (i64, String)>,
     automations: HashMap<String, String>,
     ideas: HashMap<String, String>,
     gk_by_event: HashMap<String, GatekeeperEventRow>,
@@ -178,17 +178,24 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
         .collect();
     if !legacy_ids.is_empty() && table_exists(conn, "task_status_audit")? {
         let mut stmt = conn.prepare_cached(
-            "SELECT work_item_id, actor FROM task_status_audit
+            "SELECT work_item_id, actor, id FROM task_status_audit
              WHERE work_item_id IN (SELECT value FROM json_each(?1))
                AND property = 'status' AND old_value IS NULL
-               AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'
-             ORDER BY id",
+               AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'",
         )?;
         for row in stmt.query_map([id_array(&legacy_ids)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
         })? {
-            let (id, actor) = row?;
-            pf.legacy_actors.entry(id).or_insert(actor);
+            let (id, actor, sequence) = row?;
+            pf.legacy_actors
+                .entry(id)
+                .and_modify(|first| {
+                    if sequence < first.0 {
+                        first.0 = sequence;
+                        first.1.clone_from(&actor);
+                    }
+                })
+                .or_insert((sequence, actor));
         }
     }
 
@@ -789,7 +796,7 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
     let created = pf.creation.get(&task.id);
     let creator_actor = created
         .map(|r| r.creator_actor.clone())
-        .or_else(|| pf.legacy_actors.get(&task.id).cloned());
+        .or_else(|| pf.legacy_actors.get(&task.id).map(|(_, actor)| actor.clone()));
     let via = task.created_via.as_str();
     let mut sources: Vec<WorkProvenanceSource> = Vec::new();
     let mut parts: Vec<WorkProvenancePart> = Vec::new();
