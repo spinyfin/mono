@@ -121,12 +121,19 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
             status.as_deref()
         };
         let outcomes = crate::review_outcomes::outcomes_on_pr(conn, &verdict_id, pr_url)?;
+        let is_followup = kind.as_deref() == Some("followup");
         for (severity, title, finding_id) in findings {
             if let Some(finding_id) = finding_id {
                 let outcome = outcomes.iter().find(|outcome| outcome.finding_id == finding_id);
+                // Follow-ups carry their own PR, so a remediation outcome is
+                // recorded against that PR and is not visible to the origin
+                // PR's guide. A completed follow-up is the origin PR's signal
+                // that the finding is fixed; all other tracked work uses the
+                // structured outcome.
                 let fixed = outcome
                     .as_ref()
-                    .is_some_and(|outcome| outcome.outcome == boss_protocol::ReviewFindingDisposition::Fixed);
+                    .is_some_and(|outcome| outcome.outcome == boss_protocol::ReviewFindingDisposition::Fixed)
+                    || (outcome.is_none() && is_followup && status == Some("done"));
                 let tracked_status = if fixed {
                     Some("in_review")
                 } else {
