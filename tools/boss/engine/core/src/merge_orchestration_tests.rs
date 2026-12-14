@@ -28,7 +28,8 @@ impl MergeClient for Script {
                     status: std::process::ExitStatus::from_raw(256),
                     stdout: vec![],
                     stderr: stderr.as_bytes().to_vec(),
-                });
+                })
+                .await;
             }
             Step::ProbeMergeable(status, mergeable) => (status, mergeable),
             Step::ProbeUnanswered(message) => return Err(MergeNotAnswered::new(message).into()),

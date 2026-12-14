@@ -777,19 +777,10 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
         tracing::warn!(?err, "could not read PR before merge");
         error_from_probe_spawn(err)
     })?;
-    if !output.status.success() {
-        let diagnostic =
-            retry::annotate_rate_limit_deadline(String::from_utf8_lossy(&output.stderr).into_owned()).await;
-        return parse_merge_probe(&std::process::Output {
-            status: output.status,
-            stdout: output.stdout,
-            stderr: diagnostic.into_bytes(),
-        });
-    }
-    parse_merge_probe(&output)
+    parse_merge_probe(&output).await
 }
 
-fn parse_merge_probe(output: &std::process::Output) -> Result<MergeProbe> {
+async fn parse_merge_probe(output: &std::process::Output) -> Result<MergeProbe> {
     if !output.status.success() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         tracing::warn!(stderr = %diagnostic, "could not read PR before merge");
