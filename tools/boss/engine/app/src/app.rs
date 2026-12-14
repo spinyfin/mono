@@ -916,6 +916,9 @@ struct ServerState {
     /// Native boundaries waiting for the final transcript row to flush.
     #[builder(default)]
     deferred_native_boundaries: StdMutex<HashMap<String, (u64, boss_engine_runtime::events_socket::IncomingHookEvent)>>,
+    /// Runs with an active `start_native_control_watch` loop.
+    #[builder(default)]
+    native_control_watches: StdMutex<std::collections::HashSet<String>>,
     /// Snapshot of the Anthropic API key captured at engine startup.
     /// Reported (as a presence bit only) by the health verb and the
     /// live-status debug verb. The engine's own inference calls no longer

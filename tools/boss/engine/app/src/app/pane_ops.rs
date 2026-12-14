@@ -336,8 +336,16 @@ impl ServerState {
         if let Some(control) = self.boundary_control_for_run(run_id)
             && !control.input_ready().map_err(SendInputError::Tmux)?
         {
-            let probe_id = self.queue_probe(run_id.to_owned(), text, false);
-            return Ok((slot_id, Some(probe_id)));
+            if !self.kiro_probe_delivery_enabled() {
+                let probe_id = self.queue_probe(run_id.to_owned(), text, false);
+                return Ok((slot_id, Some(probe_id)));
+            }
+            if let Some(queued) = self
+                .queue_or_wait_for_native_send(run_id, slot_id, control.as_ref(), &text)
+                .await?
+            {
+                return Ok(queued);
+            }
         }
         let posture = self.pane_input_posture_for_run(run_id, slot_id);
         if posture == PaneInputPosture::MidTurnBuffered {
@@ -498,11 +506,82 @@ impl ServerState {
             .boundary_control_with_options(run_id, self.boundary_control_options())
     }
 
+    pub(super) fn kiro_probe_delivery_enabled(&self) -> bool {
+        self.feature_flags
+            .is_enabled(boss_feature_flags::KIRO_PROBE_DELIVERY_FLAG)
+    }
+
     /// Runtime switches for every native boundary control the engine builds.
     pub(super) fn boundary_control_options(&self) -> boss_engine_driver::BoundaryControlOptions {
         boss_engine_driver::BoundaryControlOptions {
             attribute_native_turns: self.feature_flags.is_enabled("kiro_native_turn_attribution"),
+            kiro_probe_delivery: self.kiro_probe_delivery_enabled(),
         }
+    }
+
+    /// Handle `send_input_to_worker` when a native boundary control reports
+    /// `!input_ready()`.
+    ///
+    /// - When a native turn is actively running, queue the input for that
+    ///   turn's boundary (`Ok(Some((slot_id, Some(probe_id))))`).
+    /// - When no native turn is running, wait up to one confirm window for an
+    ///   in-flight boundary or admission flush: return `Ok(None)` to deliver
+    ///   immediately once `input_ready()` opens, queue if an active turn
+    ///   appears, or settle a terminal failed probe and return
+    ///   `Err(SendInputError::NudgeDelivery)` rather than leaving a probe
+    ///   `queued` forever with no active turn to produce a future boundary.
+    async fn queue_or_wait_for_native_send(
+        &self,
+        run_id: &str,
+        slot_id: u8,
+        control: &dyn boss_engine_driver::BoundaryControl,
+        text: &str,
+    ) -> Result<Option<(u8, Option<String>)>, SendInputError> {
+        if control.interrupt_generation().map_err(SendInputError::Tmux)?.is_some() {
+            let probe_id = self.queue_probe(run_id.to_owned(), text.to_owned(), false);
+            return Ok(Some((slot_id, Some(probe_id))));
+        }
+        let settle_window = self
+            .interrupt_plan_for_run(run_id)
+            .map_or(Duration::from_secs(5), |plan| plan.confirm_window);
+        let deadline = tokio::time::Instant::now() + settle_window;
+        loop {
+            if self.worker_registry.slot_for_run(run_id) != Some(slot_id) {
+                return Err(SendInputError::UnknownRun);
+            }
+            if self.execution_is_terminal(run_id)
+                || control.delivery_stopped().unwrap_or(false)
+                || control.verify_boundary().is_err()
+            {
+                break;
+            }
+            if control.input_ready().map_err(SendInputError::Tmux)? {
+                return Ok(None);
+            }
+            if control.interrupt_generation().map_err(SendInputError::Tmux)?.is_some() {
+                let probe_id = self.queue_probe(run_id.to_owned(), text.to_owned(), false);
+                return Ok(Some((slot_id, Some(probe_id))));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(now))).await;
+        }
+        let detail = format!(
+            "worker has no active native turn and prompt admission did not settle within {settle_window:?}; {}",
+            control
+                .unsettled_detail()
+                .unwrap_or_else(|error| format!("could not read native state: {error:#}"))
+        );
+        let probe_id = self
+            .record_failed_probe_before_queue(run_id, ProbeDeliveryState::Abandoned, detail.clone())
+            .await;
+        Err(SendInputError::NudgeDelivery {
+            probe_id,
+            state: ProbeDeliveryState::Abandoned,
+            detail,
+        })
     }
 
     /// Shared by explicit interruption and interrupting probes. No pane-text
@@ -513,32 +592,202 @@ impl ServerState {
         run_id: &str,
         control: &dyn boss_engine_driver::BoundaryControl,
     ) -> Result<(u8, u8), InterruptPaneError> {
-        self.interrupt_at_native_boundary_with_budget(run_id, control, None)
+        self.interrupt_at_native_boundary_inner(run_id, control, None, true)
+            .await
+            .map_err(|(_, error)| error)
+    }
+
+    pub(super) async fn interrupt_at_native_boundary_for_probe(
+        &self,
+        run_id: &str,
+        control: &dyn boss_engine_driver::BoundaryControl,
+        budget: &super::probe_interrupt::InterruptBudget<'_>,
+    ) -> Result<(u8, u8), (u8, InterruptPaneError)> {
+        self.interrupt_at_native_boundary_inner(run_id, control, Some(budget), false)
             .await
     }
 
-    pub(super) async fn interrupt_at_native_boundary_with_budget(
+    async fn interrupt_at_native_boundary_inner(
         &self,
         run_id: &str,
         control: &dyn boss_engine_driver::BoundaryControl,
         budget: Option<&super::probe_interrupt::InterruptBudget<'_>>,
-    ) -> Result<(u8, u8), InterruptPaneError> {
-        let result = self.interrupt_native_generation(run_id, control, budget).await;
-        if let Err(error) = &result {
+        drop_queue_when_not_interrupted: bool,
+    ) -> Result<(u8, u8), (u8, InterruptPaneError)> {
+        let result = if self.kiro_probe_delivery_enabled() {
+            self.interrupt_native_generation_active_aware(run_id, control, budget, drop_queue_when_not_interrupted)
+                .await
+        } else {
+            let max_attempts = self
+                .pane_input_driver(run_id)
+                .ok()
+                .and_then(|d| d.interrupt_plan())
+                .map_or(0, |p| p.max_attempts);
+            self.interrupt_native_generation_legacy(run_id, control, budget)
+                .await
+                .map_err(|error| (max_attempts, error))
+        };
+        if let Err((attempts, error)) = &result {
             // Failure to confirm cancellation is not evidence of worker death.
             // Restore admission even after a key was sent: native turn evidence
             // still gates delivery, while typed steering remains available.
             if let Err(recovery) = control.abort_interrupt() {
-                return Err(InterruptPaneError::Boundary(anyhow::anyhow!(
-                    "{error}; could not reopen prompt admission: {recovery:#}"
-                )));
+                return Err((
+                    *attempts,
+                    InterruptPaneError::Boundary(anyhow::anyhow!(
+                        "{error}; could not reopen prompt admission: {recovery:#}"
+                    )),
+                ));
             }
             tracing::warn!(run_id, %error, "native interrupt unconfirmed; worker retained");
         }
         result
     }
 
-    async fn interrupt_native_generation(
+    async fn interrupt_native_generation_active_aware(
+        &self,
+        run_id: &str,
+        control: &dyn boss_engine_driver::BoundaryControl,
+        budget: Option<&super::probe_interrupt::InterruptBudget<'_>>,
+        drop_queue_when_not_interrupted: bool,
+    ) -> Result<(u8, u8), (u8, InterruptPaneError)> {
+        let slot = self
+            .worker_registry
+            .slot_for_run(run_id)
+            .ok_or((0, InterruptPaneError::UnknownRun))?;
+        let driver = self
+            .pane_input_driver(run_id)
+            .map_err(|err| (0, InterruptPaneError::Boundary(err)))?;
+        let plan = driver.interrupt_plan().ok_or_else(|| {
+            (
+                0,
+                InterruptPaneError::Boundary(anyhow::anyhow!("driver has no interrupt plan")),
+            )
+        })?;
+        control
+            .begin_interrupt()
+            .map_err(|err| (0, InterruptPaneError::Boundary(err)))?;
+        let mut attempts_sent: u8 = 0;
+        let mut waited_without_active_turn = false;
+        loop {
+            if control
+                .interrupt_settled()
+                .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?
+            {
+                if attempts_sent > 0 || drop_queue_when_not_interrupted {
+                    self.drain_pending_probes(
+                        run_id,
+                        ProbeDeliveryState::Dropped,
+                        "discarded by native turn cancellation",
+                    );
+                }
+                control
+                    .finish_interrupt()
+                    .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?;
+                return Ok((slot, attempts_sent));
+            }
+            let generation = control
+                .interrupt_generation()
+                .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?;
+            let Some(generation) = generation else {
+                if waited_without_active_turn {
+                    let unsettled = control
+                        .unsettled_detail()
+                        .unwrap_or_else(|error| format!("could not read native state: {error:#}"));
+                    let detail = if attempts_sent == 0 {
+                        format!(
+                            "no active native turn to interrupt and prompt admission did not settle within {:?}; {unsettled}; worker left running",
+                            plan.confirm_window,
+                        )
+                    } else {
+                        format!(
+                            "Escape ended the active generation after {attempts_sent} attempt(s), but pending admissions did not settle within {:?}; {unsettled}; worker left running",
+                            plan.confirm_window,
+                        )
+                    };
+                    return Err((attempts_sent, InterruptPaneError::Boundary(anyhow::anyhow!(detail))));
+                }
+                waited_without_active_turn = true;
+                let deadline = tokio::time::Instant::now() + plan.confirm_window;
+                while tokio::time::Instant::now() < deadline {
+                    if self.worker_registry.slot_for_run(run_id) != Some(slot) {
+                        return Err((attempts_sent, InterruptPaneError::UnknownRun));
+                    }
+                    if control
+                        .interrupt_settled()
+                        .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?
+                    {
+                        if attempts_sent > 0 || drop_queue_when_not_interrupted {
+                            self.drain_pending_probes(
+                                run_id,
+                                ProbeDeliveryState::Dropped,
+                                "discarded by native turn cancellation",
+                            );
+                        }
+                        control
+                            .finish_interrupt()
+                            .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?;
+                        return Ok((slot, attempts_sent));
+                    }
+                    if control
+                        .interrupt_generation()
+                        .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?
+                        .is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                continue;
+            };
+            if attempts_sent >= plan.max_attempts {
+                break;
+            }
+            waited_without_active_turn = false;
+            self.deliver_interrupt_gesture_with_budget(run_id, Some(&plan), budget)
+                .await
+                .map_err(|err| (attempts_sent, err))?;
+            attempts_sent += 1;
+            // Keep queued probes until cancellation is confirmed. An
+            // unconfirmed interrupt leaves the worker and its queue intact.
+            let deadline = tokio::time::Instant::now() + plan.confirm_window;
+            while tokio::time::Instant::now() < deadline {
+                if self.worker_registry.slot_for_run(run_id) != Some(slot) {
+                    return Err((attempts_sent, InterruptPaneError::UnknownRun));
+                }
+                if control
+                    .interrupt_settled()
+                    .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?
+                {
+                    self.drain_pending_probes(
+                        run_id,
+                        ProbeDeliveryState::Dropped,
+                        "discarded by native turn cancellation",
+                    );
+                    control
+                        .finish_interrupt()
+                        .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?;
+                    return Ok((slot, attempts_sent));
+                }
+                let next = control
+                    .interrupt_generation()
+                    .map_err(|err| (attempts_sent, InterruptPaneError::Boundary(err)))?;
+                if next != Some(generation) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let detail = format!(
+            "Escape did not settle the active generation and pending admissions after {attempts_sent} attempts; {}; worker left running",
+            control
+                .unsettled_detail()
+                .unwrap_or_else(|error| format!("could not read native state: {error:#}"))
+        );
+        Err((attempts_sent, InterruptPaneError::Boundary(anyhow::anyhow!(detail))))
+    }
+
+    async fn interrupt_native_generation_legacy(
         &self,
         run_id: &str,
         control: &dyn boss_engine_driver::BoundaryControl,

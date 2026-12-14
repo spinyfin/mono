@@ -1528,6 +1528,41 @@ impl ServerState {
         }
         drop(guard);
         self.watch_probe_deadline(&run_id, &probe_id, deadline);
+        if self.kiro_probe_delivery_enabled() && self.boundary_control_for_run(&run_id).is_some() {
+            self.start_native_control_watch(&run_id);
+        }
+        probe_id
+    }
+
+    /// Record a probe that failed terminally before entering `pending_probes`,
+    /// so `probe-status` and undelivered-probe attention carry a durable record
+    /// without exposing the probe to a concurrent queue dispatcher.
+    pub(super) async fn record_failed_probe_before_queue(
+        &self,
+        run_id: &str,
+        state: ProbeDeliveryState,
+        detail: String,
+    ) -> String {
+        debug_assert!(!state.is_in_progress() && !state.is_delivered());
+        let now = tokio::time::Instant::now();
+        let probe_id = self.allocate_probe_id();
+        self.pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .insert(
+                probe_id.clone(),
+                ProbeRecord::builder()
+                    .run_id(run_id)
+                    .urgent(false)
+                    .state(state)
+                    .detail(detail.clone())
+                    .deadline(now)
+                    .max_deadline(now)
+                    .deadline_budget(Duration::ZERO)
+                    .build(),
+            );
+        self.surface_undelivered_probe(run_id, &probe_id, state, &detail).await;
         probe_id
     }
 

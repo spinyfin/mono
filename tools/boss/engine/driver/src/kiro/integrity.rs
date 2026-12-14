@@ -319,9 +319,33 @@ def main() -> int:
                     record_rejection(control, reason)
                     sys.stderr.write(reason + "\n")
                     return 2
+                ws_key = str(bound.get("workspace_key") or "")
+                msg_offset = 0
+                if (
+                    ws_key
+                    and "/" not in ws_key
+                    and ws_key not in (".", "..")
+                    and "/" not in session_id
+                    and session_id not in (".", "..")
+                ):
+                    kiro_home = Path(os.environ.get("KIRO_HOME") or (control.parent / "kiro-home"))
+                    messages = kiro_home / "sessions" / ws_key / session_id / "messages.jsonl"
+                    try:
+                        if messages.is_file():
+                            msg_offset = messages.stat().st_size
+                    except OSError:
+                        msg_offset = 0
+                prev_admitted = int(state.get("admitted") or 0)
                 if engine_input:
                     state["permitted"] = None
-                state["admitted"] += 1
+                state["admitted"] = prev_admitted + 1
+                offsets = state.get("admitted_at_bytes")
+                if not isinstance(offsets, list):
+                    offsets = []
+                while len(offsets) < prev_admitted:
+                    offsets.append(0)
+                offsets.append(msg_offset)
+                state["admitted_at_bytes"] = offsets
                 write_private_json(path, state)
         except Exception as error:
             reason = "Boss prompt admission failed: " + type(error).__name__ + ": " + str(error)
@@ -596,14 +620,17 @@ fn session_turn_baseline(
     };
     for ws_entry in sessions_dir.flatten() {
         let messages = ws_entry.path().join(session_id).join("messages.jsonl");
-        if let Ok(text) = fs::read_to_string(messages) {
+        if let Ok(bytes) = fs::read(&messages) {
             let refused = TurnLedger::credit_refusals_in_dir(control_dir);
             let mut ledger = TurnLedger::default();
             let mut admission = NativeAdmission::default();
             let mut seen = BTreeSet::new();
             let mut turn_starts = 0usize;
-            for line in text.lines() {
-                let Ok(raw) = serde_json::from_str::<Value>(line) else {
+            let mut offset = 0u64;
+            for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+                let line_offset = offset;
+                offset += raw_line.len() as u64;
+                let Ok(raw) = serde_json::from_slice::<Value>(raw_line) else {
                     continue;
                 };
                 if raw.get("payload").and_then(|p| p.get("type")).and_then(|t| t.as_str()) == Some("turn_start") {
@@ -612,12 +639,28 @@ fn session_turn_baseline(
                 if is_parent_record(&raw, session_id) && seen.insert(record_key(&raw)) {
                     let payload = &raw["payload"];
                     ledger.apply_refused_turns(&refused);
+                    let active_before = ledger.active.is_some();
                     let boundary = ledger.observe(payload)?;
-                    admission.observe(payload, boundary && payload["type"] == "turn_start");
+                    admission.observe_at(
+                        payload,
+                        boundary && payload["type"] == "turn_start",
+                        active_before,
+                        line_offset,
+                    );
                 }
             }
             ledger.apply_refused_turns(&refused);
-            let admitted_turns = admission.admitted_turns(ledger.turns.len() as u64) as usize;
+            let turns = ledger.turns.len() as u64;
+            let transcript_attributed =
+                turns.saturating_sub(admission.self_started_with_completed) + admission.steered_admissions;
+            let admitted_turns = super::pending_input::inspect(control_dir, |state| {
+                if state.admitted > 0 && !state.admitted_at_bytes.is_empty() {
+                    Ok(admission.consumed_admissions(state.admitted, &state.admitted_at_bytes) as usize)
+                } else {
+                    Ok(transcript_attributed as usize)
+                }
+            })
+            .unwrap_or(transcript_attributed as usize);
             return Ok(SessionTurnBaseline {
                 turn_starts,
                 admitted_turns,

@@ -1,6 +1,28 @@
 //! Native boundary validation and completion routing.
 use super::*;
 
+/// Consecutive 1-second watch ticks with no active native turn and an closed
+/// admission fence before queued boundary-only probes fail terminally instead
+/// of sitting `queued` with no turn running to emit a future boundary.
+const UNSETTLED_IDLE_QUEUE_MAX_TICKS: u32 = 6;
+
+struct NativeWatchGuard {
+    weak: std::sync::Weak<ServerState>,
+    run_id: String,
+}
+
+impl Drop for NativeWatchGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.weak.upgrade() {
+            state
+                .native_control_watches
+                .lock()
+                .expect("native_control_watches mutex poisoned")
+                .remove(&self.run_id);
+        }
+    }
+}
+
 impl ServerState {
     pub(super) async fn fail_native_control(&self, run_id: &str, detail: &str) {
         if let Some(control) = self.boundary_control_for_run(run_id) {
@@ -29,9 +51,25 @@ impl ServerState {
         if self.boundary_control_for_run(run_id).is_none() {
             return;
         }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if !self
+            .native_control_watches
+            .lock()
+            .expect("native_control_watches mutex poisoned")
+            .insert(run_id.to_owned())
+        {
+            return;
+        }
         let weak = self._self_weak.clone();
         let run_id = run_id.to_owned();
-        tokio::spawn(async move {
+        handle.spawn(async move {
+            let _guard = NativeWatchGuard {
+                weak: weak.clone(),
+                run_id: run_id.clone(),
+            };
+            let mut unsettled_idle_ticks: u32 = 0;
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(state) = weak.upgrade() else { return };
@@ -57,8 +95,42 @@ impl ServerState {
                 // Re-attempt queued delivery each tick after completion. A Stop
                 // may race the final JSONL flush or an input fence, and no
                 // further Stop is guaranteed from an already idle composer.
-                if state.pending_probe_count(&run_id) > 0 && control.input_ready().unwrap_or(false) {
-                    super::worker_events::dispatch_probe_now(&state, &run_id).await;
+                if state.pending_probe_count(&run_id) > 0 {
+                    if control.input_ready().unwrap_or(false) {
+                        unsettled_idle_ticks = 0;
+                        super::worker_events::dispatch_probe_now(&state, &run_id).await;
+                    } else if state.kiro_probe_delivery_enabled()
+                        && !state.has_in_flight_probe(&run_id)
+                        && !control.interrupt_active().unwrap_or(false)
+                        && control.interrupt_generation().ok().flatten().is_none()
+                    {
+                        unsettled_idle_ticks = unsettled_idle_ticks.saturating_add(1);
+                        let stopped = control.delivery_stopped().unwrap_or(false);
+                        if stopped || unsettled_idle_ticks >= UNSETTLED_IDLE_QUEUE_MAX_TICKS {
+                            let detail = format!(
+                                "native turn ended without opening prompt admission ({})",
+                                control
+                                    .unsettled_detail()
+                                    .unwrap_or_else(|err| format!("could not read native state: {err:#}"))
+                            );
+                            let drained = state.drain_pending_probes(&run_id, ProbeDeliveryState::Abandoned, &detail);
+                            if !drained.is_empty() {
+                                state
+                                    .surface_undelivered_probes(
+                                        &run_id,
+                                        &drained,
+                                        ProbeDeliveryState::Abandoned,
+                                        &detail,
+                                    )
+                                    .await;
+                            }
+                            unsettled_idle_ticks = 0;
+                        }
+                    } else {
+                        unsettled_idle_ticks = 0;
+                    }
+                } else {
+                    unsettled_idle_ticks = 0;
                 }
             }
         });

@@ -712,13 +712,18 @@ pub(super) async fn handle_probe_run(ctx: Dispatch, req: FrontendRequest) {
         // reported as waiting for its first tool boundary — an interrupting
         // answer there would have to invent an outcome for something that
         // never happened.
-        let interrupt_worthy = server_state
-            .worker_registry
-            .slot_for_run(&run_id)
-            .and_then(|slot_id| server_state.pane_typed_input_activity(slot_id))
-            .is_some_and(|activity| {
-                activity == boss_protocol::WorkerActivity::Working || activity.accepts_typed_input()
+        let boundary_ready_or_active = server_state.kiro_probe_delivery_enabled()
+            && server_state.boundary_control_for_run(&run_id).is_some_and(|control| {
+                control.input_ready().unwrap_or(false) || control.interrupt_generation().ok().flatten().is_some()
             });
+        let interrupt_worthy = boundary_ready_or_active
+            || server_state
+                .worker_registry
+                .slot_for_run(&run_id)
+                .and_then(|slot_id| server_state.pane_typed_input_activity(slot_id))
+                .is_some_and(|activity| {
+                    activity == boss_protocol::WorkerActivity::Working || activity.accepts_typed_input()
+                });
         if interrupt && interrupt_worthy {
             tracing::info!(
                 run_id = %run_id,
