@@ -830,6 +830,7 @@ dependencies = [
  "boss-engine-live-worker-state",
  "boss-engine-merge-poller",
  "boss-engine-offsite-backup",
+ "boss-engine-pr-diff",
  "boss-engine-proposal-validation",
  "boss-engine-quota-calibration",
  "boss-engine-recovery",
@@ -1363,6 +1364,23 @@ version = "0.1.0"
 dependencies = [
  "boss-pr-template",
  "boss-protocol",
+ "tracing",
+]
+
+[[package]]
+name = "boss-engine-pr-diff"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "boss-engine-unified-patch",
+ "boss-engine-utils",
+ "boss-github",
+ "boss-http-retry",
+ "boss-protocol",
+ "git-utils",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 

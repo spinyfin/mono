@@ -1245,6 +1245,10 @@ pub enum FrontendEvent {
     /// CI observation from the shared merge poller.
     #[worker(passthrough)]
     PrChecksResult { checks: PrChecksView },
+    /// Reply for [`FrontendRequest::GetPrDiff`]: read-only cached PR diff
+    /// snapshot fetched on demand from GitHub.
+    #[worker(passthrough)]
+    PrDiffResult { diff: crate::PrDiffView },
     /// Operator recovery completed; this response is never broadcast to workers.
     #[worker(passthrough)]
     PredecessorCleared { message: String },

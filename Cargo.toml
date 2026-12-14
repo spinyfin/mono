@@ -88,6 +88,7 @@ members = [
   "tools/boss/engine/router",
   "tools/boss/engine/editorial",
   "tools/boss/engine/transcript-markdown",
+  "tools/boss/engine/pr-diff",
   "tools/boss/engine/pr-template",
   "tools/boss/event-shim",
   "tools/boss/engine/feature-flags",

@@ -1422,6 +1422,27 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "pr_checks_result",
         },
         TagCase {
+            label: "PrDiffResult",
+            event: FrontendEvent::PrDiffResult {
+                diff: crate::PrDiffView::builder()
+                    .pr_url("https://github.com/example/repo/pull/1")
+                    .base_sha("base123")
+                    .head_sha("head456")
+                    .fetched_at("1747000000")
+                    .files(vec![
+                        crate::PrDiffFile::builder()
+                            .path("src/lib.rs")
+                            .additions(1)
+                            .deletions(0)
+                            .status(crate::PrDiffFileStatus::Modified)
+                            .patch("@@ -1,1 +1,2 @@\n a\n+b")
+                            .build(),
+                    ])
+                    .build(),
+            },
+            expected_tag: "pr_diff_result",
+        },
+        TagCase {
             label: "ConflictRulesResult",
             event: FrontendEvent::ConflictRulesResult {
                 rules: ConflictRulesView::default(),
@@ -2450,6 +2471,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::WorkerContextResult { .. }
         | FrontendEvent::PrStatusResult { .. }
         | FrontendEvent::PrChecksResult { .. }
+        | FrontendEvent::PrDiffResult { .. }
         | FrontendEvent::PrBodyResult { .. }
         | FrontendEvent::ConflictRulesResult { .. }
         | FrontendEvent::CoordinatorChatResult { .. }

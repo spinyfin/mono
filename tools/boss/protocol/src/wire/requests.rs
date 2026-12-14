@@ -935,6 +935,22 @@ remaining_requests! {
         timeout_secs: Option<u64>,
     },
 
+    /// Read-only cached fetch of a pull request's unified diff from GitHub
+    /// (no persistent Boss-side mirror).
+    ///
+    /// Takes a canonical GitHub PR URL
+    /// (`https://github.com/{owner}/{repo}/pull/{number}`) and an explicit
+    /// `refresh` flag to bypass the bounded in-memory cache.
+    ///
+    /// Replies with [`FrontendEvent::PrDiffResult`] on success, or
+    /// [`FrontendEvent::WorkError`] on failure (never an empty successful
+    /// diff).
+    GetPrDiff {
+        pr_url: String,
+        #[serde(default)]
+        refresh: bool,
+    },
+
     /// Read-only: fetch one markdown document's body from GitHub.
     ///
     /// Identified by the `(repo, path, ref)` triple
