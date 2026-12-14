@@ -416,3 +416,6 @@ fn premature_item_card_is_withdrawn_once_cross_item_driver_streak_trips() {
 
 #[path = "post_start_streak_regression_tests.rs"]
 mod regressions;
+
+#[path = "post_start_streak_traffic_tests.rs"]
+mod traffic_split;

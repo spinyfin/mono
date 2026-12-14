@@ -1,0 +1,86 @@
+//! Traffic edits end current streaks without deleting failure history.
+use super::*;
+use boss_protocol::DriverTrafficSplit;
+
+#[test]
+fn zero_share_ends_all_worker_streaks_and_ramp_up_starts_fresh() {
+    let fx = fx();
+    let items = [fx.stuck_chore("First"), fx.stuck_chore("Second")];
+    let funded = DriverTrafficSplit {
+        bedrock: 50,
+        codex: 50,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    };
+    fx.db.set_driver_traffic_split(funded).unwrap();
+    let kinds = [ExecutionKind::TaskImplementation, ExecutionKind::Progression];
+    let t0 = now() - HOUR;
+    let mut old_failures = Vec::new();
+    for driver in ["bedrock", "codex"] {
+        for kind in &kinds {
+            for n in 0..5 {
+                old_failures.push(fx.post_start_run(
+                    &items[n % 2],
+                    kind.clone(),
+                    driver,
+                    "failed",
+                    Some("old failure"),
+                    t0 + n as i64,
+                ));
+            }
+        }
+    }
+    assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 4);
+
+    // Invalid edits must leave the active conditions untouched.
+    assert!(
+        fx.db
+            .set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 0, 0))
+            .is_err()
+    );
+    assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 4);
+    let disabled = DriverTrafficSplit::new(0, 0, 100, 0);
+    // Switching off the reset retains the previous lifecycle.
+    fx.db
+        .set_driver_traffic_split_with_streak_reset(disabled, false)
+        .unwrap();
+    assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 4);
+    fx.db.set_driver_traffic_split(disabled).unwrap();
+    let alerts = fx.db.active_post_start_failure_streaks().unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.iter().all(|alert| alert.driver == "codex"));
+
+    fx.db.set_driver_traffic_split(funded).unwrap();
+    assert!(
+        fx.db
+            .active_post_start_failure_streaks()
+            .unwrap()
+            .iter()
+            .all(|alert| alert.driver == "codex")
+    );
+    // A new failure is recorded, but cannot revive the old streak.
+    for n in 0..5 {
+        let latest = fx.post_start_run(
+            &items[n % 2],
+            ExecutionKind::TaskImplementation,
+            "bedrock",
+            "failed",
+            Some("new failure"),
+            t0 + 100 + n as i64,
+        );
+        let alerts = fx.db.active_post_start_failure_streaks().unwrap();
+        let fresh = alerts.iter().find(|alert| alert.driver == "bedrock");
+        if n < 4 {
+            assert!(fresh.is_none());
+        } else {
+            let fresh = fresh.unwrap();
+            assert_eq!(fresh.consecutive_failures, 5);
+            assert_eq!(fresh.first_failure_epoch_s, t0 + 100);
+            assert_eq!(fresh.latest_execution_id, latest);
+            assert_eq!(fresh.latest_error, "new failure");
+        }
+    }
+    // Clearing a condition must preserve the durable execution evidence.
+    for id in old_failures {
+        assert_eq!(fx.db.get_execution(&id).unwrap().status, ExecutionStatus::Failed);
+    }
+}

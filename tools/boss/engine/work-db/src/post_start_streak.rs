@@ -18,7 +18,7 @@
 //!   [`POST_START_FAILURE_STREAK_THRESHOLD`] (5) failures spanning at least
 //!   [`POST_START_FAILURE_STREAK_MIN_ITEMS`] (2) distinct work items among the newest five failures.
 //! - The alert clears as soon as the pair's next qualifying post-start run ends
-//!   `completed`.
+//!   `completed`, or a traffic split edit sets the driver's share to zero.
 //! - For progression runs, [`progression_driver_streak_executions_view_sql`]
 //!   identifies every failing run that belonged to such a cross-item streak
 //!   (both active and historical) using the same incremental island
