@@ -2912,7 +2912,11 @@ macro_rules! agent_rules_preamble {
             "\n\
      {checkleft}\n\
      Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run`\n\
-     in a shell `timeout`.",
+     in a shell `timeout`.\n\
+     Never edit, format, or rewrite files in the workspace while a `bazel` build,\n\
+     test, or run (or a `checkleft` run that builds via Bazel) you started in this\n\
+     workspace is still running — wait for it to finish, or cancel it before\n\
+     editing; never issue file edits in parallel with a Bazel command.",
             $extra
         )
     };

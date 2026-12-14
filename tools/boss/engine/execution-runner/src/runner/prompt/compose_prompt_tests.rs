@@ -2904,3 +2904,37 @@ fn revision_project_plan_instructions_only_for_design_parents() {
         }
     }
 }
+
+#[test]
+fn bazel_gates_and_wait_protocol_forbid_editing_while_background_bazel_runs() {
+    let local_bazel_ws = bazel_workspace();
+    let ci_bazel_ws = tempfile::tempdir().unwrap();
+    std::fs::write(ci_bazel_ws.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
+    std::fs::create_dir_all(ci_bazel_ws.path().join(".buildkite")).unwrap();
+
+    for ws in [local_bazel_ws.path(), ci_bazel_ws.path()] {
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&base_execution())
+                .work_item(&chore_without_pr())
+                .workspace_path(ws)
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
+        assert!(
+            prompt.contains(
+                "Do not edit, format, or rebase workspace files while a background Bazel command is still running"
+            ),
+            "gate must forbid editing while a background Bazel command runs ({}):\n{prompt}",
+            ws.display()
+        );
+        assert!(
+            prompt.contains(
+                "Do not edit, format, or rebase workspace files while a background Bazel build, test, or run is still running"
+            ),
+            "wait protocol section must forbid editing across intermediate turns ({}):\n{prompt}",
+            ws.display()
+        );
+    }
+}

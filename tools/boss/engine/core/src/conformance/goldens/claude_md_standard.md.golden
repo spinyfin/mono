@@ -8,6 +8,10 @@ For ordinary pre-push validation, run `bin/checkleft run` with no flags; use
 strong stated justification.
 Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run`
 in a shell `timeout`.
+Never edit, format, or rewrite files in the workspace while a `bazel` build,
+test, or run (or a `checkleft` run that builds via Bazel) you started in this
+workspace is still running — wait for it to finish, or cancel it before
+editing; never issue file edits in parallel with a Bazel command.
 
 ## Pull requests are the deliverable
 

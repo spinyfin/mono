@@ -57,7 +57,9 @@ pub(super) fn worker_wait_protocol_directive() -> String {
      overlapping renewals; choose the expected remaining wait. An unexpired \
      wait holds the produce-a-PR nudge ladder and the nudge circuit breaker; it does not pause \
      the stale-worker reap or other safety checks. After expiry, normal nudging resumes. Total \
-     wait-extension per execution is also capped.\n"
+     wait-extension per execution is also capped. Do not edit, format, or rebase workspace files \
+     while a background Bazel build, test, or run is still running (including across intermediate \
+     turns) — wait for it to exit, or cancel it first.\n"
         .to_string()
 }
 /// Worker rule for a command expected to outlast the foreground limit: start
