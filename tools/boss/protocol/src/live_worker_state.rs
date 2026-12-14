@@ -609,19 +609,10 @@ mod tests {
 
     #[test]
     fn worker_activity_round_trips_through_serde() {
-        for activity in [
-            WorkerActivity::Spawning,
-            WorkerActivity::Working,
-            WorkerActivity::WaitingForInput,
-            WorkerActivity::WaitingOnWork,
-            WorkerActivity::WaitOverdue,
-            WorkerActivity::Idle,
-            WorkerActivity::Errored,
-            WorkerActivity::Terminated,
-        ] {
+        for activity in WorkerActivity::ALL {
             let json = serde_json::to_string(&activity).unwrap();
             let parsed: WorkerActivity = serde_json::from_str(&json).unwrap();
-            assert_eq!(parsed, activity);
+            assert_eq!(parsed, *activity);
         }
     }
 
@@ -633,16 +624,18 @@ mod tests {
 
     #[test]
     fn only_waiting_for_input_needs_a_human() {
-        for activity in [
-            WorkerActivity::Spawning,
-            WorkerActivity::Working,
-            WorkerActivity::WaitingOnWork,
-            WorkerActivity::WaitOverdue,
-            WorkerActivity::Idle,
-            WorkerActivity::Errored,
-            WorkerActivity::Terminated,
-        ] {
-            assert!(!activity.needs_human(), "{activity:?}");
+        for activity in WorkerActivity::ALL {
+            let expected = match activity {
+                WorkerActivity::WaitingForInput => true,
+                WorkerActivity::Spawning
+                | WorkerActivity::Working
+                | WorkerActivity::WaitingOnWork
+                | WorkerActivity::WaitOverdue
+                | WorkerActivity::Idle
+                | WorkerActivity::Errored
+                | WorkerActivity::Terminated => false,
+            };
+            assert_eq!(activity.needs_human(), expected, "{activity:?}");
         }
         assert!(WorkerActivity::WaitingForInput.needs_human());
         assert_eq!(WorkerActivity::WaitingOnWork.as_str(), "waiting_on_work");
@@ -651,14 +644,19 @@ mod tests {
 
     #[test]
     fn accepts_typed_input_only_when_parked_at_prompt() {
-        assert!(WorkerActivity::Idle.accepts_typed_input());
-        assert!(WorkerActivity::WaitingForInput.accepts_typed_input());
-        assert!(WorkerActivity::WaitingOnWork.accepts_typed_input());
-        assert!(WorkerActivity::WaitOverdue.accepts_typed_input());
-        assert!(!WorkerActivity::Spawning.accepts_typed_input());
-        assert!(!WorkerActivity::Working.accepts_typed_input());
-        assert!(!WorkerActivity::Errored.accepts_typed_input());
-        assert!(!WorkerActivity::Terminated.accepts_typed_input());
+        for activity in WorkerActivity::ALL {
+            let expected = match activity {
+                WorkerActivity::Idle
+                | WorkerActivity::WaitingForInput
+                | WorkerActivity::WaitingOnWork
+                | WorkerActivity::WaitOverdue => true,
+                WorkerActivity::Spawning
+                | WorkerActivity::Working
+                | WorkerActivity::Errored
+                | WorkerActivity::Terminated => false,
+            };
+            assert_eq!(activity.accepts_typed_input(), expected, "{activity:?}");
+        }
     }
 
     #[test]

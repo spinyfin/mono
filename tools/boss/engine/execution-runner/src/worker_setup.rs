@@ -305,7 +305,7 @@ fn render_review_guide_claude_md(lease_id: &str, workspace_path: &str, boss: &st
          `cat /abs/path/to/file.rs`, `rg pattern /abs/path/to/dir`,\n\
          `sed -n '1,40p' /abs/path/to/file.rs`.\n\
          - For a tool that must run from a directory, use its own flag rather\n\
-         than a `cd` — e.g. `git -C <abs dir> …`.\n\
+         than a `cd` — e.g. `git --git-dir <pinned store> show <pinned SHA>`.\n\
          \n\
          This is about the command shape, not about what you may access: the\n\
          engine's guards resolve every path the same way however it is spelled,\n\

@@ -468,6 +468,7 @@ fn every_worker_kind_claude_md_carries_the_absolute_paths_instruction() {
             // embed the shared fragment (which names grep). It still teaches
             // never-`cd` / absolute paths using only allowed read-only tools.
             WorkerKind::ReviewGuide => {
+                assert!(!rendered.contains("git -C"));
                 assert!(
                     rendered.contains("never `cd`"),
                     "{label} CLAUDE.md must still forbid `cd`: {rendered}",

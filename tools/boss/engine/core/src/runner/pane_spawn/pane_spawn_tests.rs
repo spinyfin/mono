@@ -1528,7 +1528,13 @@ async fn run_outcome_carries_resolved_spawn_config() {
 /// test in t01.rs still passes.
 #[tokio::test]
 async fn every_execution_kind_yields_worker_pane_alive() {
+    use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
+    use boss_engine_test_git::jj::JjRepo;
+
     let workspace = TempDir::new().unwrap();
+    let repo = JjRepo::new(workspace.path());
+    let head = JjRepo::run(&repo.worker, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]);
+    let packet = review_guide_source_packet(&head, &head);
     let (spawner, weak, cfg, work_db) = spawn_test_env(&workspace);
 
     let product = create_test_product_with_repo(&work_db, "Boss", Some("git@example.com:foo.git"));
@@ -1537,28 +1543,42 @@ async fn every_execution_kind_yields_worker_pane_alive() {
     let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("feature-flags.toml"),
     ));
+    let capture = work_db
+        .persist_pr_review_guide_source_capture(&chore.id, 1, PrSourceCaptureTrigger::Creation, &packet)
+        .unwrap();
+    let PrSourceCapturePersistOutcome::Stored(capture) = capture else {
+        panic!("capture must persist")
+    };
+    let attempt = work_db
+        .create_pr_review_guide_attempt(&capture.series_id, &capture.comparison_id, "review-guide-v5")
+        .unwrap();
+    let guide_execution = work_db
+        .create_pr_review_guide_execution(&capture.comparison_id, "acme/widget")
+        .unwrap();
+    work_db
+        .bind_pr_review_guide_attempt_execution(&attempt.id, &guide_execution.id)
+        .unwrap();
     let runner = PaneSpawnRunner::new(cfg, work_db, flags);
     bind_runner(&runner, weak, &spawner);
 
     for (slot, kind) in ExecutionKind::ALL.iter().enumerate() {
-        if matches!(kind, ExecutionKind::PrReviewGuide) {
-            // Review-guide spawn looks up a persisted comparison by
-            // work_item_id and verifies pinned git objects before it
-            // returns a wait_state. This harness has neither; dedicated
-            // review-guide spawn tests cover that path. Named so a new
-            // kind still runs through the WorkerPaneAlive assertion.
-            continue;
-        }
         let mut execution = sample_execution(workspace.path());
         execution.kind = kind.clone();
         execution.work_item_id = chore.id.clone();
+        let spawn_workspace = if matches!(kind, ExecutionKind::PrReviewGuide) {
+            execution.id = guide_execution.id.clone();
+            execution.work_item_id = guide_execution.work_item_id.clone();
+            repo.worker.as_path()
+        } else {
+            workspace.path()
+        };
         let worker_id = format!("worker-{}", slot + 1);
         let outcome = runner
             .run_execution(
                 &worker_id,
                 &execution,
                 &WorkItem::Chore(chore.clone()),
-                workspace.path(),
+                spawn_workspace,
                 Some("change"),
             )
             .await

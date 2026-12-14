@@ -309,28 +309,23 @@ mod tests {
 
     #[test]
     fn coding_and_review_executions_receive_the_guidance() {
-        let receives = [
-            ExecutionKind::ChoreImplementation,
-            ExecutionKind::TaskImplementation,
-            ExecutionKind::RevisionImplementation,
-            ExecutionKind::ConflictResolution,
-            ExecutionKind::CiRemediation,
-            ExecutionKind::PrReview,
-            ExecutionKind::PrReviewGuide,
-        ];
-        let withheld = [
-            ExecutionKind::AnswerAgent,
-            ExecutionKind::AutomationTriage,
-            ExecutionKind::InvestigationImplementation,
-            ExecutionKind::ProductDesign,
-            ExecutionKind::ProjectDesign,
-            ExecutionKind::Progression,
-        ];
-        for kind in &receives {
-            assert!(receives_repo_boss_guidance(kind), "{kind} should receive BOSS.md");
-        }
-        for kind in &withheld {
-            assert!(!receives_repo_boss_guidance(kind), "{kind} must not receive BOSS.md");
+        for kind in ExecutionKind::ALL {
+            let expected = match kind {
+                ExecutionKind::ChoreImplementation
+                | ExecutionKind::TaskImplementation
+                | ExecutionKind::RevisionImplementation
+                | ExecutionKind::ConflictResolution
+                | ExecutionKind::CiRemediation
+                | ExecutionKind::PrReview
+                | ExecutionKind::PrReviewGuide => true,
+                ExecutionKind::AnswerAgent
+                | ExecutionKind::AutomationTriage
+                | ExecutionKind::InvestigationImplementation
+                | ExecutionKind::ProductDesign
+                | ExecutionKind::ProjectDesign
+                | ExecutionKind::Progression => false,
+            };
+            assert_eq!(receives_repo_boss_guidance(kind), expected, "{kind}");
         }
     }
 
