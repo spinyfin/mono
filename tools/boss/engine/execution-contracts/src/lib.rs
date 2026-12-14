@@ -1219,8 +1219,9 @@ pub fn slot_id_from_worker_id(worker_id: &str) -> Option<u8> {
 }
 
 pub use boss_engine_storage_values::pool_policy::{
-    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, pool_dispatch_policy_for_worker_id,
-    pool_driver_slug_for_execution_kind,
+    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, kind_always_dispatches_on_pool_driver_with,
+    pool_dispatch_policy_for_worker_id, pool_dispatch_policy_for_worker_id_with, pool_driver_slug_for_execution_kind,
+    pool_driver_slug_for_execution_kind_with,
 };
 
 /// Format a valid legacy slot using the shared protocol codec, or `None` for
@@ -2616,10 +2617,8 @@ mod tests {
 
     /// The kind-side companion of the policy above must agree with it: a kind
     /// this reports as pool-pinned really does land on a pool whose worker ids
-    /// carry a dispatch policy, and an ordinary implementation kind does not.
-    /// Traffic allocation declines the former on the strength of this claim
-    /// (`work::driver_allocation::decide_execution_driver`), so the two must not
-    /// drift apart.
+    /// carry a dispatch policy. Traffic allocation declines those kinds on that
+    /// claim (`work::driver_allocation::decide_execution_driver`).
     #[test]
     fn kind_always_dispatches_on_pool_driver_matches_the_pinned_pools() {
         assert!(

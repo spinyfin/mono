@@ -38,6 +38,7 @@ pub mod sol {
                     | ExecutionKind::RevisionImplementation
                     | ExecutionKind::CiRemediation
                     | ExecutionKind::ConflictResolution
+                    | ExecutionKind::AutomationTriage
             )
         {
             return false;
@@ -112,7 +113,6 @@ pub mod sol {
                 ExecutionKind::ProjectDesign,
                 ExecutionKind::InvestigationImplementation,
                 ExecutionKind::AnswerAgent,
-                ExecutionKind::AutomationTriage,
             ] {
                 assert!(!eligible(
                     Some(EffortLevel::Small),
@@ -122,6 +122,14 @@ pub mod sol {
                     "human"
                 ));
             }
+            let (effort, reasoning) = crate::automation_triage_model_defaults();
+            assert!(eligible(
+                Some(effort),
+                Some(reasoning),
+                None,
+                &ExecutionKind::AutomationTriage,
+                "human"
+            ));
         }
 
         #[test]

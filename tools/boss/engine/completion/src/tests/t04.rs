@@ -437,15 +437,12 @@ async fn pr_review_pass_recovers_claude_shaped_fallback_for_codex_attributed_cho
 }
 
 /// The automation-triage counterpart of the pr_review test above.
-/// `finalize_automation_triage` always dispatches on the automation pool
-/// (`auto-worker-N`), which forces Claude regardless of what the automated
-/// row/product carries — but `automation_triage_fixture`'s execution's own
-/// `work_item_id` is the automation id, not a `tasks` row, so
-/// `get_execution_driver_slug`'s join never reaches it and the row-driver
-/// fallback resolves `None` today. The pool override makes this correct *by
-/// construction* rather than by that (fragile) coincidence: pin it here so a
-/// future change to the join or the pool prefixes can't silently change which
-/// parser reads a triage transcript.
+/// `finalize_automation_triage` runs on an `auto-worker-N` slot, which no
+/// longer pins Claude: lookup uses the driver stamped on the execution at
+/// insert (the default split is 100% Claude, so this fixture still recovers
+/// a Claude-shaped skip marker). The product default is set to Codex so a
+/// regression that honoured a product pin for taskless triage would pick
+/// the wrong parser.
 #[tokio::test]
 async fn automation_triage_recovers_claude_shaped_fallback_dispatched_on_the_automation_pool() {
     let workspace = tempdir().unwrap();

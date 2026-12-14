@@ -212,7 +212,9 @@ engine-created CI-fix, merge-conflict, and PR-review-finding revisions at any
 effort. Investigation reasoning, design/investigation kinds, and other
 medium/large/max work retain Astra. Reviewer pool policy and
 existing explicit model overrides keep their own models. Automation
-triage is not pool-pinned: it uses the allocated driver's cheap tier.
+triage is not pool-pinned: it uses the allocated driver's cheap tier,
+and on Codex that is Sol at the default 100% share (enrollment in
+`sol_pr_outcomes` is skipped because a triage execution has no tasks row).
 
 The draw is SHA-256 of `codex-sol:<execution id>`, using the first eight
 bytes as an unsigned big-endian integer modulo 100. Sol wins when that

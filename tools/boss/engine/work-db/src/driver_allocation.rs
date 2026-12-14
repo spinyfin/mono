@@ -114,12 +114,18 @@ const METADATA_KEY_DRIVER_TRAFFIC_SPLIT: &str = "driver_traffic_split";
 
 /// Live feature-flag mirror, read in the same transaction as allocation.
 pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "bedrock_traffic_allocation")
+}
+
+/// Live kill switch for unpinned automation triage. Absent or anything other
+/// than `"false"` is on (the registry default), matching Bedrock's mirror.
+pub(crate) fn unpin_automation_triage_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "unpin_automation_triage")
+}
+
+fn metadata_flag_enabled(conn: &Connection, key: &str) -> Result<bool> {
     let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key='bedrock_traffic_allocation'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
         .optional()?;
     Ok(value.as_deref() != Some("false"))
 }
@@ -448,6 +454,12 @@ impl WorkDb {
         load_driver_traffic_split_conn(&conn)
     }
 
+    /// Live `unpin_automation_triage` kill switch. Missing metadata is on.
+    pub fn unpin_automation_triage_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        unpin_automation_triage_enabled(&conn)
+    }
+
     /// Persist `split`, or fail without writing anything when it does not
     /// sum to exactly 100. Nothing is clamped, redistributed, or normalised
     /// — an invalid split is the caller's error to surface, and
@@ -701,11 +713,13 @@ pub(crate) fn decide_execution_driver_for_probe(
     // Guides have a fixed Codex profile, including when their comparison id
     // has no task row. Revalidate that driver instead of clearing its hold
     // through the missing-task default path.
-    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind)
-        .or_else(|| {
-            (kind == ExecutionKind::PrReviewGuide)
-                .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
-        })
+    let unpin_automation = unpin_automation_triage_enabled(conn)?;
+    if let Some(pool_driver) =
+        boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(&kind, unpin_automation)
+            .or_else(|| {
+                (kind == ExecutionKind::PrReviewGuide)
+                    .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
+            })
     {
         let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
             super::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
@@ -1287,7 +1301,7 @@ pub(super) mod sol_selection {
                 "INSERT INTO execution_sol_decisions VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![execution_id, eligible, bucket, percentage, escalated, arm, selected],
             )?;
-            if eligible {
+            if eligible && execution.kind != ExecutionKind::AutomationTriage {
                 enroll(&tx, &execution.work_item_id)?;
             }
             tx.commit()?;

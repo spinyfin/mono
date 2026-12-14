@@ -31,7 +31,7 @@ use crate::work::{
     REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution,
     WorkItem, pin_is_honourable,
 };
-use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
+use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id_with};
 use boss_protocol::{
     EffortLevel, ExecutionKind, ProposalKind, ProposalState, ReasoningMode, ReviewBatchMember, ReviewBatchMemberRole,
     ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewModelTier, ReviewReportProposalPayload,
@@ -1235,9 +1235,10 @@ pub async fn compose_worker_spawn(
     // `pool_dispatch_policy_for_worker_id`'s doc comment. `None` for
     // main-pool and automation-pool workers, which dispatch on the row's
     // own `driver` column / allocated driver.
+    let unpin_automation = work_db.unpin_automation_triage_enabled().unwrap_or(true);
     let pool_policy = batch_member
         .is_none()
-        .then(|| pool_dispatch_policy_for_worker_id(worker_id))
+        .then(|| pool_dispatch_policy_for_worker_id_with(worker_id, unpin_automation))
         .flatten();
     // Fail closed when persisted batch ownership and this execution disagree.
     // Legacy admission rejects live batches transactionally, but retain this

@@ -9,12 +9,14 @@ use crate::{Choice, OverlayRecord, PinSource, PinTarget, Rejection, RouteRequest
 pub(crate) fn tier(request: &RouteRequest, rule: TierRule) -> Tier {
     match rule {
         TierRule::Row => {
-            if boss_engine_effort::is_design_or_investigation_tier(
-                Some(&request.work.task_kind),
-                request.signals.reasoning,
-            ) {
+            let reasoning = if request.work.class() == WorkClass::AutomationTriage {
+                Some(boss_engine_effort::AUTOMATION_TRIAGE_REASONING)
+            } else {
+                request.signals.reasoning
+            };
+            if boss_engine_effort::is_design_or_investigation_tier(Some(&request.work.task_kind), reasoning) {
                 Tier::DesignInvestigation
-            } else if request.signals.reasoning.is_some() {
+            } else if reasoning.is_some() {
                 Tier::Standard
             } else {
                 Tier::Legacy
@@ -110,6 +112,9 @@ pub(crate) fn resolve(
         ));
     }
     let is_triage = request.work.class() == WorkClass::AutomationTriage;
+    if is_triage {
+        product_default_model = None;
+    }
     let (effort, reasoning) = if is_triage {
         let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
         (Some(effort), Some(reasoning))

@@ -259,6 +259,42 @@ fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
 }
 
 #[test]
+fn kill_switch_off_pins_triage_to_the_previous_claude_pool() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
+        .unwrap();
+    db.set_metadata("unpin_automation_triage", "false").unwrap();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, &product.id, "queued triage");
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::AutomationTriage)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_POOL);
+    assert_eq!(decision.driver.as_deref(), Some("claude"));
+
+    db.set_metadata("unpin_automation_triage", "true").unwrap();
+    let unpinned = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::AutomationTriage)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let decision = db.get_execution_driver_decision(&unpinned.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_ALLOCATION);
+    assert_eq!(decision.driver.as_deref(), Some("codex"));
+}
+
+#[test]
 fn failed_reallocation_rolls_back_the_claim_and_records_the_failed_decision() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);

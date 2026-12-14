@@ -223,6 +223,11 @@ mod reviewer_pool_policy_tests {
             boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id("auto-worker-1"),
             None
         );
+        let pinned =
+            boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id_with("auto-worker-1", false)
+                .expect("kill switch off restores the Claude/Opus pin");
+        assert_eq!(pinned.driver, "claude");
+        assert_eq!(pinned.model_tier, crate::effort::PoolModelTier::Strong);
     }
 
     #[test]

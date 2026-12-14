@@ -365,8 +365,14 @@ fn automation_triage_uses_the_cheap_tier_across_ordinary_drivers() {
         .effort_level(EffortLevel::Large)
         .reasoning(ReasoningMode::Investigation)
         .build();
+    request.product_default_model = Some("gpt-6-terra".into());
     let decision = route(&request, &fleet(), &Policy::default());
     assert_eq!(decision.work_class, WorkClass::AutomationTriage);
+    assert_eq!(
+        decision.tier,
+        Tier::Standard,
+        "triage records Standard even when the request carries investigation reasoning"
+    );
     assert_ne!(
         decision.basis,
         Basis::OnlyCandidate,
@@ -392,6 +398,11 @@ fn automation_triage_uses_the_cheap_tier_across_ordinary_drivers() {
         let expected = resolve_spawn_config_in(&registry, &input).unwrap();
         assert_eq!(actual.rejection, None, "{driver}");
         assert_eq!(actual.model.as_deref(), Some(expected.model.as_str()), "{driver}");
+        assert_ne!(
+            actual.model.as_deref(),
+            Some("gpt-6-terra"),
+            "{driver}: product default model must not leak onto triage"
+        );
         assert_eq!(actual.effort.as_deref(), expected.effort_value, "{driver}");
         admissible += 1;
     }
