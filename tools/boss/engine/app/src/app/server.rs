@@ -1626,6 +1626,7 @@ async fn serve_scoped(
         utility: server_state.utility_model.clone(),
         max_tasks: boss_engine_runtime::populator::DEFAULT_MAX_TASKS,
         publisher: server_state.publisher.clone(),
+        feature_flags: server_state.feature_flags.clone(),
     });
 
     // Spawn the merge-detection poller. Workers can land their PRs

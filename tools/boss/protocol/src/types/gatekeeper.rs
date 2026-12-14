@@ -186,6 +186,13 @@ pub enum GatekeeperResolution {
         #[serde(default)]
         question: Option<Box<super::proposal::OperatorQuestion>>,
     },
+    ProjectPlanReview {
+        verdict: crate::ProjectPlanReviewVerdict,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        findings: Vec<String>,
+        #[serde(default)]
+        question: Option<Box<super::proposal::OperatorQuestion>>,
+    },
     Answer {
         /// Omit only when an audited dependency link has handled a bare blocker.
         #[serde(default)]
@@ -490,6 +497,7 @@ pub enum GatekeeperTriggerKind {
     FollowupProposals,
     DeferredScope,
     CandidateReview,
+    ProjectPlanReview,
 }
 
 impl GatekeeperTriggerKind {
@@ -505,6 +513,7 @@ impl GatekeeperTriggerKind {
         Self::FollowupProposals,
         Self::DeferredScope,
         Self::CandidateReview,
+        Self::ProjectPlanReview,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -520,6 +529,7 @@ impl GatekeeperTriggerKind {
             Self::FollowupProposals => "followup_proposals",
             Self::DeferredScope => "deferred_scope",
             Self::CandidateReview => "candidate_review",
+            Self::ProjectPlanReview => "project_plan_review",
         }
     }
 
@@ -557,6 +567,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             "followup_proposals" => Ok(Self::FollowupProposals),
             "deferred_scope" => Ok(Self::DeferredScope),
             "candidate_review" => Ok(Self::CandidateReview),
+            "project_plan_review" => Ok(Self::ProjectPlanReview),
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }
     }
@@ -952,10 +963,27 @@ impl GatekeeperAction {
             }
             return Some(out);
         }
+        let findings: Vec<&str> = parsed
+            .get("findings")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str)
             && !summary.trim().is_empty()
         {
-            return Some(summary.trim().to_owned());
+            if findings.is_empty() {
+                return Some(summary.trim().to_owned());
+            }
+            return Some(format!("{} | Findings: {}", summary.trim(), findings.join("; ")));
+        }
+        if !findings.is_empty() {
+            return Some(format!("Findings: {}", findings.join("; ")));
         }
         if let (Some(dep), Some(prereq)) = (
             parsed.get("dependent").and_then(serde_json::Value::as_str),
@@ -1274,6 +1302,50 @@ mod tests {
         assert_eq!(
             value["event"]["status_label"],
             "Withdrawn: the task cannot wait for this question"
+        );
+    }
+
+    #[test]
+    fn detail_summary_includes_editorial_review_findings() {
+        let action = GatekeeperAction::builder()
+            .id("ga_1")
+            .gatekeeper_event_id("gk_1")
+            .action_kind(GatekeeperActionKind::ResolveEvent)
+            .target_id("task_design")
+            .detail_json(
+                serde_json::json!({
+                    "summary": "Split bundled deliverables",
+                    "findings": [
+                        "Row 1 bundles API and UI changes",
+                        "Row 2 is speculative"
+                    ]
+                })
+                .to_string(),
+            )
+            .created_at("100")
+            .build();
+        assert_eq!(
+            action.detail_summary().as_deref(),
+            Some("Split bundled deliverables | Findings: Row 1 bundles API and UI changes; Row 2 is speculative")
+        );
+
+        let approve_action = GatekeeperAction::builder()
+            .id("ga_2")
+            .gatekeeper_event_id("gk_2")
+            .action_kind(GatekeeperActionKind::ResolveEvent)
+            .target_id("task_design")
+            .detail_json(
+                serde_json::json!({
+                    "summary": "Plan satisfies every editorial criterion",
+                    "findings": []
+                })
+                .to_string(),
+            )
+            .created_at("101")
+            .build();
+        assert_eq!(
+            approve_action.detail_summary().as_deref(),
+            Some("Plan satisfies every editorial criterion")
         );
     }
 }

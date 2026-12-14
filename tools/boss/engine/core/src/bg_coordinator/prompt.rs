@@ -313,6 +313,8 @@ pub fn compose_turn_prompt(
         boss_work_db::deferred_scope_triage::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
         boss_work_db::candidate_review::GUIDANCE
+    } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::ProjectPlanReview {
+        boss_work_db::project_plans::EDITORIAL_REVIEW_GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals {
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
          verifying each proposal against current source and existing work items first. Before accept or forward, \
@@ -479,5 +481,36 @@ mod followup_prompt_tests {
         assert!(sys.contains("--outcome candidate-review"));
         assert!(sys.contains("already_done"));
         assert!(sys.contains("Creates no task"));
+    }
+
+    #[test]
+    fn project_plan_review_prompt_and_system_guidance_cover_editorial_criteria() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let design = create_active_chore(&db, &product, "Design task");
+        let event = GatekeeperEvent::builder()
+            .id("gk_plan")
+            .work_item_id(design)
+            .product_id(product)
+            .execution_id("exec_design_1")
+            .trigger_kind(GatekeeperTriggerKind::ProjectPlanReview)
+            .original_payload_json(
+                serde_json::json!({
+                    "design_task_id": "task_design",
+                    "review_round": 1,
+                    "max_rounds": 3,
+                    "rendered_markdown": "## Proposed implementation task breakdown\n### Storage slice",
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(prompt.contains(boss_work_db::project_plans::EDITORIAL_REVIEW_GUIDANCE));
+        let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(evidence.contains("Storage slice"));
     }
 }

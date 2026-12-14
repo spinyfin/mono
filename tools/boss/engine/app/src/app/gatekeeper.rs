@@ -185,10 +185,15 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         }
         FrontendRequest::ResolveGatekeeperEvent {
             resolution, outcome, ..
-        } => ctx
-            .work_db
-            .resolve_structured_gatekeeper_event(&binding, &outcome, resolution)
-            .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
+        } => {
+            let resolved = ctx
+                .work_db
+                .resolve_structured_gatekeeper_event(&binding, &outcome, resolution);
+            if let Ok(ref detail) = resolved {
+                deliver_project_plan_review_feedback(&ctx, detail);
+            }
+            resolved.map(|detail| FrontendEvent::GatekeeperEvent { detail })
+        }
         FrontendRequest::GatekeeperBossBug { action, .. } => ctx
             .work_db
             .gatekeeper_boss_bug(
@@ -366,4 +371,216 @@ async fn bind_published_pr(
     ctx.work_db
         .bind_gatekeeper_pr(binding, &proof)
         .map(|item| FrontendEvent::WorkItemUpdated { item })
+}
+
+/// Re-run project population if a design task whose PR already merged (`done`)
+/// just received editorial approval on its stored project plan and has not yet
+/// been populated.
+pub(super) fn maybe_enqueue_population_for_approved_design(work_db: &boss_work_db::WorkDb, design_task_id: &str) {
+    let Ok(boss_protocol::WorkItem::Task(task)) = work_db.get_work_item(design_task_id) else {
+        return;
+    };
+    if task.kind != boss_protocol::TaskKind::Design || task.status != boss_protocol::TaskStatus::Done {
+        return;
+    }
+    let Some(project_id) = task.project_id else {
+        return;
+    };
+    if matches!(work_db.live_planner_run_for_project(&project_id), Ok(Some(_))) {
+        return;
+    }
+    boss_engine_runtime::populator::enqueue_from_merge(
+        work_db,
+        boss_engine_runtime::populator::PopulateContext {
+            project_id,
+            product_id: task.product_id,
+            design_task_id: task.id,
+            pr_url: task
+                .pr_url
+                .unwrap_or_else(|| "n/a (editorial approval after merge)".to_owned()),
+        },
+    );
+}
+
+fn queue_and_dispatch_project_plan_probe(
+    server_state: &Arc<ServerState>,
+    submitted_execution_id: Option<&str>,
+    work_item_id: &str,
+    message: String,
+    log_context: &str,
+) -> bool {
+    let candidate_run_id = submitted_execution_id
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .filter(|run_id| server_state.run_can_take_queued_probes(run_id))
+        .or_else(|| {
+            server_state
+                .live_worker_states
+                .run_id_for_work_item(work_item_id)
+                .filter(|run_id| server_state.run_can_take_queued_probes(run_id))
+        });
+    let Some(run_id) = candidate_run_id else {
+        return false;
+    };
+    let probe_id = server_state.queue_probe(run_id.clone(), message, false);
+    if !server_state.run_can_take_queued_probes(&run_id) {
+        server_state.abandon_pending_probes_for_terminated_run(
+            &run_id,
+            "run's pane was released while project-plan editorial review feedback was being queued",
+        );
+        return false;
+    }
+    tracing::info!(
+        run_id = %run_id,
+        probe_id = %probe_id,
+        context = log_context,
+        "project-plan-review: queued editorial feedback for running design worker"
+    );
+    let server = server_state.clone();
+    boss_task_scope::spawn(async move {
+        if !server.has_in_flight_probe(&run_id) {
+            let outcome = super::worker_events::dispatch_probe_now(&server, &run_id).await;
+            tracing::debug!(
+                run_id = %run_id,
+                probe_id = %probe_id,
+                outcome = outcome.as_str(),
+                "project-plan-review: immediate feedback dispatch attempted"
+            );
+        }
+    });
+    true
+}
+
+/// Notify a still-live design (or design-revision) worker of the owner's Yes/No
+/// answer to an escalated project-plan card, or ensure clean re-dispatch /
+/// post-merge population when no live worker is running.
+pub(super) fn deliver_project_plan_escalation_answer_feedback(
+    server_state: &Arc<ServerState>,
+    work_db: &boss_work_db::WorkDb,
+    escalation: &boss_work_db::project_plans::OpenProjectPlanEscalation,
+    approved: bool,
+) {
+    let message = if approved {
+        "[project-plan-review] The repo owner approved your escalated project plan as-is. You may proceed with declaring delivery."
+            .to_owned()
+    } else if !escalation.findings.is_empty() {
+        let bullets = escalation
+            .findings
+            .iter()
+            .map(|item| format!("- {item}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "[project-plan-review] The repo owner declined the escalated project plan and returned these findings for revision:\n\
+             {bullets}\n\
+             Address every finding, update the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+        )
+    } else if let Some(prior) = escalation.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        format!(
+            "[project-plan-review] The repo owner declined the escalated project plan and returned it for revision.\n\
+             Summary: {prior}\n\
+             Revise the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+        )
+    } else {
+        "[project-plan-review] The repo owner declined the escalated project plan and returned it for revision. Revise the plan and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+            .to_owned()
+    };
+
+    let probed = queue_and_dispatch_project_plan_probe(
+        server_state,
+        Some(&escalation.submitted_execution_id),
+        &escalation.work_item_id,
+        message,
+        if approved {
+            "escalation_owner_approved"
+        } else {
+            "escalation_owner_returned"
+        },
+    );
+    if !probed {
+        let _ = work_db.requeue_active_work_item_after_project_plan_escalation(&escalation.work_item_id);
+        server_state.publisher.kick_scheduler();
+    }
+    if approved {
+        maybe_enqueue_population_for_approved_design(work_db, &escalation.design_task_id);
+    }
+}
+
+/// Deliver background-coordinator project-plan editorial review feedback (or
+/// approval / escalation notice) to the running design worker through the
+/// engine's existing probe queue (`queue_probe` + `dispatch_probe_now`),
+/// without interrupting an in-flight probe or running tool call. When no live
+/// worker can take probes on `changes_requested`, re-queues the owning work
+/// item so a worker is re-dispatched. When `approved` lands on an already-
+/// merged design, triggers project population.
+fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::GatekeeperEventDetail) {
+    if detail.event.trigger_kind != boss_protocol::GatekeeperTriggerKind::ProjectPlanReview {
+        return;
+    }
+    let Some(action) = detail.actions.last() else {
+        return;
+    };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&action.detail_json) else {
+        return;
+    };
+    let review_status = data["review_status"].as_str().unwrap_or_default();
+    let review_round = data["review_round"].as_u64().unwrap_or(1);
+    let max_rounds = data["max_rounds"]
+        .as_u64()
+        .unwrap_or(u64::from(boss_protocol::DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS));
+    let raw_findings: Vec<String> = data["findings"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let summary = data["summary"].as_str().unwrap_or_default();
+    let target_work_item_id = data["target_work_item_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&detail.event.work_item_id);
+    let message = match review_status {
+        "changes_requested" => {
+            let bullets = raw_findings
+                .iter()
+                .map(|item| format!("- {item}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "[project-plan-review] Background coordinator editorial review (round {review_round}/{max_rounds}) returned findings for your submitted project plan.\n\
+                 Summary: {summary}\n\
+                 Findings:\n{bullets}\n\
+                 Address every finding, update the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+            )
+        }
+        "approved" => format!(
+            "[project-plan-review] Background coordinator editorial review approved your submitted project plan (round {review_round}/{max_rounds}). You may proceed with declaring delivery."
+        ),
+        "escalated" => format!(
+            "[project-plan-review] Background coordinator editorial review escalated your submitted project plan for an owner decision (round {review_round}/{max_rounds}). Wait for the owner's decision before declaring delivery or resubmitting."
+        ),
+        _ => return,
+    };
+
+    let probed = queue_and_dispatch_project_plan_probe(
+        &ctx.server_state,
+        data["submitted_execution_id"].as_str(),
+        target_work_item_id,
+        message,
+        &format!("event:{} status:{review_status} round:{review_round}", detail.event.id),
+    );
+    if !probed
+        && review_status == "changes_requested"
+        && let Ok(true) =
+            ctx.work_db
+                .requeue_work_item_for_project_plan_findings(target_work_item_id, summary, &raw_findings)
+    {
+        ctx.server_state.publisher.kick_scheduler();
+    }
+    if review_status == "approved" {
+        maybe_enqueue_population_for_approved_design(&ctx.work_db, &detail.event.work_item_id);
+    }
 }

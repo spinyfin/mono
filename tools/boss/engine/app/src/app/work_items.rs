@@ -169,6 +169,15 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
     let is_dismissal = dismissal.is_some();
     let verb = if is_dismissal { "dismiss" } else { "answer" };
     tracing::info!(%request_id, target_id = %id, verb, elapsed_ms = elapsed_ms(recv_instant), "operator answer handler entered");
+    let open_plan_escalation = if !is_dismissal {
+        work_db.open_project_plan_escalation_for_target(&id).ok().flatten()
+    } else {
+        None
+    };
+    let answered_yes_no = match &answer {
+        Some(boss_protocol::OperatorAnswer::YesNo { value }) => Some(*value),
+        _ => None,
+    };
     // Includes any wait for the shared connection; a wait or hold of 100 ms or
     // more also logs `work DB connection lock timing` with this request id.
     let write_started = Instant::now();
@@ -188,6 +197,14 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
     match result {
         Ok(outcome) => {
             tracing::info!(%request_id, verb, elapsed_ms = write_ms, "operator answer durable write completed");
+            if let (Some(escalation), Some(approved)) = (open_plan_escalation, answered_yes_no) {
+                super::gatekeeper::deliver_project_plan_escalation_answer_feedback(
+                    &server_state,
+                    &work_db,
+                    &escalation,
+                    approved,
+                );
+            }
             let item = outcome.item;
             // An answer that archived the item (an owner `archive` disposition)
             // frees both the latest execution's pane and any worker execution's

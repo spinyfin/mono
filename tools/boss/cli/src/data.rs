@@ -391,14 +391,17 @@ pub(crate) async fn unpopulate_project(
     )
 }
 
-pub(crate) async fn list_planner_runs(client: &mut BossClient, project_id: &str) -> Result<Vec<PlannerRun>, CliError> {
+pub(crate) async fn list_planner_runs_with_plan(
+    client: &mut BossClient,
+    project_id: &str,
+) -> Result<(Vec<PlannerRun>, Option<boss_protocol::ProjectPlanRecord>), CliError> {
     rpc_call!(
         client,
         FrontendRequest::ListPlannerRuns {
             project_id: project_id.to_owned(),
         },
         "list planner runs",
-        FrontendEvent::PlannerRunsList { runs, .. } => runs,
+        FrontendEvent::PlannerRunsList { runs, project_plan, .. } => (runs, project_plan),
     )
 }
 

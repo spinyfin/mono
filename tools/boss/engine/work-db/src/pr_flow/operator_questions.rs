@@ -370,6 +370,7 @@ impl WorkDb {
         if (task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
             && !crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?
             && !origin_gap
+            && !crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?
         {
             return Err(OperatorQuestionError::Conflict {
                 state: task.status.to_string(),

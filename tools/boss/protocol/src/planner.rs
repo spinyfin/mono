@@ -336,6 +336,255 @@ impl ProjectPlan {
         titles.dedup();
         titles
     }
+
+    /// Deterministically convert this validated, approved project plan into the
+    /// [`PlannerOutput`] consumed by the Materializer.
+    ///
+    /// Performs no inference, rewriting, or splitting: every entry becomes one
+    /// [`ProposedTask`] with its declared effort, kind, deferred flag, and
+    /// footprint, and edges/hints resolve through each entry's declared handle
+    /// or title (and any referenced existing project tasks).
+    pub fn to_planner_output(&self, existing_tasks: &[TaskBrief]) -> PlannerOutput {
+        use std::collections::{HashMap, HashSet};
+
+        let mut alias_to_handle: HashMap<String, String> = HashMap::new();
+        let mut tasks: Vec<ProposedTask> = Vec::with_capacity(self.entries.len());
+        let mut effort_audit: Vec<String> = Vec::with_capacity(self.entries.len());
+
+        for (index, entry) in self.entries.iter().enumerate() {
+            let handle = entry
+                .handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.title.trim())
+                .to_owned();
+            for alias in entry.edge_aliases() {
+                if !alias.is_empty() {
+                    alias_to_handle.insert(alias.to_owned(), handle.clone());
+                }
+            }
+            let description = format!(
+                "{}\n\n{}\n\nReasoning: {}",
+                entry.description.trim(),
+                entry.render_footprint_markdown(),
+                entry.reasoning.trim(),
+            );
+            effort_audit.push(format!(
+                "{}: {} ({})",
+                entry.title.trim(),
+                entry.effort,
+                entry.reasoning.trim()
+            ));
+            tasks.push(ProposedTask {
+                handle,
+                name: entry.title.trim().to_owned(),
+                description,
+                kind: entry.kind.clone(),
+                effort: entry.effort,
+                ordinal: entry.ordinal.unwrap_or((index + 1) as i64),
+                deferred: entry.deferred,
+            });
+        }
+
+        // If an edge or hint references an existing project task (by id or
+        // name), include a dedup anchor so validation and Materializer::apply
+        // resolve the handle to that existing task without creating a duplicate.
+        let mut existing_by_alias: HashMap<&str, &TaskBrief> = HashMap::new();
+        for existing in existing_tasks {
+            existing_by_alias.insert(existing.id.trim(), existing);
+            existing_by_alias.insert(existing.name.trim(), existing);
+        }
+        let mut added_existing: HashSet<String> = HashSet::new();
+        let mut resolve_endpoint = |raw: &str, tasks: &mut Vec<ProposedTask>| -> String {
+            let trimmed = raw.trim();
+            if let Some(handle) = alias_to_handle.get(trimmed) {
+                return handle.clone();
+            }
+            if let Some(existing) = existing_by_alias.get(trimmed) {
+                if added_existing.insert(existing.id.clone()) {
+                    tasks.push(ProposedTask {
+                        handle: existing.id.clone(),
+                        name: existing.name.clone(),
+                        description: String::new(),
+                        kind: TaskKind::ProjectTask,
+                        effort: EffortLevel::Small,
+                        ordinal: 0,
+                        deferred: false,
+                    });
+                }
+                return existing.id.clone();
+            }
+            trimmed.to_owned()
+        };
+
+        let edges = self
+            .edges
+            .iter()
+            .map(|edge| ProposedEdge {
+                dependent: resolve_endpoint(&edge.dependent, &mut tasks),
+                prerequisite: resolve_endpoint(&edge.prerequisite, &mut tasks),
+            })
+            .collect();
+        let merge_order_hints = self
+            .merge_order_hints
+            .iter()
+            .map(|hint| ProposedMergeOrderHint {
+                task_a: resolve_endpoint(&hint.task_a, &mut tasks),
+                task_b: resolve_endpoint(&hint.task_b, &mut tasks),
+                reason: hint.reason.clone(),
+            })
+            .collect();
+
+        PlannerOutput {
+            tasks,
+            edges,
+            merge_order_hints,
+            confidence: self.confidence,
+            breakdown_found: true,
+            effort_audit,
+            notes: self.notes.clone(),
+        }
+    }
+}
+
+/// Maximum number of background-coordinator editorial review rounds for a
+/// design task's project plan before escalating to the owner as a decision.
+pub const DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS: u32 = 3;
+
+/// Lifecycle state of the background coordinator's editorial review for a
+/// stored project plan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPlanReviewStatus {
+    #[default]
+    Pending,
+    Approved,
+    ChangesRequested,
+    Escalated,
+}
+
+impl ProjectPlanReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+            Self::Escalated => "escalated",
+        }
+    }
+}
+
+impl std::fmt::Display for ProjectPlanReviewStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ProjectPlanReviewStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "changes_requested" => Ok(Self::ChangesRequested),
+            "escalated" => Ok(Self::Escalated),
+            other => Err(format!("unknown project plan review status `{other}`")),
+        }
+    }
+}
+
+/// Editorial review verdict recorded by the background coordinator for one
+/// submitted project plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPlanReviewVerdict {
+    Approve,
+    RequestChanges,
+    Escalate,
+}
+
+impl ProjectPlanReviewVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+            Self::Escalate => "escalate",
+        }
+    }
+}
+
+impl std::fmt::Display for ProjectPlanReviewVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ProjectPlanReviewVerdict {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "approve" => Ok(Self::Approve),
+            "request_changes" => Ok(Self::RequestChanges),
+            "escalate" => Ok(Self::Escalate),
+            other => Err(format!("unknown project plan review verdict `{other}`")),
+        }
+    }
+}
+
+/// One completed editorial review round preserved in the stored plan's audit
+/// history.
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+pub struct ProjectPlanReviewRound {
+    pub round: u32,
+    pub verdict: ProjectPlanReviewVerdict,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub findings: Vec<String>,
+    pub summary: String,
+    pub reviewed_at: String,
+    pub reviewed_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    pub escalated: bool,
+}
+
+/// Editorial review verdict, findings, and round tracking stored alongside a
+/// project plan.
+#[derive(bon::Builder, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+pub struct ProjectPlanEditorialReview {
+    #[serde(default)]
+    #[builder(default)]
+    pub status: ProjectPlanReviewStatus,
+    #[serde(default)]
+    #[builder(default)]
+    pub round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ProjectPlanReviewVerdict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub history: Vec<ProjectPlanReviewRound>,
 }
 
 /// A row in `project_plan_proposals`: the latest valid plan for a design task.
@@ -347,6 +596,9 @@ pub struct ProjectPlanRecord {
     pub pr_url: Option<String>,
     pub pr_head_sha: Option<String>,
     pub plan: ProjectPlan,
+    #[serde(default)]
+    #[builder(default)]
+    pub review: ProjectPlanEditorialReview,
     pub created_at: String,
     pub updated_at: String,
 }

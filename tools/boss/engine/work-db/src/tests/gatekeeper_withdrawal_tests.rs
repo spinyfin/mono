@@ -330,3 +330,41 @@ fn matching_edge_added_during_evaluation_answers_and_queues_continuation() {
         }
     }
 }
+
+#[test]
+fn forwarding_or_raising_a_card_on_a_closed_item_withdraws_it() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Closed before forward");
+    let execution = start_chore_execution(&db, &chore.id);
+    let question = sample_question("Approve Closed before forward?");
+    submit_run_done_question(&db, &execution, &chore.id, &question, true, "closed-forward");
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&chore.id])
+        .unwrap();
+    db.resolve_gatekeeper_event(
+        &GatekeeperBinding {
+            event_id: event.id.clone(),
+            spawn_token: "session".into(),
+        },
+        "Forward after close",
+        GatekeeperResolution::Forward {
+            text: question.text.clone(),
+            explanation: question.explanation.clone(),
+        },
+    )
+    .unwrap();
+    let questions = db.list_operator_questions(&chore.id).unwrap();
+    assert!(
+        questions.iter().all(|q| q.status != OperatorQuestionStatus::Open),
+        "a worker card on a closed item must not stay open: {questions:?}"
+    );
+    let stored = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert_eq!(stored.state, GatekeeperEventState::Resolved);
+    assert_eq!(stored.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+}

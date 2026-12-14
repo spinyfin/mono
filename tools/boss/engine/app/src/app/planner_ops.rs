@@ -27,7 +27,24 @@ pub(super) async fn handle_list_planner_runs(ctx: Dispatch, req: FrontendRequest
         unreachable!()
     };
     match work_db.list_planner_runs_for_project(&project_id) {
-        Ok(runs) => send_response(&sink, &request_id, FrontendEvent::PlannerRunsList { project_id, runs }),
+        Ok(runs) => {
+            let project_plan = match work_db.project_plan_for_project(&project_id) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    tracing::warn!(project_id = %project_id, ?err, "list_planner_runs: failed to load stored project plan");
+                    None
+                }
+            };
+            send_response(
+                &sink,
+                &request_id,
+                FrontendEvent::PlannerRunsList {
+                    project_id,
+                    runs,
+                    project_plan,
+                },
+            );
+        }
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
@@ -57,6 +74,7 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
 
     let steps = LivePopulatorSteps {
         utility: server_state.utility_model.clone(),
+        background_coordinator_enabled: server_state.feature_flags.is_enabled("background_coordinator"),
     };
 
     if dry_run {

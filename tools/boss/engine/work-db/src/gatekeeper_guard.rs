@@ -231,6 +231,24 @@ impl WorkDb {
                 "A stored candidate can only be changed through its recorded review verdict.",
             ));
         }
+        if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::ProjectPlanReview
+            && !matches!(
+                kind,
+                GatekeeperActionKind::WriteNotes
+                    | GatekeeperActionKind::SearchBossBugs
+                    | GatekeeperActionKind::FileBossBug
+                    | GatekeeperActionKind::LinkBossBug
+            )
+            && (!matches!(
+                kind,
+                GatekeeperActionKind::ResolveEvent | GatekeeperActionKind::RaiseCard
+            ) || detail.get("verdict").is_none())
+        {
+            return Err(refuse(
+                GatekeeperRefusal::Scope,
+                "Project plan editorial review can only record its verdict; it cannot modify tasks or rewrite the plan.",
+            ));
+        }
         let created = {
             let mut statement = tx.prepare("SELECT id, autostart FROM tasks WHERE rowid > ?1")?;
             statement
@@ -245,6 +263,15 @@ impl WorkDb {
             return Err(refuse(
                 GatekeeperRefusal::CreationLimit,
                 "Candidate review must not create a work item.",
+            ));
+        }
+        if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::ProjectPlanReview
+            && !is_bug_filing
+            && !created.is_empty()
+        {
+            return Err(refuse(
+                GatekeeperRefusal::CreationLimit,
+                "Project plan editorial review must not create work items.",
             ));
         }
         let is_followup_triage =

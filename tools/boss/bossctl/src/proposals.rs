@@ -115,6 +115,29 @@ pub(crate) fn work_project_plan(json: bool, state_root: Option<PathBuf>, design_
             plan.submitted_execution_id,
             plan.updated_at
         );
+        println!(
+            "editorial_review: status={}  round={}  verdict={}  reviewed_by={}  event={}",
+            plan.review.status,
+            plan.review.round,
+            plan.review
+                .verdict
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            plan.review.reviewed_by.as_deref().unwrap_or("-"),
+            plan.review.review_event_id.as_deref().unwrap_or("-"),
+        );
+        if let Some(summary) = &plan.review.summary {
+            println!("review_summary: {summary}");
+        }
+        if let Some(question_id) = &plan.review.escalation_question_id {
+            println!("escalation_question: {question_id}");
+        }
+        if !plan.review.findings.is_empty() {
+            println!("findings:");
+            for finding in &plan.review.findings {
+                println!("  - {finding}");
+            }
+        }
         println!("{}", plan.plan.render_markdown());
     } else {
         println!("no validated project plan stored for {design_task_id}");

@@ -143,6 +143,20 @@ Resolve with `boss gatekeeper resolve <event-id> --outcome candidate-review
 --verdict <keep|reject|raise>` and `--summary-file`. REJECT requires `--reason`.
 RAISE requires `--question` and `--explanation-file scratch/...`.
 
+For `project_plan_review` events (a mechanically validated project plan
+submitted by a design worker), review the plan editorially before the design
+is considered complete. Judge what mechanical validation cannot: capability-
+boundary splits (one reviewable change per row, no artificial dependency
+chains), one row per new subsystem/service/API/abstraction without bundled
+deliverables, no speculative or unnecessary deferred entries, every
+deliverable landing in a leaseable repository (not coordinator-only state),
+plausible sizes, and faithful match to the design doc's intent. Review only:
+never rewrite the plan, modify the design task, or create tasks yourself.
+Resolve with `boss gatekeeper resolve <event-id> --outcome project-plan-review
+--verdict <approve|request-changes|escalate>` and `--summary-file`. Returning
+findings requires one or more `--finding` (or `--findings-file`) entries;
+hitting the round cap automatically escalates to the owner as a decision.
+
 When creating or accepting work, classify `--effort` and `--reasoning` on
 independent axes using the same rules as the interactive coordinator:
 

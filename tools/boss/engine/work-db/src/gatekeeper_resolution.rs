@@ -294,8 +294,24 @@ pub(crate) fn publish_card(conn: &Connection, item: &str, text: &str, now: &str)
         "gatekeeper_card",
         ACTOR,
         "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
-         updated_at = ?3, last_status_actor = ?4 WHERE id = ?1",
+         updated_at = ?3, last_status_actor = ?4
+         WHERE id = ?1 AND status NOT IN ('done', 'archived')",
         params![item, text, now, ACTOR],
+    )?;
+    Ok(())
+}
+
+fn item_is_closed_for_worker_card(conn: &Connection, item: &str) -> Result<bool> {
+    Ok(query_task(conn, item)?
+        .is_none_or(|task| task.deleted_at.is_some() || matches!(task.status, TaskStatus::Done | TaskStatus::Archived)))
+}
+
+fn withdraw_card_for_closed_item(conn: &Connection, question_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE operator_questions
+         SET status = 'withdrawn', withdrawn_reason = 'item_closed'
+         WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+        [question_id],
     )?;
     Ok(())
 }
@@ -895,6 +911,11 @@ impl WorkDb {
                 let (kind, target, detail) = crate::candidate_review::resolve_in_tx(tx, pending, event, summary, &resolution)?;
                 return Ok(((), kind, target, detail));
             }
+            if event.trigger_kind == GatekeeperTriggerKind::ProjectPlanReview {
+                let (kind, target, detail) =
+                    crate::project_plans::resolve_project_plan_review_in_tx(tx, pending, event, summary, &resolution)?;
+                return Ok(((), kind, target, detail));
+            }
             if event.trigger_kind.is_ci_judgement() {
                 let (disposition, result_question, kind, target) =
                     resolve_ci_judgement_in_tx(tx, pending, event, ci_reason, &resolution, &now)?;
@@ -1016,12 +1037,17 @@ impl WorkDb {
                         }
                     }
                     let question = OperatorQuestion { text, explanation, answer_type };
-                    // Patch text, explanation, and refreshed answer_type while keeping
-                    // option keys, dispositions, proposal id, and on-answer actions intact.
-                    tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
-                        params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
-                    publish_card(tx, &event.work_item_id, &question.text, &now)?;
-                    (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
+                    if item_is_closed_for_worker_card(tx, &event.work_item_id)? {
+                        withdraw_card_for_closed_item(tx, &record.question.id)?;
+                        (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, event.work_item_id.clone())
+                    } else {
+                        // Patch text, explanation, and refreshed answer_type while keeping
+                        // option keys, dispositions, proposal id, and on-answer actions intact.
+                        tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                            params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
+                        publish_card(tx, &event.work_item_id, &question.text, &now)?;
+                        (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
+                    }
                 }
                 GatekeeperResolution::RaiseCard { on_item, question, complete_item_on_yes } => {
                     let id = crate::revision_helpers::resolve_task_id_from_selector(tx, &on_item)?;
@@ -1030,6 +1056,12 @@ impl WorkDb {
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }) {
                         return Err(refuse(Refusal::InvalidResolution, "A new card must ask a yes/no or multiple-choice decision."));
                     }
+                    if item_is_closed_for_worker_card(tx, &id)? {
+                        if let Some(pending_id) = event.operator_question_id.as_deref() {
+                            withdraw_card_for_closed_item(tx, pending_id)?;
+                        }
+                        (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, id)
+                    } else {
                     withdraw_unbound_question(tx, event)?;
                     if id != event.work_item_id {
                         check_autostart(tx, event, &id)?;
@@ -1049,6 +1081,7 @@ impl WorkDb {
                         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes])?;
                     publish_card(tx, &id, &question.text, &now)?;
                     (Disposition::RaisedCard, Some(question_id), Kind::RaiseCard, id)
+                    }
                 }
                 GatekeeperResolution::Answer { answer: None } => {
                     let linked: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM work_item_dependencies d
@@ -1199,12 +1232,13 @@ impl WorkDb {
                 }
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
+                | GatekeeperResolution::ProjectPlanReview { .. }
                 | GatekeeperResolution::CiClassify { .. }
                 | GatekeeperResolution::CiRefund { .. }
                 | GatekeeperResolution::CiGrantExtraAttempt { .. } => {
                     return Err(refuse(
                         Refusal::InvalidResolution,
-                        "CI judgement resolutions are only valid on CI judgement events.",
+                        "This resolution outcome is only valid on its matching event kind.",
                     ));
                 }
             }

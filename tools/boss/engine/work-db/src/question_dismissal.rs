@@ -59,8 +59,10 @@ impl WorkDb {
         }
         let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
         let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
+        let plan_escalation = crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?;
         if !candidate_raise
             && !origin_gap
+            && !plan_escalation
             && (task.status != TaskStatus::Blocked
                 || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
         {
@@ -87,15 +89,19 @@ impl WorkDb {
         } else if origin_gap {
             crate::origin_gaps::dismiss_question_in_tx(&tx, &question.question.id, note, actor, &now)?;
         } else {
-            let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
-            crate::task_status_audit::execute(
-                &tx,
-                &basis,
-                actor,
-                "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
-                 autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
-                params![task.id, note, actor, now],
-            )?;
+            crate::project_plans::dismiss_escalation_in_tx(&tx, &question.question.id, note, actor, &now)?;
+            if !matches!(task.status, TaskStatus::Done | TaskStatus::Archived) {
+                let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
+                crate::task_status_audit::execute(
+                    &tx,
+                    &basis,
+                    actor,
+                    "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
+                     autostart = 0, last_status_actor = ?3, updated_at = ?4
+                     WHERE id = ?1 AND status NOT IN ('done', 'archived')",
+                    params![task.id, note, actor, now],
+                )?;
+            }
         }
         let mut pending = PendingEvents::new();
         let mut touched_work_item_ids = crate::question_dedup::dismiss_linked_items_in_tx(
