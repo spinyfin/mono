@@ -199,6 +199,14 @@ pub const DEFAULT_MAX_REVIEW_CYCLES: usize = 3;
 /// lines)"; operators can raise this to also skip small cosmetic-only pushes.
 pub const DEFAULT_MIN_REVIEW_CHANGED_LINES: u64 = 0;
 
+/// No hook event for this long while a worker is `working` with no tool
+/// in flight ⇒ presumed wedged. 30 minutes is deliberately generous: a
+/// healthy worker emits a `PreToolUse`/`PostToolUse`/`UserPromptSubmit`
+/// hook far more often than this, so the threshold sits well clear of
+/// normal think/stream gaps while still bounding the indefinite hang the
+/// incident exhibited (~35 min and counting before manual recovery).
+pub const DEFAULT_STALE_THRESHOLD_SECS: i64 = 1_800;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,11 +239,3 @@ mod tests {
         );
     }
 }
-
-/// No hook event for this long while a worker is `working` with no tool
-/// in flight ⇒ presumed wedged. 30 minutes is deliberately generous: a
-/// healthy worker emits a `PreToolUse`/`PostToolUse`/`UserPromptSubmit`
-/// hook far more often than this, so the threshold sits well clear of
-/// normal think/stream gaps while still bounding the indefinite hang the
-/// incident exhibited (~35 min and counting before manual recovery).
-pub const DEFAULT_STALE_THRESHOLD_SECS: i64 = 1_800;
