@@ -569,6 +569,15 @@ test_runtime_repository(
 # Rebuild procedure: tools/boss/docs/runbooks/update-ghostty-prebuilt.md
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+# Self-contained browser build, including all diagram types; no runtime CDN.
+http_archive(
+    name = "mermaid",
+    build_file_content = 'exports_files(["dist/mermaid.min.js", "LICENSE"], visibility = ["@@//tools/boss/app-macos:__pkg__"])',
+    sha256 = "451500a73f3f24f6c973ba489dd12cdefa393511d14c3425037b5ba022a34dd6",
+    strip_prefix = "package",
+    urls = ["https://registry.npmjs.org/mermaid/-/mermaid-12.4.1.tgz"],
+)
+
 # Match headcrash's collector; fetched by the explicit host installer only.
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 

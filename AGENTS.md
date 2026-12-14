@@ -138,3 +138,7 @@ fixture, not a safe alternative. Unset
 production. Point a client at the same `--socket-path` to drive it.
 
 `bazel build` and `bazel test` are unaffected.
+
+## Diagrams in documentation
+
+Diagrams are optional. When a diagram helps explain architecture, data flow, a sequence, or a state machine, use a fenced `mermaid` code block rather than ASCII art or images. Keep diagrams small and labelled; they render in the Boss app and on GitHub.

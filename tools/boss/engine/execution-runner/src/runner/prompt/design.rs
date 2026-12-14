@@ -21,6 +21,7 @@ pub(super) fn doc_structure_conventions_block() -> String {
     out.push_str("  - put a blank line between every logical block (metadata, framing, method, each finding, the verdict). Single newlines between blocks will smoosh them together.\n");
     out.push_str("  - give the verdict/TL;DR its own short section or paragraph — never embed it mid-paragraph.\n");
     out.push_str("  - keep the first paragraph after the title to 2-3 sentences; move framing and method detail into later sections.\n");
+    out.push_str("- **Diagrams are optional.** When a diagram helps explain architecture, data flow, a sequence, or a state machine, use a fenced ```mermaid block rather than ASCII art or images. Keep diagrams small and labelled; they render in the app's markdown viewer and on GitHub.\n");
     out
 }
 
