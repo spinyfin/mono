@@ -337,6 +337,28 @@ fn is_in_repo_build_action_header(line: &str) -> bool {
             .is_some_and(|rest| rest.contains(" failed") && rest.contains("(Exit "))
 }
 
+/// Line prefixes that end one Bazel action's printed output and start
+/// Bazel-owned output (another action, a summary, or a progress report).
+/// Shared with the classifier window so a spliced log cannot let one
+/// action's scan run into the next slice.
+pub(crate) fn ends_bazel_action_output(trimmed: &str) -> bool {
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("INFO:")
+        || trimmed.starts_with("FAILED:")
+        || trimmed.starts_with("FAIL:")
+        || trimmed.starts_with("TIMEOUT:")
+        || trimmed.starts_with("Target ")
+}
+
+/// Whether `trimmed` can veto or decide [`classify_job`]'s verdict on its
+/// own: a concrete change defect, or a host-infrastructure signature.
+/// The classifier window always carries these, even after the block-body
+/// budget is spent, so a later compile error cannot be crowded out by
+/// earlier `(Exit 34)` blocks (and the converse).
+pub(crate) fn is_verdict_decisive_line(trimmed: &str) -> bool {
+    first_concrete_change_defect(trimmed).is_some() || first_host_infra_signature(trimmed).is_some()
+}
+
 /// Whether the output belonging to the action started at `header_idx` contains
 /// a non-warning host infrastructure signature (for example `rustc-LLVM ERROR:
 /// ... No space left on device`). Non-fatal `warning:`/`WARNING:` blocks (such
@@ -346,13 +368,7 @@ fn action_output_has_non_warning_host_infra(lines: &[&str], header_idx: usize) -
     let mut in_warning = false;
     for &raw_line in &lines[header_idx + 1..] {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("ERROR:")
-            || trimmed.starts_with("INFO:")
-            || trimmed.starts_with("FAILED:")
-            || trimmed.starts_with("FAIL:")
-            || trimmed.starts_with("TIMEOUT:")
-            || trimmed.starts_with("Target ")
-        {
+        if ends_bazel_action_output(trimmed) {
             break;
         }
         if trimmed.starts_with("WARNING:") || trimmed.starts_with("warning:") {

@@ -32,6 +32,7 @@ use async_trait::async_trait;
 use tokio::process::Command;
 
 pub mod bandaid;
+pub mod classifier_window;
 pub mod failure_detail;
 pub mod incomplete_build;
 pub mod transient;

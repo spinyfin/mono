@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex as StdMutex;
 
 use anyhow::{Context, Result, anyhow, bail};
+use boss_ci_log_reader::classifier_window::classifier_log;
 use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::incomplete_build;
 use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
@@ -619,6 +620,21 @@ async fn read_job_log_raw(reader: &dyn CiLogReader, job_id: &str) -> Result<Stri
     }
 }
 
+/// The cleaned log text `classify_job` reads for one job: the trailing
+/// window plus, behind `ci_classifier_early_failure_lines`, the Bazel failure
+/// blocks printed before it (see `boss_ci_log_reader::classifier_window`).
+fn classifier_input(server_state: &ServerState, raw_log: &str) -> String {
+    let cleaned = clean_buildkite_log(raw_log);
+    if server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG)
+    {
+        classifier_log(&cleaned)
+    } else {
+        tail_lines(&cleaned, LOG_TAIL_LINES)
+    }
+}
+
 fn classify_resolved_job(
     work_db: &WorkDb,
     pr_url: &str,
@@ -749,7 +765,7 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
         parsed.os = parsed.os.or(os);
     }
 
-    let cleaned_tail = tail_lines(&clean_buildkite_log(&raw_log), LOG_TAIL_LINES);
+    let cleaned_tail = classifier_input(&server_state, &raw_log);
     let classification = classify_resolved_job(
         &work_db,
         &pr_url,
@@ -853,7 +869,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         .read_log()
         .await
         .ok()
-        .map(|raw| tail_lines(&clean_buildkite_log(&raw), LOG_TAIL_LINES));
+        .map(|raw| classifier_input(&server_state, &raw));
     let classification = classify_resolved_job(
         &work_db,
         &pr_url,
@@ -1028,9 +1044,7 @@ pub(super) async fn handle_bg_retry_ci_job(
         return;
     }
     let raw_log = resolved.read_log().await.ok();
-    let cleaned_tail = raw_log
-        .as_deref()
-        .map(|raw| tail_lines(&clean_buildkite_log(raw), LOG_TAIL_LINES));
+    let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&ctx.server_state, raw));
     let classification = classify_resolved_job(
         &ctx.work_db,
         &pr_url,
