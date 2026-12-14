@@ -711,6 +711,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     var quotaShareDeltas: [QuotaShareDelta] = []
     var kiroQuotaShareDelta: KiroQuotaShareDelta? = nil
     var notes: [String] = []
+    /// Execution-grain duration and guardrail cohort. Absent on older engines.
+    var executionDurations: ExperimentExecutionOutcomes? = nil
 
     init(
         primaryStage: String? = nil,
@@ -735,7 +737,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         byDriver: [DriverComparison] = [],
         quotaShareDeltas: [QuotaShareDelta] = [],
         kiroQuotaShareDelta: KiroQuotaShareDelta? = nil,
-        notes: [String] = []
+        notes: [String] = [],
+        executionDurations: ExperimentExecutionOutcomes? = nil
     ) {
         self.primaryStage = primaryStage
         self.runPredicateLabel = runPredicateLabel
@@ -760,6 +763,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         self.quotaShareDeltas = quotaShareDeltas
         self.kiroQuotaShareDelta = kiroQuotaShareDelta
         self.notes = notes
+        self.executionDurations = executionDurations
     }
 
     init(from decoder: Decoder) throws {
@@ -788,6 +792,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         quotaShareDeltas = try c.decodeIfPresent([QuotaShareDelta].self, forKey: .quotaShareDeltas) ?? []
         kiroQuotaShareDelta = try c.decodeIfPresent(KiroQuotaShareDelta.self, forKey: .kiroQuotaShareDelta)
         notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
+        executionDurations = try c.decodeIfPresent(ExperimentExecutionOutcomes.self, forKey: .executionDurations)
     }
 }
 

@@ -94,6 +94,18 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     /// The work-item cost section on its own, for the item named by
     /// `--capture-work-item-id`.
     case workItemCost = "work-item-cost"
+    /// Breakdown duration detail with mixed drivers, sleep uncertainty and a long duration.
+    case duration
+    /// Breakdown duration detail with partial coverage.
+    case durationPartial = "duration-partial"
+    /// Breakdown duration detail when the engine omitted duration entirely.
+    case durationUnavailable = "duration-unavailable"
+    /// Breakdown duration detail with a present report and no measured samples.
+    case durationEmpty = "duration-empty"
+    /// Experiments tab with actual-driver duration, guardrails and deltas.
+    case experimentsDuration = "experiments-duration"
+    /// Experiments tab when an older engine omitted execution durations.
+    case experimentsDurationUnavailable = "experiments-duration-unavailable"
 
     var isOverTime: Bool {
         switch self {
@@ -102,9 +114,16 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
         }
     }
 
+    var isDurationFixture: Bool {
+        switch self {
+        case .duration, .durationPartial, .durationUnavailable, .durationEmpty: return true
+        default: return false
+        }
+    }
+
     var isExperiments: Bool {
         switch self {
-        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors, .experimentsRegistry, .experimentsLoading: return true
+        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors, .experimentsRegistry, .experimentsLoading, .experimentsDuration, .experimentsDurationUnavailable: return true
         default: return false
         }
     }
@@ -425,6 +444,12 @@ struct TokenUsageWindow: View {
         }
         if TokenUsageTree.mixesInputConventions(roots) {
             mixedConventionNote
+        }
+        if chatModel.tokenUsage.report != nil {
+            TokenUsageDurationDetailView(
+                report: chatModel.tokenUsage.report?.duration,
+                initiallyExpanded: captureScene?.isDurationFixture == true
+            )
         }
         if toolColumns != .tokens {
             Text("Groups, tasks and executions show averages over recorded runs; run rows show totals. Unknown means no measurement. ≈ marks approximate shell classification.")

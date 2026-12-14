@@ -7,7 +7,10 @@ import SwiftUI
 /// by-arm|arm-then-stage|no-experiments|experiments-loading|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
 /// over-time-agy-3p|
-/// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|credit-row|work-item-cost`
+/// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|
+/// duration|duration-partial|duration-unavailable|duration-empty|
+/// experiments-duration|experiments-duration-unavailable|
+/// top-runs|credit-row|work-item-cost`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
 /// `work-item-cost` captures the work-item cost section alone, for the item
@@ -66,6 +69,14 @@ enum TokenUsageCapture {
         }
         if captureScene == .experimentsDeltaColors {
             scheduleDeltaColorFixture(to: path, after: delay)
+            return
+        }
+        if captureScene.isDurationFixture {
+            scheduleDurationFixture(to: path, after: delay, scene: captureScene)
+            return
+        }
+        if captureScene == .experimentsDuration || captureScene == .experimentsDurationUnavailable {
+            scheduleExperimentDurationFixture(to: path, after: delay, scene: captureScene)
             return
         }
         if captureScene == .overTimeAgy3p {
@@ -297,6 +308,99 @@ enum TokenUsageCapture {
             groupBy: .driver,
             groupLabels: ["claude": "claude", "agy-3p": "agy-3p"]
         )
+    }
+
+    /// Host the duration detail with a fixture report so coverage, mixed
+    /// drivers, sleep uncertainty and long durations can be captured without
+    /// a live engine.
+    private static func scheduleDurationFixture(
+        to path: String,
+        after delay: TimeInterval,
+        scene: TokenUsageCaptureScene
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            let appearance = parseAppearance(from: CommandLine.arguments)
+            NSApp.appearance = appearance
+            let report: ExecutionDurationReport?
+            switch scene {
+            case .duration: report = TokenUsageDurationFixtures.mixedDriversReport()
+            case .durationPartial: report = TokenUsageDurationFixtures.partialCoverageReport()
+            case .durationEmpty: report = TokenUsageDurationFixtures.emptySamplesReport()
+            default: report = nil
+            }
+            // Omitted-report is one disclosure line plus a short reason. A
+            // 900pt canvas is almost all window background and fails the
+            // capture blank-image check (~1% non-blank). Keep this tight.
+            let height: CGFloat = report == nil ? 120 : 900
+            let captureWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1180, height: height),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            captureWindow.title = "Token Usage duration [agent capture]"
+            captureWindow.appearance = appearance
+            captureWindow.contentView = NSHostingView(
+                rootView: TokenUsageDurationDetailView(report: report, initiallyExpanded: true)
+                    .frame(width: 1180, height: height, alignment: .top)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            )
+            window = captureWindow
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                do {
+                    try BossWindowCapture.captureWindow(captureWindow, to: path)
+                    NSApp.terminate(nil)
+                } catch {
+                    fputs("token-usage duration capture failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+        }
+    }
+
+    private static func scheduleExperimentDurationFixture(
+        to path: String,
+        after delay: TimeInterval,
+        scene: TokenUsageCaptureScene
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            let appearance = parseAppearance(from: CommandLine.arguments)
+            NSApp.appearance = appearance
+            let outcomes: ExperimentExecutionOutcomes? =
+                scene == .experimentsDuration ? TokenUsageDurationFixtures.experimentOutcomes() : nil
+            // Host the duration card itself. The full Experiments tab puts this
+            // below usage and outcomes, so a window-sized grab would miss
+            // driver/arm rows and guardrails. Omitted-report is a short card.
+            let height: CGFloat = outcomes == nil ? 260 : 1400
+            let captureWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1180, height: height),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            captureWindow.title = "Token Usage experiment duration [agent capture]"
+            captureWindow.appearance = appearance
+            captureWindow.contentView = NSHostingView(
+                rootView: TokenUsageExperimentDurationView(outcomes: outcomes)
+                    .padding(14)
+                    .frame(width: 1180, height: height, alignment: .top)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            )
+            window = captureWindow
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                do {
+                    try BossWindowCapture.captureWindow(captureWindow, to: path)
+                    NSApp.terminate(nil)
+                } catch {
+                    fputs("token-usage experiment duration capture failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+        }
     }
 
     /// Host the PR Family Outcomes table with a fixture snapshot so delta

@@ -75,6 +75,10 @@ INSERT INTO tasks (id, product_id, project_id, kind, name, status, created_at, u
 -- pre-capture execution predates it, so those columns are NULL and its driver
 -- is resolved from current routing (`driver_source = resolved`). The
 -- "not recorded" case is `exec_seed_unresolved` below.
+-- Duration reporting (Token Usage Duration panel and `boss cost` duration)
+-- uses `started_at`/`finished_at` here for raw wall and `work_runs.agent_active_ms`
+-- for complete active. This seed already stamps both. Do not add executions
+-- only to exercise duration: tree tests pin the 33-run count.
 -- Executions whose work_item_id is not a task (answer agent, review guide,
 -- automation triage) are deliberate. The answer agent and automation triage
 -- have no task at all. The review guide binds to a source comparison, and its

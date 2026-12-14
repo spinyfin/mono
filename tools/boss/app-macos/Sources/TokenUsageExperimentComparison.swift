@@ -129,6 +129,9 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var driverBreakdowns: [ExperimentDriverComparison]
     var supportsOverTimeTrend: Bool
     var notes: [String]
+    /// Engine-computed actual-driver duration and guardrail cohort. `nil` on
+    /// older engines and on the Sol comparison, which has no execution cohort.
+    var executionDurations: ExperimentExecutionOutcomes? = nil
 }
 
 /// Pure navigation state transitions from the Experiments tab to Breakdown and
@@ -704,7 +707,8 @@ enum ExperimentComparisonBuilder {
             selectedDriverFilter: activeDriver,
             driverBreakdowns: driverBreakdowns,
             supportsOverTimeTrend: true,
-            notes: matchedOutcomes?.notes ?? []
+            notes: matchedOutcomes?.notes ?? [],
+            executionDurations: matchedOutcomes?.executionDurations
         )
     }
 
