@@ -637,7 +637,20 @@ final class DriverQuotaSectionTests: XCTestCase {
         try AccessibilityTestHelpers.withAccessibilityTree {
             let now = Date(timeIntervalSince1970: 1000)
             let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
-            let agyEntry = try XCTUnwrap(snapshot.entries.first { $0.driver == "agy" })
+            var agyEntry = try XCTUnwrap(snapshot.entries.first { $0.driver == "agy" })
+            if case .reading(var reading) = agyEntry.outcome {
+                reading.windows.append(DriverQuotaLimit(
+                    id: "gemini-1d", label: "Daily", modelGroup: "Gemini Models",
+                    reading: DriverQuotaReading(
+                        usedPercent: 10, window: .other(minutes: 1440),
+                        resetsAtEpochS: nil, resetsAtText: nil, source: "test"
+                    )
+                ))
+                agyEntry = DriverQuotaEntry(
+                    driver: agyEntry.driver, observedAtEpochS: agyEntry.observedAtEpochS,
+                    outcome: .reading(reading)
+                )
+            }
             let agyPacing = try XCTUnwrap(snapshot.pacing.first { $0.driver == "agy" })
 
             let host = NSHostingView(rootView:
@@ -756,6 +769,44 @@ final class DriverQuotaSectionTests: XCTestCase {
                 "Nested Calculation disclosure should disappear when Details collapses"
             )
         }
+    }
+
+    @MainActor
+    func testWeeklyLimitsAlwaysInlineAndEmptyDisclosureRemoved() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+        // agy has gemini-5h (100% -> headline) and gemini-weekly (26.3%).
+        let agyRow = DriverQuotaRow(entry: snapshot.entries[0], now: now, checking: false, pacing: snapshot.pacing[0])
+        XCTAssertEqual(agyRow.summaryWindow?.id, "gemini-5h")
+        XCTAssertEqual(agyRow.inlineWeeklyWindows.map(\.id), ["gemini-weekly"])
+        XCTAssertTrue(agyRow.disclosureWindows.isEmpty)
+
+        // When weekly is the headline, it is not duplicated in inlineWeeklyWindows and non-weekly stays in disclosure.
+        guard case .reading(var agyReading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
+        agyReading.windows[0].reading.usedPercent = 100
+        agyReading.windows[1].reading.usedPercent = 20
+        agyReading.windows[1].reading.resetsAtEpochS = 1500
+        let weeklyHeadlineEntry = DriverQuotaEntry(driver: "agy", observedAtEpochS: 1000, outcome: .reading(agyReading))
+        let weeklyHeadlineRow = DriverQuotaRow(entry: weeklyHeadlineEntry, now: now, checking: false)
+        XCTAssertEqual(weeklyHeadlineRow.summaryWindow?.id, "gemini-weekly")
+        XCTAssertTrue(weeklyHeadlineRow.inlineWeeklyWindows.isEmpty)
+        XCTAssertEqual(weeklyHeadlineRow.disclosureWindows.map(\.id), ["gemini-5h"])
+
+        // When a third non-weekly window exists, it stays in disclosure while weekly is inline.
+        var threeWindowReading = agyReading
+        threeWindowReading.windows[0].reading.usedPercent = 26.3
+        threeWindowReading.windows[1].reading.usedPercent = 100
+        threeWindowReading.windows.append(DriverQuotaLimit(
+            id: "gemini-1d", label: "Daily", modelGroup: "Gemini Models",
+            reading: DriverQuotaReading(usedPercent: 10, window: .other(minutes: 1440), resetsAtEpochS: nil, resetsAtText: nil, source: "test")
+        ))
+        let threeWindowRow = DriverQuotaRow(
+            entry: DriverQuotaEntry(driver: "agy", observedAtEpochS: 1000, outcome: .reading(threeWindowReading)),
+            now: now, checking: false
+        )
+        XCTAssertEqual(threeWindowRow.summaryWindow?.id, "gemini-5h")
+        XCTAssertEqual(threeWindowRow.inlineWeeklyWindows.map(\.id), ["gemini-weekly"])
+        XCTAssertEqual(threeWindowRow.disclosureWindows.map(\.id), ["gemini-1d"])
     }
 
     private func reading(percent: Double) -> DriverQuotaReading {
