@@ -287,3 +287,92 @@ fn pr_redirect_blocks_merge_command_shell_and_option_forms() {
         assert_eq!(run_pr_redirect_guard(&command), "approve", "{command}");
     }
 }
+
+#[test]
+fn pr_redirect_blocks_shell_keyword_heredoc_and_variable_pr_merge_shapes() {
+    for command in [
+        "if true; then gh pr merge 42 --auto; fi",
+        "for p in 42; do gh pr merge $p; done",
+        "gh api graphql -F query=@- <<'EOF'\nmutation { enqueuePullRequest(input: {pullRequestId: \"PR_1\"}) { mergeQueueEntry { id } } }\nEOF",
+        "gh api -X PUT repos/o/r/pulls/$PR/merge",
+        "gh api -X PUT repos/o/r/pulls/${PR}/merge",
+    ] {
+        assert_eq!(
+            run_pr_redirect_guard(command),
+            "block",
+            "guard must block merge command shape: {command}"
+        );
+    }
+}
+
+#[test]
+fn pr_redirect_merge_kill_switch_approves_merge_commands_while_keeping_push_blocked() {
+    use std::io::Write as _;
+
+    let run_with_flags = |bash_command: &str, flags_path: &std::path::Path| -> String {
+        let stdin_payload = serde_json::json!({
+            "tool_input": {"command": bash_command}
+        })
+        .to_string();
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(PR_REDIRECT_GUARD_COMMAND)
+            .env("BOSS_FEATURE_FLAGS_PATH", flags_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh must be available");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_payload.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "guard produced invalid JSON for {bash_command:?}: {e}\nstdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        parsed["decision"].as_str().unwrap_or("missing").to_owned()
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let flags_path = tmp.path().join("feature-flags.toml");
+
+    // Kill switch OFF: direct merge commands are approved again, while bare push/create stay blocked.
+    std::fs::write(&flags_path, "worker_merge_engine_handoff = false\n").unwrap();
+    for merge_cmd in [
+        "gh pr merge 42 --auto --squash",
+        r#"gh api graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { mergeQueueEntry { id } } }'"#,
+        "gh api -X PUT repos/o/r/pulls/42/merge",
+    ] {
+        assert_eq!(
+            run_with_flags(merge_cmd, &flags_path),
+            "approve",
+            "kill switch off must approve: {merge_cmd}"
+        );
+    }
+    assert_eq!(
+        run_with_flags("gh pr merge 42 && git push origin main", &flags_path),
+        "block",
+        "bare git push must stay blocked even when merge handoff flag is off"
+    );
+    assert_eq!(
+        run_with_flags("gh pr create --title x --body y", &flags_path),
+        "block",
+        "gh pr create must stay blocked even when merge handoff flag is off"
+    );
+
+    // Kill switch ON: direct merge commands are blocked again.
+    std::fs::write(&flags_path, "worker_merge_engine_handoff = true\n").unwrap();
+    assert_eq!(
+        run_with_flags("gh pr merge 42 --auto --squash", &flags_path),
+        "block",
+        "kill switch on must block direct merge commands"
+    );
+}

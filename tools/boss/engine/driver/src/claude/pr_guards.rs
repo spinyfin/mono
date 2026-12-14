@@ -25,10 +25,45 @@ pub const PR_REDIRECT_REVISION_ENV: &str = "BOSS_REVISION_WORKER";
 /// via `"$BOSS_BIN" propose done --outcome delivered`.
 pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
     crate::render_command_tokenizer!("", ""),
+    "def _merge_handoff_disabled():\n",
+    "    p=os.environ.get('BOSS_FEATURE_FLAGS_PATH')\n",
+    "    if not p:\n",
+    "        return False\n",
+    "    try:\n",
+    "        with open(p,'rb') as f:\n",
+    "            raw=f.read()\n",
+    "    except OSError:\n",
+    "        return False\n",
+    "    try:\n",
+    "        import tomllib\n",
+    "        return tomllib.loads(raw.decode('utf-8')).get('worker_merge_engine_handoff') is False\n",
+    "    except ImportError:\n",
+    "        pass\n",
+    "    except Exception:\n",
+    "        return False\n",
+    "    try:\n",
+    "        text=raw.decode('utf-8')\n",
+    "    except Exception:\n",
+    "        return False\n",
+    "    for line in text.splitlines():\n",
+    "        s=line.split('#',1)[0].strip()\n",
+    "        if '=' in s:\n",
+    "            k,v=s.split('=',1)\n",
+    "            if k.strip().strip(chr(34)+chr(39))=='worker_merge_engine_handoff':\n",
+    "                return v.strip().lower()=='false'\n",
+    "    return False\n",
+    "KEYWORDS={'!','{','}','then','do','if','elif','while','until','else'}\n",
+    "merge_guard_on=not _merge_handoff_disabled()\n",
     "matched=None\n",
     "merge_matched=None\n",
     "for g in command_groups(cmd):\n",
-    "    rest=strip_prefixes(g)\n",
+    "    rest=list(g)\n",
+    "    while rest:\n",
+    "        rest=strip_prefixes(rest)\n",
+    "        if rest and rest[0] in KEYWORDS:\n",
+    "            rest=rest[1:]\n",
+    "            continue\n",
+    "        break\n",
     "    prog=os.path.basename(rest[0]) if rest else ''\n",
     "    if prog=='gh':\n",
     "        j=1\n",
@@ -46,11 +81,13 @@ pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
     "        if len(sub)>=2 and sub[0]=='pr' and sub[1]=='create':\n",
     "            matched='gh pr create'\n",
     "            break\n",
-    "        if len(sub)>=2 and sub[0]=='pr' and sub[1]=='merge':\n",
+    "        if merge_guard_on and len(sub)>=2 and sub[0]=='pr' and sub[1]=='merge':\n",
     "            merge_matched='gh pr merge'\n",
     "            break\n",
-    "        if len(sub)>=1 and sub[0]=='api':\n",
-    "            api_text=' '.join(rest[1:])\n",
+    "        if merge_guard_on and len(sub)>=1 and sub[0]=='api':\n",
+    "            args_text=' '.join(rest[1:])\n",
+    "            heredoc=getattr(g,'body','') or ''\n",
+    "            api_text=args_text+' '+heredoc if heredoc else args_text\n",
     "            m=re.search(r'(?<![A-Za-z0-9_])(mergePullRequest|enqueuePullRequest|enablePullRequestAutoMerge|dequeuePullRequest|disablePullRequestAutoMerge)(?![A-Za-z0-9_])',api_text)\n",
     "            if m:\n",
     "                merge_matched='gh api '+m.group(1)\n",
@@ -68,7 +105,7 @@ pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
     "                if arg in ('-f','-F','--field','--raw-field','--input') or arg.startswith(('-f','-F','--field=','--raw-field=','--input=')):\n",
     "                    body=True\n",
     "            method=(method or ('POST' if body else 'GET')).upper()\n",
-    "            if re.search(r'/pulls/[0-9]+/merge(?![A-Za-z0-9_/-])',api_text) and method not in ('GET','HEAD','OPTIONS'):\n",
+    "            if re.search(r'/pulls/[^/ ]+/merge(?![A-Za-z0-9_/-])',args_text) and method not in ('GET','HEAD','OPTIONS'):\n",
     "                merge_matched='gh api pulls/merge'\n",
     "                break\n",
     "    if len(rest)>=3 and prog=='jj' and rest[1]=='git' and rest[2]=='push':\n",
@@ -99,17 +136,29 @@ pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
 
 /// Hook command for [`PR_REDIRECT_GUARD_COMMAND`]. Revision sessions prefix
 /// [`PR_REDIRECT_REVISION_ENV`] so the rejection never recommends
-/// `cube pr create`.
-pub fn pr_redirect_guard_command(is_revision: bool) -> String {
+/// `cube pr create`. Local workers also receive `BOSS_FEATURE_FLAGS_PATH` so
+/// the `worker_merge_engine_handoff` kill switch takes effect at runtime.
+pub fn pr_redirect_guard_command(is_revision: bool, feature_flags_path: Option<&std::path::Path>) -> String {
+    let mut prefixes = Vec::new();
+    if let Some(flags_path) = feature_flags_path {
+        prefixes.push(format!(
+            "{}={}",
+            crate::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV,
+            boss_ssh_transport::shell_quote(&flags_path.display().to_string()),
+        ));
+    }
     if is_revision {
-        format!("{PR_REDIRECT_REVISION_ENV}=1 {PR_REDIRECT_GUARD_COMMAND}")
-    } else {
+        prefixes.push(format!("{PR_REDIRECT_REVISION_ENV}=1"));
+    }
+    if prefixes.is_empty() {
         PR_REDIRECT_GUARD_COMMAND.to_owned()
+    } else {
+        format!("{} {PR_REDIRECT_GUARD_COMMAND}", prefixes.join(" "))
     }
 }
 
 /// Inline Python decision hook that guards revision tasks from opening new PRs.
-/// Uses the shared shell tokenizer to tokenise the Bash command so PR-creation phrases
+/// Uses Python's `shlex.split` to tokenise the Bash command so PR-creation phrases
 /// inside quoted arguments do NOT trigger the block. Blocks `gh pr create`,
 /// `cube pr create`, and the deprecated `cube pr ensure`; allows `cube pr update`.
 /// A block names `cube pr update` for in-scope commits and

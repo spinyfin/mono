@@ -376,6 +376,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
                 boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
             }
+            if name == boss_feature_flags::WORKER_MERGE_ENGINE_HANDOFF_FLAG {
+                boss_work_db::queue_ci_evidence::set_worker_merge_engine_handoff_enabled(enabled);
+            }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
             }
@@ -511,6 +514,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
                 boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
+            }
+            if name == boss_feature_flags::WORKER_MERGE_ENGINE_HANDOFF_FLAG {
+                boss_work_db::queue_ci_evidence::set_worker_merge_engine_handoff_enabled(enabled);
             }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);

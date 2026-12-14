@@ -295,8 +295,9 @@ async fn rate_limited_remerge_backs_off_under_merge_mutation_rate_limit_guard() 
     let executor = RateLimitedExecutor { calls: Mutex::new(0) };
     let cooldown = boss_engine_merge_poller::Cooldown::new();
 
-    // First attempt hits GitHub, receives rate limit, activates cooldown, and
-    // keeps the standing merge request intact without lapsing it.
+    // First attempt hits GitHub, receives rate limit, activates cooldown,
+    // schedules a persisted retry with the card's rate-limit status, and keeps
+    // the standing merge request intact without lapsing it.
     let first = remerge_with_guard(
         &db,
         &candidate,
@@ -311,12 +312,23 @@ async fn rate_limited_remerge_backs_off_under_merge_mutation_rate_limit_guard() 
     )
     .await
     .unwrap();
-    assert!(first.is_none());
+    assert!(
+        matches!(first, Some(Settled::RetryScheduled)),
+        "rate-limited remerge must schedule a persisted retry, got {first:?}"
+    );
     assert_eq!(*executor.calls.lock().unwrap(), 1);
     assert!(cooldown.active(std::time::Instant::now()));
+    let active = db
+        .active_merge_intent(id, PR)
+        .unwrap()
+        .expect("rate limit must not cancel the standing request");
+    let detail = active
+        .detail
+        .as_deref()
+        .expect("scheduled retry must populate card detail");
     assert!(
-        db.active_merge_intent(id, PR).unwrap().is_some(),
-        "rate limit must not cancel the standing request"
+        detail.starts_with("GitHub rate limit; Boss will retry at "),
+        "unexpected card detail: {detail}"
     );
 
     // Subsequent attempts while the guard is on and cooling down stand down
@@ -345,18 +357,22 @@ async fn rate_limited_remerge_backs_off_under_merge_mutation_rate_limit_guard() 
     );
     assert!(db.active_merge_intent(id, PR).unwrap().is_some());
 
-    // Turning the guard off bypasses the cooldown.
-    let _ = remerge_with_guard(
-        &db,
-        &candidate,
-        &executor,
-        &intent,
-        HEAD.to_owned(),
-        RemergeBasis::Unchanged,
-        RateLimitGuard {
-            cooldown: &cooldown,
-            enabled: false,
-        },
+    // Turning the guard off (and with transient retry disabled so its persisted
+    // backoff does not hold the call) bypasses the in-memory cooldown.
+    let _ = crate::merge_when_ready::with_merge_transient_retry_enabled(
+        false,
+        remerge_with_guard(
+            &db,
+            &candidate,
+            &executor,
+            &intent,
+            HEAD.to_owned(),
+            RemergeBasis::Unchanged,
+            RateLimitGuard {
+                cooldown: &cooldown,
+                enabled: false,
+            },
+        ),
     )
     .await
     .unwrap();

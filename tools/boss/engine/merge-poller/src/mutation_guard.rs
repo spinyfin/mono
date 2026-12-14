@@ -274,21 +274,6 @@ pub fn merge_mutation_cooldown() -> &'static Cooldown {
     &MERGE_COOLDOWN
 }
 
-/// Record that GitHub rate limited a merge/enqueue mutation: automatic merge
-/// retries stand down for [`MERGE_DISARM_COOLDOWN`].
-pub fn note_merge_mutation_rate_limited() {
-    MERGE_COOLDOWN.start(Instant::now(), MERGE_DISARM_COOLDOWN);
-    tracing::warn!(
-        cooldown_secs = MERGE_DISARM_COOLDOWN.as_secs(),
-        "GitHub rate limited a merge mutation; pausing automatic merge retries"
-    );
-}
-
-/// Whether automatic merge/enqueue retries should wait (guard on and cooling down).
-pub fn merge_mutation_cooling_down() -> bool {
-    merge_mutation_rate_limit_guard_enabled() && MERGE_COOLDOWN.active(Instant::now())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

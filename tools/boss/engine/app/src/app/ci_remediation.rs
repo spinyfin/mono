@@ -150,18 +150,26 @@ pub(super) async fn handle_mark_ci_remediation_retriggered(ctx: Dispatch, req: F
             // (`merge_intent::settle_after_clean_probe` -> `merge_when_ready`)
             // re-submits through the metered, rate-limit-guarded merge path
             // while respecting withdrawn requests.
+            let handoff_enabled = boss_work_db::queue_ci_evidence::worker_merge_engine_handoff_enabled();
             let resubmit_sentence = match failure_kind.as_deref() {
                 Some("trunk_queue_eviction") => {
                     "Verify the fix on a main-rebased tree and declare it delivered with the evidence \
                      — the engine resubmits the PR to the queue once this revision comes to rest and \
                      head CI is green."
                 }
-                _ => {
+                _ if handoff_enabled => {
                     "Verify the fix on a main-rebased tree, push any code or rebase changes, and \
                      hand the verified head to the engine with `\"$BOSS_BIN\" propose done --outcome \
                      delivered --summary <summary> --queue-ci-evidence-file <path>`. Do not run \
                      `gh pr merge`, arm auto-merge, or call `enqueuePullRequest` yourself; the engine \
                      owns merge-queue resubmission through its standing merge-request path."
+                }
+                _ => {
+                    "Verify the fix on a main-rebased tree, push it, and requeue explicitly: \
+                     `gh pr merge --auto --squash --match-head-commit <verified head>` for a changed \
+                     head, or `enqueuePullRequest` (keeping its queue_entry_id and enqueuedAt receipt) \
+                     for an unchanged head. GitHub does not re-enter the queue on its own and there is \
+                     no engine-side resubmit for this failure kind."
                 }
             };
             send_response(
@@ -340,17 +348,29 @@ pub(super) async fn handle_mark_ci_remediation_succeeded_via_rebase(ctx: Dispatc
                     attempt_id: attempt.id.clone(),
                     work_item_id: attempt.work_item_id.clone(),
                     pr_url: attempt.pr_url.clone(),
-                    status: format!(
-                        "This attempt's failure lives on a synthetic/ephemeral commit, not the PR head, so \
-                         head-branch CI going green proves nothing about it. Do not retry this verb. {} Then \
-                         hand the verified head to the engine with `\"$BOSS_BIN\" propose done --outcome \
-                         delivered --summary <summary> --queue-ci-evidence-file <path>` as documented in \
-                         tools/boss/docs/runbooks/merge-queue-ci-verification.md (never run `gh pr merge`, \
-                         arm auto-merge, or call `enqueuePullRequest` yourself; the engine owns merge-queue \
-                         resubmission for both GitHub and Trunk) and stop; the poller handles resubmission \
-                         and retires the attempt.",
-                        boss_work_db::queue_ci_evidence::REQUIRED
-                    ),
+                    status: if boss_work_db::queue_ci_evidence::worker_merge_engine_handoff_enabled() {
+                        format!(
+                            "This attempt's failure lives on a synthetic/ephemeral commit, not the PR head, so \
+                             head-branch CI going green proves nothing about it. Do not retry this verb. {} Then \
+                             hand the verified head to the engine with `\"$BOSS_BIN\" propose done --outcome \
+                             delivered --summary <summary> --queue-ci-evidence-file <path>` as documented in \
+                             tools/boss/docs/runbooks/merge-queue-ci-verification.md (never run `gh pr merge`, \
+                             arm auto-merge, or call `enqueuePullRequest` yourself; the engine owns merge-queue \
+                             resubmission for both GitHub and Trunk) and stop; the poller handles resubmission \
+                             and retires the attempt.",
+                            boss_work_db::queue_ci_evidence::required_message()
+                        )
+                    } else {
+                        format!(
+                            "This attempt's failure lives on a synthetic/ephemeral commit, not the PR head, so \
+                             head-branch CI going green proves nothing about it. Do not retry this verb. {} Then \
+                             requeue as documented in tools/boss/docs/runbooks/merge-queue-ci-verification.md \
+                             (GitHub: `gh pr merge --auto --match-head-commit` or `enqueuePullRequest` with its \
+                             receipt; Trunk: declare delivered and the engine resubmits) and stop; the poller \
+                             retires the attempt when the queue outcome is observed.",
+                            boss_work_db::queue_ci_evidence::required_message()
+                        )
+                    },
                     live_sha: None,
                 },
             );
@@ -588,16 +608,28 @@ pub(super) async fn handle_mark_ci_remediation_noop(ctx: Dispatch, req: Frontend
                     attempt_id: attempt.id.clone(),
                     work_item_id: attempt.work_item_id.clone(),
                     pr_url: attempt.pr_url.clone(),
-                    status: format!(
-                        "This attempt's failure lives on a synthetic/ephemeral commit, not the PR head, so \
-                         head-branch CI cannot validate it. {} Fix the failure and hand the verified head to \
-                         the engine with `\"$BOSS_BIN\" propose done --outcome delivered --summary <summary> \
-                         --queue-ci-evidence-file <path>` as documented in \
-                         tools/boss/docs/runbooks/merge-queue-ci-verification.md (never run `gh pr merge` or \
-                         `enqueuePullRequest` directly), or use `boss engine ci mark-failed \
-                         --queue-ci-evidence-file <path>`.",
-                        boss_work_db::queue_ci_evidence::REQUIRED
-                    ),
+                    status: if boss_work_db::queue_ci_evidence::worker_merge_engine_handoff_enabled() {
+                        format!(
+                            "This attempt's failure lives on a synthetic/ephemeral commit, not the PR head, so \
+                             head-branch CI cannot validate it. {} Fix the failure and hand the verified head to \
+                             the engine with `\"$BOSS_BIN\" propose done --outcome delivered --summary <summary> \
+                             --queue-ci-evidence-file <path>` as documented in \
+                             tools/boss/docs/runbooks/merge-queue-ci-verification.md (never run `gh pr merge` or \
+                             `enqueuePullRequest` directly), or use `boss engine ci mark-failed \
+                             --queue-ci-evidence-file <path>`.",
+                            boss_work_db::queue_ci_evidence::required_message()
+                        )
+                    } else {
+                        format!(
+                            "This attempt's failure lives on a synthetic/ephemeral commit, not the PR head, so \
+                             head-branch CI cannot validate it. {} Fix the failure and requeue as documented in \
+                             tools/boss/docs/runbooks/merge-queue-ci-verification.md (GitHub: `gh pr merge \
+                             --auto --match-head-commit` or `enqueuePullRequest` with its receipt; Trunk: \
+                             declare delivered), or use `boss engine ci mark-failed --queue-ci-evidence-file \
+                             <path>`.",
+                            boss_work_db::queue_ci_evidence::required_message()
+                        )
+                    },
                     live_sha: None,
                     observed_sha,
                 },

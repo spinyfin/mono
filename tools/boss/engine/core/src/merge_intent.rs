@@ -1142,47 +1142,51 @@ async fn remerge_with_guard(
         }
         Err(err)
             if err.downcast_ref::<MergeNotAnswered>().is_some()
-                && guard.enabled
-                && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}")) =>
+                && (merge_transient_retry_enabled()
+                    || (guard.enabled && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}")))) =>
         {
-            let message = format!("{err:#}");
-            guard.cooldown.start(
-                std::time::Instant::now(),
-                boss_engine_merge_poller::MERGE_DISARM_COOLDOWN,
-            );
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                head_sha = %head,
-                cooldown_secs = boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs(),
-                error = %message,
-                "merge intent: GitHub rate limited automatic merge; standing down until cooldown ends",
-            );
-            return Ok(None);
-        }
-        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() && merge_transient_retry_enabled() => {
             let error = err.downcast_ref::<MergeNotAnswered>().expect("typed temporary error");
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                head_sha = %head,
-                error = %error,
-                "merge intent: GitHub did not answer the merge requested again for a standing request",
-            );
-            if schedule_merge_retry(db, &intent.id, error, now)? {
-                return Ok(Some(Settled::RetryScheduled));
+            let rate_limited = guard.enabled && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}"));
+            if rate_limited {
+                guard.cooldown.start(
+                    std::time::Instant::now(),
+                    boss_engine_merge_poller::MERGE_DISARM_COOLDOWN,
+                );
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    head_sha = %head,
+                    cooldown_secs = boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs(),
+                    error = %error,
+                    "merge intent: GitHub rate limited automatic merge; standing down until cooldown ends",
+                );
             }
-            forget_unanswered_remerges(&intent.id);
-            let end = MergeIntentEnd {
-                status: MERGE_INTENT_NEEDS_REVIEW,
-                reason: MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
-                detail: Some(format!(
-                    "Merge paused: {} after six attempts. Merge again to retry.",
-                    error.retry_reason()
-                )),
-                decided_head_sha: Some(head),
-            };
-            return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+            if merge_transient_retry_enabled() {
+                if !rate_limited {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        head_sha = %head,
+                        error = %error,
+                        "merge intent: GitHub did not answer the merge requested again for a standing request",
+                    );
+                }
+                if schedule_merge_retry(db, &intent.id, error, now)? {
+                    return Ok(Some(Settled::RetryScheduled));
+                }
+                forget_unanswered_remerges(&intent.id);
+                let end = MergeIntentEnd {
+                    status: MERGE_INTENT_NEEDS_REVIEW,
+                    reason: MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+                    detail: Some(format!(
+                        "Merge paused: {} after six attempts. Merge again to retry.",
+                        error.retry_reason()
+                    )),
+                    decided_head_sha: Some(head),
+                };
+                return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+            }
+            return Ok(None);
         }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
             // Kill switch off: restore the pre-retry in-memory allowance so an

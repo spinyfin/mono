@@ -1112,7 +1112,7 @@ impl AgentDriver for ClaudeDriver {
         if config.is_standard_worker {
             hooks.push(serde_json::json!({
                 "matcher": "Bash",
-                "hooks": [{"type": "command", "command": pr_redirect_guard_command(config.is_revision)}],
+                "hooks": [{"type": "command", "command": pr_redirect_guard_command(config.is_revision, config.feature_flags_path.as_deref())}],
             }));
         }
 
