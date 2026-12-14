@@ -629,6 +629,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                     .equatable()
                     .onDisappear { onOperatorQuestionCleared?() }
             }
+            if let status = snap.statuses.first(where: { $0.endedRequest != nil }), let note = status.endedRequest {
+                MergeRequestEndedCardNote(summary: status.summary, note: note, prURL: status.link, actions: repairReviewActions)
+            }
             WorkBoardCardBadgeStrip(
                 slice: WorkBoardCardBadgeStripSlice(snapshot: snap),
                 onDepBadgeHover: onDepBadgeHover,

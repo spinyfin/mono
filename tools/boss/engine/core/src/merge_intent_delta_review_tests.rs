@@ -76,9 +76,22 @@ fn ending_card(f: &DeltaReviewScene) -> Task {
     }
 }
 
+/// Feed the real app capture harness with the engine's projected card state.
+fn capture_ending_card(f: &DeltaReviewScene, name: &str) {
+    if let Some(dir) = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
+        let payload =
+            serde_json::json!({"task": ending_card(f), "questions": f.open_decision_chores(), "caption": name});
+        std::fs::write(
+            std::path::PathBuf::from(dir).join(format!("{name}.json")),
+            serde_json::to_vec_pretty(&payload).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_current_head() {
-    for (_name, reason, count) in [
+    for (name, reason, count) in [
         ("single", boss_protocol::MergeRequestEndReason::OutsideScope, 1),
         ("multiple", boss_protocol::MergeRequestEndReason::OutsideScope, 4),
         (
@@ -113,6 +126,7 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
         .await
         .unwrap();
         assert_eq!(before.open_decision_chores().len(), 1);
+        capture_ending_card(&before, &format!("{name}-before"));
 
         settle_with_delta_options(
             &f.db,
@@ -140,11 +154,13 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
         let popover = card.merge_popover_status.unwrap();
         assert_eq!(popover.summary, note.summary());
         assert_eq!(popover.ended_request, Some(note));
+        capture_ending_card(&f, &format!("{name}-after"));
         let renewed =
             f.db.record_merge_intent(&f.candidate.work_item_id, PR, Some(FIXED))
                 .unwrap();
         assert_eq!(renewed.approved_head_sha.as_deref(), Some(FIXED));
         assert!(ending_card(&f).merge_popover_status.unwrap().ended_request.is_none());
+        capture_ending_card(&f, &format!("{name}-requested-again"));
     }
 }
 
@@ -175,6 +191,7 @@ fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
                 .build(),
         )
         .unwrap();
+    capture_ending_card(&f, "legacy-unavailable-before");
     assert_eq!(f.db.migrate_merge_repair_questions().unwrap(), 1);
     assert_eq!(f.db.migrate_merge_repair_questions().unwrap(), 0);
     assert!(f.open_decision_chores().is_empty());
@@ -200,6 +217,7 @@ fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
             )
             .unwrap();
     assert_eq!(attention_state, "dismissed");
+    capture_ending_card(&f, "legacy-unavailable-after");
     let (claimed, pr, original) =
         f.db.claim_merge_ending_comparison(&f.candidate.work_item_id)
             .unwrap()
@@ -227,6 +245,7 @@ fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
     f.db.record_merge_ending_comparison(&claimed, &comparison).unwrap();
     assert!(ending_card(&f).merge_intent.is_none());
     assert!(ending_card(&f).merge_popover_status.unwrap().ended_request.is_none());
+    capture_ending_card(&f, "head-changed");
     assert!(
         !f.db
             .end_merge_request_after_repair(
