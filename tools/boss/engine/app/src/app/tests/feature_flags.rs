@@ -477,6 +477,19 @@ async fn setting_or_unsetting_an_unknown_flag_is_refused_without_changing_anythi
     assert_eq!(list(&state, &sink, "after").await, flags_before);
 }
 
+#[test]
+fn stub_flag_registry_without_github_traffic_does_not_pause_the_process_gate() {
+    assert!(
+        boss_github::is_github_traffic_enabled(),
+        "precondition: the process-wide GitHub gate starts enabled"
+    );
+    let (_state, _dir) = local_plain_state();
+    assert!(
+        boss_github::is_github_traffic_enabled(),
+        "a stub registry that omits github_api_traffic must not pause engine GitHub traffic"
+    );
+}
+
 #[tokio::test]
 async fn the_pane_listing_names_the_experiment_holding_a_lane() {
     use boss_feature_flags::{ExperimentLane, TOKEN_EXPERIMENTS_FLAG};
