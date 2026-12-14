@@ -380,10 +380,6 @@ fn overlapping_main_and_child_calls_keep_their_identity_through_projection() {
             WorkerEvent::PreToolUse { tool_input, .. } | WorkerEvent::PostToolUse { tool_input, .. } => tool_input,
             other => panic!("unexpected event: {other:?}"),
         };
-        assert_eq!(input["command"], "pwd");
-        assert_eq!(
-            input.get("_boss_hook_agent_id").and_then(serde_json::Value::as_str),
-            agent
-        );
+        assert_eq!(input, &json!({"command": "pwd"}));
     }
 }
