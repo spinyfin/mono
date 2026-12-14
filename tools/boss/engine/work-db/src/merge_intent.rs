@@ -335,32 +335,15 @@ pub(super) const DELTA_REVIEW_HOLD_MIGRATION_ID: &str = "20261213_2100_merge_int
 /// automatic pre-merge PR review-finding revision insertion alongside
 /// `waiting_for_review_fix`.
 pub(super) fn migrate_delta_review_hold(conn: &Connection) -> Result<()> {
-    let original = lasting_revision_trigger();
-    let cause_needle = " Review the result, then merge again.'";
-    let hold_needle = format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';");
-    anyhow::ensure!(
-        original.matches(cause_needle).count() == 2,
-        "revision cause SQL changed"
+    let original = crate::auto_merge_migration::revision_hold_trigger();
+    let hold = format!("COALESCE(reason, '') = '{MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX}'");
+    anyhow::ensure!(original.matches(&hold).count() == 1, "revision hold SQL changed");
+    let trigger = original.replace(
+        &hold,
+        &format!(
+            "COALESCE(reason, '') IN ('{MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX}', '{MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW}')"
+        ),
     );
-    anyhow::ensure!(original.matches(&hold_needle).count() == 1, "revision hold SQL changed");
-    let trigger = original
-        .replace(
-            " Review the result, then merge again.'",
-            " The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",
-        )
-        .replace(
-            &format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';"),
-            &format!(
-                "WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}'
-                  AND NOT (
-                      NEW.created_via LIKE '{CREATED_VIA_PR_REVIEW_PREFIX}%'
-                      AND NEW.created_via NOT LIKE 'pr_review:scope%'
-                      AND NEW.created_via NOT LIKE '{post_merge}%'
-                      AND COALESCE(reason, '') IN ('{MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX}', '{MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW}')
-                  );",
-                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
-            ),
-        );
     conn.execute_batch(&format!(
         "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
     ))?;

@@ -271,6 +271,39 @@ fn review_fix_hold_preserves_only_human_pre_merge_requests() {
 }
 
 #[test]
+fn delta_review_holds_keep_only_human_findings_revisions() {
+    for automatic in [false, true] {
+        for reason in [
+            boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
+            boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+        ] {
+            for source in ["pr_review:findings", "pr_review:scope", "pr_review:post_merge:findings"] {
+                let f = fixture();
+                if automatic {
+                    f.propose();
+                    f.accept();
+                } else {
+                    f.db.record_merge_intent(&f.task, PR, Some(HEAD)).unwrap();
+                }
+                f.db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE merge_intents SET reason = ?1 WHERE work_item_id = ?2 AND status = 'active'",
+                        rusqlite::params![reason, f.task],
+                    )
+                    .unwrap();
+                f.insert_revision(source);
+                assert_eq!(
+                    f.active_intent().is_some(),
+                    !automatic && source == "pr_review:findings",
+                    "automatic={automatic}, reason={reason}, source={source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn automatic_requests_end_on_any_revision_and_any_head_move() {
     let f = fixture();
     let decision = f.propose();

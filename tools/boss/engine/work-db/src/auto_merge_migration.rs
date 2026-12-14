@@ -14,12 +14,20 @@ pub(super) const REVISION_HOLD_MIGRATION_ID: &str = "20261211_0410_auto_merge_re
 /// Combine automatic-origin invalidation with human review-fix continuation
 /// after the review-fix hold migration has installed its historical trigger.
 pub(super) fn migrate_revision_hold(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {}",
+        revision_hold_trigger()
+    ))?;
+    Ok(())
+}
+
+pub(super) fn revision_hold_trigger() -> String {
     let trigger = origin_aware_revision_trigger().replace(
         "Review the result, then merge again.'",
         "The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",
     );
     let hold = format!("AND NEW.created_via NOT LIKE '{CREATED_VIA_MERGE_CONFLICT_PREFIX}%'");
-    let trigger = trigger.replace(
+    trigger.replace(
         &hold,
         &format!(
             "{hold}
@@ -32,11 +40,7 @@ pub(super) fn migrate_revision_hold(conn: &Connection) -> Result<()> {
             post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
             waiting = boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
         ),
-    );
-    conn.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
-    ))?;
-    Ok(())
+    )
 }
 
 pub(crate) const HEAD_MOVE_DETAIL: &str =
