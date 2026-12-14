@@ -351,6 +351,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         in_revision_blocked_only: false,
         in_progress_revision_status: None,
         blocked_status_summary: None,
+        unmet_prerequisites: Vec::new(),
         has_in_progress_ci_fix_revision: false,
         // Derived; populated after mapping by attach_has_attachments_flag.
         has_attachments: false,

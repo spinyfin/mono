@@ -182,6 +182,9 @@ struct WorkTask: Identifiable, Hashable {
     /// Engine-authored concrete explanation for a `status == "blocked"` item.
     /// Mirrors `blocked_status_summary` on the wire.
     var blockedStatusSummary: StatusReasonSummary? = nil
+    /// Engine-derived list of currently unmet `blocks` prerequisites for this
+    /// item, regardless of its own status. Mirrors `unmet_prerequisites` on the wire.
+    var unmetPrerequisites: [WaitBlockerRef] = []
     /// `true` when at least one non-blocked descendant revision targets CI
     /// (`ci-fix:*` or human-filed). Unrelated review or conflict revisions
     /// leave this `false`. Mirrors `has_in_progress_ci_fix_revision` on the wire.
