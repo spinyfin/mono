@@ -215,6 +215,9 @@ pub(super) async fn evaluate_idle_auto_upgrade_at(
     now: Instant,
     threshold: Duration,
 ) -> bool {
+    if record.driver == boss_work_db::CoordinatorDriver::Codex {
+        return false;
+    }
     let setting_enabled = server_state
         .settings
         .is_enabled(COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING);

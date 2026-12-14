@@ -1041,7 +1041,7 @@ pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
 };
 pub use coordinator_handoff_store::HANDOFF_METADATA_KEY;
-pub use coordinator_tmux::CoordinatorTmuxRecord;
+pub use coordinator_tmux::{CoordinatorDriver, CoordinatorTmuxRecord};
 pub use coordinator_usage::{
     COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,
     CoordinatorUsageSlice, coordinator_slice_id,

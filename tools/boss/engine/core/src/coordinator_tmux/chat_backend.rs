@@ -36,9 +36,10 @@ use boss_protocol::{CoordinatorChatAuthState, CoordinatorChatConnectionPhase};
 use boss_tmux::Tmux;
 use serde_json::{Value, json};
 
+use super::codex_backend;
 use super::inbox;
 use crate::config::COORDINATOR_ACP_ADAPTER_CMD_ENV;
-use crate::work::{CoordinatorTmuxRecord, WorkDb};
+use crate::work::{CoordinatorDriver, CoordinatorTmuxRecord, WorkDb};
 
 /// Minimum supported `@agentclientprotocol/claude-agent-acp` version.
 pub const MIN_ADAPTER_VERSION: (u64, u64, u64) = (0, 110, 0);
@@ -182,6 +183,14 @@ pub trait ChatReplacementObserver: Send + Sync {
 /// on the chat backend.
 #[derive(Clone, bon::Builder)]
 pub struct ChatLaunchContext {
+    /// Internal selection; the app continues to select Claude by default.
+    #[builder(default)]
+    pub driver: CoordinatorDriver,
+    /// Runtime value of the default-off coordinator_codex feature flag.
+    #[builder(default)]
+    pub codex_enabled: bool,
+    /// Isolated fixture paths; production resolves the packaged binaries and operator auth.
+    pub codex_runtime: Option<codex_backend::CodexRuntimePaths>,
     /// A separate session identity must not use the interactive credential.
     pub redactor_override: Option<CredentialRedactor>,
     /// Explicit adapter command line (`program` + `args`) from config, or
@@ -575,7 +584,7 @@ fn resolve_executable_path(program: &str) -> Option<PathBuf> {
     None
 }
 
-fn ensure_executable(path: &Path, label: &str) -> Result<()> {
+pub(super) fn ensure_executable(path: &Path, label: &str) -> Result<()> {
     if !is_executable_file(path) {
         return Err(PreflightConfigurationError(format!(
             "{label} at {} does not exist or is not executable",
@@ -1081,7 +1090,7 @@ pub async fn initialize_acp_session(
     Ok((adapter_info, session_info))
 }
 
-async fn connect_for_setup(endpoint: &HostEndpoint, deadline: Instant) -> Result<HostConnection> {
+pub(super) async fn connect_for_setup(endpoint: &HostEndpoint, deadline: Instant) -> Result<HostConnection> {
     loop {
         match HostConnection::connect(endpoint, 1, None).await {
             Ok(conn) => return Ok(conn),
@@ -1103,7 +1112,7 @@ async fn connect_for_setup(endpoint: &HostEndpoint, deadline: Instant) -> Result
     }
 }
 
-async fn drain_until_takeover(connection: &mut HostConnection, deadline: Instant) -> Result<()> {
+pub(super) async fn drain_until_takeover(connection: &mut HostConnection, deadline: Instant) -> Result<()> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1119,7 +1128,7 @@ async fn drain_until_takeover(connection: &mut HostConnection, deadline: Instant
     }
 }
 
-async fn send_setup_rpc(
+pub(super) async fn send_setup_rpc(
     connection: &mut HostConnection,
     expected_id: i64,
     request: &Value,
@@ -1164,8 +1173,14 @@ async fn send_setup_rpc(
                 }
                 continue;
             }
-            if value.get("method").and_then(Value::as_str) == Some("auth/status_update")
-                && value.pointer("/params/state").and_then(Value::as_str) == Some("unauthenticated")
+            if matches!(
+                value.get("method").and_then(Value::as_str),
+                Some("auth/status_update" | "_auth/status_update")
+            ) && value
+                .pointer("/params/state")
+                .and_then(Value::as_str)
+                .or_else(|| boss_engine_coordinator_chat::reducer::codex_auth_state(&value["params"]))
+                == Some("unauthenticated")
             {
                 *unauthenticated = true;
             }
@@ -1195,7 +1210,9 @@ impl std::fmt::Display for LoginRequired {
 impl std::error::Error for LoginRequired {}
 
 pub fn failure_auth_state(error: &anyhow::Error) -> CoordinatorChatAuthState {
-    if error.downcast_ref::<LoginRequired>().is_some() {
+    if error.downcast_ref::<LoginRequired>().is_some()
+        || error.downcast_ref::<codex_backend::CodexLoginRequired>().is_some()
+    {
         CoordinatorChatAuthState::Unauthenticated
     } else {
         CoordinatorChatAuthState::Unknown
@@ -1352,7 +1369,12 @@ pub async fn inspect_chat_health(service: &ChatService) -> ChatHealth {
     }
     if auth_state == CoordinatorChatAuthState::Unauthenticated {
         return ChatHealth::Unhealthy {
-            reason: "Claude login required".to_owned(),
+            reason: if codex_backend::is_codex_agent(outcome.state.agent_name.as_deref()) {
+                "Codex login required"
+            } else {
+                "Claude login required"
+            }
+            .to_owned(),
             auth_state,
         };
     }
@@ -1377,6 +1399,7 @@ pub async fn adopt_chat_session(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> Result<ChatService> {
+    codex_backend::validate_selection(record.driver, chat_ctx)?;
     let generation_id = record
         .chat_generation_id
         .as_deref()
@@ -1421,6 +1444,12 @@ pub async fn adopt_chat_session(
         live_timeout,
     )
     .await?;
+
+    let state = service.fetch(u64::MAX).await?.state;
+    if codex_backend::is_codex_agent(state.agent_name.as_deref()) != (record.driver == CoordinatorDriver::Codex) {
+        service.shutdown().await;
+        bail!("coordinator driver metadata disagrees with the journalled adapter identity");
+    }
 
     if let ChatHealth::Unhealthy { reason, .. } = inspect_chat_health(&service).await {
         service.shutdown().await;
@@ -1506,9 +1535,30 @@ impl std::fmt::Debug for CoordinatorSupervisorOutcome {
 /// Pre-launch artifacts prepared before mutating metadata or spawning tmux on
 /// the chat backend.
 pub(super) struct PreparedChatLaunch {
-    pub preflight: ChatPreflightResult,
+    pub runtime: PreparedRuntime,
     pub host_socket: PathBuf,
     pub generation: Generation,
+}
+
+pub(super) enum PreparedRuntime {
+    Claude(ChatPreflightResult),
+    Codex(codex_backend::PreparedCodex),
+}
+
+impl PreparedRuntime {
+    pub fn version(&self) -> Option<String> {
+        match self {
+            Self::Claude(preflight) => preflight.claude_version.clone(),
+            Self::Codex(prepared) => Some(prepared.version.clone()),
+        }
+    }
+
+    pub fn launch_command(&self, socket: &Path, journal: &Path) -> String {
+        match self {
+            Self::Claude(preflight) => build_agent_host_launch_command(preflight, socket, journal),
+            Self::Codex(prepared) => prepared.launch_command(socket, journal),
+        }
+    }
 }
 
 /// Run safety checks, preflight, private socket dir setup, and generation
@@ -1518,14 +1568,24 @@ pub(super) async fn prepare_chat_launch(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> Result<PreparedChatLaunch> {
-    reject_claude_temp_session_dir(working_directory)?;
-    let preflight = run_preflight(chat_ctx).await?;
+    let driver = chat_ctx.map(|ctx| ctx.driver).unwrap_or_default();
+    codex_backend::validate_selection(driver, chat_ctx)?;
+    let claude_preflight = if driver == CoordinatorDriver::Claude {
+        reject_claude_temp_session_dir(working_directory)?;
+        Some(run_preflight(chat_ctx).await?)
+    } else {
+        None
+    };
     let host_socket = resolve_host_socket_path(tmux, chat_ctx)?;
     ensure_private_socket_dir(&host_socket)?;
     let store_root = resolve_generation_store_root(tmux, chat_ctx)?;
     let generation = create_generation(store_root)?;
+    let runtime = match claude_preflight {
+        Some(preflight) => PreparedRuntime::Claude(preflight),
+        None => PreparedRuntime::Codex(codex_backend::prepare(working_directory, generation.dir(), chat_ctx).await?),
+    };
     Ok(PreparedChatLaunch {
-        preflight,
+        runtime,
         host_socket,
         generation,
     })
@@ -1560,7 +1620,16 @@ pub(super) async fn complete_chat_launch(
         };
         let setup_timeout = chat_ctx.map(|ctx| ctx.setup_timeout).unwrap_or(DEFAULT_SETUP_TIMEOUT);
         let inbound_settings = chat_ctx.and_then(|ctx| ctx.inbound_settings_json.as_deref());
-        initialize_acp_session(&endpoint, working_directory, model, inbound_settings, setup_timeout).await?;
+        match &prepared.runtime {
+            PreparedRuntime::Claude(_) => {
+                initialize_acp_session(&endpoint, working_directory, model, inbound_settings, setup_timeout).await?;
+            }
+            PreparedRuntime::Codex(_) => {
+                let effort = work_db.coordinator_tmux_record()?.and_then(|record| record.effort);
+                codex_backend::initialize(&endpoint, working_directory, (model, effort.as_deref()), setup_timeout)
+                    .await?;
+            }
+        }
         let marker = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1595,6 +1664,12 @@ pub(super) async fn complete_chat_launch(
     match setup_result {
         Ok(service) => Ok(service),
         Err(error) => {
+            if chat_ctx.is_some_and(|ctx| ctx.driver == CoordinatorDriver::Codex)
+                && let Ok(Some(record)) = work_db.coordinator_tmux_record()
+                && let Err(close_error) = codex_backend::close_session(tmux, &record, chat_ctx).await
+            {
+                tracing::warn!(%close_error, "closing partially initialized Codex session failed");
+            }
             let _ = tmux
                 .kill_session_verified(super::COORDINATOR_SESSION_NAME, spawn_token)
                 .await;
@@ -1630,6 +1705,15 @@ pub(super) async fn evaluate_live_chat_session(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> LiveChatCheck {
+    if let Err(error) = codex_backend::validate_selection(record.driver, chat_ctx) {
+        return LiveChatCheck::NeedsRecreate {
+            failed_check: "chat_driver_disabled",
+            observed: error.to_string(),
+            threshold: "enabled",
+            process_disposition: "driver_disabled",
+            auth_state: CoordinatorChatAuthState::Unknown,
+        };
+    }
     let matching_live = chat_ctx.and_then(|ctx| ctx.live_service.as_ref()).filter(|service| {
         record
             .chat_generation_id

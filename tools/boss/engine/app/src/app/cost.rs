@@ -41,7 +41,13 @@ impl ServerState {
         }
         let db = self.work_db.clone();
         let records = boss_work_db::db_diagnostics::spawn_blocking(move || {
-            let interactive = db.coordinator_tmux_record().ok().flatten();
+            // This recorder reads Claude transcripts. A Codex generation must
+            // never claim usage from the previous Claude session's files.
+            let interactive = db
+                .coordinator_tmux_record()
+                .ok()
+                .flatten()
+                .filter(|record| record.driver == boss_work_db::CoordinatorDriver::Claude);
             let (bg_live, bg_retired) = bg_coordinator_usage_records(db.bg_coordinator_record().ok().flatten());
             (interactive, bg_live, bg_retired)
         })

@@ -88,8 +88,16 @@ pub(crate) enum CoordinatorStartReason {
 }
 
 impl CoordinatorStartReason {
-    fn describe(self) -> &'static str {
+    fn describe(self, driver: crate::work::CoordinatorDriver) -> &'static str {
         match self {
+            Self::PaneDead if driver == crate::work::CoordinatorDriver::Codex => {
+                "the previous coordinator's Codex process exited while its tmux session survived"
+            }
+            Self::Recreate(CoordinatorRecreateReason::OperatorReset)
+                if driver == crate::work::CoordinatorDriver::Codex =>
+            {
+                "the operator explicitly reset the Codex coordinator"
+            }
             Self::FirstCreation => "this is the first coordinator session on this engine",
             Self::SessionMissing => {
                 "the previous coordinator's tmux session no longer existed (tmux server restart, session \
@@ -261,6 +269,8 @@ pub fn handoff_view(
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(crate) struct StartBriefInputs<'a> {
+    #[builder(default)]
+    pub(crate) driver: crate::work::CoordinatorDriver,
     pub(crate) state: &'a HandoffState,
     pub(crate) previous: Option<&'a PreviousSession>,
     pub(crate) reason: CoordinatorStartReason,
@@ -374,6 +384,7 @@ pub fn render_background_activity_section(
 /// as its initial prompt. Pure over its inputs.
 pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
     let StartBriefInputs {
+        driver,
         state,
         previous,
         reason,
@@ -389,7 +400,7 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
     out.push_str(&format!(
         "You are a fresh coordinator session; {}. Everything the operator told the previous session is gone from \
          your context. What follows is the engine's report on the session handoff.\n\n",
-        reason.describe()
+        reason.describe(driver)
     ));
 
     let previous_started = previous.and_then(|p| p.spawned_at).map(|at| when(at, now));

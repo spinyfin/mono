@@ -198,6 +198,15 @@ impl ServerState {
     }
 
     pub(crate) fn effective_coordinator_model(&self) -> String {
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG)
+            && self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat
+            && let Ok(Some(record)) = self.work_db.coordinator_tmux_record()
+            && record.driver == boss_work_db::CoordinatorDriver::Codex
+        {
+            return record.model;
+        }
         self.coordinator
             .model_env_override
             .clone()
@@ -205,6 +214,15 @@ impl ServerState {
     }
 
     pub(crate) fn effective_coordinator_effort(&self) -> String {
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG)
+            && self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat
+            && let Ok(Some(record)) = self.work_db.coordinator_tmux_record()
+            && record.driver == boss_work_db::CoordinatorDriver::Codex
+        {
+            return record.effort.unwrap_or_else(|| "default".to_owned());
+        }
         self.settings
             .get_string(boss_engine_runtime::settings::COORDINATOR_EFFORT_SETTING)
             .unwrap_or_else(|| "default".to_owned())
@@ -525,6 +543,7 @@ pub(super) async fn request_coordinator_attachment(
             .map(|entry| (entry.installed_version.clone(), entry.installed_adapter_version.clone()))
     };
     let (installed_claude_version, installed_adapter_version) = match cached_installed_versions {
+        _ if record.driver == boss_work_db::CoordinatorDriver::Codex => (None, None),
         Some(installed) => installed,
         None => {
             let probed_claude = boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe
@@ -620,6 +639,9 @@ pub(super) async fn refresh_coordinator_update_available(
     tmux: &boss_tmux::Tmux,
     record: boss_work_db::CoordinatorTmuxRecord,
 ) -> super::coordinator_auto_upgrade::PendingCoordinatorUpgrade {
+    if record.driver == boss_work_db::CoordinatorDriver::Codex {
+        return super::coordinator_auto_upgrade::PendingCoordinatorUpgrade::default();
+    }
     let existing_entry = server_state
         .coordinator
         .installed_version_cache

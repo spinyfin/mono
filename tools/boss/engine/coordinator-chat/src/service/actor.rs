@@ -908,6 +908,23 @@ impl Actor {
             self.upkeep.records_since_snapshot += 1;
         }
         self.finish_catch_up().await;
+        if self.link_state.catch_up.caught_up && !self.upkeep.frozen_for_upgrade {
+            for (id, text) in self.convo.reducer.pending_codex_wakes() {
+                match self
+                    .convo
+                    .intent
+                    .append_queued(PromptOrigin::EngineControl, text, Some(id), Vec::new())
+                {
+                    Ok(record) => {
+                        self.convo.reducer.apply_intent_record(&record);
+                    }
+                    Err(error) => {
+                        self.storage_failed(&error);
+                        return;
+                    }
+                }
+            }
+        }
         if self.wiring.tuning.deny_permissions && self.link_state.catch_up.caught_up {
             for id in self.convo.reducer.pending_permission_request_ids() {
                 if let Err(error) = self

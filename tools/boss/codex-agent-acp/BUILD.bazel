@@ -211,6 +211,7 @@ genrule(
           "/usr/bin/codesign --verify --strict $@",
     tags = ["requires-darwin"],
     target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
 genrule(
@@ -227,6 +228,7 @@ genrule(
           "/usr/bin/codesign --verify --strict $@",
     tags = ["requires-darwin"],
     target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
 genrule(
@@ -243,4 +245,5 @@ genrule(
           "/usr/bin/codesign --verify --strict $@",
     tags = ["requires-darwin"],
     target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
 )
