@@ -558,9 +558,10 @@ mod tests {
 
         // Unlisted / mutating / compound-shell commands must not match any
         // allow rule so `approval_policy = "on-request"` prompts.
+        let gh_merge_argv: Vec<&str> = "gh pr merge 12".split_whitespace().collect();
         for not_precleared in [
             &["git", "push", "origin", "main"][..],
-            &["gh", "pr", "merge", "12"][..],
+            gh_merge_argv.as_slice(),
             &["jj", "git", "push"][..],
             &["rm", "-rf", "/tmp/something"][..],
             &["/bin/zsh", "-lc", "boss task list && git push origin main"][..],
