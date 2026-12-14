@@ -105,7 +105,7 @@ mod sol_spawn {
         #[test]
         fn dispatch_applies_sol_only_to_eligible_codex_and_preserves_zero_percent() {
             for percentage in [0, 100] {
-                for driver in ["codex", "claude", "grok"] {
+                for driver in ["codex", "bedrock", "claude", "grok"] {
                     let (_dir, db) = open_db();
                     db.set_codex_sol_percentage(percentage).unwrap();
                     let mut task = create_test_chore(&db, create_product(&db), "dispatch");
@@ -149,7 +149,7 @@ mod sol_spawn {
             task.effort_level = Some(EffortLevel::Small);
             task.reasoning = Some(ReasoningMode::Standard);
             let execution = create_ready_chore_execution(&db, &task.id);
-            for driver in ["claude", "grok"] {
+            for driver in ["bedrock", "claude", "grok"] {
                 let mut config = resolve_spawn_config(
                     &SpawnResolutionInput::builder()
                         .task_driver(driver)
@@ -229,6 +229,17 @@ mod render_env_directive_tests {
                 "/Users/a b/it's".to_string()
             )),
             "export CODEX_HOME='/Users/a b/it'\\''s'; "
+        );
+    }
+
+    #[test]
+    fn renders_export_from_file_without_inlining_the_contents() {
+        assert_eq!(
+            render_env_directive(&EnvDirective::ExportFromFile(
+                "AWS_BEARER_TOKEN_BEDROCK".to_string(),
+                "/tmp/boss-codex-homes/run/bedrock-token".into()
+            )),
+            "export AWS_BEARER_TOKEN_BEDROCK=\"$(cat '/tmp/boss-codex-homes/run/bedrock-token')\"; "
         );
     }
 }
@@ -483,15 +494,18 @@ fn resolve_run_launch_wiring(
 }
 
 fn worker_launch_options_in(
-    _registry: &crate::driver::DriverRegistry,
+    registry: &crate::driver::DriverRegistry,
     driver: &str,
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
     let is_claude = driver == "claude";
+    let uses_codex_harness = registry
+        .get(driver)
+        .is_some_and(|d| d.descriptor().uses_harness(crate::driver::HARNESS_CODEX));
     crate::driver::LaunchOptions {
         lean_environment: is_claude && arms.is_treated(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-        codex_background_terminal_timeout_ms: (driver == "codex"
+        codex_background_terminal_timeout_ms: (uses_codex_harness
             && standard_worker
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),

@@ -883,8 +883,11 @@ mod tests {
         let directives = HostToolPaths::resolve().unwrap().env_directives();
         assert!(!directives.is_empty());
         for directive in directives {
-            let (EnvDirective::Set(key, _) | EnvDirective::Unset(key)) = directive;
-            assert_ne!(key, "TEST_TMPDIR", "the Bazel client treats it as test mode");
+            assert_ne!(
+                directive.variable_name(),
+                "TEST_TMPDIR",
+                "the Bazel client treats it as test mode"
+            );
         }
     }
 

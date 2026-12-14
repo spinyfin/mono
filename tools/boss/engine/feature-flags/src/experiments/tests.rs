@@ -1103,6 +1103,7 @@ fn stopping_an_experiment_keeps_not_applicable_instead_of_marking_stopped() {
 fn every_token_experiment_records_kiro_as_not_applicable() {
     for spec in EXPERIMENT_REGISTRY.iter().copied() {
         assert!(!spec.focus.applicable_drivers.includes("kiro"), "{}", spec.key);
+        assert!(!spec.focus.applicable_drivers.includes("bedrock"), "{}", spec.key);
         // A single-entry registry removes lane contention; all prerequisites
         // and both split modes are exercised without drawing any bucket.
         for split in [true, false] {

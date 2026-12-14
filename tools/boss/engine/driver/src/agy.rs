@@ -1836,14 +1836,7 @@ mod tests {
             let mut shell = std::process::Command::new("/bin/sh");
             shell.arg("-c").arg(&command).stdin(std::process::Stdio::null());
             for directive in plan.env {
-                match directive {
-                    EnvDirective::Set(key, value) => {
-                        shell.env(key, value);
-                    }
-                    EnvDirective::Unset(key) => {
-                        shell.env_remove(key);
-                    }
-                }
+                directive.apply_to_command(&mut shell);
             }
             shell.env_remove("AGY_FAKE_REJECT");
             if reject {

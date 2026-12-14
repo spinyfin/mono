@@ -37,10 +37,13 @@ pub const DRIVER_SLUG_CLAUDE: &str = "claude";
 pub const DRIVER_SLUG_GROK: &str = "grok";
 pub const DRIVER_SLUG_AGY: &str = "agy";
 pub const DRIVER_SLUG_AGY_3P: &str = "agy-3p";
+/// Codex CLI against Amazon Bedrock (Ergo). Pinnable; not a traffic-split share.
+pub const DRIVER_SLUG_BEDROCK: &str = "bedrock";
 
 /// Routing label, independent of the vendor's broader third-party quota bucket.
 /// The macOS app generates its corresponding Swift constant from this source.
 pub const DRIVER_LABEL_AGY_3P: &str = "Antigravity (Claude)";
+pub const DRIVER_LABEL_BEDROCK: &str = "Amazon Bedrock";
 
 /// `EngineHealthIssue.kind` for one exhausted or probe-held driver.
 pub const DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND: &str = "driver_quota_exhausted";

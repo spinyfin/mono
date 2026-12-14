@@ -25,8 +25,10 @@ pub use boundary_control::BoundaryControl;
 
 mod bounded_command;
 mod credentials;
+mod env_directive;
 mod home_paths;
 pub use credentials::DriverCredentialsUnavailable;
+pub use env_directive::{EnvDirective, render_env_directive};
 pub mod discovery;
 pub mod experiment_guards;
 pub mod git_store_guard;
@@ -203,10 +205,10 @@ pub struct PermissionArtifacts {
 /// a descriptor field (with `#[builder(default)]`-style ergonomics) if a
 /// second driver ends up needing terminal-scrollback tmux config.
 pub fn tmux_session_config_for(driver_name: &str) -> Option<&'static str> {
-    match driver_name {
-        "codex" => Some(codex::CODEX_TMUX_SESSION_CONFIG),
-        _ => None,
-    }
+    registry::DriverRegistry::default()
+        .get_for_guard(driver_name)
+        .filter(|driver| driver.descriptor().uses_harness(HARNESS_CODEX))
+        .map(|_| codex::CODEX_TMUX_SESSION_CONFIG)
 }
 
 /// Merge [`PermissionArtifacts::extra_args`] into a pane spawn command line.
@@ -2045,31 +2047,6 @@ pub struct SpawnRequest<'a> {
     pub run_id: Option<&'a str>,
 }
 
-/// One environment adjustment a [`SpawnPlan`] applies to the worker pane
-/// shell before its `command` runs.
-///
-/// A plain `Vec<(String, String)>` of sets cannot express Claude's
-/// requirement to *unset* `ANTHROPIC_API_KEY` (so the worker authenticates
-/// via OAuth credentials instead of a stray API key inherited from the
-/// user's shell profile) — hence the two-variant shape instead of bare pairs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnvDirective {
-    /// `export <0>=<1>` in the pane shell before `command` runs.
-    Set(String, String),
-    /// `unset <0>` in the pane shell before `command` runs.
-    Unset(String),
-}
-
-/// Render one [`EnvDirective`] as a shell statement to prepend to a worker
-/// pane's spawn command. Generic over every driver: the caller turns `Set` /
-/// `Unset` into shell syntax but never knows which variables a driver names.
-pub fn render_env_directive(directive: &EnvDirective) -> String {
-    match directive {
-        EnvDirective::Set(key, value) => format!("export {key}={}; ", boss_ssh_transport::shell_quote(value)),
-        EnvDirective::Unset(key) => format!("unset {key}; "),
-    }
-}
-
 /// Outcome of a post-spawn settings-log check when nothing is wrong yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsLogCheck {
@@ -2967,7 +2944,9 @@ pub use agy::AgyDriver;
 pub use boss_protocol::DriverRuntimeState;
 pub use bounded_command::abandon_in_flight_commands;
 pub use claude::ClaudeDriver;
-pub use codex::CodexDriver;
+pub use codex::{
+    BOSS_BEDROCK_TOKEN_FILE_ENV, CodexDriver, CodexProvider, probe_bedrock_credentials, read_bedrock_bearer_token,
+};
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;

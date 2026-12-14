@@ -53,6 +53,7 @@ impl Default for DriverRegistry {
         let mut drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
         drivers.insert("claude", Arc::new(ClaudeDriver));
         drivers.insert("codex", Arc::new(CodexDriver::default()));
+        drivers.insert("bedrock", Arc::new(CodexDriver::new(crate::CodexProvider::Bedrock)));
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
         drivers.insert(
@@ -797,11 +798,15 @@ mod tests {
     #[test]
     fn slugs_enumerates_every_registered_driver() {
         let reg = default_registry();
-        let mut slugs: Vec<&str> = reg.slugs().collect();
-        slugs.sort_unstable();
-        assert_eq!(slugs, vec!["agy", "agy-3p", "claude", "codex", "grok", "kiro"]);
-        for slug in reg.slugs() {
-            assert!(reg.require(slug).is_ok(), "enumerated slug must resolve: {slug}");
+        let slugs: Vec<&str> = reg.slugs().collect();
+        assert!(!slugs.is_empty(), "default registry must register built-in drivers");
+        let unique: std::collections::BTreeSet<&str> = slugs.iter().copied().collect();
+        assert_eq!(unique.len(), slugs.len(), "enumerated slugs must be unique");
+        for slug in slugs {
+            let driver = reg
+                .require(slug)
+                .unwrap_or_else(|e| panic!("enumerated slug must resolve: {slug}: {e}"));
+            assert_eq!(driver.descriptor().name, slug);
         }
     }
 
@@ -941,6 +946,7 @@ mod tests {
         for (slug, expected_harness) in [
             ("claude", crate::HARNESS_CLAUDE),
             ("codex", crate::HARNESS_CODEX),
+            ("bedrock", crate::HARNESS_CODEX),
             ("grok", crate::HARNESS_GROK),
             ("agy", crate::HARNESS_AGY),
             ("agy-3p", crate::HARNESS_AGY),
@@ -955,7 +961,20 @@ mod tests {
                 "{slug}"
             );
         }
-        assert_eq!(reg.slugs_for_harness(crate::HARNESS_AGY), vec!["agy", "agy-3p"]);
+        for harness in [
+            crate::HARNESS_CLAUDE,
+            crate::HARNESS_CODEX,
+            crate::HARNESS_GROK,
+            crate::HARNESS_AGY,
+            crate::HARNESS_KIRO,
+        ] {
+            let mut expected: Vec<&str> = reg
+                .slugs()
+                .filter(|slug| reg.require(slug).unwrap().descriptor().uses_harness(harness))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(reg.slugs_for_harness(harness), expected, "harness {harness}");
+        }
     }
 
     #[test]

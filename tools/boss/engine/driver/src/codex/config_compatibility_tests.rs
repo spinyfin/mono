@@ -468,10 +468,7 @@ fn a_progression_launch_in_a_symlinked_workspace_attaches_its_rollout() {
             .stdout(std::process::Stdio::null())
             .stderr(fs::File::create(run.root.join("pane.err")).unwrap());
         for directive in &plan.env {
-            match directive {
-                EnvDirective::Set(key, value) => pane_command.env(key, value),
-                EnvDirective::Unset(key) => pane_command.env_remove(key),
-            };
+            directive.apply_to_command(pane_command);
         }
     });
 
@@ -656,4 +653,172 @@ fn strict_config_probe_rejects_an_unknown_timeout_key() {
         seen.contains("unknown configuration field") || seen.contains("Error loading config.toml"),
         "an unknown key must fail under --strict-config: {seen}"
     );
+}
+
+#[test]
+fn bedrock_worker_config_loads_under_strict_config_on_pinned_codex() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let binary = PathBuf::from(std::env::var_os("BOSS_TEST_CODEX").expect("Bazel must provide pinned Codex"))
+        .canonicalize()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        render_base_config_toml_for(&workspace, CodexProvider::Bedrock),
+    )
+    .unwrap();
+
+    let mut child = Command::new(&binary)
+        .current_dir(&workspace)
+        .env("CODEX_HOME", &home)
+        .env(AWS_BEARER_TOKEN_BEDROCK_ENV, "test-bedrock-token")
+        .args([
+            "exec",
+            "--json",
+            "--strict-config",
+            "--skip-git-repo-check",
+            "-c",
+            r#"model_providers.bedrock-runtime.base_url="http://127.0.0.1:1/v1""#,
+            "hi",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_tx = tx.clone();
+    let readers = [
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if stdout_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        }),
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        }),
+    ];
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut seen = String::new();
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if seen.contains("\"thread.started\"")
+            || seen.contains("Error loading config.toml")
+            || seen.contains("unknown configuration field")
+        {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(rx);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    assert!(
+        !seen.contains("Error loading config.toml") && !seen.contains("unknown configuration field"),
+        "Bedrock per-run config.toml must load under --strict-config: {seen}"
+    );
+    assert!(
+        seen.contains("\"thread.started\""),
+        "the pinned Codex must get past config load with the Bedrock provider table: {seen}"
+    );
+}
+
+#[test]
+fn bedrock_write_permission_config_arms_hooks_without_bearer_token_env() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let _homes = crate::test_support::codex_homes_override(&root.join("homes"));
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let path_guard = root.join("path-guard.py");
+    let checkleft_guard = root.join("checkleft-guard.py");
+    write_executable(&path_guard, "#!/usr/bin/env python3\n").unwrap();
+    write_executable(&checkleft_guard, "#!/usr/bin/env python3\n").unwrap();
+
+    // Attestation runs `codex app-server hooks/list` before any worker pane
+    // exports AWS_BEARER_TOKEN_BEDROCK. Ensure the variable is absent here.
+    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev_aws_token = std::env::var_os(AWS_BEARER_TOKEN_BEDROCK_ENV);
+    // SAFETY: BEDROCK_TOKEN_ENV_TEST_LOCK is held for this test.
+    unsafe {
+        std::env::remove_var(AWS_BEARER_TOKEN_BEDROCK_ENV);
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let driver = CodexDriver::with_observe_timeout(TEST_OBSERVE_TIMEOUT).with_provider(CodexProvider::Bedrock);
+    let run_id = "bedrock-hook-trust-arming";
+    let input = PermissionInput::builder()
+        .worker_kind(WorkerKind::Standard)
+        .workspace_path(workspace.clone())
+        .events_socket_path(root.join("events.sock"))
+        .frontend_socket_path(root.join("frontend.sock"))
+        .boss_event_path(root.join("boss-event"))
+        .run_id(run_id)
+        .lease_id("compatibility-lease")
+        .execution_kind("task_implementation")
+        .is_remote(false)
+        .path_guard_script(path_guard)
+        .checkleft_guard_script(checkleft_guard)
+        .build();
+    let home = codex_home_for_run(run_id).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let result = rt.block_on(driver.write_permission_config(&input, &root));
+
+    if let Some(prev) = prev_aws_token {
+        // SAFETY: BEDROCK_TOKEN_ENV_TEST_LOCK is held for this test.
+        unsafe {
+            std::env::set_var(AWS_BEARER_TOKEN_BEDROCK_ENV, prev);
+        }
+    }
+
+    let artifacts = result.unwrap_or_else(|error| panic!("Bedrock permission materialization failed: {error:#}"));
+    assert_eq!(artifacts.config_files, vec![home.join("config.toml")]);
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(
+        config.contains("[model_providers.bedrock-runtime]"),
+        "attested config.toml must keep the bedrock-runtime provider table: {config}"
+    );
+    let attestation = read_attestation_file(&guard_chain::attestation_path(&home)).unwrap();
+    let expected = expected_guards(WorkerKind::Standard, false, false);
+    assert_eq!(attestation.hooks.len(), expected.len());
+    for (index, (hook, name)) in attestation.hooks.iter().zip(expected).enumerate() {
+        assert_eq!(hook.event, "pre_tool_use", "{name}");
+        assert_eq!(hook.observed_trust_status, "trusted", "{name}");
+        assert!(hook.guard_content_sha256.is_some(), "{name}");
+        assert_eq!(
+            Path::new(&hook.command).file_name().unwrap().to_str().unwrap(),
+            format!("{index:02}_{name}.sh"),
+        );
+    }
 }

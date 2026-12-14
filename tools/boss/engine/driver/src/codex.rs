@@ -12,8 +12,11 @@
 //! the pane-launch buffered-tty footgun this spawn line closes.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -369,6 +372,150 @@ static CODEX_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
         model_belongs_to_driver: codex_model_belongs_to_driver,
     },
 };
+
+/// Amazon Bedrock (Ergo) via the same Codex CLI harness.
+pub const ERGO_MODEL: &str = "global.amazon.ergo-1.0";
+/// Env var overriding the Bedrock bearer-token file path (isolated engines and
+/// tests). Mirrors `APIKeyStore.bedrockFileOverrideEnvVar` in the macOS app.
+pub const BOSS_BEDROCK_TOKEN_FILE_ENV: &str = "BOSS_BEDROCK_TOKEN_FILE";
+const BEDROCK_SECRET_STORE_FILENAME: &str = "bedrock-bearer-token";
+/// Codex `env_key` / pane export for the Bedrock OpenAI-compatible API.
+pub const AWS_BEARER_TOKEN_BEDROCK_ENV: &str = "AWS_BEARER_TOKEN_BEDROCK";
+pub const BEDROCK_AWS_REGION: &str = "us-east-2";
+pub const BEDROCK_RUNTIME_BASE_URL: &str = "https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1";
+pub(crate) const BEDROCK_TOKEN_FILENAME: &str = "bedrock-token";
+
+fn bedrock_effort_value_for_level(level: EffortLevel) -> Option<&'static str> {
+    codex_effort_value_for_level(level)
+}
+
+fn bedrock_model_for_reasoning(_reasoning: ReasoningMode) -> &'static str {
+    ERGO_MODEL
+}
+
+fn bedrock_review_model_for_tier(_tier: ReviewModelTier) -> &'static str {
+    ERGO_MODEL
+}
+
+fn bedrock_default_model_for_level(_level: EffortLevel) -> &'static str {
+    ERGO_MODEL
+}
+
+fn bedrock_model_belongs_to_driver(model: &str) -> bool {
+    model.eq_ignore_ascii_case(ERGO_MODEL)
+}
+
+static BEDROCK_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
+    name: boss_protocol::DRIVER_SLUG_BEDROCK,
+    label: boss_protocol::DRIVER_LABEL_BEDROCK,
+    model_menu: ModelMenu {
+        resolve_model_effort: None,
+        work_type_policy: None,
+        engine_default: ERGO_MODEL,
+        effort_value_for_level: bedrock_effort_value_for_level,
+        default_model_for_level: bedrock_default_model_for_level,
+        model_for_reasoning: bedrock_model_for_reasoning,
+        review_model_for_tier: bedrock_review_model_for_tier,
+        design_investigation_model: Some(|_, _| ERGO_MODEL),
+        investigation_routing: None,
+        prompt_addendum_for_level: codex_prompt_addendum_for_level,
+        model_requires_auto_permissions: codex_model_requires_auto_permissions,
+        model_belongs_to_driver: bedrock_model_belongs_to_driver,
+    },
+    ..CODEX_DESCRIPTOR
+};
+
+/// Which model provider a [`CodexDriver`] instance talks to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CodexProvider {
+    #[default]
+    OpenAi,
+    Bedrock,
+}
+
+/// Resolve the path to the Bedrock bearer-token file written by the app's
+/// `APIKeyStore` file backend (`~/Library/Application Support/Boss/bedrock-bearer-token`),
+/// or the explicit override in `BOSS_BEDROCK_TOKEN_FILE` when non-empty.
+///
+/// Both dev and release macOS builds currently use the 0600 file backend
+/// (see `APIKeyStore.swift`). If a future Keychain-backed store is enabled for
+/// signed builds, the engine will need a shared Keychain access group with the
+/// app to read it directly.
+pub fn bedrock_token_store_path() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var(BOSS_BEDROCK_TOKEN_FILE_ENV)
+        && !override_path.is_empty()
+    {
+        return Some(PathBuf::from(override_path));
+    }
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Boss")
+            .join(BEDROCK_SECRET_STORE_FILENAME),
+    )
+}
+
+/// Read the Bedrock bearer token fresh from the app's secret-store file.
+/// Trims surrounding whitespace and newlines; treats missing, unreadable, or
+/// whitespace-only files as absent.
+pub fn read_bedrock_bearer_token() -> Option<String> {
+    let path = bedrock_token_store_path()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Credential-recovery probe for `bedrock`: succeeds iff the secret-store file
+/// currently yields a non-empty bearer token.
+pub fn probe_bedrock_credentials() -> anyhow::Result<()> {
+    read_bedrock_bearer_token().map(|_| ()).ok_or_else(|| {
+        let path_desc = bedrock_token_store_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}"));
+        anyhow!("Bedrock bearer token is missing or empty at {path_desc}")
+    })
+}
+
+#[cfg(test)]
+pub(crate) static BEDROCK_TOKEN_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<PathBuf> {
+    let path = codex_home.join(BEDROCK_TOKEN_FILENAME);
+    // Remove any existing file or symlink first so a re-provision cannot follow
+    // a symlink or inherit looser permissions from a pre-existing file.
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("removing existing Bedrock token file {}", path.display()));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .with_context(|| format!("creating Bedrock token file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting 0600 mode on Bedrock token file {}", path.display()))?;
+    }
+    file.write_all(token.as_bytes())
+        .with_context(|| format!("writing Bedrock token file {}", path.display()))?;
+    Ok(path)
+}
 
 /// Preamble for the agent-rules file (`AGENTS.md`). Names Codex observability
 /// rather than Claude hooks so the shared body below it is not lying about
@@ -752,6 +899,17 @@ impl CodexRuntimeState {
         }
     }
 
+    /// Bedrock (and any other no-ChatGPT-auth provider) records empty auth
+    /// fields so teardown skips refresh adoption.
+    pub fn without_auth(codex_home: PathBuf) -> Self {
+        Self {
+            codex_home,
+            auth_source_path: PathBuf::new(),
+            auth_fingerprint: String::new(),
+            auth_policy: String::new(),
+        }
+    }
+
     pub fn to_driver_runtime_state(&self) -> DriverRuntimeState {
         DriverRuntimeState::new(serde_json::to_value(self).expect("CodexRuntimeState is serializable"))
     }
@@ -806,7 +964,14 @@ impl CodexRuntimeState {
 /// `codex debug prompt-input`'s model-visible output, with or without these
 /// keys set — the import path is structurally unreachable from `codex exec`.
 pub fn render_base_config_toml(workspace: &Path) -> String {
-    render_config_toml(workspace, render_sandbox_workspace_write_toml(workspace))
+    render_base_config_toml_for(workspace, CodexProvider::OpenAi)
+}
+
+/// Provider-aware form of [`render_base_config_toml`]. OpenAI is the default
+/// used by existing call sites; Bedrock writes the `bedrock-runtime` provider
+/// table that hook-trust attests before CLI `-c` overrides exist.
+pub fn render_base_config_toml_for(workspace: &Path, provider: CodexProvider) -> String {
+    render_config_toml(workspace, render_sandbox_workspace_write_toml(workspace), provider)
 }
 
 /// The hooks `cwd` and base `config.toml` [`CodexDriver::write_permission_config`]
@@ -822,16 +987,24 @@ pub fn render_base_config_toml(workspace: &Path) -> String {
 /// Codex reviewer appear never-started. A future regression that
 /// reintroduces a per-kind `cwd`/config split here would reproduce exactly
 /// that bug.
-fn codex_hook_context(workspace: &Path) -> (String, PathBuf) {
-    (render_base_config_toml(workspace), workspace.to_path_buf())
+fn codex_hook_context(workspace: &Path, provider: CodexProvider) -> (String, PathBuf) {
+    (
+        render_base_config_toml_for(workspace, provider),
+        workspace.to_path_buf(),
+    )
 }
 
 /// A read-only filesystem with a single Unix-socket exception. Codex only
 /// applies socket allowlists with its network proxy active. With no allowed
 /// domains the proxy rejects all IP destinations; Seatbelt also blocks direct
 /// IP connections. Never replace this with unrestricted network_access.
+#[cfg(test)]
 fn render_review_guide_config(workspace: &Path, socket: &Path) -> String {
-    render_read_only_socket_profile(workspace, socket, "review-guide", &[])
+    render_review_guide_config_for(workspace, socket, CodexProvider::OpenAi)
+}
+
+fn render_review_guide_config_for(workspace: &Path, socket: &Path, provider: CodexProvider) -> String {
+    render_read_only_socket_profile(workspace, socket, "review-guide", &[], provider)
 }
 
 /// The progression agent's profile: the same read-only filesystem and single
@@ -840,11 +1013,22 @@ fn render_review_guide_config(workspace: &Path, socket: &Path) -> String {
 /// agent can inspect the state it diagnoses. Nothing else is reachable.
 const PROGRESSION_ALLOWED_DOMAINS: &[&str] = &["api.github.com", "github.com"];
 
+#[cfg(test)]
 fn render_progression_config(workspace: &Path, socket: &Path) -> String {
-    render_read_only_socket_profile(workspace, socket, "progression", PROGRESSION_ALLOWED_DOMAINS)
+    render_progression_config_for(workspace, socket, CodexProvider::OpenAi)
 }
 
-fn render_read_only_socket_profile(workspace: &Path, socket: &Path, profile: &str, allowed_domains: &[&str]) -> String {
+fn render_progression_config_for(workspace: &Path, socket: &Path, provider: CodexProvider) -> String {
+    render_read_only_socket_profile(workspace, socket, "progression", PROGRESSION_ALLOWED_DOMAINS, provider)
+}
+
+fn render_read_only_socket_profile(
+    workspace: &Path,
+    socket: &Path,
+    profile: &str,
+    allowed_domains: &[&str],
+    provider: CodexProvider,
+) -> String {
     // Codex 0.153.4 requires a default whenever named permissions exist:
     // https://github.com/openai/codex/blob/rust-v0.153.4/codex-rs/core/src/config/mod.rs#L3404-L3413
     // Unchanged on 0.160.1 ("config defines `[permissions]` profiles but does
@@ -867,7 +1051,7 @@ fn render_read_only_socket_profile(workspace: &Path, socket: &Path, profile: &st
         domains
     };
     let mut config = format!("default_permissions = \"{profile}\"\nweb_search = \"disabled\"\n");
-    config.push_str(&render_config_toml(workspace, String::new()).replace(
+    config.push_str(&render_config_toml(workspace, String::new(), provider).replace(
         "[features]\n",
         &format!("[features]\nnetwork_proxy = {{ enabled = true, domains = {domains}, allow_upstream_proxy = false, proxy_url = \"http://127.0.0.1:0\", socks_url = \"http://127.0.0.1:0\" }}\n"),
     ));
@@ -885,7 +1069,7 @@ fn render_read_only_socket_profile(workspace: &Path, socket: &Path, profile: &st
 /// is matched.
 const CODEX_FOLDER_TRUST_DIALOG_MARKER: &str = "Trust this folder?";
 
-fn render_config_toml(workspace: &Path, sandbox_workspace_write: String) -> String {
+fn render_config_toml(workspace: &Path, sandbox_workspace_write: String, provider: CodexProvider) -> String {
     // Every spelling Codex may look the workspace up under, not only the
     // engine's. Codex keys `[projects]` by the working directory it resolves
     // for itself, which is the physical path, and the two differ whenever the
@@ -909,6 +1093,30 @@ fn render_config_toml(workspace: &Path, sandbox_workspace_write: String) -> Stri
         .iter()
         .map(|key| format!("[projects.{key}]\ntrust_level = \"trusted\"\n\n"))
         .collect();
+    let bedrock_top_level = match provider {
+        CodexProvider::Bedrock => {
+            "\n\
+             model_provider = \"bedrock-runtime\"\n\
+             model_context_window = 1048568\n"
+        }
+        CodexProvider::OpenAi => "",
+    };
+    let shell_exclude = match provider {
+        CodexProvider::Bedrock => "exclude = [\"AWS_BEARER_TOKEN_BEDROCK\"]\n",
+        CodexProvider::OpenAi => "",
+    };
+    let bedrock_provider_table = match provider {
+        CodexProvider::Bedrock => {
+            "\n\
+             [model_providers.bedrock-runtime]\n\
+             name = \"Amazon Bedrock\"\n\
+             base_url = \"https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1\"\n\
+             env_key = \"AWS_BEARER_TOKEN_BEDROCK\"\n\
+             wire_api = \"responses\"\n\
+             \n"
+        }
+        CodexProvider::OpenAi => "",
+    };
     let config = format!(
         "# Boss-owned per-run Codex config. Do not hand-edit; regenerated every dispatch.\n\
          \n\
@@ -922,7 +1130,7 @@ fn render_config_toml(workspace: &Path, sandbox_workspace_write: String) -> Stri
          # would silently make it features.allow_login_shell, which Codex\n\
          # never reads.\n\
          allow_login_shell = false\n\
-         \n\
+         {bedrock_top_level}\
          # Suppress the external-agent (Claude Code) config-migration notice\n\
          # for this home and project, and pin the memory-import feature off.\n\
          # Boss workspaces routinely contain a co-located `.claude/` from the\n\
@@ -948,7 +1156,8 @@ fn render_config_toml(workspace: &Path, sandbox_workspace_write: String) -> Stri
          [shell_environment_policy]\n\
          inherit = \"all\"\n\
          experimental_use_profile = false\n\
-         \n\
+         {shell_exclude}\
+         {bedrock_provider_table}\
          {sandbox_workspace_write}\
          {trusted_projects}"
     );
@@ -1840,18 +2049,28 @@ fn which_codex() -> Option<PathBuf> {
 
 /// OpenAI Codex CLI driver.
 ///
-/// Registered under the `"codex"` slug. Declares the v1 capability set from
-/// the Codex driver design; spawn / provision / permission / interception are
-/// implemented here.
+/// Registered under the `"codex"` slug (OpenAI) and `"bedrock"` slug (Amazon
+/// Bedrock / Ergo). Declares the v1 capability set from the Codex driver
+/// design; spawn / provision / permission / interception are implemented here.
 #[derive(Default)]
 pub struct CodexDriver {
     // Keep this type non-unit so callers can use `Default` uniformly with
     // stateful drivers without tripping clippy's unit-default lint.
     observe_timeout: Option<Duration>,
     hook_trust_binary: Option<PathBuf>,
+    provider: CodexProvider,
 }
 
 impl CodexDriver {
+    /// Construct a driver for `provider`. OpenAI is also [`Default`].
+    pub const fn new(provider: CodexProvider) -> Self {
+        Self {
+            observe_timeout: None,
+            hook_trust_binary: None,
+            provider,
+        }
+    }
+
     /// Use an explicit CLI for hook-trust observation, such as the Bazel-pinned
     /// release in integration tests. The full trust handshake still runs.
     pub fn with_hook_trust_binary(hook_trust_binary: PathBuf) -> Self {
@@ -1869,6 +2088,29 @@ impl CodexDriver {
             observe_timeout: Some(observe_timeout),
             ..Self::default()
         }
+    }
+
+    /// Switch the model provider after other builder-style setters.
+    pub fn with_provider(self, provider: CodexProvider) -> Self {
+        Self { provider, ..self }
+    }
+
+    fn spawn_env(&self, codex_home: PathBuf) -> Vec<EnvDirective> {
+        let mut env = vec![EnvDirective::Set(
+            "CODEX_HOME".to_owned(),
+            codex_home.display().to_string(),
+        )];
+        if self.provider == CodexProvider::Bedrock {
+            env.push(EnvDirective::Set(
+                "AWS_REGION".to_owned(),
+                BEDROCK_AWS_REGION.to_owned(),
+            ));
+            env.push(EnvDirective::ExportFromFile(
+                AWS_BEARER_TOKEN_BEDROCK_ENV.to_owned(),
+                codex_home.join(BEDROCK_TOKEN_FILENAME),
+            ));
+        }
+        env
     }
 }
 
@@ -1920,10 +2162,18 @@ fn extract_codex_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::P
 #[async_trait]
 impl AgentDriver for CodexDriver {
     fn model_api_base_url(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        Some(env("OPENAI_BASE_URL").unwrap_or_else(|| "https://chatgpt.com/backend-api/codex".into()))
+        match self.provider {
+            CodexProvider::Bedrock => Some(BEDROCK_RUNTIME_BASE_URL.to_owned()),
+            CodexProvider::OpenAi => {
+                Some(env("OPENAI_BASE_URL").unwrap_or_else(|| "https://chatgpt.com/backend-api/codex".into()))
+            }
+        }
     }
     fn descriptor(&self) -> &DriverDescriptor {
-        &CODEX_DESCRIPTOR
+        match self.provider {
+            CodexProvider::OpenAi => &CODEX_DESCRIPTOR,
+            CodexProvider::Bedrock => &BEDROCK_DESCRIPTOR,
+        }
     }
 
     fn capabilities(&self) -> CapabilitySet {
@@ -2075,10 +2325,7 @@ impl AgentDriver for CodexDriver {
         });
         let command = build_codex_command_with_options(&request, options);
         SpawnPlan {
-            env: vec![EnvDirective::Set(
-                "CODEX_HOME".to_owned(),
-                codex_home.display().to_string(),
-            )],
+            env: self.spawn_env(codex_home),
             command,
         }
     }
@@ -2105,23 +2352,43 @@ impl AgentDriver for CodexDriver {
         crate::runtime_location::outside_workspace(&codex_home, workspace)?;
         fs::create_dir_all(&codex_home)
             .with_context(|| format!("creating Boss-owned CODEX_HOME {}", codex_home.display()))?;
-        provision_durable_sessions(&codex_home, "codex", run_id)?;
+        provision_durable_sessions(&codex_home, crate::HARNESS_CODEX, run_id)?;
 
-        // Auth: SnapshotWithRefreshAdoption. Source is the operator auth
-        // discovery path (or BOSS_CODEX_AUTH_SOURCE when set for tests);
-        // refuse to use a symlink source (enforced inside the auth crate).
-        let source_auth = resolve_auth_source_path();
-        let snapshot = snapshot_auth_into_codex_home(&source_auth, &codex_home).with_context(|| {
-            format!(
-                "snapshotting codex auth from {} into {}",
-                source_auth.display(),
-                codex_home.display()
-            )
-        })?;
+        let runtime = match self.provider {
+            CodexProvider::Bedrock => {
+                let token = read_bedrock_bearer_token().ok_or_else(|| {
+                    let path_desc = bedrock_token_store_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
+                            format!("~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}")
+                        });
+                    crate::DriverCredentialsUnavailable::new(
+                        boss_protocol::DRIVER_SLUG_BEDROCK,
+                        format!("Bedrock bearer token is missing or empty at {path_desc}"),
+                    )
+                })?;
+                write_bedrock_token_file(&codex_home, &token)?;
+                CodexRuntimeState::without_auth(codex_home.clone())
+            }
+            CodexProvider::OpenAi => {
+                // Auth: SnapshotWithRefreshAdoption. Source is the operator auth
+                // discovery path (or BOSS_CODEX_AUTH_SOURCE when set for tests);
+                // refuse to use a symlink source (enforced inside the auth crate).
+                let source_auth = resolve_auth_source_path();
+                let snapshot = snapshot_auth_into_codex_home(&source_auth, &codex_home).with_context(|| {
+                    format!(
+                        "snapshotting codex auth from {} into {}",
+                        source_auth.display(),
+                        codex_home.display()
+                    )
+                })?;
+                CodexRuntimeState::from_snapshot(codex_home.clone(), &snapshot)
+            }
+        };
 
         // Base config (hooks filled in by write_permission_config).
-        let config_path = codex_home.join("config.toml");
-        fs::write(&config_path, render_base_config_toml(workspace))
+        let config_path = runtime.codex_home.join("config.toml");
+        fs::write(&config_path, render_base_config_toml_for(workspace, self.provider))
             .with_context(|| format!("writing {}", config_path.display()))?;
 
         // Workspace-local config dir: initial prompt + gitignore. AGENTS.md
@@ -2131,12 +2398,11 @@ impl AgentDriver for CodexDriver {
         let config_dir = workspace.join(CODEX_DESCRIPTOR.config_dir);
         fs::create_dir_all(&config_dir).with_context(|| format!("creating {}", config_dir.display()))?;
         super::initial_prompt::warm_preflight().await?;
-        super::initial_prompt::provision(&config_dir, &codex_home, prompt_text, self)?;
+        super::initial_prompt::provision(&config_dir, &runtime.codex_home, prompt_text, self)?;
         let gitignore_path = config_dir.join(".gitignore");
         fs::write(&gitignore_path, CODEX_DIR_GITIGNORE)
             .with_context(|| format!("writing gitignore to {}", gitignore_path.display()))?;
 
-        let runtime = CodexRuntimeState::from_snapshot(codex_home, &snapshot);
         Ok(Some(runtime.to_driver_runtime_state()))
     }
 
@@ -2167,6 +2433,10 @@ impl AgentDriver for CodexDriver {
         // payload must surface loudly rather than quietly becoming a
         // retention candidate outside the Boss homes root.
         assert_codex_home_safe_to_delete(codex_home)?;
+
+        if runtime.auth_policy.is_empty() {
+            return Ok(());
+        }
 
         // Rebuild the AuthSnapshot handle the auth crate expects for adopt.
         let snapshot = AuthSnapshot {
@@ -2228,7 +2498,7 @@ impl AgentDriver for CodexDriver {
 
         // When path/checkleft scripts are supplied via PermissionInput they
         // win; otherwise leave those guards off (remote / early unit tests).
-        let (mut base_config, hook_cwd) = codex_hook_context(&input.workspace_path);
+        let (mut base_config, hook_cwd) = codex_hook_context(&input.workspace_path, self.provider);
         if matches!(input.worker_kind, WorkerKind::ReviewGuide | WorkerKind::Progression) {
             let socket = input.frontend_socket_path.as_deref().with_context(|| {
                 format!(
@@ -2241,9 +2511,9 @@ impl AgentDriver for CodexDriver {
                 )
             })?;
             base_config = if input.worker_kind == WorkerKind::Progression {
-                render_progression_config(&input.workspace_path, socket)
+                render_progression_config_for(&input.workspace_path, socket, self.provider)
             } else {
-                render_review_guide_config(&input.workspace_path, socket)
+                render_review_guide_config_for(&input.workspace_path, socket, self.provider)
             };
         }
         let codex_bin = self.hook_trust_binary.clone().unwrap_or_else(resolve_codex_bin);
@@ -2303,7 +2573,7 @@ impl AgentDriver for CodexDriver {
         // `sessions` link, and `VerifiedRoot` can hold it to a stable
         // identity across the run.
         let directory = transcript_store_root()
-            .and_then(|root| durable_sessions_dir(&root, "codex", &config.run_id))
+            .and_then(|root| durable_sessions_dir(&root, crate::HARNESS_CODEX, &config.run_id))
             .unwrap_or_else(|_| codex_homes_root().join("__invalid_run__").join("sessions"));
         ProgressIngress::AgentJsonlFile(AgentJsonlFileIngress {
             directory,
@@ -2472,7 +2742,7 @@ impl AgentDriver for CodexDriver {
     fn transcript_containment_root(&self, run_id: &str) -> anyhow::Result<Option<PathBuf>> {
         let (homes_root, codex_home) = codex_homes_root_and_home_for_run(run_id)?;
         let sessions_path = codex_home.join("sessions");
-        if let Some(root) = durable_transcript_containment_root(&sessions_path, "codex", run_id)? {
+        if let Some(root) = durable_transcript_containment_root(&sessions_path, crate::HARNESS_CODEX, run_id)? {
             return Ok(Some(root));
         }
         let sessions = verified_sessions_root(&homes_root, &codex_home).ok_or_else(|| {
