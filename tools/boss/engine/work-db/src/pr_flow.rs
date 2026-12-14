@@ -869,12 +869,18 @@ impl WorkDb {
             diagnostic.push_str(&format!("\n\n{}\n\n{}", question.text, question.explanation));
         }
         let trimmed = diagnostic.trim();
+        let failure_error = if trimmed.is_empty() {
+            format!("worker failed ({})", basis.as_str())
+        } else {
+            trimmed.to_owned()
+        };
         tx.execute(
             "UPDATE work_executions
              SET status = 'failed',
-                 finished_at = ?2
+                 finished_at = COALESCE(finished_at, ?2),
+                 last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?3)
              WHERE id = ?1",
-            params![execution_id, now],
+            params![execution_id, now, failure_error],
         )?;
 
         // Terminal-failure takeover applies only to rows this path owns
@@ -915,7 +921,7 @@ impl WorkDb {
         ).optional()?;
         if let Some(record) = &edge_answer {
             tx.execute(
-                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                "UPDATE work_executions SET status = 'completed', last_error = NULL WHERE id = ?1",
                 [execution_id],
             )?;
             crate::task_status_audit::execute(
@@ -1025,27 +1031,33 @@ impl WorkDb {
             }
         }
 
-        // Preserve the attributable failure in the latest run history.
-        if !trimmed.is_empty() {
-            tx.execute(
-                "UPDATE work_runs
-                 SET status = ?4, error_text = CASE WHEN ?4 = 'failed' THEN ?2 ELSE NULL END,
-                     result_summary = ?2, finished_at = COALESCE(finished_at, ?3)
-                 WHERE execution_id = ?1
-                   AND id = (
-                       SELECT id FROM work_runs
-                       WHERE execution_id = ?1
-                       ORDER BY created_at DESC, id DESC
-                       LIMIT 1
-                   )",
-                params![
-                    execution_id,
-                    trimmed,
-                    now,
-                    if edge_answer.is_some() { "completed" } else { "failed" }
-                ],
-            )?;
-        }
+        // Close out any open runs and preserve the attributable failure on the latest run row.
+        let run_terminal_status = if edge_answer.is_some() { "completed" } else { "failed" };
+        tx.execute(
+            "UPDATE work_runs
+             SET status = ?4,
+                 error_text = CASE WHEN ?4 = 'failed' THEN COALESCE(NULLIF(TRIM(error_text), ''), ?2) ELSE NULL END,
+                 result_summary = COALESCE(NULLIF(TRIM(result_summary), ''), ?2),
+                 finished_at = COALESCE(finished_at, ?3)
+             WHERE execution_id = ?1
+               AND finished_at IS NULL",
+            params![execution_id, failure_error, now, run_terminal_status],
+        )?;
+        tx.execute(
+            "UPDATE work_runs
+             SET status = ?4,
+                 error_text = CASE WHEN ?4 = 'failed' THEN ?2 ELSE NULL END,
+                 result_summary = ?2,
+                 finished_at = COALESCE(finished_at, ?3)
+             WHERE execution_id = ?1
+               AND id = (
+                   SELECT id FROM work_runs
+                   WHERE execution_id = ?1
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT 1
+               )",
+            params![execution_id, failure_error, now, run_terminal_status],
+        )?;
 
         let task = query_task(&tx, &work_item_id)?;
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;

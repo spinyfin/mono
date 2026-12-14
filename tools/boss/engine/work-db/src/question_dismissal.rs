@@ -127,6 +127,15 @@ impl WorkDb {
             &mut pending,
             &task.id,
         )?;
+        let dismiss_basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
+        let _ = crate::parent_revision_reconcile::reconcile_parent_in_review_for_active_revision_in_tx(
+            &mut pending,
+            &tx,
+            &task.id,
+            actor,
+            &dismiss_basis,
+            false,
+        )?;
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "dismiss_operator_question");
         stage_task_board_change(&mut pending, &tx, &task.id)?;
