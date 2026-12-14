@@ -890,6 +890,147 @@ final class GatekeeperDigestTests: XCTestCase {
         try panelPNG.write(to: URL(fileURLWithPath: directory).appendingPathComponent("gatekeeper-notes-markdown.png"))
     }
 
+    func testDependencyEdgeInspectorRendersEventCard() throws {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        let event = GatekeeperEvent(
+            id: "gk_edge_render",
+            workItemID: "task_ci_rev",
+            productID: "prod_boss",
+            executionID: "exec_edge_render",
+            createdAt: String(epoch - 180),
+            originalPayloadJSON: #"{"text":"Can I link the main-branch regression fix as a prerequisite?","explanation":"Linking it fails with a cycle because the fix is gated on this PR's review."}"#,
+            state: .resolved,
+            taskDescriptionSHA256: "sha",
+            taskSnapshotUpdatedAt: String(epoch - 200),
+            triggerKind: .operatorQuestion,
+            decisionSummary: "Dropped the spurious edge from the regression fix to the review, then linked the fix as a prerequisite.",
+            disposition: .answered,
+            operatorQuestionID: nil,
+            proposalID: nil,
+            resolvedAt: String(epoch - 60),
+            resultQuestionID: nil,
+            startedAt: String(epoch - 170),
+            statusLabel: nil,
+            subject: GatekeeperSubject(productSlug: "boss", shortID: 51, name: "CI-fix revision for gatekeeper tests")
+        )
+        let removeAction = GatekeeperAction(
+            id: "ga_remove_edge",
+            gatekeeperEventID: event.id,
+            actionKind: GatekeeperActionKind(rawValue: "remove_dependency"),
+            createdAt: String(epoch - 120),
+            detailJSON: #"{"type":"remove_dependency","dependent":"task_fix_main","prerequisite":"task_pr_root","relation":"blocks","reason":"The fix was gated on the review it repairs; the edge serves no purpose.","before":{"edge_present":true,"edge_created_at":"1796399000","dependent_status":"blocked","dependent_blocked_reason":"dependency"},"after":{"edge_present":false,"edge_created_at":null,"dependent_status":"todo","dependent_blocked_reason":null}}"#,
+            targetID: "task_fix_main"
+        )
+        let addAction = GatekeeperAction(
+            id: "ga_add_edge",
+            gatekeeperEventID: event.id,
+            actionKind: GatekeeperActionKind(rawValue: "add_dependency"),
+            createdAt: String(epoch - 90),
+            detailJSON: #"{"type":"add_dependency","dependent":"task_ci_rev","prerequisite":"task_fix_main","input":{"dependent":"task_ci_rev","prerequisite":"task_fix_main","relation":"blocks"},"before":{"edge_present":false,"edge_created_at":null,"dependent_status":"in_progress","dependent_blocked_reason":null},"after":{"edge_present":true,"edge_created_at":"1796399910","dependent_status":"blocked","dependent_blocked_reason":"dependency"}}"#,
+            targetID: "task_ci_rev"
+        )
+        let detail = GatekeeperEventDetail(event: event, actions: [removeAction, addAction])
+        let labels: [String: String] = [
+            "task_ci_rev": "T51 · CI-fix revision for gatekeeper tests",
+            "task_fix_main": "T42 · Fix the regression on main",
+            "task_pr_root": "T19 · Review owning the PR",
+        ]
+        let cardView = GatekeeperDigestEventCard(
+            detail: detail,
+            workItemLabel: "boss/T51 · CI-fix revision for gatekeeper tests",
+            productName: nil,
+            isExpanded: true,
+            isLoadingDetail: false,
+            detailError: nil,
+            now: referenceNow,
+            targetLabel: { labels[$0] ?? $0 },
+            onToggleExpand: {},
+            onRevealWorkItem: { _ in }
+        )
+        .padding(16)
+        .frame(width: 820, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+
+        let png = try renderHostedPNG(
+            cardView,
+            size: CGSize(width: 820, height: 600),
+            label: "dependency edge before/after inspector"
+        )
+        let directory = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] ?? NSTemporaryDirectory()
+        try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("gatekeeper-edge-inspector.png"))
+    }
+
+    func testRemoveAndAddDependencyActionPresentationParsesRealAuditPayloads() {
+        let removeAction = GatekeeperAction(
+            id: "ga_rm",
+            gatekeeperEventID: "gk_edge",
+            actionKind: GatekeeperActionKind(rawValue: "remove_dependency"),
+            createdAt: "100",
+            detailJSON: #"{"type":"remove_dependency","dependent":"task_fix","prerequisite":"task_root","relation":"blocks","reason":"The fix was gated on the review it repairs.","before":{"edge_present":true,"edge_created_at":"1","dependent_status":"blocked","dependent_blocked_reason":"dependency"},"after":{"edge_present":false,"edge_created_at":null,"dependent_status":"todo","dependent_blocked_reason":null}}"#,
+            targetID: "task_fix"
+        )
+        XCTAssertEqual(removeAction.actionKind, .removeDependency)
+        XCTAssertEqual(removeAction.actionKind.rawValue, "remove_dependency")
+        XCTAssertEqual(removeAction.actionKind.chipLabel, "Removed dependency")
+        XCTAssertTrue(removeAction.actionKind.isHeadlineChip)
+
+        let removePresentation = GatekeeperActionDetailPresentation.parse(action: removeAction)
+        XCTAssertEqual(removePresentation.chipLabel, "Removed dependency")
+        XCTAssertEqual(removePresentation.dependencyEdge?.dependentID, "task_fix")
+        XCTAssertEqual(removePresentation.dependencyEdge?.prerequisiteID, "task_root")
+        XCTAssertEqual(removePresentation.dependencyEdge?.reason, "The fix was gated on the review it repairs.")
+        XCTAssertEqual(
+            removePresentation.dependencyEdge?.before?.displayText,
+            "edge present · dependent blocked (dependency)"
+        )
+        XCTAssertEqual(
+            removePresentation.dependencyEdge?.after?.displayText,
+            "edge absent · dependent todo"
+        )
+        XCTAssertEqual(
+            removePresentation.summaryText,
+            "Removed task_fix blocked by task_root (The fix was gated on the review it repairs.)"
+        )
+
+        let addAction = GatekeeperAction(
+            id: "ga_add",
+            gatekeeperEventID: "gk_edge",
+            actionKind: GatekeeperActionKind(rawValue: "add_dependency"),
+            createdAt: "101",
+            detailJSON: #"{"type":"add_dependency","dependent":"task_rev","prerequisite":"task_fix","input":{"dependent":"task_rev","prerequisite":"T42","relation":"blocks"},"before":{"edge_present":false,"edge_created_at":null,"dependent_status":"in_progress","dependent_blocked_reason":null},"after":{"edge_present":true,"edge_created_at":"2","dependent_status":"blocked","dependent_blocked_reason":"dependency"}}"#,
+            targetID: "task_rev"
+        )
+        let addPresentation = GatekeeperActionDetailPresentation.parse(action: addAction)
+        XCTAssertEqual(addPresentation.chipLabel, "Linked prerequisite")
+        XCTAssertEqual(addPresentation.dependencyEdge?.dependentID, "task_rev")
+        XCTAssertEqual(addPresentation.dependencyEdge?.prerequisiteID, "task_fix")
+        XCTAssertNil(addPresentation.dependencyEdge?.reason)
+        XCTAssertEqual(
+            addPresentation.dependencyEdge?.before?.displayText,
+            "edge absent · dependent in progress"
+        )
+        XCTAssertEqual(
+            addPresentation.dependencyEdge?.after?.displayText,
+            "edge present · dependent blocked (dependency)"
+        )
+        XCTAssertEqual(addPresentation.summaryText, "Depends on task_fix")
+
+        let legacyAddAction = GatekeeperAction(
+            id: "ga_add_legacy",
+            gatekeeperEventID: "gk_edge",
+            actionKind: .addDependency,
+            createdAt: "102",
+            detailJSON: #"{"type":"add_dependency","input":{"dependent":"task_rev","prerequisite":"task_old"}}"#,
+            targetID: "task_rev"
+        )
+        let legacyPresentation = GatekeeperActionDetailPresentation.parse(action: legacyAddAction)
+        XCTAssertEqual(legacyPresentation.dependencyEdge?.dependentID, "task_rev")
+        XCTAssertEqual(legacyPresentation.dependencyEdge?.prerequisiteID, "task_old")
+        XCTAssertNil(legacyPresentation.dependencyEdge?.before)
+        XCTAssertNil(legacyPresentation.dependencyEdge?.after)
+        XCTAssertEqual(legacyPresentation.summaryText, "Depends on task_old")
+    }
+
     private func notesHostView(
         markdown: String,
         style: GatekeeperCoordinatorNotesMarkdown.Style,

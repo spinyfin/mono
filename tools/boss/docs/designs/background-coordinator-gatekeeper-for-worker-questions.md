@@ -189,7 +189,7 @@ CREATE INDEX IF NOT EXISTS gatekeeper_events_by_product_time
 CREATE TABLE IF NOT EXISTS gatekeeper_actions (
   id                  TEXT PRIMARY KEY,               -- 'gka_' prefix
   gatekeeper_event_id TEXT NOT NULL REFERENCES gatekeeper_events(id),
-  action_kind         TEXT NOT NULL,                  -- update_brief | update_effort | probe_live_worker | stop_worker | restart_worker | create_prerequisite | create_followup | create_revision | add_dependency | forward_card | raise_card
+  action_kind         TEXT NOT NULL,                  -- update_brief | update_effort | probe_live_worker | stop_worker | restart_worker | create_prerequisite | create_followup | create_revision | add_dependency | remove_dependency | forward_card | raise_card
   target_id           TEXT NOT NULL,
   detail_json         TEXT NOT NULL,                  -- pre-image hash/excerpt, diff summary, or created row ref
   created_at          TEXT NOT NULL

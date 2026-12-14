@@ -26,6 +26,7 @@ pub(super) fn is_event_mutation(request: &FrontendRequest) -> bool {
             | FrontendRequest::CreateTask { .. }
             | FrontendRequest::CreateRevision { .. }
             | FrontendRequest::AddDependency { .. }
+            | FrontendRequest::RemoveDependency { .. }
             | FrontendRequest::RequestExecution { .. }
             | FrontendRequest::CancelExecution { .. }
             | FrontendRequest::StopRun { .. }
@@ -178,6 +179,23 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 Err(error) => Err(error),
             }
         }
+        FrontendRequest::RemoveDependency { .. }
+            if !ctx
+                .server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::BG_COORDINATOR_DEPENDENCY_REMOVAL_FLAG) =>
+        {
+            send_response(
+                &ctx.sink,
+                &ctx.request_id,
+                rejection(
+                    Some(binding.event_id),
+                    GatekeeperRefusal::HumanOnly,
+                    "Background dependency removal is disabled (`bg_coordinator_dependency_removal` is off).",
+                ),
+            );
+            return;
+        }
         FrontendRequest::RetryCiJob { pr, job, reason } => {
             boss_engine_utils::heap_future::on_heap(|| ci_jobs::handle_bg_retry_ci_job(ctx, binding, pr, job, reason))
                 .await;
@@ -311,7 +329,15 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             send_response(&ctx.sink, &ctx.request_id, response);
         }
         Err(error) => {
-            if let Some(error) = error.downcast_ref::<GatekeeperError>() {
+            if let Some(error) = error.downcast_ref::<boss_protocol::DependencyCycleError>() {
+                // The cycle check stays in force for background links; report
+                // it in the same shape the human path does.
+                send_response(
+                    &ctx.sink,
+                    &ctx.request_id,
+                    FrontendEvent::DependencyCycleRejected { error: error.clone() },
+                );
+            } else if let Some(error) = error.downcast_ref::<GatekeeperError>() {
                 let response = if error.reason == GatekeeperRefusal::SupersededByOperator {
                     FrontendEvent::GatekeeperSupersededByOperator {
                         event_id: binding.event_id,

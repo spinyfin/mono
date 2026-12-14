@@ -823,6 +823,10 @@ pub(crate) struct DependRmArgs {
     /// primary id.
     #[arg(long)]
     pub(crate) product: Option<String>,
+    /// Why the edge is being dropped. Required from the background
+    /// coordinator, which records it in the event's audit trail.
+    #[arg(long)]
+    pub(crate) reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]

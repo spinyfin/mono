@@ -593,6 +593,7 @@ fn dependency_add_list_and_remove_round_trip() {
             dependent: a.id.clone(),
             prerequisite: b.id.clone(),
             relation: None,
+            reason: None,
         })
         .unwrap();
     assert!(removed);
@@ -601,6 +602,7 @@ fn dependency_add_list_and_remove_round_trip() {
             dependent: a.id.clone(),
             prerequisite: b.id.clone(),
             relation: None,
+            reason: None,
         })
         .unwrap();
     assert!(!removed_again);
@@ -756,6 +758,7 @@ fn auto_block_and_unblock_follow_edge_lifecycle() {
         dependent: a.id.clone(),
         prerequisite: b.id.clone(),
         relation: None,
+        reason: None,
     })
     .unwrap();
     let a2 = db.get_work_item(&a.id).unwrap();
@@ -1358,6 +1361,7 @@ fn manual_block_is_not_auto_unblocked() {
         dependent: a.id.clone(),
         prerequisite: b.id.clone(),
         relation: None,
+        reason: None,
     })
     .unwrap();
 

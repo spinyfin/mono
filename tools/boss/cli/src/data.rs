@@ -1619,6 +1619,7 @@ pub(crate) async fn run_depend_command(
                     dependent,
                     prerequisite: prerequisite.clone(),
                     relation: Some(args.relation.clone()),
+                    reason: args.reason,
                 },
             )
             .await?;

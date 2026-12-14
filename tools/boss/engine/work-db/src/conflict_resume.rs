@@ -1384,6 +1384,7 @@ mod tests {
             dependent: review_rev.id.clone(),
             prerequisite: conflict_rev.id.clone(),
             relation: None,
+            reason: None,
         })
         .unwrap();
 

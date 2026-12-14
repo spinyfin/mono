@@ -528,7 +528,7 @@ struct GatekeeperBeforeAfterInspector: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 GatekeeperActionChip(kind: action.actionKind)
-                                if !action.targetID.isEmpty && action.targetID != detail.event.workItemID {
+                                if parsed.dependencyEdge == nil && !action.targetID.isEmpty && action.targetID != detail.event.workItemID {
                                     Button {
                                         onRevealWorkItem(action.targetID)
                                     } label: {
@@ -546,28 +546,36 @@ struct GatekeeperBeforeAfterInspector: View {
                                     .monospacedDigit()
                             }
 
-                            if let rewrittenText = parsed.rewrittenQuestionText {
+                            if let edge = parsed.dependencyEdge {
+                                GatekeeperDependencyEdgeView(
+                                    edge: edge,
+                                    targetLabel: targetLabel,
+                                    onRevealWorkItem: onRevealWorkItem
+                                )
+                            } else if let rewrittenText = parsed.rewrittenQuestionText {
                                 Text(rewrittenText)
                                     .font(.caption.weight(.semibold))
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            if let rewrittenExplanation = parsed.rewrittenExplanation {
-                                Text(rewrittenExplanation)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            } else if let summaryText = parsed.summaryText,
-                                      summaryText != detail.event.decisionSummary {
-                                if action.actionKind == .writeNotes {
-                                    GatekeeperCoordinatorNotesMarkdown(markdown: summaryText, style: .compact)
-                                } else {
-                                    Text(summaryText)
+                            if parsed.dependencyEdge == nil {
+                                if let rewrittenExplanation = parsed.rewrittenExplanation {
+                                    Text(rewrittenExplanation)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
+                                } else if let summaryText = parsed.summaryText,
+                                          summaryText != detail.event.decisionSummary {
+                                    if action.actionKind == .writeNotes {
+                                        GatekeeperCoordinatorNotesMarkdown(markdown: summaryText, style: .compact)
+                                    } else {
+                                        Text(summaryText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 }
                             }
                         }
@@ -586,6 +594,62 @@ struct GatekeeperBeforeAfterInspector: View {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(Color.primary.opacity(0.03))
             )
+        }
+    }
+}
+
+private struct GatekeeperDependencyEdgeView: View {
+    let edge: GatekeeperDependencyEdgeDetail
+    let targetLabel: (String) -> String
+    let onRevealWorkItem: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let dependentID = edge.dependentID {
+                edgeLinkRow(label: "Dependent", workItemID: dependentID)
+            }
+            if let prerequisiteID = edge.prerequisiteID {
+                edgeLinkRow(label: "Prerequisite", workItemID: prerequisiteID)
+            }
+            if let reason = edge.reason {
+                edgeTextRow(label: "Reason", value: reason)
+            }
+            if let before = edge.before {
+                edgeTextRow(label: "Before", value: before.displayText)
+            }
+            if let after = edge.after {
+                edgeTextRow(label: "After", value: after.displayText)
+            }
+        }
+    }
+
+    private func edgeLinkRow(label: String, workItemID: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("\(label):")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Button {
+                onRevealWorkItem(workItemID)
+            } label: {
+                Text(targetLabel(workItemID))
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .buttonStyle(.link)
+        }
+    }
+
+    private func edgeTextRow(label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("\(label):")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

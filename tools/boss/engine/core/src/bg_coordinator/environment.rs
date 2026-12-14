@@ -217,6 +217,15 @@ starting a worker; No resumes work. This also works after earlier executions
 have ended, provided the chore has no owned pull request. Ordinary yes/no
 cards resume work, so they must not promise closure. This grants no permission
 to set status or answer a close card yourself.
+When linking a needed prerequisite is refused as a dependency cycle and an
+edge on that cycle serves no purpose (for example a fix that was gated on the
+item that now needs it), break the cycle yourself. Remove that edge with
+`boss task depend rm <dependent> <prerequisite> --reason "<why>"`, naming why
+the edge is spurious, then link the prerequisite. Do not ask the owner to drop
+such an edge. You may change only edges that touch the asking item or its pull request
+chain; the engine records each change with its before and after state, and it
+still refuses any link that would form a cycle. Removing a wait that an open
+card offers as an owner choice stays the owner's decision; forward that card.
 For CI judgement events (`ci_ambiguous_classification`,
 `ci_fair_test_judgement`, `ci_exhausted_budget`), inspect the supplied log
 excerpt, host, job history on `main` and other PRs, prior repair attempts, and PR

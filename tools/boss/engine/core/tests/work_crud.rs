@@ -1052,6 +1052,7 @@ async fn dependency_rpcs_round_trip_through_engine() -> Result<()> {
             dependent: a.id.clone(),
             prerequisite: b.id.clone(),
             relation: None,
+            reason: None,
         },
     )
     .await?;
@@ -1063,6 +1064,7 @@ async fn dependency_rpcs_round_trip_through_engine() -> Result<()> {
             dependent: a.id.clone(),
             prerequisite: b.id.clone(),
             relation: None,
+            reason: None,
         },
     )
     .await?;
@@ -1176,6 +1178,7 @@ async fn dependency_rpcs_reject_archived_prereqs_and_remove_archived_edges() -> 
                     archived_prereq.short_id.expect("chore has a short_id")
                 ),
                 relation: None,
+                reason: None,
             },
         )
         .await?,

@@ -144,6 +144,11 @@ pub struct RemoveDependencyInput {
     pub prerequisite: String,
     #[serde(default)]
     pub relation: Option<String>,
+    /// Why the edge is being dropped. Required when the background
+    /// coordinator removes an edge, where it is recorded in the event's
+    /// audited action; ignored on the ordinary human path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One row of the `work_item_dependencies` table — an edge from a
