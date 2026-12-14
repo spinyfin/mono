@@ -86,6 +86,14 @@ samples = [
         ["nativelink_hub_compressed_upload_decoded_size_errors_total"],
     ),
     (
+        jline({"error": "code: InvalidArgument, message: \"Zstd decode failed in zstd store staging: decoded output exceeded digest size 11876 in zstd store : In ByteStreamServer::write_compressed\""}, level="ERROR"),
+        ["nativelink_hub_compressed_upload_decoded_size_errors_total"],
+    ),
+    (
+        jline({"error": "code: InvalidArgument, message: \"Decoded size 1024 does not match digest size 11876 in zstd store : In ByteStreamServer::write_compressed\""}, level="ERROR"),
+        ["nativelink_hub_compressed_upload_decoded_size_errors_total"],
+    ),
+    (
         jline({"message": "Worker registered with scheduler"}, level="INFO"),
         [],
     ),
@@ -102,7 +110,7 @@ for metric in (
     "nativelink_hub_scheduler_action_timeouts_total 1",
     "nativelink_hub_action_kills_total 1",
     "nativelink_hub_command_timeouts_total 1",
-    "nativelink_hub_compressed_upload_decoded_size_errors_total 1",
+    "nativelink_hub_compressed_upload_decoded_size_errors_total 3",
     "nativelink_hub_journal_watch_up 0",
 ):
     assert metric in jtext, f"missing {metric!r} in:\n{jtext}"
