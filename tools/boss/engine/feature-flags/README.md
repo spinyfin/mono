@@ -215,6 +215,71 @@ retirement order. Bazel and the Cargo fallback collect these files into
 `boss cost experiment <key>` still reports recorded arms and says the
 experiment is retired.
 
+## Route trials
+
+A route trial gives a new driver, model, tier or role a fixed share of
+eligible work and measures it against comparable work routed normally. It is
+declared in the same per-file way as an experiment: one `src/flags/<key>.rs`
+file that exports `SPEC` (the on/off flag, default **off**, category
+`experiments`) plus `TRIAL` and `TRIAL_PRIORITY`. The build collects every
+`pub const TRIAL` into `ROUTE_TRIAL_REGISTRY`, ordered by priority, ties by
+key. Tests specific to one trial live in its flag file; shared lane and key
+tests live in `src/experiments/tests.rs`.
+
+```rust
+use crate::{
+    EXPERIMENT_FLAG_CATEGORY, FeatureFlagSpec, Products, Repos, RouteTrialSpec, TrialCandidate,
+    TrialEligibility, TrialGuardrails, TrialRootEligibility,
+};
+
+pub const RANK: u32 = 2000;
+pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
+    name: "route_trial_example",
+    description: "What this trial sends to the candidate, and that it ships off.",
+    category: EXPERIMENT_FLAG_CATEGORY,
+    default_enabled: false,
+    capability_id: None,
+};
+pub const TRIAL_PRIORITY: u32 = 10; // lower wins the Routing lane first
+pub const TRIAL: RouteTrialSpec = RouteTrialSpec {
+    key: "route_trial_example",
+    candidate: TrialCandidate::Driver("agy-3p"),
+    eligibility: TrialEligibility {
+        classes: &["implementation"],
+        roles: &[],
+        root: TrialRootEligibility {
+            effort_levels: &["trivial", "small", "medium"],
+            reasoning: &["standard"],
+            products: Products::All,
+            repos: Repos::All,
+        },
+    },
+    treatment_buckets: 10, // of 100
+    guardrails: TrialGuardrails::DEFAULT,
+};
+```
+
+The file name must equal the trial's key (`src/flags/<key>.rs`); the build
+fails otherwise. Candidate, eligibility, share and guardrails are named by
+string, so this crate has no engine dependency. An engine test fails if a
+trial names an unknown class or driver.
+
+**The share is part of the key.** Flags are booleans, and a changeable share
+would change who is enrolled, which is a new population. The owner's control
+is on or off. Changing `treatment_buckets` (or eligibility) requires a new
+key, typically a version suffix. There is no `<key>_ab_split` companion: a
+running trial always splits at its compiled-in share. Families whose bucket
+is below that share are treatment; the rest are control.
+
+**Lane.** Trials occupy `ExperimentLane::Routing`. One trial splits in that
+lane at a time, by the same first-registered-wins rule as experiments. A
+held trial records nothing. Trials are not gated by `token_experiments`;
+the trial's own flag is the switch.
+
+This crate currently declares no production trial. A `*_fixture.rs` file is
+collected into unit tests only, so both the Bazel genrule and the Cargo
+fallback are covered without shipping a live candidate.
+
 ## File format and race semantics
 
 The store writes its state to

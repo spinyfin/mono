@@ -37,11 +37,19 @@ files=$$(for f in $(SRCS); do if [[ "$$f" == */flags/* ]]; then echo "$$f"; fi; 
       echo "}"
       echo "const _: crate::ExperimentKey = crate::ExperimentKey::$$u;"
     fi
+    if grep -q '^pub const TRIAL:' "$$f"; then
+      m=$$(basename "$$f" .rs)
+      if [[ "$$m" == *_fixture ]]; then echo "#[cfg(test)]"; fi
+      echo "const _: crate::RouteTrialSpec = crate::RouteTrialSpec::collected($$m::TRIAL, \\"$$m\\");"
+    fi
   done
   echo 'pub(crate) const GENERATED: &[(u32, crate::FeatureFlagSpec)] = &['
   for f in $$files; do
     m=$$(basename "$$f" .rs)
-    if grep -q '^pub const SPEC:' "$$f"; then echo "    ($$m::RANK, $$m::SPEC),"; fi
+    if grep -q '^pub const SPEC:' "$$f"; then
+      if [[ "$$m" == *_fixture ]]; then echo "    #[cfg(test)]"; fi
+      echo "    ($$m::RANK, $$m::SPEC),";
+    fi
   done
   echo '];'
   echo 'pub(crate) const GENERATED_COMPANIONS: &[&[(u32, crate::FeatureFlagSpec)]] = &['
@@ -54,6 +62,15 @@ files=$$(for f in $(SRCS); do if [[ "$$f" == */flags/* ]]; then echo "$$f"; fi; 
   for f in $$files; do
     m=$$(basename "$$f" .rs)
     if grep -q '^pub const EXPERIMENT:' "$$f"; then echo "    ($$m::EXPERIMENT_PRIORITY, $$m::EXPERIMENT),"; fi
+  done
+  echo '];'
+  echo 'pub(crate) const GENERATED_TRIALS: &[(u32, crate::RouteTrialSpec)] = &['
+  for f in $$files; do
+    m=$$(basename "$$f" .rs)
+    if grep -q '^pub const TRIAL:' "$$f"; then
+      if [[ "$$m" == *_fixture ]]; then echo "    #[cfg(test)]"; fi
+      echo "    ($$m::TRIAL_PRIORITY, $$m::TRIAL),";
+    fi
   done
   echo '];'
   echo 'pub(crate) mod retired {'

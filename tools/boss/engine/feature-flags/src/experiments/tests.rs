@@ -1,7 +1,10 @@
 use super::*;
 use crate::REGISTRY;
-use crate::test_support::experiment;
+use crate::ROUTE_TRIAL_REGISTRY;
+use crate::assign_trial_arm;
+use crate::test_support::{experiment, trial};
 use crate::tests::store;
+use crate::trial_state;
 
 const ALPHA: ExperimentSpec = ExperimentSpec {
     key: "alpha",
@@ -537,6 +540,12 @@ fn registry_experiments_have_their_flags_registered_with_the_documented_defaults
             flag(required);
         }
     }
+    for spec in ROUTE_TRIAL_REGISTRY.iter() {
+        let own = flag(spec.key);
+        assert!(!own.default_enabled, "{} ships inert", spec.key);
+        assert_eq!(own.category, EXPERIMENT_FLAG_CATEGORY, "{}", spec.key);
+        expected.push(spec.key.to_owned());
+    }
     let mut registered: Vec<String> = REGISTRY
         .iter()
         .filter(|spec| spec.category == EXPERIMENT_FLAG_CATEGORY)
@@ -546,7 +555,7 @@ fn registry_experiments_have_their_flags_registered_with_the_documented_defaults
     expected.sort();
     assert_eq!(
         registered, expected,
-        "every flag in the experiments category belongs to a registered experiment, and the reverse"
+        "every flag in the experiments category belongs to a registered experiment or trial, and the reverse"
     );
 }
 
@@ -569,6 +578,143 @@ fn registry_experiment_keys_are_unique() {
             retired.key
         );
     }
+}
+
+#[test]
+fn trial_keys_are_unique_against_experiments_and_retired_keys() {
+    let mut trial_keys: Vec<_> = ROUTE_TRIAL_REGISTRY.iter().map(|spec| spec.key).collect();
+    trial_keys.sort();
+    let before = trial_keys.len();
+    trial_keys.dedup();
+    assert_eq!(trial_keys.len(), before);
+    for spec in ROUTE_TRIAL_REGISTRY.iter() {
+        assert!(is_valid_key(spec.key), "{}", spec.key);
+        assert!(
+            (1..100).contains(&spec.treatment_buckets),
+            "{} share must be in 1..=99 so changing it is a new key, not off or all",
+            spec.key
+        );
+        assert!(
+            !spec.eligibility.classes.is_empty(),
+            "{} must name at least one class",
+            spec.key
+        );
+        assert!(
+            EXPERIMENT_REGISTRY.iter().all(|experiment| experiment.key != spec.key),
+            "trial key {} must not collide with a registered experiment",
+            spec.key
+        );
+        assert!(
+            RETIRED_EXPERIMENTS.iter().all(|retired| retired.key != spec.key),
+            "trial key {} must not collide with a retired experiment",
+            spec.key
+        );
+        let flag = REGISTRY
+            .iter()
+            .find(|flag| flag.name == spec.key)
+            .unwrap_or_else(|| panic!("trial {} must have a flag", spec.key));
+        assert!(!flag.default_enabled, "{} ships inert", spec.key);
+        assert_eq!(flag.category, EXPERIMENT_FLAG_CATEGORY, "{}", spec.key);
+        assert!(
+            REGISTRY.iter().all(|flag| flag.name != ab_split_flag_name(spec.key)),
+            "trial {} must not have an _ab_split companion; the share is compiled into the key",
+            spec.key
+        );
+    }
+}
+
+#[test]
+fn two_trials_in_the_routing_lane_hold_the_later() {
+    let first = trial("route_first");
+    let second = trial("route_second");
+    let specs = [first, second];
+    let on = |name: &str| name == "route_first" || name == "route_second";
+    assert_eq!(trial_state(&specs, "route_first", &on), ExperimentState::Split);
+    assert_eq!(
+        trial_state(&specs, "route_second", &on),
+        ExperimentState::Held { holder: "route_first" }
+    );
+    assert!(!trial_state(&specs, "route_second", &on).is_running());
+    assert_eq!(
+        assign_trial_arm(trial_state(&specs, "route_first", &on), 9, first.treatment_buckets),
+        Some(ExperimentArm::Treatment)
+    );
+    assert_eq!(
+        assign_trial_arm(trial_state(&specs, "route_second", &on), 0, second.treatment_buckets),
+        None,
+        "a held trial records nothing"
+    );
+}
+
+#[test]
+fn a_routing_lane_frees_when_its_holder_is_switched_off() {
+    let first = trial("route_first");
+    let second = trial("route_second");
+    let specs = [first, second];
+    let only_second = |name: &str| name == "route_second";
+    assert_eq!(trial_state(&specs, "route_first", &only_second), ExperimentState::Off);
+    assert_eq!(
+        trial_state(&specs, "route_second", &only_second),
+        ExperimentState::Split
+    );
+}
+
+#[test]
+fn two_splitting_experiments_in_the_routing_lane_hold_the_later() {
+    const FIRST: ExperimentSpec = ExperimentSpec {
+        key: "route_first",
+        lane: Some(ExperimentLane::Routing),
+        requires: &[],
+        splits: true,
+        focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
+            primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
+        },
+    };
+    const SECOND: ExperimentSpec = ExperimentSpec {
+        key: "route_second",
+        lane: Some(ExperimentLane::Routing),
+        requires: &[],
+        splits: true,
+        focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
+            primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
+        },
+    };
+    let specs = [FIRST, SECOND];
+    let on = [
+        TOKEN_EXPERIMENTS_FLAG,
+        "route_first",
+        "route_first_ab_split",
+        "route_second",
+        "route_second_ab_split",
+    ];
+    let flag = |name: &str| on.contains(&name);
+    assert_eq!(experiment_state(&specs, "route_first", &flag), ExperimentState::Split);
+    assert_eq!(
+        experiment_state(&specs, "route_second", &flag),
+        ExperimentState::Held { holder: "route_first" }
+    );
+    assert_eq!(ExperimentLane::Routing.as_str(), "routing");
+}
+
+#[test]
+fn trial_assignment_uses_the_compiled_in_share_not_half() {
+    let spec = trial("route_share");
+    assert_eq!(spec.treatment_buckets, 10);
+    let treated = (0..100u8)
+        .filter(|bucket| {
+            assign_trial_arm(ExperimentState::Split, *bucket, spec.treatment_buckets) == Some(ExperimentArm::Treatment)
+        })
+        .count();
+    assert_eq!(treated, 10);
+    assert_eq!(assign_trial_arm(ExperimentState::Off, 0, spec.treatment_buckets), None);
 }
 
 #[test]

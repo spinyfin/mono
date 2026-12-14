@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::trial;
 use tempfile::TempDir;
 
 #[test]
@@ -67,4 +68,24 @@ fn newly_registered_flag_is_inserted_case_insensitively_in_its_section() {
         names(&registry),
         ["zulu", "Alpha", "beta", "beta_ab_split", "Charlie", "Zulu"]
     );
+}
+
+#[test]
+fn trial_priority_decides_routing_lane_precedence() {
+    let entries = [
+        (15, trial("between")),
+        (1, trial("ahead")),
+        (1000, trial("behind")),
+        (10, trial("first")),
+        (20, trial("second")),
+    ];
+    let keys: Vec<&str> = rank_trials(&entries).iter().map(|spec| spec.key).collect();
+    assert_eq!(keys, ["ahead", "first", "between", "second", "behind"]);
+}
+
+#[test]
+fn trial_priority_ties_break_by_key() {
+    let generated = [(7, trial("zeta")), (7, trial("alpha"))];
+    let keys: Vec<&str> = rank_trials(&generated).iter().map(|spec| spec.key).collect();
+    assert_eq!(keys, ["alpha", "zeta"]);
 }

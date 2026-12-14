@@ -25,6 +25,8 @@
 //! the default's source from callers — they get a `bool` either way.
 //! Experiment flags (category `experiments`) are the deliberate exception:
 //! they ship off and are registered in their own entry files — see the README.
+//! Route trials use the same category and also ship off; they occupy the
+//! `Routing` lane and compile their share into the key.
 //!
 //! ## File format and race semantics
 //!
@@ -67,7 +69,12 @@ pub use experiments::{
     is_valid_key, list_experiments, primary_metric_for_stage, resolve_arms, resolve_arms_for_driver,
     resolve_coordinator_arms, retired_experiment,
 };
+mod route_trials;
 pub use flags::*;
+pub use route_trials::{
+    Products, ROUTE_TRIALS, Repos, RouteTrialSpec, TrialCandidate, TrialEligibility, TrialGuardrails,
+    TrialRootEligibility, assign_trial_arm, route_trial_spec, trial_state,
+};
 
 /// Local registries for tests that must not borrow production flag or
 /// experiment entries as fixtures. Always compiled so dependent crates can
@@ -103,8 +110,8 @@ pub struct FeatureFlagSpec {
 }
 
 /// Per-file flags: one module per `src/flags/<name>.rs`, collected into
-/// `GENERATED` (and `GENERATED_COMPANIONS` / `GENERATED_EXPERIMENTS`) by the
-/// build (Bazel genrule, or `build.rs` under Cargo).
+/// `GENERATED` (and `GENERATED_COMPANIONS` / `GENERATED_EXPERIMENTS` /
+/// `GENERATED_TRIALS`) by the build (Bazel genrule, or `build.rs` under Cargo).
 pub mod flags {
     include!(env!("BOSS_FEATURE_FLAGS_GENERATED_RS"));
 }
@@ -136,6 +143,20 @@ pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> =
 
 /// Orders experiments by explicit priority, ties by key.
 fn rank_experiments(entries: &[(u32, ExperimentSpec)]) -> Vec<ExperimentSpec> {
+    let mut ranked = entries.to_vec();
+    ranked.sort_by(|(a, spec_a), (b, spec_b)| a.cmp(b).then_with(|| spec_a.key.cmp(spec_b.key)));
+    ranked.into_iter().map(|(_, spec)| spec).collect()
+}
+
+/// Every declared trial, ordered by lane priority: when two trials are both
+/// on, the one with the lower priority splits in [`ExperimentLane::Routing`]
+/// and the other is held. Collects per-file trials (`pub const TRIAL` and
+/// `TRIAL_PRIORITY` in a `src/flags/` file); ties break by key.
+pub static ROUTE_TRIAL_REGISTRY: std::sync::LazyLock<Vec<RouteTrialSpec>> =
+    std::sync::LazyLock::new(|| rank_trials(flags::GENERATED_TRIALS));
+
+/// Orders trials by explicit priority, ties by key.
+fn rank_trials(entries: &[(u32, RouteTrialSpec)]) -> Vec<RouteTrialSpec> {
     let mut ranked = entries.to_vec();
     ranked.sort_by(|(a, spec_a), (b, spec_b)| a.cmp(b).then_with(|| spec_a.key.cmp(spec_b.key)));
     ranked.into_iter().map(|(_, spec)| spec).collect()
