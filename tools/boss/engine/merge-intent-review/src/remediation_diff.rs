@@ -378,7 +378,12 @@ pub fn extract_remediation_diff(comparison: &RangeDiff) -> RemediationDiff {
     for pair in pairs {
         match (pair.before.as_ref(), pair.after.as_ref()) {
             (Some(b), Some(a))
-                if rename::preserves_identity(b, a, &main_renames) && rename::same_contribution(b, a, same_base) =>
+                if rename::preserves_identity(b, a, &main_renames)
+                    && rename::same_contribution(b, a, same_base)
+                    && (b.identity.is_binary
+                        || a.identity.is_binary
+                        || !comparison.before.positioned_patches.contains_key(&b.path)
+                        || !comparison.after.positioned_patches.contains_key(&a.path)) =>
             {
                 continue;
             }
@@ -447,6 +452,39 @@ pub fn extract_remediation_diff(comparison: &RangeDiff) -> RemediationDiff {
     }
 }
 
+fn build_base_line_map(
+    comparison: &RangeDiff,
+    before_file: &AuthoredFile,
+    after_file: &AuthoredFile,
+) -> line_scope::BaseLineMap {
+    if comparison.before.merge_base == comparison.after.merge_base {
+        return line_scope::BaseLineMap::Identity;
+    }
+    let Some(main) = &comparison.current_main else {
+        return line_scope::BaseLineMap::Unavailable;
+    };
+    if main.merge_base != comparison.before.merge_base || main.head != comparison.after.merge_base {
+        return line_scope::BaseLineMap::Unavailable;
+    }
+    let Some(upstream_file) = main.files.iter().find(|f| {
+        f.path == after_file.path
+            || f.path == before_file.path
+            || f.previous_path.as_deref() == Some(before_file.path.as_str())
+    }) else {
+        return line_scope::BaseLineMap::Identity;
+    };
+    if upstream_file.evidence.blob_sha.is_some() {
+        return line_scope::BaseLineMap::Unavailable;
+    }
+    let Some(patch) = main.positioned_patches.get(&upstream_file.path) else {
+        return line_scope::BaseLineMap::Unavailable;
+    };
+    match parse_positioned_hunks(patch) {
+        Some(hunks) => line_scope::BaseLineMap::Hunks(hunks),
+        None => line_scope::BaseLineMap::Unavailable,
+    }
+}
+
 fn record_modified_pair(
     comparison: &RangeDiff,
     before_file: &AuthoredFile,
@@ -486,8 +524,17 @@ fn record_modified_pair(
             })
             .collect();
 
-        let changed_spans = line_scope::changed_spans(&before_hunks, &after_hunks, &unabsorbed_before);
-        if changed_spans.is_empty() && before_file.status == after_file.status {
+        let base_map = build_base_line_map(comparison, before_file, after_file);
+        let scope = line_scope::changed_spans(
+            &before_hunks,
+            &after_hunks,
+            &matched_before,
+            &matched_after,
+            &unabsorbed_before,
+            &base_map,
+        );
+        let status_changed = before_file.status != after_file.status;
+        if scope.changed_spans.is_empty() && !scope.whole_file && !status_changed {
             return;
         }
 
@@ -508,13 +555,12 @@ fn record_modified_pair(
             );
         }
 
-        let status_changed = before_file.status != after_file.status;
-        let whole_file = status_changed || after_file.status == "removed";
+        let whole_file = scope.whole_file || status_changed || after_file.status == "removed";
         file_scopes.push(RemediationFileScope {
             path: after_file.path.clone(),
             previous_path,
             whole_file,
-            changed_spans,
+            changed_spans: scope.changed_spans,
         });
         return;
     }
@@ -891,6 +937,110 @@ mod tests {
         assert!(diff.contains_finding("src/lib.rs", Some("L11")));
         assert!(diff.contains_finding("src/lib.rs", Some("L101")));
         assert!(!diff.contains_finding("src/lib.rs", Some("L60")));
+    }
+
+    #[test]
+    fn dropped_guard_across_shifted_merge_bases_maps_through_main_or_fails_closed() {
+        let main_patch = format!(
+            "@@ -10,2 +10,42 @@\n top\n{}\n bottom",
+            (1..=40)
+                .map(|i| format!("+main_line_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let before_patch =
+            "@@ -100,2 +100,3 @@\n fn check() {\n+guard();\n }\n@@ -200,2 +201,3 @@\n fn other() {\n+old();\n }";
+        let after_patch = "@@ -240,2 +240,3 @@\n fn other() {\n+new();\n }";
+
+        let before = pr_diff(
+            "base_old",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after = pr_diff(
+            "base_new",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_patch)],
+        );
+        let main = pr_diff(
+            "base_old",
+            "base_new",
+            vec![file_patch("src/lib.rs", "modified", &main_patch)],
+        );
+        let mut with_main = RangeDiff::new(before, after);
+        with_main.current_main = Some(main);
+        let diff = extract_remediation_diff(&with_main);
+        assert!(
+            diff.contains_finding("src/lib.rs", Some("L140")),
+            "finding at shifted deletion point L140 must be in-diff: {diff:?}"
+        );
+        assert!(
+            !diff.contains_finding("src/lib.rs", Some("L100")),
+            "old unshifted base line L100 should not be recorded as the deletion point: {diff:?}"
+        );
+        assert!(diff.contains_finding("src/lib.rs", Some("L241")));
+        assert!(!diff.contains_finding("src/lib.rs", Some("L180")));
+
+        // Without current_main evidence, an unlocated dropped hunk across different merge bases fails closed.
+        let before_no_main = pr_diff(
+            "base_old",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after_no_main = pr_diff(
+            "base_new",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_patch)],
+        );
+        let fallback_diff = extract_remediation_diff(&RangeDiff::new(before_no_main, after_no_main));
+        assert!(
+            fallback_diff
+                .files
+                .iter()
+                .any(|f| f.path == "src/lib.rs" && f.whole_file)
+        );
+        assert!(fallback_diff.contains_finding("src/lib.rs", Some("L140")));
+    }
+
+    #[test]
+    fn moving_added_line_between_hunks_is_recorded_in_remediation_scope() {
+        let before_patch = "\
+@@ -10,2 +10,3 @@
+ fn foo() {
++    guard();
+ }
+@@ -50,2 +51,3 @@
+ fn bar() {
++    other();
+ }";
+        // Conflict resolution moves `guard();` from `fn foo()` into `fn bar()` with identical text.
+        let after_patch = "\
+@@ -50,2 +50,4 @@
+ fn bar() {
++    guard();
++    other();
+ }";
+        let before = pr_diff(
+            "base",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after = pr_diff(
+            "base",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_patch)],
+        );
+        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        assert_eq!(diff.changed_files, vec!["src/lib.rs".to_owned()]);
+        assert!(
+            diff.contains_finding("src/lib.rs", Some("L51")),
+            "misplaced added line in fn bar() must be inside remediation scope: {diff:?}"
+        );
+        assert!(
+            diff.contains_finding("src/lib.rs", Some("L11")),
+            "dropped location in fn foo() must be inside remediation scope: {diff:?}"
+        );
+        assert!(!diff.contains_finding("src/lib.rs", Some("L30")));
     }
 
     #[test]

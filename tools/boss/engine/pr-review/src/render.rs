@@ -275,17 +275,44 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
             title = f.title,
             file = f.file,
             category = category,
-            confidence = match f.confidence {
-                ReviewFindingConfidence::High => "high",
-                ReviewFindingConfidence::Medium => "medium",
-                ReviewFindingConfidence::Low => "low",
-            },
+            confidence = f.confidence.as_str(),
             detail = f.detail,
         ));
     }
 
     out.push_str(&format!("**Review summary:** {}\n", result.summary));
     out
+}
+
+pub(crate) fn format_reviewed_sha_suffix(head_sha: &str) -> String {
+    if head_sha.is_empty() {
+        String::new()
+    } else {
+        format!(" of `{head_sha}`")
+    }
+}
+
+pub(crate) fn format_comment_finding_bullet(f: &ReviewFinding, include_confidence: bool) -> String {
+    let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
+    let confidence = if include_confidence {
+        format!(" ({} confidence)", f.confidence.as_str())
+    } else {
+        String::new()
+    };
+    let detail = f
+        .detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "- **[{severity}] {title}** — `{file}`{loc}, {category}{confidence}: {detail}\n",
+        severity = f.severity.as_str(),
+        title = f.title,
+        file = f.file,
+        category = f.category.as_str(),
+    )
 }
 
 /// The one PR comment that carries the findings a raised revision bar
@@ -295,11 +322,7 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
 ///
 /// `head_sha` is the reviewed commit; an empty one is left out.
 pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str) -> String {
-    let reviewed = if head_sha.is_empty() {
-        String::new()
-    } else {
-        format!(" of `{head_sha}`")
-    };
+    let reviewed = format_reviewed_sha_suffix(head_sha);
     let mut out = format!(
         "Automated review{reviewed} found {} low-severity finding(s) in categories that normally \
          start a revision. They are below the revision bar for this PR, so no revision was started. \
@@ -307,15 +330,7 @@ pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str) -> 
         findings.len()
     );
     for f in findings {
-        let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
-        out.push_str(&format!(
-            "- **[{severity}] {title}** — `{file}`{loc}, {category}: {detail}\n",
-            severity = f.severity.as_str(),
-            title = f.title,
-            file = f.file,
-            category = f.category.as_str(),
-            detail = f.detail.trim().replace('\n', " "),
-        ));
+        out.push_str(&format_comment_finding_bullet(f, false));
     }
     out
 }
