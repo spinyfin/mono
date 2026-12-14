@@ -588,6 +588,8 @@ remaining_requests! {
     /// transcript file is absent or the execution never recorded one.
     ExecutionTranscript {
         execution_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
     },
 
     /// Preview a flag cleanup, or file it with an explicit permanent value.

@@ -96,13 +96,14 @@ private struct WorkHistoryEventRow: View {
                     Spacer(minLength: 0)
                     Text(WorkItemHistoryPresentation.time(event))
                         .font(.callout).foregroundStyle(.secondary).fixedSize()
+                        .help(WorkItemHistoryPresentation.timeTooltip(event) ?? "")
                 }
                 if event.timestampIsLowerBound {
                     Text("Exact time was not recorded.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let detail = event.detail, !detail.isEmpty,
                    ["merge_requested", "merge_deferred", "merge_ended", "pr_merged"].contains(event.kind) {
-                    Text(WorkItemHistoryPresentation.readable(detail))
+                    Text(detail)
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if !event.links.isEmpty {
@@ -138,7 +139,7 @@ private struct WorkHistoryEventRow: View {
 
     private var links: some View {
         ForEach(event.links, id: \.self) { link in
-            Button(WorkItemHistoryPresentation.readable(link.label)) { openLink(link, event) }
+            Button(link.label) { openLink(link, event) }
                 .buttonStyle(.link)
                 .font(.callout)
         }

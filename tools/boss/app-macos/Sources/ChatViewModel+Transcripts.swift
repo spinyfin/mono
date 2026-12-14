@@ -25,15 +25,31 @@ extension ChatViewModel {
         engine.sendListAttachmentsForWorkItem(taskId: taskId)
     }
 
-    /// Fetch the rendered transcript for `executionId` the first time it is
-    /// requested. Selecting an execution in the viewer calls this; an
-    /// already-loaded, in-flight, or unavailable transcript is left
-    /// untouched so re-selecting a row doesn't re-hit the engine. Use
-    /// [[refreshTranscript(executionId:)]] to force a re-fetch.
-    func loadTranscript(executionId: String) {
-        if transcriptsByExecutionID[executionId] != nil { return }
-        transcriptsByExecutionID[executionId] = .loading
-        engine.sendExecutionTranscript(executionId: executionId)
+    /// Cache key for `transcriptsByExecutionID`. Execution-level requests use
+    /// `executionId` verbatim; per-run requests scope by `runId` so multiple
+    /// runs of one requeued execution never overwrite each other.
+    static func transcriptCacheKey(executionId: String, runId: String? = nil) -> String {
+        if let runId, !runId.isEmpty {
+            return "\(executionId)#\(runId)"
+        }
+        return executionId
+    }
+
+    func transcriptState(executionId: String, runId: String? = nil) -> TranscriptLoadState? {
+        transcriptsByExecutionID[Self.transcriptCacheKey(executionId: executionId, runId: runId)]
+    }
+
+    /// Fetch the rendered transcript for `executionId` (or a specific `runId`
+    /// within it) the first time it is requested. Selecting an execution in
+    /// the viewer calls this; an already-loaded, in-flight, or unavailable
+    /// transcript is left untouched so re-selecting a row doesn't re-hit the
+    /// engine. Use [[refreshTranscript(executionId:runId:)]] to force a
+    /// re-fetch.
+    func loadTranscript(executionId: String, runId: String? = nil) {
+        let key = Self.transcriptCacheKey(executionId: executionId, runId: runId)
+        if transcriptsByExecutionID[key] != nil { return }
+        transcriptsByExecutionID[key] = .loading
+        engine.sendExecutionTranscript(executionId: executionId, runId: runId)
     }
 
     /// Force a re-fetch of `executionId`'s transcript — the "Refresh"
@@ -43,12 +59,13 @@ extension ChatViewModel {
     /// of flipping to `.loading`: swapping to the loading placeholder and
     /// back tears down and remounts `TranscriptView`, which resets its
     /// scroll position and per-segment expansion state on every refresh.
-    /// Only [[loadTranscript(executionId:)]]'s first fetch (nothing loaded
-    /// yet) needs the loading placeholder.
-    func refreshTranscript(executionId: String) {
-        if transcriptsByExecutionID[executionId] == nil {
-            transcriptsByExecutionID[executionId] = .loading
+    /// Only [[loadTranscript(executionId:runId:)]]'s first fetch (nothing
+    /// loaded yet) needs the loading placeholder.
+    func refreshTranscript(executionId: String, runId: String? = nil) {
+        let key = Self.transcriptCacheKey(executionId: executionId, runId: runId)
+        if transcriptsByExecutionID[key] == nil {
+            transcriptsByExecutionID[key] = .loading
         }
-        engine.sendExecutionTranscript(executionId: executionId)
+        engine.sendExecutionTranscript(executionId: executionId, runId: runId)
     }
 }

@@ -171,7 +171,7 @@ final class NavigatorLifecycleTests: XCTestCase {
         XCTAssertFalse(model.hasOpenExecutionsConsumer(taskID: "root"))
     }
 
-    func testBriefDoesNotPrefetchExecutionsOrHistory() {
+    func testBriefPrefetchesExecutionsWithoutPrefetchingHistory() {
         let model = NavigatorTestFixture.model([root()])
         model.selectWorkCard("root")
         model.setWorkViewMode(.navigator)
@@ -188,8 +188,44 @@ final class NavigatorLifecycleTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         host.layoutSubtreeIfNeeded()
-        XCTAssertTrue(requests.isEmpty)
-        XCTAssertFalse(model.hasOpenExecutionsConsumer(taskID: "root"))
+        XCTAssertEqual(requests, ["list_executions"])
+        XCTAssertTrue(model.hasOpenExecutionsConsumer(taskID: "root"))
+        XCTAssertFalse(model.hasLiveExecutionsConsumer(taskID: "root"))
+        withExtendedLifetime(host) {}
+    }
+
+    func testAgentTabLoadsLastRunWithoutPreseedingExecutionsCache() {
+        let model = NavigatorTestFixture.model([root()])
+        model.selectWorkCard("root")
+        model.setWorkViewMode(.navigator)
+        model.navigator.tab = .agent
+        var requests: [String] = []
+        model.engine.outboundRecorder = { payload in
+            if let type = payload["type"] as? String,
+               ["list_executions", "get_work_item_history"].contains(type) { requests.append(type) }
+        }
+        let workspace = WorkersWorkspaceModel()
+        let host = NSHostingView(rootView: WorkNavigatorDetail(
+            model: model, registry: .navigator(workspace: workspace)
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(requests, ["list_executions"])
+        XCTAssertTrue(model.hasOpenExecutionsConsumer(taskID: "root"))
+        let finished = ExecutionVM(
+            id: "exec_last", workItemId: "root", kind: "task_implementation", status: "succeeded",
+            driver: "claude", model: "claude-opus-4-6", effortLevel: nil, runId: "run_last",
+            startedAt: "1790000100", endedAt: "1790000400",
+            startedDate: Date(timeIntervalSince1970: 1_790_000_100),
+            endedDate: Date(timeIntervalSince1970: 1_790_000_400)
+        )
+        model.applyEventForTest(.executionsList(taskId: "root", executions: [finished]))
+        XCTAssertEqual(
+            view(model, workspace: workspace).state,
+            .ended(transcript: TranscriptViewerRef(taskId: "root", preselectExecutionId: "exec_last"))
+        )
         withExtendedLifetime(host) {}
     }
 

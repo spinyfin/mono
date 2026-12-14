@@ -1464,7 +1464,7 @@ pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ExecutionTranscript { execution_id } = req else {
+    let FrontendRequest::ExecutionTranscript { execution_id, run_id } = req else {
         unreachable!()
     };
     {
@@ -1485,29 +1485,61 @@ pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequ
                 return;
             }
         };
-        let is_live = execution.finished_at.is_none() && execution.status.is_live();
-        let transcript_path = match work_db.transcript_path_for_execution(&execution_id) {
-            Ok(Some(path)) => path,
-            Ok(None) => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::ExecutionTranscriptUnavailable {
-                        execution_id,
-                        reason: "no transcript path recorded for this execution".to_owned(),
-                    },
-                );
-                return;
+        let (transcript_path, is_live) = if let Some(ref rid) = run_id {
+            match work_db.run_transcript_info(&execution_id, rid) {
+                Ok(Some((Some(path), finished_at))) => {
+                    let live = finished_at.is_none() && execution.finished_at.is_none() && execution.status.is_live();
+                    (path, live)
+                }
+                Ok(_) => {
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::ExecutionTranscriptUnavailable {
+                            execution_id,
+                            run_id,
+                            reason: "no transcript path recorded for this run".to_owned(),
+                        },
+                    );
+                    return;
+                }
+                Err(err) => {
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::WorkError {
+                            message: format!("transcript lookup failed for {execution_id}/{rid}: {err}"),
+                        },
+                    );
+                    return;
+                }
             }
-            Err(err) => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::WorkError {
-                        message: format!("transcript lookup failed for {execution_id}: {err}"),
-                    },
-                );
-                return;
+        } else {
+            let live = execution.finished_at.is_none() && execution.status.is_live();
+            match work_db.transcript_path_for_execution(&execution_id) {
+                Ok(Some(path)) => (path, live),
+                Ok(None) => {
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::ExecutionTranscriptUnavailable {
+                            execution_id,
+                            run_id,
+                            reason: "no transcript path recorded for this execution".to_owned(),
+                        },
+                    );
+                    return;
+                }
+                Err(err) => {
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::WorkError {
+                            message: format!("transcript lookup failed for {execution_id}: {err}"),
+                        },
+                    );
+                    return;
+                }
             }
         };
         let content = read_transcript_content(&work_db, &transcript_path).await;
@@ -1530,6 +1562,7 @@ pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequ
                     &request_id,
                     FrontendEvent::ExecutionTranscriptResult {
                         execution_id,
+                        run_id,
                         segments: wire_segments,
                         is_live,
                         complete: !is_live,
@@ -1542,6 +1575,7 @@ pub(super) async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequ
                     &request_id,
                     FrontendEvent::ExecutionTranscriptUnavailable {
                         execution_id,
+                        run_id,
                         reason: format!("transcript file not found: {transcript_path}"),
                     },
                 );

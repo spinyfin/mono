@@ -164,6 +164,7 @@ struct TranscriptViewerView: View {
 
     @EnvironmentObject private var chatModel: ChatViewModel
     @State private var selectedExecutionId: String?
+    @State private var selectedRunId: String?
     /// Identifies this window to `ChatViewModel` as a consumer of the task's
     /// execution history; see `WorkCardPopoverView.executionsConsumerToken`.
     @State private var executionsConsumerToken = UUID()
@@ -201,20 +202,29 @@ struct TranscriptViewerView: View {
         }
         .onAppear {
             chatModel.beginExecutionsConsumer(taskID: ref.taskId, token: executionsConsumerToken)
-            if let preselect = ref.preselectExecutionId {
-                selectedExecutionId = preselect
-                chatModel.loadTranscript(executionId: preselect)
-            }
+            applyPreselection()
         }
         .onDisappear {
             chatModel.endExecutionsConsumer(taskID: ref.taskId, token: executionsConsumerToken)
         }
+        .onChange(of: ref.preselectExecutionId) { _, _ in applyPreselection() }
+        .onChange(of: ref.preselectRunId) { _, _ in applyPreselection() }
         .onChange(of: selectedExecutionId) { _, newValue in
             if let execId = newValue {
-                chatModel.loadTranscript(executionId: execId)
+                if execId != ref.preselectExecutionId {
+                    selectedRunId = nil
+                }
+                chatModel.loadTranscript(executionId: execId, runId: selectedRunId)
             }
         }
         .navigationTitle("Transcripts")
+    }
+
+    private func applyPreselection() {
+        guard let preselect = ref.preselectExecutionId else { return }
+        selectedExecutionId = preselect
+        selectedRunId = ref.preselectRunId
+        chatModel.loadTranscript(executionId: preselect, runId: ref.preselectRunId)
     }
 
     // MARK: Left pane — execution list
@@ -269,11 +279,11 @@ struct TranscriptViewerView: View {
     @ViewBuilder
     private var transcriptDetail: some View {
         if let execId = selectedExecutionId {
-            switch chatModel.transcriptsByExecutionID[execId] {
+            switch chatModel.transcriptState(executionId: execId, runId: selectedRunId) {
             case .loaded(let doc):
                 TranscriptView(
                     doc: doc,
-                    onRefresh: { chatModel.refreshTranscript(executionId: execId) }
+                    onRefresh: { chatModel.refreshTranscript(executionId: execId, runId: selectedRunId) }
                 )
                 .navigationTitle(transcriptTitle(for: execId))
                 .task(id: doc.isLive) {
@@ -281,7 +291,7 @@ struct TranscriptViewerView: View {
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(5))
                         guard !Task.isCancelled else { return }
-                        chatModel.refreshTranscript(executionId: execId)
+                        chatModel.refreshTranscript(executionId: execId, runId: selectedRunId)
                     }
                 }
             case .unavailable(let reason):

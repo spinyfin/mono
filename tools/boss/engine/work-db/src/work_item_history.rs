@@ -568,8 +568,12 @@ impl WorkDb {
 
         let origin = match root.origin_task_short_id {
             Some(short_id) => {
-                let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE short_id = ?1");
-                conn.query_row(&sql, [short_id], map_history_task).optional()?
+                let sql = format!(
+                    "SELECT {TASK_SELECT_COLS} FROM tasks \
+                     WHERE short_id = ?1 AND product_id = (SELECT product_id FROM tasks WHERE id = ?2)"
+                );
+                conn.query_row(&sql, rusqlite::params![short_id, &root.id], map_history_task)
+                    .optional()?
             }
             None => None,
         };
@@ -619,5 +623,60 @@ impl WorkDb {
             cost_records,
             cost_revisions_included,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use boss_protocol::CreateChoreInput;
+
+    use crate::test_support::{create_test_product_named, open_db};
+
+    #[test]
+    fn origin_lookup_scopes_short_id_to_root_product() {
+        let (_dir, db) = open_db();
+        let product_a = create_test_product_named(&db, "Product A");
+        let product_b = create_test_product_named(&db, "Product B");
+
+        let origin_a = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_a.id.clone())
+                    .name("Origin in A")
+                    .build(),
+            )
+            .unwrap();
+        let origin_b = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_b.id.clone())
+                    .name("Origin in B")
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(origin_a.short_id, origin_b.short_id);
+        let shared_short_id = origin_b.short_id.expect("short_id assigned");
+
+        let followup_b = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_b.id.clone())
+                    .name("Follow-up in B")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET origin_task_short_id = ?1 WHERE id = ?2",
+                rusqlite::params![shared_short_id, &followup_b.id],
+            )
+            .unwrap();
+        }
+
+        let snapshot = db.work_item_history_snapshot(&followup_b.id).unwrap();
+        let origin = snapshot.origin.expect("origin resolved in same product");
+        assert_eq!(origin.id, origin_b.id);
+        assert_eq!(origin.name, "Origin in B");
     }
 }

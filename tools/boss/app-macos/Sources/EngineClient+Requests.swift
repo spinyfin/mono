@@ -1084,11 +1084,15 @@ extension EngineClient {
     /// finished/historical runs), reads the JSONL, and replies with
     /// `execution_transcript_result` (segments + live/complete flags) or
     /// `execution_transcript_unavailable` when the file is gone.
-    func sendExecutionTranscript(executionId: String) {
-        sendLine([
+    func sendExecutionTranscript(executionId: String, runId: String? = nil) {
+        var payload: [String: Any] = [
             "type": "execution_transcript",
             "execution_id": executionId,
-        ], queueIfDisconnected: true)
+        ]
+        if let runId, !runId.isEmpty {
+            payload["run_id"] = runId
+        }
+        sendLine(payload, queueIfDisconnected: true)
     }
 
     // MARK: - Automation RPCs (designs/maintenance-tasks.md, Engine ownership)

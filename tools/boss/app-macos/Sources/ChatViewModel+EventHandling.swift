@@ -972,8 +972,9 @@ extension ChatViewModel {
             attachmentsByTaskID[taskId] = attachments
             attachmentsInFlightTaskIDs.remove(taskId)
             attachmentsLoadFailureByTaskID.removeValue(forKey: taskId)
-        case .executionTranscriptResult(let executionId, let segments, let isLive, let complete):
-            transcriptsByExecutionID[executionId] = .loaded(
+        case .executionTranscriptResult(let executionId, let runId, let segments, let isLive, let complete):
+            let key = Self.transcriptCacheKey(executionId: executionId, runId: runId)
+            transcriptsByExecutionID[key] = .loaded(
                 TranscriptDoc(
                     executionId: executionId,
                     segments: segments,
@@ -981,8 +982,9 @@ extension ChatViewModel {
                     complete: complete
                 )
             )
-        case .executionTranscriptUnavailable(let executionId, let reason):
-            transcriptsByExecutionID[executionId] = .unavailable(reason: reason)
+        case .executionTranscriptUnavailable(let executionId, let runId, let reason):
+            let key = Self.transcriptCacheKey(executionId: executionId, runId: runId)
+            transcriptsByExecutionID[key] = .unavailable(reason: reason)
         // MARK: Automation events
         case .automationsList(let productID, let automations, let openTaskCounts, let lastRuns):
             automationsByProductID[productID] = automations

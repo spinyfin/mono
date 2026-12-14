@@ -27,21 +27,19 @@ enum WorkItemHistoryPresentation {
 
     static func dayLabel(_ date: Date?, now: Date = Date(), calendar: Calendar = .current) -> String {
         guard let date else { return "Date unknown" }
-        if calendar.isDate(date, inSameDayAs: now) { return "Today" }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateStyle = .long
-        return formatter.string(from: date)
+        return FriendlyDate.dayHeader(date, now: now, calendar: calendar)
     }
 
-    static func time(_ event: WorkItemHistoryEvent) -> String {
-        guard let timestamp = event.occurredAtEpochS else { return "Time not recorded" }
-        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-        let time = date.formatted(date: .omitted, time: .shortened)
+    static func time(_ event: WorkItemHistoryEvent, calendar: Calendar = .current) -> String {
+        guard let date = event.occurredAtEpochS.flatMap(FriendlyDate.parse(epochSeconds:)) else {
+            return "Time not recorded"
+        }
+        let time = FriendlyDate.timeOnly(date, calendar: calendar)
         return event.timestampIsLowerBound ? "On or after \(time)" : time
+    }
+
+    static func timeTooltip(_ event: WorkItemHistoryEvent, calendar: Calendar = .current) -> String? {
+        FriendlyDate.absolute(epochSeconds: event.occurredAtEpochS, calendar: calendar)
     }
 
     static func duration(_ seconds: Int64?) -> String {
@@ -61,24 +59,14 @@ enum WorkItemHistoryPresentation {
         case "in_review": return "In review"
         case "done": return "Completed"
         case "blocked": return "Waiting"
-        default: return readable(summary.currentStatus).capitalized
+        default: return summary.currentStatus.replacingOccurrences(of: "_", with: " ").capitalized
         }
-    }
-
-    /// Older producers can embed storage codes in otherwise readable text.
-    /// Keep the original in disclosure details and omit opaque identifiers here.
-    static func readable(_ text: String) -> String {
-        text.replacingOccurrences(of: #"\b(?:exec|run|task|prgv|prgc|prgs|att|oq|auto)_[A-Za-z0-9_]+\b"#,
-                                  with: "record", options: .regularExpression)
-            .replacingOccurrences(of: #"\b[TP]\d{2,}\b"#, with: "work item", options: .regularExpression)
-            .replacingOccurrences(of: "_", with: " ")
     }
 
     static func sentence(_ event: WorkItemHistoryEvent) -> String {
         var text = event.title
         if ["run_started", "run_finished"].contains(event.kind), let actor = event.actor,
            text.hasPrefix(actor + " ") { text = String(text.dropFirst(actor.count + 1)) }
-        text = readable(text)
         if let first = text.first { text = first.uppercased() + text.dropFirst() }
         return text.hasSuffix(".") || text.hasSuffix("?") || text.hasSuffix("!") ? text : text + "."
     }

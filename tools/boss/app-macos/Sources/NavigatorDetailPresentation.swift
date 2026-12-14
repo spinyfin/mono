@@ -218,6 +218,7 @@ struct NavigatorDetailTabs: View {
     /// terminal are not rebuilt on every tab switch.
     @State private var retained: Set<NavigatorDetailSlot> = []
     private static let retainedSlots: [NavigatorDetailSlot] = [.activity, .agent]
+    @State private var executionsConsumer = WorkExecutionsConsumer()
     @State private var drafts = NavigatorDetailDrafts()
 
     var body: some View {
@@ -233,7 +234,12 @@ struct NavigatorDetailTabs: View {
         }
         .onAppear {
             if Self.retainedSlots.contains(tab) { retained.insert(tab) }
+            executionsConsumer.update(taskIDs: Set(familyIDs), model: model, live: false)
         }
+        .onChange(of: familyIDs) { _, ids in
+            executionsConsumer.update(taskIDs: Set(ids), model: model, live: false)
+        }
+        .onDisappear { executionsConsumer.update(taskIDs: [], model: model) }
         .onChange(of: tab) { _, next in if Self.retainedSlots.contains(next) { retained.insert(next) } }
     }
 

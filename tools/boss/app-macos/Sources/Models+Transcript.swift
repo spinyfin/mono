@@ -14,6 +14,7 @@ import Foundation
 struct TranscriptViewerRef: Codable, Hashable {
     var taskId: String
     var preselectExecutionId: String?
+    var preselectRunId: String?
 
     func hash(into hasher: inout Hasher) { hasher.combine(taskId) }
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.taskId == rhs.taskId }

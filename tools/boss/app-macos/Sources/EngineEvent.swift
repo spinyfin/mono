@@ -425,6 +425,7 @@ enum EngineEvent {
     /// transcript viewer's right pane (transcript-viewer.md task 4).
     case executionTranscriptResult(
         executionId: String,
+        runId: String? = nil,
         segments: [TranscriptSegmentVM],
         isLive: Bool,
         complete: Bool
@@ -432,7 +433,7 @@ enum EngineEvent {
     /// Reply to `execution_transcript` when the transcript file is absent
     /// (rotated, GC'd, or never recorded). `reason` is human-readable and
     /// surfaced as a "transcript unavailable" state, never an error.
-    case executionTranscriptUnavailable(executionId: String, reason: String)
+    case executionTranscriptUnavailable(executionId: String, runId: String? = nil, reason: String)
     // MARK: Automation events
     /// Response to `list_automations` — all automations for a product.
     /// `openTaskCounts` maps automation id → open-task count, batched inline.

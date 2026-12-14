@@ -1942,6 +1942,7 @@ final class EngineClient: @unchecked Sendable {
             }
         case "execution_transcript_result":
             let executionId = payload["execution_id"] as? String ?? ""
+            let runId = (payload["run_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let raw = payload["segments"] as? [[String: Any]] ?? []
             let segments = raw.compactMap(parseTranscriptSegment)
             let isLive = (payload["is_live"] as? NSNumber)?.boolValue ?? false
@@ -1949,6 +1950,7 @@ final class EngineClient: @unchecked Sendable {
             if !executionId.isEmpty {
                 emit(.executionTranscriptResult(
                     executionId: executionId,
+                    runId: runId,
                     segments: segments,
                     isLive: isLive,
                     complete: complete
@@ -1956,10 +1958,12 @@ final class EngineClient: @unchecked Sendable {
             }
         case "execution_transcript_unavailable":
             let executionId = payload["execution_id"] as? String ?? ""
+            let runId = (payload["run_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let reason = payload["reason"] as? String ?? "Transcript unavailable."
             if !executionId.isEmpty {
                 emit(.executionTranscriptUnavailable(
                     executionId: executionId,
+                    runId: runId,
                     reason: reason
                 ))
             }

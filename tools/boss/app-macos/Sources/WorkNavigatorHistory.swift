@@ -59,7 +59,9 @@ struct WorkNavigatorHistory: View {
         switch link.kind {
         case "transcript":
             openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
-                taskId: event.workItemId, preselectExecutionId: event.metadata["execution_id"]?.text
+                taskId: event.workItemId,
+                preselectExecutionId: event.metadata["execution_id"]?.text,
+                preselectRunId: event.metadata["run_id"]?.text
             ))
         case "review_guide":
             model.openReviewGuide(versionId: link.target, rootTaskId: context.root.id)

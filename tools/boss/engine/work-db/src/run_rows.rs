@@ -502,6 +502,21 @@ impl WorkDb {
         Ok(path)
     }
 
+    /// Look up transcript metadata for one specific `work_runs` row belonging
+    /// to `execution_id`: `(transcript_path, finished_at)`.
+    pub fn run_transcript_info(
+        &self,
+        execution_id: &str,
+        run_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT transcript_path, finished_at FROM work_runs WHERE id = ?1 AND execution_id = ?2")?;
+        stmt.query_row(params![run_id, execution_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Atomically claim the one current provider session id for an execution.
     ///
     /// Returns `true` when the selected agent-session run already held
