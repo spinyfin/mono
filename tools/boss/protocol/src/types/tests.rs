@@ -2138,6 +2138,32 @@ fn blocked_payload_roundtrips() {
 }
 
 #[test]
+fn deferred_scope_blocker_kind_roundtrips_display_and_serde() {
+    use std::str::FromStr;
+    for kind in DeferredScopeBlockerKind::ALL {
+        assert_eq!(kind.as_str().parse::<DeferredScopeBlockerKind>().unwrap(), *kind);
+        assert_eq!(kind.to_string(), kind.as_str());
+        let json = serde_json::to_value(kind).unwrap();
+        assert_eq!(json, Value::String(kind.as_str().to_owned()));
+        let back: DeferredScopeBlockerKind = serde_json::from_value(json).unwrap();
+        assert_eq!(back, *kind);
+    }
+    assert_eq!(
+        DeferredScopeBlockerKind::from_str("hardware/environment").unwrap(),
+        DeferredScopeBlockerKind::HardwareEnvironment
+    );
+    assert_eq!(
+        DeferredScopeBlockerKind::from_str("hardware-environment").unwrap(),
+        DeferredScopeBlockerKind::HardwareEnvironment
+    );
+    assert_eq!(
+        DeferredScopeBlockerKind::from_str("owner-decision").unwrap(),
+        DeferredScopeBlockerKind::OwnerDecision
+    );
+    assert!("nope".parse::<DeferredScopeBlockerKind>().is_err());
+}
+
+#[test]
 fn deferred_scope_payload_roundtrips() {
     let payload = DeferredScopeProposalPayload {
         finding: Some("C1".into()),

@@ -21,56 +21,7 @@ pub(crate) const MIGRATION_ID: &str = "20261213_0500_origin_gaps";
 pub(crate) const QUESTION_KIND_ORIGIN_GAP: &str = "origin_gap";
 pub const ORIGIN_GAP_MARKER: &str = "[origin-gap]";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BlockerKind {
-    Access,
-    Credentials,
-    HardwareEnvironment,
-    OwnerDecision,
-    Other,
-}
-
-impl BlockerKind {
-    pub const ALL: [Self; 5] = [
-        Self::Access,
-        Self::Credentials,
-        Self::HardwareEnvironment,
-        Self::OwnerDecision,
-        Self::Other,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Access => "access",
-            Self::Credentials => "credentials",
-            Self::HardwareEnvironment => "hardware_environment",
-            Self::OwnerDecision => "owner_decision",
-            Self::Other => "other",
-        }
-    }
-}
-
-impl std::fmt::Display for BlockerKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for BlockerKind {
-    type Err = String;
-
-    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
-        match raw {
-            "access" => Ok(Self::Access),
-            "credentials" => Ok(Self::Credentials),
-            "hardware_environment" | "hardware/environment" => Ok(Self::HardwareEnvironment),
-            "owner_decision" => Ok(Self::OwnerDecision),
-            "other" => Ok(Self::Other),
-            other => Err(format!("unknown blocker kind `{other}`")),
-        }
-    }
-}
+pub use boss_protocol::DeferredScopeBlockerKind as BlockerKind;
 
 /// One durable origin-gap record. `state` is `pending` while an owner-decision
 /// gap waits for the origin's single origin-gap question slot, `open` while it
@@ -287,6 +238,64 @@ fn get_by_question(tx: &Connection, question_id: &str) -> Result<Option<OriginGa
     Ok(tx
         .query_row(&format!("{SELECT} WHERE question_id = ?1"), [question_id], map_gap)
         .optional()?)
+}
+
+/// Gaps across one chain, newest first. Shared by [`WorkDb::origin_gaps_for_chain`]
+/// and finding-confirmation linking.
+pub(crate) fn origin_gaps_for_chain_in_tx(conn: &Connection, chain_root_id: &str) -> Result<Vec<OriginGap>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} WHERE chain_root_id = ?1 ORDER BY created_at DESC, id DESC"
+    ))?;
+    Ok(stmt
+        .query_map([chain_root_id], map_gap)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn closed_line(gap: &OriginGap, reason: &str) -> String {
+    format!(
+        "\n\n{ORIGIN_GAP_MARKER} closed gap=\"{}\" reason=\"{}\"",
+        gap.id,
+        crate::deferred_scope::sanitize_marker_field(reason),
+    )
+}
+
+/// Close an origin gap from a scope-disposition "Fix in this PR" answer.
+/// Withdraws its open question, records the cancellation, stages the origin
+/// board change, and promotes the next pending owner-decision gap.
+pub(crate) fn retire_origin_gap_in_transaction(
+    pending: &mut PendingEvents,
+    tx: &Connection,
+    gap_id: &str,
+    reason: &str,
+) -> Result<bool> {
+    let Some(gap) = tx
+        .query_row(&format!("{SELECT} WHERE id = ?1"), [gap_id], map_gap)
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if !matches!(gap.state.as_str(), "pending" | "open") {
+        return Ok(false);
+    }
+    let now = now_string();
+    tx.execute(
+        "UPDATE origin_gaps
+         SET state = 'closed', closure_reason = ?2, updated_at = ?3
+         WHERE id = ?1 AND state IN ('pending', 'open')",
+        params![gap_id, reason, now],
+    )?;
+    if let Some(qid) = &gap.question_id {
+        tx.execute(
+            "UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = 'scope_disposition_rejected'
+             WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+            [qid],
+        )?;
+    }
+    append_history(tx, &gap.origin_task_id, &closed_line(&gap, reason), &now)?;
+    crate::stage_task_board_change(pending, tx, &gap.origin_task_id)?;
+    promote_next_pending(tx, &gap.origin_task_id, &now)?;
+    Ok(true)
 }
 
 /// Insert an open question for a pending owner-decision gap when the origin's
@@ -729,12 +738,7 @@ impl WorkDb {
     /// Gaps across one chain, including revisions that recorded against it.
     pub fn origin_gaps_for_chain(&self, chain_root_id: &str) -> Result<Vec<OriginGap>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "{SELECT} WHERE chain_root_id = ?1 ORDER BY created_at DESC, id DESC"
-        ))?;
-        Ok(stmt
-            .query_map([chain_root_id], map_gap)?
-            .collect::<rusqlite::Result<_>>()?)
+        origin_gaps_for_chain_in_tx(&conn, chain_root_id)
     }
 
     /// Current (open or pending) gaps across a product, grouped by blocker
@@ -754,6 +758,19 @@ impl WorkDb {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Close a pending or open origin gap. Withdraws its owner question,
+    /// records the cancellation, stages the origin board change, and
+    /// promotes the next pending owner-decision gap. Terminal gaps are
+    /// left unchanged.
+    pub fn retire_origin_gap(&self, gap_id: &str, reason: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let retired = retire_origin_gap_in_transaction(&mut pending, &tx, gap_id, reason)?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(retired)
     }
 }
 
