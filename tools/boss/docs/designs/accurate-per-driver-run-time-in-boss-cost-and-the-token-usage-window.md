@@ -1,410 +1,195 @@
 # Per-driver duration: execution elapsed time is the experiment guardrail; active time is a separate measure
 
-- Date: 2026-12-03
-- Status: proposed; design only
-- Evidence baseline: `61459687` on `main`; source inspection, plus the supplied seven-day coverage observation
+- Updated: 2026-12-14
+- Status: implemented in CLI and app; production coverage and physical sleep acceptance remain unverified
+- Source baseline: `63eccd292024` on `main`
+- Review evidence: merged PR descriptions and diffs, checked against current source; no production database access or new runtime measurements
 - Related designs: [host suspension](host-suspension-engine-side-sleep-awareness-and-clocks-that-do-not-count-suspended-time.md), [Token Usage window](token-usage-window.md)
+- Operational references: [host timing](../host-timing.md), [token experiments](../token-experiments.md)
 
-Execution elapsed time, rather than summed agent turn time, is the primary duration guardrail for `blocking_waits`. Both measures belong in Boss, with their sample units, coverage and clock limitations visible; engine downtime must not silently be treated as time when a worker could not work.
+Execution elapsed time, rather than summed agent turn time, is the primary duration guardrail for `blocking_waits`. Boss now exposes both measures in the CLI and Token Usage window, with separate coverage and uncertainty; engine downtime remains a diagnostic adjustment because detached workers can continue working.
 
 ## Verdict
 
-Keep the four intended capabilities, but split the remaining implementation at the clock, persistence, reporting and UI boundaries. The active-time capture repair is already underway and is an external dependency, not another task in the breakdown. Ship plainly labelled wall duration first; add sleep correction only where there is evidence covering the execution, and keep engine-unavailable time as a separate diagnostic adjustment.
+The capture, persistence, projection, experiment reporting and app consumers have shipped. The original four capabilities became nine merged changes, including the independent active-time repair. Their integration supports per-driver duration comparisons, but neither the historical “92% missing” rate nor physical sleep correction has received the final operational acceptance measurement. Full measured coverage is not established by the merged code or its tests.
 
-## Goals
+## Goals and boundaries
 
-- Report active and execution wall duration per recorded driver, pipeline stage, execution kind and experiment arm in `boss cost` and the Token Usage window.
-- Provide mean, median and p90 with explicit measured/eligible counts; missing, unsupported and partial measurements must never become zero samples.
-- Make the `blocking_waits` duration, stale-worker reap and expired-wait guardrails actually computable within each driver and arm.
-- Persist host suspension and engine availability evidence across restarts, exposing corrected durations and uncertainty without rewriting historical timestamps.
-- Reach full accounting coverage: every eligible execution has a measured value or a specific reason it cannot be measured. This does not promise recoverable active time for drivers that do not emit it.
+- Report active and execution wall duration by recorded driver, pipeline stage, execution kind and experiment arm, with mean, median, p90 and explicit denominators.
+- Make the `blocking_waits` duration, stale-worker reap and expired-wait guardrails computable within driver and arm.
+- Preserve missing, partial, unsupported, invalid and censored measurements instead of treating them as zero.
+- Persist suspension and engine availability evidence across restarts without rewriting historical execution timestamps.
+- Account for every eligible execution with either a measurement or a reason it cannot be measured. This means accounting coverage, not a promise to reconstruct unavailable provider records or pre-instrumentation history.
 
-## Non-goals
-
-- Change worker timeout, reap, wait or scheduling policy; the host-suspension design owns changes to those policies.
-- Equate active time with CPU time, inference latency, billing time or wall duration. Concurrent subagent turns may make summed active time exceed execution elapsed time.
-- Redefine time to merge/ready, remove human waits from the primary guardrail, infer sleep from quiet logs, or backfill unsupported durations with zero.
-- Add a distributed clock service or claim the engine host's sleep describes a remote worker. Other hosts remain explicitly uncorrected until they supply their own evidence.
-- Change an experiment treatment or enable experiments as part of reporting deployment.
+This reporting work does not redefine worker timeout/reap policy, enable experiments, or make active time equivalent to CPU, inference, billing or elapsed time. Human, network, quota and CI waits after first start remain in wall duration. Time to merge/ready remains a separate family outcome. Remote executions require matching host evidence; local sleep is not a correction for another host.
 
 ## Findings and evidence limits
 
-Source references below are repository-relative and refer to the baseline above. The reported `4339 / 4716` runs missing active time is supplied operational evidence, not a measurement repeated in this design run. No production database was accessed.
+The original baseline (`61459687`, 2026-12-03) reported `4339 / 4716` measured runs lacking `agent_active_ms`. That supplied observation included intentionally unsupported drivers and unknown Claude/Codex omissions; it was not reproduced during this review.
 
-| Finding                                                                                            | Source and implication                                                                                                                                                                                                                                                               |
-| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Claude turn durations and Codex completion durations are summed, including subagent contributions. | `tools/boss/engine/core/src/run_cost.rs:201-213,279-285,416-424,482-512,1256-1304`. A duration record's presence alone does not establish completeness of every turn in a run.                                                                                                       |
-| Native Grok/Antigravity usage intentionally omits equivalent active time.                          | `tools/boss/engine/core/src/run_cost/native.rs:177-182`. Unsupported coverage must be distinguishable from capture failure.                                                                                                                                                          |
-| The aggregate loses missingness.                                                                   | `tools/boss/engine/usage-report/src/fold.rs:136` uses `unwrap_or(0)`; `tools/boss/protocol/src/types/cost_report.rs:68` exposes a non-optional sum without active-specific sample coverage. The existing repair owns this defect and its diagnosis.                                  |
-| Execution timestamps already reach usage records.                                                  | `tools/boss/engine/usage-report/src/record.rs:115-116`; `work-db/src/executions_runs.rs:1408` preserves first start. `executions_runs.rs:154-157` explains why pane run finish is spawn-return, not worker finish. Use execution boundaries, never run finish, for elapsed duration. |
-| Experiment statistics currently use a different sample unit.                                       | `tools/boss/protocol/src/types/cost_report.rs:412-439` defines affected-stage run token statistics; `DriverOutcomes` groups by a family's first launch driver. Neither is automatically an execution-duration cohort.                                                                |
-| Existing waits are not a durable expiry counter.                                                   | `tools/boss/engine/completion/src/wait_registry.rs:208-240` detects/logs expiry; `work-db/src/execution_wait_history.rs:1-49` records human-wait transitions. Neither is evidence of every declared-wait expiry.                                                                     |
-| Existing stale-worker paths provide event producers.                                               | `tools/boss/engine/core/src/stale_worker_sweep.rs:1726-1743` marks an execution orphaned before teardown. Count successful stale-reap decisions, not scans or generic orphaned statuses.                                                                                             |
-| The advertised guardrail has no corresponding duration/counter report.                             | `tools/boss/docs/token-experiments.md:123-126`; `core/src/cost_report/outcomes.rs:651-666` reports merge/ready latency. Update the documentation with the implementation, not by asserting the old guardrail already exists.                                                         |
+[PR #4268](https://github.com/spinyfin/mono/pull/4268) established concrete capture failures using Claude Code 2.1.336 and Codex CLI 0.169.0: interrupted Codex turns emitted previously ignored `turn_aborted.duration_ms`; Claude modes/interruption paths could omit native duration records; and completion from inside a tool call could destroy a pane before its final record flushed. Normal completion formats were still recognized. These observations explain failure mechanisms, not the proportion of historical gaps attributable to each mechanism.
 
-The earlier host-suspension document proposes paired clocks and a ledger, but this checkout has no `host-suspension` crate or registered suspension storage. That is a proposal to reuse, not an available implementation. No recorded decision was found defining whether experiment duration excludes engine downtime; this design makes that decision explicitly below. Before implementing the clock tasks, check the default branch and existing ownership again and reuse any landed work; do not build on another PR's branch or duplicate its subsystem.
+The old aggregate folded missing active values as zero. The repair made `CostMeasurement.agent_active_ms` nullable and added `runs_with_active_time`, independent of token coverage. Later completeness storage established a second distinction: presence of an active sum does not prove that all turns were captured. Historical sums without that evidence remain partial.
 
-## Alternatives considered
+The original design found no recorded decision about excluding engine downtime from experiment duration. It explicitly chose diagnostic-only exclusion; the implementation follows that choice. No missing rationale is presumed to have existed.
 
-### Use active time as the sole duration guardrail
+The review also checked subsequent [PR #4832](https://github.com/spinyfin/mono/pull/4832), because current source no longer has the large-ledger omission described in #4652. The status of that limitation is resolved, not outstanding work.
 
-Rejected because ending turns during waits changes the measurement by construction even if completion gets slower. Active time remains useful for agent workload, as the existing Active column demonstrates; that precedent supports retaining it, not using it as elapsed completion latency. A fixture with identical execution boundaries and different turn segmentation must produce equal primary guardrails and potentially different active totals.
+## Alternatives and durable decisions
 
-### Use raw wall time everywhere
+### Active time as the sole duration guardrail
 
-This is the first deliverable and preserves continuity with merge/ready reporting. It cannot alone meet the sleep-corrected goal: a one-hour suspended host adds an hour despite no possible local execution progress. Retain raw wall time alongside correction so users can see that difference and audit corrections.
+Rejected because ending turns during waits reduces active time by construction even if execution completion gets slower. Active remains useful for workload, as the existing summed Active column demonstrates. Equal execution boundaries imply equal raw-wall guardrails despite different turn segmentation; they do not imply equal active sums.
 
-### Subtract every heartbeat gap as downtime or sleep
+### Raw wall time as the only duration measure
 
-Rejected as a point estimate. A late heartbeat can be scheduler delay, blocked persistence, engine failure or host sleep; a detached worker can continue through engine failure. Existing wall-clock timestamps are valid event labels but do not prove the cause of gaps. Store bounds and provenance instead of inventing a precise unavailable interval.
+Raw wall shipped first and remains the primary guardrail, preserving an auditable baseline. It cannot meet the sleep-corrected goal alone: a suspended local host cannot make execution progress. Corrected figures therefore accompany raw wall rather than replacing it silently.
 
-### Make IOKit notifications the only clock authority
+### Treat every heartbeat gap as sleep or engine downtime
 
-Not selected. They can refine sleep boundaries but do not recover events missed while the engine is stopped, and require a power-notification lifecycle. The existing suspension proposal's clock pair provides a reusable duration source independent of the app. This design validates that choice rather than pretending to run a comparative study: if real host testing cannot meet its accuracy/coverage contract, revisit the detector before claiming corrected coverage. IOKit can then supplement boundary evidence; it is not an unplanned parallel implementation.
+Rejected as a point estimate. Scheduler delay, persistence failure, engine failure and host suspension can all create gaps, while detached workers can continue through engine failure. Existing wall timestamps remain valid event labels; they do not establish the cause or precise location of a gap.
 
-## Chosen approach
+### Use IOKit notifications as the sole clock authority
 
-### Metric contract and invariants
+Not selected: notifications cannot recover events missed while the engine is stopped and require a power-notification lifecycle. The implementation reuses paired clocks already used by the spoke, with a shared leaf crate. Validation checks that chosen mechanism; it is not a comparative study proving it better than every alternative. Physical sleep acceptance remains outstanding, and failure there would require revisiting the detector rather than declaring correction accepted.
 
-| Metric                                         | Sample and definition                                                                                                                  | Missingness and display                                                                                                                                                                    |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `agent_active_ms`                              | Provider-reported sum of distinct completed turns per run; tools, polling and retry time are included according to provider semantics. | Preserve raw values and source. Report supported, measured, partial, missing and sleep-overlap/unknown counts. A measured zero is valid only with an explicit record.                      |
-| Execution active duration                      | Sum of run active durations for one execution, including recovered runs once each.                                                     | Only complete executions whose contributing runs are complete active measurements enter complete-sample statistics. Partial sums may be shown as lower bounds, never as complete samples.  |
-| `execution_wall_ms`                            | `1000 * (finished_at - started_at)` for a terminal, started execution.                                                                 | Historical precision is seconds despite the millisecond unit. Negative/inconsistent timestamps are invalid, not clamped to zero. Includes sleep, engine outages and all intervening waits. |
-| `execution_wall_ms_excl_sleep`                 | Execution elapsed duration minus the union of host suspension overlaps.                                                                | Present only with sufficient clock/host coverage to determine the overlap; expose precision/error bounds. Label “Wall, excluding host sleep.”                                              |
-| `execution_wall_ms_excl_sleep_and_engine_down` | Elapsed duration minus the union of suspension and confirmed engine-unavailable intervals.                                             | Diagnostic only, labelled “Wall, excluding sleep and engine downtime”; never relabel as worker time. Unknown crash bounds mean no point value.                                             |
+## Metric contract and invariants
 
-The primary `blocking_waits` guardrail is raw execution wall duration within one actual execution driver and arm, until corrected coverage supports an explicitly selected, versioned sleep-excluded comparison. Engine-down-adjusted duration never replaces this primary metric: it could hide worker progress and outages caused by a treatment. Network/quota/CI/human waits after first start remain included. Queue time before first start is excluded.
+The protocol lives in `tools/boss/protocol/src/types/usage_report.rs` and `experiment_duration.rs`; shared classification and quantiles live in `engine/usage-report/src/duration.rs`.
 
-Keep the metric basis in the response and UI. Do not silently switch from raw to corrected data when a new engine deploys. A change to the experiment's measurement basis requires a new experiment version or a new explicitly labelled evaluation window, consistent with coordinator guidance.
+| Report field / metric             | Sample and definition                                                         | Conditions and caveats                                                                                                                                                                              |
+| --------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CostMeasurement.agent_active_ms` | Nullable sum of measured run active values, with `runs_with_active_time`.     | Provider native durations take precedence over emitted-boundary fallbacks. Presence is not completeness. Explicit measured zero stays zero.                                                         |
+| `complete_active`                 | Sum of all recovered runs once per terminal, started execution.               | Every run must have reconciled, complete turn evidence. Incomplete sums enter `partial_sum_ms`, never complete-sample quantiles. Parent and nested workloads are summed, so active may exceed wall. |
+| `sleep_clean_active`              | Complete-active executions whose contributing turns are proven sleep-clean.   | Raw provider totals are unchanged. Confirmed overlap is excluded; unknown overlap is not clean.                                                                                                     |
+| `wall` / `raw_wall`               | `1000 * (finished_at - started_at)` for terminal, started executions.         | Includes sleep, engine outages and intervening waits. Stored execution timestamps have second precision. Invalid/reversed timestamps do not become zero.                                            |
+| `wall_excl_host_sleep`            | Raw wall minus bounded host-suspension overlap.                               | Only fully covered, continuous evidence with bound width at most 1,000 ms contributes a point sample.                                                                                               |
+| `wall_excl_sleep_and_engine_down` | Raw wall minus the union of sleep and confirmed engine-unavailable intervals. | Diagnostic only. Uncertain crash intervals retain bounds and withhold a point value.                                                                                                                |
+| `censored_age`                    | Age of each started, non-terminal execution at the report's `as_of_epoch_s`.  | Separate from completed-duration quantiles; running executions remain visible even when their ages are invalid.                                                                                     |
 
-A report uses one `as_of` time. Running executions are right-censored: show their current age separately, but exclude them from completed-duration quantiles and count them. Failed, cancelled and reaped executions with valid start/end timestamps remain in the completed population, with outcome breakdowns; never-started failures have their own count. This avoids presenting a fast-success-only sample as all executions. A resumed execution uses its first start through final finish, including the gap; a new execution is a new sample.
+These are query-time report projections, not new mutable duration columns on `work_executions`. Per-execution `ExecutionDurationTimingRow` exposes raw `execution_wall_ms`, correction quality/bounds, covered and uncovered milliseconds, resolution, engine-unavailable bounds and active-timing evidence.
 
-For each metric return `eligible`, `measured`, `missing`, `partial`, `unsupported`, `invalid` and `censored` counts with mutually exclusive eligibility classifications, plus orthogonal caveat counts. Define eligible as the terminal, started population; measured plus missing/partial/unsupported/invalid equals eligible. Censored and never-started counts sit outside that denominator. Run-active coverage uses runs as its denominator and must be named accordingly. No samples means null mean/median/p90, not zero. Median averages the middle pair; p90 uses nearest rank `ceil(0.9*n)`. Sum and mean include measured samples only and carry their counts.
+For raw wall, corrected wall and complete active:
 
-### Query and cohort semantics
+`measured + missing + partial + unsupported + invalid == eligible`
 
-Extend the existing cost/usage report response with a duration section; do not introduce another RPC verb. Duration grouping supports recorded driver × pipeline stage × execution kind × experiment arm using the existing dimension vocabulary. Keep the current run-created-time selection for token/active-run figures. Execution duration uses first execution start in `[since, until)` and follows selected executions to `as_of`, even if their last run is outside the window; label these different window bases. Read selected executions directly, including ones without token records, rather than deduplicating only whatever runs happened to enter a token window.
+For sleep-clean active, add `excluded` to the left side. Eligible means terminal and started. Started non-terminal executions are `censored`; terminal unstarted executions are `never_started`; non-terminal unstarted executions are `pending`. All three sit outside the completed denominator. For censored-age statistics only, eligible and censored both denote the running population, with measured plus invalid equalling eligible. Caveats are orthogonal counts.
 
-One execution contributes once to each applicable duration group. Reuse existing stage classification, with an explicit ambiguous bucket when its contributing runs cannot yield one stage; never duplicate wall time across run models or stages. Driver comes from the execution's recorded launch tuple, with unknown distinct from current-routing inference. Model/run filters that cannot define an unambiguous execution cohort must return an explanatory unavailable duration section instead of selecting an arbitrary run.
+No measured samples means absent/null mean, median and p90, not zero. Median averages the middle pair; p90 is nearest rank `ceil(0.9*n)`. Outcome breakdowns retain failed, cancelled, orphaned/reaped and never-started executions alongside successes. A resumed execution spans first start to final finish; a new execution is a new sample.
 
-Experiment duration lives in a named execution-statistics field adjacent to `AffectedStageRunStats`, not in its run count. Reuse family eligibility and arm-consistency rules, then select executions matching the affected stage/predicate, once per execution. Preserve existing family-first-driver outcomes. Add separately labelled actual-execution-driver rows for duration and operational counters; mixed-driver families must not be misattributed to their first driver. Compare arms only within matching metric basis, driver, stage and kind.
+### Cohorts, windows and grouping
 
-Reuse the existing minimum-family comparability rule, and additionally require the measured metric cohort in each arm to meet the same minimum in distinct families. Show incomplete coverage and censoring even if a delta can be computed; a delta is not a causal verdict. Report absolute and relative median deltas; relative delta is null when the control median is zero. The quarter-increase guardrail is a displayed comparison, not automatic experiment shutdown.
+Token and run-active figures retain the run-created-time window. Duration independently selects executions by first start in `[since, until)`, using `created_at` only to account for unstarted rows, then loads their recovered runs. No-token executions still contribute wall time. The duration report labels this basis `execution_first_start` and carries one observation time.
 
-### Host clock and interval evidence
+Duration groups are recorded launch driver × pipeline stage × execution kind × experiment arm, independent of the token tree's chosen grouping. Stage uses the existing execution-kind, review-role and task-provenance classifier. The planned run-derived ambiguous-stage bucket was not implemented: stage is an execution classification, so wall time is not duplicated across run models or stages.
 
-Use a small `boss-host-suspension` crate with injectable paired-clock samples and a macOS adapter, following the prior design. Pair a continuous clock with an awake clock and persist the boot identity, host identity, epoch anchor and units. Validate the adapter's actual sleep behavior on the target OS; do not assume a generic `Instant` has identical semantics on all targets. An unsupported platform returns unsupported coverage, not an all-awake claim.
+Recorded launch-driver attribution is distinct from current-routing inference and from unknown. Inferred driver labels and filter exclusions carry caveats; a driver filter cannot silently treat current routing as historical launch evidence. Model and token-coverage filters return an explanatory unavailable duration section because they cannot define an unambiguous execution cohort.
 
-Persist clock samples at engine start, orderly stop, execution boundary and the existing periodic lifecycle cadence. The difference between continuous and awake deltas gives suspended duration within a sample bracket. It does **not** locate every suspension edge inside that bracket. Store the bracket, measured suspended amount and boundary uncertainty, not a fabricated exact `[sleep_start, sleep_end)` interval. If the execution contains the entire bracket, its suspended contribution is known; for partial overlap use bounds, and emit no point correction unless those bounds coincide within the documented measurement resolution. This also governs turn overlap: `yes`, `no`, or `unknown`, never guessed from an end timestamp alone.
+### Experiment comparisons
 
-Use epoch anchors for historical joins and boot-relative clocks for elapsed arithmetic where available. Detect clock resets, reboot and epoch discontinuities; do not subtract readings across boots. Preserve raw wall values with a clock-discontinuity caveat; correction is unavailable when epochs cannot be reconciled. Same-boot samples bracketing an engine restart can recover suspended quantity; they cannot establish exactly when an unclean engine exit occurred.
+[PR #4652](https://github.com/spinyfin/mono/pull/4652) added optional `ExperimentOutcomesReport.outcomes.execution_durations`, separate from `AffectedStageRunStats` and existing family-first-driver `by_driver` outcomes. Its basis is `execution_first_start/family_enrolled_affected_stage/actual_execution_driver`, version `1`. Changing cohort, coverage gates or duration basis requires a new version; correction availability does not silently change the primary metric.
 
-Store an engine session identifier, durable last-observed sample, optional orderly shutdown sample and next startup sample. An orderly shutdown-to-start interval is confirmed engine unavailability. After a crash the actual exit lies between last observation and restart: keep lower/upper bounds, and call the gap uncertain. Do not rewrite the entire gap as downtime. Detached workers make engine unavailability a diagnostic dimension, not proof of worker inactivity.
+Family enrollment and arm consistency use complete launch history, including launches outside the execution-start window. Selected executions must match the registered affected stage and, where present, the recorded launch-time predicate. Mixed, stopped, unenrolled, not-recorded, unmatched and off-stage cases are explicit exclusions. Missing historical predicate evidence is not a match. A family with no selected-window execution is a family exclusion, not an invented execution.
 
-Store this evidence in work-db with indexed host/boot/time lookup, bounded window reads and additive migrations using unique UTC migration ids with `legacy_version: None`. A new evidence table avoids touching every execution writer. Add query-time projections to execution report rows rather than mutable derived totals on every execution. Retain evidence for as long as dependent execution records; any future compaction must preserve overlap quantities and uncertainty. Union overlaps before subtracting so simultaneous downtime and sleep are counted once. Report corrected coverage start explicitly; no historical pre-ledger backfill from absence of logs.
+Each actual-driver/stage/kind/arm cell reuses the duration classifier and carries distinct measured-family counts per metric. Comparisons require at least 15 measured families in each arm and at least 95% measured coverage of started executions; the denominator includes censored executions. This 95% gate is stricter than the original plan, which required the family minimum but allowed deltas despite incomplete coverage. The shipped rule prevents a largely unmeasured or in-flight cohort from producing a comparison; no separate empirical justification for the exact 95% cutoff was recorded in the reviewed PRs.
 
-### Active-time repair and sleep caveats
+Comparable cells report treatment-minus-control mean, median and p90, plus relative median change (null for zero control median). The `blocking_waits` +25% median guardrail uses raw execution wall, labelled as including sleep, within a driver/stage/kind cell. It is displayed evidence, not automatic experiment shutdown. [The operator documentation](../token-experiments.md) now names this computed metric.
 
-The existing active-time repair owns format discovery, capture recovery, measured-run count and missing-sum behavior. It must establish what “measured” means versus “all turns accounted for”; subsequent duration work consumes its landed contract and adds a completeness caveat if that repair can prove only presence. This design does not claim the missing-record cause is known or create a second investigation task.
+The initial #4652 implementation omitted key-less family executions and exact off-stage counts at 256 or more family roots to meet existing query budgets. #4832 removed that compromise using partial execution indexes, a covering run index, separate NULL/non-NULL arm queries and deterministic Rust sorting. Key-less root/child and review-guide-owner rows now load at any ledger size; recorded-key off-stage counts are exact. Family lookup includes roots and one generation of children, with chain-root resolution for review-guide attribution. The regression that previously expected missing detail was updated in the same change.
 
-The turn caveat task preserves provider totals. Where genuine turn start/end timestamps exist, associate turn identities with host brackets and flag possible/confirmed sleep overlap. Where only a duration is supplied, overlap is unknown; deriving start from end minus duration is not proof unless the provider format's duration semantics are established. Parent/subagent overlap is intentional workload summation, not a reason to cap active duration at wall duration. Use complete, explicitly unflagged samples for a sleep-clean active comparison, and show the excluded count separately from raw active statistics.
+## Capture and durable evidence
 
-Runs with a per-run turn-timing capture carry explicit completeness evidence: a captured run whose turn rows reconcile with its recorded active total, with no open or untimed turns and every delegated subagent transcript available, enters the complete-active cohort as measured. Runs without a capture (legacy rows and drivers that emit no turn records) stay unproven partial lower bounds, so the complete-active cohort grows only by captured runs proven complete. Sleep overlap is evaluated against each run's own recorded host, falling back to the execution's host only for legacy runs with no run host.
+### Active capture and completeness
+
+Before reaping verified Claude/Codex panes, #4268 captures the transcript and settles the latest turn, bounded to eight seconds. Claude terminal replies without a trailing native duration get up to one second to drain without interruption. Open turns may receive the driver's existing interrupt gesture; missing transcript files and stale timestamped open turns skip it. Dead panes are read without interruption.
+
+Codex captures both completion and aborted-turn native durations. Claude can pair emitted user-prompt and terminal/interruption timestamps; Codex can pair emitted start/end timestamps when native duration is absent. Distinct Claude duration UUIDs accumulate idempotently. Neither execution wall time nor teardown deadlines substitute for active time. Hard-killed/truncated transcripts without usable boundaries remain unknown.
+
+[PR #4528](https://github.com/spinyfin/mono/pull/4528) added `run_turn_timing_captures` and `run_turn_timings` with migration `20261210_0025_run_turn_timing`. Turn identity is `(run_id, transcript_scope, turn_id)`; source, genuine start/end bounds, open/closed-measured/closed-untimed status and nested provenance are retained. Replay/truncation uses replacement reconciliation, and unavailable delegated transcripts prevent completeness. A native duration without a start timestamp does not manufacture one by subtraction.
+
+A run is complete only when captured turns are closed and timed, their sum reconciles with the recorded active total, and delegated transcripts are available. Uncaptured historical sums remain unproven partial lower bounds. Grok and Antigravity variants without measurements are classified as unsupported. Kiro also skips turn capture, but the duration classifier currently omits it from `active_unsupported`, so its unmeasured executions appear as missing instead; this is an unfinished coverage-classification contract, not evidence of a Kiro capture failure.
+
+Sleep overlap uses each run's recorded host, falling back to execution host only for legacy missing run hosts. `Confirmed`, `Clean` and `Unknown` are separate from completeness. Unknown reasons include absent/invalid bounds, partial brackets, pre-coverage history, gaps, discontinuities, query limits and sum mismatch. Clean classification tolerates less than 1 ms total possible suspension from OS read jitter using nanosecond bounds; ambiguity of at least 1 ms remains unknown. This refinement avoids turning normal microsecond read uncertainty into blanket missing sleep-clean coverage.
+
+### Host clocks and persistence
+
+[PR #4262](https://github.com/spinyfin/mono/pull/4262) introduced `boss-host-suspension`, an injectable synchronous leaf crate reused by the engine and spoke. macOS pairs `CLOCK_MONOTONIC_RAW` with `CLOCK_UPTIME_RAW`; Linux pairs `CLOCK_BOOTTIME` with `CLOCK_MONOTONIC`. Unsupported platforms return unsupported evidence. The shared POSIX reader brackets continuous → awake → epoch → continuous reads and records read uncertainty, host/machine identity, boot identity and units.
+
+The raw macOS pairing avoids mixing NTP-slewed and unslewed counters: #4262 observed a 5.111-second offset after 7.8 days with the mixed pairing. This is a concrete reason for the adapter choice, not a live sleep-transition acceptance result.
+
+[PR #4349](https://github.com/spinyfin/mono/pull/4349) added migration `20261206_0408_host_timing` and the ledger:
+
+| Storage                         | Meaning                                                                                                                                                            |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `engine_host_sessions`          | Process lifetimes ordered by monotonic per-host session sequence; live, orderly shutdown or uncertain exit.                                                        |
+| `host_clock_samples`            | Startup, periodic, boundary, shutdown and recovery readings, with optional execution identity. Late observations use `execution_uncertain`, not fabricated starts. |
+| `host_suspension_brackets`      | Suspension quantity and uncertainty between samples, or a discontinuity. No invented sleep start/end edges.                                                        |
+| `engine_availability_intervals` | Confirmed orderly shutdown-to-start gaps or uncertain crash bounds between consecutive sessions.                                                                   |
+| `metadata.host_timing_since`    | Instrumentation start; not proof that every later execution has full coverage.                                                                                     |
+
+The real caller is `engine/app/src/app/server.rs`, not the originally suggested `core/main.rs`, because the server owns startup, RPC shutdown and signals. It samples at startup, every 15 seconds by default, execution boundaries and shutdown. Sampling/persistence are serialized, brackets start at the last durable sample, and a failed write does not advance that anchor. A non-coalescing unbounded event subscription precedes live-execution recovery; shutdown drains it before closing the session and cancelling the task scope. Failed shutdown capture marks an uncertain exit rather than promoting a stale observation.
+
+Boot changes, host mismatches, resets and epoch discontinuities invalidate epoch correction. Same-boot restart brackets can recover suspension quantity without proving a crash time. Bounded indexed reads handle backward wall windows and cap evidence at 10,000 rows; reaching the projection cap withholds correction rather than trusting a truncated scan.
+
+[PR #4477](https://github.com/spinyfin/mono/pull/4477) reads execution boundaries and host-matched evidence in one database snapshot, batching by host and slicing per execution. NULL execution hosts follow the existing `local` convention. Overlap bounds account for bracket placement and epoch skew; complete coverage and at most 1,000 ms bound width permit a point correction, matching second-granularity execution anchors. Engine downtime and sleep are unioned before subtraction.
+
+The aggregate JSON key is `wall_excl_host_sleep`, while the metric enum value and per-execution correction field remain `wall_excl_sleep`. This intentional asymmetry preserves older clients that reserved the old aggregate key but could not decode its new enum value. Compatibility is on the wire-decoding dimension; it does not make old clients capable of displaying the new statistic.
 
 ### Guardrail events
 
-Persist typed events for successful stale-reap transitions and declared waits that actually expire without an earlier cancellation/superseding renewal. Reuse work-db persistence conventions and wait lifecycle producers, not human-wait history or parsing warning strings. Give waits durable identities and generations; reconcile overdue durable waits after restart. Record expiry at its deadline and observation time separately. An atomic state transition plus unique event key prevents repeated polls/restarts from counting twice. A reap decision counts once per execution; report physical cleanup failure separately rather than pretending each cleanup retry is a new reap.
+[PR #4267](https://github.com/spinyfin/mono/pull/4267) added migration `20261204_1729_execution_guardrails`, durable wait identities/generations, typed event keys and `execution_guardrails_since`. Declaration/renewal and proposal acceptance commit atomically; live holds install only after commit. Renewals and retries do not double-charge waits or duplicate expiry events. Termination settles waits; startup and a 60-second reconcile record overdue expiry with deadline and observation time separately.
 
-Project event counts onto the same selected executions and recorded arms/drivers as duration. Show both event count and affected-execution count/rate with eligible denominators and instrumentation coverage start. An old execution with no event history is unknown, not evidence of zero. No change to wait expiry or stale-worker policy is implied.
+Successful stale-reap decisions commit with orphaning and count once per execution. Physical cleanup failures are separate events. Reporting projects these onto the same experiment execution cohort, with `observed` counts including old partial instrumentation and `covered` counts restricted to executions started after instrumentation began.
 
-### CLI and app surfaces
+Rates distinguish reaped executions / instrumented started executions, executions with an expiry / instrumented started executions, and expiry events / declared waits (including still-active waits). Ongoing instrumented executions are explicit. An old execution with no event history is not evidence of zero.
 
-`boss cost rows` adds a duration block with sample unit, window basis, mean/median/p90, coverage and correction caveats. Existing JSON token fields stay compatible; new optional duration objects are defaultable. `boss cost experiment` adds execution-duration and guardrail tables by actual driver and arm, without changing the meaning of existing family outcomes.
+## CLI and app surfaces
 
-The Token Usage Breakdown tab receives the same server-computed statistics at each supported group: total Active with measured-run coverage, mean/median/p90 execution Active, raw Wall and sleep-excluded Wall. Use an expandable duration detail area to avoid widening every existing column. Show unavailable as an em dash plus reason; corrected zero remains `0s`. Label whether Active is raw or sleep-clean. Keep engine-down adjustment in details with its uncertainty, and expose current age/censored counts separately.
+`boss cost rows` renders overall and grouped distributions, coverage, outcome breakdowns, censored ages and timing caveats. Per-execution correction diagnostics respect depth: omitted at task depth, limited to ten with an omitted count at default execution depth, and complete at run depth or in JSON. Duration is not added to every other task/window/top cost report.
 
-The Experiments tab displays matching driver/stage/kind arm rows, basis, counts and deltas plus reap/expiry rates. Never average child medians to form a parent or recompute a quantile from group aggregates in Swift. Older-engine decoding shows “not reported”; older clients ignore new optional fields. Add deterministic capture fixtures for no samples, partial coverage, mixed drivers, sleep uncertainty and long durations.
+`boss cost experiment <key>` renders actual-driver/stage/kind/arm duration and guardrail tables. Keyless experiment listings and app roster requests omit `execution_durations`; they do not claim an empty measured cohort.
 
-### Validation and rollout
+[PR #4831](https://github.com/spinyfin/mono/pull/4831) consumes the engine objects in the Token Usage window. Breakdown has an expandable, height-bounded Duration panel; its summary pairs wall and active medians with their own coverage. Expanded detail includes group/outcome distributions, full UTC coverage/as-of timestamps, resolution, engine-unavailable bounds and active-timing caveats. The existing summed Active column retains measured-run coverage.
 
-This is validation of a chosen design, not a study selecting between clocks. Unit tests cover quantiles, zero versus null, multi-run executions, retries/resume, duplicate turns, partial samples, overlap union, reboot, epoch jumps, crash bounds and historical gaps. Work-db tests exercise fresh schema and upgrade paths. Integration tests use the actual isolated engine, real persistence and existing report handlers, then CLI and Swift decoding; a manually assembled JSON response alone cannot validate the capture path.
+Experiments adds an execution-duration card with actual driver, stage, kind and arm; host coverage, caveats, per-group active timing, guardrail rates and comparable deltas are visible. Loading, failed, pending, older-engine and reported states are distinct. Missing payload means “not reported”; a present payload without measured samples means “no measured samples”; missing quantiles never render as zero. The keyless Sol vs Astra comparison hides this card.
 
-For clock acceptance, run an isolated engine through one actual sleep/wake and orderly restart; verify persisted samples and queried execution totals agree within their published bounds. Do not suspend the user's machine autonomously: an owner-controlled sleep observation is required evidence before claiming real-sleep acceptance. Crash/restart and wait-expiry tests must exercise real storage and producers via Bazel tests. UI capture uses the documented isolated `--capture-to` path, with registered screenshots showing coverage and basis labels. All builds/tests use Bazel and ordinary pre-push validation uses `bin/checkleft run`.
+Swift displays server-computed statistics and never averages child medians into a headline. The app work is a consumer of optional objects, not a separate duration computation or new RPC.
 
-Deploy additive fields and storage first; no historical corrected values appear until sufficient evidence exists. The clock-only PR has a live diagnostic caller but does not yet affect reports. Guardrail instrumentation similarly precedes its report consumer. Disclose these intermediate limitations in each PR. Completion requires CLI/app parity and end-to-end evidence, not merely green arithmetic tests.
+## Validation and deployment
 
-## Risks / open questions
+This evidence validates the chosen design; it is not an options-selection study. The following results are recorded in the merged PRs, not reruns performed for this document update.
 
-- Clock-pair quantity is stronger evidence than inferred interval location. The bounded model intentionally leaves some boundary-crossing executions uncorrected; real sleep validation must measure how much coverage this costs before claiming full corrected coverage.
-- The existing active-time repair may reveal provider/version-specific omissions or insufficient evidence of complete runs. Its implementation must record that distinction; this design must be amended if it changes the meaning of a sample.
-- Engine downtime exclusion is an explicit diagnostic choice here. Reviewers should evaluate that distinction before implementation; it must not quietly become the primary experiment guardrail.
-- Completed-only quantiles can conceal slow in-flight executions. Censoring counts, current ages and failure distributions are mandatory; this design does not introduce survival estimates.
-- The earlier suspension project may land while these tasks are scheduled. Reuse its implementation and reconcile semantics on main; this is not permission to create a competing ledger or depend on an unmerged branch.
-- Large existing report/Swift files may require extraction to stay under file-size checks. Estimates below reserve room for dedicated duration files and tests, and stay below the repository's 30-file gate and planning ceiling of 25 files.
+| Boundary           | Recorded evidence and limits                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Provider → capture | #4268 ran actual installed CLI modes and checked resulting fixtures. Claude used an isolated loopback model response; this exercised CLI persistence/interruption, not production model latency. Tests cover replay, fallback precedence, idle gaps and teardown settlement.                                                                                                 |
+| Clock → ledger     | #4262 observed awake paired-clock stability and isolated startup/tick/shutdown. #4349 exercised real on-disk isolated engine startup, restart, shutdown, write failures and event bursts. No physical sleep cycle was performed.                                                                                                                                             |
+| Ledger → report    | #4477 tests use the actual monitor, storage, report builder and wire event with an injected clock. A 100-second execution with 40 seconds sleep and 60 seconds overlapping orderly downtime yields 60 seconds sleep-excluded and 40 seconds after union subtraction; uncertain exit withholds the diagnostic point. #4528 covers capture-to-storage-to-report turn evidence. |
+| Experiment cohort  | #4652 tests mixed arms/drivers, affected-stage predicates, missing historical evidence, censored coverage and event denominators. #4832 verifies key-less inclusion and exact off-stage counts at large ledger size. Its 5,000-family RPC used 2,057,000 VM steps for seven days and 9,581,000 all-time, within unchanged 2,400,000 / 9,800,000 budgets.                     |
+| Engine → CLI/app   | #4831's `TokenUsageDurationIntegrationTests` starts a real isolated engine, seeds complete/partial/missing measurements and guardrail events, decodes live replies through production app parsers, and compares CLI output for the same cohort. This proves report/transport/decoder parity, not provider capture or physical clock accuracy.                                |
+| Rendering          | #4831 registered captures of real SwiftUI views with representative fixtures for coverage, uncertainty and loading/error states. No live interactive GUI connected to an engine was captured; the transport path was exercised headlessly as above.                                                                                                                          |
 
-## Proposed implementation task breakdown
+Additive storage and reporting are live on deploy; experiment flags are not enabled by reporting. Early clock/guardrail PRs had no reporting consumer, but #4477, #4652 and #4831 completed those connections. Historical missing measurements are intentionally not backfilled. The reviewed changes introduce no dedicated runtime activation/kill switch for timing collection or reporting; their interval override is configuration, not a runtime off switch. The PRs record that deployment choice but no general rollback decision for the combined subsystem.
 
-Breakdown size: 8 entries (8 in-scope, 0 deferred) — raw duration reporting, a host clock adapter, durable interval evidence, corrected projection, turn caveats, guardrail events, experiment reporting and the app each have a distinct implementation and review boundary.
+## Remaining acceptance work and limitations
 
-The active-time capture repair already running in this project is not an entry and must not be filed again. “Existing active-time repair” below denotes that external prerequisite; its PR must land on the default branch before dependent work starts. Raw duration reporting, host clock sampling and guardrail events can otherwise proceed independently. Durable timing evidence follows guardrail events as well as clock sampling because both substantially edit work-db migration registration and schema initialization; integrate earlier changes preservingly. Corrected projection follows raw reporting, and turn caveats follow corrected projection because they share the duration projection contract. Experiment reporting follows corrected projection to avoid simultaneous edits to shared report types. App work follows the completed response contract. Incidental build-file overlap does not require further serialization.
+- **Measure production active coverage after deployment.** #4268 explicitly leaves per-driver `boss cost series` coverage remeasurement outstanding. Audit a post-deployment window for Claude/Codex, distinguish missing totals from unproven completeness and unsupported drivers, and investigate residual supported-driver failures. Without that result, the original 92% observation is neither a current rate nor a demonstrated improvement.
+- **Complete owner-controlled physical sleep acceptance.** Follow [the host-timing procedure](../host-timing.md) with an isolated real engine through sleep/wake and orderly restart, then reconcile durable samples and reported execution correction within published bounds. Historical suspended time, awake stability and injected clocks cannot supply this evidence. This acceptance gates a claim of validated physical sleep correction; it did not gate the already-merged implementation.
+- **Classify unsupported Kiro active time consistently.** `core/src/run_cost.rs::turn_timing_payload` explicitly skips Kiro native timing, but `usage-report/src/duration.rs::active_unsupported` recognizes only Grok and the Antigravity variants. Align the coverage reason across rows, experiments and app consumers, with behavioral regression coverage; do not fabricate timing values.
+- **Retain explicit uncertainty.** Long brackets, execution boundaries inside sleep brackets, remote hosts without evidence, query caps, clock discontinuities and pre-ledger history legitimately reduce measured corrected coverage. Complete-active and sleep-clean statistics share the terminal-started denominator but have different measured populations and requirements.
+- **Keep operational policy separate.** Engine-down-adjusted duration is diagnostic, completed-only quantiles still need censoring context, and the quarter-increase guardrail remains a displayed comparison. No survival estimator or automatic experiment stop was added.
 
-### Report raw execution duration and coverage
+## Implemented components
 
-Scope: in-scope
+| Capability                                | Landed boundary                                                                                                                                                                                            |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Active capture repair and nullable totals | [#4268](https://github.com/spinyfin/mono/pull/4268): capture/parser and teardown settlement; coverage also reached the inspector and work-item cost summary before the final duration UI.                  |
+| Raw execution distributions               | [#4309](https://github.com/spinyfin/mono/pull/4309): direct execution window, optional report, coverage/outcomes, CLI.                                                                                     |
+| Shared host clocks                        | [#4262](https://github.com/spinyfin/mono/pull/4262): leaf crate, Linux/macOS adapters, spoke reuse and engine caller.                                                                                      |
+| Durable guardrails                        | [#4267](https://github.com/spinyfin/mono/pull/4267): transactional waits, stale-reap events and reconciliation.                                                                                            |
+| Durable host evidence                     | [#4349](https://github.com/spinyfin/mono/pull/4349): sessions, brackets, availability, boundary capture and restart recovery.                                                                              |
+| Corrected duration                        | [#4477](https://github.com/spinyfin/mono/pull/4477): bounded projection, union subtraction and compatible wire keys.                                                                                       |
+| Turn completeness and sleep caveats       | [#4528](https://github.com/spinyfin/mono/pull/4528): scoped turn identity, reconciliation, sleep-clean samples.                                                                                            |
+| Experiment duration and guardrails        | [#4652](https://github.com/spinyfin/mono/pull/4652): execution cohort, comparison gates and operator documentation; [#4832](https://github.com/spinyfin/mono/pull/4832) completes large-ledger accounting. |
+| Token Usage rendering                     | [#4831](https://github.com/spinyfin/mono/pull/4831): Breakdown/Experiments views, compatibility and real-engine CLI/app parity.                                                                            |
 
-Extend the existing usage/cost response and CLI rows with distinct execution samples, raw wall and complete-active statistics, using the landed active coverage contract. Include direct execution selection independent of token presence and the stated window/filter semantics; keep corrected fields unavailable until evidence exists.
-
-**Major deliverables:**
-
-1. Shared duration aggregation and optional wire objects with all denominator/censoring rules and actual launch-driver attribution.
-2. CLI rows output plus database/report integration tests for no-token, multi-run, resumed, unfinished and invalid executions.
-
-**Likely changed files:**
-
-- `tools/boss/protocol/src/types/cost_report.rs`
-- `tools/boss/protocol/src/types/usage_report.rs`
-- `tools/boss/engine/usage-report/src/duration.rs` (new)
-- `tools/boss/engine/usage-report/src/duration_tests.rs` (new)
-- `tools/boss/engine/usage-report/src/lib.rs`
-- `tools/boss/engine/usage-report/src/record.rs`
-- `tools/boss/engine/usage-report/src/rows.rs`
-- `tools/boss/engine/work-db/src/cost_report_db.rs`
-- `tools/boss/engine/work-db/src/cost_report_guide_tests.rs`
-- `tools/boss/engine/core/src/cost_report.rs`
-- `tools/boss/engine/app/src/app/cost.rs`
-- `tools/boss/cli/src/cost_cmds.rs`
-- `tools/boss/cli/src/cost_duration_tests.rs` (new)
-- `tools/boss/engine/core/src/storage_orchestration_tests/cost_report.rs`
-
-Estimated size: ~14 files / ~1200 changed lines
-
-Effort: large
-
-Dependencies: existing active-time repair; none of the other entries.
-
-### Add host clock sampling with an exercised engine caller
-
-Scope: in-scope
-
-Implement the clock-pair abstraction and platform adapter, reusing any landed suspension work. Integrate a diagnostic sampler in engine lifecycle so the crate has a real caller; persistence and report correction remain in the next entries. Validate the chosen clock semantics with an isolated real sleep observation and publish uncertainty.
-
-**Major deliverables:**
-
-1. Injectable clock samples, host/boot identity and bounded suspension-quantity calculation with reset tests.
-2. Engine diagnostic sampling and isolated sleep acceptance procedure/results, without changing operational horizons.
-
-**Likely changed files:**
-
-- `tools/boss/engine/host-suspension/BUILD.bazel` (new)
-- `tools/boss/engine/host-suspension/Cargo.toml` (new)
-- `tools/boss/engine/host-suspension/src/lib.rs` (new)
-- `tools/boss/engine/host-suspension/src/macos.rs` (new)
-- `tools/boss/engine/host-suspension/src/tests.rs` (new)
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/Cargo.toml`
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/main.rs`
-- `tools/boss/engine/core/src/host_timing.rs` (new)
-- `Cargo.toml`
-- `Cargo.lock`
-- `MODULE.bazel.lock` (only if third-party metadata changes)
-- `tools/boss/docs/host-timing.md` (new)
-
-Estimated size: ~14 files / ~850 changed lines
-
-Effort: large
-
-Dependencies: none.
-
-### Persist execution guardrail events
-
-Scope: in-scope
-
-Add durable, idempotent wait lifecycle/expiry and successful stale-reap evidence with execution identity. Exercise the actual producers and restart reconciliation; this capability is deliberately independent of duration clocks and changes no timeout policies.
-
-**Major deliverables:**
-
-1. Typed event storage, wait generations, coverage start and unique keys with fresh/upgrade tests.
-2. Reap and expiry producer integration plus repeated-poll, renewal, cancellation and restart tests.
-
-**Likely changed files:**
-
-- `tools/boss/engine/work-db/src/execution_guardrails.rs` (new)
-- `tools/boss/engine/work-db/src/execution_guardrails_tests.rs` (new)
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/completion/src/wait_registry.rs`
-- `tools/boss/engine/core/src/stale_worker_sweep.rs`
-- `tools/boss/engine/core/src/stale_worker_sweep_tests.rs`
-- `tools/boss/engine/core/src/main.rs`
-- `tools/boss/engine/core/src/guardrail_reconcile.rs` (new)
-- `tools/boss/engine/core/src/lib.rs`
-
-Estimated size: ~12 files / ~1100 changed lines
-
-Effort: large
-
-Dependencies: none.
-
-### Persist host timing and engine availability evidence
-
-Scope: in-scope
-
-Connect host samples to work-db, execution boundaries and engine lifecycle, storing suspension brackets, session boundaries and uncertainty. This is an exercised capture subsystem; it must not claim precise crash or sleep edges that were not observed.
-
-**Major deliverables:**
-
-1. Additive indexed ledger and session storage with independent UTC migration and fresh/upgrade tests.
-2. Durable sampling at lifecycle/execution boundaries and restart recovery, tested through an isolated engine and bounded queries.
-
-**Likely changed files:**
-
-- `tools/boss/engine/work-db/src/host_timing.rs` (new)
-- `tools/boss/engine/work-db/src/host_timing_tests.rs` (new)
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/executions_runs.rs`
-- `tools/boss/engine/core/src/host_timing.rs`
-- `tools/boss/engine/core/src/main.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/host_timing.rs` (new)
-- `tools/boss/engine/core/src/storage_orchestration_tests/mod.rs`
-- `tools/boss/docs/host-timing.md`
-
-Estimated size: ~12 files / ~1100 changed lines
-
-Effort: large
-
-Dependencies: Add host clock sampling with an exercised engine caller; Persist execution guardrail events (shared migration/lifecycle integration order).
-
-### Expose corrected execution duration with uncertainty
-
-Scope: in-scope
-
-Project the ledger onto execution duration rows and aggregate only adequately covered samples. Add the separate engine-unavailable adjustment and diagnostic bounds, with overlap union, host matching and discontinuity handling; make these visible in CLI rows.
-
-**Major deliverables:**
-
-1. Sleep and engine-down overlap projection with quality, coverage start and nullable corrections.
-2. Report/CLI integration and persisted-ledger tests covering partial brackets, double subtraction, clock jumps, reboot and historical gaps.
-
-**Likely changed files:**
-
-- `tools/boss/engine/work-db/src/host_timing.rs`
-- `tools/boss/engine/work-db/src/host_timing_tests.rs`
-- `tools/boss/engine/work-db/src/cost_report_db.rs`
-- `tools/boss/engine/usage-report/src/record.rs`
-- `tools/boss/engine/usage-report/src/duration.rs`
-- `tools/boss/engine/usage-report/src/duration_tests.rs`
-- `tools/boss/protocol/src/types/cost_report.rs`
-- `tools/boss/protocol/src/types/usage_report.rs`
-- `tools/boss/engine/core/src/cost_report.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/cost_report.rs`
-- `tools/boss/cli/src/cost_cmds.rs`
-- `tools/boss/cli/src/cost_duration_tests.rs`
-
-Estimated size: ~12 files / ~950 changed lines
-
-Effort: large
-
-Dependencies: Report raw execution duration and coverage; Persist host timing and engine availability evidence.
-
-### Flag active measurements overlapping sleep
-
-Scope: in-scope
-
-Extend the repaired capture path to retain available turn boundary evidence and project sleep caveats. Keep provider-reported active totals unchanged; expose unknown timing and incomplete turns, and support a separately labelled sleep-clean active sample.
-
-**Major deliverables:**
-
-1. Turn evidence/caveat capture and storage without invented timestamps or duplicated turn identities.
-2. Report projection and CLI caveats with real-format fixtures covering absent bounds, nested turns and partial sleep brackets.
-
-**Likely changed files:**
-
-- `tools/boss/engine/core/src/run_cost.rs`
-- `tools/boss/engine/core/src/run_cost/turn_timing_tests.rs` (new)
-- `tools/boss/engine/work-db/src/turn_timing.rs` (new)
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/cost_report_db.rs`
-- `tools/boss/engine/usage-report/src/record.rs`
-- `tools/boss/engine/usage-report/src/duration.rs`
-- `tools/boss/engine/usage-report/src/duration_tests.rs`
-- `tools/boss/protocol/src/types/cost_report.rs`
-- `tools/boss/cli/src/cost_cmds.rs`
-
-Estimated size: ~13 files / ~1000 changed lines
-
-Effort: large
-
-Dependencies: existing active-time repair; Expose corrected execution duration with uncertainty.
-
-### Report experiment execution duration and operational guardrails
-
-Scope: in-scope
-
-Extend experiment outcomes and the CLI with execution-based duration distributions and persisted reap/expiry counters by actual execution driver, stage, kind and arm. Preserve the family outcome cohort and distinguish its driver attribution. Correct the blocking-waits documentation and basis/version guidance in the same change.
-
-**Major deliverables:**
-
-1. Execution cohort statistics, measured-family comparability, coverage-aware deltas and event denominators.
-2. CLI tables and integration tests for mixed drivers, missing measurements, ongoing executions and old instrumentation, plus corrected metric documentation.
-
-**Likely changed files:**
-
-- `tools/boss/protocol/src/types/cost_report.rs`
-- `tools/boss/engine/core/src/cost_report/outcomes.rs`
-- `tools/boss/engine/core/src/cost_report/duration_outcomes.rs` (new)
-- `tools/boss/engine/core/src/storage_orchestration_tests/experiment_outcomes.rs`
-- `tools/boss/engine/work-db/src/family_outcomes.rs`
-- `tools/boss/engine/work-db/src/family_outcomes_tests.rs`
-- `tools/boss/engine/work-db/src/execution_guardrails.rs`
-- `tools/boss/engine/usage-report/src/duration.rs`
-- `tools/boss/cli/src/cost_cmds.rs`
-- `tools/boss/cli/src/cost_experiment_tests.rs`
-- `tools/boss/docs/token-experiments.md`
-
-Estimated size: ~11 files / ~1200 changed lines
-
-Effort: large
-
-Dependencies: Persist execution guardrail events; Flag active measurements overlapping sleep (ordered shared report contract).
-
-### Show duration and guardrails in the Token Usage window
-
-Scope: in-scope
-
-Render server-computed distributions, coverage and clock caveats in Breakdown and Experiments with compatible decoding. Validate the genuine engine-to-app path and isolated captures, including missing/partial data; no client-side averaging of medians.
-
-**Major deliverables:**
-
-1. Breakdown duration detail and Experiments actual-driver/arm duration and counter rows, with units, basis, coverage and uncertainty.
-2. Decoder/render tests and isolated end-to-end fixtures/captures verifying CLI/app parity and older-engine unavailable states.
-
-**Likely changed files:**
-
-- `tools/boss/app-macos/Sources/TokenUsageCostModels.swift`
-- `tools/boss/app-macos/Sources/TokenUsageExperimentModels.swift`
-- `tools/boss/app-macos/Sources/TokenUsageDurationView.swift` (new)
-- `tools/boss/app-macos/Sources/TokenUsageWindow.swift`
-- `tools/boss/app-macos/Sources/TokenUsageTree.swift`
-- `tools/boss/app-macos/Sources/TokenUsageExperimentsView.swift`
-- `tools/boss/app-macos/Sources/TokenUsageExperimentComparison.swift`
-- `tools/boss/app-macos/Sources/TokenUsageCapture.swift`
-- `tools/boss/app-macos/Tests/BossTests/TokenUsageDurationTests.swift` (new)
-- `tools/boss/app-macos/Tests/BossTests/TokenUsageExperimentTests.swift`
-- `tools/boss/engine/usage-report/fixtures/token-usage-seed.sql`
-- `tools/boss/app-macos/BUILD.bazel`
-
-Estimated size: ~12 files / ~1200 changed lines
-
-Effort: large
-
-Dependencies: Report experiment execution duration and operational guardrails.
+The implementation therefore extends the original plan with native interruption recovery, subagent completeness, Linux/spoke clock reuse, explicit pending/excluded coverage states, the 95% comparison gate and indexed large-ledger recovery. The two acceptance items and Kiro coverage correction remain work to complete.
