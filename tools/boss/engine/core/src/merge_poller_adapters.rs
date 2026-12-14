@@ -71,6 +71,10 @@ impl MergeServices {
             live = live.with_main_aware_enabled(move || {
                 main_flags.is_enabled(boss_feature_flags::MERGE_INTENT_MAIN_AWARE_REVIEW_FLAG)
             });
+            let rename_flags = flags.clone();
+            live = live.with_rename_comparison_enabled(move || {
+                rename_flags.is_enabled(boss_feature_flags::MERGE_INTENT_COMPARE_RENAMES_FLAG)
+            });
             live = live.with_lockfile_verification_enabled(move || {
                 flags.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG)
             });

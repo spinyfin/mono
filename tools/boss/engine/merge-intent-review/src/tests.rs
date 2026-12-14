@@ -109,7 +109,7 @@ async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
         "The fix modified an unrelated module.",
         &["src/feature.rs", "src/unrelated.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
         .await
         .unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
@@ -153,7 +153,7 @@ async fn rebased_file_touched_by_main_is_not_flagged_out_of_scope() {
         "Feature logic changed during conflict resolution.",
         &["src/feature.rs", "src/caller.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
         .await
         .unwrap();
     assert!(
@@ -196,7 +196,7 @@ async fn rebased_repair_without_current_main_flags_unrelated_files() {
         "The fix modified an unrelated module.",
         &["src/feature.rs", "src/unrelated.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
         .await
         .unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
@@ -232,7 +232,9 @@ async fn reversed_owner_decision_escalates_to_owner_judgement() {
     let ctx = RepairReviewContext {
         owner_decisions: vec!["Question: Keep exponential backoff? -> Owner answered: Yes".into()],
     };
-    let decision = assess_comparison_with_context(&comparison, &model, &ctx).await.unwrap();
+    let decision = assess_comparison_with_context(&comparison, &model, &ctx, true)
+        .await
+        .unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
         panic!("expected owner judgement escalation, got {decision:?}");
     };
@@ -675,7 +677,13 @@ fn a_patchless_rename_retains_both_paths_and_blob_identity() {
     value["files"][0]["previous_filename"] = json!("old/feature.rs");
     value["files"][0]["patch"] = serde_json::Value::Null;
     value["files"][0]["sha"] = json!("blob-sha");
-    let parsed = source::parse_diff(&value, "head").unwrap();
+    let unified = "\
+diff --git a/old/feature.rs b/src/feature.rs
+similarity index 100%
+rename from old/feature.rs
+rename to src/feature.rs
+";
+    let parsed = source::parse_diff_with_unified(&value, "head", unified).unwrap();
     assert_eq!(parsed.files[0].path, "src/feature.rs");
     assert_eq!(parsed.files[0].previous_path.as_deref(), Some("old/feature.rs"));
     assert_eq!(parsed.files[0].status, "renamed");
@@ -945,31 +953,46 @@ fn normalization_preserves_content_carriage_returns() {
 }
 
 #[tokio::test]
-async fn patchless_renames_require_review_even_with_matching_blob_identity() {
-    for repaired_sha in ["approved-blob", "changed-blob"] {
-        let mut before = diff("base", "");
-        before["files"][0]["status"] = json!("renamed");
-        before["files"][0]["previous_filename"] = json!("old/feature.rs");
-        before["files"][0]["patch"] = serde_json::Value::Null;
-        before["files"][0]["sha"] = json!("approved-blob");
-        let mut after = before.clone();
-        after["files"][0]["sha"] = json!(repaired_sha);
-        let comparison = RangeDiff::new(
-            source::parse_diff(&before, "approved").unwrap(),
-            source::parse_diff(&after, "repaired").unwrap(),
-        );
-        let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
-        assert!(matches!(
-            assess_comparison(&comparison, &model).await.unwrap(),
-            Decision::NeedsReview(_)
-        ));
-        assert!(model.prompts.lock().unwrap().is_empty());
-        after["files"][0]["sha"] = serde_json::Value::Null;
-        assert!(matches!(
-            source::parse_diff(&after, "repaired"),
-            Err(SourceError::Incomplete(_))
-        ));
-    }
+async fn patchless_renames_with_matching_blob_identity_are_equivalent() {
+    let mut before = diff("base", "");
+    before["files"][0]["status"] = json!("renamed");
+    before["files"][0]["previous_filename"] = json!("old/feature.rs");
+    before["files"][0]["patch"] = serde_json::Value::Null;
+    before["files"][0]["sha"] = json!("approved-blob");
+    let unified = "\
+diff --git a/old/feature.rs b/src/feature.rs
+similarity index 100%
+rename from old/feature.rs
+rename to src/feature.rs
+";
+    let comparison = RangeDiff::new(
+        source::parse_diff_with_unified(&before, "approved", unified).unwrap(),
+        source::parse_diff_with_unified(&before, "repaired", unified).unwrap(),
+    );
+    let model = reviewer("needs_review", "must not be called", &["src/feature.rs"]);
+    assert!(matches!(
+        assess_comparison(&comparison, &model).await.unwrap(),
+        Decision::Equivalent(_)
+    ));
+    assert!(model.prompts.lock().unwrap().is_empty());
+    // Without unified-diff evidence, finalizing a patchless rename fails closed.
+    assert!(matches!(
+        source::parse_diff(&before, "repaired"),
+        Err(SourceError::Incomplete(detail)) if detail.contains("missing unified diff evidence")
+    ));
+}
+
+#[tokio::test]
+async fn a_patchless_rename_still_requires_a_blob_sha() {
+    let mut after = diff("base", "");
+    after["files"][0]["status"] = json!("renamed");
+    after["files"][0]["previous_filename"] = json!("old/feature.rs");
+    after["files"][0]["patch"] = serde_json::Value::Null;
+    after["files"][0]["sha"] = serde_json::Value::Null;
+    assert!(matches!(
+        source::parse_diff(&after, "repaired"),
+        Err(SourceError::Incomplete(_))
+    ));
 }
 
 #[tokio::test]
