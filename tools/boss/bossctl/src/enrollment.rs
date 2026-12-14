@@ -234,13 +234,7 @@ fn unix_secs(at: SystemTime) -> u64 {
 }
 
 fn age(span: Duration) -> String {
-    let secs = span.as_secs();
-    match secs {
-        0..=59 => format!("{secs}s"),
-        60..=3599 => format!("{}m", secs / 60),
-        3600..=86_399 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86_400),
-    }
+    crate::duration_fmt::format_compact_duration(i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]

@@ -161,19 +161,6 @@ fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
 
-fn format_compact_duration(elapsed_secs: i64) -> String {
-    let secs = elapsed_secs.max(0);
-    if secs >= 86_400 {
-        format!("{}d", secs / 86_400)
-    } else if secs >= 3_600 {
-        format!("{}h", secs / 3_600)
-    } else if secs >= 60 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
 fn format_local_date(epoch_s: i64) -> String {
     let formatted = boss_engine_utils::format_local::format_local_epoch(epoch_s);
     formatted.split('T').next().unwrap_or(&formatted).to_owned()
@@ -185,7 +172,7 @@ fn format_state_column(flag: &FeatureFlagSnapshot, now_epoch_s: i64) -> String {
         return state.to_owned();
     };
     if flag.state_since_exact {
-        let duration = format_compact_duration(now_epoch_s.saturating_sub(since));
+        let duration = crate::duration_fmt::format_compact_duration(now_epoch_s.saturating_sub(since));
         format!("{state} for {duration}")
     } else {
         format!("{state} since at least {}", format_local_date(since))

@@ -465,16 +465,32 @@ impl FeatureFlagsStore {
             }
         };
 
-        let (loaded_since, sidecar_existed) = match self.state_path() {
+        let (loaded_since, sidecar_existed, can_write_sidecar) = match self.state_path() {
             Some(ref sp) => match std::fs::read_to_string(sp) {
                 Ok(contents) => match toml::from_str::<StateFileShape>(&contents) {
-                    Ok(parsed) => (parsed.flags, true),
-                    // A corrupt sidecar must never break flag overrides.
-                    Err(_) => (BTreeMap::new(), false),
+                    Ok(parsed) => (parsed.flags, true, true),
+                    // A corrupt sidecar must never break flag overrides; rewrite it
+                    // with lower-bound records so subsequent loads see valid TOML.
+                    Err(err) => {
+                        eprintln!(
+                            "warning: could not parse feature flag duration metadata {}: {err}",
+                            sp.display()
+                        );
+                        (BTreeMap::new(), false, true)
+                    }
                 },
-                Err(_) => (BTreeMap::new(), false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), false, true),
+                // Preserve the on-disk sidecar on non-NotFound read errors (e.g. EACCES, EIO)
+                // so transient I/O failures do not overwrite exact timestamps with lower bounds.
+                Err(err) => {
+                    eprintln!(
+                        "warning: could not read feature flag duration metadata {}: {err}",
+                        sp.display()
+                    );
+                    (BTreeMap::new(), false, false)
+                }
             },
-            None => (BTreeMap::new(), false),
+            None => (BTreeMap::new(), false, false),
         };
 
         let now = self.now_epoch_secs();
@@ -505,7 +521,8 @@ impl FeatureFlagsStore {
             inner.state_since = reconciled.clone();
         }
 
-        if changed
+        if can_write_sidecar
+            && changed
             && let Some(sp) = self.state_path()
             && sp
                 .parent()

@@ -16,6 +16,7 @@ rust_library(
         "src/doctor.rs",
         "src/doctor_spawn.rs",
         "src/doctor_tests.rs",
+        "src/duration_fmt.rs",
         "src/enrollment.rs",
         "src/enrollment_tests.rs",
         "src/flags.rs",
