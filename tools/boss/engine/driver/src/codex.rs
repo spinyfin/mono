@@ -637,7 +637,7 @@ pub static CODEX_HOMES_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::n
 pub(crate) const CODEX_HOMES_DIR_NAME: &str = "boss-codex-homes";
 
 /// Filename of the hook-trust attestation JSON written next to the run home.
-const HOOK_TRUST_ATTESTATION_FILENAME: &str = "hook-trust-attestation.json";
+pub const HOOK_TRUST_ATTESTATION_FILENAME: &str = "hook-trust-attestation.json";
 
 // ---------------------------------------------------------------------------
 // Per-run CODEX_HOME path + runtime-state payload
@@ -1351,7 +1351,8 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
-fn toml_basic_string(s: &str) -> String {
+/// Format a string as a TOML basic string literal.
+pub fn toml_basic_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -1886,7 +1887,8 @@ fn python_c_to_script(command: &str) -> anyhow::Result<String> {
     Ok(format!("#!/usr/bin/env python3\n{body}\n"))
 }
 
-fn write_executable(path: &Path, body: &str) -> anyhow::Result<()> {
+/// Write `body` to `path` and mark it executable (`0o755`) on Unix.
+pub fn write_executable(path: &Path, body: &str) -> anyhow::Result<()> {
     fs::write(path, body).with_context(|| format!("writing {}", path.display()))?;
     #[cfg(unix)]
     {

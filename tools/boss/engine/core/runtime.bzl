@@ -90,6 +90,7 @@ def runtime_libraries():
         ]) + [
             "src/bg_coordinator/classification_rules.md",
             "src/bg_coordinator/guard.py",
+            "src/coordinator_tmux/coordinator_permissions.json",
             "//tools/boss/event-shim:src/main.rs",
             "//tools/boss/engine/driver:agy_blocked_marker_capture",
             "//tools/boss/engine/driver:agy_claude_sonnet_capture",
@@ -174,6 +175,7 @@ def runtime_libraries():
             "//tools/boss/engine/attachments",
             "//tools/boss/engine/automation-schedule",
             "//tools/boss/engine/ci-log-reader",
+            "//tools/boss/engine/codex-hook-trust",
             "//tools/boss/engine/codex-rollout",
             "//tools/boss/engine/codex-rollout-retention",
             "//tools/boss/engine/comment-classifier",

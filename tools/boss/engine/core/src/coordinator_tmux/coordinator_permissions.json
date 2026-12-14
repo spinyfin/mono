@@ -1,0 +1,27 @@
+{
+  "codex_project_doc_max_bytes": 262144,
+  "shell_allow": [
+    { "tokens": ["boss"], "claude_rule": "Bash(boss *)" },
+    { "tokens": ["bossctl"], "claude_rule": "Bash(bossctl *)" },
+    { "tokens": ["gh", "pr", "view"], "claude_rule": "Bash(gh pr view *)" },
+    { "tokens": ["gh", "pr", "list"], "claude_rule": "Bash(gh pr list *)" },
+    { "tokens": ["gh", "pr", "checks"], "claude_rule": "Bash(gh pr checks *)" },
+    { "tokens": ["gh", "pr", "comments"], "claude_rule": "Bash(gh pr comments *)" },
+    { "tokens": ["gh", "pr", "close"], "claude_rule": "Bash(gh pr close *)" },
+    { "tokens": ["gh", "pr", "comment"], "claude_rule": "Bash(gh pr comment *)" },
+    { "tokens": ["gh", "pr", "ready"], "claude_rule": "Bash(gh pr ready *)" },
+    { "tokens": ["gh", "pr", "edit"], "claude_rule": "Bash(gh pr edit *)" },
+    { "tokens": ["gh", "issue", "view"], "claude_rule": "Bash(gh issue view *)" },
+    { "tokens": ["gh", "issue", "list"], "claude_rule": "Bash(gh issue list *)" },
+    { "tokens": ["jj", "log"], "claude_rule": "Bash(jj log *)" },
+    { "tokens": ["jj", "status"], "claude_rule": "Bash(jj status)" },
+    { "tokens": ["jj", "diff"], "claude_rule": "Bash(jj diff *)" }
+  ],
+  "shell_prompt": [
+    {
+      "tokens": ["boss", "project", "delete"],
+      "justification": "Deleting a project is destructive and requires explicit operator confirmation."
+    }
+  ],
+  "claude_tools_allow": ["Read", "Glob", "Grep", "TodoWrite"]
+}

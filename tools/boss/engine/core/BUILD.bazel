@@ -20,6 +20,14 @@ filegroup(
     visibility = ["//tools/boss/app-macos:__pkg__"],
 )
 
+# Canonical coordinator command-preclearance policy and Codex doc-budget config.
+# Embedded via include_str! in codex_policy.rs; the macOS app generates Swift from it.
+filegroup(
+    name = "coordinator_permissions_json",
+    srcs = ["src/coordinator_tmux/coordinator_permissions.json"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)
+
 runtime_libraries()
 
 rust_library(

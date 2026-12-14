@@ -101,11 +101,13 @@ swift_library(
         exclude = [
             "Sources/CrashWatchdog/**/*.swift",
             "Sources/CoordinatorClassificationRules.swift",
+            "Sources/CoordinatorPermissionsPolicy.swift",
             "Sources/DriverRoutingLabels.swift",
             "Sources/EngineBinaryName.swift",
         ],
     ) + [
         ":coordinator_classification_rules_swift",
+        ":coordinator_permissions_policy_swift",
         ":driver_routing_labels_swift",
         ":engine_binary_name_swift",
     ],
@@ -716,7 +718,7 @@ macos_application(
 
 filegroup(
     name = "handoff_prompt_source",
-    srcs = ["Sources/Ghostty/BossPaneModel.swift"],
+    srcs = ["Sources/Ghostty/CoordinatorInstructions.swift"],
     visibility = ["//tools/boss/cli:__pkg__"],
 )
 
@@ -798,6 +800,32 @@ sh_test(
     data = [
         "Sources/CoordinatorClassificationRules.swift",
         ":coordinator_classification_rules_swift",
+    ],
+)
+
+# Shared coordinator permissions policy and Codex doc-budget config JSON is the
+# source of truth; SwiftPM/Xcode compile the checked-in copy.
+genrule(
+    name = "coordinator_permissions_policy_swift",
+    srcs = ["//tools/boss/engine/core:coordinator_permissions_json"],
+    outs = ["CoordinatorPermissionsPolicy.swift"],
+    cmd = "python3 $(location generate_coordinator_permissions_policy.py) $(SRCS) $@",
+    tools = ["generate_coordinator_permissions_policy.py"],
+)
+
+sh_test(
+    name = "coordinator_permissions_policy_swift_up_to_date_test",
+    size = "small",
+    srcs = ["swift_source_up_to_date_test.sh"],
+    args = [
+        "$(location Sources/CoordinatorPermissionsPolicy.swift)",
+        "$(location :coordinator_permissions_policy_swift)",
+        "//tools/boss/app-macos:coordinator_permissions_policy_swift",
+        "tools/boss/app-macos/Sources/CoordinatorPermissionsPolicy.swift",
+    ],
+    data = [
+        "Sources/CoordinatorPermissionsPolicy.swift",
+        ":coordinator_permissions_policy_swift",
     ],
 )
 
