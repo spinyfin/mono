@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use crate::*;
-use boss_protocol::{AiReviewBadge, AiReviewLastReview, AiReviewSeverityCounts, ReviewStage};
+use boss_protocol::{
+    AiReviewBadge, AiReviewLastReview, AiReviewSeverityCounts, NonBlockingFindingRouteAction,
+    NonBlockingReviewRoutingSummary, ReviewStage,
+};
 
 /// What an id list handed to the review queries names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +195,7 @@ pub(crate) fn fetch_badge_histories(
         Ok((
             row.get::<_, String>(0)?,
             ReviewBadgeHistory {
+                verdict_id: row.get(13)?,
                 findings_revision_id: row.get(9)?,
                 verdict_payload: row.get(10)?,
                 revision_description: row.get(11)?,
@@ -209,6 +213,7 @@ pub(crate) fn fetch_badge_histories(
                 current_outcome: row.get(12)?,
                 driver_wait: None,
                 driver_events: None,
+                non_blocking_routing: None,
             },
         ))
     })?;
@@ -242,6 +247,33 @@ pub(crate) fn fetch_badge_histories(
         if let Some(history) = history.get_mut(&row.get::<_, String>(0)?) {
             history.driver_wait = if show_wait { row.get(1)? } else { None };
             history.driver_events = row.get(2)?;
+        }
+    }
+    let non_blocking_verdicts: Vec<(String, String, u32)> = history
+        .values()
+        .filter_map(|h| {
+            let verdict_id = h.verdict_id.as_ref()?;
+            let head = h.head.as_deref()?;
+            let reviewed = h.reviewed_sha.as_deref()?;
+            let (outcome, _, count) = h.verdict.as_ref()?;
+            if head == reviewed && outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN && *count > 0 {
+                Some((verdict_id.clone(), reviewed.to_owned(), u32::try_from(*count).ok()?))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !non_blocking_verdicts.is_empty() {
+        let summaries = crate::review::non_blocking_finding_routing::fetch_routing_summaries_for_verdicts(
+            conn,
+            &non_blocking_verdicts,
+        )?;
+        for h in history.values_mut() {
+            if let Some(vid) = h.verdict_id.as_deref()
+                && let Some(summary) = summaries.get(vid)
+            {
+                h.non_blocking_routing = Some(summary.clone());
+            }
         }
     }
     Ok(history)
@@ -430,6 +462,7 @@ fn findings_markdown(history: &ReviewBadgeHistory, state: &str) -> Result<Option
 #[derive(bon::Builder, Clone, Debug)]
 #[builder(on(String, into))]
 pub struct ReviewBadgeHistory {
+    verdict_id: Option<String>,
     current_outcome: Option<String>,
     driver_wait: Option<String>,
     driver_events: Option<String>,
@@ -446,6 +479,9 @@ pub struct ReviewBadgeHistory {
     /// automatic review batch failed because no reviewer ever started; see
     /// [`failed_to_start_badges`].
     failed_to_start: Option<FailedReviewStart>,
+    /// Persisted routing summary for completed non-blocking findings on the
+    /// current head.
+    non_blocking_routing: Option<NonBlockingReviewRoutingSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -537,11 +573,73 @@ fn badge_presentation(
             "AI review found issues on the current PR head.".into(),
         ),
         AI_REVIEW_STATE_REVIEWED_ALL_CLEAR | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
-            if findings.is_some_and(|count| count > 0) => (
-            format!("AI review: {} non-blocking finding{}", findings.expect("positive count"), if findings == Some(1) { "" } else { "s" }),
-            "text.bubble",
-            "AI review reported findings but did not require a revision. Read the findings before merging.".into(),
-        ),
+            if findings.is_some_and(|count| count > 0) =>
+        {
+            let count = findings.expect("positive count");
+            let routing = history.and_then(|h| h.non_blocking_routing.as_ref());
+            if let Some(routing) = routing.filter(|r| r.routed_count > 0) {
+                let has_fix = routing
+                    .destinations
+                    .iter()
+                    .any(|d| d.action == NonBlockingFindingRouteAction::FixInPr);
+                let has_followup = routing
+                    .destinations
+                    .iter()
+                    .any(|d| d.action == NonBlockingFindingRouteAction::FollowUpAfterMerge);
+                if routing.remaining_count == 0 {
+                    let plural = if routing.total_count == 1 { "" } else { "s" };
+                    match (has_fix, has_followup) {
+                        (true, false) => (
+                            format!("AI review: {} finding{plural} sent to revision", routing.total_count),
+                            "checkmark.circle",
+                            format!(
+                                "All {} non-blocking finding{plural} were sent to a revision on this PR.",
+                                routing.total_count
+                            ),
+                        ),
+                        (false, true) => (
+                            format!("AI review: {} finding{plural} queued as follow-up", routing.total_count),
+                            "checkmark.circle",
+                            format!(
+                                "All {} non-blocking finding{plural} were queued as follow-up work after merge.",
+                                routing.total_count
+                            ),
+                        ),
+                        _ => (
+                            format!("AI review: {} finding{plural} routed", routing.total_count),
+                            "checkmark.circle",
+                            format!(
+                                "All {} non-blocking finding{plural} were routed to a revision and queued follow-up work.",
+                                routing.total_count
+                            ),
+                        ),
+                    }
+                } else {
+                    (
+                        format!(
+                            "AI review: {} remaining ({} routed)",
+                            routing.remaining_count, routing.routed_count
+                        ),
+                        "text.bubble",
+                        format!(
+                            "{} of {} non-blocking findings routed; {} remaining.",
+                            routing.routed_count, routing.total_count, routing.remaining_count
+                        ),
+                    )
+                }
+            } else {
+                (
+                    format!(
+                        "AI review: {} non-blocking finding{}",
+                        count,
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    "text.bubble",
+                    "AI review reported findings but did not require a revision. Read the findings before merging."
+                        .into(),
+                )
+            }
+        }
         AI_REVIEW_STATE_REVIEWED_ALL_CLEAR | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
             if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) => (
             "AI review: clean (unchanged)".into(),
@@ -620,6 +718,14 @@ fn badge_presentation(
         .and_then(|h| h.revision.as_ref())
         .map(|(name, status, _)| (Some(name.clone()), Some(live_revision_status_label(status).to_owned())))
         .unwrap_or((None, None));
+    let non_blocking_routing = if matches!(
+        state,
+        AI_REVIEW_STATE_REVIEWED_ALL_CLEAR | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
+    ) {
+        history.and_then(|h| h.non_blocking_routing.clone())
+    } else {
+        None
+    };
     let mut badge = AiReviewBadge {
         label,
         system_image: icon.into(),
@@ -634,6 +740,7 @@ fn badge_presentation(
         skip_gate_outcome: skip
             .filter(|outcome| crate::review_verdicts::SKIPPED_GATE_OUTCOMES.contains(outcome))
             .map(str::to_owned),
+        non_blocking_routing,
     };
     let Some(history) = history else { return badge };
     if let Some(events) = &history.driver_events {
@@ -693,6 +800,25 @@ fn badge_presentation(
                 badge.label = "Findings addressed".into();
                 badge.system_image = "checkmark.circle".into();
             }
+        }
+    }
+    if let Some(routing) = badge
+        .non_blocking_routing
+        .as_ref()
+        .filter(|r| !r.destinations.is_empty())
+    {
+        for dest in &routing.destinations {
+            let kind_label = match dest.action {
+                NonBlockingFindingRouteAction::FixInPr => "Revision",
+                NonBlockingFindingRouteAction::FollowUpAfterMerge => "Queued follow-up",
+            };
+            let status_label = live_revision_status_label(dest.status.as_str());
+            let n = dest.finding_ids.len();
+            let plural = if n == 1 { "" } else { "s" };
+            badge.tooltip.push_str(&format!(
+                "\n{kind_label}: {} ({status_label}) — {n} finding{plural}.",
+                dest.title
+            ));
         }
     }
     badge
@@ -950,7 +1076,8 @@ pub(crate) fn badge_histories_sql(placeholders: &str, key: ReviewKey) -> String 
                     SELECT 1 FROM work_executions e WHERE e.work_item_id = r.id
                     AND e.kind = 'revision_implementation' AND e.status = 'completed'),
                 r.id, p.payload_json, r.description,
-                (SELECT current.gate_outcome FROM pr_review_verdicts current WHERE current.id = {current_verdict})
+                (SELECT current.gate_outcome FROM pr_review_verdicts current WHERE current.id = {current_verdict}),
+                v.id
          FROM owners o JOIN tasks root ON root.id = o.id
          LEFT JOIN ranked v ON v.card = o.card AND v.rank = 1
          LEFT JOIN tasks r ON r.id = v.revision_task_id

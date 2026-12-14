@@ -60,6 +60,11 @@ pub const FAMILY_KEY_SQL: &str = concat!(
         JOIN pr_review_verdicts v INDEXED BY pr_review_verdicts_revision_idx
             ON v.work_item_id = f.id
         WHERE v.revision_task_id IS NOT NULL AND v.revision_task_id != ''
+        UNION
+        SELECT r.chain_root_id, r.destination_task_id
+        FROM owners o
+        JOIN pr_review_finding_routes r INDEXED BY idx_pr_review_finding_routes_root
+            ON r.chain_root_id = o.id
     ) m
     LEFT JOIN board_review_epoch e ON e.work_item_id = m.id
     ORDER BY m.root, m.id"

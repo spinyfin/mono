@@ -649,6 +649,20 @@ remaining_requests! {
         pr_number: i64,
     },
 
+    /// Owner-facing RPC: route all or selected non-blocking automated PR review
+    /// findings into a revision on the open PR. Omitting `finding_ids` routes
+    /// all unassigned eligible findings; an explicit empty list is rejected.
+    /// Replies with [`FrontendEvent::NonBlockingReviewFindingsRouted`] or
+    /// [`FrontendEvent::NonBlockingReviewFindingsRoutingRejected`].
+    FixNonBlockingReviewFindings {
+        work_item_id: String,
+        verdict_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finding_ids: Option<Vec<String>>,
+    },
+
     /// Boss-tier RPC: bring the worker pane hosting `run_id` to the
     /// front in the macOS app. Resolves `run_id → slot_id` via the
     /// engine's worker registry and forwards a `FocusWorkerPane`
@@ -656,6 +670,21 @@ remaining_requests! {
     /// `WorkError` if the run is unknown or has no allocated pane.
     FocusWorkerPane {
         run_id: String,
+    },
+
+    /// Owner-facing RPC: route all or selected non-blocking automated PR review
+    /// findings into dependent follow-up work gated on the PR owner / chain root
+    /// completing. Omitting `finding_ids` routes all unassigned eligible
+    /// findings; an explicit empty list is rejected. Replies with
+    /// [`FrontendEvent::NonBlockingReviewFindingsRouted`] or
+    /// [`FrontendEvent::NonBlockingReviewFindingsRoutingRejected`].
+    FollowUpNonBlockingReviewFindings {
+        work_item_id: String,
+        verdict_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finding_ids: Option<Vec<String>>,
     },
 
     /// Developer-mode Boss defect search, reference, or filing. Replies with GatekeeperEvent.
@@ -955,6 +984,18 @@ remaining_requests! {
     /// not found.
     GetIdea {
         id: String,
+    },
+
+    /// Read-only: fetch structured selectable non-blocking review findings and
+    /// their current routing state for a PR family, plus live routing
+    /// capability (`routing_enabled`). When `verdict_id` is omitted, resolves
+    /// the current-head completed non-blocking verdict for the work item's PR
+    /// family. Replies with [`FrontendEvent::NonBlockingReviewFindingsResult`]
+    /// or [`FrontendEvent::NonBlockingReviewFindingsRoutingRejected`].
+    GetNonBlockingReviewFindings {
+        work_item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict_id: Option<String>,
     },
 
     /// Read the `[backup.offsite]` off-machine backup configuration.

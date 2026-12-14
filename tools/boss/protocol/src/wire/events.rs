@@ -5,7 +5,11 @@
 //! this enum actually needs.
 
 use super::*;
-use crate::{ExperimentListEntry, LaunchPromptState, LaunchPromptSummary};
+use crate::{
+    ExperimentListEntry, LaunchPromptState, LaunchPromptSummary, NonBlockingFindingDestination,
+    NonBlockingFindingRouteAction, NonBlockingReviewRoutingRejectionReason, NonBlockingReviewRoutingSummary,
+    SelectableReviewFinding,
+};
 
 // Every payload must explicitly select reviewed pass-through or a typed hook.
 // Revisit worker exposure whenever a payload changes; passthrough is not a
@@ -1218,6 +1222,54 @@ pub enum FrontendEvent {
     /// engine binary.
     #[worker(passthrough)]
     MetricsShowLiveResult { entry: Option<MetricLiveEntry> },
+    /// Response to [`FrontendRequest::GetNonBlockingReviewFindings`]:
+    /// structured selectable findings, per-finding routing state, destination
+    /// summaries, and whether the runtime kill switch allows routing mutations.
+    #[worker(passthrough)]
+    NonBlockingReviewFindingsResult {
+        work_item_id: String,
+        chain_root_id: String,
+        verdict_id: String,
+        head_sha: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr_url: Option<String>,
+        routing_enabled: bool,
+        total_count: u32,
+        routed_count: u32,
+        remaining_count: u32,
+        findings: Vec<SelectableReviewFinding>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        destinations: Vec<NonBlockingFindingDestination>,
+    },
+    /// Response to [`FrontendRequest::FixNonBlockingReviewFindings`] or
+    /// [`FrontendRequest::FollowUpNonBlockingReviewFindings`]: newly routed and
+    /// already-routed finding IDs, created/existing destination items, and the
+    /// refreshed verdict-level routing summary.
+    #[worker(passthrough)]
+    NonBlockingReviewFindingsRouted {
+        work_item_id: String,
+        chain_root_id: String,
+        verdict_id: String,
+        head_sha: String,
+        action: NonBlockingFindingRouteAction,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        routed_finding_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        already_routed_finding_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        destinations: Vec<NonBlockingFindingDestination>,
+        summary: NonBlockingReviewRoutingSummary,
+    },
+    /// Typed refusal for non-blocking review finding reads/mutations (disabled
+    /// runtime switch, stale head, foreign verdict, invalid selection,
+    /// conflicting reroute, closed/merged PR).
+    #[worker(passthrough)]
+    NonBlockingReviewFindingsRoutingRejected {
+        work_item_id: String,
+        verdict_id: String,
+        reason: NonBlockingReviewRoutingRejectionReason,
+        message: String,
+    },
     /// Response to [`FrontendRequest::GetOffsiteBackup`] and
     /// [`FrontendRequest::SetOffsiteBackup`]: the persisted off-machine
     /// backup configuration.
@@ -2094,6 +2146,7 @@ impl FrontendEvent {
                 | FrontendEvent::WorkError { .. }
                 | FrontendEvent::DependencyCycleRejected { .. }
                 | FrontendEvent::ExecutionTranscriptUnavailable { .. }
+                | FrontendEvent::NonBlockingReviewFindingsRoutingRejected { .. }
                 | FrontendEvent::ProductDesignDocContent {
                     content: crate::DesignDocContent::Failed { .. },
                     ..
