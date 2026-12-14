@@ -1,7 +1,7 @@
 //! One-member pre-merge review batch support (`single_reviewer = 1`).
 //!
 //! Used by repeat pre-merge rounds (e.g. Light-tier delta re-reviews) that run
-//! one reviewer at `ReviewProfile::Light.model_tier()` with no
+//! one reviewer at the shared Solo defaults (`review_role_defaults`) with no
 //! consolidating supervisor, while keeping the batch's whole-PR
 //! `ReviewClassification` intact for post-merge eligibility and sharing the
 //! full batch verdict-application pipeline (cycle counting, stale-head guard,
@@ -12,10 +12,9 @@
 //! (the reserved-unit counts and admission checks), because a single-reviewer
 //! batch weighs less than a multi-leaf one.
 
-use anyhow::Result;
-use boss_protocol::{
-    ReviewBatch, ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewProfile,
-};
+use anyhow::{Result, anyhow};
+use boss_engine_effort::{ReviewSpawnRole, review_role_defaults};
+use boss_protocol::{ReviewBatch, ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase};
 use rusqlite::{Connection, Transaction, params};
 
 use crate::PendingEvents;
@@ -165,10 +164,11 @@ pub(crate) fn can_admit_review_batch_for_units_in_tx(
 }
 
 /// Build the sole `ClaudeReviewer` member for a one-member Light-tier
-/// pre-merge batch. Deliberately uses `ReviewProfile::Light.model_tier()`
-/// regardless of the batch's whole-PR `classification.profile` so the batch
-/// row retains the PR's real classification for post-merge eligibility while
-/// this repeat reviewer runs at Light tier (`sonnet`).
+/// pre-merge batch. Deliberately uses the shared Solo row
+/// ([`review_role_defaults`]) regardless of the batch's whole-PR
+/// `classification.profile` so the batch row retains the PR's real
+/// classification for post-merge eligibility while this repeat reviewer
+/// runs at the Solo Fast/Medium defaults.
 pub(crate) fn solo_pre_merge_member_input(
     registry: &boss_engine_driver::DriverRegistry,
     execution_id: String,
@@ -178,13 +178,18 @@ pub(crate) fn solo_pre_merge_member_input(
         .get(driver)
         .ok_or_else(|| anyhow::anyhow!("review batch driver {driver:?} is not registered"))?
         .descriptor();
+    let defaults = review_role_defaults(ReviewSpawnRole::Solo);
+    let model_tier = defaults
+        .model_tier
+        .ok_or_else(|| anyhow!("solo role defines a review model tier"))?;
+    let effort = defaults
+        .fixed_effort
+        .ok_or_else(|| anyhow!("solo role defines a fixed effort"))?;
     Ok(ReviewBatchMemberCreateInput::builder()
         .attempt(1)
-        .provider_effort("medium")
+        .provider_effort(effort.as_str())
         .requested_driver(driver)
-        .resolved_model((driver_descriptor.model_menu.review_model_for_tier)(
-            ReviewProfile::Light.model_tier(),
-        ))
+        .resolved_model((driver_descriptor.model_menu.review_model_for_tier)(model_tier))
         .role(ReviewBatchMemberRole::ClaudeReviewer)
         .status(ReviewBatchMemberStatus::Pending)
         .execution_id(execution_id)

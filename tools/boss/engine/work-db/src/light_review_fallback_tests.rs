@@ -16,6 +16,27 @@ fn solo(db: &WorkDb) -> (String, ReviewBatch, ReviewBatchMember) {
     (root.id, batch, members.remove(0))
 }
 
+fn solo_defaults() -> boss_engine_effort::ReviewRoleDefaults {
+    boss_engine_effort::review_role_defaults(boss_engine_effort::ReviewSpawnRole::Solo)
+}
+
+fn solo_effort() -> &'static str {
+    solo_defaults()
+        .fixed_effort
+        .expect("solo role defines a fixed effort")
+        .as_str()
+}
+
+fn solo_claude_model() -> &'static str {
+    let registry = boss_engine_driver::DriverRegistry::default();
+    let menu = &registry.get("claude").unwrap().descriptor().model_menu;
+    (menu.review_model_for_tier)(
+        solo_defaults()
+            .model_tier
+            .expect("solo role defines a review model tier"),
+    )
+}
+
 fn assert_agy(member: &ReviewBatchMember) {
     let registry = boss_engine_driver::DriverRegistry::default();
     let menu = &registry.get("agy").unwrap().descriptor().model_menu;
@@ -25,7 +46,7 @@ fn assert_agy(member: &ReviewBatchMember) {
         member.resolved_model,
         (menu.default_model_for_level)(boss_protocol::EffortLevel::Small)
     );
-    assert_eq!(member.provider_effort, "medium");
+    assert_eq!(member.provider_effort, solo_effort());
 }
 
 #[test]
@@ -79,7 +100,8 @@ fn runtime_switch_reresolves_parked_member_in_place_and_can_restore_claude() {
     let restored = db.review_batch_members(&batch.id).unwrap().remove(0);
     assert_eq!(restored.id, original.id);
     assert_eq!(restored.requested_driver, "claude");
-    assert_eq!(restored.resolved_model, "sonnet");
+    assert_eq!(restored.resolved_model, solo_claude_model());
+    assert_eq!(restored.provider_effort, solo_effort());
     assert!(
         db.review_batch(&batch.id)
             .unwrap()
@@ -143,7 +165,8 @@ fn recovered_claude_gets_new_batches_but_claimed_fallback_keeps_its_driver() {
     db.set_light_review_agy_fallback(true).unwrap();
     let (_, _, recovered) = solo(&db);
     assert_eq!(recovered.requested_driver, "claude");
-    assert_eq!(recovered.resolved_model, "sonnet");
+    assert_eq!(recovered.resolved_model, solo_claude_model());
+    assert_eq!(recovered.provider_effort, solo_effort());
 }
 
 #[test]

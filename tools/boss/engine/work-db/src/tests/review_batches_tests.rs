@@ -2439,12 +2439,34 @@ fn reap_inert_review_batches_reaps_a_stale_post_merge_batch_with_no_non_terminal
     );
 }
 
+#[test]
+fn solo_pre_merge_member_uses_shared_role_defaults() {
+    let registry = boss_engine_driver::DriverRegistry::default();
+    let input = crate::review_batch_solo::solo_pre_merge_member_input(&registry, "exec-1".into()).unwrap();
+    let defaults = boss_engine_effort::review_role_defaults(boss_engine_effort::ReviewSpawnRole::Solo);
+    let menu = &registry.get("claude").unwrap().descriptor().model_menu;
+    assert_eq!(
+        input.provider_effort,
+        defaults
+            .fixed_effort
+            .expect("solo role defines a fixed effort")
+            .as_str()
+    );
+    assert_eq!(
+        input.resolved_model,
+        (menu.review_model_for_tier)(defaults.model_tier.expect("solo role defines a review model tier"))
+    );
+    assert_eq!(input.role, ReviewBatchMemberRole::ClaudeReviewer);
+    assert_eq!(input.requested_driver, "claude");
+}
+
 /// [`WorkDb::create_post_merge_review_batch`] dispatches exactly one
 /// `PostMergeReviewer` execution at `large` effort (Opus/high — the task's
 /// dispatch policy for a solo landed-tree review), and is idempotent on the
 /// same `(cycle_root_id, PostMerge, merge_sha)` target — a redundant call
 /// (a racing or retried merge-poller trigger) must read back the existing
-/// batch rather than mint a second one.
+/// batch rather than mint a second one. The model tier comes from the
+/// shared PostMerge row even when the stored classification is Light.
 #[test]
 fn create_post_merge_review_batch_dispatches_the_sole_member_and_is_idempotent() {
     let db = WorkDb::open(temp_db_path("post-merge-batch-dispatch")).unwrap();
@@ -2470,6 +2492,18 @@ fn create_post_merge_review_batch_dispatches_the_sole_member_and_is_idempotent()
     assert_eq!(members[0].role, ReviewBatchMemberRole::PostMergeReviewer);
     assert_eq!(members[0].requested_driver, "claude");
     assert_eq!(members[0].provider_effort, "large");
+    assert_eq!(batch.classification.profile, ReviewProfile::Light);
+    let post_merge_defaults = boss_engine_effort::review_role_defaults(boss_engine_effort::ReviewSpawnRole::PostMerge);
+    let registry = boss_engine_driver::DriverRegistry::default();
+    let menu = &registry.get("claude").unwrap().descriptor().model_menu;
+    assert_eq!(
+        members[0].resolved_model,
+        (menu.review_model_for_tier)(
+            post_merge_defaults
+                .model_tier
+                .expect("post-merge role defines a review model tier")
+        )
+    );
     assert_eq!(members[0].execution_id.as_deref(), Some(executions[0].id.as_str()));
 
     match db

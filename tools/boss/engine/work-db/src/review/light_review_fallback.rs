@@ -1,8 +1,9 @@
 //! Re-resolve an unstarted solo review without creating another member or attempt.
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use boss_engine_effort::{ReviewSpawnRole, review_role_defaults};
 use boss_protocol::{
     EffortLevel, ExecutionStatus, ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
-    ReviewBatchStatus, ReviewProfile,
+    ReviewBatchStatus,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -71,15 +72,23 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
         .expect("registered review driver")
         .descriptor()
         .model_menu;
+    let defaults = review_role_defaults(ReviewSpawnRole::Solo);
+    let effort = defaults
+        .fixed_effort
+        .ok_or_else(|| anyhow!("solo role defines a fixed effort"))?;
     let model = if fallback {
         (menu.default_model_for_level)(EffortLevel::Small)
     } else {
-        (menu.review_model_for_tier)(ReviewProfile::Light.model_tier())
+        (menu.review_model_for_tier)(
+            defaults
+                .model_tier
+                .ok_or_else(|| anyhow!("solo role defines a review model tier"))?,
+        )
     };
     conn.execute(
-        "UPDATE pr_review_batch_members SET requested_driver=?2, resolved_model=?3, role=?4, provider_effort='medium', updated_at=?5
-         WHERE id=?1 AND (requested_driver != ?2 OR resolved_model != ?3 OR role != ?4 OR provider_effort != 'medium')",
-        params![member.id, driver, model, role.as_str(), now_string()],
+        "UPDATE pr_review_batch_members SET requested_driver=?2, resolved_model=?3, role=?4, provider_effort=?5, updated_at=?6
+         WHERE id=?1 AND (requested_driver != ?2 OR resolved_model != ?3 OR role != ?4 OR provider_effort != ?5)",
+        params![member.id, driver, model, role.as_str(), effort.as_str(), now_string()],
     )?;
     if fallback {
         // Both candidates are included so quota/credential parking names both.
