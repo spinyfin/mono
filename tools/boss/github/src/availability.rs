@@ -53,7 +53,7 @@ pub fn observe_output(result: &std::io::Result<std::process::Output>) {
 /// try such a request again; a refusal (a head that moved, a PR that is not
 /// mergeable) is GitHub's answer and is not matched.
 pub fn is_unanswered_failure(message: &str) -> bool {
-    if is_transport_error(message) {
+    if is_transport_error(message) || is_rate_limit_failure(message) {
         return true;
     }
     let message = message.to_ascii_lowercase();
@@ -68,11 +68,30 @@ pub fn is_unanswered_failure(message: &str) -> bool {
         "bad gateway",
         "service unavailable",
         "gateway time-out",
-        "rate limit",
-        "abuse detection",
     ]
     .iter()
     .any(|pattern| message.contains(pattern))
+}
+
+/// Primary/secondary GitHub throttling, including status and header diagnostics.
+/// A bare 403 is still a permission refusal unless throttling evidence accompanies it.
+pub fn is_rate_limit_failure(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "rate limit",
+        "rate_limit",
+        "http 429",
+        "http/1.1 429",
+        "http/2 429",
+        "retry-after:",
+        "abuse detection",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+        || message.lines().any(|line| {
+            line.split_once("x-ratelimit-remaining:")
+                .is_some_and(|(_, value)| value.trim() == "0")
+        })
 }
 
 fn is_transport_error(message: &str) -> bool {
@@ -184,5 +203,31 @@ mod tests {
         })
         .await;
         assert!(!outcomes.unreachable());
+    }
+}
+
+#[cfg(test)]
+mod merge_retry_classification_tests {
+    use super::*;
+    #[test]
+    fn rate_limit_signals_are_retryable_but_permissions_are_not() {
+        for message in [
+            "GraphQL: API rate limit already exceeded for user ID 401512.",
+            "HTTP 403: secondary rate limit",
+            "HTTP 429: Too Many Requests",
+            "HTTP/2 429 Too Many Requests",
+            "HTTP 403\nX-RateLimit-Remaining:0",
+            "HTTP 403\nRetry-After: 120",
+            "HTTP 403\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1798761600",
+            "rate_limit exceeded",
+            "use of closed network connection",
+            "connection reset by peer",
+        ] {
+            assert!(is_unanswered_failure(message), "{message}");
+        }
+        assert!(!is_unanswered_failure(
+            "HTTP 403: Resource not accessible by integration"
+        ));
+        assert!(!is_unanswered_failure("HTTP 401: Bad credentials"));
     }
 }

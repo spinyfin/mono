@@ -13,11 +13,11 @@ use boss_protocol::{
     MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
     MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_BLOCKED,
     MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_CHANGES_REQUESTED,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_REMERGE_LIMIT,
-    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
-    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
-    MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST, MERGE_POPOVER_ACTION_OPEN_REVISION,
-    MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS, MERGE_POPOVER_ACTION_REQUEST_MERGE,
+    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED,
+    MERGE_INTENT_REASON_REMERGE_UNANSWERED, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST,
+    MERGE_POPOVER_ACTION_OPEN_REVISION, MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS, MERGE_POPOVER_ACTION_REQUEST_MERGE,
     MERGE_POPOVER_ACTION_RESUME_DISPATCH, MERGE_POPOVER_ACTION_START_REVIEW, MERGE_POPOVER_ACTION_UNPARK,
     MERGE_POPOVER_ACTION_UNPARK_PROJECT, MergeIntent, MergePopoverStatus, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL,
     NEXT_ACTOR_HUMAN, Task, TaskRuntime, TaskStatus,
@@ -941,6 +941,20 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
         );
     }
     if requested {
+        if let Some(detail) = task
+            .merge_intent
+            .as_ref()
+            .filter(|i| i.is_active())
+            .and_then(|i| i.detail.as_deref())
+            .filter(|d| d.contains("; Boss will retry at "))
+        {
+            let summary = if detail.starts_with("GitHub rate limit;") {
+                "Merge: GitHub rate limit"
+            } else {
+                "Merge: GitHub unavailable"
+            };
+            return status(summary, detail, "progress", MergeStep::Boss);
+        }
         if let Some(continued) = continued_review_fix_detail {
             return status(
                 "Merge: continued",
@@ -1095,6 +1109,19 @@ pub(crate) fn resolve_ended_intent(
                 "Merge: request ended",
                 format!("{cause}\nCheck the pull request, then request the merge again when ready."),
                 default_tone,
+                ASK_AGAIN,
+            );
+        }
+        Some(MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED) => {
+            let cause = if raw.contains("GitHub rate limit") {
+                "GitHub rate limit"
+            } else {
+                "GitHub temporarily unavailable"
+            };
+            return status(
+                "Merge: retry limit reached",
+                format!("{cause} after six attempts. Merge again to retry."),
+                "attention",
                 ASK_AGAIN,
             );
         }

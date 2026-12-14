@@ -726,6 +726,7 @@ struct FakeDirectMergeExecutor {
     /// When set, GitHub refuses the merge request with this message.
     refusal: Option<String>,
     failure: Option<boss_engine_runtime::merge_when_ready::MergeFailure>,
+    unread_head: bool,
 }
 
 impl FakeDirectMergeExecutor {
@@ -735,6 +736,7 @@ impl FakeDirectMergeExecutor {
             head_sha: head_sha.to_owned(),
             refusal: None,
             failure: None,
+            unread_head: false,
         }
     }
 
@@ -764,6 +766,13 @@ impl boss_engine_runtime::merge_when_ready::DirectMergeExecutor for FakeDirectMe
     async fn execute(&self, pr_url: &str) -> anyhow::Result<boss_engine_runtime::merge_when_ready::DirectMergeSuccess> {
         self.calls.lock().unwrap().push(pr_url.to_owned());
         if let Some(failure) = &self.failure {
+            if let boss_engine_runtime::merge_when_ready::MergeFailure::NotAnswered(message) = failure {
+                let mut error = boss_engine_runtime::merge_when_ready::MergeNotAnswered::new(message);
+                if !self.unread_head {
+                    error.head_sha = Some(self.head_sha.clone());
+                }
+                return Err(error.into());
+            }
             return Err(failure.clone().into());
         }
         if let Some(message) = &self.refusal {
@@ -1659,4 +1668,135 @@ fn merge_audit_events(db: &boss_work_db::WorkDb, item: &str) -> Vec<serde_json::
         .filter(|row| row.property == "merge_intent")
         .map(|row| serde_json::from_str(row.new_value.as_deref().unwrap()).unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn direct_merge_rate_limit_accepts_standing_request_without_refusal_toast() {
+    for unread_head in [false, true] {
+        let server = MockServer::start().await;
+        let mut executor =
+            FakeDirectMergeExecutor::failing(boss_engine_runtime::merge_when_ready::MergeFailure::NotAnswered(
+                "GraphQL: API rate limit already exceeded for user ID 401512.".into(),
+            ));
+        executor.unread_head = unread_head;
+        let executor = Arc::new(executor);
+        let (state, _temp) = test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(executor));
+        let product = create_test_product_with_repo(
+            &state.work_db,
+            "retry-product",
+            Some("git@github.com:brianduff/flunge.git"),
+        );
+        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Retry merge");
+        let url = "https://github.com/brianduff/flunge/pull/993";
+        state
+            .work_db
+            .update_work_item(
+                &chore.id,
+                WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some(url.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        state
+            .work_db
+            .update_task_pr_poll_state(
+                &chore.id,
+                boss_work_db::PrPollStateInput {
+                    caller: "merge_retry_test",
+                    ci_required_state: "success",
+                    review_required_state: "approved",
+                    pr_mergeable_state: "mergeable",
+                    pr_head_sha: Some("displayed-head"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sink = make_session_sink();
+        handle_merge_when_ready(
+            dispatch_ctx(&state, &sink),
+            FrontendRequest::MergeWhenReady {
+                confirmed_revisions: vec![],
+                work_item_id: chore.id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            sink.next().await.unwrap().payload,
+            FrontendEvent::MergeWhenReadyAccepted { .. }
+        ));
+        let intent = state.work_db.active_merge_intent(&chore.id, url).unwrap().unwrap();
+        assert_eq!(
+            intent.approved_head_sha.as_deref(),
+            Some(if unread_head { "displayed-head" } else { "unused-head" })
+        );
+        assert!(
+            intent
+                .detail
+                .as_deref()
+                .unwrap()
+                .starts_with("GitHub rate limit; Boss will retry at ")
+        );
+        assert!(
+            !state
+                .work_db
+                .merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())
+                .unwrap()
+        );
+        assert!(
+            state
+                .work_db
+                .get_active_github_merge_intent(&chore.id, url)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_merge_rate_limit_refuses_immediately_when_transient_retry_kill_switch_is_off() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(FakeDirectMergeExecutor::failing(
+        boss_engine_runtime::merge_when_ready::MergeFailure::NotAnswered(
+            "GraphQL: API rate limit already exceeded for user ID 401512.".into(),
+        ),
+    ));
+    let (state, _temp) = test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(executor));
+    state
+        .feature_flags
+        .set(boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG, false)
+        .unwrap();
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "retry-off-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Retry merge off");
+    let url = "https://github.com/brianduff/flunge/pull/994";
+    state
+        .work_db
+        .update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sink = make_session_sink();
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            confirmed_revisions: vec![],
+            work_item_id: chore.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        sink.next().await.unwrap().payload,
+        FrontendEvent::WorkError { .. }
+    ));
+    assert!(state.work_db.active_merge_intent(&chore.id, url).unwrap().is_none());
 }

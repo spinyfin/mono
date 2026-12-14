@@ -12,6 +12,7 @@ scale_measurements = []
 [dependencies]
 boss-write-batch = { path = "../write-batch" }
 anyhow = { workspace = true }
+boss-backoff = { path = "../../backoff" }
 async-trait = { workspace = true }
 bon = { workspace = true }
 boss-board-projection = { path = "../board-projection" }

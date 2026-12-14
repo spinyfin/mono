@@ -2492,6 +2492,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bon",
+ "boss-backoff",
  "boss-board-projection",
  "boss-comment-anchor",
  "boss-conflict-diagnosis",

@@ -373,6 +373,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
                 boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
             }
+            if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
+                boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
+            }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
             }
@@ -484,6 +487,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
                 boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
+            }
+            if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
+                boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
             }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);

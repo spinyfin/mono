@@ -1473,6 +1473,9 @@ impl ServerState {
         boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG),
         );
+        merge_when_ready::set_merge_transient_retry_enabled(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG),
+        );
         boss_engine_merge_poller::set_sweep_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_SWEEP_FLAG),
         );

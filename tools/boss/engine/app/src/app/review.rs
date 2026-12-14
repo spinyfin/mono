@@ -395,6 +395,11 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     .release_deferred_conflict_on_refusal(true)
                     .kick_reconciler_on_error(false)
                     .recv_instant(recv_instant)
+                    .transient_retry_enabled(
+                        server_state
+                            .feature_flags
+                            .is_enabled(boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG),
+                    )
                     .build();
                 // Spawn the GitHub interaction so the main loop isn't blocked.
                 boss_task_scope::spawn(async move {
@@ -474,6 +479,10 @@ pub(super) struct DirectMergeArmRequest {
     /// transition.
     #[builder(default)]
     pub reply_already_sent: bool,
+    /// Mirrors the `merge_transient_retry` feature flag. When false, temporary
+    /// GitHub failures refuse the request immediately without scheduling a retry.
+    #[builder(default = merge_when_ready::merge_transient_retry_enabled())]
+    pub transient_retry_enabled: bool,
 }
 
 /// Persist confirmation, call `gh pr merge --auto --squash`, record the
@@ -499,6 +508,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         after_rebase,
         recv_instant,
         reply_already_sent,
+        transient_retry_enabled,
     } = req;
     tracing::info!(
         work_item_id = %work_item_id,
@@ -698,6 +708,21 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     .await;
             }
             tracing::info!(request_id = %request_id, elapsed_ms = publication_started.elapsed().as_secs_f64() * 1000.0, "merge request board publication completed");
+        }
+        Err(err) if err.is::<merge_when_ready::MergeNotAnswered>() && transient_retry_enabled => {
+            let error = err
+                .downcast_ref::<merge_when_ready::MergeNotAnswered>()
+                .expect("typed temporary error");
+            waiting::accept_retry(
+                &work_db,
+                publisher.as_ref(),
+                &event_bus,
+                (&product_id, &work_item_id, &pr_url),
+                (&sink, &request_id),
+                (error, &confirmation),
+                reply_already_sent,
+            )
+            .await;
         }
         Err(err)
             if err.is::<merge_when_ready::WaitingForChecks>()

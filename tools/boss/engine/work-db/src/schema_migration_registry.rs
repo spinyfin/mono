@@ -774,6 +774,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_evidence::migrate,
         },
         Migration {
+            id: crate::merge_retry::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::merge_retry::migrate,
+        },
+        Migration {
             id: merge_intent_audit::MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_intent_audit::migrate,

@@ -1788,6 +1788,10 @@ mod floor_tests {
             "20261130_1958_post_start_streak_state",
             Box::new(|c| super::super::post_start_streak::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::merge_retry::MIGRATION_ID,
+            Box::new(|c| super::super::merge_retry::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

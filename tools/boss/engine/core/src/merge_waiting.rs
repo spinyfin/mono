@@ -10,7 +10,8 @@ use boss_observation_contracts::{
 use boss_protocol::{
     MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
     MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_CHANGES_REQUESTED,
-    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED, MERGE_INTENT_REASON_CI_FIX_DECLINED, MERGE_INTENT_REASON_REMERGE_REFUSED,
+    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED, MERGE_INTENT_REASON_CI_FIX_DECLINED,
+    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_REMERGE_REFUSED,
 };
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -232,6 +233,11 @@ async fn resume(
     {
         return Ok(ResumeOutcome::Unchanged);
     }
+    if super::merge_transient_retry_enabled()
+        && !db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())?
+    {
+        return Ok(ResumeOutcome::Unchanged);
+    }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
     let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
     if let Err(err) = &result {
@@ -267,6 +273,15 @@ async fn resume(
                 &detail,
             )?;
             Ok(ResumeOutcome::Progressed)
+        }
+        Err(err) if err.is::<super::MergeNotAnswered>() && super::merge_transient_retry_enabled() => {
+            let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");
+            if super::schedule_merge_retry(db, &intent.id, error, boss_engine_utils::epoch_time::now_epoch_secs())? {
+                Ok(ResumeOutcome::Progressed)
+            } else {
+                pause(MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+                    format!("Merge paused: {} after six attempts. Merge again to retry.", error.retry_reason()))
+            }
         }
         // The poller saw checks pass and a ready merge state, but GitHub's
         // merge command still reported pending required checks.

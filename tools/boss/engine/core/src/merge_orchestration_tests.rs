@@ -5,7 +5,9 @@ enum Step {
     Probe(&'static str),
     /// `(mergeStateStatus, mergeable)`.
     ProbeMergeable(&'static str, &'static str),
+    ProbeUnanswered(&'static str),
     Checks(&'static str),
+    ChecksUnanswered(&'static str),
     Merge(MergeMode, Result<(), MergeFailure>),
 }
 struct Script(Mutex<VecDeque<Step>>);
@@ -20,6 +22,7 @@ impl MergeClient for Script {
         let (status, mergeable) = match self.next() {
             Step::Probe(status) => (status, "MERGEABLE"),
             Step::ProbeMergeable(status, mergeable) => (status, mergeable),
+            Step::ProbeUnanswered(message) => return Err(MergeNotAnswered::new(message).into()),
             _ => panic!("expected probe"),
         };
         Ok(MergeProbe::builder()
@@ -32,13 +35,12 @@ impl MergeClient for Script {
             .build())
     }
     async fn checks(&self, _: &str) -> Result<Vec<serde_json::Value>> {
-        let Step::Checks(bucket) = self.next() else {
-            panic!("expected checks")
-        };
-        if bucket == "none" {
-            return parse_required_checks(b"", b"no required checks reported");
+        match self.next() {
+            Step::ChecksUnanswered(message) => Err(MergeFailure::NotAnswered(message.into()).into()),
+            Step::Checks("none") => parse_required_checks(b"", b"no required checks reported"),
+            Step::Checks(bucket) => Ok(vec![serde_json::json!({"bucket": bucket})]),
+            _ => panic!("expected checks"),
         }
-        Ok(vec![serde_json::json!({"bucket": bucket})])
     }
     async fn merge(&self, _: &str, head: &str, mode: MergeMode) -> Result<(), MergeFailure> {
         assert_eq!(head, "head");
@@ -50,8 +52,12 @@ impl MergeClient for Script {
     }
 }
 async fn run(steps: Vec<Step>) -> Result<DirectMergeSuccess> {
+    run_with_head(steps, None).await
+}
+
+async fn run_with_head(steps: Vec<Step>, expected_head: Option<&str>) -> Result<DirectMergeSuccess> {
     let script = Script(Mutex::new(steps.into()));
-    let result = orchestrate(&script, "https://github.com/example/repo/pull/42", None).await;
+    let result = orchestrate(&script, "https://github.com/example/repo/pull/42", expected_head).await;
     assert!(script.0.lock().unwrap().is_empty(), "unused GitHub calls");
     result
 }
@@ -125,13 +131,30 @@ async fn checks_restarting_during_final_direct_attempt_are_verified() {
 
 #[test]
 fn absent_required_checks_are_distinct_from_unreadable_checks() {
+    assert!(
+        parse_required_checks(
+            b"",
+            b"no required checks reported on the 'fix-connection-timeout' branch"
+        )
+        .unwrap()
+        .is_empty()
+    );
     assert!(parse_required_checks(b"", b"no checks reported").unwrap().is_empty());
     assert_eq!(
-        parse_required_checks(b"", b"HTTP 502")
+        parse_required_checks(b"", b"garbled required-check payload")
             .unwrap_err()
             .downcast_ref::<MergeFailure>(),
         Some(&MergeFailure::RequiredChecksUnconfirmed)
     );
+}
+
+#[test]
+fn a_rate_limited_checks_call_is_unanswered() {
+    let err = parse_required_checks(b"", b"GraphQL: API rate limit already exceeded for user ID 401512.");
+    assert!(matches!(
+        err.unwrap_err().downcast_ref::<MergeFailure>(),
+        Some(MergeFailure::NotAnswered(message)) if message.contains("rate limit")
+    ));
 }
 
 #[tokio::test]
@@ -293,5 +316,52 @@ async fn an_unsettled_state_after_a_vague_refusal_holds_the_request_for_reconcil
             "must not be misclassified as WaitingForChecks"
         );
         assert_eq!(unsettled.head_sha, "head");
+    }
+}
+
+#[tokio::test]
+async fn temporary_merge_failure_retains_the_probed_head_without_fallback_calls() {
+    for ready in [true, false] {
+        let mut steps = vec![Step::Probe(if ready { "CLEAN" } else { "BLOCKED" })];
+        if !ready {
+            steps.push(Step::Checks("pass"));
+        }
+        steps.push(Step::Merge(
+            if ready { MergeMode::Direct } else { MergeMode::Auto },
+            Err(MergeFailure::NotAnswered("HTTP 429: API rate limit".into())),
+        ));
+        let error = run(steps).await.unwrap_err();
+        let temporary = error.downcast_ref::<MergeNotAnswered>().unwrap();
+        assert_eq!(temporary.head_sha.as_deref(), Some("head"));
+        assert!(temporary.to_string().contains("HTTP 429"));
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_probe_keeps_the_approved_head() {
+    let error = run_with_head(
+        vec![Step::ProbeUnanswered("GraphQL: API rate limit already exceeded")],
+        Some("approved-head"),
+    )
+    .await
+    .unwrap_err();
+    let temporary = error.downcast_ref::<MergeNotAnswered>().unwrap();
+    assert_eq!(temporary.head_sha.as_deref(), Some("approved-head"));
+}
+
+#[tokio::test]
+async fn unanswered_verification_keeps_the_probed_head() {
+    for extra in [
+        vec![Step::ProbeUnanswered("GraphQL: API rate limit already exceeded")],
+        vec![
+            Step::Probe("BLOCKED"),
+            Step::ChecksUnanswered("GraphQL: API rate limit already exceeded"),
+        ],
+    ] {
+        let mut steps = blocked();
+        steps.extend(extra);
+        let error = run(steps).await.unwrap_err();
+        let temporary = error.downcast_ref::<MergeNotAnswered>().unwrap();
+        assert_eq!(temporary.head_sha.as_deref(), Some("head"));
     }
 }
