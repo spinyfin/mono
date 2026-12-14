@@ -1675,7 +1675,9 @@ pub async fn compose_worker_spawn(
             let mut remediation_review_ctx: Option<crate::pr_review::RemediationReviewContext> = None;
 
             if pr_review_context.is_none()
-                && remediation_review_scope.is_some()
+                && (remediation_review_scope.is_some()
+                    || (remediation_diff_review_enabled
+                        && member_and_batch.as_ref().is_some_and(|(_, batch)| batch.explicit)))
                 && let Some((_, batch)) = member_and_batch.as_ref()
                 && let Ok(pr_number) = u64::try_from(batch.pr_number)
             {
@@ -1857,7 +1859,10 @@ pub async fn compose_worker_spawn(
                     }
                 }
             } else if let Some(ref mut ctx) = pr_review_context
-                && let Some(diff) = fetch_pr_diff(pr_url, &diff_args).await
+                && let Some(diff) = match delta_diff_source.as_deref() {
+                    Some(src) => src.fetch_pr_diff(pr_url).await,
+                    None => fetch_pr_diff(pr_url, &diff_args).await,
+                }
             {
                 // Mechanical assist for the agent-isms "Boss-construct
                 // references" sub-rule: sweep the diff's added lines for bare

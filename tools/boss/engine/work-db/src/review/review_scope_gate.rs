@@ -1123,6 +1123,16 @@ impl WorkDb {
         let pr_title = recorded_pr_title(&tx, &[origin.id.as_str(), cycle_root_id])?;
         let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
         let question_text = question_text(pr_number, findings.len());
+        // Task reads include the inherited product repository. Only copy an
+        // actual task override; resubmitting an inherited URL is rejected.
+        let repo_override = if query_product(&tx, &origin.product_id)?
+            .and_then(|product| product.repo_remote_url)
+            .is_some_and(|url| !url.trim().is_empty())
+        {
+            None
+        } else {
+            origin.repo_remote_url.clone()
+        };
         let chore = insert_chore_with_project_in_tx(
             &tx,
             CreateChoreInput::builder()
@@ -1134,7 +1144,7 @@ impl WorkDb {
                 .force_duplicate(true)
                 .maybe_origin_task_short_id(owner.short_id)
                 .origin_pr_number(pr_number)
-                .maybe_repo_remote_url(origin.repo_remote_url.clone())
+                .maybe_repo_remote_url(repo_override)
                 .build(),
             origin.project_id.as_deref(),
         )?;
