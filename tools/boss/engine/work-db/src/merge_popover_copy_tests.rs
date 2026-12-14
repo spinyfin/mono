@@ -1,0 +1,258 @@
+use super::*;
+use boss_protocol::{TaskKind, TaskStatus};
+
+fn requested_card() -> Task {
+    Task::builder()
+        .id("card")
+        .product_id("product")
+        .name("Change")
+        .description("")
+        .created_at("")
+        .updated_at("")
+        .kind(TaskKind::Chore)
+        .status(TaskStatus::InReview)
+        .pr_url("https://github.com/example/repo/pull/42")
+        .merge_queue_state("auto_merge_enabled")
+        .ai_review_state("reviewed_all_clear")
+        .build()
+}
+
+fn rendered_copy(task: &Task, summary: &str, responsibility: &str) -> MergePopoverStatus {
+    let status = resolve(task, None);
+    assert_eq!(status.summary, summary);
+    assert_eq!(status.next_step.as_deref(), Some(responsibility));
+    // These are the two text blocks rendered by the merge popover. The detail
+    // explains progress or a concrete action; only the step assigns responsibility.
+    let rendered = format!("{}\n{}", status.detail, status.next_step.as_deref().unwrap());
+    assert_eq!(rendered.matches("Waiting on ").count(), 1, "{rendered}");
+    assert!(!status.detail.contains("You do not need"), "{rendered}");
+    assert!(!status.detail.contains("you do not need"), "{rendered}");
+    assert!(!status.detail.contains("Nothing is needed"), "{rendered}");
+    assert!(!status.detail.contains("before taking further action"), "{rendered}");
+    status
+}
+
+#[test]
+fn queued_copy_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.merge_queue_state = Some("queued".into());
+    let status = rendered_copy(
+        &task,
+        "Merge: in queue",
+        "Waiting on the merge queue. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains("has been added to the merge queue"));
+}
+
+#[test]
+fn checks_copy_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.ci_required_state = Some("in_progress".into());
+    let status = rendered_copy(
+        &task,
+        "Merge: waiting for checks",
+        "Waiting on required checks. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains("Required checks are running"));
+}
+
+#[test]
+fn review_copy_assigns_responsibility_once() {
+    for review in ["reviewing", "review_queued", "stale", "not_reviewed"] {
+        let mut task = requested_card();
+        task.ai_review_state = Some(review.into());
+        rendered_copy(
+            &task,
+            "Merge: waiting for AI review",
+            "Waiting on Boss. Nothing is needed from you.",
+        );
+    }
+}
+
+#[test]
+fn merging_copy_assigns_responsibility_once() {
+    let status = rendered_copy(
+        &requested_card(),
+        "Merge: requested",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains("Your merge request remains active"));
+}
+
+#[test]
+fn review_needed_copy_keeps_owner_responsibility() {
+    let mut task = requested_card();
+    task.ai_review_state = Some("reviewed_with_findings".into());
+    let status = rendered_copy(&task, "Merge: review findings need attention", "Waiting on you.");
+    assert!(status.detail.contains("Open the review findings"));
+    assert_eq!(
+        status.action.as_deref(),
+        Some(MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS)
+    );
+}
+
+#[test]
+fn conflict_copy_keeps_owner_responsibility() {
+    let mut task = requested_card();
+    task.pr_mergeable_state = Some("conflicting".into());
+    let status = rendered_copy(&task, "Merge: conflict needs attention", "Waiting on you.");
+    assert!(status.detail.contains("Resolve the conflicts"));
+}
+
+#[test]
+fn failed_copy_keeps_owner_responsibility() {
+    let mut task = requested_card();
+    task.ci_required_state = Some("fail".into());
+    let status = rendered_copy(&task, "Merge: checks failed", "Waiting on you.");
+    assert!(status.detail.contains("inspect the failures"));
+    assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST));
+}
+
+#[test]
+fn automatic_conflict_repair_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.merge_queue_state = Some("resolving_conflicts".into());
+    let status = rendered_copy(
+        &task,
+        "Merge: resolving conflicts",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    assert_eq!(status.detail, "Boss is fixing the merge conflict.");
+    task.merge_revision_work = Some("retry repair".into());
+    let status = rendered_copy(
+        &task,
+        "Merge: resolving conflicts",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    assert_eq!(status.detail, "Boss is fixing the merge conflict (retry repair).");
+}
+
+#[test]
+fn automatic_check_repair_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.ci_required_state = Some("fail".into());
+    task.merge_queue_detail = Some(r#"{"source":"ci_repair"}"#.into());
+    rendered_copy(
+        &task,
+        "Merge: repairing checks",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    task.ci_required_state = None;
+    task.merge_queue_detail = Some(r#"{"source":"ci_repair","paused_label":"Repairing checks"}"#.into());
+    rendered_copy(
+        &task,
+        "Merge: repairing checks",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+}
+
+#[test]
+fn automatic_check_retry_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.ci_required_state = Some("fail".into());
+    task.ci_failure_classifications.push(
+        boss_protocol::CiFailureClassification::builder()
+            .id("retry")
+            .work_item_id("card")
+            .pr_url(task.pr_url.as_deref().unwrap())
+            .head_sha("head")
+            .check_name("Build")
+            .job_id("job")
+            .verdict("infra")
+            .decision("retried")
+            .created_at("1")
+            .build(),
+    );
+    rendered_copy(
+        &task,
+        "Merge: retrying checks",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+}
+
+#[test]
+fn boss_progress_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.merge_blocking_state = Some(Box::new(
+        boss_protocol::MergeBlockingState::builder()
+            .kind("merge_blocked")
+            .badge_label("Waiting")
+            .status_line("Waiting")
+            .tooltip("Waiting")
+            .next_actor("boss")
+            .build(),
+    ));
+    rendered_copy(
+        &task,
+        "Merge: waiting for Boss",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+}
+
+#[test]
+fn held_and_continued_requests_assign_responsibility_once() {
+    let mut task = requested_card();
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url(task.pr_url.as_deref().unwrap())
+            .status("active")
+            .requested_at("1")
+            .reason(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+            .build(),
+    );
+    rendered_copy(
+        &task,
+        "Merge: held for review fix",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    let continued = format!("{MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX}Only the retry test changed.");
+    task.merge_intent.as_mut().unwrap().reason = None;
+    task.merge_intent.as_mut().unwrap().detail = Some(continued.clone());
+    let status = rendered_copy(
+        &task,
+        "Merge: continued",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains(&continued));
+    task.merge_queue_state = Some("queued".into());
+    let status = rendered_copy(
+        &task,
+        "Merge: in queue",
+        "Waiting on the merge queue. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains(&continued));
+}
+
+#[test]
+fn required_approval_copy_keeps_owner_responsibility() {
+    let mut task = requested_card();
+    task.review_required_state = Some("required".into());
+    let status = rendered_copy(&task, "Merge: approval required", "Waiting on you.");
+    assert!(status.detail.contains("needs an approving review"));
+    assert!(status.detail.contains("will continue once approved"));
+}
+
+#[test]
+fn repair_review_copy_keeps_owner_responsibility() {
+    let mut task = requested_card();
+    task.merge_queue_state = None;
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url(task.pr_url.as_deref().unwrap())
+            .status("needs_review")
+            .requested_at("1")
+            .detail("Review before merging: The automatic repair changed retry behavior.")
+            .build(),
+    );
+    let status = rendered_copy(&task, "Merge: review needed", "Waiting on you.");
+    assert!(
+        status
+            .detail
+            .contains("Review these changes, then request the merge again")
+    );
+    assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
+}

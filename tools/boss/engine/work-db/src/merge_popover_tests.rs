@@ -54,6 +54,7 @@ fn queue_conflict_waits_for_durable_reconciliation_before_showing_review_wait() 
     let result = resolve_with_admission(&task, None, None, true);
     assert_eq!(result.summary, "Merge: waiting for AI review");
     assert!(result.detail.contains("scheduling AI review"));
+    assert!(result.detail.contains("Your merge request remains active"));
     assert!(!result.detail.contains("resolve"));
     assert!(!result.detail.contains("0610e17"));
 }
@@ -280,7 +281,7 @@ fn recovered_queue_eviction_continues_the_active_request() {
     task.ci_required_state = Some("success".into());
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: requested");
-    assert!(result.detail.contains("do not need to request"));
+    assert!(result.detail.contains("Your merge request remains active"));
     task.ci_required_state = Some("in_progress".into());
     assert_eq!(resolve(&task, None).summary, "Merge: waiting for checks");
     task.ci_required_state = Some("success".into());
