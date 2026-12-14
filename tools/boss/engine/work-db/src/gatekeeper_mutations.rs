@@ -128,7 +128,18 @@ impl WorkDb {
                     // and then updating autostart.
                     input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
-                    let task = insert_chore_in_tx_as_actor_with_provenance(tx, input, ACTOR, Some(&event.id))?;
+                    let creation_provenance = crate::work_provenance::CreationProvenance::builder()
+                        .source_kind("gatekeeper_followup")
+                        .gatekeeper_event_id(&event.id)
+                        .handled_work_item_id(&event.work_item_id)
+                        .build();
+                    let task = insert_chore_in_tx_with_creation_provenance(
+                        tx,
+                        input,
+                        ACTOR,
+                        Some(&event.id),
+                        Some(&creation_provenance),
+                    )?;
                     let id = task.id.clone();
                     (
                         FrontendEvent::WorkItemCreated {
@@ -159,7 +170,18 @@ impl WorkDb {
                     )?;
                     input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
-                    let task = insert_task_in_tx_as_actor_with_provenance(tx, input, ACTOR, Some(&event.id))?;
+                    let creation_provenance = crate::work_provenance::CreationProvenance::builder()
+                        .source_kind("gatekeeper_followup")
+                        .gatekeeper_event_id(&event.id)
+                        .handled_work_item_id(&event.work_item_id)
+                        .build();
+                    let task = insert_task_in_tx_with_creation_provenance(
+                        tx,
+                        input,
+                        ACTOR,
+                        Some(&event.id),
+                        Some(&creation_provenance),
+                    )?;
                     let id = task.id.clone();
                     (
                         FrontendEvent::WorkItemCreated {
@@ -201,13 +223,20 @@ impl WorkDb {
                     }
                     input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
-                    let task = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor_with_provenance(
+                    let creation_provenance = crate::work_provenance::CreationProvenance::builder()
+                        .source_kind("gatekeeper_revision")
+                        .gatekeeper_event_id(&event.id)
+                        .handled_work_item_id(&event.work_item_id)
+                        .source_work_item_id(&input.parent_task_id)
+                        .build();
+                    let task = crate::revision_helpers::assert_parent_revisable_and_insert_with_creation_provenance(
                         pending,
                         tx,
                         input,
                         self.pr_state_checker.as_ref(),
                         ACTOR,
                         Some(&event.id),
+                        Some(&creation_provenance),
                     )?;
                     let id = task.id.clone();
                     (

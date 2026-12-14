@@ -978,6 +978,10 @@ mod wait_diagnostics;
 mod wait_root;
 pub mod work_dependencies;
 mod work_item_history;
+pub mod work_provenance;
+mod work_provenance_assembler;
+#[cfg(test)]
+mod work_provenance_tests;
 mod workitems;
 
 // ---- local re-exports ----

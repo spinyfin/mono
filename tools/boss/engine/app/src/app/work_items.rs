@@ -594,6 +594,32 @@ async fn finish_create_work_item(
     }
 }
 
+/// Build structured creation provenance for coordinator-originated RPC creates.
+/// Retains available session/chat generation identity and request timestamp
+/// without inventing a user message id.
+fn rpc_creation_provenance(
+    server_state: &ServerState,
+    actor: &str,
+    session_id: &str,
+) -> Option<boss_work_db::work_provenance::CreationProvenance> {
+    if actor != boss_protocol::LAST_STATUS_ACTOR_BOSS {
+        return None;
+    }
+    let live_chat = server_state.live_coordinator_chat_service();
+    let generation_id = live_chat.as_ref().map(|svc| svc.generation_id().to_owned());
+    let transport = if live_chat.is_some() { "chat" } else { "terminal" };
+    let sent_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
+    Some(
+        boss_work_db::work_provenance::CreationProvenance::builder()
+            .source_kind("coordinator_rpc")
+            .coordinator_session_id(session_id)
+            .maybe_coordinator_generation_id(generation_id)
+            .coordinator_sent_at(sent_at)
+            .coordinator_transport(transport)
+            .build(),
+    )
+}
+
 pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -617,7 +643,10 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
     repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut [&mut input.repo_remote_url]).await;
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_task").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
-        .and_then(|actor| work_db.create_task_as_actor_with_provenance(input, actor, Some(&provenance)))
+        .and_then(|actor| {
+            let creation_prov = rpc_creation_provenance(&server_state, actor, &session_id);
+            work_db.create_task_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
+        })
         .map(WorkItem::Task);
     finish_create_work_item(
         &server_state,
@@ -652,7 +681,10 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
     repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut [&mut input.repo_remote_url]).await;
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_chore").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
-        .and_then(|actor| work_db.create_chore_as_actor_with_provenance(input, actor, Some(&provenance)))
+        .and_then(|actor| {
+            let creation_prov = rpc_creation_provenance(&server_state, actor, &session_id);
+            work_db.create_chore_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
+        })
         .map(WorkItem::Chore);
     finish_create_work_item(
         &server_state,
@@ -673,6 +705,7 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
         sink,
         session_id,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let FrontendRequest::CreateManyTasks { mut input } = req else {
@@ -691,8 +724,28 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
             let mut fields: Vec<&mut Option<String>> = input.items.iter_mut().map(|i| &mut i.repo_remote_url).collect();
             repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut fields).await;
         }
+        let resolved_actor = resolve_status_actor(&server_state, peer_pid);
+        let batch_actor = if resolved_actor == boss_protocol::LAST_STATUS_ACTOR_BOSS {
+            boss_protocol::LAST_STATUS_ACTOR_BOSS
+        } else {
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE
+        };
+        let creation_prov = rpc_creation_provenance(&server_state, batch_actor, &session_id);
+        let provenance = resolve_write_basis(
+            &server_state,
+            peer_pid,
+            &session_id,
+            &request_id,
+            "rpc:create_many_tasks",
+        )
+        .await;
         handle_create_many(
-            work_db.create_many_tasks(input),
+            work_db.create_many_tasks_with_creation_provenance(
+                input,
+                batch_actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+            ),
             "tasks_created",
             WorkItem::Task,
             &server_state,
@@ -711,6 +764,7 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
         sink,
         session_id,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let FrontendRequest::CreateManyChores { mut input } = req else {
@@ -729,8 +783,28 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
             let mut fields: Vec<&mut Option<String>> = input.items.iter_mut().map(|i| &mut i.repo_remote_url).collect();
             repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut fields).await;
         }
+        let resolved_actor = resolve_status_actor(&server_state, peer_pid);
+        let batch_actor = if resolved_actor == boss_protocol::LAST_STATUS_ACTOR_BOSS {
+            boss_protocol::LAST_STATUS_ACTOR_BOSS
+        } else {
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE
+        };
+        let creation_prov = rpc_creation_provenance(&server_state, batch_actor, &session_id);
+        let provenance = resolve_write_basis(
+            &server_state,
+            peer_pid,
+            &session_id,
+            &request_id,
+            "rpc:create_many_chores",
+        )
+        .await;
         handle_create_many(
-            work_db.create_many_chores(input),
+            work_db.create_many_chores_with_creation_provenance(
+                input,
+                batch_actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+            ),
             "chores_created",
             WorkItem::Chore,
             &server_state,
@@ -2055,7 +2129,15 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequ
     )
     .await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
-        .and_then(|actor| work_db.create_investigation_as_actor_with_provenance(input, actor, Some(&provenance)))
+        .and_then(|actor| {
+            let creation_prov = rpc_creation_provenance(&server_state, actor, &session_id);
+            work_db.create_investigation_with_creation_provenance(
+                input,
+                actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+            )
+        })
         .map(WorkItem::Task);
     finish_create_work_item(
         &server_state,
@@ -2088,11 +2170,13 @@ pub(super) async fn handle_create_revision(ctx: Dispatch, req: FrontendRequest) 
         resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_revision").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            work_db.create_revision_as_actor_with_provenance(
+            let creation_prov = rpc_creation_provenance(&server_state, actor, &session_id);
+            work_db.create_revision_with_creation_provenance(
                 input,
                 server_state.pr_state_checker.as_ref(),
                 actor,
                 Some(&provenance),
+                creation_prov.as_ref(),
             )
         })
         .map(WorkItem::Task);

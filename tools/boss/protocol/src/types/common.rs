@@ -505,6 +505,10 @@ pub const AUTOMATIC_REVISION_PREFIXES: &[&str] = &[
     CREATED_VIA_CI_FIX_PREFIX,
     CREATED_VIA_PR_REVIEW_PREFIX,
 ];
+/// Stamp for work items created by an audited background coordinator mutation.
+pub const CREATED_VIA_BG_COORDINATOR: &str = "bg_coordinator";
+/// Stamp for Boss defect chores filed by the background coordinator.
+pub const CREATED_VIA_BG_COORDINATOR_BOSS_BUG: &str = "bg_coordinator:boss_bug";
 /// Prefix for tasks/chores created when the unattended background coordinator
 /// automatically accepts a worker follow-up proposal:
 /// `bg_coordinator:followup_proposal:<proposal_or_attention_id>`.
@@ -534,6 +538,8 @@ pub const KNOWN_CREATED_VIA: &[&str] = &[
     CREATED_VIA_ENGINE_AUTO,
     CREATED_VIA_EXTERNAL_TRACKER_SYNC,
     CREATED_VIA_ATTENTION,
+    CREATED_VIA_BG_COORDINATOR,
+    CREATED_VIA_BG_COORDINATOR_BOSS_BUG,
     CREATED_VIA_UNKNOWN,
 ];
 

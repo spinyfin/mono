@@ -716,6 +716,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: file_count_allowance::migrate,
         },
         Migration {
+            id: work_provenance::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: work_provenance::migrate,
+        },
+        Migration {
             id: "20261204_2100_finding_decision_explanations".into(),
             legacy_version: None,
             apply: finding_decision::migrate,

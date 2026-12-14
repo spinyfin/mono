@@ -407,10 +407,22 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
+                && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
+                && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -574,10 +586,22 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
+                && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
+                && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

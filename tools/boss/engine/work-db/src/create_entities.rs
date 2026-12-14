@@ -331,9 +331,21 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
+        self.create_task_with_creation_provenance(input, actor, provenance, None)
+    }
+
+    /// [`Self::create_task_as_actor_with_provenance`] with structured
+    /// creation-time provenance (for example coordinator session context).
+    pub fn create_task_with_creation_provenance(
+        &self,
+        input: CreateTaskInput,
+        actor: &str,
+        provenance: Option<&str>,
+        creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    ) -> Result<Task> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let task = insert_task_in_tx_as_actor_with_provenance(&tx, input, actor, provenance)?;
+        let task = insert_task_in_tx_with_creation_provenance(&tx, input, actor, provenance, creation_provenance)?;
         tx.commit()?;
         Ok(task)
     }
@@ -395,9 +407,21 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
+        self.create_chore_with_creation_provenance(input, actor, provenance, None)
+    }
+
+    /// [`Self::create_chore_as_actor_with_provenance`] with structured
+    /// creation-time provenance (for example coordinator session context).
+    pub fn create_chore_with_creation_provenance(
+        &self,
+        input: CreateChoreInput,
+        actor: &str,
+        provenance: Option<&str>,
+        creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    ) -> Result<Task> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let chore = insert_chore_in_tx_as_actor_with_provenance(&tx, input, actor, provenance)?;
+        let chore = insert_chore_in_tx_with_creation_provenance(&tx, input, actor, provenance, creation_provenance)?;
         tx.commit()?;
         Ok(chore)
     }
@@ -426,9 +450,22 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
+        self.create_investigation_with_creation_provenance(input, actor, provenance, None)
+    }
+
+    /// [`Self::create_investigation_as_actor_with_provenance`] with structured
+    /// creation-time provenance (for example coordinator session context).
+    pub fn create_investigation_with_creation_provenance(
+        &self,
+        input: boss_protocol::CreateInvestigationInput,
+        actor: &str,
+        provenance: Option<&str>,
+        creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    ) -> Result<Task> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let task = insert_investigation_in_tx_as_actor_with_provenance(&tx, input, actor, provenance)?;
+        let task =
+            insert_investigation_in_tx_with_creation_provenance(&tx, input, actor, provenance, creation_provenance)?;
         tx.commit()?;
         Ok(task)
     }
@@ -442,6 +479,91 @@ impl WorkDb {
     /// `&GhPrStateChecker` in production; pass `&FakePrStateChecker` in tests.
     pub fn create_revision(&self, input: CreateRevisionInput, pr_checker: &dyn PrStateChecker) -> Result<Task> {
         self.create_revision_as_actor(input, pr_checker, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+    }
+
+    /// Like [`Self::create_revision`] with the resolved caller tier recorded in the
+    /// ledger insert row instead of `engine`.
+    pub fn create_revision_as_actor(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+    ) -> Result<Task> {
+        self.create_revision_as_actor_with_provenance(input, pr_checker, actor, None)
+    }
+
+    /// [`Self::create_revision_as_actor`] with the socket caller identity so a
+    /// `--no-autostart` revision records who filed it.
+    pub fn create_revision_as_actor_with_provenance(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        provenance: Option<&str>,
+    ) -> Result<Task> {
+        self.create_revision_inner(input, pr_checker, actor, provenance, None, false)
+    }
+
+    /// [`Self::create_revision_as_actor_with_provenance`] with structured
+    /// creation-time provenance (for example coordinator session context).
+    pub fn create_revision_with_creation_provenance(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        provenance: Option<&str>,
+        creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    ) -> Result<Task> {
+        self.create_revision_inner(input, pr_checker, actor, provenance, creation_provenance, false)
+    }
+
+    /// Create an automatic pre-merge PR review-finding revision, optionally
+    /// holding an active human merge request (`hold_merge_intent = true`) for
+    /// post-fix significance review when the kill-switch flag is enabled.
+    pub fn create_review_finding_revision(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        hold_merge_intent: bool,
+    ) -> Result<Task> {
+        self.create_revision_inner(
+            input,
+            pr_checker,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            hold_merge_intent,
+        )
+    }
+
+    fn create_revision_inner(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        provenance: Option<&str>,
+        creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+        hold_merge_intent_for_review_fix: bool,
+    ) -> Result<Task> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let task = crate::revision_helpers::assert_parent_revisable_and_insert_inner(
+            &mut pending,
+            &tx,
+            input,
+            pr_checker,
+            actor,
+            provenance,
+            creation_provenance,
+            hold_merge_intent_for_review_fix,
+        )?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        // Best-effort: the revision exists whether or not this is logged.
+        if let Err(err) = crate::merge_intent::trace_kept_through_fix_revision(&conn, &task) {
+            tracing::warn!(revision_task_id = %task.id, ?err, "merge intent: could not trace a kept request");
+        }
+        Ok(task)
     }
 
     /// Create a chore and immediately bind it to an upstream tracker reference
@@ -514,11 +636,24 @@ impl WorkDb {
     /// tier, so an item at priority `critical` is refused (with the
     /// `'engine'` tier named); a human raises such a row afterwards.
     pub fn create_many_tasks(&self, input: CreateManyTasksInput) -> Result<Vec<Task>> {
+        self.create_many_tasks_with_creation_provenance(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE, None, None)
+    }
+
+    /// Batch task creation carrying the resolved RPC actor and structured
+    /// creation-time provenance.
+    pub fn create_many_tasks_with_creation_provenance(
+        &self,
+        input: CreateManyTasksInput,
+        actor: &str,
+        provenance: Option<&str>,
+        creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    ) -> Result<Vec<Task>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut created = Vec::with_capacity(input.items.len());
         for (index, item) in input.items.into_iter().enumerate() {
-            let task = insert_task_in_tx(&tx, item).with_context(|| format!("item {index}"))?;
+            let task = insert_task_in_tx_with_creation_provenance(&tx, item, actor, provenance, creation_provenance)
+                .with_context(|| format!("item {index}"))?;
             created.push(task);
         }
         tx.commit()?;
@@ -528,11 +663,24 @@ impl WorkDb {
     /// Insert N chores atomically. See [`Self::create_many_tasks`] for
     /// atomicity contract.
     pub fn create_many_chores(&self, input: CreateManyChoresInput) -> Result<Vec<Task>> {
+        self.create_many_chores_with_creation_provenance(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE, None, None)
+    }
+
+    /// Batch chore creation carrying the resolved RPC actor and structured
+    /// creation-time provenance.
+    pub fn create_many_chores_with_creation_provenance(
+        &self,
+        input: CreateManyChoresInput,
+        actor: &str,
+        provenance: Option<&str>,
+        creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    ) -> Result<Vec<Task>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut created = Vec::with_capacity(input.items.len());
         for (index, item) in input.items.into_iter().enumerate() {
-            let chore = insert_chore_in_tx(&tx, item).with_context(|| format!("item {index}"))?;
+            let chore = insert_chore_in_tx_with_creation_provenance(&tx, item, actor, provenance, creation_provenance)
+                .with_context(|| format!("item {index}"))?;
             created.push(chore);
         }
         tx.commit()?;

@@ -88,6 +88,7 @@ pub(crate) struct TaskInsert {
     pub origin_pr_number: Option<i64>,
     pub effort_matched_rule: Option<String>,
     pub effort_reasons: Option<String>,
+    pub creation_provenance: Option<crate::work_provenance::CreationProvenance>,
 }
 
 /// Insert one `tasks` row through [`crate::task_status_audit::execute`].
@@ -137,6 +138,14 @@ pub(crate) fn insert_task_row(
             row.effort_matched_rule,
             row.effort_reasons,
         ],
+    )?;
+    crate::work_provenance::record_creation_provenance_in_tx(
+        conn,
+        &row.id,
+        attribution.actor,
+        &row.created_via,
+        &row.created_at,
+        row.creation_provenance.as_ref(),
     )?;
     crate::candidate_tasks::close_candidates_for_task(conn, &row.id, &row.product_id, &row.name, &row.description)?;
     Ok(inserted)

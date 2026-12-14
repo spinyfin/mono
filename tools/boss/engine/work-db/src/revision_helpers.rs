@@ -70,75 +70,6 @@ impl WorkDb {
         let conn = self.connect().ok()?;
         get_chain_root_task(&conn, task_id).ok().flatten().map(|t| t.id)
     }
-
-    /// Like [`Self::create_revision`], but records `actor` on the revision's
-    /// ledger insert row instead of `engine`.
-    pub fn create_revision_as_actor(
-        &self,
-        input: CreateRevisionInput,
-        pr_checker: &dyn PrStateChecker,
-        actor: &str,
-    ) -> Result<Task> {
-        self.create_revision_as_actor_with_provenance(input, pr_checker, actor, None)
-    }
-
-    /// [`Self::create_revision_as_actor`] with the socket caller identity so a
-    /// `--no-autostart` revision records who filed it.
-    pub fn create_revision_as_actor_with_provenance(
-        &self,
-        input: CreateRevisionInput,
-        pr_checker: &dyn PrStateChecker,
-        actor: &str,
-        provenance: Option<&str>,
-    ) -> Result<Task> {
-        self.create_revision_inner(input, pr_checker, actor, provenance, false)
-    }
-
-    /// Create an automatic pre-merge PR review-finding revision, optionally
-    /// holding an active human merge request (`hold_merge_intent = true`) for
-    /// post-fix significance review when the kill-switch flag is enabled.
-    pub fn create_review_finding_revision(
-        &self,
-        input: CreateRevisionInput,
-        pr_checker: &dyn PrStateChecker,
-        hold_merge_intent: bool,
-    ) -> Result<Task> {
-        self.create_revision_inner(
-            input,
-            pr_checker,
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            None,
-            hold_merge_intent,
-        )
-    }
-
-    fn create_revision_inner(
-        &self,
-        input: CreateRevisionInput,
-        pr_checker: &dyn PrStateChecker,
-        actor: &str,
-        provenance: Option<&str>,
-        hold_merge_intent_for_review_fix: bool,
-    ) -> Result<Task> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut pending = PendingEvents::new();
-        let task = assert_parent_revisable_and_insert_inner(
-            &mut pending,
-            &tx,
-            input,
-            pr_checker,
-            actor,
-            provenance,
-            hold_merge_intent_for_review_fix,
-        )?;
-        commit_and_publish(tx, pending, self.event_bus())?;
-        // Best-effort: the revision exists whether or not this is logged.
-        if let Err(err) = crate::merge_intent::trace_kept_through_fix_revision(&conn, &task) {
-            tracing::warn!(revision_task_id = %task.id, ?err, "merge intent: could not trace a kept request");
-        }
-        Ok(task)
-    }
 }
 
 /// Return the id of the last unfinished revision in dependency order that is a
@@ -238,16 +169,39 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     actor: &str,
     provenance: Option<&str>,
 ) -> Result<Task> {
-    assert_parent_revisable_and_insert_inner(pending, conn, input, pr_checker, actor, provenance, false)
+    assert_parent_revisable_and_insert_inner(pending, conn, input, pr_checker, actor, provenance, None, false)
 }
 
-fn assert_parent_revisable_and_insert_inner(
+pub(crate) fn assert_parent_revisable_and_insert_with_creation_provenance(
     pending: &mut PendingEvents,
     conn: &Connection,
     input: CreateRevisionInput,
     pr_checker: &dyn PrStateChecker,
     actor: &str,
     provenance: Option<&str>,
+    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+) -> Result<Task> {
+    assert_parent_revisable_and_insert_inner(
+        pending,
+        conn,
+        input,
+        pr_checker,
+        actor,
+        provenance,
+        creation_provenance,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assert_parent_revisable_and_insert_inner(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    input: CreateRevisionInput,
+    pr_checker: &dyn PrStateChecker,
+    actor: &str,
+    provenance: Option<&str>,
+    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     hold_merge_intent_for_review_fix: bool,
 ) -> Result<Task> {
     // A review execution (legacy) or review-verdict proposal (batch) is the
@@ -333,7 +287,15 @@ fn assert_parent_revisable_and_insert_inner(
         input.created_via.as_deref().unwrap_or(""),
         hold_merge_intent_for_review_fix,
     )?;
-    let new_revision = insert_revision_in_tx(conn, input, &root_id, &root, actor, provenance)?;
+    let new_revision = insert_revision_in_tx_with_creation_provenance(
+        conn,
+        input,
+        &root_id,
+        &root,
+        actor,
+        provenance,
+        creation_provenance,
+    )?;
 
     // ── 7. Caller-supplied `--depends-on` gate ──────────────────────────────
     // Declared atomically with the row insert, same as `task create` /
@@ -393,8 +355,10 @@ fn assert_parent_revisable_and_insert_inner(
 
     if has_chain_tail_gate || !depends_on.is_empty() {
         // Re-read the row so the caller sees the updated status.
-        return query_task(conn, &new_revision.id)?
-            .with_context(|| format!("missing revision after auto-block: {}", new_revision.id));
+        let mut refreshed = query_task(conn, &new_revision.id)?
+            .with_context(|| format!("missing revision after auto-block: {}", new_revision.id))?;
+        crate::work_provenance::attach_single(conn, &mut refreshed, "assert_parent_revisable_and_insert");
+        return Ok(refreshed);
     }
 
     Ok(new_revision)
@@ -1833,6 +1797,7 @@ fn attach_task_projections_with_merge_presentation(
     }
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::file_count_allowance::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    crate::work_provenance::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(
         conn,
         &mut tasks,
@@ -1918,6 +1883,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.merge_blocking_state = src.merge_blocking_state.clone();
     dst.merge_popover_status = src.merge_popover_status.clone();
     dst.file_count_allowance = src.file_count_allowance.clone();
+    dst.provenance = src.provenance.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
     dst.ci_failure_classifications = src.ci_failure_classifications.clone();
     dst.ci_state = src.ci_state.clone();
@@ -2233,6 +2199,18 @@ pub fn insert_revision_in_tx(
     actor: &str,
     provenance: Option<&str>,
 ) -> Result<Task> {
+    insert_revision_in_tx_with_creation_provenance(conn, input, parent_id, root, actor, provenance, None)
+}
+
+pub(crate) fn insert_revision_in_tx_with_creation_provenance(
+    conn: &Connection,
+    input: CreateRevisionInput,
+    parent_id: &str,
+    root: &Task,
+    actor: &str,
+    provenance: Option<&str>,
+    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+) -> Result<Task> {
     let id = next_id("task");
     let now = now_string();
     let description = input.description.trim().to_owned();
@@ -2337,6 +2315,7 @@ pub fn insert_revision_in_tx(
             .maybe_repo_remote_url(repo_remote_url)
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
+            .maybe_creation_provenance(creation_provenance.cloned())
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_revision_in_tx",
@@ -2361,7 +2340,9 @@ pub fn insert_revision_in_tx(
     // `map_task_with_parent`), so the returned revision row already carries
     // its parent linkage — callers (`create-revision --json`) can verify it
     // without a second lookup.
-    query_task(conn, &id)?.with_context(|| format!("missing revision after insert: {id}"))
+    let mut task = query_task(conn, &id)?.with_context(|| format!("missing revision after insert: {id}"))?;
+    crate::work_provenance::attach_single(conn, &mut task, "insert_revision_in_tx");
+    Ok(task)
 }
 
 /// Trim and reduce an empty model slug to `None`. The CLI uses

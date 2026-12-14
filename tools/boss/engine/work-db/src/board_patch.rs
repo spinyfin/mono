@@ -191,6 +191,7 @@ pub(super) fn attach_board_derivations(
     }
     attach_conflict_deferral(conn, &mut tasks, chores, caller);
     crate::file_count_allowance::attach(conn, &mut tasks, chores, caller);
+    crate::work_provenance::attach(conn, &mut tasks, chores, caller);
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(conn, &mut tasks, chores, caller);
     super::auto_stop_notice::attach(conn, &mut tasks, chores, caller);
     super::ci_failure_classifications::attach(conn, &mut tasks, chores, caller);
