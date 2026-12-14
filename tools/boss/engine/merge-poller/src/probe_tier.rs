@@ -90,6 +90,12 @@ struct UrlMemory {
     backoff_permanent: bool,
     /// Last terminal lifecycle verdict observed for a row that stayed tracked.
     terminal_state: Option<ObservedTerminal>,
+    /// The sweep has confirmed this terminal row is staying tracked on purpose
+    /// (refused non-default base, or a human-driven closed-unmerged card). A
+    /// merged/closed observation whose retirement merely failed must not set
+    /// this, so the next pass still probes in full.
+    #[builder(default)]
+    non_retiring: bool,
     /// Last `(head_ref_oid, updated_at, checked_at)` covered by a clean dequeue query.
     last_dequeue_check: Option<(Option<String>, Option<String>, Instant)>,
 }
@@ -133,6 +139,11 @@ impl ProbeMemory {
             PrLifecycleState::ClosedUnmerged => Some(ObservedTerminal::ClosedUnmerged),
             PrLifecycleState::Open(_) => None,
         };
+        if matches!(probe.state, PrLifecycleState::Open(_)) {
+            entry.non_retiring = false;
+        } else if probe.base_branch_error.is_some() {
+            entry.non_retiring = true;
+        }
     }
 
     /// Record a successful shallow probe, including whether it saw the PR
@@ -160,6 +171,9 @@ impl ProbeMemory {
         }
         entry.queued = queued && terminal.is_none();
         entry.terminal_state = terminal;
+        if terminal.is_none() {
+            entry.non_retiring = false;
+        }
     }
 
     /// Record a failed probe for `url`. Rate-limit rejections, request-level
@@ -180,6 +194,9 @@ impl ProbeMemory {
         ci_interest: bool,
         now: Instant,
     ) {
+        if !crate::error_backoff_enabled() {
+            return;
+        }
         if crate::poll_metrics::is_rate_limit_error(err)
             || crate::probe_budget::is_deadline_error(err)
             || crate::probe::is_pass_level_probe_error(err)
@@ -244,9 +261,24 @@ impl ProbeMemory {
     /// transient backoff earned while idle is bypassed so active merges and
     /// queued PRs are never delayed.
     pub(crate) fn is_backed_off_for(&self, url: &str, merge_in_flight: bool, now: Instant) -> bool {
+        if !crate::error_backoff_enabled() {
+            return false;
+        }
         self.by_url.get(url).is_some_and(|entry| {
             entry.backoff_until.is_some_and(|until| now < until) && (!merge_in_flight || entry.backoff_permanent)
         })
+    }
+
+    /// Record that `url` is staying tracked on purpose after a terminal
+    /// observation (refused unlanded base, or a human-driven closed card).
+    pub(crate) fn mark_non_retiring(&mut self, url: &str) {
+        if let Some(entry) = self.by_url.get_mut(url) {
+            entry.non_retiring = true;
+        }
+    }
+
+    pub(crate) fn is_non_retiring(&self, url: &str) -> bool {
+        self.by_url.get(url).is_some_and(|entry| entry.non_retiring)
     }
 
     /// Clear transient backoff for `url` (e.g. when a merge is requested or the
@@ -275,6 +307,9 @@ impl ProbeMemory {
         updated_at: Option<&str>,
         now: Instant,
     ) -> bool {
+        if !crate::error_backoff_enabled() {
+            return true;
+        }
         let Some(updated_at) = updated_at else {
             return true;
         };
@@ -324,9 +359,13 @@ impl ProbeMemory {
         if self.is_backed_off(url, now) {
             return false;
         }
-        let interval = match self.terminal_state(url) {
-            Some(ObservedTerminal::Merged) => TERMINAL_MERGED_RECHECK_INTERVAL,
-            Some(ObservedTerminal::ClosedUnmerged) | None => SHALLOW_PROBE_INTERVAL,
+        let interval = if crate::error_backoff_enabled()
+            && self.is_non_retiring(url)
+            && matches!(self.terminal_state(url), Some(ObservedTerminal::Merged))
+        {
+            TERMINAL_MERGED_RECHECK_INTERVAL
+        } else {
+            SHALLOW_PROBE_INTERVAL
         };
         match self.by_url.get(url).and_then(|entry| entry.last_observed) {
             Some(observed) => now.saturating_duration_since(observed) >= interval,
@@ -409,6 +448,11 @@ pub(crate) struct TierInputs<'a> {
     /// chain (see [`TierReason::TerminalWatch`]).
     #[builder(default)]
     pub(crate) terminal_watch: Vec<&'a str>,
+    /// Blocked, stranded, and awaiting-CI rows that can carry a merge in
+    /// flight. [`compute_merging_urls`] unions these with [`Self::in_review`]
+    /// so a blocked row with a pending merge is never treated as idle.
+    #[builder(default)]
+    pub(crate) extra_merge_candidates: Vec<&'a PendingMergeCheck>,
 }
 
 /// The tiers one pass probes.
@@ -469,18 +513,79 @@ fn in_review_tier(
     TierReason::ActiveProduct
 }
 
+fn row_is_merging(
+    row: &PendingMergeCheck,
+    merge_in_flight: Option<&HashSet<String>>,
+    memory: Option<&ProbeMemory>,
+) -> bool {
+    merge_in_flight.is_none_or(|ids| ids.contains(&row.work_item_id))
+        || memory.is_some_and(|memory| memory.is_queued(&row.pr_url))
+}
+
 /// PR URLs currently considered merging (merge request in flight, unreadable
 /// merge-in-flight set, or last observed queued / auto-merge armed).
-/// Shared by [`plan_tiers`] and [`probe_by_tier`] so tier planning, backoff
-/// bypass, and error recording agree on which PRs are actively merging.
+/// Shared by [`plan_tiers`], [`probe_by_tier`], reconcile, and adaptive CI
+/// demotion so every path agrees, including blocked and stranded rows.
 pub(crate) fn compute_merging_urls<'a>(inputs: &'a TierInputs<'a>, memory: &ProbeMemory) -> HashSet<&'a str> {
     let mut merging_urls: HashSet<&'a str> = HashSet::new();
-    for row in inputs.in_review {
-        if inputs.merge_in_flight.is_none_or(|ids| ids.contains(&row.work_item_id)) || memory.is_queued(&row.pr_url) {
+    for row in inputs
+        .in_review
+        .iter()
+        .chain(inputs.extra_merge_candidates.iter().copied())
+    {
+        if row_is_merging(row, inputs.merge_in_flight, Some(memory)) {
             merging_urls.insert(row.pr_url.as_str());
         }
     }
     merging_urls
+}
+
+/// Owned form of [`compute_merging_urls`] for reconcile and adaptive polling.
+/// An unreadable `merge_in_flight` set (`None`) counts every candidate as
+/// merging rather than guessing none are.
+pub(crate) fn merging_pr_urls<'a>(
+    candidates: impl IntoIterator<Item = &'a PendingMergeCheck>,
+    merge_in_flight: Option<&HashSet<String>>,
+    memory: Option<&ProbeMemory>,
+) -> HashSet<String> {
+    candidates
+        .into_iter()
+        .filter(|row| row_is_merging(row, merge_in_flight, memory))
+        .map(|row| row.pr_url.clone())
+        .collect()
+}
+
+/// After a pass has tried to retire terminal rows, mark those that are still
+/// tracked on purpose so the next pass can demote them. A merged/closed row
+/// whose retirement merely failed is left unmarked and stays on the full tier.
+pub(crate) fn record_intentionally_non_retiring<'a>(
+    work_db: &WorkDb,
+    memory: &mut ProbeMemory,
+    candidates: impl IntoIterator<Item = &'a PendingMergeCheck>,
+    results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
+) {
+    if !crate::error_backoff_enabled() {
+        return;
+    }
+    for candidate in candidates {
+        let Some(Ok(probe)) = results.get(&candidate.pr_url) else {
+            continue;
+        };
+        if matches!(probe.state, PrLifecycleState::Open(_)) {
+            continue;
+        }
+        if probe.base_branch_error.is_some() {
+            memory.mark_non_retiring(&candidate.pr_url);
+            continue;
+        }
+        let human_driven = match work_db.get_work_item(&candidate.work_item_id) {
+            Ok(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) => task.human_driven,
+            _ => false,
+        };
+        if human_driven {
+            memory.mark_non_retiring(&candidate.pr_url);
+        }
+    }
 }
 
 /// Choose the tier of every tracked PR. A PR any of whose rows needs the full
@@ -501,7 +606,11 @@ pub(crate) fn plan_tiers<'a>(
         *plan.reasons.entry(TierReason::Blocked.key()).or_default() += 1;
         let url = *url;
         let merging = merging_urls.contains(url);
-        if memory.terminal_state(url).is_some() && !merging {
+        if crate::error_backoff_enabled()
+            && memory.is_non_retiring(url)
+            && memory.terminal_state(url).is_some()
+            && !merging
+        {
             shallow_candidates.push(url);
         } else if memory.is_backed_off_for(url, merging, now) {
             if backed_off_seen.insert(url) {
@@ -517,7 +626,11 @@ pub(crate) fn plan_tiers<'a>(
         let url = row.pr_url.as_str();
         let merging = merging_urls.contains(url);
         if reason.is_full() {
-            if memory.terminal_state(url).is_some() && !merging {
+            if crate::error_backoff_enabled()
+                && memory.is_non_retiring(url)
+                && memory.terminal_state(url).is_some()
+                && !merging
+            {
                 shallow_candidates.push(url);
             } else if memory.is_backed_off_for(url, merging, now) {
                 if backed_off_seen.insert(url) {
@@ -746,6 +859,9 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
                         terminal_kind,
                         observation.observed_at(&url),
                     );
+                    if terminal.base_branch_error.is_some() && terminal_kind.is_some() {
+                        memory.mark_non_retiring(&url);
+                    }
                     shallow_observed += 1;
                     terminal_shallow.insert(url.clone());
                     results.insert(url, Ok(*terminal));

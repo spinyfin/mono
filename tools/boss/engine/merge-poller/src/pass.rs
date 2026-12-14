@@ -846,6 +846,15 @@ pub async fn run_one_pass_tracked(
                 .parked(&in_review_parked)
                 .maybe_merge_in_flight(merge_in_flight.as_ref())
                 .maybe_active_products(active_products.as_ref())
+                .extra_merge_candidates(
+                    blocked_conflict
+                        .iter()
+                        .chain(blocked_ci.iter())
+                        .chain(blocked_other.iter())
+                        .chain(stranded_blocked.iter())
+                        .chain(awaiting_ci.iter())
+                        .collect(),
+                )
                 .terminal_watch(
                     held_active
                         .iter()
@@ -959,6 +968,20 @@ pub async fn run_one_pass_tracked(
         )
         .await;
         trace.finish_item();
+    }
+    {
+        let mut tiering = state.tiering();
+        crate::probe_tier::record_intentionally_non_retiring(
+            work_db,
+            &mut tiering.memory,
+            in_review
+                .iter()
+                .chain(blocked_conflict.iter())
+                .chain(blocked_ci.iter())
+                .chain(blocked_other.iter())
+                .chain(stranded_blocked.iter()),
+            &snapshot.results,
+        );
     }
 
     // Ahead of the rotated groups, so a full pass cannot leave a ready draft
@@ -1481,15 +1504,19 @@ pub async fn run_one_pass_tracked(
     }
     trace.end();
 
-    let merging_urls = urls_for_ids(
-        in_review
-            .iter()
-            .chain(blocked_conflict.iter())
-            .chain(blocked_ci.iter())
-            .chain(blocked_other.iter())
-            .chain(stranded_blocked.iter()),
-        merge_in_flight.as_ref(),
-    );
+    let merging_urls = {
+        let tiering = state.tiering();
+        crate::probe_tier::merging_pr_urls(
+            in_review
+                .iter()
+                .chain(blocked_conflict.iter())
+                .chain(blocked_ci.iter())
+                .chain(blocked_other.iter())
+                .chain(stranded_blocked.iter()),
+            merge_in_flight.as_ref(),
+            Some(&tiering.memory),
+        )
+    };
     let observations = poll_observations_with_ci(&probe_urls, &snapshot.results, probe, Some(&merging_urls));
     (outcome, observations)
 }
@@ -1516,20 +1543,6 @@ pub(crate) fn load_merge_in_flight_ids(work_db: &WorkDb) -> Option<std::collecti
     }
 }
 
-pub(crate) fn urls_for_ids<'a>(
-    candidates: impl IntoIterator<Item = &'a PendingMergeCheck>,
-    ids: Option<&std::collections::HashSet<String>>,
-) -> std::collections::HashSet<String> {
-    let Some(ids) = ids else {
-        return std::collections::HashSet::new();
-    };
-    candidates
-        .into_iter()
-        .filter(|c| ids.contains(&c.work_item_id))
-        .map(|c| c.pr_url.clone())
-        .collect()
-}
-
 /// Classify each probed URL into the tier that should drive its adaptive
 /// polling, demoting CI-only `Hot` PRs (`clean` mergeability, not queued, no
 /// merge request in flight) to `Cold` while `CiObservations` already holds an
@@ -1549,8 +1562,9 @@ pub(crate) fn poll_observations_with_ci(
             let tier = results.get(url).and_then(|r| r.as_ref().ok()).and_then(|pr_probe| {
                 let raw = poll_tier_for_probe(pr_probe)?;
                 if raw == PollTier::Hot
+                    && crate::error_backoff_enabled()
                     && ci_subscribed.contains(url)
-                    && !merging_urls.is_some_and(|urls| urls.contains(url))
+                    && !merging_urls.is_none_or(|urls| urls.contains(url))
                     && let PrLifecycleState::Open(open) = &pr_probe.state
                     && !pr_probe.in_merge_queue
                     && !pr_probe.auto_merge_enabled

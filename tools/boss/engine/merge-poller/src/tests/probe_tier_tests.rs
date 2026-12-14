@@ -10,7 +10,10 @@ use std::sync::Mutex as StdMutex;
 use super::*;
 use crate::pass::PROBE_SNAPSHOT_MAX_AGE;
 use crate::probe::FULL_PROBE_CHUNK_SIZE;
-use crate::probe_tier::{DORMANT_AFTER_SECS, ProbeMemory, SHALLOW_PROBE_INTERVAL, TierInputs, TierReason, plan_tiers};
+use crate::probe_tier::{
+    DORMANT_AFTER_SECS, ProbeMemory, SHALLOW_PROBE_INTERVAL, TierInputs, TierReason, compute_merging_urls,
+    merging_pr_urls, plan_tiers,
+};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -986,6 +989,175 @@ fn unknown_merges_in_flight_probe_every_row_in_full() {
     assert_eq!((plan.full, plan.shallow), (vec![pr(1), pr(2)], vec![]));
 }
 
+struct RestoreErrorBackoff(bool);
+
+impl RestoreErrorBackoff {
+    fn off() -> Self {
+        let previous = crate::error_backoff_enabled();
+        crate::set_error_backoff_enabled(false);
+        Self(previous)
+    }
+}
+
+impl Drop for RestoreErrorBackoff {
+    fn drop(&mut self) {
+        crate::set_error_backoff_enabled(self.0);
+    }
+}
+
+#[test]
+fn error_backoff_flag_off_makes_observe_error_and_backoff_noops() {
+    let _restore = RestoreErrorBackoff::off();
+    let now = Instant::now();
+    let url = pr(1);
+    let mut memory = ProbeMemory::default();
+    memory.track(&[url.as_str()].into_iter().collect(), now);
+    memory.observe_error(
+        &url,
+        &format!("{} SAML enforcement", crate::probe::INACCESSIBLE_PROBE_ERROR_PREFIX),
+        ProbeDepth::Full,
+        false,
+        false,
+        now,
+    );
+    assert!(
+        !memory.is_backed_off_for(&url, false, now + Duration::from_secs(1)),
+        "flag off: observe_error must not arm backoff"
+    );
+    memory.record_dequeue_checked(&url, Some("head"), Some("2026-12-13T20:00:00Z"), now);
+    assert!(
+        memory.should_check_dequeue(
+            &url,
+            Some("head"),
+            Some("2026-12-13T20:00:00Z"),
+            now + Duration::from_secs(1)
+        ),
+        "flag off: idle dequeue throttle must not apply"
+    );
+}
+
+#[test]
+fn merging_urls_include_blocked_rows_and_treat_unread_merge_state_as_all_merging() {
+    let now = Instant::now();
+    let blocked = candidate("blocked-merging", "a", 1);
+    let idle = candidate("idle-review", "a", 2);
+    let mut memory = ProbeMemory::default();
+    memory.track(
+        &[blocked.pr_url.as_str(), idle.pr_url.as_str()].into_iter().collect(),
+        now,
+    );
+    let merging_ids: HashSet<String> = ["blocked-merging".to_owned()].into();
+    let no_ids: HashSet<String> = HashSet::new();
+
+    let inputs = TierInputs::builder()
+        .always_full(vec![blocked.pr_url.as_str()])
+        .in_review(std::slice::from_ref(&idle))
+        .parked(&no_ids)
+        .merge_in_flight(&merging_ids)
+        .extra_merge_candidates(vec![&blocked])
+        .build();
+    let merging = compute_merging_urls(&inputs, &memory);
+    assert!(
+        merging.contains(blocked.pr_url.as_str()),
+        "a blocked row with a pending merge must count as merging"
+    );
+    assert!(
+        !merging.contains(idle.pr_url.as_str()),
+        "an idle in_review row without a merge must not count as merging"
+    );
+
+    let all = merging_pr_urls([&blocked, &idle], None, Some(&memory));
+    assert_eq!(
+        all.len(),
+        2,
+        "an unreadable merge-in-flight set must treat every candidate as merging"
+    );
+}
+
+#[test]
+fn a_merged_row_whose_retirement_was_not_confirmed_stays_on_the_full_tier() {
+    let now = Instant::now();
+    let row = candidate("merged-failed-retire", "a", 1);
+    let mut memory = ProbeMemory::default();
+    memory.track(&[row.pr_url.as_str()].into_iter().collect(), now);
+    let probe = PrLifecycleProbe::builder()
+        .url(pr(1))
+        .state(PrLifecycleState::Merged)
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .build();
+    memory.observe_full(&pr(1), &probe, now);
+    assert!(
+        !memory.is_non_retiring(&pr(1)),
+        "a merged observation without a refused base must not mark the row non-retiring"
+    );
+
+    let no_ids: HashSet<String> = HashSet::new();
+    let plan = plan_tiers(
+        &TierInputs::builder()
+            .always_full(vec![])
+            .in_review(std::slice::from_ref(&row))
+            .parked(&no_ids)
+            .merge_in_flight(&no_ids)
+            .build(),
+        &memory,
+        now,
+        1_800_000_000,
+    );
+    assert_eq!(
+        plan.full,
+        vec![pr(1)],
+        "failed retirement must stay on the full tier for the next pass"
+    );
+    assert!(plan.shallow.is_empty());
+
+    memory.mark_non_retiring(&pr(1));
+    let demoted = plan_tiers(
+        &TierInputs::builder()
+            .always_full(vec![])
+            .in_review(std::slice::from_ref(&row))
+            .parked(&no_ids)
+            .merge_in_flight(&no_ids)
+            .build(),
+        &memory,
+        now,
+        1_800_000_000,
+    );
+    assert_eq!(demoted.shallow, vec![pr(1)]);
+    assert!(demoted.full.is_empty());
+}
+
+#[test]
+fn error_backoff_flag_off_does_not_demote_intentionally_non_retiring_rows() {
+    let _restore = RestoreErrorBackoff::off();
+    let now = Instant::now();
+    let row = candidate("refused-base", "a", 1);
+    let mut memory = ProbeMemory::default();
+    memory.track(&[row.pr_url.as_str()].into_iter().collect(), now);
+    let probe = PrLifecycleProbe::builder()
+        .url(pr(1))
+        .state(PrLifecycleState::Merged)
+        .base_branch_error("PR targets `feature-base` instead of default branch `main`")
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .build();
+    memory.observe_full(&pr(1), &probe, now);
+    memory.mark_non_retiring(&pr(1));
+    let no_ids: HashSet<String> = HashSet::new();
+    let plan = plan_tiers(
+        &TierInputs::builder()
+            .always_full(vec![])
+            .in_review(std::slice::from_ref(&row))
+            .parked(&no_ids)
+            .merge_in_flight(&no_ids)
+            .build(),
+        &memory,
+        now,
+        1_800_000_000,
+    );
+    assert_eq!(plan.full, vec![pr(1)], "flag off: terminal demotion must not apply");
+}
+
 #[test]
 fn memory_forgets_untracked_prs_and_never_remembers_an_unmerged_verdict() {
     let now = Instant::now();
@@ -1244,6 +1416,40 @@ async fn transient_backoff_earned_while_idle_is_cleared_when_merge_requested() {
     );
     assert_eq!(outcome.merged, 1);
     assert!(is_done(&db, &merging_later));
+}
+
+/// A `blocked_conflict` row with a merge in flight must not earn transient
+/// backoff: `compute_merging_urls` has to include blocked lists, not only
+/// `in_review`.
+#[tokio::test(start_paused = true)]
+async fn blocked_conflict_row_with_pending_merge_is_not_backed_off_on_transient_errors() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let blocked = row(&db, &mono, 1);
+    db.mark_chore_blocked_merge_conflict(&blocked, &pr(1)).unwrap();
+    db.record_merge_intent(&blocked, &pr(1), Some("head-1")).unwrap();
+
+    let probe = TierProbe::new();
+    probe.stub.set_err(&pr(1), "HTTP 502 Bad Gateway");
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take().0, set_of(&[1]));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(
+        probe.take().0,
+        set_of(&[1]),
+        "the second consecutive transient error is still a grace for merging rows"
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(
+        probe.take().0,
+        set_of(&[1]),
+        "a blocked row with a merge in flight must keep the full probe after repeated transient errors"
+    );
 }
 
 /// A PR remembered as queued (even without a local merge_intent row) must be

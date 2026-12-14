@@ -283,27 +283,25 @@ pub(crate) async fn reconcile_batch_unlocked(
         }
     }
     let merge_in_flight = crate::pass::load_merge_in_flight_ids(work_db);
-    let mut merging_urls = crate::pass::urls_for_ids(
-        in_review
-            .iter()
-            .chain(blocked_conflict.iter())
-            .chain(blocked_ci.iter())
-            .chain(blocked_other.iter())
-            .chain(stranded_blocked.iter())
-            .chain(ci_waiting.iter()),
-        merge_in_flight.as_ref(),
-    );
     let mut skipped_backed_off = std::collections::HashSet::new();
     let mut lifecycle_urls = lifecycle_urls;
-    if let Some(state) = pass_state {
+    let merging_urls = if let Some(state) = pass_state {
         let now = tokio::time::Instant::now();
         let mut tiering = state.tiering();
         for url in &probe_urls {
             tiering.memory.ensure_tracked(url, now);
-            if tiering.memory.is_queued(url) {
-                merging_urls.insert(url.clone());
-            }
         }
+        let merging_urls = crate::probe_tier::merging_pr_urls(
+            in_review
+                .iter()
+                .chain(blocked_conflict.iter())
+                .chain(blocked_ci.iter())
+                .chain(blocked_other.iter())
+                .chain(stranded_blocked.iter())
+                .chain(ci_waiting.iter()),
+            merge_in_flight.as_ref(),
+            Some(&tiering.memory),
+        );
         for url in &merging_urls {
             tiering.memory.clear_transient_backoff(url);
         }
@@ -315,7 +313,20 @@ pub(crate) async fn reconcile_batch_unlocked(
             !backed_off
         });
         lifecycle_urls.retain(|url| !skipped_backed_off.contains(url));
-    }
+        merging_urls
+    } else {
+        crate::probe_tier::merging_pr_urls(
+            in_review
+                .iter()
+                .chain(blocked_conflict.iter())
+                .chain(blocked_ci.iter())
+                .chain(blocked_other.iter())
+                .chain(stranded_blocked.iter())
+                .chain(ci_waiting.iter()),
+            merge_in_flight.as_ref(),
+            None,
+        )
+    };
     if probe_urls.is_empty() {
         tracing::debug!(
             pr_count = pr_urls.len(),
@@ -1796,6 +1807,9 @@ pub(crate) async fn sweep_stranded_blocked_remediation(
         }
     };
     let PrLifecycleState::Open(open) = &probe_result.state else {
+        if !crate::error_backoff_enabled() {
+            return;
+        }
         // Stranded-blocked rows (`status = 'blocked'`, `blocked_reason IS NULL`)
         // appear on no other candidate list, so retire merged/closed PRs here
         // rather than leaving them in `always_full` forever.

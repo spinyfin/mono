@@ -39,6 +39,23 @@ pub(crate) fn is_inaccessible_probe_error(err: &str) -> bool {
     err.starts_with(INACCESSIBLE_PROBE_ERROR_PREFIX)
 }
 
+/// Substrings that identify a request-level credential or scope failure.
+/// One list so stderr, GraphQL `message`, and pass-level classification agree.
+const AUTH_FAILURE_MARKERS: &[&str] = &[
+    "http 401",
+    "bad credentials",
+    "authentication token",
+    "gh auth login",
+    "insufficient_scopes",
+    "required scopes",
+    "requires authentication",
+];
+
+pub(crate) fn is_auth_failure_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    AUTH_FAILURE_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// Whether an error says the request could not be authenticated or executed,
 /// rather than that a particular PR or repository is inaccessible.
 pub(crate) fn is_pass_level_probe_error(err: &str) -> bool {
@@ -48,14 +65,7 @@ pub(crate) fn is_pass_level_probe_error(err: &str) -> bool {
     if is_inaccessible_probe_error(err) {
         return false;
     }
-    let lower = err.to_ascii_lowercase();
-    lower.contains("http 401")
-        || lower.contains("bad credentials")
-        || lower.contains("authentication token")
-        || lower.contains("gh auth login")
-        || lower.contains("insufficient_scopes")
-        || lower.contains("required scopes")
-        || lower.contains("requires authentication")
+    is_auth_failure_text(err)
 }
 
 fn pass_level_error_in<T>(results: &HashMap<String, std::result::Result<T, String>>) -> Option<String> {
@@ -787,7 +797,47 @@ impl CommandMergeProbe {
                 } else {
                     match parsed_json {
                         Ok(v) if v.get("data").is_some_and(|data| data.is_object()) => v,
-                        _ => {
+                        Ok(v) => {
+                            // No `data` object. A repo-scoped inaccessible error
+                            // still names its alias: mark only that alias's URLs
+                            // and re-probe the rest, instead of backing off the
+                            // whole multi-repo chunk.
+                            let scoped = classify_scoped_url_errors(&v, &alias_map);
+                            let mut remaining = Vec::new();
+                            for url in &order {
+                                match scoped.get(url) {
+                                    Some(ScopedUrlAction::Inaccessible(reason)) => {
+                                        out.insert(
+                                            url.clone(),
+                                            Err(format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {reason}")),
+                                        );
+                                    }
+                                    _ => remaining.push(url.clone()),
+                                }
+                            }
+                            if remaining.len() < order.len() {
+                                tracing::warn!(
+                                    marked_inaccessible = order.len() - remaining.len(),
+                                    remaining = remaining.len(),
+                                    pr_count = order.len(),
+                                    "merge poller: scoped inaccessible error with no data object; \
+                                     re-probing the rest of the chunk",
+                                );
+                                if !remaining.is_empty() {
+                                    out.extend(self.probe_batch_bisect(&remaining, deadline, depth).await);
+                                }
+                                return out;
+                            }
+                            tracing::warn!(
+                                stderr = %stderr.trim(),
+                                pr_count = order.len(),
+                                "merge poller: batched probe graphql call failed with no usable response — \
+                                 retrying in halves",
+                            );
+                            out.extend(self.probe_batch_bisect(&order, deadline, depth).await);
+                            return out;
+                        }
+                        Err(_) => {
                             // No usable body identifies affected PRs. Retry in
                             // halves, reaching individual probes only at leaves,
                             // with every await bounded by the shared deadline.
@@ -1254,8 +1304,7 @@ pub(crate) fn classify_graphql_error_entry(error: &serde_json::Value, alias_map:
         || msg_lower.contains("saml")
         || msg_lower.contains("ip allow list")
         || msg_lower.contains("oauth app access restrictions")
-        || msg_lower.contains("bad credentials")
-        || msg_lower.contains("requires authentication")
+        || is_auth_failure_text(message)
     {
         return GraphqlErrorClass::Inaccessible;
     }
@@ -1293,12 +1342,9 @@ pub(crate) enum WholeBatchInaccessible {
 fn is_request_auth_failure(error: &serde_json::Value) -> bool {
     let error_type = error.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("");
-    let lower = message.to_ascii_lowercase();
     error_type.eq_ignore_ascii_case("INSUFFICIENT_SCOPES")
-        || lower.contains("bad credentials")
-        || lower.contains("requires authentication")
-        || lower.contains("authentication token")
-        || lower.contains("http 401")
+        || is_auth_failure_text(error_type)
+        || is_auth_failure_text(message)
 }
 
 /// Classify a response whose errors leave the whole chunk without a usable
@@ -1312,12 +1358,7 @@ pub(crate) fn classify_whole_batch_inaccessible(
     body: Option<&serde_json::Value>,
     alias_map: &BatchAliasMap,
 ) -> Option<WholeBatchInaccessible> {
-    let stderr_lower = stderr.to_ascii_lowercase();
-    if stderr_lower.contains("http 401")
-        || stderr_lower.contains("bad credentials")
-        || stderr_lower.contains("authentication token")
-        || stderr_lower.contains("gh auth login")
-    {
+    if is_auth_failure_text(stderr) {
         return Some(WholeBatchInaccessible::PassLevel(stderr.trim().to_owned()));
     }
     let body = body?;
@@ -1332,11 +1373,17 @@ pub(crate) fn classify_whole_batch_inaccessible(
             .first()
             .is_some_and(|segment| alias_map.iter().any(|(repo_alias, _)| repo_alias == segment));
         let pathless = path.is_empty() || path.iter().all(|segment| *segment == "query");
+        // A repo-scoped inaccessible error must not condemn every PR in a
+        // multi-repo chunk. Mark only that alias (via scoped classification
+        // or bisection); chunk-wide Inaccessible is for path-less errors.
+        if scoped_to_known_alias {
+            return None;
+        }
         if has_data && !pathless {
             return None;
         }
         let label = format_graphql_error_label(error, "GraphQL resource inaccessible");
-        if !scoped_to_known_alias && is_request_auth_failure(error) {
+        if is_request_auth_failure(error) {
             Some(WholeBatchInaccessible::PassLevel(label))
         } else {
             Some(WholeBatchInaccessible::Inaccessible(label))
