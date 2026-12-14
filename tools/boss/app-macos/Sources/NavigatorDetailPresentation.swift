@@ -168,6 +168,8 @@ struct NavigatorTabValue: Equatable {
         case .review:
             openingTerminal = model.openingReviewTerminalIDs.contains(root.id)
             retryingGuide = model.retryingReviewGuideRootTaskIDs.contains(root.id)
+        case .diff:
+            break
         case .history:
             family = model.navigatorFamily(of: root)
         }
@@ -277,7 +279,7 @@ private struct NavigatorDetailTab: View, @MainActor Equatable {
                                              isReadOnly: value.readOnly, isActive: slot == .activity || slot == .agent ? value.paneActive : value.active,
                                              drafts: drafts)
         if let body = registry.bodies[slot] {
-            body(context).disabled(value.readOnly && slot != .review && slot != .history)
+            body(context).disabled(value.readOnly && slot != .review && slot != .diff && slot != .history)
         } else {
             NavigatorFallbackDetail(slot: slot, context: context)
         }

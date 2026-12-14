@@ -22,7 +22,7 @@ enum NavigatorSection: String, CaseIterable, Identifiable, Decodable {
 }
 
 enum NavigatorDetailSlot: String, CaseIterable, Identifiable {
-    case activity, agent, review, attention, history
+    case activity, agent, review, diff, attention, history
     var id: String { rawValue }
     var title: String { self == .activity ? "Brief" : rawValue.capitalized }
     func title(actionCount: Int) -> String {

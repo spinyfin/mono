@@ -1317,6 +1317,13 @@ final class EngineClient: @unchecked Sendable {
         answeredRequest: [String: Any]?
     ) -> Bool {
         switch type {
+        case "pr_diff_result":
+            do {
+                let diff = try PRDiffSnapshot.decode(payload["diff"] ?? [:])
+                emit(.prDiffResult(diff: diff, requestID: envelopeRequestId))
+            } catch {
+                emit(.workError(message: "The engine returned an invalid diff. Refresh to try again.", requestId: envelopeRequestId))
+            }
         case "project_design_doc_resolved":
             guard let outputPayload = payload["output"] as? [String: Any],
                   let outputData = try? JSONSerialization.data(withJSONObject: outputPayload),

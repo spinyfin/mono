@@ -25,6 +25,33 @@ final class NavigatorReviewTests: XCTestCase {
         return window
     }
 
+    func testDiffTabTracksPRBindingAndFallsBackWhenRemoved() {
+        var root = NavigatorTestFixture.task(section: "ready")
+        root.prURL = nil
+        let model = NavigatorTestFixture.model([root])
+        model.selectNavigatorRoot(root.id)
+        XCTAssertFalse(WorkNavigatorDetail.visibleTabs(model: model).contains(.diff))
+        root.prURL = "https://github.com/spinyfin/mono/pull/4929"
+        NavigatorTestFixture.snapshot(model, [root])
+        XCTAssertTrue(WorkNavigatorDetail.visibleTabs(model: model).contains(.diff))
+        model.navigator.tab = .diff
+        root.prURL = nil
+        NavigatorTestFixture.snapshot(model, [root])
+        XCTAssertFalse(WorkNavigatorDetail.visibleTabs(model: model).contains(.diff))
+        XCTAssertEqual(model.navigator.tab, .activity)
+    }
+
+    func testDiffRemainsReadableForLandedAndArchivedItems() {
+        var root = NavigatorTestFixture.task(section: "landed")
+        let model = NavigatorTestFixture.model([root])
+        model.selectNavigatorRoot(root.id)
+        model.navigator.tab = .diff
+        XCTAssertTrue(WorkNavigatorDetail.visibleTabs(model: model).contains(.diff))
+        root.status = "archived"
+        let value = NavigatorTabValue(model: model, root: root, slot: .diff)
+        XCTAssertTrue(value.readOnly)
+        XCTAssertNotNil(NavigatorDetailRegistry.navigator(workspace: nil).bodies[.diff])
+    }
     func testHeaderMergeAvailabilityDoesNotDependOnGuide() {
         var task = NavigatorTestFixture.task(section: "ready")
         for lifecycle in [nil, "ready", "generating", "failed"] as [String?] {

@@ -973,6 +973,7 @@ final class ChatViewModel: ObservableObject {
     /// loaded/failed without needing to pass content through the
     /// `openWindow` value type.
     let asyncMarkdownViewerVM = AsyncMarkdownViewerViewModel()
+    let prDiffs = PRDiffStore()
     let navigatorReviewGuides = NavigatorReviewGuideStore()
 
     /// In-flight engine fetch for the async markdown viewer (project /

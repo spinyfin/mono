@@ -55,6 +55,8 @@ extension ChatViewModel {
             criticalPriorityRequests = requests
         case .criticalPriorityResolved(let id):
             criticalPriorityRequests.removeAll { $0.id == id }
+        case .prDiffResult(let diff, let requestID):
+            prDiffs.receive(diff, requestID: requestID)
         case .connected:
             handleConnected()
             startGatekeeperDigestPolling()
@@ -159,6 +161,7 @@ extension ChatViewModel {
             // retry that re-opens the pending guide.
             failLoadingReviewGuideViewer(message: "Connection lost while loading this guide.")
             navigatorReviewGuides.disconnect()
+            prDiffs.disconnect()
             // Same reasoning for a drag-to-Doing admission check in
             // flight: the socket drop means no `dispatch_admission_evaluated`
             // reply is ever coming, so nothing else would clear
@@ -349,6 +352,7 @@ extension ChatViewModel {
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
+            if prDiffs.fail(message: message, requestID: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
             if settleOffsiteBackupError(message, requestID: requestId) { return }
@@ -510,6 +514,7 @@ extension ChatViewModel {
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
+            if prDiffs.fail(message: message, requestID: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
             if let requestId,
