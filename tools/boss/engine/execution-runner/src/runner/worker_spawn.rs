@@ -1522,10 +1522,18 @@ pub async fn compose_worker_spawn(
             // history rather than resetting for every fresh revision task
             // row — see `WorkDb::review_cycle_root_id`.
             let cycle_root_id = work_db.review_cycle_root_id(&execution.work_item_id);
-            let last_reviewed_sha = work_db
-                .get_task_review_cycle_state(&cycle_root_id)
-                .ok()
-                .and_then(|(_, sha)| sha);
+            let delta_review_approved_head = member_and_batch.as_ref().and_then(|(_, batch)| {
+                work_db
+                    .active_delta_review_approved_head(&cycle_root_id, &batch.target_sha)
+                    .ok()
+                    .flatten()
+            });
+            let last_reviewed_sha = delta_review_approved_head.or_else(|| {
+                work_db
+                    .get_task_review_cycle_state(&cycle_root_id)
+                    .ok()
+                    .and_then(|(_, sha)| sha)
+            });
             if let Some(ref mut ctx) = pr_review_context {
                 ctx.last_reviewed_sha = last_reviewed_sha.clone();
             }

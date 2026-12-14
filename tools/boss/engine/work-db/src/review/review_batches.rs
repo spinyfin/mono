@@ -1782,7 +1782,7 @@ impl WorkDb {
         repo_remote_url: &str,
         review_pool_size: usize,
     ) -> Result<ReviewBatchDispatch> {
-        self.dispatch_pre_merge_review_batch(input, Some(repo_remote_url), review_pool_size, false, false)
+        self.dispatch_pre_merge_review_batch(input, Some(repo_remote_url), review_pool_size, false, false, false)
     }
 
     /// Replace a pre-merge batch that failed before any reviewer started.
@@ -1796,7 +1796,7 @@ impl WorkDb {
         repo_remote_url: &str,
         review_pool_size: usize,
     ) -> Result<ReviewBatchDispatch> {
-        self.dispatch_pre_merge_review_batch(input, Some(repo_remote_url), review_pool_size, false, true)
+        self.dispatch_pre_merge_review_batch(input, Some(repo_remote_url), review_pool_size, false, true, false)
     }
 
     /// An explicit review start can mint a new generation after a terminal
@@ -1807,7 +1807,17 @@ impl WorkDb {
         input: ReviewBatchCreateInput,
         review_pool_size: usize,
     ) -> Result<ReviewBatchDispatch> {
-        self.dispatch_pre_merge_review_batch(input, None, review_pool_size, true, false)
+        self.dispatch_pre_merge_review_batch(input, None, review_pool_size, true, false, false)
+    }
+
+    /// Background delta reviews may retry terminal generations without user-launch side effects.
+    /// Their caller owns the durable retry budget.
+    pub fn request_delta_review_batch_for_pool(
+        &self,
+        input: ReviewBatchCreateInput,
+        review_pool_size: usize,
+    ) -> Result<ReviewBatchDispatch> {
+        self.dispatch_pre_merge_review_batch(input, None, review_pool_size, false, false, true)
     }
 
     fn dispatch_pre_merge_review_batch(
@@ -1817,6 +1827,7 @@ impl WorkDb {
         review_pool_size: usize,
         explicit: bool,
         recovery: bool,
+        delta: bool,
     ) -> Result<ReviewBatchDispatch> {
         if input.phase != ReviewBatchPhase::PreMerge {
             bail!("leaf reviewer dispatch only supports pre_merge batches");
@@ -1868,7 +1879,7 @@ impl WorkDb {
         let mut generation = 1;
         let mut explicit_origin = explicit;
         if let Some(batch) = review_batch_for_target_in(&tx, &input.cycle_root_id, input.phase, &input.target_sha)? {
-            let remint = if explicit {
+            let remint = if explicit || delta {
                 matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed)
             } else {
                 failed_batch_is_remintable_in(&tx, &batch, !recovery)?
@@ -1914,6 +1925,10 @@ impl WorkDb {
             if input.legacy_task_id.is_none() {
                 input.legacy_task_id = batch.producing_work_item_id.clone();
             }
+        }
+        if delta && crate::query_live_execution_for_work_item(&tx, &input.cycle_root_id)?.is_some() {
+            tx.commit()?;
+            return Ok(ReviewBatchDispatch::AdmissionDeferred);
         }
         if explicit && let Some(live) = crate::query_live_execution_for_work_item(&tx, &input.cycle_root_id)? {
             bail!(
@@ -1961,6 +1976,7 @@ impl WorkDb {
         // A requested review keeps its origin through automatic retries.
         let suppress_skip = !explicit_origin && crate::review_skip_policy::enabled(&tx)?;
         let already_reviewed = !explicit
+            && !delta
             && (WorkDb::already_reviewed_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
                 || (suppress_skip
                     && WorkDb::skip_recorded_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?)

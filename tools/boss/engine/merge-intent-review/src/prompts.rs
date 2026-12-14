@@ -47,8 +47,8 @@ Say the conflict fix or before/after the fix, never use patch-comparison jargon.
 List each affected file as its own item with file (an exact path from the PR), \
 and detail (one short clause, at most 140 characters including spaces, punctuation and backticks). \
 Put longer explanations in primary_concern, not in detail. Never put before patch or after patch in a detail. \
-Use kind removed_test, changed_test, reverted_docs, behavior_change, or other \
-(dropped or changed tests, reverted docs, behavior changes). Put the main reason a \
+Use kind removed_test, changed_test, reverted_docs, behavior_change, reversed_owner_decision, or other \
+(dropped or changed tests, reverted docs, behavior changes, or reversing a recorded owner decision). Put the main reason a \
 person should look in primary_concern (empty when equivalent). Wrap test names, \
 function names and SHAs in backticks within detail text. Keep file fields as bare \
 paths, and every field a single line.\n\
@@ -64,4 +64,22 @@ pub(super) fn review_prompt(serialized: &str) -> String {
 
 pub(super) fn main_aware_review_prompt(serialized: &str) -> String {
     prompt(serialized, MAIN_POLICY)
+}
+
+pub(super) fn with_owner_decisions(base_prompt: String, owner_decisions: &[String]) -> String {
+    if owner_decisions.is_empty() {
+        return base_prompt;
+    }
+    let mut section = String::from(
+        "\n\nRECORDED OWNER DECISIONS ON THIS ITEM:\n\
+         If the automatic fix reverses or contradicts any recorded owner decision below, \
+         return needs_review, use kind reversed_owner_decision on each affected difference, \
+         and state concretely in primary_concern and detail which decision was reversed and what changed.\n",
+    );
+    for decision in owner_decisions {
+        section.push_str("- ");
+        section.push_str(decision.trim());
+        section.push('\n');
+    }
+    format!("{base_prompt}{section}")
 }

@@ -180,6 +180,7 @@ fn schema_constrains_verdict_and_files() {
             "changed_test",
             "reverted_docs",
             "behavior_change",
+            "reversed_owner_decision",
             "other"
         ])
     );

@@ -1202,6 +1202,10 @@ mod floor_tests {
                 Box::new(|c| merge_intent_audit::migrate(c).unwrap()),
             ),
             (
+                merge_intent::DELTA_REVIEW_HOLD_MIGRATION_ID,
+                Box::new(|c| merge_intent::migrate_delta_review_hold(c).unwrap()),
+            ),
+            (
                 "20261120_0657_merge_intent_dequeues",
                 Box::new(|c| merge_intent::migrate_dequeue_tracking(c).unwrap()),
             ),

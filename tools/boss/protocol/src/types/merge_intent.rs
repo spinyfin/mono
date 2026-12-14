@@ -49,6 +49,9 @@ pub const MERGE_INTENT_REASON_BLOCKED: &str = "blocked";
 pub const MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE: &str = "removed_from_merge_queue";
 /// Active-intent hold reason while an owner decision chore is open for `decided_head_sha`.
 pub const MERGE_INTENT_REASON_AWAITING_OWNER_DECISION: &str = "awaiting_owner_decision";
+/// Active-intent hold reason while the normal AI reviewer pair reviews the delta
+/// introduced by an automatic repair (or while its findings revision runs).
+pub const MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW: &str = "awaiting_delta_review";
 /// The repo owner declined or dismissed a merge-review decision and left the PR in review.
 pub const MERGE_INTENT_REASON_OWNER_DECLINED: &str = "owner_declined";
 /// Conflict resolution was stopped manually while a standing merge request was active.
@@ -1076,6 +1079,7 @@ pub const MERGE_INTENT_REASONS: &[&str] = &[
     MERGE_INTENT_REASON_BLOCKED,
     MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
     MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
     MERGE_INTENT_REASON_OWNER_DECLINED,
     MERGE_INTENT_REASON_RESOLUTION_STOPPED,
     MERGE_INTENT_REASON_CI_FIX_DECLINED,

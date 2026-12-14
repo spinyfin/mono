@@ -1738,6 +1738,7 @@ impl ServerState {
                 cube_client.clone(),
             )
             .with_merge_executor(direct_merge_executor_for_state.clone())
+            .with_review_pool_size(cfg.work.review_pool_size)
             .with_feature_flags(feature_flags.clone()),
         );
 
