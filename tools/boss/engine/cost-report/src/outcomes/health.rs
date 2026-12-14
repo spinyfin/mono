@@ -10,7 +10,7 @@ use boss_protocol::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Two-sided sample-ratio p-value below which the cohort is flagged.
-const SAMPLE_RATIO_WARNING_P_VALUE: f64 = 0.01;
+pub(super) const SAMPLE_RATIO_WARNING_P_VALUE: f64 = 0.01;
 
 /// Exact probability-ordering two-sided binomial test. Starting at the mode
 /// keeps the recurrence stable even when the endpoint probability underflows.

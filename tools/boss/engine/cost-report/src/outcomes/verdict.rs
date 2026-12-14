@@ -414,6 +414,7 @@ pub(super) fn build(
                 treatment_families,
                 control_families,
                 two_sided_p_value: ratio.two_sided_p_value,
+                warning_p_value: super::health::SAMPLE_RATIO_WARNING_P_VALUE,
             }),
             guardrail: context.guardrail.clone(),
         };
@@ -669,7 +670,7 @@ fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &Verdi
     } else {
         NoClearDifference
     };
-    result.detail = match (ratio_warning, incomplete > 0) {
+    result.detail = match (ratio_warning.then_some("Sample-ratio mismatch; resolve sample health before interpreting the signal."), incomplete > 0) {
         (Some(message), true) => format!("{message} {}", coverage_detail(t, c)),
         (Some(message), false) => message.into(),
         (None, true) => coverage_detail(t, c),
@@ -1467,7 +1468,7 @@ mod tests {
                 two_sided_p_value: Some(0.002),
                 warning_p_value: 0.01,
             }),
-            guardrail: context.guardrail.clone(),
+            guardrail: None,
         };
         let srm = summarize(&t_zero, &c_zero, HeadlineMetric::TokensPerMergedFamily, &ctx_srm);
         assert_eq!(srm.state, ExperimentVerdictState::NoClearDifference);
