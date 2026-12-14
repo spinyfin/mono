@@ -383,6 +383,12 @@ impl Fixture {
         .await;
     }
 
+    async fn settle_recording(&self) -> Vec<(String, String, String)> {
+        let publisher = boss_execution_contracts::test_doubles::RecordingPublisher::default();
+        settle_after_clean_probe(&self.db, &publisher, &self.candidate, &self.github, &EquivalentReview).await;
+        publisher.events.lock().await.clone()
+    }
+
     fn make_merge_retry_due(&self) {
         let Some(intent) = self.standing() else {
             return;
@@ -2092,59 +2098,8 @@ async fn a_no_op_skip_after_a_cleared_fix_is_merged_again() {
     assert_eq!(f.github.merges(), [RESOLVED]);
 }
 
-#[tokio::test]
-async fn a_merge_github_never_answered_is_asked_for_again_on_the_next_settle() {
-    let f = fixture(APPROVED);
-    let requested = f.request_accepted(APPROVED);
-    f.attempt_ended();
-    let repair = conflict_attempt(&f, APPROVED, "base");
-    f.db.mark_conflict_resolution_succeeded(&repair, Some(APPROVED))
-        .unwrap();
-    *f.github.unanswered.lock().unwrap() = 1;
-    f.settle().await;
-    assert_eq!(f.github.merges(), [APPROVED]);
-    assert_eq!(
-        f.standing().unwrap().id,
-        requested.id,
-        "an outage does not cancel the click"
-    );
-    assert!(f.submitted_head().is_none());
-    f.settle().await;
-    assert_eq!(f.github.merges().len(), 1, "backoff holds the next automatic request");
-    f.make_merge_retry_due();
-    f.settle().await;
-    assert_eq!(f.github.merges().len(), 2);
-    assert_eq!(f.submitted_head().as_deref(), Some(APPROVED));
-    assert_eq!(f.standing().unwrap().automatic_merges, 1);
-}
-
-#[tokio::test]
-async fn an_outage_that_outlasts_the_bound_ends_the_request_without_blaming_a_refusal() {
-    let f = fixture(APPROVED);
-    f.request_accepted(APPROVED);
-    f.attempt_ended();
-    let repair = conflict_attempt(&f, APPROVED, "base");
-    f.db.mark_conflict_resolution_succeeded(&repair, Some(APPROVED))
-        .unwrap();
-    *f.github.unanswered.lock().unwrap() = u32::MAX;
-    for i in 0..6 {
-        assert!(f.standing().is_some());
-        if i > 0 {
-            f.make_merge_retry_due();
-        }
-        f.settle().await;
-    }
-    assert!(f.standing().is_none());
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(
-        shown.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED)
-    );
-    let sentence = shown.detail.unwrap();
-    assert!(sentence.contains("after six attempts"), "{sentence}");
-    assert!(!sentence.contains("refused"), "{sentence}");
-}
+#[path = "merge_intent_retry_tests.rs"]
+mod retry_tests;
 
 #[tokio::test]
 async fn a_request_already_merged_again_three_times_returns_to_review() {

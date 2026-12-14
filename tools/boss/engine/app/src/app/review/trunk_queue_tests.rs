@@ -1753,3 +1753,50 @@ async fn direct_merge_rate_limit_accepts_standing_request_without_refusal_toast(
         );
     }
 }
+
+#[tokio::test]
+async fn direct_merge_rate_limit_refuses_immediately_when_transient_retry_kill_switch_is_off() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(FakeDirectMergeExecutor::failing(
+        boss_engine_runtime::merge_when_ready::MergeFailure::NotAnswered(
+            "GraphQL: API rate limit already exceeded for user ID 401512.".into(),
+        ),
+    ));
+    let (state, _temp) = test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(executor));
+    state
+        .feature_flags
+        .set(boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG, false)
+        .unwrap();
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "retry-off-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Retry merge off");
+    let url = "https://github.com/brianduff/flunge/pull/994";
+    state
+        .work_db
+        .update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sink = make_session_sink();
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            confirmed_revisions: vec![],
+            work_item_id: chore.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        sink.next().await.unwrap().payload,
+        FrontendEvent::Error { .. }
+    ));
+    assert!(state.work_db.active_merge_intent(&chore.id, url).unwrap().is_none());
+}

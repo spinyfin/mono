@@ -233,7 +233,9 @@ async fn resume(
     {
         return Ok(ResumeOutcome::Unchanged);
     }
-    if !db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())? {
+    if super::merge_transient_retry_enabled()
+        && !db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())?
+    {
         return Ok(ResumeOutcome::Unchanged);
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
@@ -272,7 +274,7 @@ async fn resume(
             )?;
             Ok(ResumeOutcome::Progressed)
         }
-        Err(err) if err.is::<super::MergeNotAnswered>() => {
+        Err(err) if err.is::<super::MergeNotAnswered>() && super::merge_transient_retry_enabled() => {
             let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");
             if super::schedule_merge_retry(db, &intent.id, error, boss_engine_utils::epoch_time::now_epoch_secs())? {
                 Ok(ResumeOutcome::Progressed)

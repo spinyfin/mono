@@ -1,25 +1,55 @@
 //! GitHub's deadlines supplement the standing request's bounded retry policy.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::MergeNotAnswered;
 use crate::work::WorkDb;
 use anyhow::Result;
 use boss_engine_gh_invocation::gh_output;
 use boss_gh_telemetry::{callers, scope as gh_scope};
 
+static MERGE_TRANSIENT_RETRY_ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_MERGE_TRANSIENT_RETRY_OVERRIDE: bool;
+}
+
+/// Turn bounded retries for temporary GitHub merge failures on or off.
+pub fn set_merge_transient_retry_enabled(enabled: bool) {
+    let was = MERGE_TRANSIENT_RETRY_ENABLED.swap(enabled, Ordering::Relaxed);
+    if was != enabled {
+        tracing::info!(enabled, "merge transient retry toggled");
+    }
+}
+
+/// Whether temporary GitHub merge failures schedule bounded retries and
+/// consult GitHub's `rate_limit` endpoint for reset deadlines.
+pub fn merge_transient_retry_enabled() -> bool {
+    #[cfg(test)]
+    if let Ok(override_val) = TEST_MERGE_TRANSIENT_RETRY_OVERRIDE.try_with(|v| *v) {
+        return override_val;
+    }
+    MERGE_TRANSIENT_RETRY_ENABLED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) async fn with_merge_transient_retry_enabled<F: std::future::Future>(enabled: bool, f: F) -> F::Output {
+    TEST_MERGE_TRANSIENT_RETRY_OVERRIDE.scope(enabled, f).await
+}
+
 /// Schedule through the existing poller. Each attempt uses the normal executor
 /// and gh_output budget accounting; there is no unmetered retry loop.
 pub fn schedule_merge_retry(db: &WorkDb, intent_id: &str, error: &MergeNotAnswered, now: i64) -> Result<bool> {
-    db.schedule_github_merge_retry(
-        intent_id,
-        now,
-        merge_retry_not_before(db, error, now)?,
-        error.retry_reason(),
-    )
+    if !merge_transient_retry_enabled() {
+        return Ok(false);
+    }
+    db.schedule_github_merge_retry(intent_id, now, merge_retry_not_before(error, now), error.retry_reason())
 }
 
 /// Earliest time this error may be retried, using deadlines from its response.
-pub fn merge_retry_not_before(_db: &WorkDb, error: &MergeNotAnswered, now: i64) -> Result<i64> {
+pub fn merge_retry_not_before(error: &MergeNotAnswered, now: i64) -> i64 {
     let text = error.to_string().to_ascii_lowercase();
-    Ok(server_deadline(&text, now).max(error.not_before.unwrap_or(0)))
+    server_deadline(&text, now).max(error.not_before.unwrap_or(0))
 }
 
 fn is_secondary_limit(message: &str) -> bool {
@@ -41,7 +71,8 @@ impl MergeNotAnswered {
 /// current window reset and fold it into the diagnostic so [`server_deadline`]
 /// can honour it. Porcelain `gh` stderr does not include those headers.
 pub(super) async fn annotate_rate_limit_deadline(message: String) -> String {
-    if is_secondary_limit(&message)
+    if !merge_transient_retry_enabled()
+        || is_secondary_limit(&message)
         || !boss_github::availability::is_rate_limit_failure(&message)
         || message.to_ascii_lowercase().contains("x-ratelimit-reset:")
     {
@@ -71,12 +102,6 @@ fn parse_github_rate_limit_reset(body: &serde_json::Value) -> Option<i64> {
         .filter(|bucket| bucket.get("remaining").and_then(|v| v.as_i64()) == Some(0))
         .filter_map(|bucket| bucket.get("reset").and_then(|v| v.as_i64()))
         .max()
-        .or_else(|| {
-            boss_gh_telemetry::parse_rate_limit(body)
-                .filter(|limit| limit.remaining == 0)
-                .and_then(|limit| limit.reset_at_ms)
-                .map(|ms| ms.div_euclid(1000))
-        })
 }
 
 fn server_deadline(text: &str, now: i64) -> i64 {
@@ -144,15 +169,6 @@ mod tests {
             })),
             None
         );
-        assert_eq!(
-            parse_github_rate_limit_reset(&serde_json::json!({
-                "data": { "rateLimit": {
-                    "cost": 1, "limit": 5000, "remaining": 4999, "used": 1,
-                    "resetAt": "2026-07-24T17:00:00Z"
-                } }
-            })),
-            None
-        );
     }
 
     #[test]
@@ -163,15 +179,18 @@ mod tests {
             })),
             Some(1798761600)
         );
-        assert_eq!(
-            parse_github_rate_limit_reset(&serde_json::json!({
-                "data": { "rateLimit": {
-                    "cost": 0, "limit": 5000, "remaining": 0, "used": 5000,
-                    "resetAt": "2026-07-24T17:00:00Z"
-                } }
-            })),
-            Some(1_784_912_400)
-        );
         assert_eq!(parse_github_rate_limit_reset(&serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn kill_switch_off_skips_rate_limit_lookup_and_retry_scheduling() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let message = "GraphQL: API rate limit already exceeded for user ID 401512.".to_string();
+        let error = MergeNotAnswered::new(message.clone());
+        with_merge_transient_retry_enabled(false, async {
+            assert_eq!(annotate_rate_limit_deadline(message.clone()).await, message);
+            assert!(!schedule_merge_retry(&db, "intent-1", &error, 1000).unwrap());
+        })
+        .await;
     }
 }

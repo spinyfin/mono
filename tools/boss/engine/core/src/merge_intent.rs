@@ -28,7 +28,8 @@ use boss_protocol::{
 
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{
-    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks, schedule_merge_retry,
+    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
+    merge_transient_retry_enabled, schedule_merge_retry,
 };
 use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb};
 
@@ -303,6 +304,8 @@ enum Settled {
     Ended(MergeIntentEnd),
     /// Review progress or a review ending changed the card explanation.
     ReviewProgress,
+    /// A temporary GitHub failure scheduled a bounded retry and updated the card detail.
+    RetryScheduled,
     /// The merge was requested again and the request still stands.
     Remerged {
         head: String,
@@ -413,6 +416,11 @@ pub async fn settle_after_clean_probe_with_review_fix(
             db.trace_ended_merge_intents().ok();
             publisher
                 .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "merge_repair_review")
+                .await;
+        }
+        Ok(Some(Settled::RetryScheduled)) => {
+            publisher
+                .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "merge_retry_scheduled")
                 .await;
         }
         Ok(None) => {}
@@ -759,7 +767,7 @@ async fn remerge(
         None
     };
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if !db.merge_retry_due(&intent.id, now)? {
+    if merge_transient_retry_enabled() && !db.merge_retry_due(&intent.id, now)? {
         return Ok(None);
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
@@ -785,7 +793,7 @@ async fn remerge(
         Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
             return Ok(None);
         }
-        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
+        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() && merge_transient_retry_enabled() => {
             let error = err.downcast_ref::<MergeNotAnswered>().expect("typed temporary error");
             tracing::warn!(
                 work_item_id = %candidate.work_item_id,
@@ -795,7 +803,7 @@ async fn remerge(
                 "merge intent: GitHub did not answer the merge requested again for a standing request",
             );
             if schedule_merge_retry(db, &intent.id, error, now)? {
-                return Ok(None);
+                return Ok(Some(Settled::RetryScheduled));
             }
             let end = MergeIntentEnd {
                 status: MERGE_INTENT_NEEDS_REVIEW,

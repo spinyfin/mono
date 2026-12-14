@@ -21,7 +21,11 @@ pub use command_error::{MergeFailure, MergeabilityUnsettled, WaitingForChecks};
 mod retry;
 #[path = "merge_waiting.rs"]
 mod waiting;
-pub use retry::{merge_retry_not_before, schedule_merge_retry};
+#[cfg(test)]
+pub(crate) use retry::with_merge_transient_retry_enabled;
+pub use retry::{
+    merge_retry_not_before, merge_transient_retry_enabled, schedule_merge_retry, set_merge_transient_retry_enabled,
+};
 pub use waiting::resume_waiting_merge;
 
 /// Outcome of a successful merge-when-ready call, whichever mechanism

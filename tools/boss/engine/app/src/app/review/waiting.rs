@@ -71,15 +71,14 @@ pub(super) async fn accept_retry(
     // The DB falls back to its observed PR head when the initial probe could
     // not run. A later different head still pauses for renewed approval.
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let saved = merge_when_ready::merge_retry_not_before(work_db, error, now).and_then(|not_before| {
-        work_db.record_confirmed_waiting_merge_retry(
-            work_item_id,
-            pr_url,
-            error.head_sha.as_deref().unwrap_or(""),
-            confirmation,
-            (now, not_before, error.retry_reason()),
-        )
-    });
+    let not_before = merge_when_ready::merge_retry_not_before(error, now);
+    let saved = work_db.record_confirmed_waiting_merge_retry(
+        work_item_id,
+        pr_url,
+        error.head_sha.as_deref().unwrap_or(""),
+        confirmation,
+        (now, not_before, error.retry_reason()),
+    );
     match saved {
         Ok(true) => {
             if !reply_already_sent {
