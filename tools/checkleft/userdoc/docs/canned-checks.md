@@ -521,6 +521,7 @@ Config keys:
 Notes:
 
 - Only applies to files with a `.md` extension (intrinsic subject matter; further narrowed by the framework `include` / `exclude` on the check entry).
+- The metadata rule ignores fenced code blocks delimited by backticks or tildes, including an unclosed fence through the end of the file. Prose before and after a fence is still checked.
 - The opening-paragraph check is skipped when the block right after the H1 is not prose (a heading, list, table, blockquote, or code fence) — it only measures an actual lead-in paragraph.
 - Forward-looking by design: it only evaluates changed files in the current diff, so it never flags pre-existing docs that aren't being touched.
 
