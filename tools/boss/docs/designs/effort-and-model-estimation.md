@@ -383,7 +383,7 @@ Like the effort table, the tiers are per-driver data (`ModelMenu::model_for_reas
 ### Amended precedence
 
 1. **`tasks.model_override`** — explicit per-row override. Unchanged.
-2. **Pool override** — the review and automation pools pin their agents to Opus. Unchanged.
+2. **Pool override** — only the review pool has a pool override (pinning its agents to Opus). Automation triage has no pool dispatch policy and resolves its model from `small` effort and `standard` reasoning on whichever driver the traffic split allocates.
 3. **`tasks.reasoning`** — the capability lever, via the driver's `model_for_reasoning`. **This decides the model for every classified row**, and consults `effort_level` in neither direction.
 4. **Design-family kind floor** → `opus`. _Unclassified rows only._
 5. **Effort-level default** — the table above. _Unclassified rows only._

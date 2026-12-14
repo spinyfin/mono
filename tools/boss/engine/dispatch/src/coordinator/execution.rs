@@ -404,7 +404,9 @@ impl ExecutionCoordinator {
         {
             return Ok(Some(member.requested_driver));
         }
-        if let Some(slug) = self.work_db.launched_driver_slug(&execution.id)? {
+        if (execution.kind == ExecutionKind::AutomationTriage || worker_id.starts_with(AUTOMATION_WORKER_ID_PREFIX))
+            && let Some(slug) = self.work_db.launched_driver_slug(&execution.id)?
+        {
             return Ok(Some(slug));
         }
         let unpin_automation = self.work_db.unpin_automation_triage_enabled()?;

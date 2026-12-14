@@ -766,6 +766,8 @@ struct MainPoolSpawnParams<'a> {
     product_default_model: Option<&'a str>,
     product_default_driver: Option<&'a str>,
     allocated_driver: Option<&'a str>,
+    #[builder(default = true)]
+    unpin_automation_triage: bool,
 }
 
 /// Pure predicate check shared by treatment selection and launch-time
@@ -829,18 +831,19 @@ fn resolve_main_pool_spawn_config(
     investigation_routing: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
+    let is_unpinned_triage = params.unpin_automation_triage && params.execution.kind == ExecutionKind::AutomationTriage;
+    let (row_effort, row_reasoning) = if is_unpinned_triage {
+        let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
+        (Some(effort), Some(reasoning))
+    } else {
+        (params.row_effort, params.row_reasoning)
+    };
     // The `ci_fix_standard_tier_v2` treatment: an engine-minted CI-fix revision
     // carrying failing-check evidence (minted with `ReasoningMode::Standard`)
     // steps down one effort level (floored at `small`), keeping the same model
     // tier and reasoning. Applying the step-down here, from the arm this same
     // launch records, keeps the launch record and executed effort in lockstep
     // across flag flips and kill-switch stops on retry.
-    let (row_effort, row_reasoning) = if params.execution.kind == ExecutionKind::AutomationTriage {
-        let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
-        (Some(effort), Some(reasoning))
-    } else {
-        (params.row_effort, params.row_reasoning)
-    };
     let ci_fix_v2_matches = run_matches_experiment_predicate(
         crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning,
         &params.execution.kind,
@@ -877,9 +880,8 @@ fn resolve_main_pool_spawn_config(
     // than hard-failing `compose_worker_spawn`. Pool workers already ignore
     // row pins via `pool_policy_driver`, so they skip this yield.
     // Automation triage has no task pin and must not inherit a product
-    // default: the traffic split picked its driver.
-    let is_triage = params.execution.kind == ExecutionKind::AutomationTriage;
-    let (effective_task_driver, effective_product_default_driver) = if is_triage {
+    // default when unpinned: the traffic split picked its driver.
+    let (effective_task_driver, effective_product_default_driver) = if is_unpinned_triage {
         (None, None)
     } else if params.pool_policy.is_some() {
         (params.row_driver, params.product_default_driver)
@@ -910,7 +912,7 @@ fn resolve_main_pool_spawn_config(
         .maybe_effort_level(effective_effort)
         .maybe_model_override(model_inputs.model_override)
         .maybe_pool_model_override(model_inputs.pool_model_tier)
-        .maybe_product_default_model((!is_triage).then_some(params.product_default_model).flatten())
+        .maybe_product_default_model((!is_unpinned_triage).then_some(params.product_default_model).flatten())
         .maybe_task_driver(effective_task_driver)
         .maybe_product_default_driver(effective_product_default_driver)
         .maybe_pool_policy_driver(params.pool_policy.map(|policy| policy.driver))
@@ -1277,6 +1279,7 @@ pub async fn compose_worker_spawn(
         .maybe_product_default_model(product_default_model.as_deref())
         .maybe_product_default_driver(product_default_driver.as_deref())
         .maybe_allocated_driver(allocated_driver.as_deref())
+        .unpin_automation_triage(unpin_automation)
         .build();
     let mut applicability_driver: Option<String> = None;
     let experiment_arms = if let Some(flags) = feature_flags.as_deref() {

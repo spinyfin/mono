@@ -183,7 +183,7 @@ private struct EngineConfigPane: View {
                 Text("Driver Traffic")
             } footer: {
                 HStack(alignment: .top) {
-                    Text("Sets the percentage of new work sent to each driver. Quota exhaustion changes effective routing beside the steppers without editing these shares. PR reviews use the Code Review Drivers below and automation uses its own pinned driver, not this split.")
+                    Text("Sets the percentage of new work sent to each driver. Quota exhaustion changes effective routing beside the steppers without editing these shares. PR reviews use the Code Review Drivers below, not this split.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
