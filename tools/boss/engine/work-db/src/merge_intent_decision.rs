@@ -763,8 +763,9 @@ impl WorkDb {
 
     /// Atomically retire the stale diff-check owner decision chore for
     /// `intent_id` and transition the standing merge request to
-    /// `reason = 'awaiting_delta_review'` so the next step dispatches the
-    /// normal AI reviewer pair on the delta.
+    /// `reason = 'awaiting_delta_review'`. `decided_head_sha` is cleared so the
+    /// next settle runs the same repair assessment (out-of-scope and
+    /// reversed-owner-decision checks) as a newly flagged hold.
     pub fn recover_owner_decision_to_delta_review(&self, intent_id: &str, head_sha: &str) -> Result<bool> {
         let head = head_sha.trim();
         if head.is_empty() {
@@ -802,14 +803,14 @@ impl WorkDb {
         let updated = tx.execute(
             "UPDATE merge_intents
              SET reason = ?2,
-                 detail = 'Merge requested: running AI review on automatic fix',
-                 decided_head_sha = ?3,
+                 detail = ?3,
+                 decided_head_sha = NULL,
                  fix_owed_since = NULL
              WHERE id = ?1 AND status = ?4 AND reason = ?5",
             params![
                 intent_id,
                 MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
-                head,
+                crate::merge_intent_continuation::DELTA_REVIEW_IN_PROGRESS_DETAIL,
                 MERGE_INTENT_ACTIVE,
                 MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
             ],

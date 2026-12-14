@@ -11,18 +11,42 @@ use boss_engine_storage_values::dispatch_wait::{
 };
 use boss_protocol::{
     MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
-    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_BLOCKED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_CHANGES_REQUESTED,
-    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED,
-    MERGE_INTENT_REASON_REMERGE_UNANSWERED, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
-    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST,
-    MERGE_POPOVER_ACTION_OPEN_REVISION, MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS, MERGE_POPOVER_ACTION_REQUEST_MERGE,
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+    MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+    MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_REMERGE_LIMIT,
+    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
+    MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST, MERGE_POPOVER_ACTION_OPEN_REVISION,
+    MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS, MERGE_POPOVER_ACTION_REQUEST_MERGE,
     MERGE_POPOVER_ACTION_RESUME_DISPATCH, MERGE_POPOVER_ACTION_START_REVIEW, MERGE_POPOVER_ACTION_UNPARK,
     MERGE_POPOVER_ACTION_UNPARK_PROJECT, MergeIntent, MergePopoverStatus, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL,
     NEXT_ACTOR_HUMAN, Task, TaskRuntime, TaskStatus,
 };
 use std::collections::HashMap;
+
+fn delta_review_failure_popover(intent: &MergeIntent) -> Option<(&'static str, &'static str, MergeStep)> {
+    if !intent.is_active() || intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
+        return None;
+    }
+    let detail = intent.detail.as_deref().map(str::trim).filter(|d| !d.is_empty())?;
+    if detail == crate::merge_intent_continuation::DELTA_REVIEW_IN_PROGRESS_DETAIL {
+        return None;
+    }
+    if detail.contains("found issues") {
+        Some((
+            "Merge: review findings need attention",
+            "The AI review found issues that were not addressed. Open the review findings and address them before the merge can continue.",
+            MergeStep::Human(MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS),
+        ))
+    } else {
+        Some((
+            "Merge: automatic repair review needs attention",
+            "Automatic repair review could not complete. Open the pull request and resolve the review failure. The merge request stays active and Boss will retry the automatic review when it can start.",
+            ON_PULL_REQUEST,
+        ))
+    }
+}
 
 fn is_review_fix_review(card: &Task) -> bool {
     card.merge_intent
@@ -897,6 +921,9 @@ fn resolve_with_admission(
     {
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
     }
+    if let Some((summary, detail, next)) = task.merge_intent.as_ref().and_then(delta_review_failure_popover) {
+        return status(summary, detail, "attention", next);
+    }
     match task.ai_review_state.as_deref() {
         Some("reviewing" | "review_queued") if requested || ended_intent.is_some() || kind == Some("merge_paused") => {
             return status(
@@ -920,9 +947,11 @@ fn resolve_with_admission(
         }
         _ => {}
     }
-    if task.merge_intent.as_ref().is_some_and(|i| {
-        i.is_active() && i.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
-    }) {
+    if task
+        .merge_intent
+        .as_ref()
+        .is_some_and(|i| i.is_active() && i.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW))
+    {
         return status(
             "Merge: reviewing automatic fix",
             "Boss is running an automatic AI review on the automatic fix before continuing the merge. You do not need to do anything yet.",

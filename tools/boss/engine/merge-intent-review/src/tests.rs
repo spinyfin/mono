@@ -163,6 +163,49 @@ async fn rebased_file_touched_by_main_is_not_flagged_out_of_scope() {
 }
 
 #[tokio::test]
+async fn rebased_repair_without_current_main_flags_unrelated_files() {
+    let comparison = RangeDiff::new(
+        source::parse_diff(
+            &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
+            "approved",
+        )
+        .unwrap(),
+        source::parse_diff(
+            &files_diff(
+                "base-new",
+                &[
+                    ("src/feature.rs", "@@ -1 +1 @@\n-a\n+c"),
+                    ("src/unrelated.rs", "@@ -1 +1 @@\n-x\n+y"),
+                ],
+            ),
+            "repaired",
+        )
+        .unwrap(),
+    );
+    let model = reviewer_with_differences(
+        "needs_review",
+        "The fix changed behavior and touched an extra file.",
+        vec![
+            difference(DifferenceKind::BehaviorChange, "Changed feature logic"),
+            Difference {
+                file: "src/unrelated.rs".into(),
+                kind: DifferenceKind::BehaviorChange,
+                detail: "Edited unrelated module".into(),
+            },
+        ],
+        "The fix modified an unrelated module.",
+        &["src/feature.rs", "src/unrelated.rs"],
+    );
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
+        .await
+        .unwrap();
+    let Decision::NeedsOwnerJudgement(escalation) = decision else {
+        panic!("expected owner judgement escalation when current_main is missing, got {decision:?}");
+    };
+    assert!(escalation.reason.contains("src/unrelated.rs"));
+}
+
+#[tokio::test]
 async fn reversed_owner_decision_escalates_to_owner_judgement() {
     let comparison = RangeDiff::new(
         source::parse_diff(

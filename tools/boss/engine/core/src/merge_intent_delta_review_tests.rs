@@ -834,6 +834,60 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
         Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
     );
     assert_eq!(dispatcher.dispatched(), vec![FIXED.to_owned()]);
+    assert_eq!(
+        review.calls.load(Ordering::SeqCst),
+        2,
+        "recovery must re-run the repair assessment rather than dispatching blindly"
+    );
+}
+
+#[tokio::test]
+async fn recovered_parked_item_still_runs_owner_judgement_checks() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let parked_review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_after_clean_probe_with_options(
+        &f.db,
+        &NoopExecutionPublisher,
+        &f.candidate,
+        &f.github,
+        &parked_review,
+        Some(&dispatcher),
+        SettleOptions {
+            keep_minor_review_fix: false,
+            delta_ai_review: false,
+        },
+    )
+    .await;
+    assert_eq!(f.open_decision_chores().len(), 1);
+
+    let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        summary: "Repair changed src/unrelated.rs".into(),
+        reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
+        detail: "src/unrelated.rs is outside the approved scope.".into(),
+        review: None,
+    }));
+    settle_after_clean_probe_with_options(
+        &f.db,
+        &NoopExecutionPublisher,
+        &f.candidate,
+        &f.github,
+        &judgement,
+        Some(&dispatcher),
+        SettleOptions {
+            keep_minor_review_fix: false,
+            delta_ai_review: true,
+        },
+    )
+    .await;
+    assert_eq!(judgement.calls.load(Ordering::SeqCst), 1);
+    assert!(dispatcher.dispatched().is_empty());
+    assert_eq!(f.open_decision_chores().len(), 1);
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    assert!(f.github.merges().is_empty());
 }
 
 #[tokio::test]
@@ -1079,6 +1133,55 @@ async fn failed_batches_exhaust_as_operational_failure() {
 }
 
 #[tokio::test]
+async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_path() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let id = &f.candidate.work_item_id;
+    let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let options = SettleOptions {
+        keep_minor_review_fix: false,
+        delta_ai_review: true,
+    };
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    let revision_id =
+        apply_batch_verdict(&f.db, id, PR, FIXED, true).expect("blocking findings must create a findings revision");
+    {
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions
+             SET status = 'completed', pr_head_after = ?2, finished_at = CAST(strftime('%s','now') AS TEXT)
+             WHERE work_item_id = ?1",
+            rusqlite::params![revision_id, REVISED],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision_id])
+            .unwrap();
+    }
+    let later = "dddd4444dddd4444dddd4444dddd4444dddd4444";
+    f.complete_further_ci_repair(REVISED, later);
+    f.probe_with_prior_review(later, "success");
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    let standing = f.standing().expect("merge request must stay active for the repair");
+    assert_eq!(standing.status, MERGE_INTENT_ACTIVE);
+    assert_eq!(
+        standing.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert_eq!(dispatcher.dispatched().last().map(String::as_str), Some(later));
+    assert!(f.github.merges().is_empty());
+    apply_batch_verdict(&f.db, id, PR, later, false);
+    f.observe(later, "success");
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(f.github.merges(), vec![later.to_owned()]);
+}
+
+#[tokio::test]
 async fn same_head_findings_wait_for_remediation_without_merge_question() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
@@ -1105,12 +1208,69 @@ async fn same_head_findings_wait_for_remediation_without_merge_question() {
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
         .unwrap();
+    let stalled = f.standing().unwrap();
     assert_eq!(
-        f.standing().unwrap().reason.as_deref(),
+        stalled.reason.as_deref(),
         Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert!(
+        stalled
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("found issues that were not addressed"),
+        "unresolved same-head findings must surface attention: {:?}",
+        stalled.detail
     );
     assert!(f.open_decision_chores().is_empty());
     assert!(f.github.merges().is_empty());
+}
+
+#[tokio::test]
+async fn dropped_delta_findings_reapprove_without_a_new_head() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let options = SettleOptions {
+        keep_minor_review_fix: false,
+        delta_ai_review: true,
+    };
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    let revision = apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, true).unwrap();
+    let conn = f.db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', pr_head_after = ?2 WHERE work_item_id = ?1",
+        rusqlite::params![revision, FIXED],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'archived', archived_at = CAST(strftime('%s','now') AS TEXT) WHERE id = ?1",
+        [&revision],
+    )
+    .unwrap();
+    drop(conn);
+    let held = f.standing().expect("request still standing after dropped findings");
+    assert!(
+        !f.db.merge_intent_repair_pending(&held).unwrap(),
+        "dropped findings must not look like an in-flight repair"
+    );
+    f.observe(FIXED, "success");
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    let standing = f.standing().expect("request stays active after dropped findings");
+    assert_eq!(standing.approved_head_sha.as_deref(), Some(FIXED));
+    assert_eq!(standing.reason, None);
+    f.observe(FIXED, "success");
+    crate::merge_when_ready::with_merge_transient_retry_enabled(false, async {
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            .await
+            .unwrap();
+    })
+    .await;
+    assert_eq!(f.github.merges(), vec![FIXED.to_owned()]);
 }
 
 #[tokio::test]

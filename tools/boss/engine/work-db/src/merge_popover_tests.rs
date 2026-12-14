@@ -1,5 +1,9 @@
 use super::*;
-use boss_protocol::{MERGE_POPOVER_ACTION_REQUEST_MERGE, MergeBlockingState, TaskKind, TaskStatus};
+use boss_protocol::{
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST,
+    MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS, MERGE_POPOVER_ACTION_REQUEST_MERGE, MergeBlockingState, TaskKind,
+    TaskStatus,
+};
 
 fn card() -> Task {
     Task::builder()
@@ -1992,5 +1996,71 @@ fn fresh_queue_conflict_eviction_is_not_labelled_as_failed_fix_and_paused_confli
     assert_eq!(
         paused_status.action.as_deref(),
         Some(MERGE_POPOVER_ACTION_REQUEST_MERGE)
+    );
+}
+
+#[test]
+fn exhausted_delta_review_reports_attention_instead_of_progress() {
+    let mut task = card();
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url("https://github.com/example/repo/pull/42")
+            .status("active")
+            .reason(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+            .detail("Automatic repair review failed after 3 batches on commit deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; last batch: batch-1. Restore review after resolving the review failure.")
+            .requested_at("1")
+            .build(),
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: automatic repair review needs attention");
+    assert_eq!(result.tone, "attention");
+    assert!(result.detail.contains("resolve the review failure"));
+    assert!(!result.detail.contains("deadbeef"));
+    assert_eq!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST));
+}
+
+#[test]
+fn in_progress_delta_review_still_reports_progress() {
+    let mut task = card();
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url("https://github.com/example/repo/pull/42")
+            .status("active")
+            .reason(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+            .detail(crate::merge_intent_continuation::DELTA_REVIEW_IN_PROGRESS_DETAIL)
+            .requested_at("1")
+            .build(),
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: reviewing automatic fix");
+    assert_eq!(result.tone, "progress");
+    assert!(result.detail.contains("You do not need to do anything yet"));
+}
+
+#[test]
+fn unresolved_delta_findings_offer_the_review_findings() {
+    let mut task = card();
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url("https://github.com/example/repo/pull/42")
+            .status("active")
+            .reason(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+            .detail("Automatic repair review found issues that were not addressed on commit deadbeefdeadbeefdeadbeefdeadbeefdeadbeef. Open the review findings and address them, then request the merge again.")
+            .requested_at("1")
+            .build(),
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: review findings need attention");
+    assert_eq!(result.tone, "attention");
+    assert!(!result.detail.contains("deadbeef"));
+    assert_eq!(
+        result.action.as_deref(),
+        Some(MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS)
     );
 }

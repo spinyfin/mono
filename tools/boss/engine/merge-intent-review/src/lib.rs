@@ -411,12 +411,15 @@ async fn assess_comparison_with_context(
 }
 
 /// Authored non-lockfile files present in the repaired PR diff that were not
-/// part of the originally approved PR diff and (when rebased onto a newer base
-/// with `current_main` available) were not touched by `main` either.
+/// part of the originally approved PR diff and were not touched by `main`
+/// either. When the repair rebased and `current_main` is unavailable, files
+/// outside the original PR are treated as out of scope rather than skipped.
 pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
     let rebased = comparison.before.merge_base != comparison.after.merge_base;
     if rebased && comparison.current_main.is_none() {
-        return Vec::new();
+        tracing::info!(
+            "merge-intent-review: current_main unavailable for rebased repair; treating files outside the original PR as out of scope"
+        );
     }
     let original_paths: HashSet<&str> = comparison
         .before

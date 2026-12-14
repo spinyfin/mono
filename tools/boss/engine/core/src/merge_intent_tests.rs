@@ -28,10 +28,10 @@ use boss_execution_contracts::NoopExecutionPublisher;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT,
     MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_OWNER_DECLINED,
-    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, OperatorAnswer, ProposalKind, ProposalState, QueueCiEvidence,
-    QueueCiRun, RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_OWNER_DECLINED, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, OperatorAnswer, ProposalKind,
+    ProposalState, QueueCiEvidence, QueueCiRun, RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
 };
 use boss_work_db::test_support::TraceLog;
 use std::sync::Mutex;
@@ -203,6 +203,32 @@ fn an_owed_fix_that_is_never_started_asks_owner_rather_than_dropping_silently() 
         "an earlier attempt does not satisfy the obligation"
     );
     assert!(detail.contains("no CI fix was started"));
+}
+
+#[test]
+fn awaiting_delta_review_uses_repair_basis_for_a_later_accounted_head() {
+    let mut standing = intent(Some(APPROVED));
+    standing.reason = Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW.into());
+    standing.decided_head_sha = Some(FIXED.to_owned());
+    let facts = Facts {
+        remediation: MergeIntentRemediation {
+            ci_fixes: 2,
+            review_fix_revisions: 1,
+            ..Default::default()
+        },
+        head_accounted_for: true,
+        can_remerge: true,
+        keep_minor_review_fix: false,
+    };
+    assert_eq!(
+        remerged(decide(&standing, Some(RESOLVED), facts)),
+        (RESOLVED.to_owned(), RemergeBasis::Repair)
+    );
+    standing.reason = None;
+    assert_eq!(
+        remerged(decide(&standing, Some(RESOLVED), facts)),
+        (RESOLVED.to_owned(), RemergeBasis::ReviewFix)
+    );
 }
 
 #[test]

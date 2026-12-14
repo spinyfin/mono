@@ -6,6 +6,7 @@ use boss_protocol::MergeIntent;
 pub(crate) const REVIEW_FIX_REVIEW_PREFIX: &str = "Review updated commits before merging:";
 pub(crate) const DELTA_REVIEW_ERROR_CLASS: &str = "awaiting_delta_review";
 pub(crate) const DELTA_REVIEW_APPROVED_ERROR_CLASS: &str = "delta_review_approved";
+pub(crate) const DELTA_REVIEW_IN_PROGRESS_DETAIL: &str = "Merge requested: running AI review on automatic fix";
 
 /// Observed state of the AI delta review batch for `(intent_id, head)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,20 @@ pub enum MergeIntentDeltaReviewStatus {
     CompletedWithFindings { batch_id: String },
     /// The dispatched delta review batch failed; `attempts` is how many dispatches ran on this head.
     Failed { batch_id: String, attempts: i64 },
+}
+
+/// Whether a `completed_with_findings` delta review still has work in flight,
+/// has stalled with unresolved findings, or has been fully dispositioned as
+/// not blocking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeIntentDeltaFindingsWait {
+    /// A findings revision or scope-gate question is still open.
+    Waiting,
+    /// The findings revision finished without a new head, and nothing remains
+    /// to answer; the owner needs to act.
+    Unresolved,
+    /// Every finding was dropped or filed as follow-up work.
+    AllNonBlocking,
 }
 
 pub(crate) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
@@ -754,13 +769,14 @@ impl WorkDb {
         let updated = tx.execute(
             "UPDATE merge_intents
              SET reason = ?2,
-                 detail = 'Merge requested: running AI review on automatic fix',
-                 decided_head_sha = ?3,
+                 detail = ?3,
+                 decided_head_sha = ?4,
                  fix_owed_since = NULL
              WHERE id = ?1 AND status = 'active'",
             params![
                 intent_id,
                 boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+                DELTA_REVIEW_IN_PROGRESS_DETAIL,
                 head,
             ],
         )?;
@@ -925,6 +941,68 @@ impl WorkDb {
             }
             Some("failed") => Ok(MergeIntentDeltaReviewStatus::Failed { batch_id, attempts }),
             _ => Ok(MergeIntentDeltaReviewStatus::NotDispatched),
+        }
+    }
+
+    /// Classify a `completed_with_findings` delta review: still waiting on a
+    /// revision or scope question, stalled with unresolved findings, or fully
+    /// dispositioned as not blocking.
+    pub fn merge_intent_delta_findings_wait(&self, intent: &MergeIntent) -> Result<MergeIntentDeltaFindingsWait> {
+        let conn = self.connect()?;
+        let open_revision: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM tasks
+                 WHERE parent_task_id = ?1
+                   AND kind = 'revision'
+                   AND deleted_at IS NULL
+                   AND archived_at IS NULL
+                   AND status IN ('todo', 'active')
+                   AND created_via LIKE '{pr_review}%'
+                   AND created_via NOT LIKE 'pr_review:scope%'
+                   AND created_via NOT LIKE '{post_merge}%')",
+                pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            ),
+            [&intent.work_item_id],
+            |row| row.get(0),
+        )?;
+        let unanswered_scope: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pr_review_scope_decisions
+                 WHERE work_item_id = ?1 AND answer = 'unanswered')
+             OR EXISTS(SELECT 1 FROM tasks
+                 WHERE parent_task_id = ?1
+                   AND created_via LIKE 'pr_review:scope:%'
+                   AND deleted_at IS NULL
+                   AND archived_at IS NULL
+                   AND status = 'blocked'
+                   AND blocked_reason = 'awaiting_operator_answer')",
+            [&intent.work_item_id],
+            |row| row.get(0),
+        )?;
+        if open_revision || unanswered_scope {
+            return Ok(MergeIntentDeltaFindingsWait::Waiting);
+        }
+        let remaining_revision: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM tasks
+                 WHERE parent_task_id = ?1
+                   AND kind = 'revision'
+                   AND deleted_at IS NULL
+                   AND archived_at IS NULL
+                   AND status != 'archived'
+                   AND created_via LIKE '{pr_review}%'
+                   AND created_via NOT LIKE 'pr_review:scope%'
+                   AND created_via NOT LIKE '{post_merge}%')",
+                pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            ),
+            [&intent.work_item_id],
+            |row| row.get(0),
+        )?;
+        if remaining_revision {
+            Ok(MergeIntentDeltaFindingsWait::Unresolved)
+        } else {
+            Ok(MergeIntentDeltaFindingsWait::AllNonBlocking)
         }
     }
 

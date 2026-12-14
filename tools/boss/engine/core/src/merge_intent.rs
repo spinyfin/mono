@@ -32,7 +32,8 @@ use crate::merge_when_ready::{
     merge_transient_retry_enabled, schedule_merge_retry,
 };
 use crate::work::{
-    MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb,
+    MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm,
+    MergeIntentRemediation, PendingMergeCheck, WorkDb,
 };
 
 /// Maximum failed delta review batches before reporting an operational failure.
@@ -310,10 +311,12 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     // does not merge through GitHub: a SHA change is not itself a review.
     // Whenever a review-finding revision ran since approval, require the
     // stricter ReviewFix significance gate even if a CI or conflict repair
-    // also ran afterward.
+    // also ran afterward. A hold still waiting on the delta reviewer pair
+    // is the exception: a later accounted repair must take the Repair path
+    // so only a clean pair verdict can release it.
     let basis = if unchanged && (fixes || has_review_fix) {
         Some(RemergeBasis::Unchanged)
-    } else if fixes && has_review_fix {
+    } else if fixes && has_review_fix && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         Some(RemergeBasis::ReviewFix)
     } else if fixes {
         Some(RemergeBasis::Repair)
@@ -676,7 +679,9 @@ async fn settle_with_delta_options(
     {
         return Ok(None);
     }
-    if !review_section_allows_settle(&task) {
+    if !review_section_allows_settle(&task)
+        && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    {
         let reason = match task.blocked_reason.as_deref() {
             Some("merge_conflict") => "waiting_for_conflict_resolution",
             Some("ci_failure" | "ci_failure_exhausted") => "waiting_for_ci_fix",
@@ -739,7 +744,7 @@ async fn settle_with_delta_options(
         intent = refreshed;
     }
     if options.delta_ai_review
-        && let Some(dispatcher) = delta_review
+        && delta_review.is_some()
         && db.is_merge_intent_recoverable_diff_check_hold(&intent, current_head.as_deref())?
     {
         let head = current_head
@@ -755,8 +760,10 @@ async fn settle_with_delta_options(
                 head_sha = %head,
                 "merge intent: recovered parked diff-check owner question into automatic delta AI review",
             );
-            let _ = continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher).await?;
-            return Ok(Some(Settled::ReviewProgress));
+            let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
+                return Ok(None);
+            };
+            intent = refreshed;
         }
     }
     if db.is_merge_intent_awaiting_owner_decision(&intent.id, current_head.as_deref())? {
@@ -770,8 +777,16 @@ async fn settle_with_delta_options(
             let already_assessed =
                 intent.decided_head_sha.as_deref() == Some(head) && db.merge_intent_repaired_head(&intent, head)?;
             let findings_head = db.merge_intent_review_fix_head_accounted(&intent, head)?;
-            if already_assessed || findings_head {
-                match db.merge_intent_delta_review_status(&intent, head)? {
+            let delta_status = db.merge_intent_delta_review_status(&intent, head)?;
+            // Completed findings may have been archived (dropped / followed
+            // up) so they no longer account for the SHA; still inspect that
+            // verdict. A later accounted repair is not already assessed and
+            // falls through to decide() on the Repair path.
+            if already_assessed
+                || findings_head
+                || matches!(delta_status, MergeIntentDeltaReviewStatus::CompletedWithFindings { .. })
+            {
+                match delta_status {
                     MergeIntentDeltaReviewStatus::InFlight { .. } => {
                         observe_wait(db, &candidate.work_item_id, "waiting_for_review");
                         return Ok(None);
@@ -786,10 +801,39 @@ async fn settle_with_delta_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::CompletedWithFindings { .. } => {
-                        // Verdict application owns findings revisions and scope decisions.
-                        // A same-head finding is never permission to merge unchecked code.
-                        observe_wait(db, &candidate.work_item_id, "waiting_for_review_findings_remediation");
-                        return Ok(None);
+                        match db.merge_intent_delta_findings_wait(&intent)? {
+                            MergeIntentDeltaFindingsWait::Waiting => {
+                                observe_wait(db, &candidate.work_item_id, "waiting_for_review_findings_remediation");
+                                return Ok(None);
+                            }
+                            MergeIntentDeltaFindingsWait::Unresolved => {
+                                db.report_merge_intent_delta_review_failure(
+                                    &intent.id,
+                                    &format!(
+                                        "Automatic repair review found issues that were not addressed on commit {head}. Open the review findings and address them, then request the merge again."
+                                    ),
+                                )?;
+                                return Ok(None);
+                            }
+                            MergeIntentDeltaFindingsWait::AllNonBlocking => {
+                                if db.approve_merge_intent_after_delta_review(&intent.id, head)? {
+                                    let Some(refreshed) =
+                                        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+                                    else {
+                                        return Ok(Some(Settled::ReviewProgress));
+                                    };
+                                    intent = refreshed;
+                                } else {
+                                    db.report_merge_intent_delta_review_failure(
+                                        &intent.id,
+                                        &format!(
+                                            "Automatic repair review found issues that were not addressed on commit {head}. Open the review findings and address them, then request the merge again."
+                                        ),
+                                    )?;
+                                    return Ok(None);
+                                }
+                            }
+                        }
                     }
                     MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
                         if options.delta_ai_review
