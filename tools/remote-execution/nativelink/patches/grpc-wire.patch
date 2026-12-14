@@ -712,7 +712,7 @@ diff --git a/nativelink-store/src/grpc_store_wire.rs b/nativelink-store/src/grpc
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/src/grpc_store_wire.rs
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,330 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -825,6 +825,7 @@ new file mode 100644
 +                    if matches!(
 +                        err.code,
 +                        Code::Unavailable
++                            | Code::Cancelled
 +                            | Code::Unknown
 +                            | Code::Internal
 +                            | Code::DeadlineExceeded
@@ -1046,7 +1047,7 @@ diff --git a/nativelink-store/tests/grpc_wire_test.rs b/nativelink-store/tests/g
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/grpc_wire_test.rs
-@@ -0,0 +1,783 @@
+@@ -0,0 +1,784 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -1766,6 +1767,7 @@ new file mode 100644
 +async fn grpc_capability_reprobe_recovers_and_is_rate_limited() -> Result<(), Error> {
 +    let codes = [
 +        tonic::Code::Unavailable,
++        tonic::Code::Cancelled,
 +        tonic::Code::DeadlineExceeded,
 +        tonic::Code::Unknown,
 +        tonic::Code::Internal,
