@@ -12,7 +12,7 @@ use super::*;
 use crate::driver::kiro::credit_rate_limit::is_credit_rate_limit;
 use crate::driver::kiro::retry_log::{self, RetryEvidence};
 use crate::driver::kiro::turn_failure::{
-    from_pane, is_network_failure, is_recoverable, pane_is_busy, pane_observation,
+    NETWORK_MESSAGE, from_pane, is_network_failure, is_recoverable, pane_is_busy, pane_observation,
 };
 use crate::driver::{ProviderLimitKind, ProviderLimitSignal};
 use boss_engine_storage_values::attention_kinds::{
@@ -119,9 +119,10 @@ pub(super) async fn recover(
     // Structured, flagged provider errors take precedence. Pane matching is
     // only a fallback when the native tail supplies no error at all.
     // Recovered records must not keep forcing pane captures or metadata writes.
+    let verified = cx.nudger.verified_kiro_resume_enabled();
     let network_pending = recovery
         .as_ref()
-        .is_some_and(|previous| is_network_failure(&previous.evidence) && !previous.recovered);
+        .is_some_and(|previous| structured_network_failure(verified, &previous.evidence) && !previous.recovered);
     let retry = {
         let mut throttle = cx.throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         retry_look(&execution.id, &inspection.lines, recovery.as_ref(), now, &mut throttle)
@@ -136,7 +137,7 @@ pub(super) async fn recover(
             None
         }
         RetryLook::Miss | RetryLook::Skipped => match inspection.trailing_error.as_deref() {
-            Some(error) if is_recoverable(error) => {
+            Some(error) if recoverable_structured_error(verified, error) => {
                 let idle = should_inspect(state.activity)
                     || cx
                         .nudger
@@ -205,7 +206,7 @@ pub(super) async fn recover(
     }
     if evidence
         .as_ref()
-        .is_some_and(|(message, _, _)| is_network_failure(message))
+        .is_some_and(|(message, _, _)| structured_network_failure(verified, message))
         || (evidence.is_none() && network_pending)
     {
         return network::recover(
@@ -337,6 +338,8 @@ pub(super) async fn recover(
     }
     if recovery.resume_at.is_none()
         && recovery.identity.starts_with("kiro-retry-turn:")
+        && recovery.credit_attempts == 0
+        && !recovery.credit_escalated
         && !retry_loop_still_live(&execution.id, &inspection.lines, &recovery)
     {
         recovery.recovered = true;
@@ -365,7 +368,9 @@ pub(super) async fn recover(
         }
         recovery.resume_at = Some(now);
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
-        let interrupted = if recovery.identity.starts_with("kiro-retry-turn:") {
+        let interrupted = if recovery.identity.starts_with("kiro-retry-turn:")
+            && retry_log::open_turn(&inspection.lines)
+        {
             match cx.nudger.interrupt_credit_worker(&execution.id).await {
                 Ok(()) => true,
                 Err(error) => {
@@ -512,6 +517,22 @@ fn retry_look(
     retry_log::for_run(execution_id, lines)
         .map(RetryLook::Hit)
         .unwrap_or(RetryLook::Miss)
+}
+
+fn structured_network_failure(verified: bool, text: &str) -> bool {
+    if verified {
+        is_network_failure(text)
+    } else {
+        text.contains(NETWORK_MESSAGE)
+    }
+}
+
+fn recoverable_structured_error(verified: bool, text: &str) -> bool {
+    if verified {
+        is_recoverable(text)
+    } else {
+        text.contains(NETWORK_MESSAGE) || is_credit_rate_limit(text)
+    }
 }
 
 fn retry_loop_still_live(execution_id: &str, lines: &[Value], recovery: &Recovery) -> bool {

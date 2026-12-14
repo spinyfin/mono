@@ -182,6 +182,9 @@ impl WorkerNudger for ResumeError {
     async fn resume_failed_turn_worker(&self, _: &str, _: String, _: bool) -> Result<(), ResumeTurnError> {
         Err(self.error.clone())
     }
+    async fn interrupt_credit_worker(&self, id: &str) -> Result<(), String> {
+        self.inner.interrupt_credit_worker(id).await
+    }
 }
 
 #[tokio::test]
@@ -549,6 +552,54 @@ async fn silent_retry_loop_requeues_when_in_place_resume_fails() {
     assert_eq!(f.pass(&nudger, 3900).await.resumed, 1);
     assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
     assert_eq!(f.db.get_execution(&f.exec).unwrap().transient_failure_count, 2);
+}
+
+#[tokio::test]
+async fn silent_retry_loop_retries_then_escalates_when_resumable_delivery_fails_after_interrupt() {
+    let f = silent_working_fixture().await;
+    let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
+    let log = silent_retry_log(&home, &silent_retry_rows("2026-12-11T09:14:52Z"));
+    let nudger = ResumeError {
+        inner: KiroNudger {
+            pane: "Kiro is working · 32m".into(),
+            ..f.nudger(false)
+        },
+        error: ResumeTurnError::Resumable("Kiro composer is not empty and idle; no retry text written".into()),
+    };
+    f.pass(&nudger, 300).await;
+    std::fs::write(&log, silent_retry_rows("2026-12-11T09:20:00Z")).unwrap();
+    assert_eq!(f.pass(&nudger, 3900).await.resumed, 0);
+    assert_eq!(nudger.inner.interrupts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    std::fs::write(
+        &f.transcript,
+        concat!(
+            r#"{"id":"open","payload":{"type":"turn_start","turnId":"silent-turn","timestamp":"2026-12-11T09:00:00Z"}}"#,
+            "\n",
+            r#"{"id":"end","payload":{"type":"turn_end","turnId":"silent-turn","timestamp":"2026-12-11T10:05:00Z"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(f.pass(&nudger, 3930).await.resumed, 0);
+    assert_eq!(nudger.inner.interrupts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let record: serde_json::Value = serde_json::from_str(
+        &f.db
+            .get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["recovered"], false);
+    assert_eq!(f.pass(&nudger, 4050).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 4350).await.escalated, 1);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+    let attention =
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_CREDIT_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap();
+    assert_eq!(attention.len(), 1);
 }
 
 #[tokio::test]
