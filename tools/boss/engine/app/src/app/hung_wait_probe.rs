@@ -361,7 +361,7 @@ mod tests {
             let first = state.queue_engine_probe(run.clone(), "displace".into(), ProbeOrigin::HungWait);
             state.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
             state.set_probe_lifecycle(&first, initial);
-            let second = state.queue_probe(run.clone(), "replacement".into(), false);
+            let second = state.queue_probe_resolving_worker_signal(run.clone(), "replacement".into(), false, true);
             state
                 .try_reserve_specific_probe_for_delivery(&run, &second, None, 0)
                 .unwrap();
