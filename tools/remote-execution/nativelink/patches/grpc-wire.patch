@@ -786,7 +786,7 @@ new file mode 100644
 +        // Retry only on a later request, at most once per minute and one probe
 +        // at a time. Definitive answers below clear this deadline permanently.
 +        *self.capability_retry_at.lock() =
-+            Some(tokio::time::Instant::now() + core::time::Duration::from_secs(60));
++            Some(tokio::time::Instant::now() + core::time::Duration::from_mins(1));
 +        // The pool may select any endpoint. Probe all of them before promising
 +        // a representation; one unsupported endpoint disables the optimization.
 +        for endpoint in &self.capability_endpoints {
