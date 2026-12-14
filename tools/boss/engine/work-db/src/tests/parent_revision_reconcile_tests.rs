@@ -752,3 +752,208 @@ fn failed_revision_execution_does_not_lift_parent_hold_on_dismiss_or_item_reconc
         "dismissing a parent question must not clear ci_failure_exhausted without a live revision execution"
     );
 }
+
+#[test]
+fn human_blocked_pr_parent_stays_blocked_across_passive_run_start_and_product_reconcile() {
+    for (label, reason) in [
+        ("human-block-freeform", Some("holding for release window")),
+        ("human-block-null", None),
+    ] {
+        let db = WorkDb::open(temp_db_path(label)).unwrap();
+        let product_id = make_revision_product(&db, label);
+        let parent_id = make_in_review_chore(&db, &product_id, PR_URL);
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&parent_id)
+                    .description("Follow-up revision")
+                    .created_via("review-findings")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let executions = db.list_executions(Some(&revision.id)).unwrap();
+        assert_eq!(executions.len(), 1);
+        let exec_id = executions[0].id.clone();
+
+        // Human manually blocks the PR parent (with either a free-form reason or NULL).
+        {
+            let conn = db.connect().unwrap();
+            crate::task_status_audit::execute(
+                &conn,
+                "human_block",
+                boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                "UPDATE tasks
+                    SET status = 'blocked',
+                        blocked_reason = ?2,
+                        blocked_detail = ?3,
+                        autostart = 0,
+                        last_status_actor = 'human'
+                  WHERE id = ?1",
+                params![parent_id, reason, reason],
+            )
+            .unwrap();
+        }
+
+        // Starting the revision's execution run is a passive path and must not
+        // override the human-placed block.
+        db.start_execution_run(&exec_id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        let after_start = task_row(&db, &parent_id);
+        assert_eq!(
+            after_start.status,
+            TaskStatus::Blocked,
+            "{label}: start_execution_run must preserve human-placed block"
+        );
+        assert_eq!(after_start.blocked_reason.as_deref(), reason);
+        assert_eq!(after_start.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+
+        // Product and item reconciliation are also passive and must leave the
+        // human-placed block untouched while the revision runs.
+        db.reconcile_product_executions(&product_id).unwrap();
+        let after_product_reconcile = task_row(&db, &parent_id);
+        assert_eq!(
+            after_product_reconcile.status,
+            TaskStatus::Blocked,
+            "{label}: reconcile_product_executions must preserve human-placed block"
+        );
+        assert_eq!(after_product_reconcile.blocked_reason.as_deref(), reason);
+        assert_eq!(
+            after_product_reconcile.last_status_actor,
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN
+        );
+
+        db.reconcile_item_execution(&parent_id).unwrap();
+        let after_item_reconcile = task_row(&db, &parent_id);
+        assert_eq!(
+            after_item_reconcile.status,
+            TaskStatus::Blocked,
+            "{label}: reconcile_item_execution must preserve human-placed block"
+        );
+        assert_eq!(after_item_reconcile.blocked_reason.as_deref(), reason);
+    }
+}
+
+#[test]
+fn passive_reconcile_lifts_engine_owned_holds_but_preserves_question_dismissed() {
+    let (fx, _first_execution_id) = setup_running_ci_fix_revision("passive-allowlist-holds");
+
+    // `question_dismissed` is only lifted on the dismissal path itself, not by
+    // passive reconciliation.
+    {
+        let conn = fx.db.connect().unwrap();
+        crate::task_status_audit::execute(
+            &conn,
+            "operator_question_dismissed",
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            "UPDATE tasks
+                SET status = 'blocked',
+                    blocked_reason = 'question_dismissed',
+                    autostart = 0,
+                    last_status_actor = 'human'
+              WHERE id = ?1",
+            [&fx.parent_id],
+        )
+        .unwrap();
+    }
+    fx.db.reconcile_product_executions(&fx.product_id).unwrap();
+    let after_dismissed = task_row(&fx.db, &fx.parent_id);
+    assert_eq!(after_dismissed.status, TaskStatus::Blocked);
+    assert_eq!(after_dismissed.blocked_reason.as_deref(), Some("question_dismissed"));
+
+    // Engine-owned revision-failure holds (and `awaiting_operator_answer` once
+    // its question is closed) are lifted by passive reconciliation when a
+    // revision is actively running.
+    for reason in [
+        "worker_failed",
+        "ci_failure_exhausted",
+        "awaiting_operator_answer",
+        "execution_recovery_failed",
+        "spawning_attempt_retired_unsuccessfully",
+    ] {
+        {
+            let conn = fx.db.connect().unwrap();
+            crate::task_status_audit::execute(
+                &conn,
+                "test_engine_hold",
+                "engine",
+                "UPDATE tasks
+                    SET status = 'blocked',
+                        blocked_reason = ?2,
+                        autostart = 0,
+                        last_status_actor = 'engine'
+                  WHERE id = ?1",
+                params![fx.parent_id, reason],
+            )
+            .unwrap();
+        }
+        fx.db.reconcile_product_executions(&fx.product_id).unwrap();
+        let after = task_row(&fx.db, &fx.parent_id);
+        assert_eq!(
+            after.status,
+            TaskStatus::InReview,
+            "passive reconcile must lift engine-owned `{reason}` hold while revision runs"
+        );
+        assert_eq!(after.blocked_reason, None);
+    }
+}
+
+#[test]
+fn fail_execution_start_records_finished_at_and_last_error() {
+    let db = WorkDb::open(temp_db_path("fail-execution-start-last-error")).unwrap();
+    let product_id = make_revision_product(&db, "fail-execution-start-last-error");
+    let chore = create_test_chore(&db, product_id, "Start failure closeout");
+
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+
+    let (failed_exec, failed_run) = db
+        .fail_execution_start(&exec.id, "worker-1", Some("repo-1"), "workspace lease timed out")
+        .unwrap();
+
+    assert_eq!(failed_exec.status, ExecutionStatus::Failed);
+    assert!(
+        failed_exec.finished_at.is_some(),
+        "fail_execution_start must record finished_at on the execution"
+    );
+    assert_eq!(
+        failed_exec.last_error.as_deref(),
+        Some("workspace lease timed out"),
+        "fail_execution_start must record last_error on the execution"
+    );
+    assert_eq!(failed_run.status, "failed");
+    assert!(failed_run.finished_at.is_some());
+    assert_eq!(failed_run.error_text.as_deref(), Some("workspace lease timed out"));
+
+    // Whitespace-only diagnostic still records a non-empty fallback error.
+    let blank_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let (blank_failed_exec, blank_failed_run) = db
+        .fail_execution_start(&blank_exec.id, "worker-2", None, "   ")
+        .unwrap();
+    assert_eq!(blank_failed_exec.status, ExecutionStatus::Failed);
+    assert!(blank_failed_exec.finished_at.is_some());
+    assert_eq!(
+        blank_failed_exec.last_error.as_deref(),
+        Some("execution failed to start")
+    );
+    assert_eq!(
+        blank_failed_run.error_text.as_deref(),
+        Some("execution failed to start")
+    );
+}

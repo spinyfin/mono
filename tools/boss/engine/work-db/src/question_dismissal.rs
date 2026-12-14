@@ -134,7 +134,7 @@ impl WorkDb {
             &task.id,
             actor,
             &dismiss_basis,
-            false,
+            crate::parent_revision_reconcile::ParentRevisionReconcileMode::QuestionDismissal,
         )?;
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "dismiss_operator_question");
