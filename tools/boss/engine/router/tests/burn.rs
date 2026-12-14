@@ -81,7 +81,7 @@ fn kiro_credit_deltas_ignore_billing_period_crossings() {
 }
 
 #[test]
-fn auxiliary_gemini_hours_are_charged_until_measured() {
+fn auxiliary_only_gemini_hours_do_not_set_measured_burn() {
     let mut interval = interval();
     interval.native_worker_seconds = 0;
     interval.auxiliary_worker_seconds = 3_600;
@@ -94,7 +94,7 @@ fn auxiliary_gemini_hours_are_charged_until_measured() {
             &policy
         )
         .bps_per_worker_hour,
-        Some(300)
+        None
     );
     policy.auxiliary_gemini_unmeasured = false;
     assert_eq!(

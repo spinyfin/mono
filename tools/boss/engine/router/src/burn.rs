@@ -31,8 +31,9 @@ pub fn prior_burn_bps_for_window(prior_five_hour: u32, window_minutes: u32) -> O
 /// For `AllowanceId::Gemini` while `auxiliary_gemini_unmeasured` is true, the
 /// native upper burn rate is calibrated from native worker-seconds whenever
 /// enough native hours exist so extra third-party hours cannot dilute the
-/// denominator and overstate Gemini capacity; when native hours are below
-/// `min_burn_worker_seconds`, auxiliary hours serve as a fallback.
+/// denominator and overstate Gemini capacity. When native hours are below
+/// `min_burn_worker_seconds`, the estimate is withheld so the policy prior
+/// applies; auxiliary hours must not set a lower rate that inflates capacity.
 pub fn estimate_burn(
     intervals: &[BurnInterval],
     allowance: AllowanceId,
@@ -41,8 +42,6 @@ pub fn estimate_burn(
 ) -> BurnEstimate {
     let mut native_rise_bps: u128 = 0;
     let mut native_bps_seconds: u128 = 0;
-    let mut combined_rise_bps: u128 = 0;
-    let mut combined_bps_seconds: u128 = 0;
     let mut rise_credits: u128 = 0;
     let mut credit_seconds: u128 = 0;
 
@@ -83,21 +82,10 @@ pub fn estimate_burn(
             native_rise_bps += rise;
             native_bps_seconds += native;
         }
-        let combined = native + aux;
-        if combined > 0 {
-            combined_rise_bps += rise;
-            combined_bps_seconds += combined;
-        }
     }
 
-    let bps_per_worker_hour = if native_bps_seconds >= min_seconds {
-        if native_rise_bps >= min_rise_bps {
-            per_worker_hour(native_rise_bps, native_bps_seconds, MAX_PERCENT_BURN_BPS_PER_WH)
-        } else {
-            None
-        }
-    } else if gemini_aux_unmeasured && combined_bps_seconds >= min_seconds && combined_rise_bps >= min_rise_bps {
-        per_worker_hour(combined_rise_bps, combined_bps_seconds, MAX_PERCENT_BURN_BPS_PER_WH)
+    let bps_per_worker_hour = if native_bps_seconds >= min_seconds && native_rise_bps >= min_rise_bps {
+        per_worker_hour(native_rise_bps, native_bps_seconds, MAX_PERCENT_BURN_BPS_PER_WH)
     } else {
         None
     };

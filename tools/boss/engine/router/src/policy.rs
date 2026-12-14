@@ -8,6 +8,12 @@ use crate::{AllowanceId, WorkClass};
 /// Full-window basis points (`100.00%`).
 pub const FULL_WINDOW_BPS: u32 = 10_000;
 
+/// Bounded unknown-reading admission weight, in milli-workers (one worker).
+pub const BOUNDED_ADMISSION_WEIGHT_MILLI: u32 = 1_000;
+
+/// Floor on the activity-weighted horizon used for sustainable workers.
+pub const DEFAULT_MIN_SUSTAINABLE_HORIZON_SECS: i64 = 3_600;
+
 /// Hours in a week for the hour-of-week activity profile (`0` = Mon 00:00 UTC).
 pub const HOURS_PER_WEEK: usize = 168;
 
@@ -85,6 +91,11 @@ pub struct CapacityParams {
     /// Probe-lag interval that must show consumption before a ledger renews.
     #[builder(default = 15 * 60)]
     pub admission_observe_secs: i64,
+    /// Minimum activity-weighted seconds used when converting spendable budget
+    /// into sustainable workers. Prevents a reset inside an idle stretch from
+    /// treating a one-second remainder as unlimited capacity.
+    #[builder(default = DEFAULT_MIN_SUSTAINABLE_HORIZON_SECS)]
+    pub min_sustainable_horizon_secs: i64,
     /// `0` means Kiro burn is unknown (bounded admission until measured).
     #[builder(default)]
     pub kiro_upper_burn_milli_per_wh: u32,
@@ -108,6 +119,7 @@ impl CapacityParams {
             activity_profile_bps: default_activity_profile(),
             finish_hold_secs: 30 * 60,
             admission_observe_secs: 15 * 60,
+            min_sustainable_horizon_secs: DEFAULT_MIN_SUSTAINABLE_HORIZON_SECS,
             kiro_upper_burn_milli_per_wh: 0,
             auxiliary_gemini_unmeasured: true,
         }

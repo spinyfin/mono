@@ -246,7 +246,7 @@ fn bounded_missing_reading_admission_survives_retries_and_ignores_failed_probes(
     let kiro = candidate(&first, "kiro");
     assert!(kiro.capacity_unknown);
     assert!(kiro.bounded_admission);
-    assert_eq!(kiro.weight, 1);
+    assert_eq!(kiro.weight, BOUNDED_ADMISSION_WEIGHT_MILLI);
     assert_eq!(kiro.rejection, None);
     assert_eq!(chosen(&first).driver, "kiro");
     let mut consumed = fleet.clone();
@@ -301,7 +301,7 @@ fn reset_sentinel_windows_are_unknown_not_unlimited() {
     let agy = candidate(&decision, "agy");
     assert!(agy.capacity_unknown);
     assert!(agy.bounded_admission);
-    assert_eq!(agy.weight, 1);
+    assert_eq!(agy.weight, BOUNDED_ADMISSION_WEIGHT_MILLI);
     assert_eq!(agy.spendable_bps, 0);
 }
 
@@ -463,9 +463,12 @@ fn metered_use_admits_only_finish_work_without_an_included_candidate() {
     let live = percent_window("codex-week", AllowanceId::Codex, 1_000, 100, reset);
     let mut policy = Policy::default();
     policy.capacity.metered.insert("claude".into());
-    let fleet = fleet_with(
-        now,
-        &[("claude", driver(vec![dead.clone()])), ("codex", driver(vec![live]))],
+    let fleet = only_drivers(
+        fleet_with(
+            now,
+            &[("claude", driver(vec![dead.clone()])), ("codex", driver(vec![live]))],
+        ),
+        &["claude", "codex"],
     );
     let start = route(&request(), &fleet, &policy);
     assert_eq!(candidate(&start, "claude").rejection, Some(Rejection::Metered));
@@ -508,6 +511,9 @@ fn policy_digest_changes_when_capacity_parameters_or_fit_change() {
     let mut activity = Policy::default();
     activity.capacity.activity_profile_bps[0] = 5_000;
     assert_ne!(activity.digest(), baseline);
+    let mut horizon = Policy::default();
+    horizon.capacity.min_sustainable_horizon_secs += 1;
+    assert_ne!(horizon.digest(), baseline);
 }
 
 #[test]
@@ -652,7 +658,7 @@ fn bounded_admission_ledger_renewal_requires_fresh_increase_on_same_window_after
         .observed_at_epoch_s(1_000)
         .status(SampleStatus::Fresh)
         .build();
-    let ledger = BoundedAdmissionLedger::default().consume(AllowanceId::Claude, &[&base_5h]);
+    let ledger = BoundedAdmissionLedger::default().consume(AllowanceId::Claude, &[&base_5h], 1_000);
     assert!(!ledger.available(AllowanceId::Claude, 0));
 
     // Different window with higher used_bps must not renew.
@@ -742,7 +748,7 @@ fn kiro_missing_credit_usage_is_unknown_even_when_stale() {
     let kiro = candidate(&decision, "kiro");
     assert!(kiro.capacity_unknown);
     assert!(kiro.bounded_admission);
-    assert_eq!(kiro.weight, 1);
+    assert_eq!(kiro.weight, BOUNDED_ADMISSION_WEIGHT_MILLI);
 }
 
 #[test]
@@ -1022,4 +1028,250 @@ fn next_eligible_at_uses_latest_blocking_window_and_ignores_open_windows() {
             next_eligible_at: Some(now + 3_600),
         }
     );
+}
+
+fn only_drivers(mut fleet: FleetSnapshot, keep: &[&str]) -> FleetSnapshot {
+    for name in DRIVERS {
+        if !keep.contains(name) {
+            fleet.drivers.get_mut(*name).unwrap().enabled = false;
+        }
+    }
+    fleet
+}
+
+#[test]
+fn observation_interval_is_measured_from_admission_not_baseline_sample() {
+    let params = CapacityParams::uncalibrated();
+    let baseline = QuotaWindow::builder()
+        .id("claude-5h")
+        .allowance(AllowanceId::Claude)
+        .used_bps(9_440)
+        .observed_at_epoch_s(1_000)
+        .status(SampleStatus::Fresh)
+        .build();
+    let admitted_at = 4_600;
+    let ledger = BoundedAdmissionLedger::default().consume(AllowanceId::Claude, &[&baseline], admitted_at);
+    let just_after = QuotaWindow::builder()
+        .id("claude-5h")
+        .allowance(AllowanceId::Claude)
+        .used_bps(9_600)
+        .observed_at_epoch_s(admitted_at + 10)
+        .status(SampleStatus::Fresh)
+        .build();
+    assert!(
+        !ledger
+            .observe(AllowanceId::Claude, &[&just_after], &params)
+            .available(AllowanceId::Claude, 0)
+    );
+    let after_lag = QuotaWindow::builder()
+        .id("claude-5h")
+        .allowance(AllowanceId::Claude)
+        .used_bps(9_600)
+        .observed_at_epoch_s(admitted_at + params.admission_observe_secs)
+        .status(SampleStatus::Fresh)
+        .build();
+    assert!(
+        ledger
+            .observe(AllowanceId::Claude, &[&after_lag], &params)
+            .available(AllowanceId::Claude, 0)
+    );
+}
+
+#[test]
+fn period_rollover_with_lower_usage_renews_consumed_admission() {
+    let params = CapacityParams::uncalibrated();
+    let old_period = QuotaWindow::builder()
+        .id("plan-credits")
+        .allowance(AllowanceId::KiroPlan)
+        .used_bps(9_650)
+        .credits_used_milli(9_000_000)
+        .credits_total_milli(9_326_000)
+        .observed_at_epoch_s(1_000)
+        .resets_at_date("2027-01-01")
+        .status(SampleStatus::Fresh)
+        .build();
+    let ledger = BoundedAdmissionLedger::default().consume(AllowanceId::KiroPlan, &[&old_period], 1_000);
+    let rolled = QuotaWindow::builder()
+        .id("plan-credits")
+        .allowance(AllowanceId::KiroPlan)
+        .used_bps(20)
+        .credits_used_milli(20_000)
+        .credits_total_milli(9_326_000)
+        .observed_at_epoch_s(1_000 + params.admission_observe_secs)
+        .resets_at_date("2027-02-01")
+        .status(SampleStatus::Fresh)
+        .build();
+    assert!(
+        ledger
+            .observe(AllowanceId::KiroPlan, &[&rolled], &params)
+            .available(AllowanceId::KiroPlan, 0)
+    );
+}
+
+#[test]
+fn consume_without_credits_rebases_on_typed_credit_readings() {
+    let params = CapacityParams::uncalibrated();
+    let missing = QuotaWindow::builder()
+        .id("plan-credits")
+        .allowance(AllowanceId::KiroPlan)
+        .used_bps(100)
+        .observed_at_epoch_s(1_000)
+        .resets_at_date("2027-01-01")
+        .status(SampleStatus::Fresh)
+        .build();
+    let ledger = BoundedAdmissionLedger::default().consume(AllowanceId::KiroPlan, &[&missing], 1_000);
+    let typed = QuotaWindow::builder()
+        .id("plan-credits")
+        .allowance(AllowanceId::KiroPlan)
+        .used_bps(100)
+        .credits_used_milli(20_000)
+        .credits_total_milli(9_326_000)
+        .observed_at_epoch_s(1_000 + params.admission_observe_secs)
+        .resets_at_date("2027-01-01")
+        .status(SampleStatus::Fresh)
+        .build();
+    let rebased = ledger.observe(AllowanceId::KiroPlan, &[&typed], &params);
+    assert!(!rebased.available(AllowanceId::KiroPlan, 0));
+    assert_eq!(
+        rebased.entries[&AllowanceId::KiroPlan].baselines["plan-credits"].credits_used_milli,
+        Some(20_000)
+    );
+    let rise = QuotaWindow::builder()
+        .id("plan-credits")
+        .allowance(AllowanceId::KiroPlan)
+        .used_bps(120)
+        .credits_used_milli(21_000)
+        .credits_total_milli(9_326_000)
+        .observed_at_epoch_s(1_000 + params.admission_observe_secs)
+        .resets_at_date("2027-01-01")
+        .status(SampleStatus::Fresh)
+        .build();
+    assert!(
+        rebased
+            .observe(AllowanceId::KiroPlan, &[&rise], &params)
+            .available(AllowanceId::KiroPlan, 0)
+    );
+}
+
+#[test]
+fn bounded_admission_weight_matches_one_milli_worker() {
+    let now = 1_000;
+    let reset = now + 36_000;
+    let claude = percent_window("claude-weekly", AllowanceId::Claude, 8_000, 100, reset);
+    let fleet = only_drivers(
+        fleet_with(now, &[("claude", driver(vec![claude])), ("kiro", enabled())]),
+        &["claude", "kiro"],
+    );
+    let decision = route(&request(), &fleet, &Policy::default());
+    assert_eq!(candidate(&decision, "claude").weight, 2_000);
+    assert_eq!(candidate(&decision, "kiro").weight, BOUNDED_ADMISSION_WEIGHT_MILLI);
+    assert!(candidate(&decision, "kiro").bounded_admission);
+}
+
+#[test]
+fn paced_finish_weights_use_remaining_spendable_not_free_workers() {
+    let now = 1_000;
+    let reset = now + 36_000;
+    let mut policy = Policy::default();
+    policy.capacity.pacing = true;
+    let mut codex = driver(vec![percent_window(
+        "codex-weekly",
+        AllowanceId::Codex,
+        5_000,
+        500,
+        reset,
+    )]);
+    codex.running = 1;
+    let fleet = only_drivers(
+        fleet_with(
+            now,
+            &[
+                (
+                    "claude",
+                    driver(vec![percent_window(
+                        "claude-weekly",
+                        AllowanceId::Claude,
+                        9_800,
+                        100,
+                        reset,
+                    )]),
+                ),
+                ("codex", codex),
+            ],
+        ),
+        &["claude", "codex"],
+    );
+    let start = route(&request(), &fleet, &policy);
+    assert_eq!(candidate(&start, "claude").rejection, Some(Rejection::Paced));
+    let finish = route(&finish_request(), &fleet, &policy);
+    let claude = candidate(&finish, "claude");
+    let codex = candidate(&finish, "codex");
+    assert_eq!(claude.band, CapacityBand::Paced);
+    assert_eq!(codex.band, CapacityBand::Paced);
+    assert_eq!(claude.weight, claude.spendable_bps);
+    assert_eq!(codex.weight, codex.spendable_bps);
+    assert!(codex.spendable_bps > claude.spendable_bps);
+    assert!(codex.weight > claude.weight);
+}
+
+#[test]
+fn zero_activity_until_reset_does_not_mint_unlimited_capacity() {
+    let now = 345_600;
+    let mut policy = Policy::default();
+    policy.capacity.activity_profile_bps = vec![0; HOURS_PER_WEEK];
+    let window = percent_window("claude-weekly", AllowanceId::Claude, 9_500, 815, now + 2 * 3_600);
+    let fleet = only_drivers(fleet_with(now, &[("claude", driver(vec![window]))]), &["claude"]);
+    let decision = route(&request(), &fleet, &policy);
+    let claude = candidate(&decision, "claude");
+    assert_eq!(
+        active_seconds_until(now, now + 2 * 3_600, &policy.capacity.activity_profile_bps),
+        0
+    );
+    assert!(
+        claude.weight < 10_000,
+        "idle remainder must use the policy horizon floor, got {}",
+        claude.weight
+    );
+    assert_eq!(claude.weight, 613);
+}
+
+#[test]
+fn extra_auxiliary_hours_without_native_cannot_raise_gemini_capacity() {
+    let now = 10_000;
+    let reset = now + 36_000;
+    let gemini = QuotaWindow::builder()
+        .id("gemini-weekly")
+        .allowance(AllowanceId::Gemini)
+        .used_bps(5_000)
+        .observed_at_epoch_s(now)
+        .resets_at_epoch_s(reset)
+        .status(SampleStatus::Fresh)
+        .window_minutes(10_080)
+        .build();
+    let third = percent_window("3p-weekly", AllowanceId::ThirdParty, 1_000, 100, reset);
+    let mut one_hour = fleet_with(
+        now,
+        &[
+            ("agy", driver(vec![gemini.clone()])),
+            ("agy-3p", driver(vec![third.clone()])),
+        ],
+    );
+    one_hour.burn_intervals.push(
+        BurnInterval::builder()
+            .allowance(AllowanceId::Gemini)
+            .window_id("gemini-weekly")
+            .start_epoch_s(1_000)
+            .end_epoch_s(4_600)
+            .start_used_bps(1_000)
+            .end_used_bps(1_300)
+            .native_worker_seconds(0)
+            .auxiliary_worker_seconds(3_600)
+            .build(),
+    );
+    let mut nine_hours = one_hour.clone();
+    nine_hours.burn_intervals[0].auxiliary_worker_seconds = 9 * 3_600;
+    let one = route(&request(), &one_hour, &Policy::default());
+    let nine = route(&request(), &nine_hours, &Policy::default());
+    assert!(candidate(&nine, "agy").weight <= candidate(&one, "agy").weight);
+    assert!(candidate(&nine, "agy-3p").weight <= candidate(&one, "agy-3p").weight);
 }

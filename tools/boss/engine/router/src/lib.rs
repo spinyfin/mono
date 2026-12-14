@@ -50,13 +50,15 @@ pub fn route(request: &RouteRequest, fleet: &FleetSnapshot, policy: &Policy) -> 
             .filter(|(_, c)| c.verdict == Verdict::Admissible && c.group == Some(group))
             .map(|(index, _)| index)
             .collect();
+        let mut spendable_first = false;
         if policy.capacity.pacing && request.work.band() == Band::Finish {
             let best = eligible.iter().map(|&index| candidates[index].band).min();
             if let Some(best) = best {
                 eligible.retain(|&index| candidates[index].band == best);
+                spendable_first = matches!(best, CapacityBand::Paced | CapacityBand::Reserved);
             }
         }
-        capacity::apply_weight_fallback(&mut candidates, &eligible);
+        capacity::apply_weight_fallback(&mut candidates, &eligible, spendable_first);
         // Distinct from experiment:{key}:{family}, stable across Rust versions.
         let digest = Sha256::digest(format!("router:pick:v1:{}", normalized.work_item_id));
         let mut bytes = [0; 8];

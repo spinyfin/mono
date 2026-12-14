@@ -1,9 +1,9 @@
 //! Allowances, sustainable workers, bands, and free-capacity weights.
 
 use crate::{
-    AllowanceId, Band, BoundedAdmissionLedger, CapacityBand, CapacityParams, FULL_WINDOW_BPS, FleetSnapshot,
-    HOURS_PER_WEEK, Policy, QuotaWindow, Rejection, RouteRequest, SampleStatus, estimate_burn,
-    prior_burn_bps_for_window,
+    AllowanceId, BOUNDED_ADMISSION_WEIGHT_MILLI, Band, BoundedAdmissionLedger, CapacityBand, CapacityParams,
+    FULL_WINDOW_BPS, FleetSnapshot, HOURS_PER_WEEK, Policy, QuotaWindow, Rejection, RouteRequest, SampleStatus,
+    estimate_burn, prior_burn_bps_for_window,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -77,7 +77,7 @@ pub(crate) fn driver_capacity(
     if bindings.is_empty() {
         return DriverCapacity {
             band: CapacityBand::Open,
-            weight: 1,
+            weight: BOUNDED_ADMISSION_WEIGHT_MILLI,
             spendable_bps: 0,
             unknown: true,
             bounded_admission: true,
@@ -133,7 +133,7 @@ pub(crate) fn consume_bounded(
         let view = assess_allowance(*id, work_band, fleet, policy);
         if view.unknown {
             let allowance_windows = unique_windows(fleet, *id);
-            ledger = ledger.consume(*id, &allowance_windows);
+            ledger = ledger.consume(*id, &allowance_windows, fleet.now_epoch_s);
         }
     }
     ledger
@@ -294,7 +294,11 @@ fn window_view(
             let spendable_bps =
                 u32::try_from(spendable_milli.saturating_mul(u64::from(FULL_WINDOW_BPS)) / total).unwrap_or(0);
             let sustainable = match (credit_burn_val, remaining_secs, active_secs) {
-                (Some(burn), Some(_), Some(secs)) => Some(credit_sustainable_milli(spendable_milli, burn, secs.max(1))),
+                (Some(burn), Some(_), Some(secs)) => Some(credit_sustainable_milli(
+                    spendable_milli,
+                    burn,
+                    sustainable_horizon_secs(secs, &policy.capacity),
+                )),
                 _ => None,
             };
             (spendable_bps, sustainable)
@@ -308,7 +312,11 @@ fn window_view(
                 .saturating_sub(used_bps.min(FULL_WINDOW_BPS))
                 .saturating_sub(reserve_bps);
             let sustainable = match (burn_bps, remaining_secs, active_secs) {
-                (Some(burn), Some(_), Some(secs)) => Some(percent_sustainable_milli(spendable_bps, burn, secs.max(1))),
+                (Some(burn), Some(_), Some(secs)) => Some(percent_sustainable_milli(
+                    spendable_bps,
+                    burn,
+                    sustainable_horizon_secs(secs, &policy.capacity),
+                )),
                 _ => None,
             };
             (spendable_bps, sustainable)
@@ -412,7 +420,10 @@ fn stale_sustainable_ceiling(
     if observed_at <= 0 || reset_epoch <= observed_at {
         return None;
     }
-    let obs_active_secs = active_seconds_until(observed_at, reset_epoch, &policy.capacity.activity_profile_bps).max(1);
+    let obs_active_secs = sustainable_horizon_secs(
+        active_seconds_until(observed_at, reset_epoch, &policy.capacity.activity_profile_bps),
+        &policy.capacity,
+    );
     match (burn?, window.credits_used_milli, effective_total_milli) {
         (StaleBurn::Credit(burn), Some(raw_used), Some(total)) if total > 0 => {
             let reserve = policy.capacity.reserve_credits_milli(id, burn, obs_active_secs);
@@ -720,7 +731,7 @@ fn unknown_driver(
     }
     DriverCapacity {
         band,
-        weight: 1,
+        weight: BOUNDED_ADMISSION_WEIGHT_MILLI,
         spendable_bps: 0,
         unknown: true,
         bounded_admission: true,
@@ -796,13 +807,15 @@ pub(crate) fn apply_band_admission(request: &RouteRequest, policy: &Policy, cand
     }
 }
 
-pub(crate) fn apply_weight_fallback(candidates: &mut [crate::Candidate], eligible: &[usize]) {
+pub(crate) fn apply_weight_fallback(candidates: &mut [crate::Candidate], eligible: &[usize], spendable_first: bool) {
     if eligible.is_empty() {
         return;
     }
-    let free: u64 = eligible.iter().map(|&index| u64::from(candidates[index].weight)).sum();
-    if free > 0 {
-        return;
+    if !spendable_first {
+        let free: u64 = eligible.iter().map(|&index| u64::from(candidates[index].weight)).sum();
+        if free > 0 {
+            return;
+        }
     }
     let spendable: u64 = eligible
         .iter()
@@ -817,6 +830,10 @@ pub(crate) fn apply_weight_fallback(candidates: &mut [crate::Candidate], eligibl
     for &index in eligible {
         candidates[index].weight = 1;
     }
+}
+
+fn sustainable_horizon_secs(active_secs: i64, params: &CapacityParams) -> i64 {
+    active_secs.max(params.min_sustainable_horizon_secs).max(1)
 }
 
 pub(crate) fn pick_weighted(weights: &[u32], point: f64) -> usize {

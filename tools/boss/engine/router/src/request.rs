@@ -232,6 +232,10 @@ pub struct AdmissionEntry {
     pub in_flight: u8,
     #[serde(default)]
     pub baselines: BTreeMap<String, SampleFingerprint>,
+    /// Decision time of the consume that emptied this slot. Observation lag is
+    /// measured from this instant, not from the baseline sample timestamp.
+    #[serde(default)]
+    pub consumed_at_epoch_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +243,10 @@ pub struct SampleFingerprint {
     pub observed_at_epoch_s: i64,
     pub used_bps: u32,
     pub credits_used_milli: Option<u64>,
+    #[serde(default)]
+    pub resets_at_epoch_s: Option<i64>,
+    #[serde(default)]
+    pub resets_at_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

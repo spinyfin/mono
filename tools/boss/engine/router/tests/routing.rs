@@ -142,7 +142,13 @@ fn decisions_are_repeatable_serializable_and_independent_of_observational_signal
             .iter()
             .any(|c| c["verdict"] == "chosen")
     );
-    assert!(json["candidates"].as_array().unwrap().iter().all(|c| c["weight"] == 1));
+    assert!(
+        json["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["weight"] == BOUNDED_ADMISSION_WEIGHT_MILLI)
+    );
     request.signals.family_ci_fix_loops = 100;
     request.signals.family_revisions = 200;
     request.signals.family_first_driver = Some("grok".into());

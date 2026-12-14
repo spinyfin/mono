@@ -40,6 +40,7 @@ impl BoundedAdmissionLedger {
                     remaining: 1,
                     in_flight: 0,
                     baselines,
+                    consumed_at_epoch_s: None,
                 },
             );
             return next;
@@ -52,7 +53,13 @@ impl BoundedAdmissionLedger {
         }
         let renewed = readable.iter().any(|window| {
             let current = fingerprint(window);
-            accounts_for_consumption(entry.baselines.get(&window.id), &current, window, policy)
+            accounts_for_consumption(
+                entry.baselines.get(&window.id),
+                &current,
+                window,
+                entry.consumed_at_epoch_s,
+                policy,
+            )
         });
         if renewed {
             let mut baselines = entry.baselines.clone();
@@ -63,25 +70,35 @@ impl BoundedAdmissionLedger {
                 remaining: 1,
                 in_flight: 0,
                 baselines,
+                consumed_at_epoch_s: None,
             };
         } else {
             // Preserve existing consumption baselines so a downward dip or
             // non-qualifying reading cannot lower the baseline and trigger a
-            // spurious renewal on rebound. Only seed a baseline for a window
-            // that had none at consumption time.
+            // spurious renewal on rebound. Seed a missing window, and replace
+            // a baseline that is not comparable (credits presence differs)
+            // with the first Fresh comparable reading. A new period is a
+            // renewal, not a silent rebase.
             for window in readable {
-                if window.status == SampleStatus::Fresh {
-                    entry
-                        .baselines
-                        .entry(window.id.clone())
-                        .or_insert_with(|| fingerprint(window));
+                if window.status != SampleStatus::Fresh {
+                    continue;
+                }
+                let current = fingerprint(window);
+                match entry.baselines.get(&window.id) {
+                    None => {
+                        entry.baselines.insert(window.id.clone(), current);
+                    }
+                    Some(previous) if !credits_comparable(previous, &current) => {
+                        entry.baselines.insert(window.id.clone(), current);
+                    }
+                    Some(_) => {}
                 }
             }
         }
         next
     }
 
-    pub fn consume(&self, id: AllowanceId, windows: &[&QuotaWindow]) -> Self {
+    pub fn consume(&self, id: AllowanceId, windows: &[&QuotaWindow], now_epoch_s: i64) -> Self {
         let mut next = self.clone();
         let mut baselines: BTreeMap<String, SampleFingerprint> = self
             .entries
@@ -99,6 +116,7 @@ impl BoundedAdmissionLedger {
                 remaining: 0,
                 in_flight: 1,
                 baselines,
+                consumed_at_epoch_s: Some(now_epoch_s),
             },
         );
         next
@@ -110,13 +128,24 @@ fn fingerprint(window: &QuotaWindow) -> SampleFingerprint {
         observed_at_epoch_s: window.observed_at_epoch_s,
         used_bps: window.used_bps,
         credits_used_milli: window.credits_used_milli,
+        resets_at_epoch_s: window.resets_at_epoch_s,
+        resets_at_date: window.resets_at_date.clone(),
     }
+}
+
+fn period_changed(previous: &SampleFingerprint, current: &SampleFingerprint) -> bool {
+    previous.resets_at_epoch_s != current.resets_at_epoch_s || previous.resets_at_date != current.resets_at_date
+}
+
+fn credits_comparable(previous: &SampleFingerprint, current: &SampleFingerprint) -> bool {
+    previous.credits_used_milli.is_some() == current.credits_used_milli.is_some()
 }
 
 fn accounts_for_consumption(
     previous: Option<&SampleFingerprint>,
     current: &SampleFingerprint,
     window: &QuotaWindow,
+    consumed_at_epoch_s: Option<i64>,
     policy: &CapacityParams,
 ) -> bool {
     if window.status != SampleStatus::Fresh {
@@ -125,12 +154,12 @@ fn accounts_for_consumption(
     let Some(previous) = previous else {
         return false;
     };
-    if current.observed_at_epoch_s <= previous.observed_at_epoch_s {
+    let start = consumed_at_epoch_s.unwrap_or(previous.observed_at_epoch_s);
+    if current.observed_at_epoch_s < start.saturating_add(policy.admission_observe_secs) {
         return false;
     }
-    let elapsed = current.observed_at_epoch_s.saturating_sub(previous.observed_at_epoch_s);
-    if elapsed < policy.admission_observe_secs {
-        return false;
+    if period_changed(previous, current) {
+        return true;
     }
     match (current.credits_used_milli, previous.credits_used_milli) {
         (Some(now), Some(then)) => now > then,
