@@ -186,13 +186,14 @@ struct CoordinatorModelRecreateConfirmation: Equatable {
     }
 }
 
-/// Mirrors `boss_protocol::CoordinatorRecreateReason` on the wire. Both
-/// paths call the same engine-owned recreate; the reason lets the engine's
-/// audit log tell an operator-initiated reset apart from the automatic
-/// model-mismatch replacement.
+/// Mirrors `boss_protocol::CoordinatorRecreateReason` on the wire. The
+/// reason lets the engine's audit log and session-start brief distinguish
+/// operator-initiated resets, model-mismatch replacements, and automatic
+/// context-size rotations.
 enum CoordinatorRecreateReason: String {
     case modelMismatch = "model_mismatch"
     case operatorReset = "operator_reset"
+    case contextSizeRotation = "context_size_rotation"
 }
 
 enum EngineFocusError: Sendable {

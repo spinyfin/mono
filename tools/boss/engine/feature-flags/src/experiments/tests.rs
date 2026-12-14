@@ -87,8 +87,11 @@ fn a_coordinator_session_records_only_the_coordinator_lane_experiments() {
     let resolved = resolve_coordinator_arms(&specs, &flag);
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved.get("coord_compact"), Some(ExperimentArm::Treatment));
-    // The same registry resolves the worker-side experiments for a family.
-    assert_eq!(resolve_arms(&specs, &flag, &|_| 0).len(), 3);
+    // The same registry resolves the worker-side experiments for a family,
+    // and leaves the coordinator-lane experiment out of it.
+    let family = resolve_arms(&specs, &flag, &|_| 0);
+    assert_eq!(family.len(), 2);
+    assert_eq!(family.get("coord_compact"), None);
     // With nothing running in the lane the recorded set is empty, not absent.
     let none = resolve_coordinator_arms(&specs, &|name| name == TOKEN_EXPERIMENTS_FLAG);
     assert!(none.is_empty());
@@ -816,31 +819,57 @@ fn the_store_ships_every_experiment_inert() {
 
 #[test]
 fn the_store_resolves_coordinator_arms_from_the_live_flags() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let mut flags = crate::test_support::splitting_experiment_flags("laneless", "laneless_ab_split");
-    flags.extend([
-        crate::test_support::experiment_switch("coordinator"),
-        crate::test_support::experiment_split("coordinator_ab_split"),
-    ]);
-    let store = FeatureFlagsStore::with_registries(
-        tmp.path().join("flags.toml"),
-        flags,
-        vec![
-            experiment("laneless", None),
-            experiment("coordinator", Some(ExperimentLane::CoordinatorContext)),
-        ],
+    let (_tmp, store) = store();
+    assert!(
+        store.resolve_coordinator_experiment_arms().is_empty(),
+        "coordinator-lane experiments ship inert"
     );
-    store.set("laneless", true).unwrap();
-    assert!(store.resolve_coordinator_experiment_arms().is_empty());
-    store.set("laneless_ab_split", false).unwrap();
+    store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    assert!(
+        store.resolve_coordinator_experiment_arms().is_empty(),
+        "laneless experiments do not appear on the coordinator arm set"
+    );
     assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
 
-    store.set("coordinator", true).unwrap();
-    store.set("coordinator_ab_split", false).unwrap();
-    let arms = store.resolve_coordinator_experiment_arms();
-    assert!(arms.is_treated("coordinator"));
-    assert!(arms.get("laneless").is_none());
+    store.set(COORDINATOR_SIZE_ROTATION_EXPERIMENT, true).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::All
+    );
+    assert_eq!(
+        store.resolve_coordinator_experiment_arms().encode(),
+        r#"{"coordinator_size_rotation":"treatment"}"#
+    );
+
+    // Enabling coordinator_autocompact wins the coordinator_context lane and
+    // holds coordinator_size_rotation.
+    store.set(COORDINATOR_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+        ExperimentState::All
+    );
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::Held {
+            holder: COORDINATOR_AUTOCOMPACT_EXPERIMENT,
+        }
+    );
+    assert_eq!(
+        store.resolve_coordinator_experiment_arms().encode(),
+        r#"{"coordinator_autocompact":"treatment"}"#
+    );
+
+    // Master switch stops both at once.
     store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+        ExperimentState::Off
+    );
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::Off
+    );
     assert!(store.resolve_coordinator_experiment_arms().is_empty());
 }
 
@@ -1118,7 +1147,11 @@ fn every_token_experiment_records_kiro_as_not_applicable() {
                 &|name| split || name != ab_split_flag_name(spec.key),
                 &|_| panic!("Kiro must not draw a token-experiment arm"),
             );
-            assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
+            if spec.lane == Some(ExperimentLane::CoordinatorContext) {
+                assert!(arms.is_empty(), "coordinator experiments never enroll worker families");
+            } else {
+                assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
+            }
             assert_eq!(ExperimentArmSet::decode(&arms.encode()).unwrap(), arms);
         }
     }
@@ -1251,4 +1284,20 @@ fn retired_experiments_preserve_historical_records_and_order() {
         },
     ];
     assert_eq!(RETIRED_EXPERIMENTS, expected);
+}
+
+#[test]
+fn real_coordinator_experiments_never_reach_a_family_arm_set() {
+    for key in [COORDINATOR_AUTOCOMPACT_EXPERIMENT, COORDINATOR_SIZE_ROTATION_EXPERIMENT] {
+        let (_tmp, store) = store();
+        store.set(key, true).unwrap();
+        let family = store.resolve_experiment_arms(|_| 0);
+        assert_eq!(family.get(key), None, "{key} must not be recorded for a worker family");
+        assert!(family.is_empty(), "{key}: {}", family.encode());
+        assert_eq!(
+            store.resolve_coordinator_experiment_arms().get(key),
+            Some(ExperimentArm::Treatment),
+            "{key} is a coordinator arm"
+        );
+    }
 }

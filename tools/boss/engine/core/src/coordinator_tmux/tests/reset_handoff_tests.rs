@@ -225,6 +225,7 @@ async fn assert_fresh_write_receives_present_brief(deadline_ready: bool) {
     for reason in [
         CoordinatorRecreateReason::OperatorReset,
         CoordinatorRecreateReason::ModelMismatch,
+        CoordinatorRecreateReason::ContextSizeRotation,
     ] {
         let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
         record(&db);

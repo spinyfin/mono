@@ -146,7 +146,13 @@ pub(super) async fn start_new(
             .context("checking python3 for coordinator terminal input")?;
         crate::driver::initial_prompt::provision(&input_dir, &input_dir, &initial_prompt, &crate::driver::ClaudeDriver)
             .context("provisioning coordinator terminal input")?;
-        let launch = inbox::relay_launch_command_with_effort(&input_dir, "claude", model, effort);
+        let launch = inbox::relay_launch_command_with_effort_and_autocompact(
+            &input_dir,
+            "claude",
+            model,
+            effort,
+            spawn.auto_compact_window,
+        );
         format!(
             "{}unset ANTHROPIC_API_KEY; {launch}",
             crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")
