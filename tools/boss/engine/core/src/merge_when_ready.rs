@@ -90,6 +90,18 @@ pub struct DirectMergeSuccess {
     pub head_sha: String,
 }
 
+/// Durable receipt returned by head-bound automatic-origin GitHub submission.
+/// Automatic submission never arms GitHub auto-merge (`--auto` /
+/// `enablePullRequestAutoMerge`): queue-backed repos use GraphQL
+/// `enqueuePullRequest(expectedHeadOid)` and non-queue repos use direct
+/// head-pinned squash merge after required checks pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomaticGithubSubmitReceipt {
+    pub head_sha: String,
+    pub queue_entry_id: Option<String>,
+    pub merged_immediately: bool,
+}
+
 /// The merge command got no answer from GitHub: `gh` did not run, or the
 /// request failed on the network, a server error or a rate limit. Nothing
 /// was said about the PR, so a caller that must not give up on a person's
@@ -163,10 +175,25 @@ pub async fn gh_merge_when_ready_matching_head(
 
 #[path = "merge_orchestration.rs"]
 mod orchestration;
-use orchestration::{GithubMergeClient, orchestrate};
+use orchestration::{GithubAutomaticClient, GithubMergeClient, orchestrate, orchestrate_automatic_head_bound};
+
+/// Submit an automatic-origin GitHub merge strictly bound to `expected_head_sha`
+/// after verifying required checks have passed on that head. Never arms GitHub
+/// auto-merge (`--auto` / `enablePullRequestAutoMerge`).
+pub async fn gh_submit_automatic_head_bound(
+    pr_url: &str,
+    expected_head_sha: &str,
+) -> Result<AutomaticGithubSubmitReceipt> {
+    let client = GithubAutomaticClient {
+        runner: &boss_github::gh_runner::CommandGhRunner,
+    };
+    orchestrate_automatic_head_bound(&client, pr_url, expected_head_sha).await
+}
 
 #[path = "merge_disarm.rs"]
 mod disarm;
+#[cfg(test)]
+pub(crate) use disarm::DequeueNotConfirmed;
 
 /// Remove queued and automatic merge requests, confirming GitHub's state.
 pub async fn gh_disarm_auto_merge(pr_url: &str) -> Result<()> {
@@ -204,6 +231,18 @@ pub trait DirectMergeExecutor: Send + Sync {
     /// is treated as "still armed".
     async fn auto_merge_enabled(&self, _pr_url: &str) -> Result<bool> {
         Err(anyhow!("this executor cannot read auto-merge state"))
+    }
+
+    /// Submit an automatic-origin merge strictly bound to `expected_head_sha`
+    /// without arming GitHub auto-merge.
+    async fn submit_automatic_head_bound(
+        &self,
+        _pr_url: &str,
+        _expected_head_sha: &str,
+    ) -> Result<AutomaticGithubSubmitReceipt> {
+        Err(anyhow!(
+            "this executor does not support automatic head-bound merge submission"
+        ))
     }
 }
 
@@ -269,6 +308,34 @@ pub async fn disarm_stopped_merge(
                 if let Some(rearmed) =
                     db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
                 {
+                    let is_automatic = db
+                        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+                        .and_then(|intent| db.merge_intent_origin(&intent.id).ok().flatten())
+                        .as_deref()
+                        == Some(crate::work::MERGE_INTENT_ORIGIN_AUTOMATIC);
+                    if is_automatic {
+                        // Never re-arm an automatic-origin intent via human `--auto` flow.
+                        // Invalidate and retire the racing submission instead; a fresh
+                        // qualification pass must decide whether to submit again.
+                        let _ = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
+                        let _ = db.record_merge_rearm_failure(
+                            &candidate.work_item_id,
+                            &candidate.pr_url,
+                            &rearmed.id,
+                            "automatic merge intent is never re-armed after a disarm race",
+                        )?;
+                        let _ = db.invalidate_auto_merge_for_pr(
+                            &candidate.pr_url,
+                            "disarm_race",
+                            Some("Automatic merge ended after racing with withdrawal."),
+                        );
+                        let _ = db.record_auto_merge_disarm_confirmed(
+                            &candidate.work_item_id,
+                            &candidate.pr_url,
+                            "disarmed",
+                        );
+                        return Ok(Some("merge_disarm_completed"));
+                    }
                     match execute_observed(db, candidate, executor, "rearm_after_disarm_race").await {
                         Ok(_) => {
                             db.observe_merge_lifecycle(&candidate.work_item_id, "enqueued", "rearm_after_disarm_race");
@@ -305,20 +372,48 @@ pub async fn disarm_stopped_merge(
                     }
                 } else {
                     trace_auto_merge_turned_off(db, candidate, false);
-                    Ok(db
-                        .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
-                        .then_some("merge_disarm_completed"))
+                    let completed = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
+                    let _ = db.record_auto_merge_disarm_confirmed(
+                        &candidate.work_item_id,
+                        &candidate.pr_url,
+                        "disarmed",
+                    );
+                    Ok(completed.then_some("merge_disarm_completed"))
                 }
             }
             Err(err) if err.is::<disarm::MergeCompletedDuringDisarm>() => Ok(None),
+            Err(err) if err.is::<disarm::DequeueNotConfirmed>() => {
+                // Never bypass an unconfirmed merge-queue dequeue via
+                // `auto_merge_enabled() == Ok(false)`: confirmation requires
+                // `mergeQueueEntry: null` plus a fresh `RemovedFromMergeQueueEvent`.
+                db.observe_merge_lifecycle_detail(
+                    &candidate.work_item_id,
+                    "disarm_failed",
+                    "github_dequeue_unconfirmed",
+                    Some(&format!("{err:#}")),
+                );
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    ?err,
+                    "GitHub merge queue dequeue not yet confirmed; keeping disarm_pending"
+                );
+                Ok(db
+                    .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?
+                    .then_some("merge_disarm_failed"))
+            }
             Err(err) if err.is::<disarm::MergeStateStillMaterializing>() => {
                 if db.note_merge_disarm_empty_probe(&candidate.work_item_id)? {
                     Ok(None)
                 } else {
                     trace_auto_merge_turned_off(db, candidate, true);
-                    Ok(db
-                        .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
-                        .then_some("merge_disarm_completed"))
+                    let completed = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
+                    let _ = db.record_auto_merge_disarm_confirmed(
+                        &candidate.work_item_id,
+                        &candidate.pr_url,
+                        "disarmed",
+                    );
+                    Ok(completed.then_some("merge_disarm_completed"))
                 }
             }
             // GitHub rate limited or did not answer: back off engine-wide
@@ -496,6 +591,17 @@ pub async fn resume_after_conflict(
         // no conflict resolution is live, while leaving resubmission to the
         // queue poller.
         if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
+            if db.merge_intent_origin(&intent.id)?.as_deref() == Some(crate::work::MERGE_INTENT_ORIGIN_AUTOMATIC) {
+                let _ = db.invalidate_auto_merge_for_pr(
+                    &candidate.pr_url,
+                    "conflict_continuation_disallowed",
+                    Some("Automatic merge ended: automatic requests never continue after a conflict."),
+                );
+                return db.stop_merge_conflict_resolution(
+                    &candidate.work_item_id,
+                    "Automatic merge ended: automatic requests never continue after a conflict.",
+                );
+            }
             if db.task_blocked_reason(&candidate.work_item_id)?.as_deref() == Some("merge_conflict") {
                 return Ok(false);
             }
@@ -647,6 +753,14 @@ impl DirectMergeExecutor for CommandDirectMergeExecutor {
 
     async fn auto_merge_enabled(&self, pr_url: &str) -> Result<bool> {
         gh_auto_merge_enabled(pr_url).await
+    }
+
+    async fn submit_automatic_head_bound(
+        &self,
+        pr_url: &str,
+        expected_head_sha: &str,
+    ) -> Result<AutomaticGithubSubmitReceipt> {
+        gh_submit_automatic_head_bound(pr_url, expected_head_sha).await
     }
 }
 

@@ -116,6 +116,21 @@ pub fn intent_is_live_in_queue(last_trunk_state: Option<&str>) -> bool {
 /// mirroring every other side-table write in the `ci_watch`/`conflict_watch`
 /// retire paths.
 pub fn mark_trunk_intent_awaiting_resubmit(work_db: &WorkDb, work_item_id: &str, allowed_from: &[&str]) {
+    if let Ok(Some(intent)) = work_db.get_active_trunk_merge_intent(work_item_id)
+        && work_db
+            .is_automatic_trunk_merge(work_item_id, &intent.pr_url)
+            .unwrap_or(false)
+    {
+        // Automatic-origin Trunk submissions are never auto-resubmitted after
+        // an eviction or conflict; withdraw/retire instead so a fresh
+        // qualification pass decides on the new head.
+        let _ = work_db.mark_automatic_trunk_intent_withdraw(
+            work_item_id,
+            &intent.pr_url,
+            "automatic_trunk_resubmit_disallowed",
+        );
+        return;
+    }
     if let Err(err) = work_db.mark_active_trunk_intent_awaiting_resubmit(work_item_id, allowed_from) {
         tracing::warn!(
             work_item_id,
@@ -149,6 +164,20 @@ pub fn mark_trunk_intent_superseded_by_conflict(work_db: &WorkDb, work_item_id: 
             return;
         }
     };
+    if work_db
+        .is_automatic_trunk_merge(work_item_id, &intent.pr_url)
+        .unwrap_or(false)
+    {
+        // Automatic-origin Trunk submissions must withdraw and end on conflict
+        // rather than entering human conflict-resubmit continuation.
+        let _ = work_db.invalidate_auto_merge_for_pr(
+            &intent.pr_url,
+            "trunk_conflict",
+            Some("Automatic merge ended: the PR conflicted in Trunk's queue."),
+        );
+        let _ = work_db.mark_automatic_trunk_intent_withdraw(work_item_id, &intent.pr_url, "trunk_conflict");
+        return;
+    }
     let live = !needs_remediation(intent.last_trunk_state.as_deref())
         && intent.last_trunk_state.as_deref() != Some(TRUNK_INTENT_AWAITING_RESUBMIT);
     if !live {

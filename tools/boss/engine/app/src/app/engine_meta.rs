@@ -394,6 +394,20 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::AUTOMATIC_MERGE_INTENT_FLAG {
+                match server_state.auto_merge.on_flag_changed(enabled).await {
+                    Ok(revoked) => {
+                        if !enabled && !revoked.is_empty() {
+                            server_state.pr_reconciler_kick.notify_one();
+                            server_state.execution_coordinator.kick();
+                        }
+                    }
+                    Err(err) => {
+                        send_work_error(&sink, &request_id, &err);
+                        return;
+                    }
+                }
+            }
             // Warn when a flag is enabled but its backing capability is
             // absent from this build.
             if enabled
@@ -517,6 +531,20 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
+            }
+            if name == boss_feature_flags::AUTOMATIC_MERGE_INTENT_FLAG {
+                match server_state.auto_merge.on_flag_changed(enabled).await {
+                    Ok(revoked) => {
+                        if !enabled && !revoked.is_empty() {
+                            server_state.pr_reconciler_kick.notify_one();
+                            server_state.execution_coordinator.kick();
+                        }
+                    }
+                    Err(err) => {
+                        send_work_error(&sink, &request_id, &err);
+                        return;
+                    }
+                }
             }
             tracing::info!(
                 flag = %name,

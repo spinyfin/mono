@@ -65,6 +65,128 @@ pub const REPO_BOSS_FILE: GuidanceFile = GuidanceFile {
     retry_command: None,
 };
 
+/// Repo-relative path of the repository's automatic-merge policy.
+pub const AUTO_MERGE_POLICY_PATH: &str = "BOSS_AUTO_MERGE.json";
+
+/// Per-repo budget for loading a fresh `BOSS_AUTO_MERGE.json` from GitHub.
+pub const AUTO_MERGE_POLICY_FETCH_BUDGET: Duration = Duration::from_secs(15);
+
+/// Validated automatic-merge policy freshly read from the repository's default
+/// branch HEAD. Never constructed from a stale/cached fallback.
+pub struct FreshAutoMergePolicy {
+    pub owner_repo: String,
+    pub git_ref: String,
+    pub policy: boss_auto_merge_policy::Policy,
+}
+
+impl std::fmt::Debug for FreshAutoMergePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreshAutoMergePolicy")
+            .field("owner_repo", &self.owner_repo)
+            .field("git_ref", &self.git_ref)
+            .field("policy_digest", &self.policy.digest())
+            .field("criteria_version", &self.policy.document().criteria_version)
+            .field("mode", &self.policy.document().mode)
+            .finish()
+    }
+}
+
+/// Result of a live read of `BOSS_AUTO_MERGE.json`. Every non-`Loaded` state
+/// fails closed and prohibits automatic-merge admission.
+#[derive(Debug)]
+pub enum AutoMergePolicyLoad {
+    Loaded(Box<FreshAutoMergePolicy>),
+    Missing {
+        owner_repo: String,
+        git_ref: String,
+    },
+    Invalid {
+        owner_repo: String,
+        git_ref: String,
+        error: String,
+    },
+    OverCap {
+        owner_repo: String,
+        git_ref: String,
+        bytes: u64,
+        cap_bytes: u64,
+    },
+    Unavailable {
+        owner_repo: Option<String>,
+        reason: String,
+    },
+    NotConfigured,
+    NotGitHub {
+        repo_remote_url: String,
+    },
+}
+
+/// Read and validate `BOSS_AUTO_MERGE.json` directly from the default branch's
+/// live HEAD. Deliberately bypasses the last-known-good SQLite cache: a stale
+/// policy copy must never authorize an automatic merge.
+pub async fn load_fresh_auto_merge_policy(
+    design_docs: &DesignDocsService,
+    repo_remote_url: Option<&str>,
+    budget: Duration,
+) -> AutoMergePolicyLoad {
+    let fetch = match tokio::time::timeout(budget, design_docs.fetch_auto_merge_policy(repo_remote_url)).await {
+        Ok(fetch) => fetch,
+        Err(_elapsed) => {
+            let owner_repo = repo_remote_url
+                .and_then(|url| git_utils::repo_slug::parse_github_owner_repo(url).ok())
+                .map(|(owner, repo)| format!("{owner}/{repo}"));
+            return AutoMergePolicyLoad::Unavailable {
+                owner_repo,
+                reason: format!(
+                    "reading `{AUTO_MERGE_POLICY_PATH}` from GitHub did not finish within {}s",
+                    budget.as_secs()
+                ),
+            };
+        }
+    };
+    match fetch.state {
+        CoordinatorGuidanceState::Loaded { git_ref, markdown, .. } => {
+            let owner_repo = fetch.owner_repo.unwrap_or_default();
+            match boss_auto_merge_policy::Policy::parse(Some(markdown.as_bytes())) {
+                Ok(policy) => AutoMergePolicyLoad::Loaded(Box::new(FreshAutoMergePolicy {
+                    owner_repo,
+                    git_ref,
+                    policy,
+                })),
+                Err(error) => AutoMergePolicyLoad::Invalid {
+                    owner_repo,
+                    git_ref,
+                    error: error.to_string(),
+                },
+            }
+        }
+        CoordinatorGuidanceState::Missing { git_ref } => AutoMergePolicyLoad::Missing {
+            owner_repo: fetch.owner_repo.unwrap_or_default(),
+            git_ref,
+        },
+        CoordinatorGuidanceState::OverCap {
+            git_ref,
+            bytes,
+            cap_bytes,
+        } => AutoMergePolicyLoad::OverCap {
+            owner_repo: fetch.owner_repo.unwrap_or_default(),
+            git_ref,
+            bytes,
+            cap_bytes,
+        },
+        CoordinatorGuidanceState::Failed { reason } => AutoMergePolicyLoad::Unavailable {
+            owner_repo: fetch.owner_repo,
+            reason,
+        },
+        CoordinatorGuidanceState::Cached { fetch_error, .. } => AutoMergePolicyLoad::Unavailable {
+            owner_repo: fetch.owner_repo,
+            reason: format!("refusing cached `{AUTO_MERGE_POLICY_PATH}` after fetch error: {fetch_error}"),
+        },
+        CoordinatorGuidanceState::NoRepoConfigured => AutoMergePolicyLoad::NotConfigured,
+        CoordinatorGuidanceState::NotGitHub { repo_remote_url } => AutoMergePolicyLoad::NotGitHub { repo_remote_url },
+    }
+}
+
 /// Per-product bound on one guidance read at coordinator session start.
 /// Reads run concurrently, so this is also (roughly) the most the
 /// session launch can be delayed by GitHub. A product that overruns it is
@@ -1170,6 +1292,71 @@ mod tests {
 
         fn boss_work_db_namespace() -> &'static str {
             crate::work::REPO_BOSS_GUIDANCE_CACHE_NAMESPACE
+        }
+    }
+
+    mod auto_merge_policy_tests {
+        use super::*;
+
+        fn sample_policy(mode: &str) -> String {
+            serde_json::json!({
+                "schema_version": 1,
+                "criteria_version": "2026-12-10-v1",
+                "mode": mode,
+                "max_files": 5,
+                "max_changed_lines": 100,
+                "allowed_root_kinds": ["chore"],
+                "allowed_efforts": ["trivial", "small"],
+                "excluded_repairs": ["ci_fix", "conflict_remediation"],
+                "categories": [
+                    {
+                        "kind": "documentation",
+                        "paths": ["docs/**/*.md"],
+                        "rubric": "Documentation only."
+                    }
+                ],
+                "deny_paths": [".github/**"],
+                "semantic_rubric": "No behavior changes."
+            })
+            .to_string()
+        }
+
+        #[tokio::test]
+        async fn fresh_policy_load_never_falls_back_to_stale_cache_on_outage() {
+            let source = ScriptedSource::serving(SHA_OLD, &sample_policy("observe"));
+            let service = Arc::new(DesignDocsService::with_source(source.clone()));
+
+            let loaded = load_fresh_auto_merge_policy(&service, Some(MONO), Duration::from_secs(5)).await;
+            let AutoMergePolicyLoad::Loaded(fresh) = loaded else {
+                panic!("expected Loaded, got {loaded:?}");
+            };
+            assert_eq!(fresh.owner_repo, "spinyfin/mono");
+            assert_eq!(fresh.git_ref, SHA_OLD);
+            assert_eq!(fresh.policy.document().mode, boss_auto_merge_policy::Mode::Observe);
+
+            source.go_offline();
+            let offline = load_fresh_auto_merge_policy(&service, Some(MONO), Duration::from_secs(5)).await;
+            assert!(
+                matches!(offline, AutoMergePolicyLoad::Unavailable { .. }),
+                "outage must fail closed, never serve stale policy: {offline:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn malformed_or_missing_policy_fails_closed_with_typed_state() {
+            let invalid_source = ScriptedSource::serving(SHA_OLD, "{not-valid-json");
+            let invalid_service = Arc::new(DesignDocsService::with_source(invalid_source));
+            let invalid = load_fresh_auto_merge_policy(&invalid_service, Some(MONO), Duration::from_secs(5)).await;
+            assert!(matches!(invalid, AutoMergePolicyLoad::Invalid { .. }), "{invalid:?}");
+
+            let missing_source = ScriptedSource::serving(SHA_OLD, "");
+            *missing_source.blob.lock().unwrap() = Err(TreeApiError {
+                kind: TreeApiErrorKind::NotFound,
+                message: "HTTP 404".to_owned(),
+            });
+            let missing_service = Arc::new(DesignDocsService::with_source(missing_source));
+            let missing = load_fresh_auto_merge_policy(&missing_service, Some(MONO), Duration::from_secs(5)).await;
+            assert!(matches!(missing, AutoMergePolicyLoad::Missing { .. }), "{missing:?}");
         }
     }
 }

@@ -1,6 +1,9 @@
 //! Confirmed withdrawal of GitHub-native merge requests.
 use super::*;
-use boss_github::gh_runner::{GhRunner, GhRunnerError, MERGE_QUEUE_PR_FIELDS, parse_merge_queue_snapshot};
+use boss_github::gh_runner::{
+    GhRunner, GhRunnerError, MERGE_QUEUE_DISARM_PR_FIELDS, RemovedFromMergeQueueRecord,
+    parse_latest_removed_from_merge_queue_event, parse_merge_queue_snapshot,
+};
 
 #[derive(Debug)]
 pub(super) struct State {
@@ -8,7 +11,24 @@ pub(super) struct State {
     pub queued: bool,
     pub auto: bool,
     pub merged: bool,
+    pub latest_removed_event: Option<RemovedFromMergeQueueRecord>,
 }
+
+/// Dequeue was requested for a queued PR, but GitHub has not yet confirmed
+/// both `mergeQueueEntry: null` and a fresh `RemovedFromMergeQueueEvent`.
+/// Callers must NOT treat `auto_merge_enabled() == Ok(false)` as confirmation.
+#[derive(Debug)]
+pub(crate) struct DequeueNotConfirmed {
+    pub reason: String,
+}
+
+impl std::fmt::Display for DequeueNotConfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for DequeueNotConfirmed {}
 
 /// The pull request merged while the engine was withdrawing its merge.
 #[derive(Debug)]
@@ -64,7 +84,7 @@ impl Client for Github<'_> {
         let (owner, repo, number) =
             boss_github::pr_url::parse_pr_url_parts(url).ok_or_else(|| anyhow!("invalid PR URL: {url}"))?;
         let rate_limit = boss_gh_telemetry::RATE_LIMIT_SELECTION;
-        let fields = MERGE_QUEUE_PR_FIELDS;
+        let fields = MERGE_QUEUE_DISARM_PR_FIELDS;
         let query = format!(
             "query($owner:String!,$repo:String!,$number:Int!){{ {rate_limit} repository(owner:$owner,name:$repo){{pullRequest(number:$number){{ {fields} }}}}}}"
         );
@@ -73,11 +93,13 @@ impl Client for Github<'_> {
             .command(&query, &[("owner", owner), ("repo", repo), ("number", &number)])
             .await?;
         let snapshot = parse_merge_queue_snapshot(&value)?;
+        let latest_removed_event = parse_latest_removed_from_merge_queue_event(&value);
         Ok(State {
             id: snapshot.node_id,
             queued: snapshot.entry.is_some(),
             auto: snapshot.auto_merge,
             merged: snapshot.pr_state.eq_ignore_ascii_case("MERGED"),
+            latest_removed_event,
         })
     }
 
@@ -122,6 +144,7 @@ async fn disarm_with_guard(client: &dyn Client, url: &str, guard: bool) -> Resul
     if empty && guard {
         return Err(MergeStateStillMaterializing.into());
     }
+    let before_removed_id = state.latest_removed_event.as_ref().map(|ev| ev.id.clone());
     if state.queued || empty {
         match client.dequeue(&state.id).await {
             Err(err) if !empty => return Err(err),
@@ -138,12 +161,31 @@ async fn disarm_with_guard(client: &dyn Client, url: &str, guard: bool) -> Resul
     if confirmed.merged {
         return Err(MergeCompletedDuringDisarm.into());
     }
-    anyhow::ensure!(
-        !confirmed.queued && !confirmed.auto,
-        "GitHub merge withdrawal not confirmed: queued={}, auto_merge={}",
-        confirmed.queued,
-        confirmed.auto
-    );
+    if confirmed.queued || confirmed.auto {
+        let message = format!(
+            "GitHub merge withdrawal not confirmed: queued={}, auto_merge={}",
+            confirmed.queued, confirmed.auto
+        );
+        if state.queued {
+            return Err(DequeueNotConfirmed { reason: message }.into());
+        }
+        anyhow::bail!("{message}");
+    }
+    if state.queued {
+        match confirmed.latest_removed_event.as_ref() {
+            Some(event) if Some(&event.id) != before_removed_id.as_ref() => {
+                if event.reason.eq_ignore_ascii_case("MERGED") {
+                    return Err(MergeCompletedDuringDisarm.into());
+                }
+            }
+            _ => {
+                return Err(DequeueNotConfirmed {
+                    reason: "GitHub merge queue withdrawal not confirmed: mergeQueueEntry is null without a fresh RemovedFromMergeQueueEvent".to_owned(),
+                }
+                .into());
+            }
+        }
+    }
     if empty {
         return Err(MergeStateStillMaterializing.into());
     }
@@ -156,20 +198,45 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    struct MockState {
+        queued: bool,
+        auto: bool,
+        merged: bool,
+        removed_event: Option<RemovedFromMergeQueueRecord>,
+    }
+
+    fn mock_state(queued: bool, auto: bool, merged: bool) -> MockState {
+        MockState {
+            queued,
+            auto,
+            merged,
+            removed_event: None,
+        }
+    }
+
+    fn removed(id: &str, reason: &str) -> Option<RemovedFromMergeQueueRecord> {
+        Some(RemovedFromMergeQueueRecord {
+            id: id.to_owned(),
+            reason: reason.to_owned(),
+            created_at: Some("2026-12-11T00:00:00Z".to_owned()),
+        })
+    }
+
     struct Mock {
-        states: Mutex<VecDeque<(bool, bool, bool)>>,
+        states: Mutex<VecDeque<MockState>>,
         calls: Mutex<Vec<&'static str>>,
         fail: bool,
     }
     #[async_trait]
     impl Client for Mock {
         async fn probe(&self, _: &str) -> Result<State> {
-            let (queued, auto, merged) = self.states.lock().unwrap().pop_front().unwrap();
+            let next = self.states.lock().unwrap().pop_front().unwrap();
             Ok(State {
                 id: "node".into(),
-                queued,
-                auto,
-                merged,
+                queued: next.queued,
+                auto: next.auto,
+                merged: next.merged,
+                latest_removed_event: next.removed_event,
             })
         }
         async fn dequeue(&self, id: &str) -> Result<()> {
@@ -187,13 +254,35 @@ mod tests {
 
     #[tokio::test]
     async fn withdraws_and_confirms() {
-        for (initial, expected) in [
-            ((true, false, false), vec!["dequeue"]),
-            ((false, true, false), vec!["disable"]),
-            ((true, true, false), vec!["dequeue", "disable"]),
+        for (initial, confirmed, expected) in [
+            (
+                mock_state(true, false, false),
+                MockState {
+                    queued: false,
+                    auto: false,
+                    merged: false,
+                    removed_event: removed("RMQE_1", "MANUALLY_REMOVED"),
+                },
+                vec!["dequeue"],
+            ),
+            (
+                mock_state(false, true, false),
+                mock_state(false, false, false),
+                vec!["disable"],
+            ),
+            (
+                mock_state(true, true, false),
+                MockState {
+                    queued: false,
+                    auto: false,
+                    merged: false,
+                    removed_event: removed("RMQE_2", "MANUALLY_REMOVED"),
+                },
+                vec!["dequeue", "disable"],
+            ),
         ] {
             let mock = Mock {
-                states: Mutex::new([initial, (false, false, false)].into()),
+                states: Mutex::new([initial, confirmed].into()),
                 calls: Mutex::new(vec![]),
                 fail: false,
             };
@@ -205,7 +294,7 @@ mod tests {
     #[tokio::test]
     async fn unguarded_empty_probe_still_attempts_withdrawal_and_does_not_complete() {
         let mock = Mock {
-            states: Mutex::new([(false, false, false), (false, false, false)].into()),
+            states: Mutex::new([mock_state(false, false, false), mock_state(false, false, false)].into()),
             calls: Mutex::new(vec![]),
             fail: false,
         };
@@ -217,7 +306,7 @@ mod tests {
     #[tokio::test]
     async fn guarded_empty_probe_sends_no_mutations() {
         let mock = Mock {
-            states: Mutex::new([(false, false, false)].into()),
+            states: Mutex::new([mock_state(false, false, false)].into()),
             calls: Mutex::new(vec![]),
             fail: false,
         };
@@ -230,7 +319,18 @@ mod tests {
     #[tokio::test]
     async fn guarded_armed_probe_still_withdraws() {
         let mock = Mock {
-            states: Mutex::new([(true, true, false), (false, false, false)].into()),
+            states: Mutex::new(
+                [
+                    mock_state(true, true, false),
+                    MockState {
+                        queued: false,
+                        auto: false,
+                        merged: false,
+                        removed_event: removed("RMQE_3", "MANUALLY_REMOVED"),
+                    },
+                ]
+                .into(),
+            ),
             calls: Mutex::new(vec![]),
             fail: false,
         };
@@ -241,7 +341,7 @@ mod tests {
     #[tokio::test]
     async fn a_merge_between_probe_and_confirmation_leaves_the_obligation() {
         let mock = Mock {
-            states: Mutex::new([(true, false, false), (false, false, true)].into()),
+            states: Mutex::new([mock_state(true, false, false), mock_state(false, false, true)].into()),
             calls: Mutex::new(vec![]),
             fail: false,
         };
@@ -254,13 +354,74 @@ mod tests {
     async fn rejects_failure_and_unconfirmed_success() {
         for fail in [true, false] {
             let mock = Mock {
-                states: Mutex::new([(true, false, false), (true, false, false)].into()),
+                states: Mutex::new([mock_state(true, false, false), mock_state(true, false, false)].into()),
                 calls: Mutex::new(vec![]),
                 fail,
             };
-            let error = disarm(&mock, "url").await.unwrap_err().to_string();
-            assert!(error.contains(if fail { "GitHub unavailable" } else { "not confirmed" }));
+            let error = disarm(&mock, "url").await.unwrap_err();
+            if fail {
+                assert!(error.to_string().contains("GitHub unavailable"), "{error:#}");
+            } else {
+                assert!(error.is::<DequeueNotConfirmed>(), "{error:#}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn dequeue_requires_fresh_removed_from_merge_queue_event() {
+        // Null mergeQueueEntry without any RemovedFromMergeQueueEvent is NOT confirmed.
+        let no_event = Mock {
+            states: Mutex::new([mock_state(true, false, false), mock_state(false, false, false)].into()),
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        let err = disarm(&no_event, "url").await.unwrap_err();
+        assert!(err.is::<DequeueNotConfirmed>(), "{err:#}");
+
+        // Stale pre-existing event id is NOT confirmation of the new dequeue.
+        let stale_event = Mock {
+            states: Mutex::new(
+                [
+                    MockState {
+                        queued: true,
+                        auto: false,
+                        merged: false,
+                        removed_event: removed("RMQE_OLD", "FAILED_CHECKS"),
+                    },
+                    MockState {
+                        queued: false,
+                        auto: false,
+                        merged: false,
+                        removed_event: removed("RMQE_OLD", "FAILED_CHECKS"),
+                    },
+                ]
+                .into(),
+            ),
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        let err = disarm(&stale_event, "url").await.unwrap_err();
+        assert!(err.is::<DequeueNotConfirmed>(), "{err:#}");
+
+        // Removed event with reason MERGED signals MergeCompletedDuringDisarm.
+        let merged_event = Mock {
+            states: Mutex::new(
+                [
+                    mock_state(true, false, false),
+                    MockState {
+                        queued: false,
+                        auto: false,
+                        merged: false,
+                        removed_event: removed("RMQE_MERGED", "MERGED"),
+                    },
+                ]
+                .into(),
+            ),
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        let err = disarm(&merged_event, "url").await.unwrap_err();
+        assert!(err.is::<MergeCompletedDuringDisarm>(), "{err:#}");
     }
 
     type GraphQlCall = (String, Vec<(String, String)>);
@@ -376,7 +537,7 @@ mod tests {
         );
         assert!(client.probe(PR).await.unwrap_err().to_string().contains("network"));
         let probe = &runner.calls.lock().unwrap()[0];
-        assert!(probe.0.contains(MERGE_QUEUE_PR_FIELDS), "{}", probe.0);
+        assert!(probe.0.contains(MERGE_QUEUE_DISARM_PR_FIELDS), "{}", probe.0);
         assert!(probe.0.contains(boss_gh_telemetry::RATE_LIMIT_SELECTION), "{}", probe.0);
         assert_eq!(
             probe.1,

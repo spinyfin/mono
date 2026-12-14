@@ -172,6 +172,7 @@ def runtime_libraries():
             "//tools/boss/command-runner",
             "//tools/boss/comment_anchor",
             "//tools/boss/engine/attachments",
+            "//tools/boss/engine/auto-merge-policy",
             "//tools/boss/engine/automation-schedule",
             "//tools/boss/engine/ci-log-reader",
             "//tools/boss/engine/codex-rollout",

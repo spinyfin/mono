@@ -2753,3 +2753,153 @@ async fn trunk_poller_populates_queue_url_without_check_run_and_renumber_preserv
     assert_eq!(after_renumber["queue_url"], serde_json::json!(cached_url));
     assert_eq!(after_renumber["section_order"], serde_json::json!(1));
 }
+
+fn seed_automatic_trunk_intent(db: &WorkDb, product_id: &str, pr_number: i64, approved_head: &str) -> (String, String) {
+    use crate::work::{AcceptAutoMergeInput, RecordAutoMergeDecisionInput};
+
+    let pr_url = format!("https://github.com/{REPO}/pull/{pr_number}");
+    let task_id = create_test_chore_manual(db, product_id, format!("Auto Trunk PR #{pr_number}")).id;
+    db.update_work_item(
+        &task_id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr_url.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, pr_head_observation_generation = 1 WHERE id = ?1",
+            rusqlite::params![task_id, approved_head],
+        )
+        .unwrap();
+    let ev_gen = db.pr_head_observation_generation(&task_id).unwrap();
+    let decision = db
+        .record_auto_merge_decision(
+            RecordAutoMergeDecisionInput::builder()
+                .work_item_id(&task_id)
+                .pr_url(&pr_url)
+                .head_sha(approved_head)
+                .policy_version("2026-12-11-v1")
+                .policy_digest("sha256:trunk-test")
+                .policy_bytes("{}")
+                .criterion_results_json("[]")
+                .verdict(crate::work::AUTO_MERGE_VERDICT_PROPOSE)
+                .mode("enforce")
+                .evidence_generation(ev_gen)
+                .build(),
+        )
+        .unwrap();
+    let controls = db.auto_merge_controls_for_pr(&pr_url).unwrap();
+    let accepted = db
+        .accept_auto_merge_decision(
+            AcceptAutoMergeInput::builder()
+                .decision_id(&decision.id)
+                .expected_head_sha(approved_head)
+                .expected_policy_digest("sha256:trunk-test")
+                .expected_evidence_generation(ev_gen)
+                .expected_veto_generation(controls.veto_generation)
+                .expected_hold_generation(controls.hold_generation)
+                .expected_control_epoch(controls.control_epoch)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    db.record_auto_merge_armed(&decision.id, &accepted.intent.id, "trunk_submitPullRequest")
+        .unwrap();
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(&task_id)
+            .pr_url(&pr_url)
+            .pr_number(pr_number)
+            .repo(REPO)
+            .target_branch("main")
+            .build(),
+    )
+    .unwrap()
+    .unwrap();
+    (task_id, pr_url)
+}
+
+#[tokio::test]
+async fn automatic_trunk_intent_withdraws_on_head_mismatch_retires_on_eviction_and_vetoes_on_cancel() {
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let product_id = create_test_product_named(&db, "flunge").id;
+
+    // 1. Live Trunk entry with mismatched pr_sha invalidates auto-merge and calls cancelPullRequest.
+    let (task_drift, pr_drift) =
+        seed_automatic_trunk_intent(&db, &product_id, 991, "1111111111111111111111111111111111111111");
+    let drifted_entry = TrunkPullRequest::builder()
+        .id("entry_991")
+        .state(TrunkPrState::Testing)
+        .pr_number(991)
+        .pr_sha("2222222222222222222222222222222222222222")
+        .build();
+    let api1 = StubTrunkApi::with_queue(vec![Ok(queue_of(TrunkQueueState::Running, vec![drifted_entry]))]);
+    let publisher1 = RecordingPublisher::default();
+    let mut p1 = probe();
+    let ctx1 = TrunkSweepContext {
+        contract_fetcher: &crate::queue_ci_contract::tests::FakeFetcher(None),
+        work_db: &db,
+        publisher: &publisher1,
+        api: &api1,
+    };
+    p1.run_pass(&ctx1, Instant::now()).await;
+    assert_eq!(api1.cancel_call_count(), 1, "head mismatch must cancel Trunk entry");
+    assert_eq!(
+        api1.submit_call_count(),
+        0,
+        "automatic Trunk intent must never resubmit"
+    );
+    assert_eq!(
+        db.current_auto_merge(&pr_drift).unwrap().unwrap().status,
+        crate::work::AUTO_MERGE_STATUS_INVALIDATED
+    );
+    assert!(db.get_active_trunk_merge_intent(&task_drift).unwrap().is_none());
+
+    // 2. Evicted (Failed) automatic Trunk entry retires immediately with no resubmit or repair.
+    let (task_fail, pr_fail) =
+        seed_automatic_trunk_intent(&db, &product_id, 992, "3333333333333333333333333333333333333333");
+    let api2 = StubTrunkApi::with_queue(vec![Ok(queue_of(TrunkQueueState::Running, vec![]))]);
+    api2.set_entry(992, Ok(entry_of(992, TrunkPrState::Failed)));
+    let publisher2 = RecordingPublisher::default();
+    let mut p2 = probe();
+    let ctx2 = TrunkSweepContext {
+        contract_fetcher: &crate::queue_ci_contract::tests::FakeFetcher(None),
+        work_db: &db,
+        publisher: &publisher2,
+        api: &api2,
+    };
+    p2.run_pass(&ctx2, Instant::now()).await;
+    assert!(db.get_active_trunk_merge_intent(&task_fail).unwrap().is_none());
+    assert_eq!(api2.submit_call_count(), 0);
+    assert_eq!(
+        db.current_auto_merge(&pr_fail).unwrap().unwrap().status,
+        crate::work::AUTO_MERGE_STATUS_INVALIDATED
+    );
+
+    // 3. Externally cancelled automatic Trunk entry retires AND records a durable PR veto.
+    let (task_cancel, pr_cancel) =
+        seed_automatic_trunk_intent(&db, &product_id, 993, "4444444444444444444444444444444444444444");
+    let api3 = StubTrunkApi::with_queue(vec![Ok(queue_of(TrunkQueueState::Running, vec![]))]);
+    api3.set_entry(993, Ok(entry_of(993, TrunkPrState::Cancelled)));
+    let publisher3 = RecordingPublisher::default();
+    let mut p3 = probe();
+    let ctx3 = TrunkSweepContext {
+        contract_fetcher: &crate::queue_ci_contract::tests::FakeFetcher(None),
+        work_db: &db,
+        publisher: &publisher3,
+        api: &api3,
+    };
+    p3.run_pass(&ctx3, Instant::now()).await;
+    assert!(db.get_active_trunk_merge_intent(&task_cancel).unwrap().is_none());
+    assert!(
+        db.auto_merge_controls_for_pr(&pr_cancel)
+            .unwrap()
+            .veto
+            .is_some_and(|v| v.active),
+        "external Trunk cancel of an automatic intent must record a durable PR veto"
+    );
+}

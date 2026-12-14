@@ -1424,7 +1424,36 @@ impl WorkDb {
             event_created_at,
             head_sha,
         )?;
-        let departure = if reason.eq_ignore_ascii_case("failed_checks") {
+        let is_automatic: bool = tx
+            .query_row(
+                "SELECT origin = ?2 FROM merge_intents WHERE id = ?1",
+                params![intent.id, MERGE_INTENT_ORIGIN_AUTOMATIC],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let departure = if is_automatic {
+            // Dequeue is final for an automatic-origin intent on this head:
+            // never keep it standing for CI or conflict repair continuation.
+            let end = MergeIntentEnd {
+                status: MERGE_INTENT_INVALIDATED,
+                reason: MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+                detail: Some(format!(
+                    "Automatic merge ended: the PR left the merge queue ({queue_reason}). It must qualify again."
+                )),
+                decided_head_sha: head_sha.map(str::to_owned),
+            };
+            end_by_id(&tx, &intent.id, &end)?;
+            // A manual/unknown dequeue (anything outside failed_checks /
+            // merge_conflict) records a durable PR veto so automatic merge
+            // will not re-enqueue a PR the owner manually pulled out.
+            if !reason.eq_ignore_ascii_case("failed_checks") && !merge_queue_reason_keeps_request(&reason) {
+                let veto_reason = format!("manual_dequeue:{reason}");
+                let _ =
+                    crate::auto_merge::set_auto_merge_pr_veto_in_tx(&tx, pr_url, "github_dequeue", Some(&veto_reason))?;
+            }
+            MergeQueueDeparture::Ended
+        } else if reason.eq_ignore_ascii_case("failed_checks") {
             // The rebounce producer decides whether a fix is minted, through
             // the real maintenance, budget, suppression and episode gates, and
             // ends the request when it declines. Here the engine only records

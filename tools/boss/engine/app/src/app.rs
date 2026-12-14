@@ -1112,6 +1112,9 @@ struct ServerState {
     /// `serve`, so work the un-park reconciliation routes into conflict
     /// resolution shares the poller's queue instead of opening a second one.
     sweep_host: Arc<boss_engine_runtime::merge_poller_adapters::CoreSweepHost>,
+    /// Shared automatic-merge observation, admission, revocation, and
+    /// reconciliation service (default-off kill switch `automatic_merge_intent`).
+    auto_merge: Arc<boss_engine_runtime::auto_merge::AutoMergeService>,
     /// Runs the background steps of the un-park reconciliation (see
     /// `boss_engine_runtime::unpark_reconcile`). One per engine, so two
     /// un-parks never run their GitHub steps at the same time.
@@ -1731,6 +1734,33 @@ impl ServerState {
         };
         let cube_client_for_state = cube_client.clone();
         let publisher_for_state = publisher.clone();
+        let auto_merge_for_state = Arc::new(
+            boss_engine_runtime::auto_merge::AutoMergeService::new(
+                work_db.clone(),
+                design_docs.clone(),
+                feature_flags.clone(),
+                direct_merge_executor_for_state.clone(),
+            )
+            .with_trunk_backend(Arc::new(AppTrunkAutoMergeBackend(trunk_client_for_state.clone())))
+            .with_publisher(publisher.clone())
+            .with_event_bus(event_bus.clone()),
+        );
+        let has_pending_auto_merge = work_db.has_pending_auto_merge_work().unwrap_or(false);
+        let startup_revoked_auto_merges =
+            if has_pending_auto_merge && !feature_flags.is_enabled(boss_feature_flags::AUTOMATIC_MERGE_INTENT_FLAG) {
+                match work_db.revoke_all_automatic_merges(
+                    "startup_kill_switch_off",
+                    "Automatic merge stopped at startup: automatic_merge_intent kill switch is off.",
+                ) {
+                    Ok(revoked) => revoked,
+                    Err(err) => {
+                        tracing::warn!(?err, "auto_merge: failed to revoke active automatic merges at startup");
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
         let sweep_host_for_state = Arc::new(
             boss_engine_runtime::merge_poller_adapters::CoreSweepHost::new(
                 work_db.clone(),
@@ -1738,7 +1768,8 @@ impl ServerState {
                 cube_client.clone(),
             )
             .with_merge_executor(direct_merge_executor_for_state.clone())
-            .with_feature_flags(feature_flags.clone()),
+            .with_feature_flags(feature_flags.clone())
+            .with_auto_merge(auto_merge_for_state.clone()),
         );
 
         // The evidence blob store lands under the same root, next to
@@ -1942,6 +1973,7 @@ impl ServerState {
                 .metrics(metrics_for_state)
                 .pr_reconciler_kick(pr_reconciler_kick_for_state)
                 .sweep_host(sweep_host_for_state)
+                .auto_merge(auto_merge_for_state)
                 .unpark_reconciler(Arc::new(boss_engine_runtime::unpark_reconcile::UnparkReconciler::new(
                     boss_engine_runtime::unpark_reconcile::UnparkLimits::default(),
                 )))
@@ -2026,6 +2058,24 @@ impl ServerState {
         // here before any scheduler kicks so no executions slip through
         // the gap between boot and pause restoration.
         restore_persisted_dispatch_pause(&server_state.work_db, &server_state.execution_coordinator);
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if !startup_revoked_auto_merges.is_empty() {
+                let auto_merge = server_state.auto_merge.clone();
+                handle.spawn(async move {
+                    auto_merge
+                        .finish_startup_revocations(&startup_revoked_auto_merges)
+                        .await;
+                });
+            } else if has_pending_auto_merge {
+                let auto_merge = server_state.auto_merge.clone();
+                handle.spawn(async move {
+                    if let Err(err) = auto_merge.reconcile_startup().await {
+                        tracing::warn!(?err, "auto_merge: startup reconciliation failed");
+                    }
+                });
+            }
+        }
 
         // Seed the automation-pause flag from the engine metadata KV —
         // independent of the dispatch-pause flag above. Same restart-safety
@@ -2418,6 +2468,62 @@ impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher
         self.publisher
             .publish_work_item_changed(product_id, work_item_id, reason)
             .await;
+    }
+}
+
+struct AppTrunkAutoMergeBackend(boss_trunk_client::TrunkClient);
+
+#[async_trait::async_trait]
+impl boss_engine_runtime::auto_merge::AutoMergeTrunkBackend for AppTrunkAutoMergeBackend {
+    async fn submit_pull_request(&self, owner_repo: &str, pr_number: u64, target_branch: &str) -> Result<()> {
+        let repo = boss_engine_merge_poller::trunk_merge::trunk_repo_ref(owner_repo)
+            .ok_or_else(|| anyhow::anyhow!("invalid Trunk repo slug: {owner_repo}"))?;
+        let request = boss_trunk_client::SubmitPullRequestRequest::builder()
+            .repo(repo)
+            .pr(boss_trunk_client::TrunkPrRef::new(pr_number))
+            .target_branch(target_branch)
+            .build();
+        self.0
+            .submit_pull_request(&request)
+            .await
+            .map_err(|err| anyhow::anyhow!("Trunk submitPullRequest failed: {err}"))
+    }
+
+    async fn cancel_pull_request(&self, owner_repo: &str, pr_number: u64, target_branch: &str) -> Result<()> {
+        let repo = boss_engine_merge_poller::trunk_merge::trunk_repo_ref(owner_repo)
+            .ok_or_else(|| anyhow::anyhow!("invalid Trunk repo slug: {owner_repo}"))?;
+        let lookup = boss_trunk_client::TrunkPrLookup::new(
+            repo,
+            boss_trunk_client::TrunkPrRef::new(pr_number),
+            target_branch.to_owned(),
+        );
+        self.0
+            .cancel_pull_request(&lookup)
+            .await
+            .map_err(|err| anyhow::anyhow!("Trunk cancelPullRequest failed: {err}"))
+    }
+
+    async fn lookup_pull_request(
+        &self,
+        owner_repo: &str,
+        pr_number: u64,
+        target_branch: &str,
+    ) -> Result<Option<boss_engine_runtime::auto_merge::TrunkPrObservation>> {
+        let repo = boss_engine_merge_poller::trunk_merge::trunk_repo_ref(owner_repo)
+            .ok_or_else(|| anyhow::anyhow!("invalid Trunk repo slug: {owner_repo}"))?;
+        let lookup = boss_trunk_client::TrunkPrLookup::new(
+            repo,
+            boss_trunk_client::TrunkPrRef::new(pr_number),
+            target_branch.to_owned(),
+        );
+        match self.0.get_submitted_pull_request(&lookup).await {
+            Ok(pr) => Ok(Some(boss_engine_runtime::auto_merge::TrunkPrObservation {
+                state: String::from(pr.state),
+                pr_sha: pr.pr_sha,
+            })),
+            Err(boss_trunk_client::TrunkError::NotFound(_)) => Ok(None),
+            Err(err) => Err(anyhow::anyhow!("Trunk getSubmittedPullRequest failed: {err}")),
+        }
     }
 }
 

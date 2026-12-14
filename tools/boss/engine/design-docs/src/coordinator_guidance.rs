@@ -39,6 +39,10 @@ pub const MAX_COORDINATOR_GUIDANCE_BYTES: u64 = 32 * 1024;
 /// coordinator file's: both are sets of operating rules injected into a prompt.
 pub const MAX_REPO_GUIDANCE_BYTES: u64 = MAX_COORDINATOR_GUIDANCE_BYTES;
 
+/// Repo-relative path of the automatic-merge policy document read from the
+/// default branch's live HEAD.
+const AUTO_MERGE_POLICY_PATH: &str = "BOSS_AUTO_MERGE.json";
+
 /// The resolved read of one product's guidance file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinatorGuidanceFetch {
@@ -57,6 +61,13 @@ impl DesignDocsService {
     pub async fn fetch_coordinator_guidance(&self, repo_remote_url: Option<&str>) -> CoordinatorGuidanceFetch {
         self.fetch_guidance_file(repo_remote_url, COORDINATOR_GUIDANCE_PATH)
             .await
+    }
+
+    /// Read `BOSS_AUTO_MERGE.json` at the current HEAD of the repo's default
+    /// branch. Always probes `commits/HEAD` live and reads the blob at that
+    /// immutable SHA; callers must never fall back to a stale cached copy.
+    pub async fn fetch_auto_merge_policy(&self, repo_remote_url: Option<&str>) -> CoordinatorGuidanceFetch {
+        self.fetch_guidance_file(repo_remote_url, AUTO_MERGE_POLICY_PATH).await
     }
 
     /// Read the guidance file `path` (repo-relative) at the current HEAD of
@@ -268,7 +279,7 @@ mod tests {
         ) -> Result<BlobFetch, TreeApiError> {
             self.blob_calls.fetch_add(1, Ordering::SeqCst);
             assert!(
-                path == COORDINATOR_GUIDANCE_PATH || path == REPO_BOSS_GUIDANCE_PATH,
+                path == COORDINATOR_GUIDANCE_PATH || path == REPO_BOSS_GUIDANCE_PATH || path == AUTO_MERGE_POLICY_PATH,
                 "unexpected guidance path {path}"
             );
             self.blob_paths.lock().unwrap().push(path.to_owned());
@@ -529,5 +540,26 @@ mod tests {
             panic!("expected Failed, got {:?}", fetch.state);
         };
         assert!(reason.contains("read `BOSS.md`"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn auto_merge_policy_reads_at_probed_head_and_refetches_when_head_moves() {
+        let source = FakeSource::with_body(r#"{"schema_version":1}"#);
+        *source.shas.lock().unwrap() = vec![SHA_A, SHA_B];
+        let service = DesignDocsService::with_source(source.clone());
+
+        let first = service.fetch_auto_merge_policy(Some(REPO)).await;
+        assert_eq!(first.state.git_ref(), Some(SHA_A));
+        *source.blob.lock().unwrap() = Ok(r#"{"schema_version":1,"mode":"enforce"}"#.to_owned());
+        let second = service.fetch_auto_merge_policy(Some(REPO)).await;
+        assert_eq!(second.state.git_ref(), Some(SHA_B));
+        assert!(matches!(
+            second.state,
+            CoordinatorGuidanceState::Loaded { ref markdown, .. } if markdown.contains("enforce")
+        ));
+        assert_eq!(
+            *source.blob_paths.lock().unwrap(),
+            vec![AUTO_MERGE_POLICY_PATH, AUTO_MERGE_POLICY_PATH]
+        );
     }
 }

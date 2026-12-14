@@ -23,6 +23,12 @@ pub(crate) fn claim_execution_in_tx(
     if demote_gated_execution(conn, pending, execution_id)? {
         return Ok(DispatchClaimOutcome::Rejected);
     }
+    if let Some(candidate) = query_execution(conn, execution_id)?
+        && candidate.status == ExecutionStatus::Ready
+        && crate::auto_merge::enforce_writer_barrier_in_tx(conn, pending, &candidate)?
+    {
+        return Ok(DispatchClaimOutcome::Rejected);
+    }
     // Provider holds must survive explicit claim requests too. Other backoff
     // sources retain their existing scheduler-level admission policy.
     let updated = conn.execute(

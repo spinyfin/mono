@@ -234,6 +234,10 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 return;
             }
         };
+        server_state
+            .auto_merge
+            .on_human_merge_requested(&work_item_id, &pr_url)
+            .await;
         // When a merge press retries a parked conflict-fix revision, exclude
         // that very revision from the "Merge anyway?" confirmation prompt so
         // the owner is not asked to confirm merging past the fix being re-run.

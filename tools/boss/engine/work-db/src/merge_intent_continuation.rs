@@ -335,9 +335,22 @@ fn parse_findings_from_description(description: &str) -> (Vec<String>, Vec<Strin
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Claim one assessment per head and backoff window, including across restarts.
+    /// Automatic-origin merge requests never enter human repair-review continuation.
     pub fn claim_merge_repair_review(&self, intent_id: &str, head: &str) -> Result<Option<i64>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let is_automatic: bool = tx
+            .query_row(
+                "SELECT origin = ?2 FROM merge_intents WHERE id = ?1",
+                params![intent_id, crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if is_automatic {
+            tx.commit()?;
+            return Ok(None);
+        }
         let count = tx
             .query_row(
                 "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt)
@@ -436,6 +449,7 @@ impl WorkDb {
 
     /// Hand a completed mechanical repair back to its original merge request
     /// while checks settle, instead of recording a new approval of its head.
+    /// Automatic-origin merge requests never survive conflict continuation.
     pub fn hold_merge_intent_after_conflict(&self, intent: &MergeIntent) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -444,20 +458,33 @@ impl WorkDb {
         {
             return Ok(false);
         }
+        let is_automatic: bool = tx
+            .query_row(
+                "SELECT origin = ?2 FROM merge_intents WHERE id = ?1",
+                params![intent.id, crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if is_automatic {
+            tx.commit()?;
+            return Ok(false);
+        }
         let changed = crate::merge_conflict_merging::release_to_standing_intent(&tx, intent)?;
         tx.commit()?;
         Ok(changed)
     }
 
     /// Transfer a local check wait to the existing repair producers without
-    /// replacing its id, original head or request time.
+    /// replacing its id, original head or request time. Automatic-origin
+    /// requests are excluded.
     pub fn hold_merge_intent_for_repair(&self, intent_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         Ok(conn.execute(
             "UPDATE merge_intents SET reason = NULL,
                  detail = 'Merge requested: waiting for automatic repairs'
-             WHERE id = ?1 AND status = 'active' AND reason = 'waiting_for_checks'",
-            [intent_id],
+             WHERE id = ?1 AND status = 'active' AND reason = 'waiting_for_checks' AND origin != ?2",
+            params![intent_id, crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC],
         )? > 0)
     }
 
@@ -725,8 +752,13 @@ impl WorkDb {
         Ok(self.connect()?.execute(
             "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
                 THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, detail = ?3
-             WHERE id = ?1 AND status = 'active'",
-            params![intent_id, head, format!("Merge requested: {detail}")],
+             WHERE id = ?1 AND status = 'active' AND origin != ?4",
+            params![
+                intent_id,
+                head,
+                format!("Merge requested: {detail}"),
+                crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC
+            ],
         )? > 0)
     }
 
@@ -756,10 +788,16 @@ impl WorkDb {
         Ok(self.connect()?.execute(
             "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
                 THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL, detail = ?3
-             WHERE id = ?1 AND status = 'active'
+             WHERE id = ?1 AND status = 'active' AND origin != ?5
                AND (SELECT COUNT(*) FROM tasks t
                     WHERE t.parent_task_id = merge_intents.work_item_id AND t.kind = 'revision') = ?4",
-            params![intent_id, head, detail, revision_count],
+            params![
+                intent_id,
+                head,
+                detail,
+                revision_count,
+                crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC
+            ],
         )? > 0)
     }
 }

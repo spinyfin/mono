@@ -94,6 +94,30 @@ async fn resume(
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(ResumeOutcome::Unchanged);
     };
+    if db.merge_intent_origin(&intent.id)?.as_deref() == Some(crate::work::MERGE_INTENT_ORIGIN_AUTOMATIC) {
+        // Automatic-origin requests must never enter human waiting-for-checks,
+        // `--auto` submission, or conflict-handoff continuation.
+        forget_streaks(&intent.id);
+        let invalidated = db.invalidate_auto_merge_for_pr(
+            &candidate.pr_url,
+            "automatic_waiting_disallowed",
+            Some("Automatic merge ended: automatic requests never wait for checks or repairs."),
+        )?;
+        let ended = db.end_merge_intent(
+            &intent.id,
+            &MergeIntentEnd {
+                status: MERGE_INTENT_INVALIDATED,
+                reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+                detail: Some("Automatic merge ended: automatic requests never wait for checks or repairs.".into()),
+                decided_head_sha: probe.head_ref_oid.clone(),
+            },
+        )?;
+        return Ok(if invalidated || ended {
+            ResumeOutcome::Progressed
+        } else {
+            ResumeOutcome::Unchanged
+        });
+    }
     if intent.reason.as_deref() != Some("waiting_for_checks") {
         return Ok(ResumeOutcome::Unchanged);
     }
