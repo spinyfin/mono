@@ -622,6 +622,14 @@ fn automation_ci_fix_merge_conflict_deferred_scope_idea_and_split_origins() {
 fn kill_switch_disables_recording_and_projection_and_migration_upgrades_cleanly() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "KillSwitch");
+    let item = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Journal probe")
+                .build(),
+        )
+        .unwrap();
 
     // 1. Verify schema upgrade from pre-migration state.
     {
@@ -636,14 +644,6 @@ fn kill_switch_disables_recording_and_projection_and_migration_upgrades_cleanly(
         assert!(!table_exists(&conn, "work_item_creation_provenance").unwrap());
         crate::work_provenance::migrate(&conn).unwrap();
         assert!(table_exists(&conn, "work_item_creation_provenance").unwrap());
-        let item = db
-            .create_chore(
-                CreateChoreInput::builder()
-                    .product_id(&product.id)
-                    .name("Journal probe")
-                    .build(),
-            )
-            .unwrap();
         conn.execute(
             "DELETE FROM work_item_creation_provenance WHERE work_item_id = ?1",
             [&item.id],
@@ -836,6 +836,7 @@ fn imported_chore_and_project_seed_return_final_provenance() {
         None,
     )
     .unwrap();
+    drop(conn);
     assert_creation_matches_reads(&db, &seed);
     let project = db
         .create_project_as_actor_with_provenance(
@@ -1066,6 +1067,7 @@ fn accepted_followups_use_final_materialization_for_chore_task_and_project() {
             crate::attentions::FollowupAcceptMode::Human,
         )
         .unwrap();
+        drop(conn);
         assert_creation_matches_reads(&db, &created);
         assert!(created.provenance.unwrap().sources.iter().any(|s| matches!(s,
             WorkProvenanceSource::SplitFollowup { attention_id: Some(id), .. } if id == &member.id)));
@@ -1085,7 +1087,6 @@ fn owner_prerequisite_and_automatic_split_use_real_creation_path() {
                 .build(),
         )
         .unwrap();
-    let conn = db.connect().unwrap();
     let question = boss_protocol::OperatorQuestionView::builder()
         .id("split-question")
         .text("Create a prerequisite?")
@@ -1106,6 +1107,7 @@ fn owner_prerequisite_and_automatic_split_use_real_creation_path() {
             WorkProvenanceCreatorKind::FileLimitSplit,
         ),
     ] {
+        let conn = db.connect().unwrap();
         let linked = crate::prerequisite_question::approve_in_tx(
             &mut crate::event_publish::PendingEvents::new(),
             &conn,
@@ -1124,6 +1126,7 @@ fn owner_prerequisite_and_automatic_split_use_real_creation_path() {
             },
         )
         .unwrap();
+        drop(conn);
         let read = task_from_item(db.get_work_item(&linked.id).unwrap());
         let prov = read.provenance.unwrap();
         assert_eq!(prov.creator_kind, expected);
@@ -1232,12 +1235,15 @@ fn deferred_scope_and_design_insert_responses_match_later_reads() {
         None,
     )
     .unwrap();
+    drop(conn);
     assert_creation_matches_reads(&db, &design);
+    let conn = db.connect().unwrap();
     let execution_id = next_id("exec");
     conn.execute("INSERT INTO work_executions(id, work_item_id, kind, status, priority, created_at) VALUES (?1, ?2, 'task_implementation', 'completed', 0, ?3)", params![execution_id, design.id, now_string()]).unwrap();
     let line = crate::deferred_scope::marker_line("Improve source handling", "A separate capability");
     let followup =
         crate::deferred_scope::create_followup_in_tx(&conn, None, &execution_id, "source-provenance", &line).unwrap();
+    drop(conn);
     assert_creation_matches_reads(&db, &followup);
 }
 

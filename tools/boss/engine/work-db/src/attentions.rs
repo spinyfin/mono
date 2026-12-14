@@ -2638,5 +2638,6 @@ fn seeded_design_creation_response_matches_later_provenance() {
         None,
     )
     .unwrap();
+    drop(conn);
     crate::work_provenance_tests::assert_creation_matches_reads(&db, &created);
 }
