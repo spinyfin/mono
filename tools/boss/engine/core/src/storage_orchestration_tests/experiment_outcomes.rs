@@ -834,7 +834,7 @@ fn live_no_pr_first_launch_from_comparison_records_does_not_move_verdict_or_fami
     // (`exclusion = Some("no_pr")`, no loaded runs).
     let mut live_exec_ids = Vec::new();
     for i in 0..40 {
-        let task = create_test_chore(&db, &product, &format!("live-no-pr-{i}"));
+        let task = create_test_chore(&db, &product, format!("live-no-pr-{i}"));
         let exec = create_ready_chore_execution(&db, &task.id);
         launch(&db, &exec, "claude", treated_json);
         raw(&db)
