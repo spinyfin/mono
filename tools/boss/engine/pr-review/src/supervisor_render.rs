@@ -222,6 +222,17 @@ pub fn render_supervisor_initial_prompt(
             or above on automatic pre-merge reviews; lower findings are \
             posted as a comment. Explicit manual and post-merge reviews \
             use separate gates. Rate severity by real impact.\n\
+         4a. **Runtime kill-switch rule.** Applies only to changes to the Boss \
+            engine that could break or degrade Boss in production (skip for \
+            other repositories and non-engine tools). A potentially breaking \
+            Boss engine behaviour change with no runtime kill switch \
+            (blocking/gating/rerouting/refusing work, quota/limit enforcement, \
+            admission control, routing changes, new or changed \
+            external-service/GitHub calls or polling/sweeps/watchers, new \
+            background/periodic activity, or merge/review/CI/dispatch flow \
+            changes) is a `high`-severity finding. A kill-switch flag defaulted \
+            off for an ordinary improvement (not a gated trial, not explicitly \
+            dark-launched in the brief) is a `medium`-severity finding.\n\
          5. {scope_gate_guidance}\n\
          \n\
          6. {scope_disposition_guidance}\n\
@@ -506,5 +517,34 @@ mod tests {
         assert!(rendered.contains("\"$BOSS_BIN\" propose review-verdict"));
         assert!(rendered.contains("MUST NOT change the PR"));
         assert!(rendered.contains("jj log -R /tmp/ws"));
+    }
+
+    #[test]
+    fn supervisor_prompt_includes_runtime_kill_switch_severity_rule() {
+        let destination = ReviewerReportDestination::builder()
+            .batch_id("rvb_1")
+            .pr_url("https://github.com/org/repo/pull/7")
+            .target_sha("head_7")
+            .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+            .body_path("/tmp/boss-worker-output/exec_sup.verdict.json")
+            .build();
+        let reports = vec![
+            sample_report(SupervisorSourceRole::Claude),
+            sample_report(SupervisorSourceRole::Codex),
+        ];
+        let prompt = render_supervisor_initial_prompt(
+            "Review change",
+            "Inspect the implementation.",
+            &destination,
+            &reports,
+            "org/repo",
+        );
+        assert!(prompt.contains("Runtime kill-switch rule"));
+        assert!(
+            prompt
+                .contains("Applies only to changes to the Boss engine that could break or degrade Boss in production")
+        );
+        assert!(prompt.contains("`high`-severity finding"));
+        assert!(prompt.contains("`medium`-severity finding"));
     }
 }

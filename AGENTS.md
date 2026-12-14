@@ -106,6 +106,13 @@ Rules:
 
 Structs currently on the builder pattern: `Task`, `WorkExecution`, `Product`, `Project` (all in `boss-protocol/src/types.rs`).
 
+## Kill switches for engine changes
+
+**Every potentially breaking new behaviour in the Boss engine ships behind a runtime kill switch.** Even when the task does not explicitly ask for one, add an engine feature flag (listed by `bossctl flags`, under `tools/boss/engine/feature-flags/`) for any change that could break or degrade Boss in production so it can be turned off at runtime with no code change, restart, or database edit, restoring the previous behaviour. This includes: blocking, gating, rerouting, or refusing work; quota and limit enforcement; admission control; routing changes; new or changed calls to GitHub or other external services (including polling, sweeps, watchers, and their rates); new background or periodic activity; and changes to merge, review, CI, or dispatch flow.
+
+- **Default the flag ON** when the change is an ordinary improvement that would not otherwise have needed a flag — it is an emergency off switch, not a launch gate, so shipped features are live and do not pile up forgotten behind flags. Default it OFF only for experiments or changes the task explicitly says to launch dark.
+- **Name the flag in the PR body** (and whether it defaults on or off) so reviewers and operators can find and toggle it immediately.
+
 ## Running Boss itself
 
 Never launch the installed `/Applications/Boss.app`, never `open -a
