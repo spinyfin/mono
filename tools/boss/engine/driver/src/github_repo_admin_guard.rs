@@ -192,6 +192,66 @@ pub(crate) mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    #[test]
+    fn jq_query_sources_preserve_bindings_literals_and_pipeline_routing() {
+        let mutation = "mutation { updateRepository(input: {}) { repository { id } } }";
+        for name in ["q", "query"] {
+            let cmd = format!(
+                "{name}='{mutation}'; jq -n --arg {name} \"${name}\" '{{query: ${name}}}' | gh api graphql --input -"
+            );
+            assert_eq!(run_guard_with_flags(&cmd, None, None).0, "block", "{cmd}");
+        }
+        for (filter, bindings) in [
+            (
+                r#"{query: "mutation { updateRepository(input: {repositoryId: \"\($id)\", hasIssuesEnabled: false}) { repository { id } } }"}"#,
+                "--arg id R_123",
+            ),
+            (
+                r#"{query: "mutation { updateRepository(input: {repositoryId: \"" + $id + "\"}) { repository { id } } }"}"#,
+                "--arg id R_123",
+            ),
+            ("{variables: {}} + {query: $q}", "--arg q"),
+            ("$ARGS.named + {variables: {}}", "--arg query"),
+            ("$p", "--argjson p"),
+        ] {
+            let value = if bindings == "--argjson p" {
+                format!(r#" '{{"query":"{mutation}"}}'"#)
+            } else if bindings == "--arg id R_123" {
+                String::new()
+            } else {
+                format!(" '{mutation}'")
+            };
+            let cmd = format!("jq -n {bindings}{value} '{filter}' | gh api graphql --input -");
+            assert_eq!(run_guard_with_flags(&cmd, None, None).0, "block", "{cmd}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("input.txt");
+        std::fs::write(&file, mutation).unwrap();
+        for producer in [
+            format!("cat {}", file.display()),
+            format!("echo '{mutation}'"),
+            format!("printf '%s' '{mutation}'"),
+            format!("cat <<'EOF'\n{mutation}\nEOF\n"),
+        ] {
+            for (filter, expected) in [
+                (
+                    r#"{query: "mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}", variables: {b: .}}"#,
+                    "approve",
+                ),
+                ("{query: .}", "block"),
+            ] {
+                // Put the pipe before the heredoc body, as required by shell syntax.
+                let consumer = format!("jq -Rs '{filter}' | gh api graphql --input -");
+                let cmd = if producer.starts_with("cat <<") {
+                    producer.replacen("\n", &format!(" | {consumer}\n"), 1)
+                } else {
+                    format!("{producer} | {consumer}")
+                };
+                assert_eq!(run_guard_with_flags(&cmd, None, Some(tmp.path())).0, expected, "{cmd}");
+            }
+        }
+    }
+
     pub(crate) fn run_guard_with_flags(
         command: &str,
         flags_path: Option<&Path>,
