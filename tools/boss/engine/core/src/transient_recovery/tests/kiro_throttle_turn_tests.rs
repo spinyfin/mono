@@ -13,10 +13,12 @@ const FIXTURES: [(&str, &str); 2] = [
     (CREDITS, "fe1d6ba0-044f-4fc6-973f-6eee6f258411"),
 ];
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct ThrottleNudger {
     disabled: AtomicBool,
-    fail: bool,
+    failure: Option<crate::transient_recovery::ResumeTurnError>,
+    legacy_resume: bool,
     throttle_resumes: tokio::sync::Mutex<Vec<String>>,
     /// Pane-refusal resumes and interrupts; a throttled turn needs neither.
     unexpected: AtomicUsize,
@@ -39,15 +41,16 @@ impl WorkerNudger for ThrottleNudger {
             "throttle recovery must not use the pane-refusal resume".into(),
         ))
     }
-    async fn resume_throttled_turn_worker(&self, id: &str, text: String) -> Result<(), String> {
+    async fn resume_throttled_turn_worker(
+        &self,
+        id: &str,
+        text: String,
+    ) -> Result<(), crate::transient_recovery::ResumeTurnError> {
         assert!(text.contains("Continue your unfinished task"));
         self.throttle_resumes.lock().await.push(id.to_owned());
-        if self.fail {
-            Err("delivery rejected".into())
-        } else {
-            Ok(())
-        }
+        self.failure.clone().map_or(Ok(()), Err)
     }
+
     async fn interrupt_credit_worker(&self, _: &str) -> Result<(), String> {
         self.unexpected.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -55,6 +58,9 @@ impl WorkerNudger for ThrottleNudger {
     async fn capture_worker(&self, _: &str) -> Result<String, String> {
         self.captures.fetch_add(1, Ordering::SeqCst);
         Ok("> ask a question or describe a task".into())
+    }
+    fn verified_kiro_resume_enabled(&self) -> bool {
+        !self.legacy_resume
     }
     fn feature_enabled(&self, flag: &str) -> bool {
         assert_eq!(flag, crate::feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG);
@@ -225,22 +231,49 @@ async fn a_long_retry_after_on_the_fourth_throttle_charges_a_transient_retry() {
 }
 
 #[tokio::test]
-async fn failed_throttle_resume_requeues_on_preserved_work() {
+async fn failed_throttle_resume_keeps_live_worker_without_spending_throttle_budget() {
     let rows: Vec<&str> = REQUESTS.lines().collect();
     let f = Fixture::new(&rows).await;
     let nudger = ThrottleNudger {
-        fail: true,
+        failure: Some(crate::transient_recovery::ResumeTurnError::Resumable(
+            "delivery rejected".into(),
+        )),
         ..Default::default()
     };
     f.pass(&nudger, 0).await;
-    assert_eq!(f.pass(&nudger, 300).await.resumed, 1);
-    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
-    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
-    assert!(
-        audit(&f)
-            .iter()
-            .any(|line| line.contains("requeueing on preserved work"))
-    );
+    assert_eq!(f.pass(&nudger, 300).await.resumed, 0);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_claim_held(&f.coordinator, &f.exec).await;
+    let raw =
+        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .unwrap();
+    let recovery: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(recovery["throttle_resumes"], 0);
+    assert!(recovery["resume_at"].is_null());
+    assert_eq!(recovery["delivery_error"], "delivery rejected");
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+}
+
+#[tokio::test]
+async fn lost_worker_and_legacy_throttle_resume_requeue_on_preserved_work() {
+    for legacy_resume in [false, true] {
+        let rows: Vec<&str> = REQUESTS.lines().collect();
+        let f = Fixture::new(&rows).await;
+        let nudger = ThrottleNudger {
+            failure: Some(if legacy_resume {
+                crate::transient_recovery::ResumeTurnError::Resumable("delivery rejected".into())
+            } else {
+                crate::transient_recovery::ResumeTurnError::WorkerLost("worker gone".into())
+            }),
+            legacy_resume,
+            ..Default::default()
+        };
+        f.pass(&nudger, 0).await;
+        assert_eq!(f.pass(&nudger, 300).await.resumed, 1);
+        assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+        assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
+    }
 }
 
 #[tokio::test]

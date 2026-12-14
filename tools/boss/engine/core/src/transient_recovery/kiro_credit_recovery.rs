@@ -393,6 +393,9 @@ pub(super) async fn recover(
         if throttle::is_identity(&recovery.identity) {
             match throttle::resume(cx, execution, state, &mut recovery, now, outcome).await? {
                 throttle::Resume::Sent => return Ok(RecoveryResult::Handled),
+                throttle::Resume::Held(error) => {
+                    return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &error, outcome).await;
+                }
                 throttle::Resume::Escalate(evidence) => return Ok(RecoveryResult::RetryableFailure(evidence)),
                 throttle::Resume::Failed => {}
             }

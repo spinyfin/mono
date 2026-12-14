@@ -2429,24 +2429,39 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
             .map_err(|error| format!("{error:#}"))
     }
 
-    async fn resume_throttled_turn_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+    async fn resume_throttled_turn_worker(
+        &self,
+        run_id: &str,
+        text: String,
+    ) -> Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
+        use boss_engine_runtime::transient_recovery::ResumeTurnError;
         if !self
             .feature_flags
             .is_enabled(boss_feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG)
         {
-            return Err("kiro throttle-turn recovery is disabled".into());
+            return Err(ResumeTurnError::Resumable(
+                "kiro throttle-turn recovery is disabled".into(),
+            ));
         }
         let control = self
             .boundary_control_for_run(run_id)
-            .ok_or("no native boundary control")?;
+            .ok_or_else(|| ResumeTurnError::WorkerLost("no native boundary control".into()))?;
         // The throttled turn already ended; Escape cannot settle Kiro's
         // un-started placeholder prompt, so release it instead of interrupting.
-        if !control.input_ready().map_err(|error| error.to_string())? {
+        if !control
+            .input_ready()
+            .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?
+        {
             control
                 .prepare_throttled_turn_retry()
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?;
         }
-        self.nudge_worker(run_id, text).await
+        if self.verified_kiro_resume_enabled() {
+            return self.resume_kiro_turn_verified(run_id, text, true).await;
+        }
+        self.nudge_worker(run_id, text)
+            .await
+            .map_err(ResumeTurnError::Resumable)
     }
 
     fn feature_enabled(&self, flag: &str) -> bool {

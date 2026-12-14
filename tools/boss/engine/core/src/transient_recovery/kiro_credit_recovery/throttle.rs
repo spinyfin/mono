@@ -23,6 +23,8 @@ const RESUME_PROMPT: &str = "Kiro throttled the previous turn and its rate-limit
 
 pub(super) enum Resume {
     Sent,
+    /// Live worker retained for bounded verified-delivery retries.
+    Held(String),
     /// Delivery failed; the caller requeues on preserved work.
     Failed,
     /// Throttled repeatedly; hand the evidence to the bounded transient policy.
@@ -210,6 +212,11 @@ pub(super) async fn resume(
             Ok(Resume::Sent)
         }
         Err(error) => {
+            if cx.nudger.verified_kiro_resume_enabled() && !error.is_worker_lost() {
+                recovery.throttle_resumes -= 1;
+                recovery.resume_at = None;
+                return Ok(Resume::Held(error.into_message()));
+            }
             audit(
                 cx,
                 execution,

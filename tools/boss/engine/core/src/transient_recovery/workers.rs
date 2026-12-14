@@ -75,10 +75,8 @@ pub trait WorkerNudger: Send + Sync {
     /// Continue a native turn that the provider throttled. The turn has
     /// already ended, so no interrupt is sent; the driver releases only its
     /// own un-started placeholder prompt before admitting the continuation.
-    async fn resume_throttled_turn_worker(&self, run_id: &str, text: String) -> Result<(), String> {
-        self.resume_failed_turn_worker(run_id, text, true)
-            .await
-            .map_err(|error| error.into_message())
+    async fn resume_throttled_turn_worker(&self, run_id: &str, text: String) -> Result<(), ResumeTurnError> {
+        self.resume_failed_turn_worker(run_id, text, true).await
     }
 
     /// Runtime kill switch lookup. Sessions without a flag store use the

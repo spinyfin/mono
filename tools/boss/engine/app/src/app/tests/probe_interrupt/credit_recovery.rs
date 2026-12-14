@@ -560,12 +560,12 @@ async fn driver_exited_during_resume_returns_worker_lost() {
 
 #[tokio::test(start_paused = true)]
 async fn throttled_requests_turn_end_resumes_the_wedged_session_in_place() {
-    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS"))).await;
+    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), true, true).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn throttled_credits_turn_end_resumes_the_wedged_session_in_place() {
-    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_CREDITS"))).await;
+    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_CREDITS")), true, true).await;
 }
 
 fn card_status(state: &ServerState, run: &str) -> Option<String> {
@@ -578,10 +578,14 @@ fn card_status(state: &ServerState, run: &str) -> Option<String> {
 }
 
 /// Replay a recorded throttle turn end through the real Kiro admission
-/// control: the session is wedged on Kiro's empty placeholder prompt, and
-/// the engine must hold, show the wait, then resume without pressing Escape.
-async fn exercise_throttled_turn_end(native: &str) {
+/// control: native attribution settles the placeholder by default; legacy
+/// attribution requires releasing it before verified delivery without Escape.
+async fn exercise_throttled_turn_end(native: &str, attribute_native_turns: bool, starts: bool) {
     let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set("kiro_native_turn_attribution", attribute_native_turns)
+        .unwrap();
     let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
     state
         .work_db
@@ -603,7 +607,7 @@ async fn exercise_throttled_turn_end(native: &str) {
         .await
         .unwrap();
     tmux_hosted(&state, &run, 1);
-    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
     // The recording is the whole parent session: one admitted prompt whose
     // turn Kiro ended on a throttle.
     std::fs::write(&fixture.messages, native).unwrap();
@@ -611,40 +615,54 @@ async fn exercise_throttled_turn_end(native: &str) {
         .work_db
         .set_run_transcript_path_if_unset(&run, fixture.messages.to_str().unwrap())
         .unwrap();
-    let runner = Arc::new(
-        RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
-            .capture_text("> ask a question or describe a task"),
-    );
-    *state.pane.delivery_tmux_override.write().unwrap() =
-        Some(super::super::tmux_stub::tmux_with_runner(runner.clone()));
-    let legacy = boss_engine_driver::KiroDriver::default()
-        .boundary_control_with_options(
-            &run,
-            boss_engine_driver::BoundaryControlOptions {
-                attribute_native_turns: false,
-            },
-        )
-        .unwrap();
-    assert!(!legacy.input_ready().unwrap());
-    assert!(legacy.unsettled_detail().unwrap().contains("pending user record: true"));
+    let runner = Arc::new(ResumeTerminal::new(
+        "> ask a question or describe a task",
+        fixture.clone(),
+        starts.then_some(1),
+    ));
+    install(&state, runner.clone());
     let control = state.boundary_control_for_run(&run).unwrap();
-    assert!(control.input_ready().unwrap());
+    assert_eq!(control.input_ready().unwrap(), attribute_native_turns);
+    if !attribute_native_turns {
+        assert!(
+            control
+                .unsettled_detail()
+                .unwrap()
+                .contains("pending user record: true")
+        );
+    }
 
     assert_eq!(pass(&state, now).await.nudged, 0);
     assert!(state.work_db.list_driver_exhaustion().unwrap().contains_key("kiro"));
     let waiting = card_status(&state, &run).expect("card shows the provider wait");
     assert!(waiting.starts_with("waiting on Kiro rate limit"), "{waiting}");
-    assert!(runner.text_writes().is_empty());
+    assert!(runner.recording.text_writes().is_empty());
 
-    assert_eq!(pass(&state, now + 300).await.nudged, 1);
-    let writes = runner.text_writes();
+    assert_eq!(pass(&state, now + 300).await.nudged, usize::from(starts));
+    let writes = runner.recording.text_writes();
     assert_eq!(writes.len(), 1, "continuation reached the same pane");
     assert!(writes[0].contains("Continue your unfinished task"));
-    assert_eq!(runner.escape_presses(), 0, "the throttled turn had already ended");
     assert_eq!(
-        card_status(&state, &run).as_deref(),
-        Some("resuming after Kiro rate limit (attempt 1/3)")
+        runner.recording.escape_presses(),
+        0,
+        "the throttled turn had already ended"
     );
+    if starts {
+        assert_eq!(
+            card_status(&state, &run).as_deref(),
+            Some("resuming after Kiro rate limit (attempt 1/3)")
+        );
+    } else {
+        assert!(runner.composer_text().is_empty(), "unsubmitted engine text is cleared");
+        assert_eq!(pass(&state, now + 361).await.resumed, 0);
+        assert!(
+            state
+                .work_db
+                .get_metadata(&format!("kiro_pending_resume.{run}"))
+                .unwrap()
+                .is_none()
+        );
+    }
     assert_eq!(
         state.work_db.get_execution(&run).unwrap().status,
         boss_protocol::ExecutionStatus::Running
@@ -658,4 +676,14 @@ async fn exercise_throttled_turn_end(native: &str) {
             .contains(&run)
     );
     assert!(state.worker_registry.pane_for_run(&run).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_turn_releases_placeholder_with_native_attribution_disabled() {
+    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_turn_without_native_start_keeps_worker() {
+    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), true, false).await;
 }
