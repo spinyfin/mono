@@ -2292,3 +2292,98 @@ fn system_prompt_answers_resume_type_owner_cards_instead_of_forwarding() {
         );
     }
 }
+
+fn journal_session_id(f: &Fixture, generation_id: &str) -> String {
+    let path = f.tmux.paths.generations.join(generation_id).join("wire.jsonl");
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let rpc: serde_json::Value = serde_json::from_str(record["line"].as_str().unwrap()).unwrap();
+        if let Some(session_id) = rpc["result"]["sessionId"].as_str() {
+            return session_id.to_owned();
+        }
+    }
+    panic!("launch journal has no session/new sessionId");
+}
+
+fn append_driver_result(f: &Fixture, session_id: &str, result_id: &str, input: i64) {
+    f.tmux
+        .host
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .emit_from_agent(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 1000,
+                    "size": 200_000,
+                    "_meta": {
+                        "dev.spinyfin.boss/modelUsage": {
+                            "resultId": result_id,
+                            "rounds": 1,
+                            "models": {
+                                "opus": {
+                                    "inputTokens": input,
+                                    "outputTokens": 3,
+                                    "cacheCreationInputTokens": 0,
+                                    "cacheReadInputTokens": 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+}
+
+fn stored_bg_input(db: &WorkDb) -> i64 {
+    db.usage_records_for_window(0, i64::MAX)
+        .unwrap()
+        .runs
+        .iter()
+        .filter_map(|row| row.input_tokens)
+        .sum()
+}
+
+#[tokio::test]
+async fn retire_persists_journal_usage_from_the_launched_generation() {
+    let f = Fixture::new();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let generation = f.tmux.paths.generations.join(&session.record.generation_id);
+    assert!(
+        generation.join("usage-owner.json").is_file(),
+        "launch must bind the generation before ACP setup"
+    );
+    let session_id = journal_session_id(&f, &session.record.generation_id);
+    append_driver_result(&f, &session_id, "retire-result", 77);
+    host.retire(Some(session)).await.unwrap();
+    assert_eq!(stored_bg_input(&f.db), 77);
+}
+
+#[tokio::test]
+async fn relaunch_without_a_live_session_persists_the_previous_journal_before_pruning() {
+    let f = Fixture::new();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let previous = session.record.spawn_token.clone();
+    let generation_id = session.record.generation_id.clone();
+    let session_id = journal_session_id(&f, &generation_id);
+    append_driver_result(&f, &session_id, "recovery-result", 41);
+    session.service.shutdown().await;
+    drop(session);
+    assert_eq!(
+        stored_bg_input(&f.db),
+        0,
+        "usage stays on disk until launch recovery flushes it"
+    );
+    let replacement = host.launch().await.unwrap();
+    assert_ne!(replacement.record.spawn_token, previous);
+    assert_eq!(stored_bg_input(&f.db), 41);
+    replacement.service.shutdown().await;
+    host.retire(Some(replacement)).await.unwrap();
+}

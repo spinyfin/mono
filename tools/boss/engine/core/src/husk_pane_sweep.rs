@@ -205,7 +205,12 @@ use crate::work::WorkDb;
 /// How often the husk-pane sweep runs. 60s mirrors every other periodic
 /// reconciler in this crate; the two-pass confirmation guard means the
 /// earliest a genuine husk is retired is one interval after it is first
-/// observed.
+/// observed. A live `boss-bg-coordinator` session is never a husk: its spawn
+/// token lives in `metadata["bg_coordinator.session"]`, not `work_runs`.
+/// Before that ownership lookup existed, two consecutive passes destroyed
+/// every live generation after about two minutes and the supervisor launched
+/// a replacement; unmatched `spawn:<token>` usage rows from 6–8 December
+/// 2026 are that cadence, not start-retry backoff (which grows to 10 minutes).
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How recent a hook event must be to count as corroboration that the

@@ -25,7 +25,9 @@ enum TokenUsageTopRunsCapture {
                     executionId: "bg_coord_sess_spawn:fixture-\(index)",
                     label: "Background coordinator session \(String(format: "%08x", index))",
                     status: "completed",
-                    reason: "Coordinator transcript not found in /example/.claude/projects/background-coordinator"
+                    reason: arguments.contains("--capture-journal-unmeasured")
+                        ? "Background coordinator launch has no established driver session; usage unknown"
+                        : "Coordinator transcript not found in /example/.claude/projects/background-coordinator"
                 )
             },
             excludedUnmeasuredByKind: count > 0 ? [UnmeasuredKindCount(kind: "bg_coordinator", count: UInt32(count))] : [],

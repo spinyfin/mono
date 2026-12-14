@@ -385,6 +385,35 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertEqual(TokenUsageFormatter.topRunsNotes(report, estimateRequested: false).count, 1)
     }
 
+    func testJournalCaptureReasonsDoNotRepeatUsageUnknown() {
+        let report = topReport(coordinators: [
+            CostUnmeasuredCoordinatorRow(
+                executionId: "bg_coord_sess_spawn:launch",
+                label: "Background coordinator session abcd1234",
+                status: "completed",
+                reason: "Background coordinator launch has no established driver session; usage unknown"
+            )
+        ])
+        let group = UnmeasuredCoordinatorGroup.groups(report)[0]
+        XCTAssertEqual(
+            group.summary,
+            "1 background-coordinator session unmeasured: Background coordinator launch has no established driver session. Usage unknown, not ranked.")
+        XCTAssertEqual(
+            UnmeasuredCoordinatorGroup.detail(group.rows[0]),
+            "Background coordinator session abcd1234 (completed): usage unknown, not ranked — Background coordinator launch has no established driver session")
+        let withoutSuffix = topReport(coordinators: [
+            CostUnmeasuredCoordinatorRow(
+                executionId: "bg_coord_sess_spawn:launch",
+                label: "Background coordinator session abcd1234",
+                status: "completed",
+                reason: "Background coordinator driver has not reported token usage"
+            )
+        ])
+        XCTAssertTrue(
+            UnmeasuredCoordinatorGroup.groups(withoutSuffix)[0].summary
+                .contains("Background coordinator driver has not reported token usage. Usage unknown, not ranked."))
+    }
+
     func testUnmeasuredGroupsKeepKindsAndMixedReasonsAndHandleEmptyReports() {
         XCTAssertTrue(UnmeasuredCoordinatorGroup.groups(topReport()).isEmpty)
         let report = topReport(coordinators: [
