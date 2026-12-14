@@ -1558,14 +1558,17 @@ async fn every_execution_kind_yields_worker_pane_alive() {
     work_db
         .bind_pr_review_guide_attempt_execution(&attempt.id, &guide_execution.id)
         .unwrap();
-    let runner = PaneSpawnRunner::new(cfg, work_db, flags);
-    bind_runner(&runner, weak, &spawner);
-
     for (slot, kind) in ExecutionKind::ALL.iter().enumerate() {
+        let runner = PaneSpawnRunner::new(cfg.clone(), work_db.clone(), flags.clone());
+        bind_runner(&runner, weak.clone(), &spawner);
         let mut execution = sample_execution(workspace.path());
         execution.kind = kind.clone();
         execution.work_item_id = chore.id.clone();
         let spawn_workspace = if matches!(kind, ExecutionKind::PrReviewGuide) {
+            let binary = PathBuf::from(std::env::var_os("BOSS_TEST_CODEX").expect("Bazel provides pinned Codex"))
+                .canonicalize()
+                .unwrap();
+            runner.set_driver(Arc::new(crate::driver::CodexDriver::with_hook_trust_binary(binary)));
             execution.id = guide_execution.id.clone();
             execution.work_item_id = guide_execution.work_item_id.clone();
             repo.worker.as_path()
