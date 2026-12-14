@@ -69,9 +69,12 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
  use nativelink_util::telemetry::{forward_client_headers, inject_context};
  use nativelink_util::wire_compression::{
      stream_decode_compressed_upload, stream_encode_compressed_upload_from_reader,
-@@ -68,6 +69,9 @@
+@@ -66,8 +67,11 @@
+ use tokio::time::sleep;
+ use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
  use tonic::{Code, IntoRequest, Request, Response, Status, Streaming};
- use tracing::{debug, error, trace, warn};
+-use tracing::{debug, error, trace, warn};
++use tracing::{debug, trace, warn};
  use uuid::Uuid;
 +
 +#[path = "grpc_store_wire.rs"]
@@ -2031,7 +2034,7 @@ diff --git a/nativelink-service/tests/bytestream_server_test.rs b/nativelink-ser
 diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/tests/cas_server_test.rs
 --- a/nativelink-service/tests/cas_server_test.rs
 +++ b/nativelink-service/tests/cas_server_test.rs
-@@ -2320,3 +2320,282 @@
+@@ -2320,3 +2320,283 @@
      assert_eq!(inner.has(stall_di).await?, None);
      Ok(())
  }
@@ -2104,7 +2107,8 @@ diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/te
 +
 +#[tonic::async_trait]
 +impl ByteStream for CountingByteStream {
-+    type ReadStream = <nativelink_service::bytestream_server::ByteStreamServer as nativelink_proto::google::bytestream::byte_stream_server::ByteStream>::ReadStream;
++    type ReadStream =
++        <nativelink_service::bytestream_server::ByteStreamServer as ByteStream>::ReadStream;
 +    async fn read(
 +        &self,
 +        request: Request<nativelink_proto::google::bytestream::ReadRequest>,
