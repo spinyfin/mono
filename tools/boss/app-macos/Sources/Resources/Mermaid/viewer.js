@@ -6,19 +6,23 @@ let revision = "";
 let naturalWidth = 0;
 let naturalHeight = 0;
 let zoom = 1;
+let lastViewportWidth = 0;
 
 function report(error = "") {
   window.webkit.messageHandlers.diagram.postMessage({
     revision,
     error,
     height: Math.ceil(viewport.getBoundingClientRect().height),
+    overflowY: viewport.scrollHeight > viewport.clientHeight + 1,
   });
 }
 
 function resize() {
   const svg = diagram.querySelector("svg");
   if (!svg || !naturalWidth) return;
-  const width = Math.min(naturalWidth, Math.max(1, viewport.clientWidth - 16)) * zoom;
+  const viewportWidth = viewport.offsetWidth;
+  lastViewportWidth = viewportWidth;
+  const width = Math.min(naturalWidth, Math.max(1, viewportWidth - 16)) * zoom;
   svg.style.width = `${width}px`;
   svg.style.height = `${(width * naturalHeight) / naturalWidth}px`;
   report();
@@ -28,7 +32,10 @@ window.zoomDiagram = (value) => {
   zoom = value;
   resize();
 };
-new ResizeObserver(resize).observe(viewport);
+new ResizeObserver(() => {
+  if (viewport.offsetWidth === lastViewportWidth) return;
+  resize();
+}).observe(viewport);
 
 window.renderDiagram = async (source, dark, request) => {
   const current = ++generation;

@@ -144,6 +144,122 @@ final class MermaidTests: XCTestCase {
         for web in webs { XCTAssertLessThanOrEqual(web.frame.width, 760) }
     }
 
+    func testScrollWheelForwardsVerticalWhenUnoverflowedAndKeepsHorizontalAndZoomed() async throws {
+        let filler = (1...30).map { "Paragraph \($0) of document content." }.joined(separator: "\n\n")
+        let source = "# Diagrams\n\n\(filler)\n\n```mermaid\nflowchart LR\nA[Start] --> B[End]\n```\n\n\(filler)"
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 500),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: MarkdownDocumentChrome(title: "Diagrams", source: source,
+                                                                  commentsEnabled: false))
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        try await wait { self.descendants(host).compactMap { $0 as? MermaidScrollForwardingWebView }.count == 1 }
+        let web = try XCTUnwrap(descendants(host).compactMap { $0 as? MermaidScrollForwardingWebView }.first)
+        try await wait {
+            let count = try await web.evaluateJavaScript("document.querySelectorAll('#diagram svg').length") as? Int
+            return count == 1
+        }
+        XCTAssertFalse(web.allowsVerticalScroll)
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+
+        // Vertical scroll over an unoverflowed diagram forwards to the enclosing document scroll view.
+        let beforeY = scroll.contentView.bounds.origin.y
+        web.scrollWheel(with: try makeScrollEvent(deltaY: -120, deltaX: 0))
+        try await Task.sleep(for: .milliseconds(100))
+        let afterVerticalY = scroll.contentView.bounds.origin.y
+        XCTAssertNotEqual(afterVerticalY, beforeY, "Vertical scroll over diagram should scroll the enclosing document")
+
+        // Horizontal-dominant scroll stays inside the web view and does not scroll the document.
+        web.scrollWheel(with: try makeScrollEvent(deltaY: -2, deltaX: -120))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, afterVerticalY, accuracy: 0.5)
+
+        // When zoomed past the 600px viewport cap, vertical overflow keeps vertical scroll inside the web view.
+        _ = try await web.evaluateJavaScript("window.zoomDiagram(12)")
+        try await wait { web.allowsVerticalScroll }
+        let beforeZoomedY = scroll.contentView.bounds.origin.y
+        web.scrollWheel(with: try makeScrollEvent(deltaY: -120, deltaX: 0))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, beforeZoomedY, accuracy: 0.5)
+    }
+
+    func testReloadsAfterWebContentTerminationAndFailedLoad() async throws {
+        let renderer = MermaidRenderer()
+        let web = renderer.makeWebView()
+        web.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "diagram") }
+        let flow = "flowchart LR\nApp[Boss app] --> Engine[Engine]"
+        renderer.render(source: flow, dark: false)
+        try await wait { renderer.ready || renderer.error != nil }
+        XCTAssertNil(renderer.error)
+        XCTAssertTrue(renderer.ready)
+
+        renderer.webViewWebContentProcessDidTerminate(web)
+        XCTAssertFalse(renderer.ready)
+        XCTAssertNotNil(renderer.error)
+
+        renderer.render(source: flow, dark: true)
+        try await wait { renderer.ready || renderer.error != nil }
+        XCTAssertNil(renderer.error)
+        XCTAssertTrue(renderer.ready)
+
+        renderer.webView(web, didFail: nil, withError: NSError(domain: "MermaidTests", code: 2))
+        XCTAssertFalse(renderer.ready)
+        XCTAssertNotNil(renderer.error)
+
+        renderer.render(source: flow, dark: false)
+        try await wait { renderer.ready || renderer.error != nil }
+        XCTAssertNil(renderer.error)
+        XCTAssertTrue(renderer.ready)
+    }
+
+    func testMissingPageURLFailsImmediatelyWithoutTimeout() {
+        let renderer = MermaidRenderer(pageURLProvider: { nil })
+        let web = renderer.makeWebView()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "diagram") }
+        renderer.render(source: "flowchart LR\nA --> B", dark: false)
+        XCTAssertFalse(renderer.ready)
+        XCTAssertEqual(renderer.error, "The bundled diagram renderer is unavailable.")
+    }
+
+    func testResizeUsesOffsetWidthAndIgnoresSameWidthCallbacks() async throws {
+        let renderer = MermaidRenderer()
+        let web = renderer.makeWebView()
+        web.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "diagram") }
+        renderer.render(source: Self.designFlow, dark: false)
+        try await wait { renderer.ready || renderer.error != nil }
+        XCTAssertNil(renderer.error)
+
+        let rawInitialWidth = try await web.evaluateJavaScript("document.querySelector('svg').getBoundingClientRect().width") as? Double
+        let initialWidth = try XCTUnwrap(rawInitialWidth)
+        // Changing height alone keeps offsetWidth unchanged and should not alter SVG width.
+        web.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
+        try await Task.sleep(for: .milliseconds(100))
+        let rawSameWidth = try await web.evaluateJavaScript("document.querySelector('svg').getBoundingClientRect().width") as? Double
+        let sameWidthAfterHeightChange = try XCTUnwrap(rawSameWidth)
+        XCTAssertEqual(sameWidthAfterHeightChange, initialWidth, accuracy: 0.5)
+
+        // Changing width updates the SVG width via offsetWidth.
+        web.frame = NSRect(x: 0, y: 0, width: 320, height: 300)
+        try await wait {
+            let width = try await web.evaluateJavaScript(
+                "document.querySelector('svg').getBoundingClientRect().width"
+            ) as? Double
+            return (width ?? .infinity) < initialWidth - 10
+        }
+        let rawNarrowedWidth = try await web.evaluateJavaScript("document.querySelector('svg').getBoundingClientRect().width") as? Double
+        let narrowedWidth = try XCTUnwrap(rawNarrowedWidth)
+        XCTAssertLessThanOrEqual(narrowedWidth, 320 - 16 + 1)
+    }
+
+    private func makeScrollEvent(deltaY: Int32, deltaX: Int32) throws -> NSEvent {
+        let cgEvent = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                            wheel1: deltaY, wheel2: deltaX, wheel3: 0))
+        return try XCTUnwrap(NSEvent(cgEvent: cgEvent))
+    }
+
     private func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
     }
