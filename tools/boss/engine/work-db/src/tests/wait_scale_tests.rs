@@ -922,7 +922,8 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     // steps (re-measured after execution rows also load `completion_source`
     // alongside the dispatch wait, launch and progression columns the CLI now
     // renders; each pending task's runtime reads its executions through that
-    // wider column list).
+    // wider column list). Heads now come from the existing task row read,
+    // without a dedicated `tasks.pr_head_sha` lookup.
     // Both measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
     const BASELINE_BOARD_STEPS: usize = 5_941_308;
