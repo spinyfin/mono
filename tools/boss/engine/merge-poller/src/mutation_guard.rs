@@ -1,15 +1,20 @@
 //! Guard against hammering GitHub's merge mutations while they are refused.
 //!
 //! Mirrors the engine's `merge_mutation_rate_limit_guard` feature flag. When
-//! on, a failed merge withdrawal starts a per-PR exponential backoff during
-//! which that pending disarm stands down (the obligation stays recorded and
-//! is retried once the delay ends), a withdrawal skips dequeue and
-//! disable-auto-merge when nothing is queued or armed, and the merge command
-//! does not fall through to another mechanism after GitHub failed to answer.
+//! on:
+//! - a rate-limited or unanswered merge withdrawal starts an engine-wide
+//!   cooldown (`MERGE_DISARM_COOLDOWN`) during which all pending disarms stand
+//!   down before probing or mutating (GitHub rate limits are account-wide),
+//! - any failed merge withdrawal also records a per-PR exponential backoff
+//!   (`DisarmBackoff`) so a single PR's repeated non-rate-limit failure backs
+//!   off without delaying withdrawals on other PRs,
+//! - a withdrawal skips dequeue and disable-auto-merge when nothing is queued
+//!   or armed, and
+//! - the merge command does not fall through to another mechanism after GitHub
+//!   failed to answer.
 //!
-//! Backoff is keyed by work item so a refusal on one PR does not delay a
-//! withdrawal that would have succeeded on another. The first attempt is
-//! never delayed.
+//! The first attempt on a PR is never delayed unless the engine-wide
+//! rate-limit cooldown is active.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,13 +23,26 @@ use std::time::{Duration, Instant};
 
 use boss_backoff::exponential_delay;
 
-/// Full sweep is 60s; hot adaptive polling is 40s (`PollTier::Hot`). A
-/// failed withdrawal therefore retries no sooner than three hot intervals
-/// / two full sweeps, with doubling up to a quarter-hour — the same
-/// envelope the poller already uses for transient per-URL probe errors
+/// How long the pending-disarm drain stands down engine-wide after GitHub rate
+/// limits or fails to answer a merge withdrawal.
+pub const MERGE_DISARM_COOLDOWN: Duration = Duration::from_secs(12 * 60);
+
+/// Provisional per-PR disarm backoff defaults aligned with the poller's
+/// configured cadences (40s `PollTier::Hot` adaptive poll, 60s full sweep) and
+/// the existing transient per-URL probe backoff
 /// (`TRANSIENT_FAILURE_BASE_SECS` / `TRANSIENT_FAILURE_MAX_SECS`).
+///
+/// Calibration against measured live production disarm traffic and an explicit
+/// traffic margin is deferred: worker sessions cannot access production
+/// telemetry or databases.
 pub const DISARM_BACKOFF_INITIAL: Duration = Duration::from_secs(2 * 60);
 pub const DISARM_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// Drop per-PR backoff entries only after they have sat past their deadline
+/// for this long without another failure or `clear()`, so an item due to retry
+/// keeps its consecutive-failure count while abandoned obligations cannot leak
+/// unboundedly.
+const DISARM_BACKOFF_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 static GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -39,6 +57,44 @@ pub fn set_merge_mutation_rate_limit_guard_enabled(enabled: bool) {
 /// Whether the merge-mutation rate-limit guard is on.
 pub fn merge_mutation_rate_limit_guard_enabled() -> bool {
     GUARD_ENABLED.load(Ordering::Relaxed)
+}
+
+/// An in-memory engine-wide cooldown deadline for account-wide GitHub refusals.
+#[derive(Debug, Default)]
+pub struct Cooldown {
+    until: Mutex<Option<Instant>>,
+}
+
+impl Cooldown {
+    pub const fn new() -> Self {
+        Self {
+            until: Mutex::new(None),
+        }
+    }
+
+    /// Start (or extend) the cooldown so it lasts `duration` from `now`.
+    pub fn start(&self, now: Instant, duration: Duration) {
+        let until = now + duration;
+        let mut guard = self.until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none_or(|current| current < until) {
+            *guard = Some(until);
+        }
+    }
+
+    /// Whether `now` is still before the cooldown deadline.
+    pub fn active(&self, now: Instant) -> bool {
+        let guard = self.until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.is_some_and(|until| now < until)
+    }
+
+    /// Pretend the cooldown has elapsed so a later attempt can run in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expire(&self, now: Instant) {
+        let mut guard = self.until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_some() {
+            *guard = Some(now);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,7 +130,9 @@ impl DisarmBackoff {
     /// the next attempt.
     pub fn note_failure(&self, work_item_id: &str, now: Instant) -> Duration {
         let mut map = self.lock();
-        map.retain(|id, entry| id == work_item_id || now < entry.until);
+        map.retain(|id, entry| {
+            id == work_item_id || now.saturating_duration_since(entry.until) < DISARM_BACKOFF_STALE_AFTER
+        });
         let failures = map.get(work_item_id).map(|entry| entry.failures).unwrap_or(0) + 1;
         let delay = Self::delay_after(failures);
         map.insert(
@@ -99,6 +157,7 @@ impl DisarmBackoff {
     }
 
     /// Pretend the delay has elapsed so a later attempt can run in tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn expire(&self, work_item_id: &str, now: Instant) {
         let mut map = self.lock();
         if let Some(entry) = map.get_mut(work_item_id) {
@@ -107,10 +166,33 @@ impl DisarmBackoff {
     }
 }
 
+static DISARM_COOLDOWN: Cooldown = Cooldown::new();
 static DISARM_BACKOFF: OnceLock<DisarmBackoff> = OnceLock::new();
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    static TASK_DISARM_COOLDOWN: std::sync::Arc<Cooldown>;
+}
+
+fn with_disarm_cooldown<R>(f: impl FnOnce(&Cooldown) -> R) -> R {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok(cooldown) = TASK_DISARM_COOLDOWN.try_with(std::sync::Arc::clone) {
+        return f(&cooldown);
+    }
+    f(&DISARM_COOLDOWN)
+}
 
 fn disarm_backoff() -> &'static DisarmBackoff {
     DISARM_BACKOFF.get_or_init(DisarmBackoff::new)
+}
+
+/// Scope an isolated engine-wide disarm cooldown around a test future so
+/// parallel tests that trigger rate-limit stand-down do not interfere.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn with_isolated_merge_disarm_cooldown<F: std::future::Future>(fut: F) -> F::Output {
+    TASK_DISARM_COOLDOWN
+        .scope(std::sync::Arc::new(Cooldown::new()), fut)
+        .await
 }
 
 /// Record that a merge withdrawal failed: that work item stands down for
@@ -127,14 +209,38 @@ pub fn note_merge_disarm_failure(work_item_id: &str) {
     );
 }
 
-/// Record that GitHub rate limited or did not answer a merge withdrawal.
+/// Record that GitHub rate limited or did not answer a merge withdrawal:
+/// pauses pending disarms engine-wide for [`MERGE_DISARM_COOLDOWN`] and also
+/// records the failure against `work_item_id`'s per-PR backoff.
 pub fn note_merge_disarm_unanswered(work_item_id: &str) {
-    note_merge_disarm_failure(work_item_id);
+    if !merge_mutation_rate_limit_guard_enabled() {
+        return;
+    }
+    let now = Instant::now();
+    with_disarm_cooldown(|cooldown| cooldown.start(now, MERGE_DISARM_COOLDOWN));
+    let delay = disarm_backoff().note_failure(work_item_id, now);
+    tracing::warn!(
+        work_item_id,
+        cooldown_secs = MERGE_DISARM_COOLDOWN.as_secs(),
+        backoff_secs = delay.as_secs(),
+        "merge withdrawal was rate limited or unanswered; pausing pending merge disarms"
+    );
 }
 
-/// Whether this work item's pending merge disarm should wait.
+/// Whether the engine-wide merge-disarm cooldown is active.
+pub fn merge_disarm_global_cooling_down() -> bool {
+    merge_mutation_rate_limit_guard_enabled() && with_disarm_cooldown(|cooldown| cooldown.active(Instant::now()))
+}
+
+/// Whether this work item's pending merge disarm should wait (either because
+/// the engine-wide rate-limit cooldown is active or this work item is in
+/// per-PR backoff).
 pub fn merge_disarm_cooling_down(work_item_id: &str) -> bool {
-    merge_mutation_rate_limit_guard_enabled() && disarm_backoff().cooling_down(work_item_id, Instant::now())
+    if !merge_mutation_rate_limit_guard_enabled() {
+        return false;
+    }
+    let now = Instant::now();
+    with_disarm_cooldown(|cooldown| cooldown.active(now)) || disarm_backoff().cooling_down(work_item_id, now)
 }
 
 /// Drop backoff after the obligation is finished or a later attempt should
@@ -143,14 +249,44 @@ pub fn clear_merge_disarm_backoff(work_item_id: &str) {
     disarm_backoff().clear(work_item_id);
 }
 
-/// Treat this work item's backoff as elapsed without waiting.
+/// Treat this work item's per-PR backoff as elapsed without waiting.
+#[cfg(any(test, feature = "test-support"))]
 pub fn expire_merge_disarm_backoff(work_item_id: &str) {
     disarm_backoff().expire(work_item_id, Instant::now());
+}
+
+/// Treat the engine-wide disarm cooldown as elapsed without waiting.
+#[cfg(any(test, feature = "test-support"))]
+pub fn expire_merge_disarm_cooldown() {
+    with_disarm_cooldown(|cooldown| cooldown.expire(Instant::now()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooldown_is_inactive_until_started_and_expires() {
+        let cooldown = Cooldown::new();
+        let now = Instant::now();
+        assert!(!cooldown.active(now));
+        cooldown.start(now, MERGE_DISARM_COOLDOWN);
+        assert!(cooldown.active(now));
+        assert!(cooldown.active(now + MERGE_DISARM_COOLDOWN - Duration::from_secs(1)));
+        assert!(!cooldown.active(now + MERGE_DISARM_COOLDOWN));
+    }
+
+    #[test]
+    fn a_later_failure_extends_but_never_shortens_the_cooldown() {
+        let cooldown = Cooldown::new();
+        let now = Instant::now();
+        cooldown.start(now, Duration::from_secs(600));
+        cooldown.start(now, Duration::from_secs(60));
+        assert!(cooldown.active(now + Duration::from_secs(300)));
+        cooldown.start(now + Duration::from_secs(300), Duration::from_secs(600));
+        assert!(cooldown.active(now + Duration::from_secs(700)));
+        assert!(!cooldown.active(now + Duration::from_secs(900)));
+    }
 
     #[test]
     fn delay_doubles_from_two_minutes_and_caps_at_fifteen() {
@@ -184,6 +320,31 @@ mod tests {
         assert_eq!(delay, Duration::from_secs(4 * 60));
         assert!(backoff.cooling_down("a", after_first + Duration::from_secs(2 * 60)));
         assert!(!backoff.cooling_down("a", after_first + delay));
+    }
+
+    #[test]
+    fn recording_one_failure_preserves_other_due_items_backoff_history() {
+        let backoff = DisarmBackoff::new();
+        let t0 = Instant::now();
+        assert_eq!(backoff.note_failure("a", t0), Duration::from_secs(2 * 60));
+        assert_eq!(backoff.note_failure("b", t0), Duration::from_secs(2 * 60));
+
+        // Both items are due at t1; failing "a" first must not wipe "b"'s failure count.
+        let t1 = t0 + Duration::from_secs(2 * 60);
+        assert!(!backoff.cooling_down("a", t1));
+        assert!(!backoff.cooling_down("b", t1));
+        assert_eq!(backoff.note_failure("a", t1), Duration::from_secs(4 * 60));
+        assert_eq!(backoff.note_failure("b", t1), Duration::from_secs(4 * 60));
+
+        // Both continue escalating through 8m and 15m.
+        let t2 = t1 + Duration::from_secs(4 * 60);
+        assert_eq!(backoff.note_failure("a", t2), Duration::from_secs(8 * 60));
+        assert_eq!(backoff.note_failure("b", t2), Duration::from_secs(8 * 60));
+
+        // An abandoned entry well past the staleness TTL is eventually pruned.
+        let t_stale = t2 + Duration::from_secs(8 * 60) + DISARM_BACKOFF_STALE_AFTER;
+        assert_eq!(backoff.note_failure("a", t_stale), Duration::from_secs(15 * 60));
+        assert_eq!(backoff.note_failure("b", t_stale), DISARM_BACKOFF_INITIAL);
     }
 
     #[test]

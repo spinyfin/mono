@@ -323,19 +323,20 @@ pub async fn disarm_stopped_merge(
                         .then_some("merge_disarm_completed"))
                 }
             }
-            // GitHub rate limited or did not answer: back off this PR
-            // instead of retrying on every pass. The obligation stays
-            // pending and is retried after the delay.
+            // GitHub rate limited or did not answer: pause pending disarms
+            // engine-wide and back off this PR instead of retrying on every
+            // pass. The obligation stays pending and is retried after the
+            // cooldown.
             Err(err)
                 if boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled()
                     && is_transient_gh_failure(&format!("{err:#}")) =>
             {
-                boss_engine_merge_poller::note_merge_disarm_failure(&candidate.work_item_id);
+                boss_engine_merge_poller::note_merge_disarm_unanswered(&candidate.work_item_id);
                 tracing::warn!(
                     work_item_id = %candidate.work_item_id,
                     pr_url = %candidate.pr_url,
                     ?err,
-                    "merge withdrawal was rate limited or unanswered; retrying after backoff"
+                    "merge withdrawal was rate limited or unanswered; retrying after the cooldown"
                 );
                 Ok(db
                     .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?

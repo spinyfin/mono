@@ -34,6 +34,27 @@ pub(crate) async fn drain_pending_merge_disarms(
     if pending.is_empty() {
         return;
     }
+    // GitHub rate limited or did not answer a recent withdrawal: stand down
+    // engine-wide until the cooldown ends. Pending disarms stay recorded and
+    // are retried on the first pass after it.
+    if crate::mutation_guard::merge_disarm_global_cooling_down() {
+        tracing::debug!(
+            pending = pending.len(),
+            "merge poller: pending merge disarms deferred while GitHub merge mutations cool down"
+        );
+        return;
+    }
+    // Skip probing when every pending disarm is still in per-PR backoff.
+    if pending
+        .iter()
+        .all(|candidate| crate::mutation_guard::merge_disarm_cooling_down(&candidate.work_item_id))
+    {
+        tracing::debug!(
+            pending = pending.len(),
+            "merge poller: skipping probe while every pending merge disarm is cooling down"
+        );
+        return;
+    }
     let mut urls: Vec<String> = pending.iter().map(|candidate| candidate.pr_url.clone()).collect();
     urls.sort();
     urls.dedup();
