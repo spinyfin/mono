@@ -69,6 +69,8 @@ pub struct JobEvidence {
 pub enum TransientSignal {
     /// The Buildkite agent stopped, refused, expired, disconnected, or could not start the job.
     AgentLost,
+    /// A Bazel action was killed by SIGKILL (raw signal 9 or shell status 137).
+    ResourceKill,
     /// The check tool reported it could not gather its inputs (checkleft
     /// exit 3 with its PR-description-unavailable status line).
     CheckInputUnavailable,
@@ -94,6 +96,7 @@ impl TransientSignal {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AgentLost => "agent_lost",
+            Self::ResourceKill => "resource_kill",
             Self::CheckInputUnavailable => "check_input_unavailable",
             Self::UpstreamUnavailable => "upstream_unavailable",
             Self::DiskFull => "disk_full",
@@ -108,6 +111,7 @@ impl TransientSignal {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "agent_lost" => Some(Self::AgentLost),
+            "resource_kill" => Some(Self::ResourceKill),
             "check_input_unavailable" => Some(Self::CheckInputUnavailable),
             "upstream_unavailable" => Some(Self::UpstreamUnavailable),
             "disk_full" => Some(Self::DiskFull),
@@ -356,7 +360,9 @@ pub(crate) fn ends_bazel_action_output(trimmed: &str) -> bool {
 /// budget is spent, so a later compile error cannot be crowded out by
 /// earlier `(Exit 34)` blocks (and the converse).
 pub(crate) fn is_verdict_decisive_line(trimmed: &str) -> bool {
-    first_concrete_change_defect(trimmed).is_some() || first_host_infra_signature(trimmed).is_some()
+    trimmed.starts_with("error:")
+        || first_concrete_change_defect(trimmed).is_some()
+        || first_host_infra_signature(trimmed).is_some()
 }
 
 /// Whether the output belonging to the action started at `header_idx` contains
@@ -446,6 +452,37 @@ const RETRYABLE_DOWNLOAD_CAUSES: &[(&str, &str)] = &[
     ("Service Unavailable", "dependency download HTTP 503"),
     ("Bad Gateway", "dependency download HTTP 502"),
 ];
+
+/// Disable resource-kill retries without changing other infrastructure classes.
+pub fn classify_job_with_resource_kills(evidence: &JobEvidence, enabled: bool) -> Verdict {
+    let verdict = classify_job(evidence);
+    if !enabled
+        && matches!(
+            verdict,
+            Verdict::Transient {
+                signal: TransientSignal::ResourceKill,
+                ..
+            }
+        )
+    {
+        return Verdict::Indeterminate {
+            reason: "Bazel action killed; resource-kill retries disabled".into(),
+        };
+    }
+    verdict
+}
+
+/// Match the action failure itself, never an exit number in arbitrary output.
+fn is_resource_kill(line: &str) -> bool {
+    line.starts_with("ERROR: ")
+        && line.contains(" failed: ")
+        && [
+            "(Exit 9): process_wrapper failed:",
+            "(Exit 137): process_wrapper failed:",
+        ]
+        .iter()
+        .any(|needle| line.contains(needle))
+}
 
 /// Classify one failed job from its structured record and cleaned log tail.
 pub fn classify_job(evidence: &JobEvidence) -> Verdict {
@@ -631,6 +668,7 @@ fn first_line_containing(log: &str, needles: &[&str]) -> Option<String> {
 /// those also follow host-infrastructure failures (disk full, exit 34, cache
 /// I/O errors, bzlmod external repo corruption, remote execution unavailable).
 fn first_concrete_change_defect(log: &str) -> Option<(String, &'static str)> {
+    let resource_kill = log.lines().any(|line| is_resource_kill(line.trim()));
     let lines: Vec<&str> = log.lines().collect();
     for (idx, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.trim();
@@ -638,13 +676,23 @@ fn first_concrete_change_defect(log: &str) -> Option<(String, &'static str)> {
             if is_in_repo_build_action_header(trimmed) && action_output_has_non_warning_host_infra(&lines, idx) {
                 continue;
             }
-            return Some((truncate(trimmed, 300), "build loading failed"));
+            return Some((
+                truncate(trimmed, 300),
+                if is_in_repo_build_action_header(trimmed) {
+                    "build action failed"
+                } else {
+                    "build loading failed"
+                },
+            ));
         }
         if let Some((_, summary)) = CONCRETE_CHANGE_DETERMINISTIC_MARKERS
             .iter()
             .find(|(m, _)| trimmed.contains(m))
         {
             return Some((truncate(trimmed, 300), summary));
+        }
+        if resource_kill && trimmed.starts_with("error:") {
+            return Some((truncate(trimmed, 300), "compiler error"));
         }
         if is_check_finding_line(trimmed) {
             return Some((truncate(trimmed, 300), "check finding"));
@@ -738,6 +786,15 @@ fn first_host_infra_signature(log: &str) -> Option<(TransientSignal, &'static st
                 TransientSignal::RemoteExecutionUnavailable,
                 summary,
                 truncate(trimmed, 300),
+            ));
+        }
+    }
+    for line in log.lines() {
+        if is_resource_kill(line.trim()) {
+            return Some((
+                TransientSignal::ResourceKill,
+                "Bazel action killed (SIGKILL)",
+                truncate(line.trim(), 300),
             ));
         }
     }
@@ -1285,6 +1342,7 @@ ERROR: Build did NOT complete successfully\n";
     fn signal_round_trips_through_its_string_form() {
         for signal in [
             TransientSignal::AgentLost,
+            TransientSignal::ResourceKill,
             TransientSignal::CheckInputUnavailable,
             TransientSignal::UpstreamUnavailable,
             TransientSignal::DiskFull,
@@ -1607,3 +1665,7 @@ FAILED: Build did NOT complete successfully
         assert!(!is_ambiguous_for_coordinator(&infra_ev, &infra_v));
     }
 }
+
+#[cfg(test)]
+#[path = "resource_kill_tests.rs"]
+mod resource_kill_tests;
