@@ -1372,27 +1372,19 @@ impl WorkDb {
         };
         let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(&proposal.payload_json)?;
         let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
-        let (phase, explicit) = batch_id
+        let phase = batch_id
             .as_deref()
             .and_then(|id| {
                 ctx.tx
-                    .query_row(
-                        "SELECT phase, explicit FROM pr_review_batches WHERE id = ?1",
-                        [id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-                    )
+                    .query_row("SELECT phase FROM pr_review_batches WHERE id = ?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })
                     .optional()
                     .ok()
                     .flatten()
             })
-            .map_or((verdict.phase, false), |(raw_phase, explicit)| {
-                (
-                    raw_phase
-                        .parse::<boss_protocol::ReviewBatchPhase>()
-                        .unwrap_or(verdict.phase),
-                    explicit,
-                )
-            });
+            .and_then(|raw_phase| raw_phase.parse::<boss_protocol::ReviewBatchPhase>().ok())
+            .unwrap_or(verdict.phase);
         let created_via = if phase == boss_protocol::ReviewBatchPhase::PostMerge {
             format!("{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX}{proposal_id}")
         } else {
@@ -1438,18 +1430,13 @@ impl WorkDb {
             return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);
         }
         let held_back_ids: Vec<String> = serde_json::from_str(&held_back_json).unwrap_or_default();
-        let bar = if explicit {
-            boss_pr_review::AlwaysOnCategoryBar::Any
-        } else {
-            boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
-        };
         let remaining = remaining_in_scope_findings_for_proposal(
             ctx.tx,
             cycle_root_id,
             proposal_id,
             &verdict,
             &held_back_ids,
-            bar,
+            boss_pr_review::AlwaysOnCategoryBar::Any,
         )?;
         if remaining.findings.is_empty() {
             return Ok(OrdinaryFindingsMaterialization::NoRemainingFindings);

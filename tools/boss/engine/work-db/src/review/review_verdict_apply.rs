@@ -39,6 +39,26 @@ pub struct ReviewVerdictComparisonInputs {
     pub comparison: Option<MergeParentComparison>,
 }
 
+/// Live kill-switch options passed from the service layer into verdict application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewVerdictApplyOptions {
+    /// Whether `merge_intent_keep_minor_review_fix` is enabled.
+    pub hold_merge_intent_for_review_fix: bool,
+    /// Whether `review_verdict_findings_recovery` is enabled: when true, any remaining
+    /// in-scope finding on a warranted verdict mints the automatic revision immediately;
+    /// when false, only ordinary findings that pass the severity bar on their own do.
+    pub mint_remaining_findings_on_warranted_verdict: bool,
+}
+
+impl Default for ReviewVerdictApplyOptions {
+    fn default() -> Self {
+        Self {
+            hold_merge_intent_for_review_fix: false,
+            mint_remaining_findings_on_warranted_verdict: true,
+        }
+    }
+}
+
 /// The observation is fenced against the proposal, reviewed head and comparison inputs on apply.
 pub struct ReviewVerdictObservation {
     pub inputs: ReviewVerdictComparisonInputs,
@@ -181,26 +201,25 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, || {})
+        self.apply_observed_review_verdict_proposal_inner(
+            proposal_id,
+            pr_checker,
+            observation,
+            ReviewVerdictApplyOptions::default(),
+            || {},
+        )
     }
 
     /// Like [`Self::apply_observed_review_verdict_proposal_reporting`], with
-    /// the live kill-switch value for holding a human merge request across
-    /// automatic pre-merge review-finding revisions.
+    /// live kill-switch options from the service layer.
     pub fn apply_observed_review_verdict_proposal_reporting_with_options(
         &self,
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
-        hold_merge_intent_for_review_fix: bool,
+        options: ReviewVerdictApplyOptions,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_inner(
-            proposal_id,
-            pr_checker,
-            observation,
-            hold_merge_intent_for_review_fix,
-            || {},
-        )
+        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, options, || {})
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -212,7 +231,13 @@ impl WorkDb {
         before_commit: impl FnOnce(),
     ) -> Result<Option<String>> {
         Ok(self
-            .apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, before_commit)?
+            .apply_observed_review_verdict_proposal_inner(
+                proposal_id,
+                pr_checker,
+                observation,
+                ReviewVerdictApplyOptions::default(),
+                before_commit,
+            )?
             .remediation_id)
     }
 
@@ -221,7 +246,7 @@ impl WorkDb {
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
-        hold_merge_intent_for_review_fix: bool,
+        options: ReviewVerdictApplyOptions,
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
         let nothing = ReviewVerdictApplication {
@@ -384,10 +409,17 @@ impl WorkDb {
         {
             duplicate_head = prior_sha.as_deref() == Some(verdict.target_sha.as_str());
         }
-        // Any remaining in-scope finding on a warranted verdict mints the
-        // automatic revision immediately, even when the finding that crossed
-        // the severity gate was partitioned out to a scope decision.
-        let revision_warranted = original_revision_warranted && !review_result.findings.is_empty() && !duplicate_head;
+        // When `review_verdict_findings_recovery` is enabled, any remaining
+        // in-scope finding on a warranted verdict mints the automatic revision
+        // immediately, even when the finding that crossed the severity gate was
+        // partitioned out to a scope decision. When turned off, fall back to
+        // requiring the remaining ordinary findings to cross the severity bar
+        // on their own.
+        let revision_warranted = if options.mint_remaining_findings_on_warranted_verdict {
+            original_revision_warranted && !review_result.findings.is_empty() && !duplicate_head
+        } else {
+            ordinary_revision_warranted && !duplicate_head
+        };
         let raise_scope_decision = !scoped_findings.is_empty() && !duplicate_head;
 
         let origin_task = {
@@ -517,7 +549,7 @@ impl WorkDb {
                     created_via: &created_via,
                     title: &title,
                     instructions: &instructions,
-                    hold_merge_intent_for_review_fix: hold_merge_intent_for_review_fix
+                    hold_merge_intent_for_review_fix: options.hold_merge_intent_for_review_fix
                         && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge,
                 },
                 pr_checker,
@@ -1155,7 +1187,7 @@ impl WorkDb {
             )?;
             return Ok(nothing);
         }
-        if self.is_parked_for_recovery(&origin_task.id)? {
+        if self.is_parked(&origin_task.id)? {
             self.record_verdict_recovery_deferral(
                 &candidate.verdict_id,
                 &origin_task.id,
@@ -1382,18 +1414,6 @@ impl WorkDb {
             remediation_id: Some(remediating_task.id),
             below_bar_comment: None,
         })
-    }
-
-    fn is_parked_for_recovery(&self, task_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let sql = format!(
-            "SELECT {} FROM tasks t WHERE t.id = ?1",
-            crate::parking::parked_task_sql("t")
-        );
-        Ok(conn
-            .query_row(&sql, [task_id], |row| row.get::<_, bool>(0))
-            .optional()?
-            .unwrap_or(false))
     }
 
     pub fn record_verdict_recovery_deferral(

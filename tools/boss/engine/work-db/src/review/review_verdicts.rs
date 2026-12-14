@@ -99,7 +99,7 @@ pub const REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD: &str = "dropped_duplicate_
 /// but `create_revision` failed (parent no longer revisable — PR merged or
 /// closed between review and now) — the findings were computed and then
 /// discarded. Amended onto the row after the initial `completed_with_findings`
-/// write via [`WorkDb::mark_review_verdict_revision_creation_failed`].
+/// write via [`WorkDb::mark_review_verdict_revision_creation_failed_with_reason`].
 pub const REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED: &str = "revision_creation_failed";
 /// A pre-merge supervisor produced a verdict for a `target_sha` that was no
 /// longer the PR head by the time the verdict applied (a later push landed
@@ -322,7 +322,7 @@ pub(crate) fn dead_review_recovery_eligible_sql(task: &str) -> String {
 /// have transitioned to `in_review`, which this same completion write is
 /// what performs). Recorded afterward via
 /// [`WorkDb::set_review_verdict_revision_task_id`] on success, or
-/// [`WorkDb::mark_review_verdict_revision_creation_failed`] on failure — see
+/// [`WorkDb::mark_review_verdict_revision_creation_failed_with_reason`] on failure — see
 /// those methods' docs for why an amend-after-the-fact still satisfies "a
 /// verdict cannot exist without its pass": the row itself is born in the
 /// same transaction as the pass; only its `revision_task_id` /
@@ -628,21 +628,13 @@ impl WorkDb {
     }
 
     /// Amend a verdict from `completed_with_findings` to
-    /// `revision_creation_failed` when `create_revision` fails after the
-    /// verdict was written — the destroy path this whole mechanism exists to
-    /// catch (findings computed, then silently discarded because the parent
-    /// was no longer revisable). Without this the row would keep claiming
-    /// `completed_with_findings` with no revision to show for it, which reads
-    /// identically to a revision that simply hasn't dispatched yet.
-    pub fn mark_review_verdict_revision_creation_failed(&self, execution_id: &str) -> Result<()> {
-        self.mark_review_verdict_revision_creation_failed_with_reason(
-            execution_id,
-            "revision creation failed: parent pull request was no longer revisable",
-        )
-    }
-
-    /// Like [`Self::mark_review_verdict_revision_creation_failed`], recording
-    /// the concrete skip/failure reason on the verdict row.
+    /// `revision_creation_failed` and record the concrete skip/failure reason
+    /// when `create_revision` fails after the verdict was written — the destroy
+    /// path this whole mechanism exists to catch (findings computed, then
+    /// silently discarded because the parent was no longer revisable). Without
+    /// this the row would keep claiming `completed_with_findings` with no
+    /// revision to show for it, which reads identically to a revision that
+    /// simply hasn't dispatched yet.
     pub fn mark_review_verdict_revision_creation_failed_with_reason(
         &self,
         execution_id: &str,

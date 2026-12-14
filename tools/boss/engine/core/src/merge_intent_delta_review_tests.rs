@@ -523,7 +523,7 @@ fn apply_batch_verdict(
                 deletions: Some(vec![]),
                 severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
             },
-            false,
+            crate::work::ReviewVerdictApplyOptions::default(),
         )
         .unwrap();
     let stored_proposal = db.worker_proposal(&proposal.id).unwrap().unwrap();

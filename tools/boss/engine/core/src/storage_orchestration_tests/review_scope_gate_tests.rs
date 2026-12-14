@@ -1788,7 +1788,7 @@ fn post_merge_high_bar_scope_answer_does_not_materialize_below_bar_ordinary_find
                 deletions: Some(Vec::new()),
                 severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::HighOrAbove,
             },
-            false,
+            crate::work::ReviewVerdictApplyOptions::default(),
         )
         .unwrap();
     assert!(applied.changed_pr.is_some(), "post-merge verdict must apply");
@@ -1904,4 +1904,117 @@ fn recovery_marks_older_verdict_superseded_by_newer_informative_verdict_on_same_
         .unwrap();
     assert_eq!(older_skip.as_deref(), Some("superseded by a later review round"));
     assert!(db.list_unmaterialized_warranted_review_verdicts().unwrap().is_empty());
+}
+
+#[test]
+fn review_verdict_findings_recovery_kill_switch_disables_recovery_and_wider_minting() {
+    let (dir, db) = open_db();
+    let flags = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+        dir.path().join("feature-flags.toml"),
+    ));
+    flags.load().unwrap();
+    flags
+        .set(boss_feature_flags::REVIEW_VERDICT_FINDINGS_RECOVERY_FLAG, false)
+        .unwrap();
+    let experiments = crate::review_verdict_apply_sweep::ReviewVerdictExperiments::new(flags.clone());
+
+    // 1. With the kill switch off, a warranted verdict whose high finding is
+    // scope-expanding and whose remaining ordinary finding is low (below the
+    // pre-merge MediumOrAbove bar) does NOT mint an automatic revision,
+    // restoring the previous `ordinary_revision_warranted` condition.
+    let (cycle_root_id, proposal_id) = stage_verdict(
+        &db,
+        "head-ks",
+        |batch_id, target_sha| {
+            serde_json::json!({
+                "batch_id": batch_id,
+                "verdict": {
+                    "batch_id": batch_id,
+                    "pr_url": super::PR_URL,
+                    "target_sha": target_sha,
+                    "phase": "pre_merge",
+                    "summary": "Mixed findings",
+                    "revision_warranted": true,
+                    "findings": [
+                        {
+                            "id": "C1",
+                            "severity": "high",
+                            "category": "correctness",
+                            "file": "src/lib.rs",
+                            "title": "Out-of-scope redesign",
+                            "detail": "Redesign another subsystem",
+                            "sources": ["claude-1"],
+                            "confidence": "high",
+                            "scope_expanding": true,
+                            "scope_reason": "A"
+                        },
+                        {
+                            "id": "C2",
+                            "severity": "low",
+                            "category": "readability",
+                            "file": "src/lib.rs",
+                            "title": "Minor naming nit",
+                            "detail": "Rename local variable",
+                            "sources": ["claude-1"],
+                            "confidence": "high"
+                        }
+                    ],
+                    "contradictions": []
+                }
+            })
+            .to_string()
+        },
+        "kill-switch-minting",
+    );
+    let applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &proposal_id,
+        &open_head("head-ks"),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    assert_eq!(
+        applied.remediation_id, None,
+        "kill switch off must not mint a revision when only a below-bar ordinary finding remains"
+    );
+
+    // 2. With the kill switch off, the periodic sweep skips the recovery loop
+    // for unmaterialized warranted verdicts.
+    raw(&db)
+        .execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = NULL, revision_skip_reason = NULL WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    assert_eq!(db.list_unmaterialized_warranted_review_verdicts().unwrap().len(), 1);
+    let stats_off = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("head-ks"),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    assert_eq!(stats_off.created_work, 0);
+    assert_eq!(stats_off.applied, 0);
+    assert_eq!(
+        db.list_unmaterialized_warranted_review_verdicts().unwrap().len(),
+        1,
+        "kill switch off must leave unmaterialized verdicts untouched"
+    );
+
+    // 3. Re-enabling the kill switch allows the recovery sweep to materialize it.
+    flags
+        .set(boss_feature_flags::REVIEW_VERDICT_FINDINGS_RECOVERY_FLAG, true)
+        .unwrap();
+    let stats_on = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("head-ks"),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    assert_eq!(stats_on.created_work, 1);
+    let recovered = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert!(recovered.revision_task_id.is_some());
 }

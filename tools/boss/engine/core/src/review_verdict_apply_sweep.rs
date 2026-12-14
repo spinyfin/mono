@@ -71,6 +71,12 @@ impl ReviewVerdictExperiments {
             .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG))
     }
 
+    fn review_verdict_findings_recovery(&self) -> bool {
+        self.feature_flags
+            .as_ref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::REVIEW_VERDICT_FINDINGS_RECOVERY_FLAG))
+    }
+
     /// Best-effort: the verdict is already committed, and the comment only carries findings that
     /// were never going to block the PR.
     fn post_below_bar_comment(&self, proposal_id: &str, comment: &crate::work::ReviewVerdictBelowBarComment) {
@@ -139,7 +145,10 @@ pub fn apply_review_verdict_proposal_with(
             deletions,
             severity_gate_bar,
         },
-        experiments.keep_minor_review_fix(),
+        crate::work::ReviewVerdictApplyOptions {
+            hold_merge_intent_for_review_fix: experiments.keep_minor_review_fix(),
+            mint_remaining_findings_on_warranted_verdict: experiments.review_verdict_findings_recovery(),
+        },
     )?;
     if let Some(comment) = &applied.below_bar_comment {
         experiments.post_below_bar_comment(proposal_id, comment);
@@ -224,33 +233,39 @@ pub(crate) fn apply_pending_review_verdicts_with(
             }
         }
     }
-    for candidate in db.list_unmaterialized_warranted_review_verdicts()? {
-        let pre_merge = candidate
-            .batch_id
-            .as_deref()
-            .and_then(|id| db.review_batch(id).ok().flatten())
-            .is_none_or(|batch| batch.phase == boss_protocol::ReviewBatchPhase::PreMerge);
-        let bar = experiments.severity_gate_bar(&candidate.work_item_id, pre_merge);
-        match db.recover_unmaterialized_review_verdict(&candidate, pr_checker, bar, experiments.keep_minor_review_fix())
-        {
-            Ok(recovered) => {
-                if recovered.changed_pr.is_some() || recovered.remediation_id.is_some() {
-                    stats.applied += 1;
+    if experiments.review_verdict_findings_recovery() {
+        for candidate in db.list_unmaterialized_warranted_review_verdicts()? {
+            let pre_merge = candidate
+                .batch_id
+                .as_deref()
+                .and_then(|id| db.review_batch(id).ok().flatten())
+                .is_none_or(|batch| batch.phase == boss_protocol::ReviewBatchPhase::PreMerge);
+            let bar = experiments.severity_gate_bar(&candidate.work_item_id, pre_merge);
+            match db.recover_unmaterialized_review_verdict(
+                &candidate,
+                pr_checker,
+                bar,
+                experiments.keep_minor_review_fix(),
+            ) {
+                Ok(recovered) => {
+                    if recovered.changed_pr.is_some() || recovered.remediation_id.is_some() {
+                        stats.applied += 1;
+                    }
+                    if recovered.remediation_id.is_some() {
+                        stats.created_work += 1;
+                    }
+                    stats.attentions.extend(recovered.attentions);
+                    stats.changed_prs.extend(recovered.changed_pr);
                 }
-                if recovered.remediation_id.is_some() {
-                    stats.created_work += 1;
+                Err(error) => {
+                    stats.failed += 1;
+                    tracing::warn!(
+                        verdict_id = %candidate.verdict_id,
+                        proposal_id = %candidate.proposal_id,
+                        ?error,
+                        "review-verdict recovery failed; leaving the verdict unmaterialized for retry",
+                    );
                 }
-                stats.attentions.extend(recovered.attentions);
-                stats.changed_prs.extend(recovered.changed_pr);
-            }
-            Err(error) => {
-                stats.failed += 1;
-                tracing::warn!(
-                    verdict_id = %candidate.verdict_id,
-                    proposal_id = %candidate.proposal_id,
-                    ?error,
-                    "review-verdict recovery failed; leaving the verdict unmaterialized for retry",
-                );
             }
         }
     }
