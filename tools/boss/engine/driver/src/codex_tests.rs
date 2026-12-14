@@ -2436,6 +2436,20 @@ fn ci_watch_guard_blocks_polling_in_the_codex_wrapper() {
 }
 
 #[test]
+fn ci_watch_guard_is_omitted_in_codex_when_disabled_by_kill_switch() {
+    let tmp = TempDir::new().unwrap();
+    let (home, mut config) = full_interception(tmp.path());
+    config.disable_ci_polling_guard = true;
+    let guards = materialize_guards(&home, &config).unwrap();
+    assert!(
+        guards
+            .iter()
+            .all(|guard| !guard.command_path.to_string_lossy().contains("ci_watch_guard")),
+        "disable_ci_polling_guard must omit ci_watch_guard from Codex guards"
+    );
+}
+
+#[test]
 fn ci_watch_publication_head_survives_codex_output_envelopes() {
     let driver = CodexDriver::default();
     let input = serde_json::json!({"command": "cube pr create --branch ci-watch"});

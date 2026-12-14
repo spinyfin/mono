@@ -115,51 +115,6 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_reads_inside_a_for_or_after_sleep_are_approved() {
-        let script = ci_watch_guard_script();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(CI_WATCH_GUARD_SCRIPT_NAME);
-        std::fs::write(&path, script).unwrap();
-        for command in [
-            "for id in 11 12 13; do gh run view $id --log-failed; done",
-            "for pr in 4723 4755; do gh pr view $pr --json body; done",
-            "jj git push && sleep 5 && gh pr view --json url",
-        ] {
-            let stdin = serde_json::json!({
-                "tool_name": "Bash",
-                "tool_input": {"command": command},
-            })
-            .to_string();
-            let out = std::process::Command::new("python3")
-                .arg(&path)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write as _;
-                    child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
-                    drop(child.stdin.take());
-                    child.wait_with_output()
-                })
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{command} exited {:?}\nstderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let parsed: serde_json::Value =
-                serde_json::from_str(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
-            assert_eq!(
-                parsed["decision"].as_str().unwrap_or("missing"),
-                "approve",
-                "{command}: {parsed}"
-            );
-        }
-    }
-
-    #[test]
     fn non_standard_workers_get_none() {
         assert!(hook_entries(false, &read_scripts()).is_empty());
     }

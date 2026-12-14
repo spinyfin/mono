@@ -148,7 +148,7 @@ pub(crate) fn guard_commands_with_path_env(
             run_once: false,
         });
     }
-    if config.is_standard_worker {
+    if config.is_standard_worker && !config.disable_ci_polling_guard {
         out.push(Guard {
             command: crate::experiment_guards::ci_watch_guard_command(),
             matcher: "Bash",
@@ -157,6 +157,42 @@ pub(crate) fn guard_commands_with_path_env(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_polling_guard_is_omitted_from_shared_chain_when_disabled() {
+        let mut config = ToolUseInterceptionConfig {
+            feature_flags_path: None,
+            data_dir: None,
+            path_guard_script: None,
+            checkleft_guard_script: None,
+            git_store_guard_script: None,
+            is_revision: false,
+            is_standard_worker: true,
+            is_reviewer: false,
+            is_review_guide: false,
+            disable_ci_polling_guard: false,
+            run_id: Some("run-1".to_owned()),
+            workspace_path: None,
+        };
+        assert!(
+            guard_commands(&config)
+                .iter()
+                .any(|g| g.command.contains("polls GitHub for CI")),
+            "default Standard worker includes the CI polling guard"
+        );
+        config.disable_ci_polling_guard = true;
+        assert!(
+            !guard_commands(&config)
+                .iter()
+                .any(|g| g.command.contains("polls GitHub for CI")),
+            "disable_ci_polling_guard omits the CI polling guard from the shared chain"
+        );
+    }
 }
 
 pub(crate) fn write_executable(path: &Path, body: &str) -> anyhow::Result<()> {
