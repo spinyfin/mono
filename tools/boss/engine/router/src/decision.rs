@@ -89,11 +89,18 @@ pub struct Choice {
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pick {
-    /// Unit-interval point from a domain-separated SHA-256 hash.
-    pub point: f64,
+    /// Exact 53-bit integer from a domain-separated SHA-256 hash (`0 .. 2^53`).
+    pub point: u64,
     pub group: usize,
+}
+
+impl Pick {
+    /// Unit-interval point in `[0.0, 1.0)` derived from [`Self::point`].
+    pub fn unit_point(&self) -> f64 {
+        self.point as f64 / (1_u64 << 53) as f64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,7 +115,7 @@ pub enum RouteOutcome {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct RouteDecision {
     pub decided_at: String,

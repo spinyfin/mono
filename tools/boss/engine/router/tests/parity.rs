@@ -1,5 +1,7 @@
 use boss_engine_driver::DriverRegistry;
-use boss_engine_effort::{PoolModelTier, SpawnResolutionError, SpawnResolutionInput, resolve_spawn_config_in};
+use boss_engine_effort::{
+    EffortResolutionSource, PoolModelTier, SpawnResolutionError, SpawnResolutionInput, resolve_spawn_config_in,
+};
 use boss_engine_router::*;
 use boss_protocol::{EffortLevel, ExecutionKind, ReasoningMode, ReviewModelTier, ReviewProfile, TaskKind};
 
@@ -227,9 +229,18 @@ fn review_profiles_use_driver_menus_and_role_qualification() {
                         expected.effort_value,
                         "{role:?}/{profile:?}/{task_kind:?}/{driver}"
                     );
+                    let expected_effort_source = if expected.effort_source == EffortResolutionSource::NoEffortKnob {
+                        EffortResolutionSource::NoEffortKnob
+                    } else {
+                        match role {
+                            ReviewRole::Member | ReviewRole::Solo => EffortResolutionSource::ReviewProfile,
+                            ReviewRole::Supervisor => EffortResolutionSource::ReviewSupervisorProfile,
+                            ReviewRole::PostMerge => EffortResolutionSource::PostMergeReviewProfile,
+                        }
+                    };
                     assert_eq!(
                         actual.effort_source.as_deref(),
-                        Some(expected.effort_source.as_str()),
+                        Some(expected_effort_source.as_str()),
                         "{role:?}/{profile:?}/{task_kind:?}/{driver}"
                     );
                 }
@@ -351,7 +362,12 @@ fn fixed_roles_preserve_current_profiles() {
         let actual = candidate(&decision, driver);
         assert_eq!(actual.model.as_deref(), Some(expected.model.as_str()));
         assert_eq!(actual.effort.as_deref(), expected.effort_value);
-        assert_eq!(actual.effort_source.as_deref(), Some(expected.effort_source.as_str()));
+        let expected_effort_source = if kind == ExecutionKind::PrReviewGuide {
+            EffortResolutionSource::ReviewGuideProfile
+        } else {
+            expected.effort_source
+        };
+        assert_eq!(actual.effort_source.as_deref(), Some(expected_effort_source.as_str()));
         assert_eq!(actual.verdict, Verdict::Chosen);
     }
 }

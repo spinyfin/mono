@@ -10,10 +10,18 @@ use boss_protocol::{EffortLevel, ExecutionKind, ReasoningMode, TaskKind};
 
 use boss_engine_driver::DriverRegistry;
 
+pub mod launch_rules;
+pub use launch_rules::{
+    ReviewRoleDefaults, ReviewSpawnRole, is_ci_fix_standard_reasoning, lower_effort_floored_at_small,
+    review_role_defaults,
+};
+
 pub mod sol {
     //! Codex's automatic Sol selection: the standard model for eligible work. Explicit model and pool policies remain separate.
 
-    use boss_protocol::{EffortLevel, ExecutionKind, ReasoningMode, TaskKind};
+    use boss_protocol::{
+        DRIVER_SLUG_CODEX, EffortLevel, ExecutionKind, ReasoningMode, ReviewBatchPhase, ReviewProfile, TaskKind,
+    };
 
     pub use boss_engine_driver::codex::{ASTRA_MODEL, SOL_MODEL};
     pub const DEFAULT_SOL_PERCENTAGE: u8 = 100;
@@ -56,6 +64,15 @@ pub mod sol {
 
     pub fn use_sol(eligible: bool, prior_sol_failure: bool, bucket: u8, percentage: u8) -> bool {
         eligible && !prior_sol_failure && bucket < percentage
+    }
+
+    /// Codex Light/Standard pre-merge review members route to Sol; post-merge
+    /// and Deep reviews, and non-Codex drivers, keep their tier model.
+    pub fn review_member_model(driver: &str, phase: ReviewBatchPhase, profile: ReviewProfile) -> Option<&'static str> {
+        (driver == DRIVER_SLUG_CODEX
+            && phase == ReviewBatchPhase::PreMerge
+            && matches!(profile, ReviewProfile::Light | ReviewProfile::Standard))
+        .then_some(SOL_MODEL)
     }
 
     #[cfg(test)]
@@ -142,6 +159,30 @@ pub mod sol {
                 assert_eq!(use_sol(true, false, bucket, 50), bucket < 50);
                 assert!(use_sol(true, false, bucket, DEFAULT_SOL_PERCENTAGE));
             }
+        }
+
+        #[test]
+        fn review_member_sol_applies_only_to_codex_pre_merge_light_and_standard() {
+            assert_eq!(
+                review_member_model("codex", ReviewBatchPhase::PreMerge, ReviewProfile::Light),
+                Some(SOL_MODEL)
+            );
+            assert_eq!(
+                review_member_model("codex", ReviewBatchPhase::PreMerge, ReviewProfile::Standard),
+                Some(SOL_MODEL)
+            );
+            assert_eq!(
+                review_member_model("codex", ReviewBatchPhase::PreMerge, ReviewProfile::Deep),
+                None
+            );
+            assert_eq!(
+                review_member_model("codex", ReviewBatchPhase::PostMerge, ReviewProfile::Light),
+                None
+            );
+            assert_eq!(
+                review_member_model("claude", ReviewBatchPhase::PreMerge, ReviewProfile::Light),
+                None
+            );
         }
     }
 }

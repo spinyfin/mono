@@ -23,8 +23,11 @@ use anyhow::Context as _;
 use boss_engine_gh_invocation::gh_output;
 use boss_gh_telemetry::{callers, scope as gh_scope};
 
+#[cfg(test)]
+use crate::effort::EffortResolutionSource;
 use crate::effort::{
-    EffortResolutionSource, PoolModelTier, SpawnConfig, SpawnResolutionInput, resolve_spawn_config_in,
+    PoolModelTier, ReviewSpawnRole, SpawnConfig, SpawnResolutionInput, is_ci_fix_standard_reasoning,
+    lower_effort_floored_at_small, resolve_spawn_config_in, review_role_defaults,
 };
 use crate::structured_output::StructuredOutputKind;
 use crate::work::{
@@ -698,8 +701,9 @@ fn resolve_batch_reviewer_spawn_with_evidence(
             member.provider_effort
         )
     })?;
+    let role_defaults = review_role_defaults(member.role.into());
+    let effort = role_defaults.fixed_effort.unwrap_or(effort);
     let is_post_merge = member.role == ReviewBatchMemberRole::PostMergeReviewer;
-    let effort = if is_post_merge { EffortLevel::Medium } else { effort };
     let is_claude = member.requested_driver == boss_protocol::DRIVER_SLUG_CLAUDE;
     let post_merge_sonnet_reason = if !is_post_merge {
         "review_role"
@@ -717,7 +721,10 @@ fn resolve_batch_reviewer_spawn_with_evidence(
     );
     let model = codex_review_model.unwrap_or_else(|| match registry.get(member.requested_driver.as_str()) {
         Some(driver) if member.role == ReviewBatchMemberRole::Supervisor => {
-            (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
+            let tier = role_defaults
+                .model_tier
+                .expect("supervisor role defines a review model tier");
+            (driver.descriptor().model_menu.review_model_for_tier)(tier)
         }
         Some(driver) if post_merge_review_sonnet && is_post_merge && is_claude => {
             application::decision(
@@ -739,13 +746,7 @@ fn resolve_batch_reviewer_spawn_with_evidence(
         .build();
     let mut config = resolve_spawn_config_in(registry, &input)
         .map_err(|error| anyhow::anyhow!("review batch effort/model resolution: {error}"))?;
-    if config.effort_source != EffortResolutionSource::NoEffortKnob {
-        config.effort_source = match member.role {
-            ReviewBatchMemberRole::PostMergeReviewer => EffortResolutionSource::PostMergeReviewProfile,
-            ReviewBatchMemberRole::Supervisor => EffortResolutionSource::ReviewSupervisorProfile,
-            _ => EffortResolutionSource::ReviewProfile,
-        };
-    }
+    role_defaults.apply_effort_source(&mut config);
     Ok(config)
 }
 
@@ -780,22 +781,8 @@ fn run_matches_experiment_predicate(
 ) -> bool {
     match predicate {
         crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning => {
-            *execution_kind == ExecutionKind::RevisionImplementation
-                && created_via.is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
-                && row_reasoning == Some(ReasoningMode::Standard)
+            is_ci_fix_standard_reasoning(Some(execution_kind), created_via, row_reasoning)
         }
-    }
-}
-
-/// Lower an effort level by one rung, floored at [`EffortLevel::Small`].
-/// A row already at `Small` or `Trivial` is left unchanged.
-fn lower_effort_floored_at_small(level: EffortLevel) -> EffortLevel {
-    match level {
-        EffortLevel::Max => EffortLevel::Large,
-        EffortLevel::Large => EffortLevel::Medium,
-        EffortLevel::Medium => EffortLevel::Small,
-        EffortLevel::Small => EffortLevel::Small,
-        EffortLevel::Trivial => EffortLevel::Trivial,
     }
 }
 
@@ -944,7 +931,11 @@ fn resolve_main_pool_spawn_config(
 /// configuration must fail the spawn (a retryable pre-start failure through
 /// the normal execution retry path) rather than quietly run at a different
 /// model/effort. See design "Generation and read-only enforcement".
-const REVIEW_GUIDE_MODEL: &str = "gpt-6-astra";
+const REVIEW_GUIDE_DEFAULTS: crate::effort::ReviewRoleDefaults = review_role_defaults(ReviewSpawnRole::Guide);
+const REVIEW_GUIDE_MODEL: &str = match REVIEW_GUIDE_DEFAULTS.fixed_model {
+    Some(model) => model,
+    None => panic!("review guide role must define a fixed model"),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReviewGuideProfile {
@@ -953,7 +944,10 @@ struct ReviewGuideProfile {
 }
 
 const REVIEW_GUIDE_PROFILE: ReviewGuideProfile = ReviewGuideProfile {
-    effort: EffortLevel::Small,
+    effort: match REVIEW_GUIDE_DEFAULTS.fixed_effort {
+        Some(effort) => effort,
+        None => panic!("review guide role must define a fixed effort"),
+    },
     effort_value: "medium",
 };
 
@@ -969,7 +963,7 @@ fn resolve_review_guide_spawn_config(
     let mut config = resolve_spawn_config_in(registry, &input)
         .map_err(|error| anyhow::anyhow!("review-guide Astra profile resolution: {error}"))?;
     ensure_review_guide_profile(&config, profile)?;
-    config.effort_source = EffortResolutionSource::ReviewGuideProfile;
+    REVIEW_GUIDE_DEFAULTS.apply_effort_source(&mut config);
     Ok(config)
 }
 

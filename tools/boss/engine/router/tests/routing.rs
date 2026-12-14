@@ -508,3 +508,73 @@ fn invalid_model_pins_and_unqualified_legacy_document_tiers_wait() {
         );
     }
 }
+
+#[test]
+fn product_default_model_field_and_pin_produce_identical_decisions_and_pin_basis_is_accurate() {
+    let mut field_request = request();
+    field_request.signals.reasoning = None;
+    field_request.signals.effort_level = None;
+    field_request.product_default_model = Some("sonnet".into());
+
+    let mut pin_request = request();
+    pin_request.signals.reasoning = None;
+    pin_request.signals.effort_level = None;
+    pin_request.pins.push(Pin {
+        source: PinSource::ProductDefault,
+        target: PinTarget::Model("sonnet".into()),
+    });
+
+    let field_decision = route(&field_request, &fleet(), &Policy::default());
+    let pin_decision = route(&pin_request, &fleet(), &Policy::default());
+    assert_eq!(field_decision, pin_decision);
+    assert_eq!(
+        serde_json::to_vec(&field_decision).unwrap(),
+        serde_json::to_vec(&pin_decision).unwrap()
+    );
+    assert_eq!(field_decision.basis, Basis::Weighted);
+    assert!(field_decision.pins.is_empty());
+
+    // Owner model pin that narrows the multi-driver pool sets Basis::Pin.
+    let mut narrowing_owner_model = request();
+    narrowing_owner_model.pins.push(Pin {
+        source: PinSource::Owner,
+        target: PinTarget::Model("sonnet".into()),
+    });
+    let narrowed = route(&narrowing_owner_model, &fleet(), &Policy::default());
+    assert_eq!(chosen(&narrowed).driver, "claude");
+    assert_eq!(narrowed.basis, Basis::Pin);
+
+    // Owner model pin on a single-driver role that removes no candidates does not set Basis::Pin.
+    let mut non_narrowing_owner_model = request();
+    non_narrowing_owner_model.work.execution_kind = ExecutionKind::PrReview;
+    non_narrowing_owner_model.work.review_role = Some(ReviewRole::Solo);
+    non_narrowing_owner_model.pins.push(Pin {
+        source: PinSource::Owner,
+        target: PinTarget::Model("sonnet".into()),
+    });
+    let solo_model_pin = route(&non_narrowing_owner_model, &fleet(), &Policy::default());
+    assert_eq!(chosen(&solo_model_pin).driver, "claude");
+    assert_eq!(solo_model_pin.basis, Basis::OnlyCandidate);
+
+    // Driver pin always sets Basis::Pin even on a single-driver role.
+    non_narrowing_owner_model.pins.push(pin("claude"));
+    let solo_driver_pin = route(&non_narrowing_owner_model, &fleet(), &Policy::default());
+    assert_eq!(solo_driver_pin.basis, Basis::Pin);
+}
+
+#[test]
+fn decisions_round_trip_through_json_exactly_across_many_work_ids() {
+    let fleet = fleet();
+    let policy = Policy::default();
+    let mut request = request();
+    for index in 0..500 {
+        request.work_item_id = format!("work-roundtrip-{index}");
+        let decision = route(&request, &fleet, &policy);
+        let pick = decision.pick.as_ref().expect("routed decision has a pick");
+        assert!(pick.point < (1_u64 << 53));
+        assert!((0.0..1.0).contains(&pick.unit_point()));
+        let bytes = serde_json::to_vec(&decision).unwrap();
+        let decoded: RouteDecision = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, decision, "work-roundtrip-{index}");
+    }
+}
