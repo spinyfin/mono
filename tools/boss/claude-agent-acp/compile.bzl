@@ -47,27 +47,51 @@ def compile_binary(
                     "for f in \"$$repo_root\"/src/*; do ln -s \"$$f\" \"$$tmp/src/\"; done && " +
                     "cp $(location " + entry + ") \"$$tmp/src/" + overlay_filename + "\" && " +
                     "".join(["cp $(location " + source + ") \"$$tmp/src/\" && " for source in overlay_sources]) +
-                    "$(location :bun) build \"$$tmp/src/" + overlay_filename + "\" --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
+                    "$(location //tools/boss/claude-agent-acp:bun) build \"$$tmp/src/" + overlay_filename + "\" --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
                 )
             else:
                 srcs = [source_repo + "//:sources", entry]
-                cmd = "$(location :bun) build $(location " + entry + ") --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
+                cmd = "$(location //tools/boss/claude-agent-acp:bun) build $(location " + entry + ") --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
             native.genrule(
                 name = target,
                 testonly = testonly,
                 srcs = srcs,
                 outs = [target + "/binary"],
                 cmd = cmd,
-                tools = [":bun"],
+                tools = ["//tools/boss/claude-agent-acp:bun"],
                 exec_compatible_with = constraints,
                 target_compatible_with = constraints,
                 visibility = ["//visibility:private"],
             )
-            choices[":" + platform] = ":" + target
+            choices["//tools/boss/claude-agent-acp:" + platform] = ":" + target
     native.alias(
         name = name,
         testonly = testonly,
         actual = select(choices),
         target_compatible_with = ["@platforms//os:osx"] if mac_only else [],
         visibility = ["//visibility:private"],
+    )
+
+def signed_binary(name, src, out, entitlements, visibility = ["//visibility:private"]):
+    """Ad-hoc sign a smoke-test executable with the installer's entitlements.
+
+    Args:
+        name: Test-only target name.
+        src: Executable to sign.
+        out: Signed output path.
+        entitlements: Installer entitlements file label.
+        visibility: Bazel visibility for the signed target. Defaults to private.
+    """
+    native.genrule(
+        name = name,
+        testonly = True,
+        srcs = [src, entitlements],
+        outs = [out],
+        cmd = "cp $(location " + src + ") $@ && chmod u+w $@ && " +
+              "/usr/bin/codesign --force --sign - --options runtime " +
+              "--entitlements $(location " + entitlements + ") $@ && " +
+              "/usr/bin/codesign --verify --strict $@",
+        tags = ["requires-darwin"],
+        target_compatible_with = ["@platforms//os:osx"],
+        visibility = visibility,
     )

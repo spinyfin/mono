@@ -20,12 +20,13 @@ chmod 755 "${runtime}/codex-agent-acp" "${runtime}/codex-cli" "${runtime}/codex-
 [[ "$("${runtime}/codex-agent-acp" --version)" == *"2.14.1-boss.1"* ]]
 [[ "$("${runtime}/codex-cli" --version)" == *"0.177.3"* ]]
 
-# The re-signed host embeds V8 with JIT on by default. Launch it under the
-# hardened-runtime signature (allow-jit + allow-unsigned-executable-memory)
-# with no production login. A crash here is the missing-entitlement failure.
+# Verify that the re-signed host starts under the hardened runtime. No code-mode
+# session is created here, so this does not exercise V8 or validate JIT execution.
 host_log="${TEST_TMPDIR}/host.log"
-if ! "${runtime}/codex-code-mode-host" --help >"${host_log}" 2>&1; then
-  echo "FAIL: re-signed code-mode host --help exited $?" >&2
+host_rc=0
+"${runtime}/codex-code-mode-host" --help >"${host_log}" 2>&1 || host_rc=$?
+if [[ "${host_rc}" -ne 0 ]]; then
+  echo "FAIL: re-signed code-mode host --help exited ${host_rc}" >&2
   cat "${host_log}" >&2 || true
   exit 1
 fi
@@ -36,8 +37,8 @@ if kill -0 "${host_pid}" 2>/dev/null; then
   kill "${host_pid}" 2>/dev/null || true
   wait "${host_pid}" 2>/dev/null || true
 else
-  wait "${host_pid}" 2>/dev/null
-  host_rc=$?
+  host_rc=0
+  wait "${host_pid}" 2>/dev/null || host_rc=$?
   if [[ "${host_rc}" -ne 0 ]]; then
     echo "FAIL: re-signed code-mode host --listen exited ${host_rc}" >&2
     cat "${host_log}" >&2 || true

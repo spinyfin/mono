@@ -1,5 +1,5 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//tools/boss/claude-agent-acp:compile.bzl", "compile_binary")
+load("//tools/boss/claude-agent-acp:compile.bzl", "compile_binary", "signed_binary")
 
 package(default_visibility = ["//visibility:private"])
 
@@ -23,8 +23,8 @@ filegroup(
 filegroup(
     name = "cli_license",
     srcs = select({
-        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:license"],
-        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:license"],
+        "//tools/boss/claude-agent-acp:darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:license"],
+        "//tools/boss/claude-agent-acp:darwin_x64": ["@codex_acp_cli_darwin_x64//:license"],
     }),
     target_compatible_with = ["@platforms//os:osx"],
     visibility = ["//tools/boss/app-macos:__pkg__"],
@@ -33,54 +33,11 @@ filegroup(
 filegroup(
     name = "cli_notice",
     srcs = select({
-        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:notice"],
-        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:notice"],
+        "//tools/boss/claude-agent-acp:darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:notice"],
+        "//tools/boss/claude-agent-acp:darwin_x64": ["@codex_acp_cli_darwin_x64//:notice"],
     }),
     target_compatible_with = ["@platforms//os:osx"],
     visibility = ["//tools/boss/app-macos:__pkg__"],
-)
-
-config_setting(
-    name = "darwin_aarch64",
-    constraint_values = [
-        "@platforms//os:osx",
-        "@platforms//cpu:aarch64",
-    ],
-)
-
-config_setting(
-    name = "darwin_x64",
-    constraint_values = [
-        "@platforms//os:osx",
-        "@platforms//cpu:x86_64",
-    ],
-)
-
-config_setting(
-    name = "linux_aarch64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:aarch64",
-    ],
-)
-
-config_setting(
-    name = "linux_x64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
-)
-
-# Resolved in the execution configuration when used as a genrule tool.
-alias(
-    name = "bun",
-    actual = select({
-        ":darwin_aarch64": "@acp_bun_darwin_aarch64//:bun",
-        ":darwin_x64": "@acp_bun_darwin_x64//:bun",
-        ":linux_aarch64": "@acp_bun_linux_aarch64//:bun",
-        ":linux_x64": "@acp_bun_linux_x64//:bun",
-    }),
 )
 
 compile_binary(
@@ -118,8 +75,8 @@ genrule(
 genrule(
     name = "codex_cli",
     srcs = select({
-        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:cli"],
-        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:cli"],
+        "//tools/boss/claude-agent-acp:darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:cli"],
+        "//tools/boss/claude-agent-acp:darwin_x64": ["@codex_acp_cli_darwin_x64//:cli"],
     }),
     outs = ["codex-cli"],
     cmd = "cp $(SRCS) $@ && chmod 755 $@",
@@ -134,8 +91,8 @@ genrule(
 genrule(
     name = "codex_code_mode_host",
     srcs = select({
-        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:code_mode_host"],
-        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:code_mode_host"],
+        "//tools/boss/claude-agent-acp:darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:code_mode_host"],
+        "//tools/boss/claude-agent-acp:darwin_x64": ["@codex_acp_cli_darwin_x64//:code_mode_host"],
     }),
     outs = ["codex-code-mode-host"],
     cmd = "cp $(SRCS) $@ && chmod 755 $@",
@@ -164,8 +121,8 @@ genrule(
         "@codex_agent_acp_source//:tsconfig.boss.json",
     ],
     outs = ["typecheck.ok"],
-    cmd = "$(location :bun) $(location @codex_agent_acp_source//:node_modules/typescript/bin/tsc) --project $(location @codex_agent_acp_source//:tsconfig.boss.json) --noEmit && touch $@",
-    tools = [":bun"],
+    cmd = "$(location //tools/boss/claude-agent-acp:bun) $(location @codex_agent_acp_source//:node_modules/typescript/bin/tsc) --project $(location @codex_agent_acp_source//:tsconfig.boss.json) --noEmit && touch $@",
+    tools = ["//tools/boss/claude-agent-acp:bun"],
 )
 
 sh_test(
@@ -197,53 +154,34 @@ sh_test(
 
 # Signing is a build step, as it is for Boss.app. The test sandbox intentionally
 # disallows executing codesign; it runs only the resulting signed executable.
-genrule(
+signed_binary(
     name = "signed_adapter",
-    testonly = True,
-    srcs = [
-        ":adapter",
-        "//tools/boss/installer:entitlements/adapter.entitlements",
-    ],
-    outs = ["signed/codex-agent-acp"],
-    cmd = "cp $(location :adapter) $@ && chmod u+w $@ && " +
-          "/usr/bin/codesign --force --sign - --options runtime " +
-          "--entitlements $(location //tools/boss/installer:entitlements/adapter.entitlements) $@ && " +
-          "/usr/bin/codesign --verify --strict $@",
-    tags = ["requires-darwin"],
-    target_compatible_with = ["@platforms//os:osx"],
+    src = ":adapter",
+    out = "signed/codex-agent-acp",
+    entitlements = "//tools/boss/installer:entitlements/adapter.entitlements",
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
-genrule(
+signed_binary(
     name = "signed_cli",
-    testonly = True,
-    srcs = [
-        ":codex_cli",
-        "//tools/boss/installer:entitlements/codex-cli.entitlements",
-    ],
-    outs = ["signed/codex-cli"],
-    cmd = "cp $(location :codex_cli) $@ && chmod u+w $@ && " +
-          "/usr/bin/codesign --force --sign - --options runtime " +
-          "--entitlements $(location //tools/boss/installer:entitlements/codex-cli.entitlements) $@ && " +
-          "/usr/bin/codesign --verify --strict $@",
-    tags = ["requires-darwin"],
-    target_compatible_with = ["@platforms//os:osx"],
+    src = ":codex_cli",
+    out = "signed/codex-cli",
+    entitlements = "//tools/boss/installer:entitlements/codex-cli.entitlements",
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
-genrule(
+signed_binary(
     name = "signed_code_mode_host",
-    testonly = True,
-    srcs = [
-        ":codex_code_mode_host",
-        "//tools/boss/installer:entitlements/codex-cli.entitlements",
-    ],
-    outs = ["signed/codex-code-mode-host"],
-    cmd = "cp $(location :codex_code_mode_host) $@ && chmod u+w $@ && " +
-          "/usr/bin/codesign --force --sign - --options runtime " +
-          "--entitlements $(location //tools/boss/installer:entitlements/codex-cli.entitlements) $@ && " +
-          "/usr/bin/codesign --verify --strict $@",
-    tags = ["requires-darwin"],
-    target_compatible_with = ["@platforms//os:osx"],
+    src = ":codex_code_mode_host",
+    out = "signed/codex-code-mode-host",
+    entitlements = "//tools/boss/installer:entitlements/codex-cli.entitlements",
     visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
+sh_test(
+    name = "host_failure_test",
+    size = "small",
+    srcs = ["host_failure_test.sh"],
+    args = ["$(location :adapter_test.sh)"],
+    data = ["adapter_test.sh"],
 )
