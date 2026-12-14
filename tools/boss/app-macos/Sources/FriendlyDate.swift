@@ -197,17 +197,17 @@ enum FriendlyDate {
         if seconds > 0 {
             if seconds < 90 { return "\(seconds)s ago" }
             let minutes = seconds / 60
-            if minutes < 90 { return "\(minutes) min ago" }
+            if minutes < 60 { return "\(minutes) min ago" }
             let hours = minutes / 60
-            if hours < 36 { return "\(hours)h ago" }
+            if hours < 24 { return "\(hours)h ago" }
             return "\(hours / 24)d ago"
         }
         let ahead = -seconds
         if ahead < 90 { return "in \(ahead)s" }
         let minutes = ahead / 60
-        if minutes < 90 { return "in \(minutes) min" }
+        if minutes < 60 { return "in \(minutes) min" }
         let hours = minutes / 60
-        if hours < 36 {
+        if hours < 24 {
             return hours == 1 ? "in 1 hour" : "in \(hours) hours"
         }
         let days = hours / 24

@@ -440,6 +440,13 @@ final class DriverQuotaSectionTests: XCTestCase {
         )
     }
 
+    func testRefreshAheadOfPaneClockShowsJustNow() {
+        let snap = snapshot(["generated_at_epoch_s": 1_787_000_030])
+        XCTAssertEqual(snap.footerText(now: Date(timeIntervalSince1970: 1_787_000_000)),
+            "Checked just now")
+        XCTAssertEqual(DriverQuotaSnapshot.ageText(seconds: -30), "just now")
+    }
+
     func testDecodeReadsPendingDrivers() {
         let decoded = snapshot(["entries": [], "pending_drivers": ["claude", "grok"]])
         XCTAssertEqual(decoded.pendingDrivers, ["claude", "grok"])

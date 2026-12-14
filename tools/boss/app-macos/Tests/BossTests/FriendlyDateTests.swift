@@ -130,11 +130,31 @@ final class FriendlyDateTests: XCTestCase {
         // Future
         XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(30), now: now), "in 30s")
         XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(240), now: now), "in 4 min")
-        XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(3600), now: now), "in 60 min")
+        XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(3600), now: now), "in 1 hour")
         XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(90 * 60), now: now), "in 1 hour")
         XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(3 * 3600), now: now), "in 3 hours")
         XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(36 * 3600), now: now), "in 1 day")
         XCTAssertEqual(FriendlyDate.relative(now.addingTimeInterval(72 * 3600), now: now), "in 3 days")
+    }
+
+    func testRelativeUnitBoundariesForPastAndFuture() {
+        let cases: [(Int, String, String)] = [
+            (59 * 60, "59 min ago", "in 59 min"),
+            (60 * 60, "1h ago", "in 1 hour"),
+            (89 * 60, "1h ago", "in 1 hour"),
+            (90 * 60, "1h ago", "in 1 hour"),
+            (119 * 60, "1h ago", "in 1 hour"),
+            (120 * 60, "2h ago", "in 2 hours"),
+            (23 * 3600, "23h ago", "in 23 hours"),
+            (24 * 3600, "1d ago", "in 1 day"),
+            (35 * 3600, "1d ago", "in 1 day"),
+            (36 * 3600, "1d ago", "in 1 day"),
+            (48 * 3600, "2d ago", "in 2 days"),
+        ]
+        for (seconds, past, future) in cases {
+            XCTAssertEqual(FriendlyDate.relative(elapsedSeconds: seconds), past)
+            XCTAssertEqual(FriendlyDate.relative(elapsedSeconds: -seconds), future)
+        }
     }
 
     // MARK: - Exact local tooltip

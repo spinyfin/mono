@@ -366,7 +366,8 @@ extension DriverQuotaSnapshot {
     }
 
     static func ageText(seconds: Int) -> String {
-        FriendlyDate.relative(elapsedSeconds: seconds)
+        // Observations can arrive after the pane’s last clock tick.
+        FriendlyDate.relative(elapsedSeconds: max(0, seconds))
     }
 }
 
