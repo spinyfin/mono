@@ -358,7 +358,7 @@ fn scope_deferral_metadata(answer_type: &boss_protocol::OperatorAnswerType) -> O
 #[cfg(test)]
 mod followup_prompt_tests {
     use super::*;
-    use crate::test_support::{create_active_chore, create_product, open_db};
+    use crate::test_support::{create_active_chore, create_product, create_test_chore_manual, open_db};
     use crate::work::{ProposalApplyFlags, SubmitWorkerProposalInput};
     use boss_protocol::{GatekeeperTriggerKind, ProposalKind};
 
@@ -387,10 +387,70 @@ mod followup_prompt_tests {
             .build();
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
         assert!(prompt.contains(boss_work_db::deferred_scope_triage::GUIDANCE));
+        assert!(prompt.contains("closed without merging"));
         let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
         assert!(evidence.contains("Keep the parser API"));
         assert!(evidence.contains("parser.rs"));
         assert!(evidence.contains("Separate parser change"));
+    }
+
+    #[test]
+    fn deferred_scope_attach_closed_unmerged_origin_pr_reaches_payload_and_prompt() {
+        use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let origin = create_active_chore(&db, &product, "Origin change");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/77' WHERE id = ?1",
+                [&origin],
+            )
+            .unwrap();
+        let followup = create_test_chore_manual(&db, &product, "Held follow-up");
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO deferred_scope_reviews (task_id, origin_id, marker) VALUES (?1, ?2, ?3)",
+                rusqlite::params![followup.id, origin, "parser recovery"],
+            )
+            .unwrap();
+        db.enqueue_deferred_scope_reviews().unwrap();
+        let event = db.get_active_gatekeeper_event_for_item(&followup.id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("reviewer"))
+            .unwrap()
+            .unwrap();
+        let evidence = serde_json::json!({
+            "body": "The parser change is independently useful.",
+            "files": [{"path": "parser.rs", "additions": 5, "deletions": 2}],
+            "headRefOid": "abc",
+            "additions": 5,
+            "deletions": 2,
+            "state": "CLOSED",
+            "mergedAt": serde_json::Value::Null,
+            "closed": true,
+        });
+        let attached = db
+            .attach_deferred_scope_evidence(
+                &GatekeeperBinding {
+                    event_id: event.id.clone(),
+                    spawn_token: "reviewer".into(),
+                },
+                &evidence,
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&attached.original_payload_json).unwrap();
+        assert_eq!(payload["origin_pr"]["state"], "CLOSED");
+        assert!(payload["origin_pr"]["mergedAt"].is_null());
+        assert_eq!(payload["origin_pr"]["closed"], serde_json::json!(true));
+        let prompt = compose_turn_prompt(&db, &attached, None, None).unwrap();
+        assert!(prompt.contains(boss_work_db::deferred_scope_triage::GUIDANCE));
+        assert!(prompt.contains("closed without merging"));
+        let (_, fenced) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(fenced.contains("CLOSED"), "{fenced}");
+        assert!(fenced.contains("mergedAt"), "{fenced}");
+        assert!(fenced.contains("true"), "{fenced}");
     }
 
     #[test]

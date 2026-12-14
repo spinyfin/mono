@@ -20,6 +20,11 @@ use crate::work::{GatekeeperSessionEndOutcome, WorkDb};
 
 pub(crate) const POST_RESOLUTION_GRACE_SECS: i64 = 15;
 
+/// Originating-PR fields attached as deferred-scope evidence. `state`,
+/// `mergedAt`, and `closed` tell the coordinator whether the origin merged.
+pub(crate) const DEFERRED_SCOPE_ORIGIN_PR_FIELDS: &str =
+    "url,title,body,headRefOid,additions,deletions,changedFiles,files,state,mergedAt,closed";
+
 pub fn compose_prompt(db: &WorkDb, event: &GatekeeperEvent) -> Result<String> {
     compose_turn_prompt(db, event, None, None)
 }
@@ -423,12 +428,7 @@ impl BgCoordinatorDispatcher {
             let url = payload["origin_pr_url"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Deferred scope has no originating PR"))?;
-            let evidence = match boss_github::pr_files::fetch_pr_view_json(
-                url,
-                "url,title,body,headRefOid,additions,deletions,changedFiles,files",
-            )
-            .await
-            {
+            let evidence = match boss_github::pr_files::fetch_pr_view_json(url, DEFERRED_SCOPE_ORIGIN_PR_FIELDS).await {
                 Ok(evidence) => evidence,
                 Err(error) => {
                     tracing::warn!(event_id = %event.id, %error, "Deferred scope remains held: originating PR evidence unavailable");
