@@ -100,7 +100,6 @@ fn test_options(claude_tmp: &Path, registry_dir: &Path, extra_pool_roots: Vec<Pa
         uid,
         process_registry_root: Some(registry_dir.to_path_buf()),
         extra_workspace_roots: extra_pool_roots,
-        tmux_socket_path: None,
         teardown_grace: Duration::from_millis(300),
     }
 }
@@ -252,7 +251,7 @@ fn spawn_reparented_shell_loop(cwd: &Path) -> (i32, KillPidOnDrop) {
 }
 
 #[test]
-fn feature_flags_default_to_log_only_and_support_independent_process_and_scratch_controls() {
+fn feature_flags_default_to_enforce_and_support_independent_process_and_scratch_controls() {
     let dir = tempfile::TempDir::new().unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
     let cfg = crate::config::WorkConfig::builder()
@@ -261,11 +260,11 @@ fn feature_flags_default_to_log_only_and_support_independent_process_and_scratch
         .build();
 
     let policy = OrphanReaperPolicy::from_runtime(&cfg, flags.clone());
-    assert_eq!(policy.process_mode(), ReaperMode::LogOnly);
-    assert_eq!(policy.scratch_mode(), ReaperMode::LogOnly);
+    assert_eq!(policy.process_mode(), ReaperMode::Enforce);
+    assert_eq!(policy.scratch_mode(), ReaperMode::Enforce);
 
-    // Enforce process killing while keeping scratch-tree deletion in log-only mode.
-    flags.set(ORPHAN_PROCESS_REAPER_ENFORCE_FLAG, true).unwrap();
+    // Downgrade scratch-tree deletion to log-only while process killing stays enforced.
+    flags.set(ORPHAN_SCRATCH_TREE_SWEEP_ENFORCE_FLAG, false).unwrap();
     assert_eq!(policy.process_mode(), ReaperMode::Enforce);
     assert_eq!(policy.scratch_mode(), ReaperMode::LogOnly);
 
@@ -274,9 +273,13 @@ fn feature_flags_default_to_log_only_and_support_independent_process_and_scratch
     assert_eq!(policy.process_mode(), ReaperMode::Enforce);
     assert_eq!(policy.scratch_mode(), ReaperMode::Off);
 
-    // Re-enable and enforce scratch-tree deletion, then turn process reaper off.
+    // Re-enable and enforce scratch-tree deletion, then downgrade and disable process reaper.
     flags.set(ORPHAN_SCRATCH_TREE_SWEEP_FLAG, true).unwrap();
     flags.set(ORPHAN_SCRATCH_TREE_SWEEP_ENFORCE_FLAG, true).unwrap();
+    flags.set(ORPHAN_PROCESS_REAPER_ENFORCE_FLAG, false).unwrap();
+    assert_eq!(policy.process_mode(), ReaperMode::LogOnly);
+    assert_eq!(policy.scratch_mode(), ReaperMode::Enforce);
+
     flags.set(ORPHAN_PROCESS_REAPER_FLAG, false).unwrap();
     assert_eq!(policy.process_mode(), ReaperMode::Off);
     assert_eq!(policy.scratch_mode(), ReaperMode::Enforce);
@@ -296,7 +299,6 @@ fn live_worker_across_engine_restart_and_readoption_has_nothing_selected() {
     let registry_dir = sandbox.path().join("proc-reg");
     std::fs::create_dir_all(&pool_root).unwrap();
     std::fs::create_dir_all(&claude_tmp).unwrap();
-    std::fs::create_dir_all(&registry_dir).unwrap();
 
     let ws_path = pool_root.join("mono-agent-readopt");
     std::fs::create_dir_all(&ws_path).unwrap();
@@ -425,7 +427,6 @@ fn released_workspace_re_leased_to_next_run_selects_only_old_orphan_and_spares_n
     let registry_dir = sandbox.path().join("proc-reg");
     std::fs::create_dir_all(&pool_root).unwrap();
     std::fs::create_dir_all(&claude_tmp).unwrap();
-    std::fs::create_dir_all(&registry_dir).unwrap();
 
     let ws_path = pool_root.join("mono-agent-shared");
     std::fs::create_dir_all(&ws_path).unwrap();
@@ -486,7 +487,7 @@ fn released_workspace_re_leased_to_next_run_selects_only_old_orphan_and_spares_n
     let options = test_options(&claude_tmp, &registry_dir, vec![pool_root.clone()]);
     let table = SystemWorkspaceProcessTable;
 
-    // Pass 1: Default `log-only` mode selects ONLY `old_orphan`, records all
+    // Pass 1: `log-only` mode selects ONLY `old_orphan`, records all
     // required audit fields, and acts on nothing.
     logs.lock().clear();
     let log_outcome = scan_and_act(
@@ -494,7 +495,7 @@ fn released_workspace_re_leased_to_next_run_selects_only_old_orphan_and_spares_n
         &cube_listing,
         &live_states,
         &table,
-        &OrphanReaperPolicy::default(),
+        &OrphanReaperPolicy::fixed(ReaperMode::LogOnly, ReaperMode::LogOnly),
         &options,
     );
     assert_eq!(log_outcome.process_mode, ReaperMode::LogOnly);
@@ -573,7 +574,6 @@ fn warm_bazel_server_is_never_selected_even_with_finished_run_id_in_unleased_wor
     std::fs::create_dir_all(&pool_root).unwrap();
     std::fs::create_dir_all(&output_base).unwrap();
     std::fs::create_dir_all(&claude_tmp).unwrap();
-    std::fs::create_dir_all(&registry_dir).unwrap();
 
     let ws_path = pool_root.join("mono-agent-bazel");
     std::fs::create_dir_all(&ws_path).unwrap();
@@ -588,25 +588,32 @@ fn warm_bazel_server_is_never_selected_even_with_finished_run_id_in_unleased_wor
     );
     let finished_run = finish_and_release_execution(&db, &finished_run.id, &finished_run_row.id, "lease-b");
 
-    // 1. Renamed `argv[0] = bazel(<workspace>)` look-alike with `cwd` in `ws_path`.
-    let mut bazel_renamed = OwnedChild(
-        Command::new("sleep")
-            .arg0("bazel(mono-agent-bazel)")
-            .arg("120")
-            .current_dir(&ws_path)
-            .stdin(Stdio::null())
-            .env("BOSS_RUN_ID", &finished_run.id)
-            .spawn()
-            .expect("spawn renamed bazel look-alike"),
-    );
-
-    // 2. Server-jar + `--output_base=` + `--workspace_directory=` process that
-    //     ALSO exposes `BOSS_RUN_ID=<finished_run>` via KERN_PROCARGS2 / /proc.
-    let mut bazel_jar = OwnedChild(
+    // 1. Resident Bazel server carrying `BOSS_RUN_ID=<finished_run>`, with
+    //    `argv[0] = bazel(<workspace>)`, `-jar .../A-server.jar`,
+    //    `--workspace_directory=`, `--output_base=`, and its PID recorded in
+    //    `<output_base>/server/server.pid.txt` (matching `boss-worker-processes`).
+    //    Resolve `sys.executable` directly so macOS's `/usr/bin/python3` shim
+    //    does not re-exec and overwrite `argv[0]`.
+    let real_python = String::from_utf8(
         Command::new("python3")
             .args([
                 "-c",
+                "from pathlib import Path; import sys; p = Path(sys.prefix) / 'Resources/Python.app/Contents/MacOS/Python'; print(p if p.exists() else sys.executable, end='')",
+            ])
+            .output()
+            .expect("resolve real python binary")
+            .stdout,
+    )
+    .expect("utf-8 python executable path");
+    let server_dir = output_base.join("server");
+    std::fs::create_dir_all(&server_dir).unwrap();
+    let mut bazel_server = OwnedChild(
+        Command::new(&real_python)
+            .arg0("bazel(mono-agent-bazel)")
+            .args([
+                "-c",
                 "import time; time.sleep(120)",
+                "-jar",
                 "/cache/install/deadbeef/A-server.jar",
                 &format!("--output_base={}", output_base.display()),
                 &format!("--workspace_directory={}", ws_path.display()),
@@ -615,17 +622,18 @@ fn warm_bazel_server_is_never_selected_even_with_finished_run_id_in_unleased_wor
             .stdin(Stdio::null())
             .env("BOSS_RUN_ID", &finished_run.id)
             .spawn()
-            .expect("spawn A-server.jar bazel server look-alike"),
+            .expect("spawn resident bazel server look-alike"),
     );
+    std::fs::write(server_dir.join("server.pid.txt"), format!("{}\n", bazel_server.pid())).unwrap();
 
-    // 3. Stranded test binary sitting in a sandbox inside `output_base` with no
-    //    `BOSS_RUN_ID`: discovered via the warm Bazel server's `--output_base=`.
+    // 2. Stranded test binary sitting in a sandbox inside `output_base` carrying
+    //    the finished run's `BOSS_RUN_ID`.
     let mut stranded_test_bin = OwnedChild(
-        Command::new("sleep")
-            .arg("120")
+        Command::new("python3")
+            .args(["-c", "import time; time.sleep(120)"])
             .current_dir(&output_base)
             .stdin(Stdio::null())
-            .env_remove("BOSS_RUN_ID")
+            .env("BOSS_RUN_ID", &finished_run.id)
             .spawn()
             .expect("spawn stranded test binary in bazel output base"),
     );
@@ -654,15 +662,14 @@ fn warm_bazel_server_is_never_selected_even_with_finished_run_id_in_unleased_wor
         !outcome
             .process_candidates
             .iter()
-            .any(|c| c.process.pid == bazel_renamed.pid() || c.process.pid == bazel_jar.pid()),
-        "warm Bazel servers must never be selected: {:?}",
+            .any(|c| c.process.pid == bazel_server.pid()),
+        "warm Bazel server must never be selected: {:?}",
         outcome.process_candidates
     );
-    assert!(bazel_renamed.is_alive(), "renamed bazel server must stay alive");
-    assert!(bazel_jar.is_alive(), "A-server.jar bazel server must stay alive");
+    assert!(bazel_server.is_alive(), "resident bazel server must stay alive");
     assert!(
         outcome.killed_pids.contains(&stranded_test_bin.pid()),
-        "stranded test binary in Bazel output base should be reaped, got {:?}",
+        "stranded test binary carrying finished BOSS_RUN_ID should be reaped, got {:?}",
         outcome
     );
     assert!(stranded_test_bin.exited_within(Duration::from_secs(5)));
@@ -683,7 +690,6 @@ fn reparented_zsh_subshell_loop_in_staged_removing_workspace_is_selected_and_rea
     let registry_dir = sandbox.path().join("proc-reg");
     std::fs::create_dir_all(&pool_root).unwrap();
     std::fs::create_dir_all(&claude_tmp).unwrap();
-    std::fs::create_dir_all(&registry_dir).unwrap();
 
     let orig_ws = pool_root.join("mono-agent-549");
     let staged_ws = pool_root.join(".removing-mono-agent-549");
@@ -739,7 +745,7 @@ fn reparented_zsh_subshell_loop_in_staged_removing_workspace_is_selected_and_rea
         &cube_listing,
         &live_states,
         &table,
-        &OrphanReaperPolicy::default(),
+        &OrphanReaperPolicy::fixed(ReaperMode::LogOnly, ReaperMode::LogOnly),
         &options,
     );
     assert!(
@@ -793,11 +799,12 @@ fn reparented_zsh_subshell_loop_in_staged_removing_workspace_is_selected_and_rea
     assert!(reminted_marker.exists(), "re-minted scratch tree must survive");
 }
 
-/// Separate controls test: process killing can be enforced (`Enforce`) while
-/// scratch-tree deletion remains `LogOnly` (kills orphan inside scratch tree,
-/// logs `would_delete`, keeps directory on disk), and when scratch-tree
-/// deletion is later flipped to `Enforce` it deletes an unoccupied unleased
-/// scratch tree while refusing to delete one still occupied under `process_mode = LogOnly`.
+/// Separate controls test: for a staged `.removing-<id>` workspace (not
+/// re-minted), process killing can be enforced (`Enforce`) while scratch-tree
+/// deletion remains `LogOnly` (kills orphan inside scratch tree, logs
+/// `would_delete`, keeps directory on disk), and when scratch-tree deletion is
+/// later flipped to `Enforce` it deletes an unoccupied scratch tree while
+/// refusing to delete one still occupied under `process_mode = LogOnly`.
 #[test]
 fn process_killing_and_scratch_deletion_can_be_enforced_independently() {
     let logs = log_capture::install();
@@ -808,11 +815,11 @@ fn process_killing_and_scratch_deletion_can_be_enforced_independently() {
     let registry_dir = sandbox.path().join("proc-reg");
     std::fs::create_dir_all(&pool_root).unwrap();
     std::fs::create_dir_all(&claude_tmp).unwrap();
-    std::fs::create_dir_all(&registry_dir).unwrap();
 
-    let ws_free = pool_root.join("mono-agent-free");
-    std::fs::create_dir_all(&ws_free).unwrap();
-    let (scratch_root, scratch_marker) = create_scratch_tree_with_marker(&claude_tmp, &ws_free);
+    let orig_ws = std::fs::canonicalize(&pool_root).unwrap().join("mono-agent-removed");
+    let staged_ws = pool_root.join(".removing-mono-agent-removed");
+    std::fs::create_dir_all(&staged_ws).unwrap();
+    let (scratch_root, scratch_marker) = create_scratch_tree_with_marker(&claude_tmp, &orig_ws);
 
     let mut scratch_occupant = OwnedChild(
         Command::new("sleep")
@@ -821,10 +828,10 @@ fn process_killing_and_scratch_deletion_can_be_enforced_independently() {
             .stdin(Stdio::null())
             .env_remove("BOSS_RUN_ID")
             .spawn()
-            .expect("spawn orphan sleeper in scratch tree"),
+            .expect("spawn orphan sleeper in staged removal scratch tree"),
     );
 
-    let cube_listing = vec![cube_ws("mono-agent-free", &ws_free, "free", None, Some("exec_prev"))];
+    let cube_listing: Vec<CubeWorkspaceStatus> = Vec::new();
     let live_states = LiveWorkerStateRegistry::new();
     let options = test_options(&claude_tmp, &registry_dir, vec![pool_root.clone()]);
     let table = SystemWorkspaceProcessTable;
@@ -860,9 +867,9 @@ fn process_killing_and_scratch_deletion_can_be_enforced_independently() {
     assert!(occupied_outcome.deleted_scratch_paths.is_empty());
     assert!(scratch_marker.exists(), "occupied scratch tree must not be deleted");
 
-    // 3. Rollout stage 1: `process_mode = Enforce`, `scratch_mode = LogOnly`.
-    //    Orphan process inside the scratch tree is killed, while scratch tree
-    //    is logged with `would_delete` and kept on disk!
+    // 3. `process_mode = Enforce`, `scratch_mode = LogOnly`:
+    //    Orphan process inside the `.removing-*` scratch tree is killed, while
+    //    the scratch tree is logged with `would_delete` and kept on disk!
     logs.lock().clear();
     let kill_only_outcome = scan_and_act(
         &db,
@@ -882,12 +889,12 @@ fn process_killing_and_scratch_deletion_can_be_enforced_independently() {
     );
     let text = String::from_utf8_lossy(&logs.lock()).into_owned();
     assert!(
-        text.contains("action=\"would_delete\"") && text.contains("workspace=mono-agent-free"),
+        text.contains("action=\"would_delete\"") && text.contains("workspace=mono-agent-removed"),
         "expected would_delete log for scratch tree, got:\n{text}"
     );
 
-    // 4. Rollout stage 2: `process_mode = Enforce`, `scratch_mode = Enforce`.
-    //    Unoccupied scratch tree of the unleased workspace is now deleted.
+    // 4. `process_mode = Enforce`, `scratch_mode = Enforce`:
+    //    Unoccupied scratch tree of the staged removal workspace is now deleted.
     let delete_outcome = scan_and_act(
         &db,
         &cube_listing,
@@ -899,7 +906,247 @@ fn process_killing_and_scratch_deletion_can_be_enforced_independently() {
     assert_eq!(delete_outcome.deleted_scratch_paths, vec![scratch_root.clone()]);
     assert!(
         !scratch_root.exists(),
-        "unleased unoccupied scratch tree must be deleted"
+        "staged removal unoccupied scratch tree must be deleted"
+    );
+}
+
+/// Unattributed processes in a registered free workspace (for example Cube's
+/// `jj status`, a human shell, or an editor) and the free workspace's scratch
+/// tree must survive `enforce` mode; only processes with positive run ownership
+/// (`BOSS_RUN_ID`) for a finished run are signalled.
+#[test]
+fn unattributed_process_and_scratch_tree_in_free_workspace_survive_enforce_mode() {
+    let logs = log_capture::install();
+    let (_db_dir, db) = open_db();
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let pool_root = sandbox.path().join("pool");
+    let claude_tmp = sandbox.path().join("claude-tmp");
+    let registry_dir = sandbox.path().join("proc-reg");
+    std::fs::create_dir_all(&pool_root).unwrap();
+    std::fs::create_dir_all(&claude_tmp).unwrap();
+
+    let ws_free = pool_root.join("mono-agent-free");
+    std::fs::create_dir_all(&ws_free).unwrap();
+    let (_scratch_root, scratch_marker) = create_scratch_tree_with_marker(&claude_tmp, &ws_free);
+
+    let (finished_run, finished_run_row) = start_worker_execution(
+        &db,
+        "prev-free-owner",
+        "lease-free-prev",
+        "mono-agent-free",
+        &ws_free,
+        dead_pid(),
+    );
+    let finished_run = finish_and_release_execution(&db, &finished_run.id, &finished_run_row.id, "lease-free-prev");
+
+    let mut unattributed_in_ws = OwnedChild(
+        Command::new("sleep")
+            .arg("120")
+            .current_dir(&ws_free)
+            .stdin(Stdio::null())
+            .env_remove("BOSS_RUN_ID")
+            .env_remove("BOSS_SPAWN_TOKEN")
+            .spawn()
+            .expect("spawn unattributed process in free workspace"),
+    );
+    let mut unattributed_in_scratch = OwnedChild(
+        Command::new("sleep")
+            .arg("120")
+            .current_dir(scratch_marker.parent().unwrap())
+            .stdin(Stdio::null())
+            .env_remove("BOSS_RUN_ID")
+            .env_remove("BOSS_SPAWN_TOKEN")
+            .spawn()
+            .expect("spawn unattributed process in free scratch tree"),
+    );
+    let owned_orphan = spawn_escaped(Escape::Nohup, &ws_free, Some(&finished_run.id));
+
+    let cube_listing = vec![cube_ws(
+        "mono-agent-free",
+        &ws_free,
+        "free",
+        None,
+        Some(&finished_run.id),
+    )];
+    let live_states = LiveWorkerStateRegistry::new();
+    let options = test_options(&claude_tmp, &registry_dir, vec![pool_root.clone()]);
+    let table = SystemWorkspaceProcessTable;
+
+    logs.lock().clear();
+    let outcome = scan_and_act(
+        &db,
+        &cube_listing,
+        &live_states,
+        &table,
+        &OrphanReaperPolicy::fixed(ReaperMode::Enforce, ReaperMode::Enforce),
+        &options,
+    );
+
+    assert!(
+        unattributed_in_ws.is_alive(),
+        "unattributed process in free workspace must survive enforce mode"
+    );
+    assert!(
+        unattributed_in_scratch.is_alive(),
+        "unattributed process in free workspace scratch tree must survive enforce mode"
+    );
+    assert!(
+        scratch_marker.exists(),
+        "free workspace scratch tree must not be deleted on free state alone"
+    );
+    assert!(
+        outcome.scratch_candidates.is_empty(),
+        "free workspace scratch tree must not be a deletion candidate: {:?}",
+        outcome.scratch_candidates
+    );
+    assert!(
+        !outcome.killed_pids.contains(&unattributed_in_ws.pid())
+            && !outcome.killed_pids.contains(&unattributed_in_scratch.pid()),
+        "unattributed processes must not be signalled: {:?}",
+        outcome.killed_pids
+    );
+    let observed_pids: Vec<i32> = outcome
+        .observed_unattributed_processes
+        .iter()
+        .map(|c| c.process.pid)
+        .collect();
+    assert!(
+        observed_pids.contains(&unattributed_in_ws.pid()) && observed_pids.contains(&unattributed_in_scratch.pid()),
+        "expected unattributed processes to be reported, got {observed_pids:?}"
+    );
+    let text = String::from_utf8_lossy(&logs.lock()).into_owned();
+    assert!(
+        text.contains("action=\"observed_unattributed\""),
+        "expected observed_unattributed log entry, got:\n{text}"
+    );
+
+    assert_eq!(outcome.killed_pids, vec![owned_orphan.pid()]);
+    assert!(
+        owned_orphan.exited_within(Duration::from_secs(5)),
+        "positively-owned finished-run orphan must still be killed"
+    );
+}
+
+#[test]
+fn liveness_query_error_fails_closed_and_treats_worker_pid_as_alive() {
+    let (db_dir, db) = open_db();
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let pool_root = sandbox.path().join("pool");
+    let claude_tmp = sandbox.path().join("claude-tmp");
+    let registry_dir = sandbox.path().join("proc-reg");
+    let staged_ws = pool_root.join(".removing-mono-agent-err");
+    std::fs::create_dir_all(&staged_ws).unwrap();
+    std::fs::create_dir_all(&claude_tmp).unwrap();
+
+    let mut occupant = OwnedChild(
+        Command::new("sleep")
+            .arg("120")
+            .current_dir(&staged_ws)
+            .stdin(Stdio::null())
+            .env_remove("BOSS_RUN_ID")
+            .spawn()
+            .expect("spawn staged occupant"),
+    );
+
+    // Corrupt only `work_runs` so `list_recent_terminal_execution_refs_with_local_shell_pid`
+    // and `latest_local_shell_pid_for_execution` fail with a SQLite error.
+    let conn = rusqlite::Connection::open(db_dir.path().join("state.db")).unwrap();
+    conn.execute_batch("DROP TABLE work_runs;").unwrap();
+    drop(conn);
+
+    assert!(
+        recorded_worker_pid_still_alive(&db, "exec_any", &HashMap::new(), &HashMap::new()),
+        "a DB error looking up recorded worker pid must fail closed (return true)"
+    );
+
+    let options = test_options(&claude_tmp, &registry_dir, vec![pool_root.clone()]);
+    let outcome = scan_and_act(
+        &db,
+        &[],
+        &LiveWorkerStateRegistry::new(),
+        &SystemWorkspaceProcessTable,
+        &OrphanReaperPolicy::fixed(ReaperMode::Enforce, ReaperMode::Enforce),
+        &options,
+    );
+    assert!(outcome.process_candidates.is_empty());
+    assert!(outcome.killed_pids.is_empty());
+    assert!(
+        occupant.is_alive(),
+        "liveness query error must fail closed without signalling"
+    );
+}
+
+#[test]
+fn failed_escalation_scan_and_uninspectable_snapshot_count_as_surviving() {
+    struct FailingVerifyTable {
+        cand: LiveProcess,
+    }
+
+    impl WorkspaceProcessTable for FailingVerifyTable {
+        fn list(&self) -> std::io::Result<Vec<LiveProcess>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated escalation scan failure",
+            ))
+        }
+
+        fn snapshot(&self, pid: i32) -> std::io::Result<LiveProcess> {
+            if pid == self.cand.pid {
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+            }
+        }
+
+        fn signal(&self, _pid: i32, _signal: Signal) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn own_pid(&self) -> i32 {
+            99999
+        }
+    }
+
+    let logs = log_capture::install();
+    let cand = LiveProcess {
+        pid: 42424,
+        ppid: 1,
+        start_micros: 1_000_000,
+        command: "stubborn".to_owned(),
+        argv: vec!["stubborn".to_owned()],
+        cwd: Some(PathBuf::from("/pool/.removing-ws")),
+    };
+    let table = FailingVerifyTable { cand: cand.clone() };
+    let mut outcome = OrphanReaperOutcome {
+        process_mode: ReaperMode::Enforce,
+        scratch_mode: ReaperMode::Off,
+        ..OrphanReaperOutcome::default()
+    };
+
+    logs.lock().clear();
+    act_on_process_candidates(
+        &table,
+        ReaperMode::Enforce,
+        Duration::ZERO,
+        vec![ProcessCandidate {
+            process: cand,
+            age_secs: 10,
+            run_id: "unattributed".to_owned(),
+            workspace: "ws".to_owned(),
+            reason: "staged removal".to_owned(),
+        }],
+        &mut outcome,
+    );
+
+    assert_eq!(outcome.surviving_pids, vec![42424]);
+    assert!(
+        outcome.killed_pids.is_empty(),
+        "uninspectable survivor must not be logged as killed"
+    );
+    let text = String::from_utf8_lossy(&logs.lock()).into_owned();
+    assert!(
+        text.contains("escalation scan failed") && text.contains("action=\"survived\""),
+        "expected logged escalation scan error and survived action, got:\n{text}"
     );
 }
 

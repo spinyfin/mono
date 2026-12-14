@@ -65,26 +65,6 @@ impl Scope {
         self.paths.push(path.into());
         self
     }
-
-    /// Also own occupants of the Claude Code scratch trees of the paths
-    /// already in scope (see [`scratchpad`]). A tool a session backgrounds
-    /// from its scratchpad has no working directory in the workspace, so
-    /// without this a re-parented one is invisible to a workspace sweep.
-    /// For kill sweeps of a workspace whose holder is finished only: the
-    /// tree is shared by every session started in that workspace.
-    pub fn with_claude_scratchpads(mut self) -> Self {
-        let roots: Vec<PathBuf> = self
-            .paths
-            .iter()
-            .flat_map(|path| scratchpad::claude_scratchpad_roots(path))
-            .collect();
-        for root in roots {
-            if !self.paths.contains(&root) {
-                self.paths.push(root);
-            }
-        }
-        self
-    }
 }
 
 /// Why a process belongs to the run.
