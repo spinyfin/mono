@@ -530,7 +530,11 @@ mod tests {
             c.checkleft_guard_script = Some(PathBuf::from("/tmp/settings/boss-checkleft-push-guard.py"));
         });
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 6, "CI + path + launch + github-repo-admin + pr-redirect + checkleft: {config:?}");
+        assert_eq!(
+            guards.len(),
+            6,
+            "CI + path + launch + github-repo-admin + pr-redirect + checkleft: {config:?}"
+        );
         assert!(guards[0].command.contains("BOSS_DATA_DIR="));
         assert!(guards[0].command.contains("boss-path-guard.py"));
         assert_eq!(guards[0].matcher, "*");
@@ -557,7 +561,11 @@ mod tests {
             c.git_store_guard_script = Some(PathBuf::from("/tmp/settings/boss-git-store-guard.py"));
         });
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 6, "CI + path + git store + launch + github-repo-admin + pr-redirect: {config:?}");
+        assert_eq!(
+            guards.len(),
+            6,
+            "CI + path + git store + launch + github-repo-admin + pr-redirect: {config:?}"
+        );
         assert!(
             guards[1].command.contains("BOSS_WORKSPACE='/tmp/ws'"),
             "{}",
@@ -641,7 +649,11 @@ mod tests {
     fn guard_commands_revision_appends_revision_guard() {
         let config = interception_config(|c| c.is_revision = true);
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 5, "CI + launch + github-repo-admin + pr-redirect + revision: {config:?}");
+        assert_eq!(
+            guards.len(),
+            5,
+            "CI + launch + github-repo-admin + pr-redirect + revision: {config:?}"
+        );
         assert!(
             guards[2].command.starts_with(&format!("{PR_REDIRECT_REVISION_ENV}=1 ")),
             "revision PR-redirect must set {PR_REDIRECT_REVISION_ENV}: {}",

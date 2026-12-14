@@ -2015,12 +2015,12 @@ mod tests {
     #[test]
     fn local_standard_worker_gets_all_five_guards() {
         let wiring = ClaudeDriver.tool_use_interception_wiring(&local_standard_config());
-        // path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft guard = 6
+        // path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft guard + CI polling = 7
         // (no revision guard since is_revision: false)
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
-            6,
-            "local standard non-revision worker must get exactly 6 guards: {:?}",
+            7,
+            "local standard non-revision worker must get exactly 7 guards: {:?}",
             wiring.pre_tool_use_hooks,
         );
     }
@@ -2049,11 +2049,11 @@ mod tests {
         let mut config = local_standard_config();
         config.is_revision = true;
         let wiring = ClaudeDriver.tool_use_interception_wiring(&config);
-        // path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft guard + revision guard = 7
+        // path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft guard + revision guard + CI polling = 8
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
-            7,
-            "local standard revision worker must get exactly 7 guards: {:?}",
+            8,
+            "local standard revision worker must get exactly 8 guards: {:?}",
             wiring.pre_tool_use_hooks,
         );
         let cmds: Vec<&str> = wiring
@@ -2074,7 +2074,7 @@ mod tests {
     #[test]
     fn remote_worker_skips_path_guard_and_checkleft() {
         let wiring = ClaudeDriver.tool_use_interception_wiring(&remote_standard_config());
-        // boss-launch guard + github-repo-admin guard + PR redirect guard = 3 (no path guard, no checkleft)
+        // boss-launch guard + github-repo-admin guard + PR redirect guard + CI polling = 4 (no path guard, no checkleft)
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
             4,
