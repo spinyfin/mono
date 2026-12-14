@@ -253,13 +253,7 @@ impl ServerState {
     }
 
     pub(super) fn note_github_traffic_enabled(&self, enabled: bool) {
-        // `app_test` runs many cases in one process. Flipping the process-wide
-        // gate here races sibling tests that spawn `gh` (review-guide start,
-        // reviewer dispatch). Production always updates the atomic; the
-        // store, health, conditions, and merge paths still pause via the flag.
-        if !cfg!(test) {
-            boss_github::set_github_traffic_enabled(enabled);
-        }
+        boss_github::set_github_traffic_enabled(enabled);
         if enabled {
             let prev = self
                 .github_traffic_paused_since_epoch_s
@@ -3062,6 +3056,13 @@ mod github_traffic_pause_tests {
 
     #[tokio::test]
     async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while_taxonomy_works() {
+        boss_github::with_github_traffic_enabled_for_test(true, async {
+            github_api_traffic_flag_controls_gate_health_conditions_and_merge_while_taxonomy_works_inner().await
+        })
+        .await;
+    }
+
+    async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while_taxonomy_works_inner() {
         let (state, _dir) = test_server_state();
         state
             .feature_flags
