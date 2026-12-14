@@ -25,7 +25,7 @@ use boss_protocol::{
 
 use crate::work::{PlannerRunPatch, WorkDb};
 
-use super::{DEFAULT_DOC_REF, PlanAttempt, PopulateOutcome};
+use super::{AttemptPlanParams, DEFAULT_DOC_REF, PlanAttempt, PopulateOutcome};
 
 /// `planner_runs.model` value recorded when the Populator materialises tasks
 /// deterministically from a stored `project_plan_proposals` row instead of
@@ -37,14 +37,18 @@ pub const PLANNER_MODEL_PROJECT_PLAN: &str = "project_plan_proposal";
 /// or the LLM Planner.
 pub(super) fn attempt_stored_project_plan(
     db: &WorkDb,
-    project_id: &str,
-    product_id: &str,
+    params: &AttemptPlanParams<'_>,
     record: &ProjectPlanRecord,
-    run_id: Option<&str>,
-    max_tasks: usize,
-    force: bool,
     merge_validation_enabled: bool,
 ) -> anyhow::Result<PlanAttempt> {
+    let AttemptPlanParams {
+        project_id,
+        product_id,
+        run_id,
+        max_tasks,
+        force,
+        ..
+    } = *params;
     let project = db.get_project(project_id)?;
     let product = db.get_product(product_id)?;
     let plan = &record.plan;

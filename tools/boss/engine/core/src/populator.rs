@@ -975,16 +975,7 @@ impl Populator {
             });
         }
 
-        stored_plan::attempt_stored_project_plan(
-            db,
-            params.project_id,
-            params.product_id,
-            stored,
-            params.run_id,
-            params.max_tasks,
-            params.force,
-            stored_plan_merge_validation_enabled,
-        )
+        stored_plan::attempt_stored_project_plan(db, params, stored, stored_plan_merge_validation_enabled)
     }
 
     fn validate_plan_output(output: PlannerOutput, max_tasks: usize) -> PlanAttempt {
