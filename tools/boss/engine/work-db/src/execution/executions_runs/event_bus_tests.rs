@@ -173,13 +173,17 @@ fn recording_a_turn_boundary_with_no_run_row_is_a_benign_no_op() {
 }
 
 #[test]
-fn fail_execution_start_preserves_last_error_and_live_cancel_preserves_reason_on_run() {
+fn fail_execution_start_records_last_error_and_live_cancel_preserves_reason_on_run() {
     let (_dir, db) = open_db();
     let start_fail = ready_execution(&db);
     let (failed_exec, failed_run) = db
         .fail_execution_start(&start_fail.id, "recovery", None, "recovery predecessor timed out")
         .unwrap();
-    assert_eq!(failed_exec.last_error, None);
+    assert!(failed_exec.finished_at.is_some());
+    assert_eq!(
+        failed_exec.last_error.as_deref(),
+        Some("recovery predecessor timed out")
+    );
     assert_eq!(failed_run.error_text.as_deref(), Some("recovery predecessor timed out"));
 
     let live_exec = ready_execution(&db);

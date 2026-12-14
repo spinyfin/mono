@@ -1799,7 +1799,7 @@ impl WorkDb {
                 &execution.work_item_id,
                 "engine",
                 crate::task_status_audit::START_EXECUTION_RUN_BASIS,
-                false,
+                crate::parent_revision_reconcile::ParentRevisionReconcileMode::Passive,
             )?;
         }
         run_start_operation.end()?;
@@ -2168,15 +2168,18 @@ impl WorkDb {
         let from_status = execution.status.clone();
 
         let now = now_string();
+        let normalized_error = normalize_optional_text(Some(error_text.to_owned()))
+            .unwrap_or_else(|| "execution failed to start".to_owned());
         tx.execute(
             "UPDATE work_executions
              SET status = 'failed',
                  cube_repo_id = COALESCE(?2, cube_repo_id),
                  finished_at = ?3,
                  dispatch_wait_reason = NULL,
-                 dispatch_wait_since = NULL
+                 dispatch_wait_since = NULL,
+                 last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?4)
              WHERE id = ?1",
-            params![execution_id, cube_repo_id, now],
+            params![execution_id, cube_repo_id, now, normalized_error],
         )?;
 
         let run_id = next_id("run");
@@ -2185,7 +2188,7 @@ impl WorkDb {
                 id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
                 artifacts_path, created_at, started_at, finished_at
              ) VALUES (?1, ?2, ?3, 'failed', ?4, NULL, NULL, NULL, ?5, ?5, ?5)",
-            params![run_id, execution_id, agent_id, error_text, now],
+            params![run_id, execution_id, agent_id, normalized_error, now],
         )?;
 
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
@@ -2933,7 +2936,7 @@ pub(crate) fn reconcile_tasks(
             &root_id,
             "engine",
             "reconcile_tasks",
-            false,
+            crate::parent_revision_reconcile::ParentRevisionReconcileMode::Passive,
         )?;
     }
 

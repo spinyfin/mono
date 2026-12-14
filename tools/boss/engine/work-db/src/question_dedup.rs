@@ -1550,7 +1550,12 @@ pub(super) fn dismiss_linked_items_in_tx(
                 params![task.id, note, actor, now],
             )?;
             let _ = crate::parent_revision_reconcile::reconcile_parent_in_review_for_active_revision_in_tx(
-                pending, tx, &task.id, actor, &basis, false,
+                pending,
+                tx,
+                &task.id,
+                actor,
+                &basis,
+                crate::parent_revision_reconcile::ParentRevisionReconcileMode::QuestionDismissal,
             )?;
             let mut updated = query_task(tx, &task.id).require("task", &task.id)?;
             project_for_work_item_updated(tx, &mut updated, "dismiss_operator_question");

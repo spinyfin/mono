@@ -29,28 +29,46 @@ pub(crate) fn reconcile_parent_on_active_revision_enabled(conn: &Connection) -> 
     Ok(value.as_deref() != Some("false"))
 }
 
+/// Which caller triggered parent-revision reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentRevisionReconcileMode {
+    /// Explicit start of a descendant revision (e.g. `bossctl work start` or a
+    /// confirmed board drop). Withdraws moot parent questions and overrides
+    /// transient watcher signals (`ci_failure` / `merge_conflict`).
+    ExplicitStart,
+    /// Immediate reconciliation after dismissing an operator question on the
+    /// parent. Does not withdraw other open questions; allows lifting the
+    /// `question_dismissed` hold that dismissal just stamped in addition to
+    /// engine-owned revision-failure holds.
+    QuestionDismissal,
+    /// Passive reconciliation (`start_execution_run`, `reconcile_tasks`, or
+    /// non-explicit `request_execution`). Lifts only engine-owned
+    /// revision-failure holds, preserving human-placed blocks (NULL or
+    /// free-form reason, or `question_dismissed` outside dismissal) and
+    /// transient watcher signals (`ci_failure` / `merge_conflict`).
+    Passive,
+}
+
 /// Reconcile the chain-root parent of `work_item_id` (or `work_item_id` itself
 /// when it is already a chain root) from `status = 'blocked'` back to
 /// `status = 'in_review'` if it owns a bound PR, has no non-overridable parent
 /// hold, and has at least one dispatched or running descendant revision writer.
 ///
-/// When `withdraw_moot_parent_question` is `true` (an explicit start of a
-/// revision, such as `bossctl work start <revision>` or a confirmed board drag),
-/// an open progression/worker question on the parent (e.g. "Restart the CI fix
-/// … or retire it?") is withdrawn with `withdrawn_reason = 'work_resumed'`
-/// before moving the parent to `in_review`. Protected owner-gate questions
-/// (major deferred-scope, reviewer finding confirmation, plan escalation) are
-/// never withdrawn automatically. When `withdraw_moot_parent_question` is
-/// `false` (passive reconciliation or question dismissal after the question has
-/// already closed), any still-open blocking question on the parent is left
-/// untouched.
+/// When `mode` is [`ParentRevisionReconcileMode::ExplicitStart`], an open
+/// progression/worker question on the parent (e.g. "Restart the CI fix … or
+/// retire it?") is withdrawn with `withdrawn_reason = 'work_resumed'` before
+/// moving the parent to `in_review`. Protected owner-gate questions (major
+/// deferred-scope, reviewer finding confirmation, plan escalation) are never
+/// withdrawn automatically. In passive and dismissal modes, any still-open
+/// blocking question on the parent is left untouched, and only allowlisted
+/// engine-owned holds (plus `question_dismissed` in dismissal mode) are lifted.
 pub(crate) fn reconcile_parent_in_review_for_active_revision_in_tx(
     pending: &mut PendingEvents,
     conn: &Connection,
     work_item_id: &str,
     actor: &str,
     audit_basis: &str,
-    withdraw_moot_parent_question: bool,
+    mode: ParentRevisionReconcileMode,
 ) -> Result<bool> {
     if !reconcile_parent_on_active_revision_enabled(conn)? {
         return Ok(false);
@@ -72,9 +90,39 @@ pub(crate) fn reconcile_parent_in_review_for_active_revision_in_tx(
         && root.status == TaskStatus::Blocked
         && root.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
     {
-        reconcile_root_in_tx(pending, conn, &root, actor, audit_basis, withdraw_moot_parent_question)
+        reconcile_root_in_tx(pending, conn, &root, actor, audit_basis, mode)
     } else {
         Ok(false)
+    }
+}
+
+fn is_engine_owned_revision_failure_hold(root: &Task) -> bool {
+    root.last_status_actor != boss_protocol::LAST_STATUS_ACTOR_HUMAN
+        && matches!(
+            root.blocked_reason.as_deref(),
+            Some(
+                "worker_failed"
+                    | "ci_failure_exhausted"
+                    | "awaiting_operator_answer"
+                    | "execution_recovery_failed"
+                    | "spawning_attempt_retired_unsuccessfully"
+            )
+        )
+}
+
+fn can_lift_blocked_reason(root: &Task, mode: ParentRevisionReconcileMode) -> bool {
+    match mode {
+        ParentRevisionReconcileMode::ExplicitStart => true,
+        // Question dismissal stamps `blocked_reason = 'question_dismissed'` with
+        // the dismissing actor (usually `human`) immediately before calling here.
+        ParentRevisionReconcileMode::QuestionDismissal => {
+            root.blocked_reason.as_deref() == Some("question_dismissed") || is_engine_owned_revision_failure_hold(root)
+        }
+        // Passive paths only lift engine-owned revision-failure holds. Human-placed
+        // blocks (NULL or free-form reason, `last_status_actor = 'human'`, or a
+        // prior `question_dismissed`) and watcher-owned transient review-phase
+        // signals (`ci_failure` / `merge_conflict`) stick until explicitly cleared.
+        ParentRevisionReconcileMode::Passive => is_engine_owned_revision_failure_hold(root),
     }
 }
 
@@ -84,7 +132,7 @@ fn reconcile_root_in_tx(
     root: &Task,
     actor: &str,
     audit_basis: &str,
-    withdraw_moot_parent_question: bool,
+    mode: ParentRevisionReconcileMode,
 ) -> Result<bool> {
     if root.parked_at.is_some() || crate::parking::is_parked(conn, &root.id)? {
         return Ok(false);
@@ -112,13 +160,7 @@ fn reconcile_root_in_tx(
     if has_open_protected_gate_question(conn, &root.id)? {
         return Ok(false);
     }
-    // Watcher-owned transient review-phase signals (`ci_failure` / `merge_conflict`)
-    // already route into Review and are retired by `ci_watch`, `conflict_watch`,
-    // `rearm_audited_queue_failure`, and `try_retire_cleared_blocking_signal`
-    // (for example queue-side eviction attempts that must stay blocked until a
-    // fix commit is pushed). Only an explicit revision start overrides them here.
-    if !withdraw_moot_parent_question && matches!(root.blocked_reason.as_deref(), Some("ci_failure" | "merge_conflict"))
-    {
+    if !can_lift_blocked_reason(root, mode) {
         return Ok(false);
     }
     if !has_dispatched_or_running_descendant_revision(conn, &root.id)? {
@@ -127,7 +169,7 @@ fn reconcile_root_in_tx(
 
     let now = now_string();
     if has_open_blocking_worker_question(conn, &root.id)? {
-        if !withdraw_moot_parent_question {
+        if mode != ParentRevisionReconcileMode::ExplicitStart {
             return Ok(false);
         }
         withdraw_moot_parent_questions_in_tx(conn, &root.id, &now)?;
