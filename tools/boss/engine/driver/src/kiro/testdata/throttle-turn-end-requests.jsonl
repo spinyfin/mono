@@ -1,0 +1,5 @@
+{"id":"throttled-turn-start","timestamp":"2026-12-14T02:41:07.512Z","payload":{"type":"turn_start","turnId":"throttled-turn"}}
+{"id":"throttled-turn-assistant","timestamp":"2026-12-14T03:32:11.204Z","payload":{"type":"assistant","turnId":"throttled-turn","content":[{"type":"text","text":"Addressing the remaining review findings."}]}}
+{"id":"throttled-turn-display-error","timestamp":"2026-12-14T03:32:19.833Z","payload":{"type":"session_metadata","message":"displayError","value":{"message":"You're sending requests faster than your rate limit allows. Wait a moment before trying again, or run fewer sessions at the same time. (Request ID: f97c6914-47af-46ec-8560-61dbfda4815f)","errorType":"ClientThrottleError","retryErrorType":"THROTTLING"}}}
+{"id":"throttled-turn-end","timestamp":"2026-12-14T03:32:19.846Z","payload":{"type":"turn_end","turnId":"throttled-turn","stopReason":"error"}}
+{"id":"throttled-turn-orphaned-user","timestamp":"2026-12-14T03:32:19.846Z","payload":{"type":"user","content":[]}}

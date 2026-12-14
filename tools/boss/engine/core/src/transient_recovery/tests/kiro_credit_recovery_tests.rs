@@ -667,3 +667,6 @@ mod regressions;
 
 #[path = "kiro_network_recovery_tests.rs"]
 mod network_tests;
+
+#[path = "kiro_throttle_turn_tests.rs"]
+mod throttle_turn_tests;

@@ -4,7 +4,9 @@ pub const MESSAGE: &str =
     "You're using credits faster than your rate limit allows. Please wait a few minutes before trying again.";
 
 pub fn is_credit_rate_limit(text: &str) -> bool {
-    text.contains(MESSAGE) || text.to_ascii_lowercase().contains("credit_consumption_rate_exceeded")
+    text.contains(MESSAGE)
+        || super::throttle_turn::is_throttle_evidence(text)
+        || text.to_ascii_lowercase().contains("credit_consumption_rate_exceeded")
 }
 
 pub fn from_pane(text: &str) -> Option<String> {

@@ -316,3 +316,23 @@ filegroup(
     srcs = ["src/kiro/testdata/acceptance-permissions.jsonl"],
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
+
+# Recorded Kiro turns that ended on a structured throttle refusal, replayed by
+# the engine's recovery tests.
+filegroup(
+    name = "kiro_throttle_turn_end_requests",
+    srcs = ["src/kiro/testdata/throttle-turn-end-requests.jsonl"],
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "kiro_throttle_turn_end_credits",
+    srcs = ["src/kiro/testdata/throttle-turn-end-credits.jsonl"],
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+    ],
+)

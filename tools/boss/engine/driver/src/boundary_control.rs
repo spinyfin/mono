@@ -28,6 +28,12 @@ pub trait BoundaryControl: Send + Sync {
     fn prepare_failed_turn_retry(&self, _pane: &str) -> anyhow::Result<()> {
         anyhow::bail!("driver does not support failed-turn recovery")
     }
+    /// After a native turn ended on a provider throttle, release only the
+    /// driver's own un-started placeholder prompt so the same session can take
+    /// a continuation. Must not admit over a real pending prompt.
+    fn prepare_throttled_turn_retry(&self) -> anyhow::Result<()> {
+        anyhow::bail!("driver does not support throttled-turn recovery")
+    }
     fn authorize_input(&self, text: &str) -> anyhow::Result<()>;
     /// Release only this delivery's unconsumed reservation after a transport error.
     fn revoke_input(&self, _text: &str) -> anyhow::Result<()> {

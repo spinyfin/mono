@@ -251,8 +251,9 @@ fn parse_native_payload(raw: &Value) -> NativePayload {
                 value: payload.get("value").cloned().unwrap_or(Value::Null),
             }
         }
+        // Some records (`displayError`) name themselves in `message`, not `key`.
         "session_metadata" => NativePayload::SessionMetadata {
-            key: opt_str(payload, "key"),
+            key: opt_str(payload, "key").or_else(|| opt_str(payload, "message")),
             value: payload.get("value").cloned().unwrap_or(Value::Null),
         },
         "ContextualHookInvoked" => NativePayload::Hook {

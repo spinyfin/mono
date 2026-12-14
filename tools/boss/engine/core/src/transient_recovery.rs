@@ -120,11 +120,11 @@
 //! sweep falls back to orphan+respawn.
 
 mod kiro_credit_recovery;
-mod workers;
-pub use workers::{NoopWorkerNudger, RecoveryWorkers, ResumeTurnError, TransientRecoveryReaper, WorkerNudger};
 mod provider_requeue;
+mod workers;
 
 pub use kiro_credit_recovery::CreditRecoveryThrottle;
+pub use workers::{NoopWorkerNudger, RecoveryWorkers, ResumeTurnError, TransientRecoveryReaper, WorkerNudger};
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -169,6 +169,7 @@ pub(crate) const TRANSCRIPT_TAIL_MAX_BYTES: u64 = 256 * 1024;
 /// Clip error strings to this many bytes before putting them on a
 /// dispatch event or attention item.
 const ERROR_CLIP_BYTES: usize = 240;
+
 
 /// Counts from one pass; logged at `info` when anything happened.
 #[derive(Debug, Default, PartialEq, Eq)]

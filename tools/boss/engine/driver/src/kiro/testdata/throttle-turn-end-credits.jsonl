@@ -1,0 +1,6 @@
+{"id":"throttled-turn-start","timestamp":"2026-12-14T03:05:44.090Z","payload":{"type":"turn_start","turnId":"throttled-turn"}}
+{"id":"throttled-turn-tool-call","timestamp":"2026-12-14T03:55:58.311Z","payload":{"type":"tool_call","turnId":"throttled-turn","toolCallId":"throttled-turn-call","toolName":"execute_bash","args":{"command":"jj resolve --list"}}}
+{"id":"throttled-turn-tool-result","timestamp":"2026-12-14T03:56:01.927Z","payload":{"type":"tool_result","turnId":"throttled-turn","toolCallId":"throttled-turn-call","content":"Cargo.lock    2-sided conflict","status":"success"}}
+{"id":"throttled-turn-display-error","timestamp":"2026-12-14T03:56:03.041Z","payload":{"type":"session_metadata","message":"displayError","value":{"message":"You're using credits faster than your rate limit allows. Please wait a few minutes before trying again. (Request ID: fe1d6ba0-044f-4fc6-973f-6eee6f258411)","errorType":"ClientThrottleError","retryErrorType":"THROTTLING"}}}
+{"id":"throttled-turn-end","timestamp":"2026-12-14T03:56:03.052Z","payload":{"type":"turn_end","turnId":"throttled-turn","stopReason":"error"}}
+{"id":"throttled-turn-orphaned-user","timestamp":"2026-12-14T03:56:03.052Z","payload":{"type":"user","content":[]}}

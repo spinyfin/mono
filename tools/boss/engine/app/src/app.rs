@@ -2429,6 +2429,24 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
             .map_err(|error| format!("{error:#}"))
     }
 
+    async fn resume_throttled_turn_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+        let control = self
+            .boundary_control_for_run(run_id)
+            .ok_or("no native boundary control")?;
+        // The throttled turn already ended; Escape cannot settle Kiro's
+        // un-started placeholder prompt, so release it instead of interrupting.
+        if !control.input_ready().map_err(|error| error.to_string())? {
+            control
+                .prepare_throttled_turn_retry()
+                .map_err(|error| error.to_string())?;
+        }
+        self.nudge_worker(run_id, text).await
+    }
+
+    fn feature_enabled(&self, flag: &str) -> bool {
+        self.feature_flags.is_enabled(flag)
+    }
+
     async fn interrupt_credit_worker(&self, run_id: &str) -> Result<(), String> {
         self.interrupt_worker_pane(run_id)
             .await

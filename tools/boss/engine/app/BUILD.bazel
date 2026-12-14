@@ -98,6 +98,8 @@ rust_test(
         "//tools/boss/engine/core:runtime_test_support": "boss_engine_runtime",
     },
     compile_data = [
+        "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
+        "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
         "//tools/boss/engine/work-db:experiment_comparison_seed",
     ],
@@ -125,6 +127,8 @@ rust_test(
     rustc_env = {
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
         "BOSS_EXPERIMENT_SCALE_SQL": "$(execpath //tools/boss/engine/work-db:experiment_comparison_seed)",
+        "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
+        "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
     },
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],

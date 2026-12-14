@@ -4,11 +4,11 @@ use super::{
     approval_watch::{ApprovalWatch, PermissionRelayFailure},
     native_admission::NativeAdmission,
     progress::KiroBinding,
-    turn_boundary::{TurnLedger, is_parent_record, record_key},
+    turn_boundary::{TurnLedger, is_parent_record, record_key, terminal_reason},
 };
 use anyhow::ensure;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
@@ -23,12 +23,65 @@ pub(super) struct NativeRecords {
     pub pending_user: bool,
     pub admission: NativeAdmission,
     pub approvals: ApprovalWatch,
+    /// Stop reason of the most recently settled parent turn.
+    pub last_stop_reason: Option<String>,
+    /// The trailing `user` record that has not yet started a turn.
+    pending_prompt: Option<PendingPrompt>,
     identity: Option<(u64, u64)>,
     offset: u64,
     seen: VecDeque<String>,
 }
 
+/// A native `user` record awaiting its `turn_start`.
+#[derive(Clone)]
+pub(super) struct PendingPrompt {
+    key: String,
+    /// Kiro wrote it with no text right after a turn that ended in error.
+    orphaned_by_error: bool,
+}
+
+/// Acknowledged empty prompts Kiro left behind after a throttled turn.
+pub(super) const ORPHANED_PROMPTS: &str = "throttle-orphaned-prompts.json";
+
+pub(super) fn orphaned_prompt_acks(run: &str) -> anyhow::Result<BTreeSet<String>> {
+    let path = super::home::control_dir_for_run(run)?.join(ORPHANED_PROMPTS);
+    if super::home::check_private_entry(&path).is_err() {
+        return Ok(BTreeSet::new());
+    }
+    Ok(std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default())
+}
+
+/// Native user content with no text: an empty string, list or text parts.
+fn is_blank_prompt(content: &serde_json::Value) -> bool {
+    match content {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(text) => text.trim().is_empty(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .all(|item| item["text"].as_str().is_some_and(|text| text.trim().is_empty())),
+        _ => false,
+    }
+}
+
 impl NativeRecords {
+    /// Key of an un-started empty prompt Kiro wrote after an error turn_end.
+    /// Such a record never acquires a turn_start and no hook admitted it.
+    pub fn orphaned_prompt(&self) -> Option<&str> {
+        self.pending_prompt
+            .as_ref()
+            .filter(|prompt| self.pending_user && prompt.orphaned_by_error)
+            .map(|prompt| prompt.key.as_str())
+    }
+
+    fn apply_orphaned_prompt_acks(&mut self, acks: &BTreeSet<String>) {
+        if self.orphaned_prompt().is_some_and(|key| acks.contains(key)) {
+            self.pending_user = false;
+        }
+    }
+
     fn refresh(&mut self, binding: &KiroBinding) -> anyhow::Result<bool> {
         let Some((bound, path)) = binding.bound()? else {
             return Ok(false);
@@ -51,6 +104,7 @@ impl NativeRecords {
             }
         }
         let refused = TurnLedger::credit_refusals(&binding.0)?;
+        let acks = orphaned_prompt_acks(&binding.0)?;
         self.ledger.apply_refused_turns(&refused);
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file);
@@ -58,6 +112,7 @@ impl NativeRecords {
         while reader.read_until(b'\n', &mut line)? != 0 {
             if !line.ends_with(b"\n") {
                 self.ledger.apply_refused_turns(&refused);
+                self.apply_orphaned_prompt_acks(&acks);
                 return Ok(false);
             }
             let count = line.len() as u64;
@@ -81,8 +136,23 @@ impl NativeRecords {
                     self.admission
                         .observe(payload, boundary && payload["type"] == "turn_start");
                     match payload["type"].as_str() {
-                        Some("user") => self.pending_user = true,
-                        Some("turn_start") if boundary => self.pending_user = false,
+                        Some("user") => {
+                            let orphaned_by_error = self.ledger.active.is_none()
+                                && self.last_stop_reason.as_deref() == Some("error")
+                                && is_blank_prompt(&payload["content"]);
+                            self.pending_user = true;
+                            self.pending_prompt = Some(PendingPrompt {
+                                key: key.clone(),
+                                orphaned_by_error,
+                            });
+                        }
+                        Some("turn_start") if boundary => {
+                            self.pending_user = false;
+                            self.pending_prompt = None;
+                        }
+                        _ if boundary => {
+                            self.last_stop_reason = terminal_reason(payload).map(str::to_owned);
+                        }
                         _ => {}
                     }
                     self.seen.push_back(key);
@@ -94,6 +164,7 @@ impl NativeRecords {
             self.offset += count;
         }
         self.ledger.apply_refused_turns(&refused);
+        self.apply_orphaned_prompt_acks(&acks);
         ensure!(
             reader.get_ref().metadata()?.ino() == identity.1,
             "Kiro native descriptor changed"

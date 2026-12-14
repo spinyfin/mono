@@ -63,6 +63,7 @@ pub mod profile;
 mod progress;
 pub mod quota;
 pub mod retry_log;
+pub mod throttle_turn;
 mod transcript;
 mod turn_boundary;
 mod turn_end_recovery;
