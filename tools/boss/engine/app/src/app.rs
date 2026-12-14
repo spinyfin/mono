@@ -654,6 +654,11 @@ struct ServerStateOverrides {
     /// over spoke hosts without hub configuration. Injecting a database alone does not.
     #[builder(default)]
     skip_hub_installation: bool,
+    /// Stable-bin-dir candidate for spawn-time `boss-event` resolution.
+    /// Production passes the state-root `bin`; fixture engines pass `None`
+    /// so workers resolve the checkout's build instead of the installed
+    /// engine's shim under the inherited `$HOME`. `None` in tests.
+    boss_event_stable_bin_dir: Option<PathBuf>,
     /// Fake utility-model provider. `None` uses `cfg.utility_model()`.
     utility_model: Option<Arc<dyn boss_engine_utility_model::UtilityModel>>,
     /// Local flag and experiment registries for tests that must not borrow
@@ -1266,6 +1271,7 @@ impl ServerState {
             coordinator_tmux: coordinator_tmux_override,
             coordinator_working_directory: coordinator_working_directory_override,
             skip_hub_installation,
+            boss_event_stable_bin_dir,
             utility_model: utility_model_override,
             feature_flag_registries: feature_flag_registries_override,
         } = overrides;
@@ -1712,11 +1718,14 @@ impl ServerState {
         ) = match execution_runner_override {
             Some(runner) => (runner, None),
             None => {
-                let pane_runner = Arc::new(boss_engine_runtime::runner::PaneSpawnRunner::new(
-                    cfg.clone(),
-                    work_db.clone(),
-                    feature_flags.clone(),
-                ));
+                let pane_runner = Arc::new(
+                    boss_engine_runtime::runner::PaneSpawnRunner::new_with_boss_event_stable_bin_dir(
+                        cfg.clone(),
+                        work_db.clone(),
+                        feature_flags.clone(),
+                        boss_event_stable_bin_dir,
+                    ),
+                );
                 (pane_runner.clone(), Some(pane_runner))
             }
         };

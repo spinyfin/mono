@@ -781,13 +781,13 @@ impl PaneSpawnRunner {
         let workspace = std::env::var_os(boss_engine_worker_bin::BUILD_WORKSPACE_DIRECTORY_ENV).map(PathBuf::from);
         let env_override = std::env::var_os("BOSS_EVENT_BIN").map(PathBuf::from);
         let boss_bin_dir = std::env::var_os(boss_engine_worker_bin::BOSS_BIN_DIR_ENV).map(PathBuf::from);
-        let stable_bin_dir = boss_log_files::default_state_root().map(|root| root.join("bin"));
+        let stable_bin_dir = self.cfg.boss_event_stable_bin_dir.as_deref();
         resolve_boss_event_binary(
             &engine_path,
             workspace.as_deref(),
             env_override.as_deref(),
             boss_bin_dir.as_deref(),
-            stable_bin_dir.as_deref(),
+            stable_bin_dir,
         )
         .unwrap_or_else(|| {
             panic!(

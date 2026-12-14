@@ -4,7 +4,7 @@ use crate::work::{WorkDb, WorkExecution, WorkItem};
 use crate::worker_setup::WorkerKind;
 use anyhow::{Context, Result};
 use boss_execution_runner::host::{DriverSignals, GuardScripts, RunnerConfig, RunnerHost, RunnerHostFactory};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 pub struct PaneSpawnRunner {
@@ -18,6 +18,20 @@ impl PaneSpawnRunner {
         work_db: Arc<WorkDb>,
         flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     ) -> Self {
+        Self::new_with_boss_event_stable_bin_dir(cfg, work_db, flags, None)
+    }
+
+    /// Construct a runner with the stable-bin-dir candidate used for
+    /// spawn-time `boss-event` resolution. Production passes the state-root
+    /// `bin`; fixture engines pass `None` so the inherited production `$HOME`
+    /// cannot supply the installed engine's shim ahead of this checkout's
+    /// runfiles / bazel-bin build.
+    pub fn new_with_boss_event_stable_bin_dir(
+        cfg: Arc<crate::config::RuntimeConfig>,
+        work_db: Arc<WorkDb>,
+        flags: Arc<crate::feature_flags::FeatureFlagsStore>,
+        boss_event_stable_bin_dir: Option<PathBuf>,
+    ) -> Self {
         let config = RunnerConfig::builder()
             .events_socket_path(crate::runner::bound_events_socket_path(&cfg))
             .maybe_frontend_socket_path(crate::runner::bound_frontend_socket_path(&cfg))
@@ -27,6 +41,7 @@ impl PaneSpawnRunner {
             .rollout_discovery_timeout(crate::agent_jsonl_discovery::DISCOVERY_TIMEOUT)
             .utility(cfg.utility_model())
             .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
+            .maybe_boss_event_stable_bin_dir(boss_event_stable_bin_dir)
             .build();
         Self {
             runner: boss_execution_runner::PaneSpawnRunner::new(Arc::new(config), work_db.clone(), flags),

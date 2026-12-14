@@ -651,6 +651,7 @@ async fn serve_scoped(
             merge_probe: overrides.merge_probe,
             worker_registry: overrides.worker_registry,
             tmux: overrides.tmux,
+            boss_event_stable_bin_dir: super::server_post_bind::boss_event_stable_bin_dir(isolation.is_test_fixture),
             ..Default::default()
         },
     )?;
@@ -1070,75 +1071,25 @@ async fn serve_scoped(
 
     post_bind.mark("conflict_ladder_orphan_recovery");
 
-    // Install boss-event to a stable location and heal existing worker
-    // settings.json files. This ensures that hook paths baked into worker
-    // settings.json survive a `bazel clean` or workspace re-lease.
-    //
-    // Resolution at install time intentionally skips the stable-bin-dir
-    // candidate (pass None) so we always copy the real binary from its
-    // original source rather than potentially re-copying a previous install.
-    //
-    // If boss-event cannot be located (None), log a warning and skip the
-    // install+heal step — the first worker spawn will hard-fail with a
-    // clear error message rather than silently baking a bare name.
-    let stable_boss_event_path_opt: Option<PathBuf> = {
-        let engine_path = std::env::current_exe().unwrap_or_default();
-        let workspace_dir = std::env::var_os("BUILD_WORKSPACE_DIRECTORY").map(PathBuf::from);
-        let env_override = std::env::var_os("BOSS_EVENT_BIN").map(PathBuf::from);
-        let boss_bin_dir = std::env::var_os("BOSS_BIN_DIR").map(PathBuf::from);
-        match boss_execution_runner::resolve_boss_event_binary(
-            &engine_path,
-            workspace_dir.as_deref(),
-            env_override.as_deref(),
-            boss_bin_dir.as_deref(),
-            None,
-        ) {
-            Some(current_shim) => {
-                if let Some(home) = std::env::var_os("HOME") {
-                    let stable_bin_dir = PathBuf::from(home).join("Library/Application Support/Boss/bin");
-                    match boss_execution_runner::install_boss_event_to_stable_bin(&current_shim, &stable_bin_dir) {
-                        Ok(stable) => {
-                            tracing::info!(
-                                stable_path = %stable.display(),
-                                source_path = %current_shim.display(),
-                                "boss-event installed to stable bin dir",
-                            );
-                            Some(stable)
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                ?err,
-                                source_path = %current_shim.display(),
-                                "failed to install boss-event to stable bin dir; \
-                                 new workers will use the resolved path",
-                            );
-                            Some(current_shim)
-                        }
-                    }
-                } else {
-                    Some(current_shim)
-                }
-            }
-            None => {
-                tracing::warn!(
-                    "boss-event binary not found at engine startup (checked BOSS_EVENT_BIN, \
-                     BOSS_BIN_DIR, runfiles, bazel-bin, and engine-sibling); \
-                     skipping stable-install and settings heal. \
-                     Worker spawns will hard-fail until boss-event is resolvable."
-                );
-                None
-            }
-        }
-    };
-
+    // Production engines copy boss-event into the application-support bin
+    // directory and heal worker settings.json files so hook paths survive a
+    // `bazel clean`. Fixture engines skip those writes: they inherit the
+    // real HOME/TMPDIR, so the copy would overwrite the installed engine's
+    // shim and the heal would rewrite live workers' hook paths.
+    let stable_boss_event_path_opt = super::server_post_bind::install_stable_boss_event(isolation.is_test_fixture);
     post_bind.mark("boss_event_install");
 
-    let worker_settings_heal_handle =
-        super::server_post_bind::spawn_worker_settings_heal(&server_state, stable_boss_event_path_opt);
+    let worker_settings_heal_handle = super::server_post_bind::spawn_worker_settings_heal(
+        &server_state,
+        stable_boss_event_path_opt,
+        isolation.is_test_fixture,
+    );
     post_bind.mark("worker_settings_heal_spawned");
 
     // Complete the reap before pollers, watchers, or handlers can acquire leases.
-    super::server_post_bind::reap_ladder_leases(&server_state).await;
+    // Fixture engines skip it: the reap matches by hostname against the real
+    // cube pool and can force-release a live production engine's short lease.
+    super::server_post_bind::reap_ladder_leases(&server_state, isolation.is_test_fixture).await;
     post_bind.mark("ladder_lease_reap");
 
     // Adopt tmux-hosted workers that survived the restart before the

@@ -73,7 +73,7 @@ enum BossCoordinatorChatLiveCapture {
         let generation = chat.generation
         let afterSeq = chat.lastSeq
         chat.draft = prompt
-        chat.submitDraft()
+        try requireSubmitted(chat.submitDraft(), turn: turn, reason: chat.sendUnavailableReason)
         recorder.record("send-\(turn)")
         var capturedStreaming = false
         try await wait("turn \(turn)", recorder: recorder) {
@@ -128,6 +128,14 @@ enum BossCoordinatorChatLiveCapture {
 
     private static func stepPath(_ path: String, suffix: String) -> String {
         URL(fileURLWithPath: path).deletingPathExtension().path + "-\(suffix).png"
+    }
+
+    /// Fails immediately when the composer refused the send, instead of
+    /// waiting the turn timeout as if the prompt had gone out.
+    static func requireSubmitted(_ submitted: Bool, turn: Int, reason: String?) throws {
+        guard submitted else {
+            throw Failure("could not send turn \(turn): \(reason ?? "composer refused the send")")
+        }
     }
 
     static func completedHumanTurn(_ items: [CoordinatorChatItem], afterSeq: UInt64) throws -> Bool {
