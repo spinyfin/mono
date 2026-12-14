@@ -647,7 +647,7 @@ pub(crate) async fn run_runs_command(command: RunsCommand, ctx: &RunContext) -> 
 /// relative duration (`30m`, `6h`, `2d`, `2w`, `1h30m`), RFC3339 timestamp,
 /// `YYYY-MM-DD` (UTC start of day), or Unix epoch integer, resolved against `now`.
 pub(crate) fn parse_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> {
-    boss_client::stuck_report::parse_time_spec_secs(input, now, true, false)
+    boss_client::parse_time_spec_secs(input, now, true, false)
         .map_err(|err| CliError::usage(format!("could not parse {input:?}: {err}")))
 }
 
@@ -655,7 +655,7 @@ pub(crate) fn parse_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> 
 /// midnight) semantics for date-only `YYYY-MM-DD` inputs so `--since D --until D`
 /// covers the full UTC day `D`.
 pub(crate) fn parse_until_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> {
-    boss_client::stuck_report::parse_time_spec_secs(input, now, true, true)
+    boss_client::parse_time_spec_secs(input, now, true, true)
         .map_err(|err| CliError::usage(format!("could not parse {input:?}: {err}")))
 }
 

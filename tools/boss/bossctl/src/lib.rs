@@ -539,11 +539,13 @@ enum DispatchAction {
         /// Only include items that entered their current stuck or parked state
         /// (or last changed state) at or after this time, and scope question
         /// counts to the same window. Accepts relative durations (30m/6h/2d/7d),
-        /// RFC3339, YYYY-MM-DD, or Unix epoch. Omit for all stuck/parked items.
+        /// RFC3339, YYYY-MM-DD, or Unix epoch.
         #[arg(long)]
         since: Option<String>,
         /// Only include items that have been in their current stuck or parked
-        /// state for at least this duration (e.g. 1h, 7d).
+        /// state for at least this duration (e.g. 0s, 1h, 7d). Defaults to 7d
+        /// when neither `--since` nor `--min-age` is given (0s when `--since` is
+        /// set).
         #[arg(long = "min-age")]
         min_age: Option<String>,
     },

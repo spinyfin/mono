@@ -1,26 +1,9 @@
 //! Shared CLI request and presentation for the stuck report.
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use boss_protocol::{FrontendEvent, FrontendRequest, StuckReport};
 
-/// Parse a `--since` / `--until` / `--updated-since` / `--created-since` bound
-/// into whole Unix epoch seconds, delegating to
-/// [`boss_log_files::parse_time_spec`] with a checked conversion.
-///
-/// When `date_end_of_day` is `true`, a date-only `YYYY-MM-DD` resolves to the
-/// exclusive next-UTC-midnight second (`YYYY-MM-(DD+1)T00:00:00Z`), so
-/// second-resolution `[since, until)` windows include the entire named day.
-pub fn parse_time_spec_secs(value: &str, now_secs: i64, relative_is_past: bool, date_end_of_day: bool) -> Result<i64> {
-    let now_ms = u128::try_from(now_secs)
-        .context("reference timestamp must be non-negative")?
-        .saturating_mul(1_000);
-    let ms = boss_log_files::parse_time_spec(value, now_ms, relative_is_past, date_end_of_day)?;
-    let secs = if date_end_of_day {
-        ms.div_ceil(1_000)
-    } else {
-        ms / 1_000
-    };
-    i64::try_from(secs).with_context(|| format!("timestamp `{value}` out of range"))
-}
+/// Default minimum age applied when neither `--since` nor `--min-age` is given (7 days).
+pub const DEFAULT_MIN_AGE_SECS: i64 = 7 * 86_400;
 
 pub fn minimum_age(raw: &str) -> Result<i64> {
     let seconds = boss_engine_utils::duration::parse_compact_duration_secs(raw).map_err(anyhow::Error::msg)?;
@@ -29,12 +12,28 @@ pub fn minimum_age(raw: &str) -> Result<i64> {
 
 pub fn entered_since(raw: &str) -> Result<i64> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    parse_time_spec_secs(raw, now, true, false)
+    crate::parse_time_spec_secs(raw, now, true, false)
+}
+
+/// Resolve CLI `--since` and `--min-age` flags into `(minimum_age_secs, entered_since_epoch_s)`.
+///
+/// When neither flag is supplied, a 7-day minimum age is applied so a bare
+/// `boss report stuck` / `bossctl dispatch stuck` keeps showing long-stuck
+/// items rather than everything that stalled moments ago. When `--since` is
+/// supplied without `--min-age`, `minimum_age_secs` defaults to 0 so recent
+/// items are not hidden behind the 7-day floor.
+pub fn resolve_filters(since: Option<&str>, min_age: Option<&str>) -> Result<(i64, Option<i64>)> {
+    let entered_since_epoch_s = since.map(entered_since).transpose()?;
+    let minimum_age_secs = match min_age {
+        Some(raw) => minimum_age(raw)?,
+        None if entered_since_epoch_s.is_none() => DEFAULT_MIN_AGE_SECS,
+        None => 0,
+    };
+    Ok((minimum_age_secs, entered_since_epoch_s))
 }
 
 pub async fn fetch(client: &mut crate::BossClient, since: Option<&str>, min_age: Option<&str>) -> Result<StuckReport> {
-    let entered_since_epoch_s = since.map(entered_since).transpose()?;
-    let minimum_age_secs = min_age.map(minimum_age).transpose()?.unwrap_or(0);
+    let (minimum_age_secs, entered_since_epoch_s) = resolve_filters(since, min_age)?;
     match client
         .send_request(&FrontendRequest::GetStuckReport {
             minimum_age_secs,
@@ -268,12 +267,18 @@ mod tests {
             .unconverted_declared_blockers(0)
             .build();
         assert!(render(&bare_default_report).contains("Questions filed (last 604800s): 3"));
-        // Verify checked conversion and end-of-day semantics on the shared parser.
-        let since = parse_time_spec_secs("2026-07-01", 2_000_000_000, true, false).unwrap();
-        let until = parse_time_spec_secs("2026-07-01", 2_000_000_000, true, true).unwrap();
-        assert_eq!(since, 1_782_864_000);
-        assert_eq!(until, 1_782_950_400);
-        assert!(parse_time_spec_secs("999999999999999999999999", 2_000_000_000, true, false).is_err());
+        // Bare call defaults to 7d minimum age; `--since` drops the floor to 0s;
+        // explicit `--min-age` overrides either.
+        assert_eq!(resolve_filters(None, None).unwrap(), (DEFAULT_MIN_AGE_SECS, None));
+        assert_eq!(
+            resolve_filters(Some("2026-07-01"), None).unwrap(),
+            (0, Some(1_782_864_000))
+        );
+        assert_eq!(resolve_filters(None, Some("0s")).unwrap(), (0, None));
+        assert_eq!(
+            resolve_filters(Some("2026-07-01"), Some("1h")).unwrap(),
+            (3_600, Some(1_782_864_000))
+        );
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(
             serde_json::from_str::<StuckReport>(&json)

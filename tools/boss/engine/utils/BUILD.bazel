@@ -46,6 +46,7 @@ rust_library(
         "//tools/boss/engine/usage-report:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/github_tracker:__pkg__",
+        "//tools/boss/log-files:__pkg__",
     ],
     deps = ["//lib/rust/workspace_procs"] + all_crate_deps(normal = True),
 )
