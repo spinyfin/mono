@@ -630,8 +630,14 @@ final class CoordinatorChatFollowTests: XCTestCase {
         if scrollUp {
             XCTAssertEqual(probe.scrollCommands, commandsBeforeReply)
             XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1)
-            fixture.model.draft = "Send again to resume following"
+            fixture.model.draft = "Send while continuing to read history"
             XCTAssertTrue(fixture.model.submitDraft())
+            settle(host)
+            XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1)
+            try AccessibilityTestHelpers.withAccessibilityTree {
+                let jump = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("coordinator-chat-jump-to-latest", in: host))
+                XCTAssertTrue(AccessibilityTestHelpers.performPress(jump))
+            }
             settle(host)
             assertAtBottom(scroll)
             fixture.model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(

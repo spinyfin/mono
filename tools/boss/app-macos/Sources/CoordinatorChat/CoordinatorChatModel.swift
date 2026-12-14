@@ -684,7 +684,7 @@ final class CoordinatorChatModel: ObservableObject {
     /// status updates and replays do not move a resting viewport.
     @Published private(set) var scrollVersion: UInt64 = 0
 
-    /// Explicit sends re-pin the transcript even while reading older replies.
+    /// New outgoing messages request following only while already pinned.
     /// Echoes, reconnect retries and ordinary content updates must not do so.
     @Published private(set) var sendScrollVersion: UInt64 = 0
 
@@ -1427,6 +1427,13 @@ final class CoordinatorChatModel: ObservableObject {
     // MARK: - Applying Engine Events
 
     func apply(_ event: CoordinatorChatTopicEvent) {
+        if CoordinatorChatFollowState.traceEnabled {
+            switch event.update {
+            case let .item(item): print("CHAT_MODEL item id=\(item.id) seq=\(item.updatedSeq) scrollVersion=\(scrollVersion)")
+            case let .delta(delta): print("CHAT_MODEL delta id=\(delta.itemId) seq=\(delta.seq) scrollVersion=\(scrollVersion)")
+            case .state: print("CHAT_MODEL state scrollVersion=\(scrollVersion)")
+            }
+        }
         if !event.generation.isEmpty,
            let currentGeneration = generation,
            event.generation != currentGeneration {

@@ -719,7 +719,7 @@ enum BossCoordinatorChatCapture {
         ]
     }
 
-    private static func writeFixturePNG() -> URL? {
+    static func writeFixturePNG() -> URL? {
         let width = 80
         let height = 48
         guard let rep = NSBitmapImageRep(

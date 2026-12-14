@@ -32,11 +32,14 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                         catchUpAtMeasuredEdge = false
                         followsMeasuredEdge = true
                     }
-                    requestTarget()
+                    requestTarget(trigger: "layout")
                 }
                 follow.renderProbe = renderProbe
                 renderProbe?.isFollowing = { follow.isFollowing }
-                renderProbe?.scrollToEdge = { position.scrollTo(edge: $0) }
+                renderProbe?.scrollToEdge = { edge in
+                    follow.trace("probe anchor=\(edge)")
+                    position.scrollTo(edge: edge)
+                }
             }
             .onDisappear {
                 follow.layoutChanged = nil
@@ -48,6 +51,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 renderProbe?.noteScrollPhase(phase)
                 let beginsUserScroll = (phase == .interacting || phase == .decelerating)
                     && !follow.isUserScrolling
+                follow.trace("phase=\(phase) clearAnchor=\(beginsUserScroll)")
                 if beginsUserScroll { position = ScrollPosition(idType: String.self) }
                 let wasUserScrolling = follow.isUserScrolling
                 follow.phaseChanged(phase, geometry: CoordinatorChatScrollGeometry(context.geometry))
@@ -55,27 +59,28 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 // rows. Resume at the measured edge when the gesture ends.
                 if phase == .idle, wasUserScrolling, follow.shouldFollowLayout {
                     followsMeasuredEdge = true
-                    requestTarget()
+                    requestTarget(trigger: "idle")
                 }
             }
-            .onChange(of: contentVersion, initial: true) { _, _ in requestTarget(resetToTarget: true) }
+            .onChange(of: contentVersion, initial: true) { _, _ in requestTarget(trigger: "content", resetToTarget: true) }
             .onChange(of: sendVersion) { _, _ in
-                follow.pinToBottom()
-                pendingEdgeCatchUp = follow.repinnedFromUnpinned
-                requestTarget(resetToTarget: true)
+                // Sending is an append, not an explicit jump out of history.
+                requestTarget(trigger: "send", resetToTarget: true)
             }
             .onChange(of: follow.pinVersion) { _, _ in
                 pendingEdgeCatchUp = follow.repinnedFromUnpinned
-                requestTarget(resetToTarget: true)
+                requestTarget(trigger: "pin", resetToTarget: true)
             }
     }
 
-    private func requestTarget(resetToTarget: Bool = false) {
+    private func requestTarget(trigger: String, resetToTarget: Bool = false) {
+        follow.trace("request caller=ScrollFollowing trigger=\(trigger) version=\(contentVersion) send=\(sendVersion)")
         if resetToTarget {
             followsMeasuredEdge = false
             catchUpAtMeasuredEdge = false
         }
         follow.scheduleCatchUpIfNeeded {
+            follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(contentVersion) anchor=\(followsMeasuredEdge ? "edge" : "marker")")
             renderProbe?.scrollCommands += 1
             if followsMeasuredEdge {
                 position.scrollTo(edge: .bottom)
