@@ -144,6 +144,14 @@ closing the event:
   or `--work-kind` to tighten scope or place it in the right project). Accepted
   tasks are always created with autostart off (parked in the backlog) so the
   human decides when to start them.
+- Decide `--depends-on-origin=<true|false>` explicitly on `accept` and `forward`
+  after checking the originating PR diff: pass `--depends-on-origin=true` ONLY
+  when the follow-up genuinely builds on unmerged code introduced by the
+  originating PR. Pass `--depends-on-origin=false` (overriding any mistaken
+  worker `proposed_depends_on_origin`) whenever the follow-up fixes a regression
+  or defect on `main`, unblocks CI on the originating PR, or is otherwise
+  independent of the originating PR's unmerged changes. Never gate a `main` fix
+  behind the PR or review item that discovered it.
 - Forward a proposal to the human as a Yes/No decision card with
   `boss gatekeeper followup forward <event-id> <proposal-or-attention-id> --question "..." --explanation-file scratch/...`
   when it is a judgment call: policy or architecture changes, unclear value, or

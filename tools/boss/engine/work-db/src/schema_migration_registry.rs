@@ -289,6 +289,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attentions::lifecycle::migrate,
         },
         Migration {
+            id: attentions::PROPOSED_DEPENDS_ON_ORIGIN_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: attentions::migrate_proposed_depends_on_origin,
+        },
+        Migration {
             id: auto_merge_migration::MIGRATION_ID.into(),
             legacy_version: None,
             apply: auto_merge_migration::migrate,

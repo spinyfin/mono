@@ -1248,6 +1248,32 @@ fn payload_for_followup_task_pins_wire_shape() {
             "proposed_work_kind": "chore",
         })
     );
+
+    let (_, with_flag, _) = payload_for(command_for(&[
+        "followup-task",
+        "--name",
+        "n",
+        "--description",
+        "d",
+        "--rationale",
+        "r",
+        "--depends-on-origin",
+    ]))
+    .unwrap();
+    assert_eq!(with_flag["depends_on_origin"], serde_json::json!(true));
+
+    let (_, explicit_false, _) = payload_for(command_for(&[
+        "followup-task",
+        "--name",
+        "n",
+        "--description",
+        "d",
+        "--rationale",
+        "r",
+        "--depends-on-origin=false",
+    ]))
+    .unwrap();
+    assert_eq!(explicit_false["depends_on_origin"], serde_json::json!(false));
 }
 
 #[test]

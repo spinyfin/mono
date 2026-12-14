@@ -173,14 +173,18 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
             let rationale = reader.required_text("rationale", MAX_SHORT_FIELD_CHARS);
             let proposed_effort = reader.optional_enum("proposed_effort");
             let proposed_work_kind = reader.optional_one_of("proposed_work_kind", PROPOSED_WORK_KINDS);
+            let depends_on_origin = reader.optional_bool("depends_on_origin");
             reader.finish()?;
-            to_json(&FollowupTaskProposalPayload {
-                proposed_description: proposed_description.unwrap_or_default(),
-                proposed_name: proposed_name.unwrap_or_default(),
-                rationale: rationale.unwrap_or_default(),
-                proposed_effort,
-                proposed_work_kind,
-            })
+            to_json(
+                &FollowupTaskProposalPayload::builder()
+                    .proposed_description(proposed_description.unwrap_or_default())
+                    .proposed_name(proposed_name.unwrap_or_default())
+                    .rationale(rationale.unwrap_or_default())
+                    .maybe_proposed_effort(proposed_effort)
+                    .maybe_proposed_work_kind(proposed_work_kind)
+                    .maybe_depends_on_origin(depends_on_origin)
+                    .build(),
+            )
         }
         ProposalKind::AutomationOutcome => {
             let payload = read_automation_outcome(&mut reader);
@@ -1237,6 +1241,15 @@ impl<'a> PayloadReader<'a> {
     fn optional_text(&mut self, field: &'static str, max_chars: usize) -> Option<String> {
         let value = self.raw(field)?;
         self.text_from(field, value, max_chars)
+    }
+
+    fn optional_bool(&mut self, field: &'static str) -> Option<bool> {
+        let value = self.raw(field)?;
+        let Some(flag) = value.as_bool() else {
+            self.error(field, format!("expected a boolean, got {}", json_type_name(value)));
+            return None;
+        };
+        Some(flag)
     }
 
     fn text_from(&mut self, field: &str, value: &Value, max_chars: usize) -> Option<String> {

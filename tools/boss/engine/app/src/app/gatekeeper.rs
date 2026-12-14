@@ -244,7 +244,16 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 );
                 return;
             }
-            match ctx.work_db.triage_followup_proposal(&binding, &member_id, action) {
+            let selective_origin_gating = ctx
+                .server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::SELECTIVE_FOLLOWUP_ORIGIN_GATING_FLAG);
+            match ctx.work_db.triage_followup_proposal_with_origin_gating(
+                &binding,
+                &member_id,
+                action,
+                selective_origin_gating,
+            ) {
                 Ok(outcome) => {
                     let group_event = if outcome.group.state == "actioned" {
                         FrontendEvent::AttentionGroupActioned {

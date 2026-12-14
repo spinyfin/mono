@@ -48,6 +48,7 @@ fn followup(task_id: &str, name: &str) -> CreateAttentionInput {
         .source_task_id(task_id)
         .proposed_name(name)
         .proposed_description("do the thing")
+        .proposed_depends_on_origin(true)
         .build()
 }
 

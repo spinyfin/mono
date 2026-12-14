@@ -95,6 +95,16 @@ pub(crate) struct FollowupAcceptArgs {
     effort: Option<String>,
     #[arg(long = "work-kind")]
     work_kind: Option<String>,
+    /// Whether the follow-up builds on unmerged changes from the originating PR
+    /// (`true` adds a `blocks` edge onto the unfinished origin; `false` or
+    /// omitted creates no origin dependency edge).
+    #[arg(
+        long = "depends-on-origin",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    depends_on_origin: Option<bool>,
     #[arg(long)]
     reason: Option<String>,
 }
@@ -134,6 +144,16 @@ pub(crate) struct FollowupForwardArgs {
     effort: Option<String>,
     #[arg(long = "work-kind")]
     work_kind: Option<String>,
+    /// Whether the follow-up builds on unmerged changes from the originating PR
+    /// (`true` adds a `blocks` edge onto the unfinished origin; `false` or
+    /// omitted creates no origin dependency edge).
+    #[arg(
+        long = "depends-on-origin",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    depends_on_origin: Option<bool>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -507,6 +527,7 @@ impl FollowupCommand {
                             work_kind: args.work_kind,
                             product_id: None,
                             project_id: args.project_id,
+                            depends_on_origin: args.depends_on_origin,
                         },
                         reason: args.reason,
                     },
@@ -552,6 +573,7 @@ impl FollowupCommand {
                             work_kind: args.work_kind,
                             product_id: None,
                             project_id: args.project_id,
+                            depends_on_origin: args.depends_on_origin,
                         },
                     },
                 })
@@ -896,6 +918,7 @@ mod tests {
                 );
                 assert_eq!(overrides.project_id.as_deref(), Some("proj_target"));
                 assert_eq!(overrides.effort.as_deref(), Some("small"));
+                assert_eq!(overrides.depends_on_origin, None);
                 assert_eq!(reason.as_deref(), Some("Verified against current source"));
             }
             other => panic!("unexpected request: {other:?}"),
@@ -945,6 +968,7 @@ mod tests {
             "Approve changing the retention policy follow-up?",
             "--explanation-file",
             expl_file.path().to_str().unwrap(),
+            "--depends-on-origin=false",
         ]) else {
             panic!("expected followup forward");
         };
@@ -953,9 +977,10 @@ mod tests {
             FrontendRequest::TriageFollowupProposal {
                 event_id,
                 member_id,
-                action: GatekeeperFollowupAction::Forward { question, .. },
+                action: GatekeeperFollowupAction::Forward { question, overrides, .. },
             } if event_id == "gk_batch"
                 && member_id == "prp_3"
+                && overrides.depends_on_origin == Some(false)
                 && question.text == "Approve changing the retention policy follow-up?"
         ));
     }

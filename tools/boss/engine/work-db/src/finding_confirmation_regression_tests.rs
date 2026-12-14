@@ -1461,13 +1461,13 @@ fn staged_followup_task_proposal_is_not_valid_deferred_scope_tracking() {
     let review = scope_review_for_pr(pr_url);
     let (db, revision_id, execution_id, _) = fixture_for_review("staged-followup-invalid", &review);
 
-    let followup_payload = serde_json::to_string(&boss_protocol::FollowupTaskProposalPayload {
-        proposed_name: "Add Middle MA geometry and probability worked examples".into(),
-        proposed_description: "Cover the remaining 159 Middle MA procedures.".into(),
-        proposed_effort: None,
-        proposed_work_kind: None,
-        rationale: "Split from PR #274.".into(),
-    })
+    let followup_payload = serde_json::to_string(
+        &boss_protocol::FollowupTaskProposalPayload::builder()
+            .proposed_name("Add Middle MA geometry and probability worked examples")
+            .proposed_description("Cover the remaining 159 Middle MA procedures.")
+            .rationale("Split from PR #274.")
+            .build(),
+    )
     .unwrap();
     db.submit_worker_proposal(SubmitWorkerProposalInput {
         execution_id: &execution_id,
@@ -2110,6 +2110,7 @@ fn legacy_and_actioned_attention_tasks_never_get_engine_lifecycle_promises() {
                     .source_task_id(&revision)
                     .proposed_name("Remaining geometry, data, and probability groups")
                     .proposed_description("Remaining procedures")
+                    .proposed_depends_on_origin(true)
                     .build(),
             )
             .unwrap();

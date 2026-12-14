@@ -1985,28 +1985,29 @@ fn automation_outcome_payload_tags_on_outcome() {
 
 #[test]
 fn followup_task_payload_roundtrips_with_and_without_optional_fields() {
-    let full = FollowupTaskProposalPayload {
-        proposed_description: "Add retry/backoff".into(),
-        proposed_name: "Add retry to X client".into(),
-        rationale: "Observed transient 5xx flakes".into(),
-        proposed_effort: Some(EffortLevel::Small),
-        proposed_work_kind: Some("chore".into()),
-    };
+    let full = FollowupTaskProposalPayload::builder()
+        .proposed_description("Add retry/backoff")
+        .proposed_name("Add retry to X client")
+        .rationale("Observed transient 5xx flakes")
+        .proposed_effort(EffortLevel::Small)
+        .proposed_work_kind("chore")
+        .depends_on_origin(true)
+        .build();
     let raw = serde_json::to_value(&full).unwrap();
+    assert_eq!(raw["depends_on_origin"], serde_json::json!(true));
     let back: FollowupTaskProposalPayload = serde_json::from_value(raw).unwrap();
     assert_eq!(full, back);
 
-    let minimal = FollowupTaskProposalPayload {
-        proposed_description: "Add retry/backoff".into(),
-        proposed_name: "Add retry to X client".into(),
-        rationale: "Observed transient 5xx flakes".into(),
-        proposed_effort: None,
-        proposed_work_kind: None,
-    };
+    let minimal = FollowupTaskProposalPayload::builder()
+        .proposed_description("Add retry/backoff")
+        .proposed_name("Add retry to X client")
+        .rationale("Observed transient 5xx flakes")
+        .build();
     let raw = serde_json::to_value(&minimal).unwrap();
     let obj = raw.as_object().unwrap();
     assert!(!obj.contains_key("proposed_effort"));
     assert!(!obj.contains_key("proposed_work_kind"));
+    assert!(!obj.contains_key("depends_on_origin"));
     let back: FollowupTaskProposalPayload = serde_json::from_value(raw).unwrap();
     assert_eq!(minimal, back);
 }

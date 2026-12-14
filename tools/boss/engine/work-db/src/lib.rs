@@ -991,7 +991,7 @@ pub use attention_filing::reraise_open_work_item_attention;
 // code spans rather than intra-doc links.
 pub use attention_filing::{UnregisteredAttentionKind, require_registered_attention_kind};
 pub use attention_reconcile::AttentionReconcileOutcome;
-pub use attentions::ActionedAttentionGroup;
+pub use attentions::{ActionAttentionGroupOptions, ActionedAttentionGroup, FOLLOWUP_ORIGIN_CYCLE_SKIPPED_BASIS};
 pub use audit_misc::AUDIT_ACTOR_DESIGN_DETECTOR;
 pub use audit_misc::AUDIT_ACTOR_HUMAN;
 pub use audit_misc::ProjectPropertyAuditEntry;

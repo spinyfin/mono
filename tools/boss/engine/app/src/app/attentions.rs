@@ -657,17 +657,23 @@ impl ServerState {
         let actor = actor.to_owned();
         let provenance = provenance.to_owned();
         let overrides = overrides.clone();
+        let selective_origin_gating = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::SELECTIVE_FOLLOWUP_ORIGIN_GATING_FLAG);
         let ActionedAttentionGroup {
             group,
             produced_work_item_ids,
         } = tokio::task::spawn_blocking(move || {
-            db.action_attention_group_as_actor_with_provenance(
+            db.action_attention_group_with_options(
                 &id,
-                skip_unanswered,
                 &overrides,
                 checker.as_ref(),
-                &actor,
-                Some(&provenance),
+                boss_work_db::ActionAttentionGroupOptions {
+                    skip_unanswered,
+                    actor: &actor,
+                    provenance: Some(&provenance),
+                    selective_origin_gating,
+                },
             )
         })
         .await??;

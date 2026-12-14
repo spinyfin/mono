@@ -913,13 +913,13 @@ fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str, ba
 }
 
 fn submit_followup_proposal(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str) -> String {
-    let payload = serde_json::to_string(&FollowupTaskProposalPayload {
-        proposed_name: "Unrelated cleanup".to_owned(),
-        proposed_description: "Refactor helper later.".to_owned(),
-        rationale: "Out of scope.".to_owned(),
-        proposed_effort: None,
-        proposed_work_kind: None,
-    })
+    let payload = serde_json::to_string(
+        &FollowupTaskProposalPayload::builder()
+            .proposed_name("Unrelated cleanup")
+            .proposed_description("Refactor helper later.")
+            .rationale("Out of scope.")
+            .build(),
+    )
     .unwrap();
     db.submit_worker_proposal_with_apply_flags(
         SubmitWorkerProposalInput {
