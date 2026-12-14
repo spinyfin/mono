@@ -68,7 +68,7 @@ fn checks_copy_assigns_responsibility_once() {
 
 #[test]
 fn review_copy_assigns_responsibility_once() {
-    for review in ["reviewing", "review_queued", "stale", "not_reviewed"] {
+    for review in ["reviewing", "review_queued"] {
         let mut task = requested_card();
         task.ai_review_state = Some(review.into());
         rendered_copy(
@@ -76,6 +76,17 @@ fn review_copy_assigns_responsibility_once() {
             "Merge: waiting for AI review",
             "Waiting on Boss. Nothing is needed from you.",
         );
+    }
+}
+
+#[test]
+fn unstarted_review_copy_keeps_owner_responsibility() {
+    for review in ["stale", "not_reviewed"] {
+        let mut task = requested_card();
+        task.ai_review_state = Some(review.into());
+        let status = rendered_copy(&task, "Merge: AI review has not started", "Waiting on you.");
+        assert!(status.detail.contains("Start AI review"));
+        assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_START_REVIEW));
     }
 }
 
