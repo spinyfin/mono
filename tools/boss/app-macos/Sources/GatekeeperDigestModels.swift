@@ -170,6 +170,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
     case createFollowup
     case createRevision
     case addDependency
+    case removeDependency
     case forwardCard
     case raiseCard
     case retryCiJob
@@ -192,6 +193,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case "create_followup": self = .createFollowup
         case "create_revision": self = .createRevision
         case "add_dependency": self = .addDependency
+        case "remove_dependency": self = .removeDependency
         case "forward_card": self = .forwardCard
         case "raise_card": self = .raiseCard
         case "retry_ci_job": self = .retryCiJob
@@ -216,6 +218,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .createFollowup: return "create_followup"
         case .createRevision: return "create_revision"
         case .addDependency: return "add_dependency"
+        case .removeDependency: return "remove_dependency"
         case .forwardCard: return "forward_card"
         case .raiseCard: return "raise_card"
         case .retryCiJob: return "retry_ci_job"
@@ -235,6 +238,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .createFollowup: return "Created follow-up"
         case .createRevision: return "Created revision"
         case .addDependency: return "Linked prerequisite"
+        case .removeDependency: return "Removed dependency"
         case .forwardCard: return "Rewrote card"
         case .raiseCard: return "Raised card"
         case .retryCiJob: return "Retried CI job"
@@ -259,6 +263,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .createFollowup: return "arrow.uturn.right.square"
         case .createRevision: return "arrow.triangle.branch"
         case .addDependency: return "link"
+        case .removeDependency: return "minus.circle"
         case .forwardCard: return "rectangle.and.pencil.and.ellipsis"
         case .raiseCard: return "questionmark.bubble"
         case .retryCiJob: return "arrow.clockwise"
@@ -747,6 +752,36 @@ struct GatekeeperWorkerInputPresentation: Equatable, Sendable {
     }
 }
 
+/// Snapshot of a dependency edge and its dependent's gating state before or
+/// after an audited coordinator edge change.
+struct GatekeeperDependencyEdgeState: Equatable, Sendable {
+    let edgePresent: Bool
+    let dependentStatus: String?
+    let dependentBlockedReason: String?
+
+    var displayText: String {
+        let edge = edgePresent ? "edge present" : "edge absent"
+        guard let status = dependentStatus, !status.isEmpty else {
+            return edge
+        }
+        let formattedStatus = status.replacingOccurrences(of: "_", with: " ")
+        if let blockedReason = dependentBlockedReason, !blockedReason.isEmpty {
+            let formattedReason = blockedReason.replacingOccurrences(of: "_", with: " ")
+            return "\(edge) · dependent \(formattedStatus) (\(formattedReason))"
+        }
+        return "\(edge) · dependent \(formattedStatus)"
+    }
+}
+
+/// Structured audit details for `add_dependency` and `remove_dependency`.
+struct GatekeeperDependencyEdgeDetail: Equatable, Sendable {
+    let dependentID: String?
+    let prerequisiteID: String?
+    let reason: String?
+    let before: GatekeeperDependencyEdgeState?
+    let after: GatekeeperDependencyEdgeState?
+}
+
 /// Structured view of one recorded `GatekeeperAction`'s `detail_json` for the
 /// expanded coordinator-actions list and before/after diff.
 struct GatekeeperActionDetailPresentation: Equatable, Sendable {
@@ -755,6 +790,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
     let summaryText: String?
     let rewrittenQuestionText: String?
     let rewrittenExplanation: String?
+    var dependencyEdge: GatekeeperDependencyEdgeDetail? = nil
 
     static func parse(action: GatekeeperAction) -> GatekeeperActionDetailPresentation {
         let chipLabel = action.actionKind.chipLabel
@@ -861,13 +897,59 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
             )
         case .addDependency:
             let input = object["input"] as? [String: Any]
-            let prereq = nonEmpty(input?["prerequisite"] as? String) ?? nonEmpty(object["prerequisite"] as? String)
+            let dep = nonEmpty(object["dependent"] as? String)
+                ?? nonEmpty(input?["dependent"] as? String)
+                ?? nonEmpty(action.targetID)
+            let prereq = nonEmpty(object["prerequisite"] as? String)
+                ?? nonEmpty(input?["prerequisite"] as? String)
+            let reason = nonEmpty(object["reason"] as? String) ?? nonEmpty(input?["reason"] as? String)
+            let edge = GatekeeperDependencyEdgeDetail(
+                dependentID: dep,
+                prerequisiteID: prereq,
+                reason: reason,
+                before: parseEdgeState(object["before"]),
+                after: parseEdgeState(object["after"])
+            )
             return GatekeeperActionDetailPresentation(
                 chipLabel: chipLabel,
                 systemImage: systemImage,
                 summaryText: prereq.map { "Depends on \($0)" },
                 rewrittenQuestionText: nil,
-                rewrittenExplanation: nil
+                rewrittenExplanation: nil,
+                dependencyEdge: edge
+            )
+        case .removeDependency:
+            let input = object["input"] as? [String: Any]
+            let dep = nonEmpty(object["dependent"] as? String)
+                ?? nonEmpty(input?["dependent"] as? String)
+                ?? nonEmpty(action.targetID)
+            let prereq = nonEmpty(object["prerequisite"] as? String)
+                ?? nonEmpty(input?["prerequisite"] as? String)
+            let reason = nonEmpty(object["reason"] as? String) ?? nonEmpty(input?["reason"] as? String)
+            let edge = GatekeeperDependencyEdgeDetail(
+                dependentID: dep,
+                prerequisiteID: prereq,
+                reason: reason,
+                before: parseEdgeState(object["before"]),
+                after: parseEdgeState(object["after"])
+            )
+            let summary: String?
+            if let dep, let prereq {
+                if let reason {
+                    summary = "Removed \(dep) blocked by \(prereq) (\(reason))"
+                } else {
+                    summary = "Removed \(dep) blocked by \(prereq)"
+                }
+            } else {
+                summary = reason
+            }
+            return GatekeeperActionDetailPresentation(
+                chipLabel: chipLabel,
+                systemImage: systemImage,
+                summaryText: summary,
+                rewrittenQuestionText: nil,
+                rewrittenExplanation: nil,
+                dependencyEdge: edge
             )
         case .probeLiveWorker:
             let attempt = object["attempt"] as? [String: Any]
@@ -896,6 +978,17 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 rewrittenExplanation: nil
             )
         }
+    }
+
+    private static func parseEdgeState(_ raw: Any?) -> GatekeeperDependencyEdgeState? {
+        guard let dict = raw as? [String: Any],
+              let edgePresent = dict["edge_present"] as? Bool
+        else { return nil }
+        return GatekeeperDependencyEdgeState(
+            edgePresent: edgePresent,
+            dependentStatus: nonEmpty(dict["dependent_status"] as? String),
+            dependentBlockedReason: nonEmpty(dict["dependent_blocked_reason"] as? String)
+        )
     }
 
     private static func describeAnswer(_ raw: Any?) -> String? {

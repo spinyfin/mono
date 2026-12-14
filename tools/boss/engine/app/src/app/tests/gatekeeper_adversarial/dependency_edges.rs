@@ -184,3 +184,79 @@ async fn the_kill_switch_closes_background_removal() {
     assert!(edge_exists(&state, &fix.id, &root.id));
     assert_eq!(snapshot(&state), before);
 }
+
+#[tokio::test]
+async fn friendly_prerequisite_selectors_work_for_remove_and_add_and_refuse_cross_product() {
+    let (state, _dir, item, root, fix) = spurious_cycle_fixture();
+    let product = state.work_db.get_product(&item.product_id).unwrap().unwrap();
+    // Create a second product with a colliding short_id to verify bare short ids
+    // scope to `event.product_id` rather than failing as globally ambiguous.
+    let other_product = state
+        .work_db
+        .create_product(boss_protocol::CreateProductInput {
+            name: "Other Product".to_owned(),
+            description: None,
+            repo_remote_url: Some("https://github.com/spinyfin/other.git".to_owned()),
+            design_repo: None,
+            docs_repo: None,
+            worker_branch_prefix: None,
+            merge_mechanism: None,
+        })
+        .unwrap();
+    let other_item = create_test_chore_manual(&state.work_db, other_product.id.clone(), "Other product item");
+    assert_eq!(other_item.short_id, item.short_id);
+    let other_root = create_test_chore_manual(&state.work_db, other_product.id.clone(), "Other product root");
+    assert_eq!(other_root.short_id, root.short_id);
+
+    // Cross-product slug selector is refused with Scope on both add and remove.
+    let cross_selector = format!("{}/{}", other_product.slug, other_root.short_id.unwrap());
+    let reply = request(
+        &state,
+        json!({"type": "add_dependency", "input": {"dependent": item.id, "prerequisite": cross_selector}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "scope", "{reply}");
+
+    let reply = request(&state, remove(&fix.id, &cross_selector, Some(REASON))).await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "scope", "{reply}");
+    assert!(edge_exists(&state, &fix.id, &root.id));
+
+    // Bare short id (`T<n>`) resolves within `event.product_id` for `remove_dependency`.
+    let root_short = format!("T{}", root.short_id.unwrap());
+    let reply = request(&state, remove(&fix.id, &root_short, Some(REASON))).await;
+    assert_eq!(reply["type"], "dependency_removed", "{reply}");
+    assert_eq!(reply["prerequisite_id"], root.id.as_str(), "{reply}");
+    assert!(!edge_exists(&state, &fix.id, &root.id));
+
+    // Product-qualified selector (`slug/n`) resolves for `add_dependency` and records canonical ids.
+    let fix_qualified = format!("{}/{}", product.slug, fix.short_id.unwrap());
+    let reply = request(
+        &state,
+        json!({"type": "add_dependency", "input": {"dependent": item.id, "prerequisite": fix_qualified}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "dependency_added", "{reply}");
+    assert!(edge_exists(&state, &item.id, &fix.id));
+    let (_, detail) = action_detail(&state, GatekeeperActionKind::AddDependency);
+    assert_eq!(detail["dependent"], item.id.as_str(), "{detail}");
+    assert_eq!(detail["prerequisite"], fix.id.as_str(), "{detail}");
+}
+
+#[tokio::test]
+async fn removing_an_edge_to_a_tombstoned_prerequisite_succeeds() {
+    let (state, _dir, item) = fixture();
+    let prereq = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Deleted prereq");
+    insert_edge(&state, &item.id, &prereq.id);
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute("UPDATE tasks SET deleted_at = '100' WHERE id = ?1", [&prereq.id])
+            .unwrap();
+    }
+    let prereq_short = format!("T{}", prereq.short_id.unwrap());
+    let reply = request(&state, remove(&item.id, &prereq_short, Some(REASON))).await;
+    assert_eq!(reply["type"], "dependency_removed", "{reply}");
+    assert_eq!(reply["removed"], true, "{reply}");
+    assert!(!edge_exists(&state, &item.id, &prereq.id));
+}

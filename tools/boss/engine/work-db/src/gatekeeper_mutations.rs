@@ -219,26 +219,49 @@ impl WorkDb {
                     )
                 }
                 FrontendRequest::AddDependency { input } => {
-                    let dependent = task_id(tx, &input.dependent)?;
-                    let prerequisite = task_id(tx, &input.prerequisite)?;
-                    scoped_task(tx, event, &dependent)?;
+                    let dependent = crate::gatekeeper_dependency_edges::resolve_edge_task_in_event(
+                        tx,
+                        event,
+                        &input.dependent,
+                        false,
+                    )?;
+                    let prerequisite = crate::gatekeeper_dependency_edges::resolve_edge_task_in_event(
+                        tx,
+                        event,
+                        &input.prerequisite,
+                        false,
+                    )?;
+                    scoped_task(tx, event, &dependent.id)?;
+                    if prerequisite.product_id != event.product_id {
+                        return Err(refuse(
+                            Refusal::Scope,
+                            "Dependency changes must stay in the asking product.",
+                        ));
+                    }
                     if input.relation.as_deref().is_some_and(|r| r != RELATION_BLOCKS) {
                         return Err(refuse(Refusal::Scope, "Only blocks dependencies are permitted."));
                     }
-                    let before = crate::gatekeeper_dependency_edges::edge_state(tx, &dependent, &prerequisite)?;
+                    let before = crate::gatekeeper_dependency_edges::edge_state(tx, &dependent.id, &prerequisite.id)?;
                     let (edge, reaped) = crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
                         pending,
                         tx,
-                        &dependent,
-                        &prerequisite,
+                        &dependent.id,
+                        &prerequisite.id,
                         RELATION_BLOCKS,
                         &now_string(),
                         ACTOR,
                     )?;
                     release_execution_ids.extend(reaped.map(|execution| execution.id));
+                    detail["dependent"] = serde_json::json!(dependent.id);
+                    detail["prerequisite"] = serde_json::json!(prerequisite.id);
                     detail["before"] = before;
-                    detail["after"] = crate::gatekeeper_dependency_edges::edge_state(tx, &dependent, &prerequisite)?;
-                    (FrontendEvent::DependencyAdded { edge }, Kind::AddDependency, dependent)
+                    detail["after"] =
+                        crate::gatekeeper_dependency_edges::edge_state(tx, &dependent.id, &prerequisite.id)?;
+                    (
+                        FrontendEvent::DependencyAdded { edge },
+                        Kind::AddDependency,
+                        dependent.id,
+                    )
                 }
                 FrontendRequest::RemoveDependency { input } => {
                     let (response, target, removal) =

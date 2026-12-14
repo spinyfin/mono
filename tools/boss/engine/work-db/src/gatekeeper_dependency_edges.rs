@@ -79,11 +79,79 @@ fn refuse_owner_offered_removal(conn: &Connection, dependent_id: &str, prerequis
     Ok(())
 }
 
-fn live_task(conn: &Connection, selector: &str) -> Result<Task> {
-    let id = crate::revision_helpers::resolve_task_id_from_selector(conn, selector)?;
-    query_task(conn, &id)?
-        .filter(|task| task.deleted_at.is_none())
-        .ok_or_else(|| refuse(Refusal::Scope, "The target item is unavailable."))
+/// Resolve a task selector inside a gatekeeper transaction. Bare short ids
+/// (`T<n>`) are scoped to `event.product_id` rather than the app's selected
+/// product; explicit cross-product selectors (`slug/n`, `prod_.../n`, or a
+/// full `task_...` id) still resolve so the caller's scope check refuses them
+/// with `Refusal::Scope`.
+pub(crate) fn resolve_edge_task_in_event(
+    conn: &Connection,
+    event: &GatekeeperEvent,
+    selector: &str,
+    include_deleted: bool,
+) -> Result<Task> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        bail!("could not resolve id: empty selector");
+    }
+    let id = match boss_protocol::parse_work_item_selector(trimmed) {
+        boss_protocol::WorkItemSelector::ShortId(n) => {
+            let candidates =
+                crate::dep_helpers::lookup_short_id_candidates(conn, n, Some(&event.product_id), include_deleted)?;
+            match candidates.len() {
+                0 => bail!(
+                    "could not resolve id {trimmed}: {}",
+                    boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER
+                ),
+                1 => candidates.into_iter().next().unwrap().id,
+                _ => bail!(
+                    "{}",
+                    crate::dep_helpers::format_short_id_ambiguous(trimmed, &candidates)
+                ),
+            }
+        }
+        boss_protocol::WorkItemSelector::ProductShortId { product_slug, n } => {
+            let product_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM products WHERE slug = ?1 OR id = ?1",
+                    params![product_slug],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(pid) = product_id else {
+                bail!(
+                    "could not resolve id {trimmed}: {}",
+                    boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER
+                );
+            };
+            let candidates = crate::dep_helpers::lookup_short_id_candidates(conn, n, Some(&pid), include_deleted)?;
+            match candidates.len() {
+                0 => bail!(
+                    "could not resolve id {trimmed}: {}",
+                    boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER
+                ),
+                1 => candidates.into_iter().next().unwrap().id,
+                _ => bail!(
+                    "{}",
+                    crate::dep_helpers::format_short_id_ambiguous(trimmed, &candidates)
+                ),
+            }
+        }
+        boss_protocol::WorkItemSelector::PrimaryId(_) | boss_protocol::WorkItemSelector::Other(_) => {
+            if trimmed.starts_with("task_") {
+                trimmed.to_owned()
+            } else {
+                bail!(
+                    "unsupported selector {trimmed:?}; pass a full task id (task_<hex>) or friendly selector (T<n>, slug/n)."
+                );
+            }
+        }
+    };
+    let task = query_task(conn, &id)?.ok_or_else(|| anyhow::anyhow!("unknown task: {trimmed}"))?;
+    if !include_deleted && task.deleted_at.is_some() {
+        return Err(refuse(Refusal::Scope, "The target item is unavailable."));
+    }
+    Ok(task)
 }
 
 /// Drop one `blocks` edge under the active event. Returns the response, the
@@ -115,8 +183,10 @@ pub(crate) fn remove_edge_in_gatekeeper_tx(
             )
         })?
         .to_owned();
-    let dependent = live_task(tx, &input.dependent)?;
-    let prerequisite = live_task(tx, &input.prerequisite)?;
+    let dependent = resolve_edge_task_in_event(tx, event, &input.dependent, false)?;
+    // Match the human `depend rm` path by tolerating a tombstoned prerequisite
+    // so historical edges pointing at deleted items can still be cleaned up.
+    let prerequisite = resolve_edge_task_in_event(tx, event, &input.prerequisite, true)?;
     check_edge_scope(tx, event, &dependent, &prerequisite)?;
     if deps::query_edge(tx, &dependent.id, &prerequisite.id, RELATION_BLOCKS)?.is_none() {
         return Err(refuse(Refusal::InvalidResolution, "No such dependency edge exists."));

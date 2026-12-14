@@ -1013,6 +1013,22 @@ impl GatekeeperAction {
         if !findings.is_empty() {
             return Some(format!("Findings: {}", findings.join("; ")));
         }
+        if self.action_kind == GatekeeperActionKind::RemoveDependency
+            && let (Some(dep), Some(prereq)) = (
+                parsed.get("dependent").and_then(serde_json::Value::as_str),
+                parsed.get("prerequisite").and_then(serde_json::Value::as_str),
+            )
+        {
+            let reason = parsed
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty());
+            return Some(match reason {
+                Some(reason) => format!("removed: {dep} blocked by {prereq} ({reason})"),
+                None => format!("removed: {dep} blocked by {prereq}"),
+            });
+        }
         if let (Some(dep), Some(prereq)) = (
             parsed.get("dependent").and_then(serde_json::Value::as_str),
             parsed.get("prerequisite").and_then(serde_json::Value::as_str),
@@ -1391,6 +1407,53 @@ mod tests {
         assert_eq!(
             approve_action.detail_summary().as_deref(),
             Some("Plan satisfies every editorial criterion")
+        );
+    }
+
+    #[test]
+    fn detail_summary_formats_remove_dependency_with_and_without_reason() {
+        let with_reason = GatekeeperAction::builder()
+            .id("ga_rm_1")
+            .gatekeeper_event_id("gk_rm_1")
+            .action_kind(GatekeeperActionKind::RemoveDependency)
+            .target_id("task_fix")
+            .detail_json(
+                serde_json::json!({
+                    "type": "remove_dependency",
+                    "dependent": "task_fix",
+                    "prerequisite": "task_root",
+                    "relation": "blocks",
+                    "reason": "The fix was gated on the review it repairs.",
+                    "before": { "edge_present": true, "dependent_status": "blocked" },
+                    "after": { "edge_present": false, "dependent_status": "todo" }
+                })
+                .to_string(),
+            )
+            .created_at("100")
+            .build();
+        assert_eq!(
+            with_reason.detail_summary().as_deref(),
+            Some("removed: task_fix blocked by task_root (The fix was gated on the review it repairs.)")
+        );
+
+        let without_reason = GatekeeperAction::builder()
+            .id("ga_rm_2")
+            .gatekeeper_event_id("gk_rm_1")
+            .action_kind(GatekeeperActionKind::RemoveDependency)
+            .target_id("task_fix")
+            .detail_json(
+                serde_json::json!({
+                    "type": "remove_dependency",
+                    "dependent": "task_fix",
+                    "prerequisite": "task_root"
+                })
+                .to_string(),
+            )
+            .created_at("101")
+            .build();
+        assert_eq!(
+            without_reason.detail_summary().as_deref(),
+            Some("removed: task_fix blocked by task_root")
         );
     }
 }
