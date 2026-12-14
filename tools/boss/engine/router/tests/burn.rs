@@ -123,3 +123,59 @@ fn missing_and_short_intervals_never_imply_unlimited_capacity() {
     assert_eq!(prior_burn_bps_for_window(PRIOR_FIVE_HOUR_BURN_BPS, 0), None);
     assert!(prior_burn_bps_for_window(PRIOR_FIVE_HOUR_BURN_BPS, 300).is_some());
 }
+
+#[test]
+fn mixed_gemini_interval_does_not_dilute_native_burn() {
+    let native_only = interval();
+    let mut mixed = interval();
+    mixed.auxiliary_worker_seconds = 9 * 3_600;
+    let policy = policy();
+    let native_est = estimate_burn(&[native_only], AllowanceId::Gemini, "gemini-weekly", &policy);
+    let mixed_est = estimate_burn(&[mixed], AllowanceId::Gemini, "gemini-weekly", &policy);
+    assert_eq!(native_est.bps_per_worker_hour, Some(300));
+    assert_eq!(
+        mixed_est.bps_per_worker_hour,
+        Some(300),
+        "auxiliary hours must not dilute native Gemini burn"
+    );
+}
+
+#[test]
+fn consecutive_small_and_flat_intervals_accumulate_without_upward_bias() {
+    let steps = [(1_000, 1_000), (1_000, 1_100), (1_100, 1_200), (1_200, 1_300)];
+    let intervals: Vec<BurnInterval> = steps
+        .iter()
+        .enumerate()
+        .map(|(idx, &(start_bps, end_bps))| {
+            let start_s = 1_000 + (idx as i64) * 900;
+            BurnInterval::builder()
+                .allowance(AllowanceId::Claude)
+                .window_id("claude-5h")
+                .start_epoch_s(start_s)
+                .end_epoch_s(start_s + 900)
+                .start_used_bps(start_bps)
+                .end_used_bps(end_bps)
+                .native_worker_seconds(900)
+                .build()
+        })
+        .collect();
+    let est = estimate_burn(&intervals, AllowanceId::Claude, "claude-5h", &policy());
+    assert_eq!(est.bps_per_worker_hour, Some(300));
+}
+
+#[test]
+fn kiro_credit_burn_is_not_capped_by_percentage_limit() {
+    let high_credit_burn = BurnInterval::builder()
+        .allowance(AllowanceId::KiroPlan)
+        .window_id("plan-credits")
+        .start_epoch_s(1_000)
+        .end_epoch_s(4_600)
+        .start_used_bps(0)
+        .end_used_bps(2_500)
+        .start_credits_milli(0)
+        .end_credits_milli(2_500_000)
+        .native_worker_seconds(3_600)
+        .build();
+    let est = estimate_burn(&[high_credit_burn], AllowanceId::KiroPlan, "plan-credits", &policy());
+    assert_eq!(est.credit_milli_per_worker_hour, Some(2_500_000));
+}

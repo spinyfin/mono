@@ -21,7 +21,7 @@ pub use policy::*;
 pub use request::*;
 pub use work::*;
 
-pub use capacity::conservative_date_reset_epoch;
+pub use capacity::{active_seconds_until, conservative_date_reset_epoch};
 
 use sha2::{Digest, Sha256};
 
@@ -68,11 +68,7 @@ pub fn route(request: &RouteRequest, fleet: &FleetSnapshot, policy: &Policy) -> 
         let chosen = &mut candidates[index];
         chosen.verdict = Verdict::Chosen;
         if chosen.bounded_admission {
-            for id in AllowanceId::bindings(&chosen.driver) {
-                snapshot.admission = snapshot
-                    .admission
-                    .consume(*id, capacity::representative_window(&snapshot, *id));
-            }
+            snapshot.admission = capacity::consume_bounded(&chosen.driver, request.work.band(), &snapshot, policy);
         }
         let choice = Choice {
             driver: chosen.driver.clone(),
@@ -183,6 +179,8 @@ fn wait_reason(candidates: &[Candidate]) -> String {
         .any(|c| c.rejection == Some(Rejection::AdmissionConsumed))
     {
         "quota reading unavailable; bounded admission used".into()
+    } else if candidates.iter().any(|c| c.rejection == Some(Rejection::StaleCap)) {
+        "stale quota reading; capped at one concurrent worker".into()
     } else if candidates.iter().any(|c| c.rejection == Some(Rejection::BudgetStop)) {
         "included budget depleted".into()
     } else {
@@ -204,6 +202,15 @@ fn refuse_metered_within_finish_hold(
         .iter()
         .filter(|c| {
             matches!(
+                c.rejection,
+                None | Some(
+                    Rejection::Held
+                        | Rejection::BudgetStop
+                        | Rejection::Paced
+                        | Rejection::Reserved
+                        | Rejection::Metered
+                )
+            ) && matches!(
                 c.band,
                 CapacityBand::Held | CapacityBand::Metered | CapacityBand::Reserved | CapacityBand::Paced
             )
@@ -225,7 +232,10 @@ fn refuse_metered_within_finish_hold(
         return;
     }
     for candidate in candidates.iter_mut() {
-        if candidate.verdict == Verdict::Admissible && candidate.band == CapacityBand::Metered {
+        if candidate.verdict == Verdict::Admissible
+            && candidate.band == CapacityBand::Metered
+            && !request.pins_driver(&candidate.driver)
+        {
             candidate.next_eligible_at = Some(soonest);
             candidate.reject(Rejection::Metered, "waiting for an included budget to reset");
         }

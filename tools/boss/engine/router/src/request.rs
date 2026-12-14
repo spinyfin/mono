@@ -192,6 +192,10 @@ pub struct QuotaWindow {
     #[serde(default)]
     #[builder(default)]
     pub window_minutes: u32,
+    /// Optional ceiling from the last usable reading so stale projections never
+    /// increase sustainable capacity above the last computed figure.
+    #[serde(default)]
+    pub last_sustainable_milli: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
@@ -226,7 +230,8 @@ pub struct BoundedAdmissionLedger {
 pub struct AdmissionEntry {
     pub remaining: u8,
     pub in_flight: u8,
-    pub sample: Option<SampleFingerprint>,
+    #[serde(default)]
+    pub baselines: BTreeMap<String, SampleFingerprint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

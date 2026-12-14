@@ -41,6 +41,7 @@ pub enum Rejection {
     Reserved,
     Metered,
     AdmissionConsumed,
+    StaleCap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

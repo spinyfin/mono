@@ -1,8 +1,9 @@
 //! Allowances, sustainable workers, bands, and free-capacity weights.
 
 use crate::{
-    AllowanceId, Band, BoundedAdmissionLedger, CapacityBand, CapacityParams, FULL_WINDOW_BPS, FleetSnapshot, Policy,
-    QuotaWindow, Rejection, RouteRequest, SampleStatus, estimate_burn, prior_burn_bps_for_window,
+    AllowanceId, Band, BoundedAdmissionLedger, CapacityBand, CapacityParams, FULL_WINDOW_BPS, FleetSnapshot,
+    HOURS_PER_WEEK, Policy, QuotaWindow, Rejection, RouteRequest, SampleStatus, estimate_burn,
+    prior_burn_bps_for_window,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -18,16 +19,51 @@ pub(crate) struct DriverCapacity {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockingReset {
+    NotBlocked,
+    At(i64),
+    Unknown,
+}
+
+impl BlockingReset {
+    fn from_reset(reset: Option<i64>) -> Self {
+        match reset {
+            Some(epoch) => Self::At(epoch),
+            None => Self::Unknown,
+        }
+    }
+
+    /// All blocking constraints of one candidate must clear: take the latest
+    /// known reset, or Unknown if any blocking constraint has no known reset.
+    fn and_all(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NotBlocked, next) | (next, Self::NotBlocked) => next,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::At(a), Self::At(b)) => Self::At(a.max(b)),
+        }
+    }
+
+    fn into_option(self) -> Option<i64> {
+        match self {
+            Self::At(epoch) => Some(epoch),
+            Self::NotBlocked | Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 struct AllowanceView {
     band: CapacityBand,
     unknown: bool,
     budget_stop: bool,
+    stale_capped: bool,
+    background_blocked: bool,
     spendable_bps: u32,
     sustainable_milli: Option<u32>,
     occupancy: u32,
-    next_eligible_at: Option<i64>,
+    blocking_reset: BlockingReset,
     reason: Option<String>,
 }
 
@@ -50,7 +86,10 @@ pub(crate) fn driver_capacity(
             reason: Some("capacity unknown".into()),
         };
     }
-    let views: Vec<AllowanceView> = bindings.iter().map(|id| assess_allowance(*id, fleet, policy)).collect();
+    let views: Vec<AllowanceView> = bindings
+        .iter()
+        .map(|id| assess_allowance(*id, request.work.band(), fleet, policy))
+        .collect();
     combine(driver, &views, request, fleet, policy)
 }
 
@@ -61,16 +100,75 @@ pub(crate) fn occupancy(fleet: &FleetSnapshot, id: AllowanceId) -> u32 {
         .sum()
 }
 
+pub(crate) fn queued_higher_priority(fleet: &FleetSnapshot, id: AllowanceId) -> u32 {
+    id.consumers()
+        .iter()
+        .map(|driver| {
+            fleet
+                .drivers
+                .get(*driver)
+                .map(|state| state.queued_finish.saturating_add(state.queued_start))
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
 pub(crate) fn observe_all(fleet: &FleetSnapshot, policy: &CapacityParams) -> BoundedAdmissionLedger {
     let mut ledger = fleet.admission.clone();
     for id in AllowanceId::ALL {
-        ledger = ledger.observe(*id, representative_window(fleet, *id), policy);
+        let allowance_windows = unique_windows(fleet, *id);
+        ledger = ledger.observe(*id, &allowance_windows, policy);
     }
     ledger
 }
 
-pub(crate) fn representative_window(fleet: &FleetSnapshot, id: AllowanceId) -> Option<&QuotaWindow> {
-    windows(fleet, id).max_by_key(|window| window.observed_at_epoch_s)
+pub(crate) fn consume_bounded(
+    driver: &str,
+    work_band: Band,
+    fleet: &FleetSnapshot,
+    policy: &Policy,
+) -> BoundedAdmissionLedger {
+    let mut ledger = fleet.admission.clone();
+    for id in AllowanceId::bindings(driver) {
+        let view = assess_allowance(*id, work_band, fleet, policy);
+        if view.unknown {
+            let allowance_windows = unique_windows(fleet, *id);
+            ledger = ledger.consume(*id, &allowance_windows);
+        }
+    }
+    ledger
+}
+
+/// Activity-weighted remaining seconds in `[now_epoch_s, reset_epoch_s)` using
+/// a 168-hour hour-of-week profile in basis points (`0` = Mon 00:00 UTC).
+pub fn active_seconds_until(now_epoch_s: i64, reset_epoch_s: i64, profile_bps: &[u32]) -> i64 {
+    if reset_epoch_s <= now_epoch_s {
+        return 0;
+    }
+    if profile_bps.len() != HOURS_PER_WEEK {
+        return reset_epoch_s.saturating_sub(now_epoch_s);
+    }
+    let total_secs = (reset_epoch_s - now_epoch_s) as u128;
+    let week_secs = (HOURS_PER_WEEK as u128) * 3_600;
+    let full_weeks = total_secs / week_secs;
+    let week_weight_sum: u128 = profile_bps
+        .iter()
+        .map(|&weight| u128::from(weight.min(FULL_WINDOW_BPS)))
+        .sum();
+    let mut weighted: u128 = full_weeks.saturating_mul(week_weight_sum).saturating_mul(3_600);
+    let mut cursor = now_epoch_s.saturating_add((full_weeks * week_secs) as i64);
+    while cursor < reset_epoch_s {
+        let hour_index = cursor.div_euclid(3_600);
+        let next_hour_epoch = (hour_index + 1).saturating_mul(3_600);
+        let seg_end = next_hour_epoch.min(reset_epoch_s);
+        let dt = (seg_end - cursor) as u128;
+        // Unix epoch 1970-01-01 00:00:00 UTC was Thursday (+72h from Monday 00:00 UTC).
+        let hour_of_week = (hour_index + 72).rem_euclid(HOURS_PER_WEEK as i64) as usize;
+        let weight = u128::from(profile_bps[hour_of_week].min(FULL_WINDOW_BPS));
+        weighted = weighted.saturating_add(dt.saturating_mul(weight));
+        cursor = seg_end;
+    }
+    i64::try_from(weighted / u128::from(FULL_WINDOW_BPS)).unwrap_or(i64::MAX)
 }
 
 pub fn conservative_date_reset_epoch(date: &str) -> Option<i64> {
@@ -93,34 +191,36 @@ fn windows(fleet: &FleetSnapshot, id: AllowanceId) -> impl Iterator<Item = &Quot
         .filter(move |window| window.allowance == id)
 }
 
-fn assess_allowance(id: AllowanceId, fleet: &FleetSnapshot, policy: &Policy) -> AllowanceView {
+fn assess_allowance(id: AllowanceId, work_band: Band, fleet: &FleetSnapshot, policy: &Policy) -> AllowanceView {
     let occupancy = occupancy(fleet, id);
+    let queued_higher = queued_higher_priority(fleet, id);
     let collected: Vec<&QuotaWindow> = unique_windows(fleet, id);
-    if collected.is_empty()
-        || collected.iter().any(|window| {
-            matches!(
-                window.status,
-                SampleStatus::Pending | SampleStatus::Unavailable | SampleStatus::ResetSentinel
-            )
-        })
-    {
+    if collected.is_empty() {
         return unknown_view(occupancy);
     }
     let mut worst = AllowanceView {
         band: CapacityBand::Open,
         unknown: false,
         budget_stop: false,
+        stale_capped: false,
+        background_blocked: false,
         spendable_bps: FULL_WINDOW_BPS,
         sustainable_milli: None,
         occupancy,
-        next_eligible_at: None,
+        blocking_reset: BlockingReset::NotBlocked,
         reason: None,
     };
     for window in collected {
-        match window_view(id, window, occupancy, fleet, policy) {
-            None => return unknown_view(occupancy),
-            Some(view) => worst = worse(worst, view),
-        }
+        let view = if matches!(
+            window.status,
+            SampleStatus::Pending | SampleStatus::Unavailable | SampleStatus::ResetSentinel
+        ) {
+            unknown_view(occupancy)
+        } else {
+            window_view(id, window, occupancy, queued_higher, work_band, fleet, policy)
+                .unwrap_or_else(|| unknown_view(occupancy))
+        };
+        worst = worse(worst, view);
     }
     worst
 }
@@ -143,10 +243,12 @@ fn unknown_view(occupancy: u32) -> AllowanceView {
         band: CapacityBand::Open,
         unknown: true,
         budget_stop: false,
+        stale_capped: false,
+        background_blocked: false,
         spendable_bps: 0,
         sustainable_milli: None,
         occupancy,
-        next_eligible_at: None,
+        blocking_reset: BlockingReset::NotBlocked,
         reason: Some("capacity unknown".into()),
     }
 }
@@ -155,48 +257,85 @@ fn window_view(
     id: AllowanceId,
     window: &QuotaWindow,
     occupancy: u32,
+    queued_higher: u32,
+    work_band: Band,
     fleet: &FleetSnapshot,
     policy: &Policy,
 ) -> Option<AllowanceView> {
     let now = fleet.now_epoch_s;
-    let (used_bps, used_milli, total_milli) = projected_usage(id, window, fleet, policy);
+    if id == AllowanceId::KiroPlan && (window.credits_used_milli.is_none() || window.credits_total_milli.is_none()) {
+        return None;
+    }
     let extra = measured_extra(window, now);
-    let total_milli = total_milli.map(|total| total.saturating_add(extra));
-    let reserve_bps = policy.capacity.reserve_bps().min(FULL_WINDOW_BPS);
-    let spendable_bps = if let (Some(used), Some(total)) = (used_milli, total_milli) {
-        if total == 0 {
-            return None;
-        }
-        let reserve = u64::from(reserve_bps) * total / u64::from(FULL_WINDOW_BPS);
-        let spendable = total.saturating_sub(used).saturating_sub(reserve);
-        u32::try_from(spendable.saturating_mul(u64::from(FULL_WINDOW_BPS)) / total).unwrap_or(0)
-    } else {
-        FULL_WINDOW_BPS
-            .saturating_sub(used_bps.min(FULL_WINDOW_BPS))
-            .saturating_sub(reserve_bps)
-    };
+    let (used_bps, used_milli, effective_total_milli) = projected_usage(id, window, extra, fleet, policy);
     let reset = reset_horizon(window);
     let remaining_secs = reset.map(|epoch| epoch.saturating_sub(now)).filter(|secs| *secs > 0);
+    let active_secs = reset.and_then(|epoch| {
+        (epoch > now).then(|| active_seconds_until(now, epoch, &policy.capacity.activity_profile_bps))
+    });
     let burn_bps = percentage_burn(id, window, fleet, policy);
-    let credit_burn = credit_burn(id, window, fleet, policy);
-    let sustainable_milli = match (id, credit_burn, remaining_secs, total_milli, used_milli) {
-        (AllowanceId::KiroPlan, Some(burn), Some(secs), Some(total), Some(used)) => {
-            let reserve = u64::from(reserve_bps) * total / u64::from(FULL_WINDOW_BPS);
-            let spendable = total.saturating_sub(used).saturating_sub(reserve);
-            Some(credit_sustainable_milli(spendable, burn, secs))
-        }
-        (_, _, Some(secs), _, _) => burn_bps.map(|burn| percent_sustainable_milli(spendable_bps, burn, secs)),
-        _ => None,
+    let credit_burn_val = credit_burn(id, window, fleet, policy);
+
+    let depleted = match (used_milli, effective_total_milli) {
+        (Some(used), Some(total)) => used >= total,
+        _ => used_bps >= FULL_WINDOW_BPS,
     };
-    let depleted =
-        total_milli.is_some_and(|total| used_milli.is_some_and(|used| used >= total)) || used_bps >= FULL_WINDOW_BPS;
+
+    let (spendable_bps, mut sustainable_milli) = match (id, used_milli, effective_total_milli) {
+        (AllowanceId::KiroPlan, Some(used), Some(total)) => {
+            if total == 0 {
+                return None;
+            }
+            let reserve_milli = match (credit_burn_val, active_secs) {
+                (Some(burn), Some(secs)) => policy.capacity.reserve_credits_milli(id, burn, secs),
+                _ => 0,
+            };
+            let spendable_milli = total.saturating_sub(used).saturating_sub(reserve_milli);
+            let spendable_bps =
+                u32::try_from(spendable_milli.saturating_mul(u64::from(FULL_WINDOW_BPS)) / total).unwrap_or(0);
+            let sustainable = match (credit_burn_val, remaining_secs, active_secs) {
+                (Some(burn), Some(_), Some(secs)) => Some(credit_sustainable_milli(spendable_milli, burn, secs.max(1))),
+                _ => None,
+            };
+            (spendable_bps, sustainable)
+        }
+        _ => {
+            let reserve_bps = match (burn_bps, active_secs) {
+                (Some(burn), Some(secs)) => policy.capacity.reserve_bps(id, burn, secs),
+                _ => 0,
+            };
+            let spendable_bps = FULL_WINDOW_BPS
+                .saturating_sub(used_bps.min(FULL_WINDOW_BPS))
+                .saturating_sub(reserve_bps);
+            let sustainable = match (burn_bps, remaining_secs, active_secs) {
+                (Some(burn), Some(_), Some(secs)) => Some(percent_sustainable_milli(spendable_bps, burn, secs.max(1))),
+                _ => None,
+            };
+            (spendable_bps, sustainable)
+        }
+    };
+
+    if window.status == SampleStatus::Stale {
+        let burn = if id == AllowanceId::KiroPlan {
+            credit_burn_val.map(StaleBurn::Credit)
+        } else {
+            burn_bps.map(StaleBurn::Percent)
+        };
+        if let Some(ceiling) = stale_sustainable_ceiling(id, window, effective_total_milli, reset, burn, policy) {
+            sustainable_milli = sustainable_milli.map(|milli| milli.min(ceiling));
+        }
+        if let Some(last) = window.last_sustainable_milli {
+            sustainable_milli = sustainable_milli.map(|milli| milli.min(last));
+        }
+    }
+
     let reserved_only = spendable_bps == 0 && !depleted;
     if sustainable_milli.is_none() && !depleted && !reserved_only {
         return None;
     }
-    let stale_cap = window.status == SampleStatus::Stale && occupancy >= 1;
+    let stale_capped = window.status == SampleStatus::Stale && occupancy >= 1;
     let below_one = sustainable_milli.is_none_or(|milli| milli < 1_000);
-    let open = !stale_cap
+    let open = !stale_capped
         && !below_one
         && sustainable_milli.is_some_and(|milli| milli >= occupancy.saturating_add(1).saturating_mul(1_000));
     let band = if depleted {
@@ -207,6 +346,25 @@ fn window_view(
         CapacityBand::Paced
     } else {
         CapacityBand::Open
+    };
+    let free = sustainable_milli
+        .unwrap_or(0)
+        .saturating_sub(occupancy.saturating_mul(1_000));
+    let background_blocked = band == CapacityBand::Open
+        && policy.capacity.pacing
+        && work_band == Band::Background
+        && free <= queued_higher.saturating_mul(1_000);
+    let blocking_reset = if depleted
+        || (matches!(band, CapacityBand::Paced | CapacityBand::Reserved)
+            && policy.capacity.pacing
+            && work_band != Band::Finish)
+        || background_blocked
+    {
+        BlockingReset::from_reset(reset)
+    } else if stale_capped {
+        BlockingReset::Unknown
+    } else {
+        BlockingReset::NotBlocked
     };
     let reason = if depleted {
         Some(if id == AllowanceId::KiroPlan {
@@ -225,50 +383,98 @@ fn window_view(
         band,
         unknown: false,
         budget_stop: depleted,
+        stale_capped,
+        background_blocked,
         spendable_bps,
         sustainable_milli,
         occupancy,
-        next_eligible_at: reset,
+        blocking_reset,
         reason,
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StaleBurn {
+    Percent(u32),
+    Credit(u32),
+}
+
+fn stale_sustainable_ceiling(
+    id: AllowanceId,
+    window: &QuotaWindow,
+    effective_total_milli: Option<u64>,
+    reset: Option<i64>,
+    burn: Option<StaleBurn>,
+    policy: &Policy,
+) -> Option<u32> {
+    let observed_at = window.observed_at_epoch_s;
+    let reset_epoch = reset?;
+    if observed_at <= 0 || reset_epoch <= observed_at {
+        return None;
+    }
+    let obs_active_secs = active_seconds_until(observed_at, reset_epoch, &policy.capacity.activity_profile_bps).max(1);
+    match (burn?, window.credits_used_milli, effective_total_milli) {
+        (StaleBurn::Credit(burn), Some(raw_used), Some(total)) if total > 0 => {
+            let reserve = policy.capacity.reserve_credits_milli(id, burn, obs_active_secs);
+            let spendable = total.saturating_sub(raw_used).saturating_sub(reserve);
+            Some(credit_sustainable_milli(spendable, burn, obs_active_secs))
+        }
+        (StaleBurn::Percent(burn), _, _) => {
+            let reserve = policy.capacity.reserve_bps(id, burn, obs_active_secs);
+            let spendable = FULL_WINDOW_BPS
+                .saturating_sub(window.used_bps.min(FULL_WINDOW_BPS))
+                .saturating_sub(reserve);
+            Some(percent_sustainable_milli(spendable, burn, obs_active_secs))
+        }
+        _ => None,
+    }
 }
 
 fn projected_usage(
     id: AllowanceId,
     window: &QuotaWindow,
+    extra_milli: u64,
     fleet: &FleetSnapshot,
     policy: &Policy,
 ) -> (u32, Option<u64>, Option<u64>) {
     let mut used_milli = window.credits_used_milli;
-    let total_milli = window.credits_total_milli;
+    let effective_total = window
+        .credits_total_milli
+        .map(|total| total.saturating_add(extra_milli));
     let mut used_bps = window.used_bps;
     if window.status == SampleStatus::Stale {
-        let seconds = consumers_worker_seconds(fleet, id);
+        let seconds = consumers_worker_seconds(fleet, id, policy);
         if id == AllowanceId::KiroPlan {
-            if let Some(burn) = credit_burn(id, window, fleet, policy) {
-                let extra = u64::from(burn).saturating_mul(seconds) / 3_600;
-                used_milli = Some(used_milli.unwrap_or(0).saturating_add(extra));
-                if let (Some(used), Some(total)) = (used_milli, total_milli)
+            if let (Some(used), Some(burn)) = (used_milli, credit_burn(id, window, fleet, policy)) {
+                let added = u64::from(burn).saturating_mul(seconds) / 3_600;
+                let projected = used.saturating_add(added);
+                if let Some(total) = effective_total
                     && total > 0
                 {
-                    used_milli = Some(used.min(total));
-                    used_bps = u32::try_from(used.min(total).saturating_mul(u64::from(FULL_WINDOW_BPS)) / total)
+                    let clamped = projected.min(total);
+                    used_milli = Some(clamped);
+                    used_bps = u32::try_from(clamped.saturating_mul(u64::from(FULL_WINDOW_BPS)) / total)
                         .unwrap_or(FULL_WINDOW_BPS);
+                } else {
+                    used_milli = Some(projected);
                 }
             }
         } else if let Some(burn) = percentage_burn(id, window, fleet, policy) {
-            let extra = u64::from(burn).saturating_mul(seconds) / 3_600;
+            let added = u64::from(burn).saturating_mul(seconds) / 3_600;
             used_bps = used_bps
-                .saturating_add(u32::try_from(extra).unwrap_or(u32::MAX))
+                .saturating_add(u32::try_from(added).unwrap_or(u32::MAX))
                 .min(FULL_WINDOW_BPS);
         }
     }
-    (used_bps, used_milli, total_milli)
+    (used_bps, used_milli, effective_total)
 }
 
-fn consumers_worker_seconds(fleet: &FleetSnapshot, id: AllowanceId) -> u64 {
+fn consumers_worker_seconds(fleet: &FleetSnapshot, id: AllowanceId, policy: &Policy) -> u64 {
     id.consumers()
         .iter()
+        .filter(|driver| {
+            !(id == AllowanceId::Gemini && **driver == "agy-3p" && !policy.capacity.auxiliary_gemini_unmeasured)
+        })
         .map(|driver| {
             fleet
                 .drivers
@@ -283,10 +489,10 @@ fn measured_extra(window: &QuotaWindow, now: i64) -> u64 {
     if !window.extra_credits_measured || window.extra_credits_milli == 0 {
         return 0;
     }
-    if window.extra_credits_expiry_epoch_s.is_some_and(|expiry| expiry <= now) {
-        return 0;
+    match window.extra_credits_expiry_epoch_s {
+        Some(expiry) if expiry > now => window.extra_credits_milli,
+        _ => 0,
     }
-    window.extra_credits_milli
 }
 
 fn reset_horizon(window: &QuotaWindow) -> Option<i64> {
@@ -341,11 +547,16 @@ fn credit_sustainable_milli(spendable_milli: u64, burn_milli: u32, remaining_sec
 }
 
 fn worse(mut acc: AllowanceView, next: AllowanceView) -> AllowanceView {
+    let take_next_reason = (next.budget_stop && !acc.budget_stop)
+        || (!acc.budget_stop && next.band > acc.band && next.reason.is_some())
+        || (acc.reason.is_none() && next.reason.is_some());
     if next.band > acc.band {
         acc.band = next.band;
     }
     acc.unknown |= next.unknown;
     acc.budget_stop |= next.budget_stop;
+    acc.stale_capped |= next.stale_capped;
+    acc.background_blocked |= next.background_blocked;
     acc.spendable_bps = acc.spendable_bps.min(next.spendable_bps);
     acc.sustainable_milli = match (acc.sustainable_milli, next.sustainable_milli) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -353,11 +564,8 @@ fn worse(mut acc: AllowanceView, next: AllowanceView) -> AllowanceView {
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    acc.next_eligible_at = match (acc.next_eligible_at, next.next_eligible_at) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (other, None) | (None, other) => other,
-    };
-    if acc.reason.is_none() {
+    acc.blocking_reset = acc.blocking_reset.and_all(next.blocking_reset);
+    if take_next_reason {
         acc.reason = next.reason;
     }
     acc
@@ -372,21 +580,24 @@ fn combine(
 ) -> DriverCapacity {
     let unknown = views.iter().any(|view| view.unknown);
     let budget_stop = views.iter().any(|view| view.budget_stop);
+    let stale_capped = views.iter().any(|view| view.stale_capped);
+    let background_blocked = views.iter().any(|view| view.background_blocked);
     let band = views.iter().map(|view| view.band).max().unwrap_or(CapacityBand::Open);
     let spendable_bps = views.iter().map(|view| view.spendable_bps).min().unwrap_or(0);
-    let next_eligible_at = views.iter().filter_map(|view| view.next_eligible_at).min();
-    let reason = views.iter().find_map(|view| view.reason.clone());
+    let blocking_reset = views
+        .iter()
+        .fold(BlockingReset::NotBlocked, |acc, view| acc.and_all(view.blocking_reset));
+    let next_eligible_at = blocking_reset.into_option();
+    let reason = strongest_reason(views);
     let pin = request.pins_driver(driver);
-    if unknown {
-        return unknown_driver(driver, views, fleet);
-    }
     let metered = policy.capacity.metered_for(driver);
+
     if budget_stop && !metered && !pin {
         return DriverCapacity {
             band: CapacityBand::Held,
             weight: 0,
             spendable_bps: 0,
-            unknown: false,
+            unknown,
             bounded_admission: false,
             next_eligible_at,
             refusal: Some((
@@ -396,13 +607,51 @@ fn combine(
             reason,
         };
     }
-    let band = if budget_stop && metered {
+
+    let effective_band = if budget_stop && metered {
         CapacityBand::Metered
     } else if budget_stop && pin {
         CapacityBand::Held
     } else {
         band
     };
+
+    if stale_capped && !pin {
+        return DriverCapacity {
+            band: effective_band,
+            weight: 0,
+            spendable_bps,
+            unknown,
+            bounded_admission: false,
+            next_eligible_at: None,
+            refusal: Some((
+                Rejection::StaleCap,
+                "stale quota reading; capped at one concurrent worker".into(),
+            )),
+            reason: Some("stale quota reading; capped at one concurrent worker".into()),
+        };
+    }
+
+    if background_blocked && !pin && effective_band == CapacityBand::Open {
+        return DriverCapacity {
+            band: CapacityBand::Open,
+            weight: 0,
+            spendable_bps,
+            unknown,
+            bounded_admission: false,
+            next_eligible_at,
+            refusal: Some((
+                Rejection::Paced,
+                "free capacity does not exceed queued finish and start work".into(),
+            )),
+            reason: Some("free capacity does not exceed queued finish and start work".into()),
+        };
+    }
+
+    if unknown {
+        return unknown_driver(driver, views, effective_band, next_eligible_at, reason, fleet);
+    }
+
     let weight = free_milli(driver, views);
     let reason = if pin && budget_stop {
         Some("owner pin on depleted included budget".into())
@@ -410,7 +659,7 @@ fn combine(
         reason
     };
     DriverCapacity {
-        band,
+        band: effective_band,
         weight,
         spendable_bps,
         unknown: false,
@@ -421,7 +670,33 @@ fn combine(
     }
 }
 
-fn unknown_driver(driver: &str, views: &[AllowanceView], fleet: &FleetSnapshot) -> DriverCapacity {
+fn strongest_reason(views: &[AllowanceView]) -> Option<String> {
+    if let Some(reason) = views
+        .iter()
+        .filter(|view| view.budget_stop)
+        .find_map(|view| view.reason.clone())
+    {
+        return Some(reason);
+    }
+    if let Some(reason) = views
+        .iter()
+        .filter(|view| !view.unknown && view.band > CapacityBand::Open)
+        .max_by_key(|view| view.band)
+        .and_then(|view| view.reason.clone())
+    {
+        return Some(reason);
+    }
+    views.iter().find_map(|view| view.reason.clone())
+}
+
+fn unknown_driver(
+    driver: &str,
+    views: &[AllowanceView],
+    band: CapacityBand,
+    next_eligible_at: Option<i64>,
+    reason: Option<String>,
+    fleet: &FleetSnapshot,
+) -> DriverCapacity {
     let mut available = true;
     for (id, view) in AllowanceId::bindings(driver).iter().zip(views) {
         if view.unknown && !fleet.admission.available(*id, view.occupancy) {
@@ -430,7 +705,7 @@ fn unknown_driver(driver: &str, views: &[AllowanceView], fleet: &FleetSnapshot) 
     }
     if !available {
         return DriverCapacity {
-            band: CapacityBand::Open,
+            band,
             weight: 0,
             spendable_bps: 0,
             unknown: true,
@@ -444,14 +719,14 @@ fn unknown_driver(driver: &str, views: &[AllowanceView], fleet: &FleetSnapshot) 
         };
     }
     DriverCapacity {
-        band: CapacityBand::Open,
+        band,
         weight: 1,
         spendable_bps: 0,
         unknown: true,
         bounded_admission: true,
-        next_eligible_at: None,
+        next_eligible_at,
         refusal: None,
-        reason: Some("capacity unknown".into()),
+        reason: reason.or_else(|| Some("capacity unknown".into())),
     }
 }
 

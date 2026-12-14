@@ -3,10 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::WorkClass;
+use crate::{AllowanceId, WorkClass};
 
 /// Full-window basis points (`100.00%`).
 pub const FULL_WINDOW_BPS: u32 = 10_000;
+
+/// Hours in a week for the hour-of-week activity profile (`0` = Mon 00:00 UTC).
+pub const HOURS_PER_WEEK: usize = 168;
+
+fn default_activity_profile() -> Vec<u32> {
+    vec![FULL_WINDOW_BPS; HOURS_PER_WEEK]
+}
 
 /// Starting hypothesis from the short-window prior (mono#4214): `8.15%/worker-h`
 /// on a five-hour window, scaled inversely by window length for percentage burn.
@@ -58,12 +65,21 @@ pub struct CapacityParams {
     pub min_burn_rise_bps: u32,
     #[builder(default = 15 * 60)]
     pub sample_fresh_secs: u64,
-    /// Uncalibrated demand kept as reserve, in bps of the window.
+    /// Default forecast no-alternative finish demand (high percentile) in
+    /// milli-worker-hours per active hour (`1_000` = 1.0 worker-h / active-h).
     #[builder(default)]
-    pub reserve_demand_bps: u32,
-    /// Margin on that demand, in bps (`2500` = 25%).
+    pub reserve_finish_demand_milli_wh_per_active_hour: u32,
+    /// Per-allowance override for forecast no-alternative finish demand, in
+    /// milli-worker-hours per active hour.
+    #[builder(default)]
+    pub reserve_finish_demand_by_allowance: BTreeMap<AllowanceId, u32>,
+    /// Margin on forecast finish demand, in bps (`2500` = 25%).
     #[builder(default = 2_500)]
     pub reserve_margin_bps: u32,
+    /// Hour-of-week activity weights in bps (`0..=10_000`), length 168
+    /// (`0` = Mon 00:00 UTC). Uncalibrated default: every hour equally active.
+    #[builder(default = default_activity_profile())]
+    pub activity_profile_bps: Vec<u32>,
     #[builder(default = 30 * 60)]
     pub finish_hold_secs: i64,
     /// Probe-lag interval that must show consumption before a ledger renews.
@@ -86,8 +102,10 @@ impl CapacityParams {
             min_burn_worker_seconds: 360,
             min_burn_rise_bps: 300,
             sample_fresh_secs: 15 * 60,
-            reserve_demand_bps: 0,
+            reserve_finish_demand_milli_wh_per_active_hour: 0,
+            reserve_finish_demand_by_allowance: BTreeMap::new(),
             reserve_margin_bps: 2_500,
+            activity_profile_bps: default_activity_profile(),
             finish_hold_secs: 30 * 60,
             admission_observe_secs: 15 * 60,
             kiro_upper_burn_milli_per_wh: 0,
@@ -95,10 +113,51 @@ impl CapacityParams {
         }
     }
 
-    pub fn reserve_bps(&self) -> u32 {
-        let demand = u64::from(self.reserve_demand_bps);
-        let margin = demand * u64::from(self.reserve_margin_bps) / u64::from(FULL_WINDOW_BPS);
-        u32::try_from(demand + margin).unwrap_or(FULL_WINDOW_BPS)
+    pub fn finish_demand_milli_wh_per_active_hour(&self, allowance: AllowanceId) -> u32 {
+        self.reserve_finish_demand_by_allowance
+            .get(&allowance)
+            .copied()
+            .unwrap_or(self.reserve_finish_demand_milli_wh_per_active_hour)
+    }
+
+    /// Per-window percentage reserve: forecast no-alternative finish worker-hours
+    /// over `active_secs` until reset, times burn, plus margin. Shrinks to 0 at reset.
+    pub fn reserve_bps(&self, allowance: AllowanceId, burn_bps_per_wh: u32, active_secs: i64) -> u32 {
+        if active_secs <= 0 || burn_bps_per_wh == 0 {
+            return 0;
+        }
+        let demand = self.finish_demand_milli_wh_per_active_hour(allowance);
+        if demand == 0 {
+            return 0;
+        }
+        let num = u128::from(demand)
+            .saturating_mul(active_secs as u128)
+            .saturating_mul(u128::from(burn_bps_per_wh))
+            .saturating_mul(u128::from(FULL_WINDOW_BPS.saturating_add(self.reserve_margin_bps)));
+        let den = 3_600u128 * 1_000 * u128::from(FULL_WINDOW_BPS);
+        u32::try_from(num / den).unwrap_or(FULL_WINDOW_BPS).min(FULL_WINDOW_BPS)
+    }
+
+    /// Per-window credit reserve in milli-credits. Shrinks to 0 at reset.
+    pub fn reserve_credits_milli(
+        &self,
+        allowance: AllowanceId,
+        credit_burn_milli_per_wh: u32,
+        active_secs: i64,
+    ) -> u64 {
+        if active_secs <= 0 || credit_burn_milli_per_wh == 0 {
+            return 0;
+        }
+        let demand = self.finish_demand_milli_wh_per_active_hour(allowance);
+        if demand == 0 {
+            return 0;
+        }
+        let num = u128::from(demand)
+            .saturating_mul(active_secs as u128)
+            .saturating_mul(u128::from(credit_burn_milli_per_wh))
+            .saturating_mul(u128::from(FULL_WINDOW_BPS.saturating_add(self.reserve_margin_bps)));
+        let den = 3_600u128 * 1_000 * u128::from(FULL_WINDOW_BPS);
+        u64::try_from(num / den).unwrap_or(u64::MAX)
     }
 
     pub fn metered_for(&self, driver: &str) -> bool {
