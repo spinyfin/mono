@@ -661,6 +661,7 @@ struct DriverQuotaRow: View {
                     DisclosureGroup("All limits") {
                         ForEach(reading.displayWindows) { window in limitView(window) }
                     }
+                    .disclosureGroupStyle(.fullRow)
                     .font(.caption)
                 }
             }
@@ -707,6 +708,7 @@ struct DriverQuotaRow: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
+            .disclosureGroupStyle(.fullRow)
             .font(.caption)
         }
         .padding(.vertical, 4)
