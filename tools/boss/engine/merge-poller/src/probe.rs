@@ -85,6 +85,11 @@ impl std::fmt::Debug for CommandMergeProbe {
 
 impl CommandMergeProbe {
     pub(super) async fn output(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+        if let Err(_paused) = boss_github::check_github_traffic_allowed() {
+            let result = Err(boss_github::github_paused_io_error());
+            boss_github::availability::observe_output(&result);
+            return result;
+        }
         #[cfg(test)]
         if let Some(runner) = &self.test_runner {
             return runner(args.iter().map(|s| (*s).to_owned()).collect()).await;
@@ -919,6 +924,9 @@ impl CommandMergeProbe {
                     out.insert(url.clone(), Err(err));
                     continue;
                 }
+                Err(err) if boss_github::is_github_paused_message(&err) => {
+                    out.insert(url.clone(), Err(err));
+                }
                 Err(err) => {
                     // Keep mergeability, review, and labels. Do not stamp
                     // attendance: a deferred lookup still leads the next pass
@@ -1707,10 +1715,11 @@ impl CommandMergeProbe {
     }
 }
 
-/// Rate-limit rejections and a probe deadline that ran out before the
-/// REST lookup finished must stop the probe so an empty rollup is not
-/// classified as Clean. Any other lookup failure is ignored: the
-/// empty-rollup classifier still has mergeability, review, and labels.
+/// Rate-limit rejections, a paused GitHub traffic gate, and a probe
+/// deadline that ran out before the REST lookup finished must stop the
+/// probe so an empty rollup is not classified as Clean. Any other lookup
+/// failure is ignored: the empty-rollup classifier still has
+/// mergeability, review, and labels.
 pub(crate) fn combined_state_lookup_outcome(
     result: std::result::Result<Option<String>, String>,
 ) -> std::result::Result<Option<String>, String> {
@@ -1718,6 +1727,7 @@ pub(crate) fn combined_state_lookup_outcome(
         Ok(state) => Ok(state),
         Err(err) if crate::poll_metrics::is_rate_limit_error(&err) => Err(err),
         Err(err) if crate::probe_budget::is_deadline_error(&err) => Err(err),
+        Err(err) if boss_github::is_github_paused_message(&err) => Err(err),
         Err(err) => {
             tracing::debug!(
                 error = %err,

@@ -62,6 +62,16 @@ pub(super) async fn compose_answer_agent_prompt(work_db: &WorkDb, execution: &Wo
                 );
                 None
             }
+            boss_design_doc_fetcher::DocFetchOutcome::Paused => {
+                tracing::debug!(
+                    execution_id = %execution.id,
+                    comment_id = %comment_id,
+                    repo, branch, path,
+                    "answer_agent execution: GitHub traffic is paused; \
+                     the agent will answer from the comment's anchor context alone",
+                );
+                None
+            }
         },
         // Only `pr_doc` artifacts reach here (`resolve_doc_owner` scopes to
         // that kind), so this is unreachable in practice; degrade gracefully.

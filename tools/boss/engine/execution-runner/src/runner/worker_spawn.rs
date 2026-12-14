@@ -72,6 +72,10 @@ pub struct ComposedWorkerSpawn {
     /// `designated_output_kind` alone — that alone can't tell a rendered
     /// path from a degraded fallback that never rendered one.
     pub embedded_output_path: Option<String>,
+    /// Set when the review's design-doc read was skipped because GitHub API
+    /// traffic is paused. Callers must not spawn the reviewer; they record a
+    /// non-failure wait so the review can resume later.
+    pub review_deferral: Option<String>,
 }
 
 /// Editorial + worker-proposal-seam knobs [`compose_worker_spawn`] threads
@@ -1342,6 +1346,7 @@ pub async fn compose_worker_spawn(
     let bookmark_recovery = work_db.bookmark_recovery(&execution.id)?;
     let restore_report = work_db.execution_restore_report(&execution.id)?;
     let mut ci_build = false;
+    let mut review_deferral = None;
     let prompt_text = if execution.kind == ExecutionKind::AutomationTriage {
         match work_db.get_automation(&execution.work_item_id) {
             Ok(Some(automation)) => {
@@ -1698,6 +1703,7 @@ pub async fn compose_worker_spawn(
             let brief_work_item = brief_work_item_owned.as_ref().unwrap_or(work_item);
             let mut review_brief =
                 super::review_brief::assemble_review_brief_packet(work_db, brief_work_item, execution).await;
+            review_deferral = review_brief.design_doc_deferred.clone();
             if let Some((id, err)) = producing_item_load_error {
                 review_brief
                     .unresolved
@@ -2079,6 +2085,7 @@ pub async fn compose_worker_spawn(
         .maybe_evidence_arms(evidence_arms)
         .spawn_config(spawn_config)
         .maybe_embedded_output_path(embedded_output_path)
+        .maybe_review_deferral(review_deferral)
         .build())
 }
 
@@ -2145,5 +2152,94 @@ mod review_guide_profile_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("effort value"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn paused_design_doc_read_defers_review_without_false_context() {
+        let workspace = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let project = db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(product.id.clone())
+                    .name("review-guides")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        db.set_project_design_doc(boss_protocol::SetProjectDesignDocInput {
+            project_id: project.id.clone(),
+            unset: false,
+            design_doc_path: Some("tools/boss/docs/designs/automatic-pr-review-guides.md".into()),
+            design_doc_branch: Some("main".into()),
+            design_doc_repo_remote_url: None,
+        })
+        .unwrap();
+        let task = db
+            .create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(product.id.clone())
+                    .project_id(project.id.clone())
+                    .name("Run durable Astra-high guide jobs")
+                    .description("Implement a revision-aware broker.")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let pr_url = "https://github.com/org/repo/pull/42";
+        let mut execution = WorkExecution::builder()
+            .id("exec_review_paused")
+            .work_item_id(task.id.clone())
+            .kind(ExecutionKind::PrReview)
+            .status(boss_protocol::ExecutionStatus::Running)
+            .repo_remote_url("git@github.com:org/repo.git")
+            .workspace_path("/tmp/workspace")
+            .created_at("2026-05-15T00:00:00Z")
+            .build();
+        execution.pr_url = Some(pr_url.into());
+        db.update_work_item(
+            &task.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(pr_url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let work_item = db.get_work_item(&task.id).unwrap();
+
+        let composed = boss_github::with_github_traffic_enabled_for_test(
+            false,
+            compose_worker_spawn(
+                &db,
+                "review-1",
+                &execution,
+                &work_item,
+                workspace.path(),
+                None,
+                WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let reason = composed
+            .review_deferral
+            .as_deref()
+            .expect("paused design-doc read must defer the review");
+        assert!(reason.contains("GitHub API traffic is paused"), "{reason}");
+        assert!(
+            composed.prompt_text.contains("Design doc section:** deferred"),
+            "deferred review must not render an ordinary reviewer brief:\n{}",
+            composed.prompt_text
+        );
+        assert!(
+            !composed
+                .prompt_text
+                .contains("this work item has no project design-doc pointer"),
+            "paused read must not claim the pointer is absent:\n{}",
+            composed.prompt_text
+        );
     }
 }

@@ -6,10 +6,138 @@
 //! flow — in particular, fetching PR head SHAs / branch names from the
 //! engine without requiring embedded App credentials.
 
+use std::cell::Cell;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
 use tokio::process::Command;
+
+/// Stable human-readable message carried by [`GitHubPausedError`].
+pub const GITHUB_PAUSED_MESSAGE: &str = "GitHub API traffic is paused";
+const GITHUB_PAUSED_MESSAGE_LOWER: &str = "github api traffic is paused";
+
+/// Typed fast-fail error returned whenever engine-originated GitHub traffic is
+/// paused at runtime.
+///
+/// Callers must treat this error as "not answered" — never as a missing PR,
+/// empty check rollup, authorization failure, or merge refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GitHubPausedError;
+
+impl std::fmt::Display for GitHubPausedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(GITHUB_PAUSED_MESSAGE)
+    }
+}
+
+impl std::error::Error for GitHubPausedError {}
+
+static GITHUB_TRAFFIC_ENABLED: AtomicBool = AtomicBool::new(true);
+
+tokio::task_local! {
+    static TASK_GITHUB_TRAFFIC_OVERRIDE: bool;
+}
+
+std::thread_local! {
+    static THREAD_GITHUB_TRAFFIC_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Enable (`true`) or pause (`false`) engine-originated GitHub API traffic
+/// process-wide.
+pub fn set_github_traffic_enabled(enabled: bool) {
+    GITHUB_TRAFFIC_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Pause (`true`) or resume (`false`) engine-originated GitHub API traffic
+/// process-wide.
+pub fn set_github_traffic_paused(paused: bool) {
+    set_github_traffic_enabled(!paused);
+}
+
+/// Whether engine-originated GitHub API traffic is currently allowed.
+pub fn is_github_traffic_enabled() -> bool {
+    if let Ok(enabled) = TASK_GITHUB_TRAFFIC_OVERRIDE.try_with(|enabled| *enabled) {
+        return enabled;
+    }
+    if let Some(enabled) = THREAD_GITHUB_TRAFFIC_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    GITHUB_TRAFFIC_ENABLED.load(Ordering::Acquire)
+}
+
+/// Whether engine-originated GitHub API traffic is currently paused.
+pub fn is_github_traffic_paused() -> bool {
+    !is_github_traffic_enabled()
+}
+
+/// Fast-fail check enforced at every shared GitHub client / `gh` spawn entry
+/// point before opening a socket or spawning a subprocess.
+pub fn check_github_traffic_allowed() -> std::result::Result<(), GitHubPausedError> {
+    if is_github_traffic_enabled() {
+        Ok(())
+    } else {
+        Err(GitHubPausedError)
+    }
+}
+
+/// Scope an async future to a task-local GitHub traffic state override so
+/// parallel tests can exercise paused and unpaused paths without racing
+/// sibling tests in the same process.
+pub async fn with_github_traffic_enabled_for_test<F, T>(enabled: bool, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    TASK_GITHUB_TRAFFIC_OVERRIDE.scope(enabled, future).await
+}
+
+/// Scope a synchronous closure to a thread-local GitHub traffic state
+/// override, restoring the prior override even if `work` panics.
+pub fn with_github_traffic_enabled_blocking_for_test<T>(enabled: bool, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            THREAD_GITHUB_TRAFFIC_OVERRIDE.with(|slot| slot.set(prev));
+        }
+    }
+    let prev = THREAD_GITHUB_TRAFFIC_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+    let _restore = Restore(prev);
+    work()
+}
+
+/// Set or clear the thread-local GitHub traffic override. Pass `None` to
+/// fall through to the process-wide gate. Tests that must flip the gate
+/// between sequential calls on one thread use this; async tests that share
+/// one state for a whole future should use [`with_github_traffic_enabled_for_test`].
+pub fn set_github_traffic_enabled_for_thread_for_test(enabled: Option<bool>) {
+    THREAD_GITHUB_TRAFFIC_OVERRIDE.with(|slot| slot.set(enabled));
+}
+
+/// Wrap [`GitHubPausedError`] in [`std::io::Error`] for low-level `gh`
+/// spawn primitives whose return contract is [`std::io::Result`].
+pub fn github_paused_io_error() -> std::io::Error {
+    std::io::Error::other(GitHubPausedError)
+}
+
+/// True when `err` wraps a typed [`GitHubPausedError`].
+pub fn is_github_paused_io(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|inner| inner.is::<GitHubPausedError>())
+}
+
+/// True when `error` (or any cause in its chain, including an [`std::io::Error`]
+/// returned by `gh_output`) is a typed [`GitHubPausedError`].
+pub fn is_github_paused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<GitHubPausedError>() || cause.downcast_ref::<std::io::Error>().is_some_and(is_github_paused_io)
+    })
+}
+
+/// True when `message` carries [`GITHUB_PAUSED_MESSAGE`] (for string-only
+/// transport boundaries such as stderr/detail classifiers).
+pub fn is_github_paused_message(message: &str) -> bool {
+    message.to_ascii_lowercase().contains(GITHUB_PAUSED_MESSAGE_LOWER)
+}
 
 /// Spawn a `gh` subprocess with the standard stdio / kill-on-drop
 /// settings, returning the trimmed stdout on success. `display` is a
@@ -17,6 +145,7 @@ use tokio::process::Command;
 /// spawn-failure context and the non-zero-exit error message (which also
 /// carries the captured stderr).
 async fn run_gh(args: &[&str], display: &str) -> Result<String> {
+    check_github_traffic_allowed()?;
     let output = Command::new("gh")
         .args(args)
         .stdin(Stdio::null())
@@ -476,5 +605,60 @@ mod tests {
         assert_eq!(parse_http_status("gh: Not Found (HTTP 404)"), Some(404));
         assert_eq!(parse_http_status("gh: API rate limit exceeded (HTTP 429)"), Some(429));
         assert_eq!(parse_http_status("no status here"), None);
+    }
+
+    #[test]
+    fn is_github_paused_recognizes_typed_and_io_wrapped_errors_and_is_not_deterministic() {
+        let direct: anyhow::Error = GitHubPausedError.into();
+        assert!(is_github_paused(&direct));
+        assert!(!is_deterministic(&direct));
+
+        let with_ctx = direct.context("while fetching PR head");
+        assert!(is_github_paused(&with_ctx));
+        assert!(!is_deterministic(&with_ctx));
+
+        let io_wrapped = anyhow::Error::new(github_paused_io_error())
+            .context("failed to spawn `gh pr view`")
+            .context("completion check");
+        assert!(is_github_paused(&io_wrapped));
+        assert!(!is_deterministic(&io_wrapped));
+
+        assert!(!is_github_paused(&anyhow!("HTTP 502: Bad Gateway")));
+    }
+
+    #[tokio::test]
+    async fn github_pause_gate_blocks_gh_cli_helpers_and_resume_restores_gate() {
+        static GLOBAL_SWITCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        with_github_traffic_enabled_for_test(false, async {
+            assert!(is_github_traffic_paused());
+            for result in [
+                fetch_pr_head_oid("spinyfin/mono", 1).await.map(|_| ()),
+                fetch_pr_head_sha_rest("spinyfin/mono", 1, true).await.map(|_| ()),
+                fetch_pr_head_ref("spinyfin/mono", 1).await.map(|_| ()),
+                fetch_pr_base_ref("spinyfin/mono", 1).await.map(|_| ()),
+                fetch_open_pr_base("spinyfin/mono", 1).await.map(|_| ()),
+            ] {
+                let err = result.expect_err("paused call must fail fast");
+                assert!(is_github_paused(&err), "expected GitHubPausedError, got {err:#}");
+                assert!(!is_deterministic(&err), "paused error must not be deterministic");
+            }
+        })
+        .await;
+
+        struct ResetGlobalGate;
+        impl Drop for ResetGlobalGate {
+            fn drop(&mut self) {
+                set_github_traffic_enabled(true);
+            }
+        }
+        let _guard = GLOBAL_SWITCH_LOCK.lock().expect("lock global gate");
+        let _reset = ResetGlobalGate;
+        set_github_traffic_paused(true);
+        assert!(is_github_traffic_paused());
+        assert_eq!(check_github_traffic_allowed(), Err(GitHubPausedError));
+        set_github_traffic_paused(false);
+        assert!(is_github_traffic_enabled());
+        assert_eq!(check_github_traffic_allowed(), Ok(()));
     }
 }

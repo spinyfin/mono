@@ -613,6 +613,11 @@ impl<P: Prober + 'static> NetworkGate<P> {
             };
             let fresh = stored.and_then(|stored| {
                 let probe = serde_json::from_str::<EndpointProbe>(&stored.evidence_json).ok()?;
+                // A paused skip records no network observation. Never let a
+                // skip written by an older engine satisfy the cadence.
+                if probe.is_skipped() {
+                    return None;
+                }
                 // The first failure waits the minimum interval; each one after it doubles.
                 let interval = self
                     .config
@@ -695,6 +700,13 @@ impl<P: Prober + 'static> NetworkGate<P> {
                     }
                 };
                 tracing::info!(endpoint = ?key, reachable = probe.reachable(), summary = %probe.summary(), "network gate: probed");
+                if probe.is_skipped() {
+                    // A pause skipped the probe: it is neither network-up
+                    // nor network-down evidence, so leave no stored probe
+                    // for a later pass to mistake for a failed endpoint.
+                    book.insert(key, Some(probe));
+                    continue;
+                }
                 let db = work_db.clone();
                 let record_key = key.clone();
                 let reachable = probe.reachable();
@@ -827,6 +839,12 @@ impl Apply {
                 .cloned()
                 .flatten()
             {
+                Some(probe) if probe.is_skipped() => {
+                    // The pause skipped this endpoint's probe. It is not a
+                    // failed observation, so hold without deciding.
+                    outcome.held += 1;
+                    return Ok(());
+                }
                 Some(probe) => Some(probe),
                 // No room to probe this endpoint in this pass: hold the item
                 // as it is and look again on the next one.
@@ -855,6 +873,7 @@ impl Apply {
                         .cloned()
                         .flatten()
                 })
+                .filter(|probe| !probe.is_skipped())
                 .collect(),
         };
         // An endpoint that answers is transient whatever else is going on.
@@ -1114,6 +1133,8 @@ mod tests {
         /// The options each endpoint was probed with, in order.
         options: Arc<Mutex<Vec<(String, ProbeOptions)>>>,
         request_options_failing: Arc<Mutex<HashSet<String>>>,
+        /// Endpoints whose probe is skipped because GitHub traffic is paused.
+        skipped: Arc<Mutex<HashSet<String>>>,
     }
 
     impl FakeProber {
@@ -1140,6 +1161,10 @@ mod tests {
 
         fn set_rejecting(&self, endpoints: &[&str]) {
             *self.rejecting.lock().unwrap() = endpoints.iter().map(|e| (*e).to_owned()).collect();
+        }
+
+        fn set_skipped(&self, endpoints: &[&str]) {
+            *self.skipped.lock().unwrap() = endpoints.iter().map(|e| (*e).to_owned()).collect();
         }
 
         fn max_in_flight(&self) -> usize {
@@ -1182,6 +1207,17 @@ mod tests {
             self.max_in_flight.fetch_max(now_in_flight, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(30)).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.skipped.lock().unwrap().contains(&key) {
+                return EndpointProbe {
+                    endpoint: key,
+                    resolve: Stage::failed(0, boss_engine_network_verification::GITHUB_PAUSE_SKIP_DETAIL),
+                    connect_attempts: 0,
+                    connect_successes: 0,
+                    connect_millis: None,
+                    connect_error: None,
+                    operation: None,
+                };
+            }
             let has_request = !matches!(endpoint.scheme, Scheme::Tcp | Scheme::Host) && !connect_only;
             EndpointProbe {
                 endpoint: key,
@@ -2529,6 +2565,39 @@ mod tests {
                 .all(|signal| signal.kind == NetworkSignalKind::EndpointOutage && signal.waiting_items == 1)
         );
         assert!(mint.minted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_paused_github_reference_is_neither_network_evidence_nor_a_stored_failure() {
+        let fx = fx_with(NetworkGateConfig {
+            references: references(),
+            max_probes_per_pass: 2,
+            ..NetworkGateConfig::default()
+        });
+        fx.prober.set_down(&[HUB]);
+        fx.prober.set_skipped(&[REFERENCES[0]]);
+        let item = fx.failed("Needs the hub", ERROR);
+
+        // The hub and GitHub are reached, but GitHub's probe is only a pause
+        // skip and the independent reference has no room this pass. The skip
+        // must not stand in for the missing real reference.
+        let (gated, mint) = fx.pass(NOW).await;
+
+        assert_eq!((gated.held, mint.minted.len()), (1, 0), "{gated:?}");
+        assert!(gated.signals.is_empty(), "{:?}", gated.signals);
+        assert!(fx.db.progression_network_record(&item).unwrap().is_none());
+        let skipped_key = probe_key(&Endpoint::parse(REFERENCES[0]).unwrap(), &ProbeOptions::default());
+        assert!(
+            fx.db.network_probe_result("local", &skipped_key).unwrap().is_none(),
+            "a paused skip must not be stored as a failed probe"
+        );
+
+        // The independent reference is reached on the next pass and answers:
+        // only now is the hub an endpoint outage.
+        let (gated, _) = fx.pass(NOW + 10).await;
+        assert_eq!(gated.held, 1, "{gated:?}");
+        assert_eq!(gated.signals.len(), 1, "{:?}", gated.signals);
+        assert_eq!(gated.signals[0].kind, NetworkSignalKind::EndpointOutage);
     }
 
     #[tokio::test]

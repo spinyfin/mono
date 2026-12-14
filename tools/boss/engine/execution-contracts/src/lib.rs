@@ -71,6 +71,12 @@ pub enum RunWaitState {
     /// Worker is blocked on an upstream dependency. Workspace is released
     /// and re-leased when the work becomes ready again.
     WaitingDependency,
+    /// The spawn deferred itself before any worker existed and must return to
+    /// the scheduler once its precondition clears. Workspace is released and
+    /// the execution returns to `ready`; the runner records the named
+    /// `dispatch_wait_reason` so the scheduler holds it without re-leasing
+    /// until then.
+    Deferred,
     /// Worker is awaiting human input/redirect. Workspace is retained so
     /// the next run can continue in-place.
     ///
@@ -119,6 +125,7 @@ impl RunWaitState {
         match self {
             RunWaitState::Terminal => ExecutionStatus::Completed,
             RunWaitState::WaitingDependency => ExecutionStatus::WaitingDependency,
+            RunWaitState::Deferred => ExecutionStatus::Ready,
             RunWaitState::WaitingHuman => ExecutionStatus::WaitingHuman,
             RunWaitState::WaitingReview => ExecutionStatus::WaitingReview,
             RunWaitState::WaitingMerge => ExecutionStatus::WaitingMerge,
@@ -134,7 +141,10 @@ impl RunWaitState {
     pub fn release_workspace(self) -> bool {
         matches!(
             self,
-            RunWaitState::Terminal | RunWaitState::WaitingDependency | RunWaitState::CancelledDuringSpawn
+            RunWaitState::Terminal
+                | RunWaitState::WaitingDependency
+                | RunWaitState::Deferred
+                | RunWaitState::CancelledDuringSpawn
         )
     }
 }
@@ -2864,7 +2874,7 @@ mod tests {
     }
 
     #[test]
-    fn run_outcomes_keep_live_panes_and_release_terminal_or_dependency_leases() {
+    fn run_outcomes_keep_live_panes_and_release_terminal_dependency_or_deferred_leases() {
         for (state, status, releases) in [
             (RunWaitState::Terminal, ExecutionStatus::Completed, true),
             (
@@ -2872,6 +2882,7 @@ mod tests {
                 ExecutionStatus::WaitingDependency,
                 true,
             ),
+            (RunWaitState::Deferred, ExecutionStatus::Ready, true),
             (RunWaitState::WaitingHuman, ExecutionStatus::WaitingHuman, false),
             (RunWaitState::WaitingReview, ExecutionStatus::WaitingReview, false),
             (RunWaitState::WaitingMerge, ExecutionStatus::WaitingMerge, false),

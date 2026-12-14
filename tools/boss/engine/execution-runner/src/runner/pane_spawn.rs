@@ -48,6 +48,13 @@ mod sol_spawn {
             opts,
         )
         .await?;
+        if composed.review_deferral.is_some() {
+            tracing::info!(
+                execution_id = %execution.id,
+                "deferred review skips worker model policy and launch validation"
+            );
+            return Ok(composed);
+        }
         apply_sol_policy(db, execution, work_item, &mut composed.spawn_config)?;
         if composed.spawn_config.model == boss_engine_effort::sol::SOL_MODEL {
             crate::driver::codex::validate_sol_available().await?;
@@ -1215,6 +1222,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             evidence_arms,
             spawn_config,
             embedded_output_path: _,
+            review_deferral,
         } = prepare_worker_spawn(
             &self.work_db,
             worker_id,
@@ -1247,6 +1255,32 @@ impl ExecutionRunner for PaneSpawnRunner {
             )
         })?;
         pre_pane.compose = compose_began.elapsed();
+
+        if let Some(reason) = review_deferral {
+            if let Err(err) = self
+                .work_db
+                .set_dispatch_wait_reason(&execution.id, boss_github::GITHUB_PAUSED_MESSAGE)
+            {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "could not record the paused-review hold before deferring"
+                );
+            }
+            tracing::info!(
+                execution_id = %execution.id,
+                work_item_id = %execution.work_item_id,
+                reason = %reason,
+                "pr_review execution deferred before spawn"
+            );
+            return Ok(RunOutcome {
+                wait_state: RunWaitState::Deferred,
+                result_summary: Some(format!("Review deferred: {reason}")),
+                attention: None,
+                slot_id: None,
+                spawn_config: None,
+            });
+        }
 
         // Resolve the driver once via the registry on the slug
         // `compose_worker_spawn` already validated. Every subsequent trait

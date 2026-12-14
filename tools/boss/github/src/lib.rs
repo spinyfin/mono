@@ -21,6 +21,12 @@ pub mod pr_files;
 pub mod pr_url;
 pub mod trees;
 
+pub use git_utils::gh_cli::{
+    GITHUB_PAUSED_MESSAGE, GitHubPausedError, check_github_traffic_allowed, github_paused_io_error, is_github_paused,
+    is_github_paused_io, is_github_paused_message, is_github_traffic_enabled, is_github_traffic_paused,
+    set_github_traffic_enabled, set_github_traffic_enabled_for_thread_for_test, set_github_traffic_paused,
+    with_github_traffic_enabled_blocking_for_test, with_github_traffic_enabled_for_test,
+};
 pub use pr_base::require_default_branch;
 
 pub use check_runs::{
@@ -194,6 +200,23 @@ fn github_headers(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         .header("User-Agent", USER_AGENT)
 }
 
+/// Error from a direct HTTP call through [`send_instrumented`]: either
+/// runtime GitHub traffic is paused (no request sent) or `reqwest`
+/// reported a transport/protocol error.
+#[derive(Debug, thiserror::Error)]
+pub enum DirectGitHubError {
+    #[error("{0}")]
+    Paused(#[from] GitHubPausedError),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+}
+
+impl DirectGitHubError {
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused(_))
+    }
+}
+
 /// Send an already-built GitHub request, recording one telemetry sample
 /// for it.
 ///
@@ -221,7 +244,8 @@ pub async fn send_instrumented(
     builder: reqwest::RequestBuilder,
     method: &str,
     url: &str,
-) -> reqwest::Result<reqwest::Response> {
+) -> std::result::Result<reqwest::Response, DirectGitHubError> {
+    check_github_traffic_allowed()?;
     let api = if url.trim_end_matches('/').ends_with("/graphql") {
         boss_gh_telemetry::GhApi::Graphql
     } else {
@@ -254,7 +278,7 @@ pub async fn send_instrumented(
             timer.finish_with(outcome, rate_limit);
         }
     }
-    result
+    result.map_err(DirectGitHubError::Http)
 }
 
 /// On a non-2xx response, read the body and `bail!` with
@@ -765,5 +789,58 @@ mod tests {
             msg.contains("Projects read/write permission"),
             "error should hint about missing permission: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_http_calls_fail_fast_without_network_when_paused_and_recover_on_resume() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app/installations/67890/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"token": "v1.token"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/spinyfin/mono/issues"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "html_url": "https://github.com/spinyfin/mono/issues/7",
+                "number": 7,
+                "node_id": "I_7",
+            })))
+            .mount(&server)
+            .await;
+
+        let cfg = make_test_config();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::new();
+
+        with_github_traffic_enabled_for_test(false, async {
+            let err = file_issue(&cfg, &server.uri(), "spinyfin/mono", "t", "b", &[])
+                .await
+                .expect_err("file_issue must fail fast while paused");
+            assert!(
+                is_github_paused(&err),
+                "file_issue error must carry typed GitHubPausedError: {err:#}"
+            );
+
+            let gql_err = add_issue_to_project(&server.uri(), "PVT_1", "I_7", "v1.token", &client)
+                .await
+                .expect_err("add_issue_to_project must fail fast while paused");
+            assert!(
+                is_github_paused(&gql_err),
+                "add_issue_to_project error must carry typed GitHubPausedError: {gql_err:#}"
+            );
+        })
+        .await;
+
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "no HTTP requests may reach GitHub while paused"
+        );
+
+        let created =
+            with_github_traffic_enabled_for_test(true, file_issue(&cfg, &server.uri(), "spinyfin/mono", "t", "b", &[]))
+                .await
+                .expect("resumed call must reach mock GitHub");
+        assert_eq!(created.number, 7);
     }
 }

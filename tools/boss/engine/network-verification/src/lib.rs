@@ -36,7 +36,7 @@ pub use detect::{
     BazelInvocation, BazelRemoteEndpoints, Endpoint, FailureClass, NetworkFailure, RcFile, RemoteHeaders, Scheme,
     bazel_remote_endpoints, detect, host_platform_config,
 };
-pub use probe::{EndpointProbe, ProbeLimits, ProbeOptions, Prober, Stage, SystemProber};
+pub use probe::{EndpointProbe, GITHUB_PAUSE_SKIP_DETAIL, ProbeLimits, ProbeOptions, Prober, Stage, SystemProber};
 
 /// What live conditions say about a network or infrastructure failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,17 +82,30 @@ pub struct GeneralReachability {
 }
 
 impl GeneralReachability {
-    /// The host's network is healthy: at least one reference endpoint is
-    /// reachable without heavy connect loss. With no reference to consult
-    /// there is no evidence against the host, so this holds.
+    /// The host's network is healthy: at least one reference endpoint that
+    /// actually ran is reachable without heavy connect loss. With no
+    /// reference to consult there is no evidence against the host, so this
+    /// holds. A set containing only paused-skip probes has no observation at
+    /// all, and is not positive network evidence.
     pub fn reachable(&self) -> bool {
-        self.references.is_empty()
-            || self.references.iter().any(|reference| {
+        if self.references.is_empty() {
+            return true;
+        }
+        self.references
+            .iter()
+            .filter(|reference| !reference.is_skipped())
+            .any(|reference| {
                 reference.reachable()
                     && reference
                         .connect_loss_percent()
                         .is_none_or(|loss| loss < DEGRADED_CONNECT_LOSS_PERCENT)
             })
+    }
+
+    /// Whether at least one reference probe actually ran. A paused skip is
+    /// absent evidence, distinct from a reference that ran and failed.
+    pub fn has_observations(&self) -> bool {
+        self.references.iter().any(|reference| !reference.is_skipped())
     }
 
     /// One line per reference, for the recorded evidence.
@@ -127,6 +140,7 @@ impl GeneralReachability {
 /// healthy host network shows nothing about a service nobody checked. Those
 /// rows are unverified, and the engine asks the owner rather than retrying.
 pub fn decide(endpoint: Option<&EndpointProbe>, class: FailureClass, general: &GeneralReachability) -> Verdict {
+    let endpoint = endpoint.filter(|probe| !probe.is_skipped());
     match endpoint {
         Some(probe) if probe.reachable() => {
             if probe.confirms_recovery_from(class) {
@@ -135,6 +149,7 @@ pub fn decide(endpoint: Option<&EndpointProbe>, class: FailureClass, general: &G
                 Verdict::Unverified
             }
         }
+        Some(_) | None if !general.references.is_empty() && !general.has_observations() => Verdict::Unverified,
         Some(_) if general.reachable() => Verdict::EndpointOutage,
         None if general.reachable() => Verdict::Unverified,
         Some(_) | None => Verdict::HostNetworkDegraded,
@@ -347,5 +362,62 @@ mod tests {
     fn the_default_references_are_two_independent_https_hosts() {
         let keys: Vec<String> = default_references().iter().map(Endpoint::key).collect();
         assert_eq!(keys, vec!["https://api.github.com:443", "https://one.one.one.one:443"]);
+    }
+
+    fn skipped_github() -> EndpointProbe {
+        EndpointProbe {
+            endpoint: "https://api.github.com:443".to_owned(),
+            resolve: Stage::failed(0, GITHUB_PAUSE_SKIP_DETAIL),
+            connect_attempts: 0,
+            connect_successes: 0,
+            connect_millis: None,
+            connect_error: None,
+            operation: None,
+        }
+    }
+
+    #[test]
+    fn a_skipped_github_probe_is_neither_network_up_nor_network_down() {
+        let skipped = skipped_github();
+        assert!(skipped.is_skipped());
+        assert!(!skipped.reachable());
+
+        let only_skip = GeneralReachability {
+            references: vec![skipped.clone()],
+        };
+        assert!(
+            !only_skip.reachable(),
+            "a skip-only set is not positive evidence of a healthy host"
+        );
+        assert!(!only_skip.has_observations());
+        assert_eq!(
+            decide(Some(&skipped), CLASS, &only_skip),
+            Verdict::Unverified,
+            "a skipped GitHub endpoint is not an outage"
+        );
+        assert_eq!(
+            decide(Some(&probe(false)), CLASS, &only_skip),
+            Verdict::Unverified,
+            "a skipped reference is no evidence for an endpoint outage"
+        );
+
+        let skip_and_up = GeneralReachability {
+            references: vec![skipped.clone(), probe(true)],
+        };
+        assert!(skip_and_up.reachable());
+        assert_eq!(decide(Some(&skipped), CLASS, &skip_and_up), Verdict::Unverified);
+
+        let skip_and_down = GeneralReachability {
+            references: vec![skipped.clone(), probe(false)],
+        };
+        assert!(!skip_and_down.reachable());
+        assert_eq!(
+            decide(Some(&skipped), CLASS, &skip_and_down),
+            Verdict::HostNetworkDegraded
+        );
+        assert_eq!(
+            decide(Some(&probe(false)), CLASS, &skip_and_down),
+            Verdict::HostNetworkDegraded
+        );
     }
 }

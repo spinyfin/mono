@@ -29,12 +29,15 @@ pub async fn observe<T>(flag: Arc<Observation>, work: impl std::future::Future<O
 pub fn observe_output(result: &std::io::Result<std::process::Output>) {
     let unreachable = match result {
         Ok(output) if !output.status.success() => is_transport_error(&String::from_utf8_lossy(&output.stderr)),
-        Err(error) => matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::NotConnected
-        ),
+        Err(error) => {
+            crate::is_github_paused_io(error)
+                || matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::NotConnected
+                )
+        }
         _ => false,
     };
     let _ = UNREACHABLE.try_with(|outcomes| {
@@ -53,7 +56,7 @@ pub fn observe_output(result: &std::io::Result<std::process::Output>) {
 /// try such a request again; a refusal (a head that moved, a PR that is not
 /// mergeable) is GitHub's answer and is not matched.
 pub fn is_unanswered_failure(message: &str) -> bool {
-    if is_transport_error(message) || is_rate_limit_failure(message) {
+    if is_transport_error(message) || is_rate_limit_failure(message) || crate::is_github_paused_message(message) {
         return true;
     }
     let message = message.to_ascii_lowercase();
@@ -203,6 +206,23 @@ mod tests {
         })
         .await;
         assert!(!outcomes.unreachable());
+    }
+
+    #[tokio::test]
+    async fn paused_errors_mark_pass_unreachable_and_classify_as_unanswered() {
+        let outcomes = Arc::new(Observation::default());
+        observe(outcomes.clone(), async {
+            observe_output(&Err(crate::github_paused_io_error()));
+        })
+        .await;
+        assert!(
+            outcomes.unreachable(),
+            "paused calls must mark the pass unreachable so health does not report a stall"
+        );
+        assert!(is_unanswered_failure(crate::GITHUB_PAUSED_MESSAGE));
+        assert!(is_unanswered_failure(
+            "failed to spawn `gh pr view`: GitHub API traffic is paused"
+        ));
     }
 }
 

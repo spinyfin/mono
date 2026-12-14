@@ -12,6 +12,9 @@
 //!
 //! - **404 (file missing at the ref):** returned as [`DocFetchOutcome::DocMissing`]
 //!   immediately, with no retries, because retrying a 404 cannot help.
+//! - **Paused GitHub traffic:** returned as [`DocFetchOutcome::Paused`]
+//!   immediately, with no retries. Callers must defer rather than record a
+//!   fetch failure.
 //! - **Transient errors (5xx, transport failures):** retried up to
 //!   [`MAX_FETCH_ATTEMPTS`] times with a short fixed delay. On exhaustion,
 //!   [`DocFetchOutcome::FetchFailed`] is returned.
@@ -46,6 +49,10 @@ pub enum DocFetchOutcome {
     /// errors. `reason` is the last error message. Maps to
     /// `outcome = 'fetch_failed'` in the audit ledger.
     FetchFailed { reason: String },
+    /// Engine-originated GitHub API traffic is paused. No retry was
+    /// attempted; callers must defer rather than treat this as a fetch
+    /// failure.
+    Paused,
 }
 
 /// Fetch the raw content of `doc_path` from `repo_remote_url` at `ref_name`.
@@ -88,6 +95,7 @@ enum FetchResult {
     Content(String),
     NotFound,
     Error(String),
+    Paused,
 }
 
 /// Retry loop shared by production and tests. `fetch` is invoked once per
@@ -115,6 +123,7 @@ where
         match fetch().await {
             FetchResult::Content(text) => return DocFetchOutcome::Content(text),
             FetchResult::NotFound => return DocFetchOutcome::DocMissing,
+            FetchResult::Paused => return DocFetchOutcome::Paused,
             FetchResult::Error(reason) => {
                 tracing::warn!(
                     repo_remote_url,
@@ -151,6 +160,9 @@ where
 /// don't recognise is treated as retryable so a new error string for a
 /// network blip still gets the bounded retries.
 pub fn is_retryable_fetch_error(reason: &str) -> bool {
+    if boss_github::is_github_paused_message(reason) {
+        return false;
+    }
     let lower = reason.to_lowercase();
     if lower.contains("http 401")
         || lower.contains("http 403")
@@ -172,6 +184,7 @@ async fn do_fetch(owner: String, repo: String, path: String, ref_name: String) -
     match boss_github::contents::fetch_repo_file(&owner, &repo, &path, &ref_name).await {
         Ok(Some(content)) => FetchResult::Content(content),
         Ok(None) => FetchResult::NotFound,
+        Err(err) if boss_github::is_github_paused(&err) => FetchResult::Paused,
         Err(err) => FetchResult::Error(err.to_string()),
     }
 }
@@ -212,6 +225,7 @@ mod tests {
             FetchResult::Content(s) => FetchResult::Content(s.clone()),
             FetchResult::NotFound => FetchResult::NotFound,
             FetchResult::Error(s) => FetchResult::Error(s.clone()),
+            FetchResult::Paused => FetchResult::Paused,
         }
     }
 
@@ -323,5 +337,17 @@ mod tests {
             matches!(outcome, DocFetchOutcome::FetchFailed { .. }),
             "expected FetchFailed for a non-github URL"
         );
+    }
+
+    #[tokio::test]
+    async fn paused_github_traffic_fails_fast_without_retrying() {
+        assert!(!is_retryable_fetch_error(boss_github::GITHUB_PAUSED_MESSAGE));
+        let (outcome, attempts) =
+            run_scripted(vec![FetchResult::Paused, FetchResult::Content("unreached".into())]).await;
+        assert!(
+            matches!(outcome, DocFetchOutcome::Paused),
+            "expected Paused, got {outcome:?}"
+        );
+        assert_eq!(attempts, 1, "paused GitHub traffic must not retry in a loop");
     }
 }

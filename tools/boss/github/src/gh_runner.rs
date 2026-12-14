@@ -39,6 +39,7 @@ use tokio::process::Command;
 pub struct GhRunnerError {
     pub http_status: Option<u16>,
     pub message: String,
+    paused: bool,
 }
 
 impl GhRunnerError {
@@ -46,6 +47,7 @@ impl GhRunnerError {
         Self {
             http_status: None,
             message: message.into(),
+            paused: false,
         }
     }
 
@@ -53,6 +55,35 @@ impl GhRunnerError {
         Self {
             http_status: Some(status),
             message: message.into(),
+            paused: false,
+        }
+    }
+
+    pub fn paused() -> Self {
+        Self {
+            http_status: None,
+            message: crate::GITHUB_PAUSED_MESSAGE.to_owned(),
+            paused: true,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+}
+
+impl std::fmt::Display for GhRunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GhRunnerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if self.paused {
+            Some(&crate::GitHubPausedError)
+        } else {
+            None
         }
     }
 }
@@ -118,6 +149,11 @@ pub trait GhRunner: Send + Sync {
 /// would make the failure invisible in exactly the situation (quota
 /// exhaustion causing knock-on errors) the counter exists to explain.
 pub async fn gh_output(args: &[&str]) -> std::io::Result<Output> {
+    if crate::is_github_traffic_paused() {
+        let result = Err(crate::github_paused_io_error());
+        crate::availability::observe_output(&result);
+        return result;
+    }
     let timer = GhCallTimer::start_args(args);
     let result = Command::new("gh")
         .args(args)
@@ -148,6 +184,11 @@ pub async fn gh_output(args: &[&str]) -> std::io::Result<Output> {
 /// not hang the thread (startup capability discovery) use
 /// [`gh_output_blocking_timeout`] instead.
 pub fn gh_output_blocking(args: &[&str]) -> std::io::Result<Output> {
+    if crate::is_github_traffic_paused() {
+        let result = Err(crate::github_paused_io_error());
+        crate::availability::observe_output(&result);
+        return result;
+    }
     let timer = GhCallTimer::start_args(args);
     let result = std::process::Command::new("gh")
         .args(args)
@@ -167,6 +208,11 @@ pub fn gh_output_blocking(args: &[&str]) -> std::io::Result<Output> {
 /// deadlock the waiter by filling stdout/stderr, matching what
 /// [`std::process::Command::output`] does internally.
 pub fn gh_output_blocking_timeout(args: &[&str], timeout: Duration) -> std::io::Result<Output> {
+    if crate::is_github_traffic_paused() {
+        let result = Err(crate::github_paused_io_error());
+        crate::availability::observe_output(&result);
+        return result;
+    }
     let timer = GhCallTimer::start_args(args);
     let mut command = std::process::Command::new("gh");
     command.args(args).stdin(Stdio::null());
@@ -412,6 +458,11 @@ fn finalize_gh(output: std::process::Output) -> std::result::Result<std::process
 /// GET/PATCH it issues, so leaving it out would hide the whole external
 /// issue-tracker reconciler from the usage profile.
 async fn execute_gh(args: &[String], token: Option<&str>) -> std::result::Result<std::process::Output, GhRunnerError> {
+    if crate::is_github_traffic_paused() {
+        let result = Err(crate::github_paused_io_error());
+        crate::availability::observe_output(&result);
+        return Err(GhRunnerError::paused());
+    }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let timer = GhCallTimer::start_args(&arg_refs);
     let result = gh_command(token)
@@ -487,6 +538,11 @@ impl GhRunner for CommandGhRunner {
         token: Option<&str>,
     ) -> std::result::Result<GhResponse, GhRunnerError> {
         use tokio::io::AsyncWriteExt as _;
+        if crate::is_github_traffic_paused() {
+            let result = Err(crate::github_paused_io_error());
+            crate::availability::observe_output(&result);
+            return Err(GhRunnerError::paused());
+        }
         let stdin_bytes = serde_json::to_vec(body)
             .map_err(|e| GhRunnerError::transient(format!("failed to serialize POST body: {e}")))?;
         // The streaming POST can't reuse `execute_gh` (it needs a piped
@@ -768,5 +824,54 @@ mod tests {
             args,
             ["pr", "comment", "https://github.com/acme/widget/pull/7", "--body", body]
         );
+    }
+
+    #[tokio::test]
+    async fn pause_gate_blocks_every_gh_runner_and_spawn_path() {
+        crate::with_github_traffic_enabled_for_test(false, async {
+            let out_err = gh_output(&["api", "rate_limit"])
+                .await
+                .expect_err("gh_output must fail fast when paused");
+            assert!(crate::is_github_paused_io(&out_err));
+
+            let run_err = run_gh(&["api", "rate_limit"], "gh api rate_limit")
+                .await
+                .expect_err("run_gh must fail fast when paused");
+            assert!(crate::is_github_paused(&run_err));
+
+            let snap_err = pr_merge_queue_snapshot("spinyfin", "mono", 1)
+                .await
+                .expect_err("pr_merge_queue_snapshot must fail fast when paused");
+            assert!(crate::is_github_paused(&snap_err));
+
+            let runner = CommandGhRunner;
+            for runner_err in [
+                runner.graphql("{ viewer { login } }", &[], None).await.unwrap_err(),
+                runner.rest_get("rate_limit", None).await.unwrap_err(),
+                runner
+                    .rest_patch("repos/spinyfin/mono/issues/1", &[("state", "open")], None)
+                    .await
+                    .unwrap_err(),
+                runner
+                    .rest_post("repos/spinyfin/mono/issues", &serde_json::json!({"title": "t"}), None)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(runner_err.is_paused(), "expected paused GhRunnerError: {runner_err:?}");
+                let wrapped = anyhow::Error::new(runner_err).context("tracker operation");
+                assert!(crate::is_github_paused(&wrapped));
+            }
+        })
+        .await;
+
+        crate::with_github_traffic_enabled_blocking_for_test(false, || {
+            let blocking_err =
+                gh_output_blocking(&["auth", "status"]).expect_err("gh_output_blocking must fail fast when paused");
+            assert!(crate::is_github_paused_io(&blocking_err));
+
+            let timeout_err = gh_output_blocking_timeout(&["auth", "status"], Duration::from_secs(1))
+                .expect_err("gh_output_blocking_timeout must fail fast when paused");
+            assert!(crate::is_github_paused_io(&timeout_err));
+        });
     }
 }

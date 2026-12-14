@@ -63,7 +63,15 @@ impl DesignDocsService {
                     message = %err.message,
                     "design-docs: first load failed"
                 );
-                DesignDocContent::failed(describe_doc_failure(&format!("{owner}/{repo}"), &err))
+                let reason = describe_doc_failure(&format!("{owner}/{repo}"), &err);
+                if err.kind == TreeApiErrorKind::Paused {
+                    DesignDocContent::Failed {
+                        reason,
+                        retryable: false,
+                    }
+                } else {
+                    DesignDocContent::failed(reason)
+                }
             }
         }
     }
@@ -240,6 +248,7 @@ pub fn stale_reason_for(owner_repo: &str, err: &TreeApiError) -> String {
         TreeApiErrorKind::NotFound => {
             "This ref is gone on GitHub — often a worker branch deleted after merge. Showing the last copy.".to_owned()
         }
+        TreeApiErrorKind::Paused => "GitHub traffic is paused. Showing the last copy.".to_owned(),
         TreeApiErrorKind::Unreachable => {
             "Couldn't reach GitHub to refresh this document. Showing the last copy.".to_owned()
         }

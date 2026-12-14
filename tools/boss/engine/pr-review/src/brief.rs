@@ -82,6 +82,10 @@ pub struct ReviewBriefPacket {
     pub work_item_brief: Option<String>,
     pub revision_ask: Option<String>,
     pub design_section: Option<DesignDocSection>,
+    /// The design-doc read was skipped because GitHub API traffic is paused.
+    /// The caller must defer the review rather than treating this as an
+    /// absent design-doc pointer or spawning a reviewer with false context.
+    pub design_doc_deferred: Option<String>,
     /// Engine-recorded `[deferred-scope]` declarations (proposal summaries
     /// and audit-line markers) for this work item / chain. A deliverable
     /// covered by one of these is **declared deferred**, not missing.
@@ -144,6 +148,7 @@ impl ReviewBriefPacket {
                 work_item_brief: None,
                 revision_ask: None,
                 design_section: None,
+                design_doc_deferred: None,
                 deferred_scope_declarations: Vec::new(),
                 dropped_scope_findings: Vec::new(),
                 rejected_findings: Vec::new(),
@@ -157,6 +162,7 @@ impl ReviewBriefPacket {
                 work_item_brief: Some(description),
                 revision_ask: None,
                 design_section: None,
+                design_doc_deferred: None,
                 deferred_scope_declarations: Vec::new(),
                 dropped_scope_findings: Vec::new(),
                 rejected_findings: Vec::new(),
@@ -352,6 +358,9 @@ pub fn render_brief_packet_block(packet: &ReviewBriefPacket) -> String {
             ));
             out.push_str(&section.body);
             out.push_str("\n\n");
+        }
+        None if let Some(reason) = packet.design_doc_deferred.as_deref() => {
+            out.push_str(&format!("**Design doc section:** deferred — {reason}\n\n"));
         }
         None if packet
             .unresolved
@@ -636,6 +645,7 @@ mod tests {
                        fetches callers and tests rather than inlining every source file."
                     .to_owned(),
             }),
+            design_doc_deferred: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
             rejected_findings: Vec::new(),
@@ -659,12 +669,37 @@ mod tests {
     }
 
     #[test]
+    fn paused_design_doc_fetch_renders_as_deferred_not_missing_pointer() {
+        let packet = ReviewBriefPacket {
+            task_name: "Address review findings".to_owned(),
+            work_item_brief: Some("Implement the parser.".to_owned()),
+            revision_ask: None,
+            design_section: None,
+            design_doc_deferred: Some(
+                "the design-doc fetch was skipped because GitHub API traffic is paused".to_owned(),
+            ),
+            deferred_scope_declarations: Vec::new(),
+            dropped_scope_findings: Vec::new(),
+            rejected_findings: Vec::new(),
+            unresolved: Vec::new(),
+        };
+        let block = render_brief_packet_block(&packet);
+        assert!(block.contains("Design doc section:** deferred"), "{block}");
+        assert!(block.contains("GitHub API traffic is paused"), "{block}");
+        assert!(
+            !block.contains("this work item has no project design-doc pointer"),
+            "paused fetch must not be reported as an absent pointer: {block}"
+        );
+    }
+
+    #[test]
     fn revision_packet_includes_revision_ask_and_chain_root_brief() {
         let packet = ReviewBriefPacket {
             task_name: "Address review findings".to_owned(),
             work_item_brief: Some("Implement a revision-aware broker.".to_owned()),
             revision_ask: Some("Restore the broker the first pass inlined away.".to_owned()),
             design_section: None,
+            design_doc_deferred: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
             rejected_findings: Vec::new(),
@@ -684,6 +719,7 @@ mod tests {
             work_item_brief: Some("Implement the parser.".to_owned()),
             revision_ask: None,
             design_section: None,
+            design_doc_deferred: None,
             deferred_scope_declarations: Vec::new(),
             rejected_findings: Vec::new(),
             dropped_scope_findings: vec![DroppedScopeFinding {
@@ -709,6 +745,7 @@ mod tests {
             work_item_brief: Some("Sync stored events.".to_owned()),
             revision_ask: Some("Fix the findings.".to_owned()),
             design_section: None,
+            design_doc_deferred: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
             rejected_findings: vec![
@@ -823,6 +860,7 @@ mod tests {
             work_item_brief: None,
             revision_ask: None,
             design_section: None,
+            design_doc_deferred: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
             rejected_findings: Vec::new(),

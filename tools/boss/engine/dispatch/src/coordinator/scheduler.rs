@@ -1275,6 +1275,45 @@ impl ExecutionCoordinator {
                 "main"
             };
 
+            // A review needs live GitHub context (PR state and, when the
+            // project has one, its design doc). While engine-originated
+            // GitHub traffic is paused, hold the row ready without claiming a
+            // worker or leasing a workspace. The wait reason is the same one
+            // the spawn path records if the pause flips mid-compose, so both
+            // routes converge on one hold and the row resumes here as soon as
+            // traffic is allowed again.
+            if is_review && boss_github::is_github_traffic_paused() {
+                if execution.dispatch_wait_reason.as_deref() != Some(boss_github::GITHUB_PAUSED_MESSAGE) {
+                    changed_waits.extend(self.record_dispatch_wait_reason(
+                        &execution,
+                        boss_github::GITHUB_PAUSED_MESSAGE,
+                        None,
+                    ));
+                }
+                tracing::info!(
+                    execution_id = %execution.id,
+                    work_item_id = %execution.work_item_id,
+                    "spawn_attempt status=ready -> held reason=github_api_traffic_paused"
+                );
+                continue;
+            }
+            if is_review && execution.dispatch_wait_reason.as_deref() == Some(boss_github::GITHUB_PAUSED_MESSAGE) {
+                if let Err(err) = self.work_db.clear_dispatch_wait_reason(&execution.id) {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "failed to clear the paused-review hold after GitHub traffic resumed"
+                    );
+                } else {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        work_item_id = %execution.work_item_id,
+                        "GitHub API traffic resumed; releasing the paused-review hold"
+                    );
+                    changed_waits.push(execution.clone());
+                }
+            }
+
             // Dispatch is paused and this row isn't exempt: leave it `ready`
             // for the next drain after resume. An all-spawns pause with no
             // operator-forced-admissible rows already returned above (a

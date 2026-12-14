@@ -348,6 +348,7 @@ fn describe_failure(owner_repo: &str, err: &TreeApiError) -> String {
             "`{owner_repo}` was not found. Either the product's repo URL is wrong, or the signed-in account cannot see \
              a private repo by that name (GitHub reports both as 404)."
         ),
+        TreeApiErrorKind::Paused => "GitHub traffic is paused. Resume GitHub traffic, then reload.".to_owned(),
         TreeApiErrorKind::Unreachable => {
             format!("Could not reach GitHub to read `{owner_repo}`. Check your connection and that `gh` is installed.")
         }
@@ -371,6 +372,7 @@ fn describe_doc_failure(owner_repo: &str, err: &TreeApiError) -> String {
                 "`{owner_repo}` was not found at that path and ref. The file may have moved, or the signed-in account cannot see a private repo by that name."
             )
         }
+        TreeApiErrorKind::Paused => "GitHub traffic is paused. Resume GitHub traffic, then retry.".to_owned(),
         TreeApiErrorKind::Unreachable => {
             "Couldn't reach GitHub. Check your connection and that `gh` is installed, then retry.".to_owned()
         }
@@ -726,6 +728,31 @@ mod tests {
                 assert!(reason.contains("no such host"), "got: {reason}");
             }
             other => panic!("expected Unreachable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn paused_traffic_reports_the_paused_message_not_offline() {
+        let svc = service(FakeSource::failing(
+            TreeApiErrorKind::Paused,
+            boss_github::GITHUB_PAUSED_MESSAGE,
+        ));
+        match svc.list_markdown_docs(Some(FLUNGE), false).await {
+            DesignDocTreeState::Unreachable { reason, .. } => {
+                assert!(reason.contains("GitHub traffic is paused"), "got: {reason}");
+                assert!(
+                    !reason.contains("Could not reach GitHub"),
+                    "paused must not look like a connectivity failure: {reason}"
+                );
+            }
+            other => panic!("expected Unreachable with paused reason, got {other:?}"),
+        }
+        match svc.open_markdown_doc(FLUNGE, "docs/a.md", "main").await {
+            DesignDocContent::Failed { reason, retryable } => {
+                assert!(reason.contains("GitHub traffic is paused"), "got: {reason}");
+                assert!(!retryable, "paused first load must not offer retry");
+            }
+            other => panic!("expected Failed, got {other:?}"),
         }
     }
 
