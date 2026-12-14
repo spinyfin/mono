@@ -1,7 +1,7 @@
 //! Replays recorded Kiro turns that ended on a structured throttle refusal.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Review-findings worker: "sending requests faster" wording.
 const REQUESTS: &str = include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS"));
@@ -15,7 +15,7 @@ const FIXTURES: [(&str, &str); 2] = [
 
 #[derive(Default)]
 struct ThrottleNudger {
-    disabled: bool,
+    disabled: AtomicBool,
     fail: bool,
     throttle_resumes: tokio::sync::Mutex<Vec<String>>,
     /// Pane-refusal resumes and interrupts; a throttled turn needs neither.
@@ -58,7 +58,7 @@ impl WorkerNudger for ThrottleNudger {
     }
     fn feature_enabled(&self, flag: &str) -> bool {
         assert_eq!(flag, crate::feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG);
-        !self.disabled
+        !self.disabled.load(Ordering::SeqCst)
     }
 }
 
@@ -102,11 +102,10 @@ async fn both_recorded_throttles_hold_kiro_show_the_wait_and_resume_in_place() {
         );
         let waiting = card_status(&f).expect("card shows the provider wait");
         assert!(waiting.starts_with("waiting on Kiro rate limit"), "{waiting}");
-        assert!(
-            audit(&f)
-                .iter()
-                .any(|line| line.contains("Kiro throttled the worker's turn"))
-        );
+        assert!(audit(&f).iter().any(|line| {
+            line.contains("Kiro throttled the worker's turn") && line.contains("Adaptive Kiro cap applies")
+        }));
+        assert!(audit(&f).iter().all(|line| !line.contains("holding Kiro dispatch")));
         assert_eq!(nudger.captures.load(Ordering::SeqCst), 0, "no pane text is needed");
 
         assert_eq!(f.pass(&nudger, 299).await.nudged, 0);
@@ -163,6 +162,66 @@ async fn repeated_throttles_escalate_to_bounded_recovery_after_three_resumes() {
     let execution = f.db.get_execution(&f.exec).unwrap();
     assert_eq!(execution.status, ExecutionStatus::Orphaned);
     assert!(audit(&f).iter().any(|line| line.contains("after 3 in-place resumes")));
+    assert!(
+        audit(&f)
+            .iter()
+            .any(|line| line.contains("in-place resume budget spent (3/3)") && line.contains("worker will escalate"))
+    );
+    assert!(audit(&f).iter().all(|line| !line.contains("resume 4/3")));
+}
+
+fn throttle_with_hint(n: usize, hint_ms: u64) -> String {
+    throttle_on_turn(CREDITS, n).replace(
+        r#""retryErrorType":"THROTTLING""#,
+        &format!(r#""retryErrorType":"THROTTLING","retryAfterHintMs":{hint_ms}"#),
+    )
+}
+
+#[tokio::test]
+async fn a_long_retry_after_on_the_fourth_throttle_charges_a_transient_retry() {
+    let f = Fixture::new(&[]).await;
+    let nudger = ThrottleNudger::default();
+    let mut at = 0;
+    const WAIT: i64 = 3600;
+    for n in 0..=3 {
+        std::fs::write(&f.transcript, throttle_with_hint(n, 3_600_000)).unwrap();
+        assert_eq!(f.pass(&nudger, at).await.nudged, 0, "throttle {n} is held first");
+        at += WAIT;
+        let outcome = f.pass(&nudger, at).await;
+        if n < 3 {
+            assert_eq!(outcome.nudged, 1, "throttle {n} resumes in place");
+            assert_eq!(outcome.resumed, 0);
+        } else {
+            assert_eq!(outcome.nudged, 0);
+            assert_eq!(outcome.resumed, 1, "the fourth throttle charges a transient retry");
+            let escalate_at = f.clock + at;
+            let cap_after = f.db.driver_availability().unwrap().kiro_concurrency;
+            assert_ne!(
+                cap_after.as_ref().map(|cap| cap.last_signal_epoch_s),
+                Some(escalate_at),
+                "escalation must not observe the Kiro cap a second time"
+            );
+        }
+        at += 60;
+    }
+    assert_eq!(nudger.throttle_resumes.lock().await.len(), 3);
+    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+    let dead = f.db.get_execution(&f.exec).unwrap();
+    assert_eq!(dead.status, ExecutionStatus::Orphaned);
+    assert_eq!(dead.transient_failure_count, 2);
+    let executions = f.db.list_executions(Some(&dead.work_item_id)).unwrap();
+    assert!(
+        executions
+            .iter()
+            .any(|execution| execution.status == ExecutionStatus::Ready && execution.transient_failure_count == 3),
+        "the fourth throttle must charge the bounded transient budget, not copy the predecessor count"
+    );
+    assert!(audit(&f).iter().any(|line| line.contains("auto-resuming attempt 3/3")));
+    assert!(
+        audit(&f)
+            .iter()
+            .all(|line| !line.contains("Requeued after kiro provider limit"))
+    );
 }
 
 #[tokio::test]
@@ -189,7 +248,7 @@ async fn kill_switch_off_ignores_the_structured_throttle() {
     let rows: Vec<&str> = REQUESTS.lines().collect();
     let f = Fixture::new(&rows).await;
     let nudger = ThrottleNudger {
-        disabled: true,
+        disabled: AtomicBool::new(true),
         ..Default::default()
     };
     f.pass(&nudger, 0).await;
@@ -197,4 +256,34 @@ async fn kill_switch_off_ignores_the_structured_throttle() {
     assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
     assert!(card_status(&f).is_none());
     assert!(nudger.throttle_resumes.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn turning_the_kill_switch_off_drops_a_pending_throttle_resume() {
+    let rows: Vec<&str> = REQUESTS.lines().collect();
+    let f = Fixture::new(&rows).await;
+    let nudger = ThrottleNudger::default();
+    assert_eq!(f.pass(&nudger, 0).await.nudged, 0);
+    assert!(card_status(&f).is_some());
+    assert!(
+        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .is_some()
+    );
+    nudger.disabled.store(true, Ordering::SeqCst);
+    assert_eq!(f.pass(&nudger, 299).await.nudged, 0);
+    assert!(nudger.throttle_resumes.lock().await.is_empty());
+    assert!(card_status(&f).is_none());
+    assert!(
+        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.pass(&nudger, 300).await.nudged, 0);
+    assert!(nudger.throttle_resumes.lock().await.is_empty());
+    assert!(
+        audit(&f)
+            .iter()
+            .any(|line| line.contains("throttle-turn recovery disabled"))
+    );
 }

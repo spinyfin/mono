@@ -149,6 +149,7 @@ impl NativeRecords {
                         Some("turn_start") if boundary => {
                             self.pending_user = false;
                             self.pending_prompt = None;
+                            self.last_stop_reason = None;
                         }
                         _ if boundary => {
                             self.last_stop_reason = terminal_reason(payload).map(str::to_owned);
@@ -257,6 +258,30 @@ mod tests {
         read(&fx.run, |r, _| {
             assert_eq!(r.ledger.turns.len(), 1);
             assert_eq!(r.ledger.active.as_deref(), Some("replacement"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_start_clears_the_previous_stop_reason() {
+        let fx = NativeFixture::new("stop-reason-reset").await;
+        for line in include_str!("testdata/throttle-turn-end-credits.jsonl").lines() {
+            fx.append(&serde_json::from_str(line).unwrap());
+        }
+        read(&fx.run, |records, complete| {
+            assert!(complete);
+            assert_eq!(records.last_stop_reason.as_deref(), Some("error"));
+            assert!(records.orphaned_prompt().is_some());
+            Ok(())
+        })
+        .unwrap();
+        fx.append(&serde_json::json!({"id":"continued","payload":{"type":"turn_start","turnId":"continued"}}));
+        fx.append(&serde_json::json!({"id":"placeholder","payload":{"type":"user","content":[]}}));
+        read(&fx.run, |records, complete| {
+            assert!(complete);
+            assert_eq!(records.last_stop_reason, None);
+            assert!(records.orphaned_prompt().is_none());
             Ok(())
         })
         .unwrap();

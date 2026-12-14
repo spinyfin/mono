@@ -448,6 +448,8 @@ async fn process_state(
             Ok(kiro_credit_recovery::RecoveryResult::RetryableFailure(error)) => {
                 // In-place retries are exhausted. Use the normal bounded transient
                 // requeue policy, without another nudge or a provider quota hold.
+                // The evidence may still carry a served retry-after hint; skip
+                // extract_provider_limit so a long wait is not classed as quota.
                 nudged_executions.insert(execution_id.clone());
                 Some(error)
             }
@@ -456,6 +458,7 @@ async fn process_state(
                 return;
             }
         };
+    let skip_provider_quota_hold = network_failure.is_some();
     if network_failure.is_none() && !should_inspect(state.activity) {
         return;
     }
@@ -497,6 +500,16 @@ async fn process_state(
     //     extra check even past grace because leaving it silently
     //     parked is exactly the bug this closes.
     let (error_text, class, worker_class, stall_reason) = match inspection.trailing_error {
+        Some(text) if skip_provider_quota_hold => {
+            // Already-served throttle/network evidence stays on the bounded
+            // transient budget even when the text still names a long retry-after.
+            (
+                text,
+                ErrorClass::Transient,
+                Some(WorkerErrorClass::Transient),
+                "api_error",
+            )
+        }
         Some(text) => {
             // Route through the driver already resolved for this
             // transcript — never call a provider-specific helper
@@ -523,7 +536,8 @@ async fn process_state(
         }
     };
 
-    if let Some(driver) = inspection.driver.as_deref()
+    if !skip_provider_quota_hold
+        && let Some(driver) = inspection.driver.as_deref()
         && let Some(signal) = driver.extract_provider_limit(&error_text, now_epoch_secs)
         && signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted
     {

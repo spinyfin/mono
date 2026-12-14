@@ -135,6 +135,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.start(path: path)
             return
         }
+        if state == "kiro-throttle-wait" {
+            BossCardStatusCapture.startKiroThrottleWait(path: path)
+            return
+        }
         if state == "review-sections" {
             BossReviewSectionCapture.start(path: path)
             return

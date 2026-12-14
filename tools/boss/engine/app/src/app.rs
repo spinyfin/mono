@@ -2430,6 +2430,12 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
     }
 
     async fn resume_throttled_turn_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+        if !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG)
+        {
+            return Err("kiro throttle-turn recovery is disabled".into());
+        }
         let control = self
             .boundary_control_for_run(run_id)
             .ok_or("no native boundary control")?;

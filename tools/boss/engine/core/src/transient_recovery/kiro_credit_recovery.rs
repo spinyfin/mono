@@ -301,7 +301,7 @@ pub(super) async fn recover(
             execution_id = execution.id,
             retry_at,
             evidence = signal.provider_message,
-            "Kiro live credit-rate refusal: holding dispatch before in-place resume"
+            "Kiro live credit-rate refusal: adaptive cap applied; worker waits before in-place resume"
         );
         if let Some(previous) = recovery.as_mut() {
             resolve_recovery_attention(cx, &execution.id, previous);
@@ -327,6 +327,9 @@ pub(super) async fn recover(
     let Some(mut recovery) = recovery else {
         return Ok(RecoveryResult::Unhandled);
     };
+    if throttle::drop_if_disabled(cx, execution, state, &recovery, now).await? {
+        return Ok(RecoveryResult::Unhandled);
+    }
     if recovery.recovered {
         // Keep the observation while this execution is live so stale pane
         // history cannot arm it again; settlement/teardown deletes the key.

@@ -3,9 +3,11 @@
 //! Kiro records the refusal as `displayError` (`errorType: ClientThrottleError`,
 //! `retryErrorType: THROTTLING`) and ends the turn with `stopReason: error`.
 //! It then leaves an empty `user` record that never starts a turn, which
-//! wedges ordinary input admission and interruption. The shared credit-rate
-//! hold applies; this module adds the card status, the audit trail, and an
-//! in-place resume that releases that placeholder rather than interrupting.
+//! wedges ordinary input admission and interruption. The adaptive Kiro
+//! concurrency cap applies from this signal; this module adds the card
+//! status, the audit trail, and an in-place resume that releases that
+//! placeholder rather than interrupting. Other Kiro work may still
+//! dispatch while this worker waits, when occupancy is below the cap.
 
 use super::*;
 use crate::driver::kiro::throttle_turn::{self, ThrottledTurn};
@@ -82,17 +84,56 @@ pub(super) fn audit_hold(
     resumes: u32,
     now: i64,
 ) {
+    let until = boss_engine_utils::iso8601::format_epoch_iso8601(retry_at);
+    let clipped = clip(evidence, ERROR_CLIP_BYTES);
+    let reason = if resumes >= MAX_IN_PLACE_RESUMES {
+        format!(
+            "Kiro throttled the worker's turn; in-place resume budget spent \
+             ({resumes}/{MAX_IN_PLACE_RESUMES}), worker will escalate after {until}. \
+             Adaptive Kiro cap applies; this worker waits: {clipped}"
+        )
+    } else {
+        format!(
+            "Kiro throttled the worker's turn; this worker waits until {until} for \
+             in-place resume {}/{MAX_IN_PLACE_RESUMES}. Adaptive Kiro cap applies: {clipped}",
+            resumes + 1,
+        )
+    };
+    audit(cx, execution, now, &reason);
+}
+
+/// Drop a persisted structured-throttle wait when the kill switch is off.
+/// Returns true when the record was retired so the caller can fall back to
+/// pane-text and retry-log detection.
+pub(super) async fn drop_if_disabled(
+    cx: &RecoveryContext<'_>,
+    execution: &WorkExecution,
+    state: &LiveWorkerState,
+    recovery: &Recovery,
+    now: i64,
+) -> anyhow::Result<bool> {
+    if enabled(cx) || !is_identity(&recovery.identity) {
+        return Ok(false);
+    }
+    let key = format!("kiro_credit_recovery.{}", execution.id);
+    cx.work_db.delete_metadata(&key)?;
+    if let Err(error) = cx.work_db.clear_live_provider_refusal("kiro", &execution.id) {
+        tracing::warn!(
+            execution_id = execution.id,
+            %error,
+            "could not clear Kiro live refusal after throttle recovery disabled"
+        );
+    }
+    if cx.live_states.set_recovery_status(state.slot_id, None) {
+        cx.nudger.broadcast_live_states().await;
+    }
     audit(
         cx,
         execution,
         now,
-        &format!(
-            "Kiro throttled the worker's turn; holding Kiro dispatch until {} before in-place resume {}/{MAX_IN_PLACE_RESUMES}: {}",
-            boss_engine_utils::iso8601::format_epoch_iso8601(retry_at),
-            resumes + 1,
-            clip(evidence, ERROR_CLIP_BYTES),
-        ),
+        "Kiro throttle-turn recovery disabled; dropping the in-place throttle wait",
     );
+    Ok(true)
 }
 
 /// Resume the same session once the throttle window has elapsed.
@@ -105,6 +146,9 @@ pub(super) async fn resume(
     outcome: &mut TransientRecoveryOutcome,
 ) -> anyhow::Result<Resume> {
     let key = format!("kiro_credit_recovery.{}", execution.id);
+    if !enabled(cx) {
+        anyhow::bail!("kiro throttle-turn recovery is disabled");
+    }
     if recovery.throttle_resumes >= MAX_IN_PLACE_RESUMES {
         audit(
             cx,
