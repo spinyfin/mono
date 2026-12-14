@@ -164,6 +164,7 @@ enum Outcome {
     CiClassify,
     CiRefund,
     CiExtraAttempt,
+    RetryWorkspace,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -233,6 +234,9 @@ pub(crate) struct ResolveArgs {
     /// File containing the diagnosis focus line (`ci-extra-attempt`).
     #[arg(long)]
     focus_file: Option<std::path::PathBuf>,
+    /// Defective cube workspace ID to exclude when retrying (`retry-workspace`).
+    #[arg(long)]
+    exclude_workspace: Option<String>,
 }
 
 fn read_file(path: &std::path::Path) -> Result<String, CliError> {
@@ -476,6 +480,10 @@ impl ResolveArgs {
                 }
                 GatekeeperResolution::CiGrantExtraAttempt { grant, focus }
             }
+            Outcome::RetryWorkspace => GatekeeperResolution::RetryWorkspace {
+                exclude_workspace_id: required(self.exclude_workspace, "exclude-workspace")?,
+                reason: required(self.reason, "reason")?,
+            },
         };
         Ok(FrontendRequest::ResolveGatekeeperEvent {
             event_id: self.event,
@@ -1278,5 +1286,35 @@ mod tests {
                 .to_string()
                 .contains("must not include --finding")
         );
+    }
+
+    #[test]
+    fn resolve_retry_workspace_parses_exclusion_and_reason() {
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ws_1",
+            "--outcome",
+            "retry-workspace",
+            "--exclude-workspace",
+            "isse-agent-002",
+            "--reason",
+            "foreign .kiro/agents directory",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected retry-workspace resolve")
+        };
+        assert!(matches!(
+            args.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::RetryWorkspace {
+                    exclude_workspace_id,
+                    reason,
+                },
+                ..
+            } if exclude_workspace_id == "isse-agent-002" && reason == "foreign .kiro/agents directory"
+        ));
     }
 }

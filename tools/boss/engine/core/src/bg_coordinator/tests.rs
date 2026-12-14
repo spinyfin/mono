@@ -2297,6 +2297,26 @@ fn system_prompt_answers_resume_type_owner_cards_instead_of_forwarding() {
     }
 }
 
+#[test]
+fn system_prompt_resolves_workspace_state_spawn_failures_without_owner_questions() {
+    let prompt = environment::SYSTEM_PROMPT;
+    for instruction in [
+        "Workspace-content and provisioning failures (`pane_spawn_failed` caused by",
+        "must NEVER be forwarded or raised as owner",
+        "boss gatekeeper resolve <event-id> --outcome retry-workspace --exclude-workspace <workspace-id>",
+        "workspace_state_defect",
+        "driver_spawn_failure_streak",
+        "Allow the first workspace-excluding retry even when",
+        "Once failures on distinct workspaces are established for the affected",
+        "escalate once as a driver or provisioning defect",
+    ] {
+        assert!(
+            prompt.contains(instruction),
+            "Missing workspace-state spawn-failure triage guidance: {instruction}"
+        );
+    }
+}
+
 fn journal_session_id(f: &Fixture, generation_id: &str) -> String {
     let path = f.tmux.paths.generations.join(generation_id).join("wire.jsonl");
     for line in std::fs::read_to_string(path).unwrap().lines() {

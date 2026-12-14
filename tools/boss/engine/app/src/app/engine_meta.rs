@@ -421,6 +421,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG
+                && let Err(err) = server_state.work_db.set_bg_coordinator_workspace_retry(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             // Warn when a flag is enabled but its backing capability is
             // absent from this build.
             if enabled
@@ -576,6 +582,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_end_reconciliation(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG
+                && let Err(err) = server_state.work_db.set_bg_coordinator_workspace_retry(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

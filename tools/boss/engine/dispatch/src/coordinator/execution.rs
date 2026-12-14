@@ -1414,6 +1414,10 @@ impl ExecutionCoordinator {
         // Record the lease before any fallible work so a later cube-release
         // failure still leaves columns the leftover-lease sweep can retry.
         self.persist_acquired_lease(execution, &lease);
+        // Keep the attempt workspace after release clears the database columns.
+        let mut leased_execution = execution.clone();
+        leased_execution.cube_workspace_id = Some(lease.workspace_id.clone());
+        let execution = &leased_execution;
         self.record_dispatch_wait_reason(
             execution,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PREPARING_WORKSPACE,
@@ -2291,16 +2295,24 @@ impl ExecutionCoordinator {
         let fallback_policy = "any_free";
 
         // Look up any workspaces that were refused for this execution by the
-        // occupancy guard on a previous dispatch attempt. Passing them as
-        // `--exclude` to cube breaks the livelock where cube's deterministic
-        // candidate ordering keeps re-offering the same occupied workspace.
-        let refused: Vec<String> = self
+        // occupancy guard on a previous dispatch attempt or excluded by
+        // gatekeeper workspace-state triage. Passing them as `--exclude` to
+        // cube breaks the livelock where cube's deterministic candidate
+        // ordering keeps re-offering the same occupied or defective workspace.
+        let mut refused: Vec<String> = self
             .refused_workspaces
             .lock()
             .await
             .get(&execution.id)
             .cloned()
             .unwrap_or_default();
+        if let Ok(db_excluded) = self.work_db.excluded_workspaces_for_execution(&execution.id) {
+            for ws in db_excluded {
+                if !refused.contains(&ws) {
+                    refused.push(ws);
+                }
+            }
+        }
         let refused_refs: Vec<&str> = refused.iter().map(|s| s.as_str()).collect();
 
         // Build the lease args for attempt 1 so we can attach the
@@ -2669,8 +2681,14 @@ impl ExecutionCoordinator {
                 &refusal_message,
             )
         } else {
-            self.work_db
-                .record_pre_start_failure(&execution.id, worker_id, cube_repo_id, &error_text, retry_delays)
+            self.work_db.record_pre_start_failure_on_workspace(
+                &execution.id,
+                worker_id,
+                cube_repo_id,
+                execution.cube_workspace_id.as_deref(),
+                &error_text,
+                retry_delays,
+            )
         };
         let (execution, run, outcome) = match transition {
             Ok(recorded) => recorded,

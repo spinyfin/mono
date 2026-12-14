@@ -204,6 +204,24 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         FrontendRequest::ResolveGatekeeperEvent {
             resolution, outcome, ..
         } => {
+            let is_retry_workspace = matches!(resolution, boss_protocol::GatekeeperResolution::RetryWorkspace { .. });
+            if is_retry_workspace
+                && !ctx
+                    .server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG)
+            {
+                send_response(
+                    &ctx.sink,
+                    &ctx.request_id,
+                    rejection(
+                        Some(binding.event_id),
+                        GatekeeperRefusal::HumanOnly,
+                        "Background workspace-retry resolution is disabled (`bg_coordinator_workspace_retry` is off).",
+                    ),
+                );
+                return;
+            }
             if let Err(err) = ci_jobs::verify_all_failed_checks_retried_if_applicable(&ctx, &binding, &resolution).await
             {
                 Err(err)
@@ -213,6 +231,9 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     .resolve_structured_gatekeeper_event(&binding, &outcome, resolution);
                 if let Ok(ref detail) = resolved {
                     deliver_project_plan_review_feedback(&ctx, detail);
+                    if is_retry_workspace {
+                        ctx.server_state.execution_coordinator.kick();
+                    }
                 }
                 resolved.map(|detail| FrontendEvent::GatekeeperEvent { detail })
             }

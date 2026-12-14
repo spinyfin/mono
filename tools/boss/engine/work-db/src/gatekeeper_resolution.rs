@@ -17,6 +17,9 @@ const CLOSED_ITEM_CARD_GUARD_METADATA_KEY: &str = "gatekeeper_closed_item_card_g
 /// Metadata key mirroring the `bg_coordinator_infra_ci_rerun` kill switch.
 pub(crate) const INFRA_CI_RERUN_METADATA_KEY: &str = "bg_coordinator_infra_ci_rerun";
 
+/// Metadata key mirroring the `bg_coordinator_workspace_retry` kill switch.
+pub(crate) const WORKSPACE_RETRY_METADATA_KEY: &str = "bg_coordinator_workspace_retry";
+
 fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
@@ -45,6 +48,17 @@ pub(crate) fn infra_ci_rerun_enabled(conn: &Connection) -> Result<bool> {
         .query_row(
             "SELECT value FROM metadata WHERE key = ?1",
             [INFRA_CI_RERUN_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+pub(crate) fn workspace_retry_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [WORKSPACE_RETRY_METADATA_KEY],
             |row| row.get(0),
         )
         .optional()?;
@@ -548,20 +562,87 @@ fn finish_ci_retry_gate(
     Ok(())
 }
 
+fn bound_proposal_answer_actions(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+) -> Result<Vec<boss_protocol::AnswerAction>> {
+    let Some(id) = event.proposal_id.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let Some(payload) = conn
+        .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg)
+}
+
 fn has_bound_proposal_answer_actions(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<bool> {
-    if let Some(id) = event.proposal_id.as_deref()
-        && let Some(payload) = conn
-            .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?
-        && !boss_protocol::run_done_answer_actions(&payload)
-            .map_err(anyhow::Error::msg)?
-            .is_empty()
-    {
-        return Ok(true);
+    Ok(!bound_proposal_answer_actions(conn, event)?.is_empty())
+}
+
+/// True when the proposal binds any `--on-answer` action other than `start` on
+/// `event.work_item_id`. A retry-workspace resolution performs that start, so
+/// cards whose only bound actions start this item may be withdrawn while all
+/// other bound actions remain human-only.
+fn has_non_self_start_bound_actions(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<bool> {
+    for bound in bound_proposal_answer_actions(conn, event)? {
+        match bound.action {
+            boss_protocol::OwnerAction::Start { ref item } => {
+                let resolved = crate::progression_verbs::resolve_target(conn, item).ok();
+                if resolved.as_deref() != Some(event.work_item_id.as_str()) {
+                    return Ok(true);
+                }
+            }
+            _ => return Ok(true),
+        }
     }
     Ok(false)
+}
+
+/// True when engine state records a pre-start spawn failure on `workspace_id`
+/// for `execution_id` belonging to `work_item_id`.
+fn has_pre_start_spawn_failure_on_workspace(
+    conn: &Connection,
+    work_item_id: &str,
+    execution_id: Option<&str>,
+    workspace_id: &str,
+) -> Result<bool> {
+    let Some(exec_id) = execution_id else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM work_executions e
+               JOIN tasks t ON t.id = e.work_item_id
+              WHERE e.id = ?1
+                AND e.work_item_id = ?2
+                AND e.kind <> 'progression'
+                AND e.status = 'failed'
+                AND EXISTS (
+                    SELECT 1 FROM work_runs r
+                     WHERE r.execution_id = e.id
+                       AND r.cube_workspace_id = ?3
+                       AND r.status = 'failed'
+                )
+                AND (
+                    e.pre_start_failure_count > 0
+                    OR e.launch_failed != 0
+                    OR EXISTS (
+                        SELECT 1 FROM work_attention_items a
+                         WHERE a.execution_id = e.id
+                           AND a.kind = 'pane_spawn_failed'
+                    )
+                    OR (t.dispatch_failed_reason = 'pane_spawn_failed' AND e.status = 'failed')
+                )
+         )",
+        params![exec_id, work_item_id, workspace_id],
+        |row| row.get(0),
+    )?)
 }
 
 fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
@@ -697,6 +778,37 @@ impl WorkDb {
     pub fn bg_coordinator_infra_ci_rerun_enabled(&self) -> Result<bool> {
         let conn = self.connect()?;
         infra_ci_rerun_enabled(&conn)
+    }
+
+    /// Mirror `bg_coordinator_workspace_retry` into the transactional read
+    /// model. Missing metadata defaults to `true` (matching the default-on kill switch).
+    pub fn set_bg_coordinator_workspace_retry(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![WORKSPACE_RETRY_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `bg_coordinator_workspace_retry` kill switch from the
+    /// transactional read model (defaults to `true` when absent).
+    pub fn bg_coordinator_workspace_retry_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        workspace_retry_enabled(&conn)
+    }
+
+    /// Cube workspace IDs excluded for `execution_id` (for example after a
+    /// workspace-state `pane_spawn_failed` triage).
+    pub fn excluded_workspaces_for_execution(&self, execution_id: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT workspace_id FROM execution_excluded_workspaces
+              WHERE execution_id = ?1
+              ORDER BY created_at ASC, workspace_id ASC",
+        )?;
+        collect_rows(stmt.query_map([execution_id], |row| row.get::<_, String>(0))?)
     }
 
     /// Whether resolving `binding` with `resolution` would take the CI-retry
@@ -1263,7 +1375,13 @@ impl WorkDb {
                     serde_json::json!({"disposition": disposition, "summary": summary.trim(), "outcome": outcome, "resolution": resolution_detail}),
                 ));
             }
-            let autonomous = matches!(resolution, GatekeeperResolution::Answer { .. } | GatekeeperResolution::PushBack { .. } | GatekeeperResolution::ReBrief { .. });
+            let autonomous = matches!(
+                resolution,
+                GatekeeperResolution::Answer { .. }
+                    | GatekeeperResolution::PushBack { .. }
+                    | GatekeeperResolution::ReBrief { .. }
+                    | GatekeeperResolution::RetryWorkspace { .. }
+            );
             if autonomous
                 && event.trigger_kind != GatekeeperTriggerKind::FollowupProposals
                 && crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(tx, &event.work_item_id)? >= crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS
@@ -1575,6 +1693,13 @@ impl WorkDb {
                     self.gatekeeper_rebrief_in_tx(tx, pending, event, description)?;
                     (Disposition::ReBriefed, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
+                GatekeeperResolution::RetryWorkspace {
+                    ref exclude_workspace_id,
+                    ref reason,
+                } => {
+                    self.retry_workspace_in_tx(tx, pending, event, exclude_workspace_id, reason, &now)?;
+                    (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
+                }
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
@@ -1653,6 +1778,249 @@ impl WorkDb {
             let view = continuation_view(event, &now);
             crate::prerequisite_question::queue_ready_execution(tx, &task, &view)?;
         }
+        Ok(())
+    }
+
+    fn retry_workspace_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        pending: &mut PendingEvents,
+        event: &boss_protocol::GatekeeperEvent,
+        exclude_workspace_id: &str,
+        reason: &str,
+        now: &str,
+    ) -> Result<()> {
+        if !workspace_retry_enabled(tx)? {
+            return Err(refuse(
+                Refusal::HumanOnly,
+                "Background workspace-retry resolution is disabled (`bg_coordinator_workspace_retry` is off).",
+            ));
+        }
+        let exclude_ws = exclude_workspace_id.trim();
+        let reason_trimmed = reason.trim();
+        if exclude_ws.is_empty() {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Retry-workspace requires a non-empty --exclude-workspace.",
+            ));
+        }
+        if reason_trimmed.is_empty() {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Retry-workspace requires a non-empty --reason.",
+            ));
+        }
+
+        let prior_non_progression = query_latest_execution_for_work_item(tx, &event.work_item_id)?;
+        let event_exec = (!event.execution_id.is_empty())
+            .then(|| query_execution(tx, &event.execution_id))
+            .transpose()?
+            .flatten();
+        let failed_exec_id = match event_exec.as_ref() {
+            Some(exec) if exec.kind != ExecutionKind::Progression => Some(exec.id.as_str()),
+            _ => prior_non_progression.as_ref().map(|exec| exec.id.as_str()),
+        };
+        if !has_pre_start_spawn_failure_on_workspace(tx, &event.work_item_id, failed_exec_id, exclude_ws)? {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                format!(
+                    "Retry-workspace requires a recorded pre-start spawn failure on workspace `{exclude_ws}` for this work item."
+                ),
+            ));
+        }
+
+        if event.operator_question_id.is_some() {
+            let record = pending_question(tx, event)?;
+            if record.complete_item_on_yes
+                || record.question.answer_type.file_count_bypass().is_some()
+                || has_non_self_start_bound_actions(tx, event)?
+            {
+                return Err(refuse(
+                    Refusal::HumanOnly,
+                    "A card with bound answers must retain its original decision.",
+                ));
+            }
+            match &record.question.answer_type {
+                OperatorAnswerType::YesNo => {}
+                OperatorAnswerType::MultipleChoice { options, .. } => {
+                    if options
+                        .iter()
+                        .any(|option| option.disposition.effect() == ChoiceDispositionEffect::OwnerOnly)
+                    {
+                        return Err(refuse(
+                            Refusal::HumanOnly,
+                            "Bypasses and owner dispositions require the human.",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(refuse(
+                        Refusal::HumanOnly,
+                        "A card with bound answers must retain its original decision.",
+                    ));
+                }
+            }
+            tx.execute(
+                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
+                 WHERE id = ?1",
+                [&record.question.id],
+            )?;
+        }
+
+        let Some(task_before) = query_task(tx, &event.work_item_id)? else {
+            return Err(refuse(Refusal::InvalidResolution, "Work item is missing."));
+        };
+        if task_before.deleted_at.is_some() || task_before.status.is_terminal() {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Cannot retry workspace on a closed or deleted work item.",
+            ));
+        }
+
+        let resumed = crate::task_status_audit::execute(
+            tx,
+            "gatekeeper_retry_workspace",
+            ACTOR,
+            "UPDATE tasks
+                SET status = CASE
+                        WHEN status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper' THEN 'todo'
+                        ELSE status
+                    END,
+                    blocked_reason = CASE
+                        WHEN blocked_reason = 'awaiting_gatekeeper' THEN NULL
+                        ELSE blocked_reason
+                    END,
+                    blocked_detail = CASE
+                        WHEN blocked_reason = 'awaiting_gatekeeper' THEN NULL
+                        ELSE blocked_detail
+                    END,
+                    dispatch_failed_reason = NULL,
+                    dispatch_failed_error = NULL,
+                    dispatch_failed_at = NULL,
+                    autostart = 1,
+                    last_status_actor = ?2,
+                    updated_at = ?3
+              WHERE id = ?1",
+            params![event.work_item_id, ACTOR, now],
+        )?;
+        let Some(task) = query_task(tx, &event.work_item_id)? else {
+            return Err(refuse(Refusal::InvalidResolution, "Work item is missing."));
+        };
+        if parking::upkeep_eligible(tx, &task.id)? {
+            if resumed > 0 && task.kind == TaskKind::Revision {
+                reopen_retired_spawning_attempt_after_decision(tx, &task)?;
+            }
+            if !deps::gating_prereqs_for(tx, &task.id)?.is_empty() {
+                maybe_engine_block_dependent(pending, tx, &task.id, now)?;
+                let task = query_task(tx, &task.id).require("task", &task.id)?;
+                ensure_gated_continuation(tx, pending, event, &task, now)?;
+            } else if task.kind == TaskKind::Revision {
+                if retired_spawning_attempt(tx, &task)?.is_none() {
+                    reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &task)?;
+                }
+            } else {
+                crate::prerequisite_question::queue_continuation_for_execution(
+                    tx,
+                    &task,
+                    &event.execution_id,
+                    ExecutionStatus::Ready,
+                )?;
+            }
+        }
+        let Some(latest) = query_latest_execution_for_work_item(tx, &task.id)?.filter(|exec| {
+            matches!(exec.status, ExecutionStatus::Ready | ExecutionStatus::WaitingDependency)
+                && Some(exec.id.as_str()) != failed_exec_id
+        }) else {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Retry-workspace could not queue a replacement execution for this work item (it may be closed, awaiting review, or missing a repository).",
+            ));
+        };
+        for source_exec_id in [
+            (!event.execution_id.is_empty()).then_some(event.execution_id.as_str()),
+            prior_non_progression.as_ref().map(|exec| exec.id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if source_exec_id != latest.id {
+                tx.execute(
+                    "INSERT OR IGNORE INTO execution_excluded_workspaces (execution_id, workspace_id, created_at)
+                     SELECT ?1, workspace_id, ?3 FROM execution_excluded_workspaces WHERE execution_id = ?2",
+                    params![latest.id, source_exec_id, now],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO execution_excluded_workspaces (execution_id, workspace_id, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![latest.id, exclude_ws, now],
+        )?;
+        tx.execute(
+            "UPDATE work_executions
+                SET preferred_workspace_id = NULL,
+                    allow_dirty = 0
+              WHERE id = ?1
+                AND preferred_workspace_id IN (
+                    SELECT workspace_id FROM execution_excluded_workspaces WHERE execution_id = ?1
+                )",
+            [&latest.id],
+        )?;
+
+        let defect_title = format!("Workspace `{exclude_ws}` unusable for spawn");
+        let exec_clause = failed_exec_id
+            .map(|id| format!(" (execution `{id}`)"))
+            .unwrap_or_default();
+        let dispatch_clause = if latest.status == ExecutionStatus::WaitingDependency {
+            format!(
+                "Excluded `{exclude_ws}` on queued retry execution `{}` (waiting on prerequisites).",
+                latest.id
+            )
+        } else {
+            format!(
+                "Excluded `{exclude_ws}` for the retried execution (`{}`) and queued a retry on a different workspace.",
+                latest.id
+            )
+        };
+        let defect_body = format!(
+            "Worker spawn failed on workspace `{exclude_ws}`{exec_clause} due to workspace state: {reason_trimmed}\n\n\
+             {dispatch_clause}"
+        );
+        let attention_kind = boss_engine_storage_values::attention_kinds::WORKSPACE_STATE_DEFECT_ATTENTION_KIND;
+        if let Some(existing_id) = reraise_open_work_item_attention(tx, &event.work_item_id, attention_kind)? {
+            let (existing_title, existing_body): (String, String) = tx.query_row(
+                "SELECT title, body_markdown FROM work_attention_items WHERE id = ?1",
+                [&existing_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let updated_title = if existing_title.contains(exclude_ws) {
+                existing_title
+            } else {
+                format!("Multiple workspaces unusable for spawn (latest: `{exclude_ws}`)")
+            };
+            let updated_body = format!("{existing_body}\n\n---\n\n{defect_body}");
+            tx.execute(
+                "UPDATE work_attention_items SET title = ?2, body_markdown = ?3 WHERE id = ?1",
+                params![existing_id, updated_title, updated_body],
+            )?;
+        } else {
+            let attn_id = next_id("attn");
+            tx.execute(
+                "INSERT INTO work_attention_items (
+                    id, execution_id, work_item_id, kind, status, title, body_markdown,
+                    created_at, resolved_at, last_raised_at
+                 ) VALUES (?1, NULL, ?2, ?3, 'open', ?4, ?5, ?6, NULL, ?6)",
+                params![
+                    attn_id,
+                    event.work_item_id,
+                    attention_kind,
+                    defect_title,
+                    defect_body,
+                    now
+                ],
+            )?;
+        }
+        stage_task_board_change(pending, tx, &task.id)?;
         Ok(())
     }
 }

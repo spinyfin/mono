@@ -63,10 +63,23 @@ impl WorkDb {
         error_text: &str,
         retry_delays: &[Duration],
     ) -> Result<(WorkExecution, Option<WorkRun>, PreStartFailureOutcome)> {
+        self.record_pre_start_failure_on_workspace(execution_id, agent_id, cube_repo_id, None, error_text, retry_delays)
+    }
+
+    /// Preserve the failing workspace even after its lease has been released.
+    pub fn record_pre_start_failure_on_workspace(
+        &self,
+        execution_id: &str,
+        agent_id: &str,
+        cube_repo_id: Option<&str>,
+        cube_workspace_id: Option<&str>,
+        error_text: &str,
+        retry_delays: &[Duration],
+    ) -> Result<(WorkExecution, Option<WorkRun>, PreStartFailureOutcome)> {
         self.record_start_failure_with_policy(
             execution_id,
             agent_id,
-            cube_repo_id,
+            (cube_repo_id, cube_workspace_id),
             error_text,
             RetryPolicy::Retry(retry_delays),
         )
@@ -120,7 +133,7 @@ impl WorkDb {
         self.record_start_failure_with_policy(
             execution_id,
             agent_id,
-            cube_repo_id,
+            (cube_repo_id, None),
             error_text,
             RetryPolicy::Refused {
                 message: refusal_message,
@@ -201,10 +214,11 @@ impl WorkDb {
         &self,
         execution_id: &str,
         agent_id: &str,
-        cube_repo_id: Option<&str>,
+        workspace: (Option<&str>, Option<&str>),
         error_text: &str,
         policy: RetryPolicy<'_>,
     ) -> Result<(WorkExecution, Option<WorkRun>, PreStartFailureOutcome)> {
+        let (cube_repo_id, cube_workspace_id) = workspace;
         let (refusal_message, retry_delays): (Option<&str>, &[Duration]) = match policy {
             RetryPolicy::Retry(delays) => (None, delays),
             RetryPolicy::Refused { message } => (Some(message), &[]),
@@ -260,9 +274,16 @@ impl WorkDb {
             tx.execute(
                 "INSERT INTO work_runs (
                     id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
-                    artifacts_path, created_at, started_at, finished_at
-                 ) VALUES (?1, ?2, ?3, 'failed', ?4, NULL, NULL, NULL, ?5, ?5, ?5)",
-                params![run_id, execution_id, agent_id, error_text, now],
+                    artifacts_path, created_at, started_at, finished_at, cube_workspace_id
+                 ) VALUES (?1, ?2, ?3, 'failed', ?4, NULL, NULL, NULL, ?5, ?5, ?5, ?6)",
+                params![
+                    run_id,
+                    execution_id,
+                    agent_id,
+                    error_text,
+                    now,
+                    cube_workspace_id.or(execution.cube_workspace_id.as_deref())
+                ],
             )?;
             tx.execute(
                 "UPDATE work_executions
