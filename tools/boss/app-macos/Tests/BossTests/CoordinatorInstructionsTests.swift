@@ -46,11 +46,41 @@ final class CoordinatorInstructionsTests: XCTestCase {
         XCTAssertTrue(prompt.contains("Do not call `wait_agent` synchronously"))
         XCTAssertTrue(prompt.contains("Never put the credential in `AGENTS.md`"))
         XCTAssertTrue(prompt.contains("## Existing coordinator memory"))
+        XCTAssertTrue(prompt.contains(memory.appendingPathComponent("MEMORY.md").path))
         XCTAssertTrue(prompt.contains(memory.path))
         XCTAssertTrue(prompt.contains("Do not create a competing Codex memory store"))
+        XCTAssertTrue(prompt.contains("not in recall.\n\n## Existing coordinator memory"))
+        XCTAssertTrue(prompt.contains("facts about the operator only.\n\n## Session handoff"))
         XCTAssertFalse(prompt.contains("run_in_background: false"))
         XCTAssertFalse(prompt.contains("auto-mode classifier"))
         XCTAssertFalse(prompt.contains("untrusted"))
+    }
+
+    func testCodexAgentsMdFitsWithinProjectDocMaxBytes() {
+        let longMemory = URL(
+            fileURLWithPath: "/Users/example/Library/Application Support/Boss/boss-session/projects/-Users-example-Library-Application-Support-Boss-boss-session/memory",
+            isDirectory: true
+        )
+        let budget = CoordinatorPermissionsPolicy.codexProjectDocMaxBytes
+        let headroom = 32 * 1024
+        for directDeveloperMode in [false, true] {
+            let prompt = coordinatorInstructions(
+                driver: .codex,
+                directDeveloperMode: directDeveloperMode,
+                memoryDirectory: longMemory
+            )
+            let byteCount = prompt.utf8.count
+            XCTAssertGreaterThan(
+                byteCount,
+                32 * 1024,
+                "AGENTS.md exceeds Codex's 32 KiB default, so explicit project_doc_max_bytes is required"
+            )
+            XCTAssertLessThanOrEqual(
+                byteCount + headroom,
+                budget,
+                "Rendered AGENTS.md (\(byteCount) bytes, directDeveloperMode=\(directDeveloperMode)) must fit within project_doc_max_bytes (\(budget)) with at least \(headroom) bytes of headroom"
+            )
+        }
     }
 
     func testSharedGuidanceAndHandoffStayInBothDrivers() {

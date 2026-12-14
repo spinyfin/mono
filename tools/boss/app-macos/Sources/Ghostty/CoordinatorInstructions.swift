@@ -112,31 +112,14 @@ func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 /// Baseline `permissions.allow` rules the Boss coordinator session needs to run its
 /// own CLIs and inspect state without prompting.
 ///
-/// `gh pr close` / `comment` / `ready` / `edit` are reversible PR housekeeping
-/// (`gh pr reopen` undoes close; comments and descriptions can be edited again).
-/// `gh pr merge` is deliberately absent — merging is not pre-cleared — and there
-/// is no blanket `gh *` / `gh pr *` wildcard.
-private let bossBaselinePermissionsAllow: [String] = [
-    "Bash(boss *)",
-    "Bash(bossctl *)",
-    "Bash(gh pr view *)",
-    "Bash(gh pr list *)",
-    "Bash(gh pr checks *)",
-    "Bash(gh pr comments *)",
-    "Bash(gh pr close *)",
-    "Bash(gh pr comment *)",
-    "Bash(gh pr ready *)",
-    "Bash(gh pr edit *)",
-    "Bash(gh issue view *)",
-    "Bash(gh issue list *)",
-    "Bash(jj log *)",
-    "Bash(jj status)",
-    "Bash(jj diff *)",
-    "Read",
-    "Glob",
-    "Grep",
-    "TodoWrite",
-]
+/// Generated from `tools/boss/engine/core/src/coordinator_tmux/coordinator_permissions.json`
+/// so Claude's `permissions.allow` and Codex's execpolicy `prefix_rule` set share
+/// one source of truth. `gh pr close` / `comment` / `ready` / `edit` are reversible
+/// PR housekeeping (`gh pr reopen` undoes close; comments and descriptions can be
+/// edited again). `gh pr merge` is deliberately absent — merging is not pre-cleared
+/// — and there is no blanket `gh *` / `gh pr *` wildcard.
+private let bossBaselinePermissionsAllow: [String] =
+    CoordinatorPermissionsPolicy.claudeBaselinePermissionsAllow
 
 /// Extra `autoMode.allow` rules, layered on top of `$defaults`. The coordinator
 /// launches with `--permission-mode auto` (see `coordinatorInvocation`), so
@@ -350,6 +333,9 @@ private func coordinatorInstructionCopy(
     case .codex:
         let memoryPath = memoryDirectory?.path
             ?? "<claude-config>/projects/<encoded-cwd>/memory"
+        let memoryIndexPath = memoryDirectory?
+            .appendingPathComponent("MEMORY.md").path
+            ?? "<claude-config>/projects/<encoded-cwd>/memory/MEMORY.md"
         return CoordinatorInstructionCopy(
             identitySession: "Codex session",
             renderedInstructionsFile: "AGENTS.md",
@@ -368,10 +354,12 @@ private func coordinatorInstructionCopy(
 
                 Claude Code stores this coordinator's private notes under the existing project memory directory for this session's working directory. That store remains authoritative. Read it at the start of the session:
 
-                - Index and notes: `\(memoryPath)`
-                - If that directory is missing, say so in this conversation and continue without it. Do not create a competing Codex memory store, and do not migrate or rewrite those notes.
+                - Index: `\(memoryIndexPath)`
+                - Notes directory: `\(memoryPath)`
+                - If that directory or `MEMORY.md` is missing, say so in this conversation and continue without it. Do not create a competing Codex memory store, and do not migrate or rewrite those notes.
 
                 Notes still follow the retention rules above: operator working style and facts about the operator only.
+
                 """
         )
     }
