@@ -925,24 +925,32 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         exclusions.push("bedrock excluded: traffic allocation disabled".to_owned());
     }
     super::driver_quota_failures::annotate(conn, &mut exclusions)?;
-    let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
-    for status in &pacing {
-        let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
-        if !already_blocked
-            && configured.share_for(&status.driver).is_some_and(|s| s > 0)
-            && let Some(cap) = status.cap
-            && (cap == 0 || status.active_workers >= cap)
-        {
-            exclusions.push(format!("{} paced: {}", status.driver, status.reason));
+    let pacing = if crate::driver_pacing::short_window_pacing_enabled(conn)? {
+        let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
+        for status in &pacing {
+            let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
+            if !already_blocked
+                && configured.share_for(&status.driver).is_some_and(|s| s > 0)
+                && let Some(cap) = status.cap
+                && (cap == 0 || status.active_workers >= cap)
+            {
+                exclusions.push(format!("{} paced: {}", status.driver, status.reason));
+            }
         }
-    }
-    available.retain(|driver| {
+        // Drop only time-held (`cap == 0`) drivers from effective routing.
+        // Slot-full drivers (`active >= cap >= 1`) still have quota: work waits
+        // for a free slot rather than treating the pool as unavailable.
+        available.retain(|driver| {
+            pacing
+                .iter()
+                .find(|p| p.driver == *driver)
+                .and_then(|p| p.cap)
+                .is_none_or(|cap| cap > 0)
+        });
         pacing
-            .iter()
-            .find(|p| p.driver == *driver)
-            .and_then(|p| p.cap.map(|cap| (p.active_workers, cap)))
-            .is_none_or(|(active, cap)| cap > 0 && active < cap)
-    });
+    } else {
+        Vec::new()
+    };
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
@@ -1238,7 +1246,14 @@ impl WorkDb {
                 if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
                     crate::driver_pacing::park_slot_wait(&tx, execution_id, slot_wait)?;
                     tx.commit()?;
-                    return Err(anyhow::Error::new(slot_wait.clone()));
+                    // Launchers only recognise DriverAllocationWait. until_epoch_s 0
+                    // is the slot-wait form: stay ready with no future deadline.
+                    let wait = DriverAllocationWait::builder()
+                        .drivers(slot_wait.drivers.clone())
+                        .until_epoch_s(0)
+                        .maybe_split(slot_wait.split)
+                        .build();
+                    return Err(anyhow::Error::new(wait));
                 }
                 if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
                     park_allocation(&tx, execution_id, wait)?;

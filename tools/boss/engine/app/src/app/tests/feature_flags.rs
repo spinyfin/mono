@@ -348,6 +348,91 @@ async fn cli_admission_flag_controls_routing_at_runtime() {
     assert!(state.work_db.driver_availability().unwrap().all_unavailable);
 }
 
+#[tokio::test]
+async fn short_window_pacing_flag_restores_unpaced_admission() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let name = boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG;
+    let flags = list(&state, &sink, "before").await;
+    assert!(find(&flags, name).enabled && find(&flags, name).default_enabled);
+    state
+        .work_db
+        .set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
+        .unwrap();
+    let observed = boss_engine_utils::epoch_time::now_epoch_secs();
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: observed,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("five_hour")
+                        .label("Current session")
+                        .applies_to_dispatch(true)
+                        .used_percent(96.0)
+                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
+                        .resets_at_epoch_s(observed + 3600)
+                        .source("fixture")
+                        .build(),
+                ],
+                0,
+            )),
+        }],
+        ..Default::default()
+    };
+    state.work_db.record_quota_snapshot(&snapshot, observed).unwrap();
+    let before_off = state.work_db.driver_availability().unwrap();
+    assert!(before_off.all_unavailable);
+    assert!(
+        before_off
+            .pacing
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
+    assert!(
+        state
+            .work_db
+            .driver_pacing_snapshot(observed)
+            .unwrap()
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    let while_off = state.work_db.driver_availability().unwrap();
+    assert!(!while_off.all_unavailable);
+    assert!(while_off.pacing.is_empty());
+    assert!(state.work_db.driver_pacing_snapshot(observed).unwrap().is_empty());
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    let after_unset = state.work_db.driver_availability().unwrap();
+    assert!(after_unset.all_unavailable);
+    assert!(
+        after_unset
+            .pacing
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
+    assert!(
+        state
+            .work_db
+            .driver_pacing_snapshot(observed)
+            .unwrap()
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
+}
+
 fn cleanup_product(state: &Arc<ServerState>) -> String {
     state.settings.set("coordinator.direct_developer_mode", true).unwrap();
     state

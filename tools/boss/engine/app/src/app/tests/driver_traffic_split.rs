@@ -502,6 +502,35 @@ fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
     assert!(!issues[0].body.contains("Quota resets"), "{}", issues[0].body);
 }
 
+#[test]
+fn slot_saturation_does_not_raise_quota_error_severity() {
+    let now = 1_000;
+    let availability = boss_work_db::DriverAvailability::builder()
+        .configured(boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50))
+        .effective(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
+        .all_unavailable(false)
+        .blocked(vec![
+            boss_work_db::ActiveDriverBlock::builder()
+                .driver("agy")
+                .provider_message("Gemini Models: Weekly quota exhausted")
+                .until_epoch_s(now + 3600)
+                .probing(false)
+                .credentials(false)
+                .reset_reported(true)
+                .build(),
+        ])
+        .exclusions(vec!["claude paced: 1 max (1 active)".to_owned()])
+        .build();
+    let issues = super::super::driver_availability::quota_health_issues(&availability, now);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].severity, "warning");
+    assert!(
+        !issues[0].body.contains("No allocated driver remains available"),
+        "{}",
+        issues[0].body
+    );
+}
+
 #[tokio::test]
 async fn bedrock_allocation_flag_updates_live_routing_and_unset_restores_it() {
     let (state, _dir) = test_server_state();
