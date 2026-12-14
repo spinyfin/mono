@@ -6,8 +6,8 @@
 //! outside Boss says so. `merge_popover_invariant_tests.rs` holds that across
 //! every reason a merge request can end.
 use boss_engine_storage_values::dispatch_wait::{
-    DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_FOCUS_MODE,
-    actor_for_wait_reason,
+    DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, actor_for_wait_reason,
 };
 use boss_protocol::{
     MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
@@ -201,7 +201,7 @@ fn review_hold_next(reason: &str) -> (MergeStep, &'static str, &'static str) {
         // person what clears the hold.
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION => (
             MergeStep::Boss,
-            "Wait for the driver's CLI to be admitted again, or select a provider whose CLI is available.",
+            "The review starts once a driver's CLI is admitted.",
             "progress",
         ),
         DISPATCH_WAIT_REASON_FOCUS_MODE => (
@@ -217,8 +217,11 @@ fn review_hold_next(reason: &str) -> (MergeStep, &'static str, &'static str) {
             ),
             NEXT_ACTOR_EXTERNAL => (
                 MergeStep::External("the dispatch hold"),
-                if matches!(reason, "driver_quota" | "provider_rate_limit") {
-                    "Wait for provider quota to become available."
+                if matches!(
+                    reason,
+                    DISPATCH_WAIT_REASON_DRIVER_QUOTA | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
+                ) {
+                    "The review starts when provider quota is available."
                 } else {
                     "Boss starts the review when the dispatch hold clears."
                 },
@@ -651,8 +654,8 @@ fn resolve_with_admission(
             .map(str::trim)
             .filter(|work| !work.is_empty())
         {
-            Some(work) => format!("Boss is fixing the merge conflict ({work}). You do not need to do anything yet."),
-            None => "Boss is fixing the merge conflict. You do not need to do anything yet.".to_owned(),
+            Some(work) => format!("Boss is fixing the merge conflict ({work})."),
+            None => "Boss is fixing the merge conflict.".to_owned(),
         };
         let mut s = status("Merge: resolving conflicts", &detail, "progress", MergeStep::Boss);
         s.running_revision_id = blocking.and_then(|b| b.active_revision_id.clone());
@@ -819,7 +822,7 @@ fn resolve_with_admission(
         if auto_retry {
             return status(
                 "Merge: retrying checks",
-                "Boss is retrying failed checks automatically. Wait for the retry to finish before taking further action.",
+                "Boss is retrying failed checks automatically.",
                 "progress",
                 MergeStep::Boss,
             );
@@ -827,7 +830,7 @@ fn resolve_with_admission(
         if field("source") == Some("ci_repair") {
             return status(
                 "Merge: repairing checks",
-                "Boss is arranging an automatic repair for the failed checks. You do not need to request the merge again.",
+                "Boss is arranging an automatic repair for the failed checks. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
             );
@@ -846,7 +849,7 @@ fn resolve_with_admission(
     if field("source") == Some("ci_repair") && field("paused_label").is_some() {
         return status(
             "Merge: repairing checks",
-            "Boss is arranging an automatic repair for the failed checks. You do not need to request the merge again.",
+            "Boss is arranging an automatic repair for the failed checks. Your merge request remains active.",
             "progress",
             MergeStep::Boss,
         );
@@ -929,9 +932,9 @@ fn resolve_with_admission(
             return status(
                 "Merge: waiting for AI review",
                 if task.ai_review_state.as_deref() == Some("review_queued") {
-                    "AI review is waiting to start. Wait for the review to finish before taking further action."
+                    "AI review is waiting to start."
                 } else {
-                    "Boss is reviewing the latest changes. Wait for the review to finish before taking further action."
+                    "Boss is reviewing the latest changes."
                 },
                 "progress",
                 MergeStep::Boss,
@@ -963,7 +966,7 @@ fn resolve_with_admission(
         if blocking.next_actor.as_deref() == Some("boss") {
             return status(
                 "Merge: waiting for Boss",
-                "Boss is working on the requirements for merging. You do not need to do anything yet.",
+                "Boss is working on the requirements for merging.",
                 "progress",
                 MergeStep::Boss,
             );
@@ -1031,10 +1034,10 @@ fn resolve_with_admission(
         .filter(|d| d.starts_with(MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX));
     if queue == Some("queued") {
         let detail = match continued_review_fix_detail {
-            Some(continued) => format!(
-                "{continued}\nThe pull request is waiting in the merge queue. You do not need to do anything yet."
-            ),
-            None => "The pull request is waiting in the merge queue. You do not need to do anything yet.".to_owned(),
+            Some(continued) => {
+                format!("{continued}\nThe pull request has been added to the merge queue.")
+            }
+            None => "The pull request has been added to the merge queue.".to_owned(),
         };
         return status(
             "Merge: in queue",
@@ -1069,7 +1072,7 @@ fn resolve_with_admission(
         if let Some(continued) = continued_review_fix_detail {
             return status(
                 "Merge: continued",
-                &format!("{continued}\nYou do not need to request the merge again."),
+                &format!("{continued}\nYour merge request remains active."),
                 "progress",
                 MergeStep::Boss,
             );
@@ -1099,13 +1102,13 @@ fn resolve_with_admission(
             ),
             _ if held_for_review_fix => status(
                 "Merge: held for review fix",
-                "Boss is checking whether the review fix is minor before continuing your merge request. You do not need to request the merge again.",
+                "Boss is checking whether the review fix is minor before continuing your merge request. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
             ),
             _ => status(
                 "Merge: requested",
-                "Boss is checking that the pull request is ready to merge. You do not need to request the merge again.",
+                "Boss is checking that the pull request is ready to merge. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
             ),
@@ -1811,6 +1814,10 @@ fn with_action(cause: &str, action: &str) -> String {
     let action = capitalize_first(sanitized);
     format!("{cause}\n{action}")
 }
+
+#[cfg(test)]
+#[path = "merge_popover_copy_tests.rs"]
+mod copy_tests;
 
 #[cfg(test)]
 #[path = "merge_popover_tests.rs"]

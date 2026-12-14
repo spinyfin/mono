@@ -58,6 +58,7 @@ fn queue_conflict_waits_for_durable_reconciliation_before_showing_review_wait() 
     let result = resolve_with_admission(&task, None, None, true);
     assert_eq!(result.summary, "Merge: waiting for AI review");
     assert!(result.detail.contains("scheduling AI review"));
+    assert!(result.detail.contains("Your merge request remains active"));
     assert!(!result.detail.contains("resolve"));
     assert!(!result.detail.contains("0610e17"));
 }
@@ -284,7 +285,7 @@ fn recovered_queue_eviction_continues_the_active_request() {
     task.ci_required_state = Some("success".into());
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: requested");
-    assert!(result.detail.contains("do not need to request"));
+    assert!(result.detail.contains("Your merge request remains active"));
     task.ci_required_state = Some("in_progress".into());
     assert_eq!(resolve(&task, None).summary, "Merge: waiting for checks");
     task.ci_required_state = Some("success".into());
@@ -400,7 +401,13 @@ fn runtime_dispatch_hold_is_rendered_in_the_engine_status() {
     quota_runtime.dispatch_wait_reason = Some("driver_quota".into());
     quota_runtime.dispatch_wait_label = Some("Provider quota exhausted".into());
     let quota = resolve(&tasks[0], Some(&quota_runtime));
-    assert!(quota.detail.contains("Wait for provider quota"));
+    assert!(
+        quota
+            .detail
+            .contains("The review starts when provider quota is available."),
+        "{}",
+        quota.detail
+    );
     let mut admission_runtime = runtime.clone();
     admission_runtime.dispatch_wait_reason = Some("driver_cli_admission".into());
     admission_runtime.dispatch_wait_label = Some("Waiting for claude CLI admission: sign-in required".into());
@@ -410,7 +417,7 @@ fn runtime_dispatch_hold_is_rendered_in_the_engine_status() {
     assert!(
         admission
             .detail
-            .contains("Wait for the driver's CLI to be admitted again"),
+            .contains("The review starts once a driver's CLI is admitted."),
         "{}",
         admission.detail
     );
@@ -996,7 +1003,11 @@ fn ended_rereview_keeps_dispatch_and_quota_holds_actionable() {
         );
         for (reason, label, action) in [
             ("dispatch_paused", "Dispatch is paused", "Resume dispatch"),
-            ("driver_quota", "Provider quota exhausted", "Wait for provider quota"),
+            (
+                "driver_quota",
+                "Provider quota exhausted",
+                "The review starts when provider quota is available.",
+            ),
         ] {
             let runtime = TaskRuntime::builder()
                 .work_item_id("card")

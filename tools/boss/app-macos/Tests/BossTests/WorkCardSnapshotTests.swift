@@ -1550,7 +1550,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         resolvingCard.hasInProgressRevision = false
         resolvingCard.mergePopoverStatus = WorkMergePopoverStatus.parse([
             "summary": "Merge: resolving conflicts",
-            "detail": "Boss is fixing the merge conflict (Resolve conflict is running). You do not need to do anything yet.",
+            "detail": "Boss is fixing the merge conflict (Resolve conflict is running).",
             "tone": "progress", "next_actor": "boss", "next_step": "Waiting on Boss. Nothing is needed from you.",
             "running_revision_id": "rev-conflict-42",
         ])

@@ -283,6 +283,12 @@ enum BossCardStatusCapture {
         )
         queued.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "41f6cda123456")
         queued.mergeQueueState = "queued"
+        queued.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: in queue",
+            detail: "The pull request has been added to the merge queue.",
+            tone: "progress", nextActor: "external",
+            nextStep: "Waiting on the merge queue. Nothing is needed from you."
+        )
         let recentEnqueue = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-12 * 60))
         queued.mergeQueueDetail = #"{"source":"github","position":7,"state":"QUEUED","enqueued_at":"\#(recentEnqueue)","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
 
@@ -482,7 +488,7 @@ enum BossCardStatusCapture {
         revising.hasInProgressRevision = true
         revising.mergePopoverStatus = WorkMergePopoverStatus(
             summary: "Merge: updating the pull request",
-            detail: "Boss is working on changes. Wait for the updated pull request and its review before taking further action.",
+            detail: "Boss is updating the pull request.",
             tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
         )
         var checks = baseTask(id: "mp-9", name: "Merge requested; checks running", number: 4340)
@@ -514,7 +520,7 @@ enum BossCardStatusCapture {
         conflictRunning.reviewBlockedReason = "Boss is resolving a merge conflict"
         conflictRunning.mergePopoverStatus = WorkMergePopoverStatus(
             summary: "Merge: resolving conflicts",
-            detail: "Boss is fixing the merge conflict. You do not need to do anything yet.",
+            detail: "Boss is fixing the merge conflict.",
             tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
         )
         let conflictRunningContext = WorkCardSnapshotContext(
@@ -555,7 +561,7 @@ enum BossCardStatusCapture {
         conflictRetried.reviewBlockedReason = "Boss is resolving a merge conflict"
         conflictRetried.mergePopoverStatus = WorkMergePopoverStatus(
             summary: "Merge: resolving conflicts",
-            detail: "Boss is fixing the merge conflict (Resolve merge conflict against main is running). You do not need to do anything yet.",
+            detail: "Boss is fixing the merge conflict (Resolve merge conflict against main is running).",
             tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you.",
             runningRevisionID: "rev-conflict-4278"
         )
@@ -615,12 +621,40 @@ enum BossCardStatusCapture {
             .map { String($0.dropFirst("--capture-ended-blocker=".count)) }
         let capabilityState = CommandLine.arguments.first { $0.hasPrefix("--capture-queue-capability=") }
             .map { String($0.dropFirst("--capture-queue-capability=".count)) }
-        let fixtures = capabilityState.map { queueCapabilityFixtures(legacy: $0 == "before") } ?? mergePopoverFixtures()
-        let items = fixtures.filter { heading, _ in
+        var fixtures = capabilityState.map { queueCapabilityFixtures(legacy: $0 == "before") } ?? mergePopoverFixtures()
+        let statusFile = CommandLine.arguments.first { $0.hasPrefix("--capture-merge-status-file=") }
+            .map { String($0.dropFirst("--capture-merge-status-file=".count)) }
+        if let statusFile {
+            do {
+                let payload = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: statusFile)))
+                guard let rows = payload as? [[String: Any]], !rows.isEmpty else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                fixtures = try rows.enumerated().map { index, row in
+                    guard let status = WorkMergePopoverStatus.parse(row) else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    var task = WorkTask(
+                        id: "merge-copy-\(index)", productID: "fixture", projectID: nil, kind: "chore",
+                        name: status.summary, description: "", status: "in_review", priority: "medium",
+                        ordinal: nil, prURL: "https://github.com/example/repo/pull/42",
+                        deletedAt: nil, createdAt: "", updatedAt: ""
+                    )
+                    task.mergePopoverStatus = status
+                    return (status.summary, WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review)))
+                }
+            } catch {
+                fputs("merge status fixture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+        let queuedOnly = CommandLine.arguments.contains("--capture-queued-only")
+        let selected = queuedOnly ? Array(fixtures.prefix(1)) : fixtures
+        let items = selected.filter { heading, _ in
             guard let blockerState else { return true }
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
-        let captureHeight: CGFloat = capabilityState != nil ? 620 : blockerState == nil ? 4600 : 430
+        let captureHeight: CGFloat = statusFile != nil ? CGFloat(fixtures.count * 300 + 100) : queuedOnly ? 480 : capabilityState != nil ? 620 : blockerState == nil ? 4600 : 430
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
             ForEach(Array(items.enumerated()), id: \.offset) { index, pair in
@@ -647,7 +681,7 @@ enum BossCardStatusCapture {
                                 )
                         )
                         .padding(.top, 20)
-                    if capabilityState == nil && (index == 6 || mergeStatus.mergeAction == .requestMerge) {
+                    if statusFile == nil && capabilityState == nil && (index == 6 || mergeStatus.mergeAction == .requestMerge) {
                         WorkCardStatusPopoverContent(
                             status: mergeStatus, detailsExpanded: true,
                             mergeActions: mergeActions, confirmingMergeRequest: true

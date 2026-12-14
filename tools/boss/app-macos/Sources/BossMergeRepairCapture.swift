@@ -146,7 +146,7 @@ enum BossMergeRepairCapture {
             )
             let continuedStatus = reviewFixPopoverStatus(
                 summary: "Merge: continued",
-                detail: "Merge continued: the review fix was minor — Clarified the retry wording in `client.rs`.\nYou do not need to request the merge again.",
+                detail: "Merge continued: the review fix was minor — Clarified the retry wording in `client.rs`.\nYour merge request remains active.",
                 tone: "progress",
                 repairReview: nil
             )
