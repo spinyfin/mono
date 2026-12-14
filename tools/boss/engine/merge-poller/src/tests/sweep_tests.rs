@@ -2346,6 +2346,44 @@ async fn pending_disarm_drain_refuses_a_merge_into_a_non_default_branch() {
     );
 }
 
+fn mark_disarm_pending(db: &WorkDb, work_item_id: &str, pr: &str) {
+    db.record_github_merge_intent(
+        crate::work::GithubMergeIntentInsertInput::builder()
+            .work_item_id(work_item_id)
+            .pr_url(pr)
+            .head_sha("head")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE github_merge_intents SET status = 'disarm_pending' WHERE work_item_id = ?1",
+            [work_item_id],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pending_disarm_drain_skips_a_cooling_pr_and_still_withdraws_another() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let cooling_pr = "https://github.com/foo/bar/pull/1";
+    let ready_pr = "https://github.com/foo/bar/pull/2";
+    let (_, cooling) = make_chore_in_review(&db, "cooling", cooling_pr);
+    let (_, ready) = make_chore_in_review(&db, "ready", ready_pr);
+    mark_disarm_pending(&db, &cooling, cooling_pr);
+    mark_disarm_pending(&db, &ready, ready_pr);
+    crate::mutation_guard::note_merge_disarm_failure(&cooling);
+    let probe = StubProbe::new();
+    let publisher = RecordingPublisher::default();
+    let host = NoopSweepHost::default();
+    crate::disarm_drain::drain_pending_merge_disarms(&db, probe.as_ref(), &publisher, &host).await;
+    assert_eq!(host.disarms.load(std::sync::atomic::Ordering::SeqCst), 1);
+    crate::mutation_guard::clear_merge_disarm_backoff(&cooling);
+}
+
 #[tokio::test]
 async fn closed_unmerged_pr_on_a_non_default_base_still_retires() {
     let dir = tempdir().unwrap();

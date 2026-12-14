@@ -135,7 +135,8 @@ pub use classify::*;
 pub(crate) use merge_queue::*;
 pub use merge_queue::{QUEUED_NO_POSITION_SECTION_ORDER, verified_github_merge_queue_url};
 pub use mutation_guard::{
-    merge_disarm_cooling_down, merge_mutation_rate_limit_guard_enabled, note_merge_disarm_unanswered,
+    clear_merge_disarm_backoff, expire_merge_disarm_backoff, merge_disarm_cooling_down,
+    merge_mutation_rate_limit_guard_enabled, note_merge_disarm_failure, note_merge_disarm_unanswered,
     set_merge_mutation_rate_limit_guard_enabled,
 };
 pub use pass::*;
