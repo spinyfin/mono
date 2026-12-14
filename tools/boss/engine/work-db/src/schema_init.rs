@@ -1825,6 +1825,10 @@ mod floor_tests {
             Box::new(|c| super::super::auto_merge_migration::migrate_revision_hold(c).unwrap()),
         ));
         steps.push((
+            super::super::auto_merge::TRIGGER_DISARM_MIGRATION_ID,
+            Box::new(|c| super::super::auto_merge::migrate_trigger_disarm(c).unwrap()),
+        ));
+        steps.push((
             "20261214_0125_ci_observed_head_sha",
             Box::new(|c| {
                 c.execute_batch("ALTER TABLE tasks ADD COLUMN ci_observed_head_sha TEXT")

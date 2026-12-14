@@ -304,6 +304,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: auto_merge_migration::migrate_revision_hold,
         },
         Migration {
+            id: auto_merge::TRIGGER_DISARM_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: auto_merge::migrate_trigger_disarm,
+        },
+        Migration {
             id: schema_automation_provenance::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_automation_provenance::migrate,

@@ -2066,6 +2066,9 @@ impl ServerState {
                     auto_merge
                         .finish_startup_revocations(&startup_revoked_auto_merges)
                         .await;
+                    if let Err(err) = auto_merge.reconcile_startup().await {
+                        tracing::warn!(?err, "auto_merge: post-revocation startup reconciliation failed");
+                    }
                 });
             } else if has_pending_auto_merge {
                 let auto_merge = server_state.auto_merge.clone();

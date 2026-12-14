@@ -20,6 +20,9 @@ pub(super) struct State {
 #[derive(Debug)]
 pub(crate) struct DequeueNotConfirmed {
     pub reason: String,
+    /// Pre-dequeue `RemovedFromMergeQueueEvent` id observed before sending
+    /// `dequeuePullRequest` (`None` if no prior removal event existed).
+    pub before_removed_event_id: Option<String>,
 }
 
 impl std::fmt::Display for DequeueNotConfirmed {
@@ -123,10 +126,19 @@ impl Client for Github<'_> {
 }
 
 pub(super) async fn disarm(client: &dyn Client, url: &str) -> Result<()> {
+    disarm_with_baseline(client, url, None).await
+}
+
+pub(super) async fn disarm_with_baseline(
+    client: &dyn Client,
+    url: &str,
+    persisted_before_removed_id: Option<&str>,
+) -> Result<()> {
     disarm_with_guard(
         client,
         url,
         boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled(),
+        persisted_before_removed_id,
     )
     .await
 }
@@ -135,16 +147,48 @@ pub(super) async fn disarm(client: &dyn Client, url: &str) -> Result<()> {
 /// auto-merging gets no blind dequeue / disable mutations: there is nothing
 /// to withdraw yet, and the caller already retries a still-materializing
 /// request on a later pass.
-async fn disarm_with_guard(client: &dyn Client, url: &str, guard: bool) -> Result<()> {
+///
+/// When `persisted_before_removed_id` is `Some(baseline)`, a prior attempt
+/// already observed `queued = true` and sent `dequeuePullRequest`; retries MUST
+/// NOT complete via `MergeStateStillMaterializing` and MUST observe a newer
+/// `RemovedFromMergeQueueEvent` (any non-empty id when `baseline == ""`, or an
+/// id different from `baseline` otherwise).
+async fn disarm_with_guard(
+    client: &dyn Client,
+    url: &str,
+    guard: bool,
+    persisted_before_removed_id: Option<&str>,
+) -> Result<()> {
     let state = client.probe(url).await?;
     if state.merged {
         return Err(MergeCompletedDuringDisarm.into());
     }
     let empty = !state.queued && !state.auto;
-    if empty && guard {
-        return Err(MergeStateStillMaterializing.into());
+    if empty {
+        if let Some(baseline) = persisted_before_removed_id {
+            let baseline_opt = (!baseline.is_empty()).then_some(baseline);
+            return match state.latest_removed_event.as_ref() {
+                Some(event) if Some(event.id.as_str()) != baseline_opt => {
+                    if event.reason.eq_ignore_ascii_case("MERGED") {
+                        Err(MergeCompletedDuringDisarm.into())
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Err(DequeueNotConfirmed {
+                    reason: "GitHub merge queue withdrawal not confirmed on retry: mergeQueueEntry is null without a fresh RemovedFromMergeQueueEvent".to_owned(),
+                    before_removed_event_id: baseline_opt.map(str::to_owned),
+                }
+                .into()),
+            };
+        }
+        if guard {
+            return Err(MergeStateStillMaterializing.into());
+        }
     }
-    let before_removed_id = state.latest_removed_event.as_ref().map(|ev| ev.id.clone());
+    let before_removed_id = persisted_before_removed_id
+        .map(|s| (!s.is_empty()).then(|| s.to_owned()))
+        .unwrap_or_else(|| state.latest_removed_event.as_ref().map(|ev| ev.id.clone()));
     if state.queued || empty {
         match client.dequeue(&state.id).await {
             Err(err) if !empty => return Err(err),
@@ -166,12 +210,16 @@ async fn disarm_with_guard(client: &dyn Client, url: &str, guard: bool) -> Resul
             "GitHub merge withdrawal not confirmed: queued={}, auto_merge={}",
             confirmed.queued, confirmed.auto
         );
-        if state.queued {
-            return Err(DequeueNotConfirmed { reason: message }.into());
+        if state.queued || persisted_before_removed_id.is_some() {
+            return Err(DequeueNotConfirmed {
+                reason: message,
+                before_removed_event_id: before_removed_id,
+            }
+            .into());
         }
         anyhow::bail!("{message}");
     }
-    if state.queued {
+    if state.queued || persisted_before_removed_id.is_some() {
         match confirmed.latest_removed_event.as_ref() {
             Some(event) if Some(&event.id) != before_removed_id.as_ref() => {
                 if event.reason.eq_ignore_ascii_case("MERGED") {
@@ -181,6 +229,7 @@ async fn disarm_with_guard(client: &dyn Client, url: &str, guard: bool) -> Resul
             _ => {
                 return Err(DequeueNotConfirmed {
                     reason: "GitHub merge queue withdrawal not confirmed: mergeQueueEntry is null without a fresh RemovedFromMergeQueueEvent".to_owned(),
+                    before_removed_event_id: before_removed_id,
                 }
                 .into());
             }
@@ -298,7 +347,7 @@ mod tests {
             calls: Mutex::new(vec![]),
             fail: false,
         };
-        let err = disarm_with_guard(&mock, "url", false).await.unwrap_err();
+        let err = disarm_with_guard(&mock, "url", false, None).await.unwrap_err();
         assert!(err.is::<MergeStateStillMaterializing>(), "{err:#}");
         assert_eq!(*mock.calls.lock().unwrap(), ["dequeue", "disable"]);
     }
@@ -310,7 +359,7 @@ mod tests {
             calls: Mutex::new(vec![]),
             fail: false,
         };
-        let err = disarm_with_guard(&mock, "url", true).await.unwrap_err();
+        let err = disarm_with_guard(&mock, "url", true, None).await.unwrap_err();
         assert!(err.is::<MergeStateStillMaterializing>(), "{err:#}");
         assert!(mock.calls.lock().unwrap().is_empty(), "no blind dequeue or disable");
         assert!(mock.states.lock().unwrap().is_empty(), "exactly one probe");
@@ -334,7 +383,7 @@ mod tests {
             calls: Mutex::new(vec![]),
             fail: false,
         };
-        disarm_with_guard(&mock, "url", true).await.unwrap();
+        disarm_with_guard(&mock, "url", true, None).await.unwrap();
         assert_eq!(*mock.calls.lock().unwrap(), ["dequeue", "disable"]);
     }
 
@@ -422,6 +471,48 @@ mod tests {
         };
         let err = disarm(&merged_event, "url").await.unwrap_err();
         assert!(err.is::<MergeCompletedDuringDisarm>(), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn retry_with_persisted_baseline_requires_newer_removed_event_even_when_empty() {
+        // After an initial DequeueNotConfirmed with baseline "RMQE_OLD", a
+        // retry that sees queued=false and still "RMQE_OLD" must stay
+        // DequeueNotConfirmed (never MergeStateStillMaterializing).
+        let still_stale = Mock {
+            states: Mutex::new(
+                [MockState {
+                    queued: false,
+                    auto: false,
+                    merged: false,
+                    removed_event: removed("RMQE_OLD", "FAILED_CHECKS"),
+                }]
+                .into(),
+            ),
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        let err = disarm_with_guard(&still_stale, "url", true, Some("RMQE_OLD"))
+            .await
+            .unwrap_err();
+        assert!(err.is::<DequeueNotConfirmed>(), "{err:#}");
+
+        // Once a newer RemovedFromMergeQueueEvent arrives, confirmation succeeds.
+        let confirmed = Mock {
+            states: Mutex::new(
+                [MockState {
+                    queued: false,
+                    auto: false,
+                    merged: false,
+                    removed_event: removed("RMQE_NEW", "MANUALLY_REMOVED"),
+                }]
+                .into(),
+            ),
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        disarm_with_guard(&confirmed, "url", true, Some("RMQE_OLD"))
+            .await
+            .unwrap();
     }
 
     type GraphQlCall = (String, Vec<(String, String)>);

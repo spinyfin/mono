@@ -225,6 +225,14 @@ pub trait DirectMergeExecutor: Send + Sync {
     /// the engine has stopped merging cannot be merged by GitHub anyway.
     async fn disarm(&self, pr_url: &str) -> Result<()>;
 
+    /// Like [`Self::disarm`], passing any persisted pre-dequeue
+    /// `RemovedFromMergeQueueEvent` baseline id from an earlier unconfirmed
+    /// attempt so retries still require a newer removal event.
+    async fn disarm_with_baseline(&self, pr_url: &str, before_removed_event_id: Option<&str>) -> Result<()> {
+        let _ = before_removed_event_id;
+        self.disarm(pr_url).await
+    }
+
     /// Whether GitHub currently has a queued or automatic merge for the PR. Consulted
     /// when [`Self::disarm`] fails, to tell "nothing was left to turn off"
     /// from a real failure. Executors that cannot tell report an error, which
@@ -301,7 +309,11 @@ pub async fn disarm_stopped_merge(
         if boss_engine_merge_poller::merge_disarm_cooling_down() {
             return Ok(None);
         }
-        match executor.disarm(&candidate.pr_url).await {
+        let before_removed_id = db.merge_disarm_before_removed_event_id(&candidate.work_item_id, &candidate.pr_url)?;
+        match executor
+            .disarm_with_baseline(&candidate.pr_url, before_removed_id.as_deref())
+            .await
+        {
             Ok(()) => {
                 // The newer request this disarm raced with, captured before
                 // the re-arm so a failure retires exactly that request.
@@ -373,6 +385,7 @@ pub async fn disarm_stopped_merge(
                 } else {
                     trace_auto_merge_turned_off(db, candidate, false);
                     let completed = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
+                    let _ = db.clear_merge_disarm_before_removed_event_id(&candidate.work_item_id, &candidate.pr_url);
                     let _ = db.record_auto_merge_disarm_confirmed(
                         &candidate.work_item_id,
                         &candidate.pr_url,
@@ -386,6 +399,15 @@ pub async fn disarm_stopped_merge(
                 // Never bypass an unconfirmed merge-queue dequeue via
                 // `auto_merge_enabled() == Ok(false)`: confirmation requires
                 // `mergeQueueEntry: null` plus a fresh `RemovedFromMergeQueueEvent`.
+                // Persist the pre-dequeue removal-event baseline so retries still
+                // require a newer event even when GitHub reports `queued = false`.
+                if let Some(dnc) = err.downcast_ref::<disarm::DequeueNotConfirmed>() {
+                    let _ = db.record_merge_disarm_before_removed_event_id(
+                        &candidate.work_item_id,
+                        &candidate.pr_url,
+                        dnc.before_removed_event_id.as_deref(),
+                    );
+                }
                 db.observe_merge_lifecycle_detail(
                     &candidate.work_item_id,
                     "disarm_failed",
@@ -403,7 +425,14 @@ pub async fn disarm_stopped_merge(
                     .then_some("merge_disarm_failed"))
             }
             Err(err) if err.is::<disarm::MergeStateStillMaterializing>() => {
-                if db.note_merge_disarm_empty_probe(&candidate.work_item_id)? {
+                if before_removed_id.is_some() {
+                    Ok(db
+                        .record_merge_disarm_failure(
+                            &candidate.work_item_id,
+                            "GitHub merge queue dequeue still awaiting RemovedFromMergeQueueEvent",
+                        )?
+                        .then_some("merge_disarm_failed"))
+                } else if db.note_merge_disarm_empty_probe(&candidate.work_item_id)? {
                     Ok(None)
                 } else {
                     trace_auto_merge_turned_off(db, candidate, true);
@@ -435,8 +464,10 @@ pub async fn disarm_stopped_merge(
                     .then_some("merge_disarm_failed"))
             }
             // A concurrent withdrawal may have finished the job. Confirm both
-            // queue membership and auto-merge state before retiring the obligation.
-            Err(err) => match executor.auto_merge_enabled(&candidate.pr_url).await {
+            // queue membership and auto-merge state before retiring the obligation,
+            // unless we already issued a queue dequeue that still requires a fresh
+            // `RemovedFromMergeQueueEvent`.
+            Err(err) if before_removed_id.is_none() => match executor.auto_merge_enabled(&candidate.pr_url).await {
                 Ok(false) => {
                     tracing::debug!(
                         work_item_id = %candidate.work_item_id,
@@ -445,9 +476,13 @@ pub async fn disarm_stopped_merge(
                         "merge withdrawal failed because nothing was armed"
                     );
                     trace_auto_merge_turned_off(db, candidate, true);
-                    Ok(db
-                        .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
-                        .then_some("merge_disarm_completed"))
+                    let completed = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
+                    let _ = db.record_auto_merge_disarm_confirmed(
+                        &candidate.work_item_id,
+                        &candidate.pr_url,
+                        "disarmed",
+                    );
+                    Ok(completed.then_some("merge_disarm_completed"))
                 }
                 Err(probe_err) if probe_err.is::<disarm::MergeCompletedDuringDisarm>() => Ok(None),
                 _ => {
@@ -468,6 +503,23 @@ pub async fn disarm_stopped_merge(
                         .then_some("merge_disarm_failed"))
                 }
             },
+            Err(err) => {
+                db.observe_merge_lifecycle_detail(
+                    &candidate.work_item_id,
+                    "disarm_failed",
+                    "github_dequeue_unconfirmed",
+                    Some(&format!("{err:#}")),
+                );
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    ?err,
+                    "merge queue withdrawal failed while awaiting RemovedFromMergeQueueEvent; keeping disarm_pending"
+                );
+                Ok(db
+                    .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?
+                    .then_some("merge_disarm_failed"))
+            }
         }
     }
     .await;
@@ -749,6 +801,13 @@ impl DirectMergeExecutor for CommandDirectMergeExecutor {
 
     async fn disarm(&self, pr_url: &str) -> Result<()> {
         gh_disarm_auto_merge(pr_url).await
+    }
+
+    async fn disarm_with_baseline(&self, pr_url: &str, before_removed_event_id: Option<&str>) -> Result<()> {
+        let github = disarm::Github {
+            runner: &boss_github::gh_runner::CommandGhRunner,
+        };
+        disarm::disarm_with_baseline(&github, pr_url, before_removed_event_id).await
     }
 
     async fn auto_merge_enabled(&self, pr_url: &str) -> Result<bool> {

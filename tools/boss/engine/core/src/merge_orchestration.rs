@@ -374,6 +374,12 @@ pub(super) async fn orchestrate_automatic_head_bound(
     if probe.merge_state_status == "BEHIND" {
         return Err(MergeFailure::BehindBase.into());
     }
+    if probe.mergeable != "MERGEABLE" {
+        return Err(MergeFailure::BranchRules.into());
+    }
+    if !matches!(probe.merge_state_status.as_str(), "CLEAN" | "UNSTABLE" | "HAS_HOOKS") {
+        return Err(MergeFailure::BranchRules.into());
+    }
     let checks = client
         .checks(pr_url)
         .await
@@ -408,9 +414,6 @@ pub(super) async fn orchestrate_automatic_head_bound(
         });
     }
 
-    if !matches!(probe.merge_state_status.as_str(), "CLEAN" | "UNSTABLE" | "HAS_HOOKS") {
-        return Err(MergeFailure::BranchRules.into());
-    }
     client
         .merge_direct(pr_url, expected_head_sha)
         .await
@@ -568,5 +571,28 @@ mod automatic_tests {
             "{err:#}"
         );
         assert!(drifted.enqueued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_merge_orchestration_rejects_unknown_mergeability_and_blocked_state_on_queue_path() {
+        for (mergeable, merge_state) in [("UNKNOWN", "CLEAN"), ("MERGEABLE", "BLOCKED")] {
+            let mut probe = green_probe(true);
+            probe.mergeable = mergeable.to_owned();
+            probe.merge_state_status = merge_state.to_owned();
+            let client = StubAutomaticClient::new(probe, green_checks());
+            let err = orchestrate_automatic_head_bound(
+                &client,
+                "https://github.com/spinyfin/mono/pull/42",
+                "1111111111111111111111111111111111111111",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<MergeFailure>(),
+                Some(&MergeFailure::BranchRules),
+                "mergeable={mergeable}, merge_state={merge_state}: {err:#}"
+            );
+            assert!(client.enqueued.lock().unwrap().is_empty());
+        }
     }
 }

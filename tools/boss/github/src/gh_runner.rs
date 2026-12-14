@@ -507,6 +507,110 @@ fn branch_rules_json_requires_check(body: &Value, context: &str) -> bool {
     })
 }
 
+/// PR repository identity and immutable endpoint SHAs fetched from GitHub's
+/// pull request REST resource (`repos/{owner}/{repo}/pulls/{number}`).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrRepositoryIdentity {
+    pub number: u64,
+    pub base_repository: String,
+    pub head_repository: String,
+    pub base_ref_name: String,
+    pub base_default_branch: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub changed_files: u64,
+}
+
+/// Fetch canonical PR repository identity (`base.repo.full_name`,
+/// `head.repo.full_name`, `base.ref`, `base.repo.default_branch`, and SHAs).
+/// Fails closed if any required identity field is missing.
+pub async fn fetch_pr_repository_identity(pr_url: &str) -> Result<PrRepositoryIdentity> {
+    let (owner, repo, number) = crate::pr_url::parse_pr_url_parts(pr_url)
+        .ok_or_else(|| anyhow!("PR identity capture requires a canonical GitHub PR URL, got `{pr_url}`"))?;
+    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
+    let output = gh_output(&["api", "-H", "Cache-Control: no-cache", &endpoint]).await?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "`gh api {endpoint}` failed (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        );
+    }
+    let value: Value =
+        serde_json::from_slice(&output.stdout).with_context(|| format!("failed to parse `gh api {endpoint}` JSON"))?;
+    parse_pr_repository_identity(&value)
+}
+
+pub fn parse_pr_repository_identity(value: &Value) -> Result<PrRepositoryIdentity> {
+    let required = |pointer: &str| -> Result<String> {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("PR metadata is missing required `{pointer}`"))
+    };
+    Ok(PrRepositoryIdentity::builder()
+        .number(
+            value
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("PR metadata is missing required `number`"))?,
+        )
+        .base_repository(required("/base/repo/full_name")?)
+        .head_repository(required("/head/repo/full_name")?)
+        .base_ref_name(required("/base/ref")?)
+        .base_default_branch(required("/base/repo/default_branch")?)
+        .base_sha(required("/base/sha")?)
+        .head_sha(required("/head/sha")?)
+        .changed_files(
+            value
+                .get("changed_files")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("PR metadata is missing required `changed_files`"))?,
+        )
+        .build())
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Fetch raw UTF-8 file content at an exact commit SHA via GitHub's contents API.
+/// Returns `Ok(None)` when the path does not exist at `git_ref` (HTTP 404).
+pub async fn fetch_file_content_at_ref(owner_repo: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
+    let encoded_path: String = path
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let endpoint = format!("repos/{owner_repo}/contents/{encoded_path}?ref={git_ref}");
+    let output = gh_output(&["api", "-H", "Accept: application/vnd.github.raw+json", &endpoint]).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("HTTP 404") || stderr.contains("404 Not Found") {
+            return Ok(None);
+        }
+        anyhow::bail!(
+            "`gh api {endpoint}` failed (exit {:?}): {}",
+            output.status.code(),
+            stderr.trim(),
+        );
+    }
+    let text =
+        String::from_utf8(output.stdout).with_context(|| format!("file `{path}` at `{git_ref}` is not valid UTF-8"))?;
+    Ok(Some(text))
+}
+
 // ── CommandGhRunner (production) ──────────────────────────────────────────────
 
 /// Production [`GhRunner`] that spawns the `gh` CLI binary.

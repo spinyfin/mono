@@ -481,7 +481,8 @@ async fn settle_with_options(
         let has_live_submission = db
             .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
             .is_some()
-            || db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some();
+            || db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some()
+            || db.has_unresolved_auto_merge_submission(&candidate.work_item_id, &candidate.pr_url)?;
         if has_live_submission && intent.approved_head_sha.as_deref() == current_head.as_deref() {
             return Ok(None);
         }

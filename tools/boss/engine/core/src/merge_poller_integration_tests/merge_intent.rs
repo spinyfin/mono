@@ -615,3 +615,87 @@ async fn automatic_origin_intent_never_continues_through_repair_waiting_or_reque
     assert!(db.active_merge_intent(&id, pr).unwrap().is_none());
     let _ = product_id;
 }
+
+#[tokio::test]
+async fn armed_automatic_merge_intent_survives_poller_sweep_without_revocation() {
+    use crate::work::{AcceptAutoMergeInput, RecordAutoMergeDecisionInput};
+
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let pr = "https://github.com/org/repo/pull/888";
+    let head1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let (product_id, id) = make_chore_in_review(&db, "Armed automatic survives sweep", pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, pr_head_observation_generation = 1 WHERE id = ?1",
+            rusqlite::params![&id, head1],
+        )
+        .unwrap();
+    let gen1 = db.pr_head_observation_generation(&id).unwrap();
+    let decision = db
+        .record_auto_merge_decision(
+            RecordAutoMergeDecisionInput::builder()
+                .work_item_id(&id)
+                .pr_url(pr)
+                .head_sha(head1)
+                .policy_version("2026-12-11-v1")
+                .policy_digest("sha256:armed-sweep")
+                .policy_bytes("{}")
+                .criterion_results_json("[]")
+                .verdict(crate::work::AUTO_MERGE_VERDICT_PROPOSE)
+                .mode("enforce")
+                .evidence_generation(gen1)
+                .build(),
+        )
+        .unwrap();
+    let controls = db.auto_merge_controls_for_pr(pr).unwrap();
+    let accepted = db
+        .accept_auto_merge_decision(
+            AcceptAutoMergeInput::builder()
+                .decision_id(&decision.id)
+                .expected_head_sha(head1)
+                .expected_policy_digest("sha256:armed-sweep")
+                .expected_evidence_generation(gen1)
+                .expected_veto_generation(controls.veto_generation)
+                .expected_hold_generation(controls.hold_generation)
+                .expected_control_epoch(controls.control_epoch)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.record_github_auto_merge_armed(
+            &decision.id,
+            &accepted.intent.id,
+            &id,
+            pr,
+            head1,
+            "enqueuePullRequest:MQE_1@aaaaaaa",
+            "{}",
+            false,
+        )
+        .unwrap()
+    );
+
+    let queue = Arc::new(Queue::default());
+    let review = Arc::new(RepairReview::default());
+    let host = core_host()
+        .with_merge_executor(queue.clone())
+        .with_merge_review(review.clone());
+    let publisher = RecordingPublisher::default();
+    let probe = StubProbe::new();
+    probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-1", head1);
+    let _ = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+
+    assert_eq!(
+        db.active_merge_intent(&id, pr).unwrap().map(|i| i.id),
+        Some(accepted.intent.id),
+        "armed automatic intent must stay active across normal poller sweeps"
+    );
+    assert_eq!(
+        db.current_auto_merge(pr).unwrap().unwrap().status,
+        crate::work::AUTO_MERGE_STATUS_ARMED
+    );
+    assert!(!db.merge_disarm_pending(&id, pr).unwrap());
+    let _ = product_id;
+}

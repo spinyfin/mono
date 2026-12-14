@@ -20,8 +20,8 @@ use crate::merge_when_ready::{
 };
 use crate::work::{
     AUTO_MERGE_STATUS_INVALIDATED, AUTO_MERGE_STATUS_REVOKED, CreateExecutionInput, DispatchClaimOutcome,
-    MERGE_INTENT_ORIGIN_AUTOMATIC, MERGE_INTENT_ORIGIN_HUMAN, MergeQueueDeparture, ReviewVerdictInput,
-    TRUNK_INTENT_WITHDRAW, WorkItemPatch,
+    GithubMergeIntentInsertInput, MERGE_INTENT_ORIGIN_AUTOMATIC, MERGE_INTENT_ORIGIN_HUMAN, MergeQueueDeparture,
+    ReviewVerdictInput, TRUNK_INTENT_WITHDRAW, WorkItemPatch,
 };
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/9001";
@@ -143,7 +143,7 @@ impl FakeEvidenceSource {
                 .patch("@@ -1 +1,2 @@\n # Title\n+Clarify steps.")
                 .build(),
         ];
-        let evidence = build_captured_evidence(
+        let mut evidence = build_captured_evidence(
             &CapturedPrRef {
                 canonical_pr_url: PR,
                 owner_repo: "spinyfin/mono",
@@ -155,6 +155,9 @@ impl FakeEvidenceSource {
             &entries,
             diff,
         );
+        evidence.head_repository = Some("spinyfin/mono".to_owned());
+        evidence.base_ref_name = Some("main".to_owned());
+        evidence.base_default_branch = Some("main".to_owned());
         Arc::new(Self {
             result: Mutex::new(Ok(evidence)),
         })
@@ -384,6 +387,25 @@ fn clean_open_probe(head_sha: &str) -> PrLifecycleProbe {
         .build()
 }
 
+struct FakePrProbe {
+    result: Mutex<Result<PrLifecycleProbe, String>>,
+}
+
+impl FakePrProbe {
+    fn clean(head_sha: &str) -> Arc<Self> {
+        Arc::new(Self {
+            result: Mutex::new(Ok(clean_open_probe(head_sha))),
+        })
+    }
+}
+
+#[async_trait]
+impl MergeProbe for FakePrProbe {
+    async fn probe(&self, _pr_url: &str) -> Result<PrLifecycleProbe> {
+        self.result.lock().unwrap().clone().map_err(|msg| anyhow!("{msg}"))
+    }
+}
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct TestHarness {
@@ -392,6 +414,7 @@ struct TestHarness {
     flags: Arc<FeatureFlagsStore>,
     policy_source: Arc<FakePolicySource>,
     evidence_source: Arc<FakeEvidenceSource>,
+    pr_probe: Arc<FakePrProbe>,
     executor: Arc<FakeDirectExecutor>,
     auth_gate: Arc<FakeAuthGate>,
     trunk: Arc<FakeTrunkBackend>,
@@ -445,6 +468,7 @@ impl TestHarness {
 
         let policy_source = FakePolicySource::serving(POLICY_SHA_1, sample_policy_json(policy_mode, "2026-12-11-v1"));
         let evidence_source = FakeEvidenceSource::docs_pr(HEAD_1);
+        let pr_probe = FakePrProbe::clean(HEAD_1);
         let executor = Arc::new(FakeDirectExecutor::builder().build());
         let auth_gate = FakeAuthGate::required();
         let trunk = Arc::new(FakeTrunkBackend::default());
@@ -462,6 +486,7 @@ impl TestHarness {
             .flags(flags)
             .policy_source(policy_source)
             .evidence_source(evidence_source)
+            .pr_probe(pr_probe)
             .executor(executor)
             .auth_gate(auth_gate)
             .trunk(trunk)
@@ -475,6 +500,7 @@ impl TestHarness {
         let design_docs = Arc::new(DesignDocsService::with_source(self.policy_source.clone()));
         AutoMergeService::new(self.db.clone(), design_docs, self.flags.clone(), self.executor.clone())
             .with_evidence_source(self.evidence_source.clone())
+            .with_pr_probe(self.pr_probe.clone())
             .with_authorization_gate(self.auth_gate.clone())
             .with_queue_reader(self.queue_reader.clone())
             .with_trunk_backend(self.trunk.clone())
@@ -705,7 +731,7 @@ async fn offline_policy_and_category_content_and_non_clean_review_reject_determi
             .patch("@@ -1 +1 @@\n-  \"title\": \"Old\"\n+  \"title\": \"New\"")
             .build(),
     ];
-    *h.evidence_source.result.lock().unwrap() = Ok(build_captured_evidence(
+    let mut good_dash_evidence = build_captured_evidence(
         &CapturedPrRef {
             canonical_pr_url: PR,
             owner_repo: "spinyfin/mono",
@@ -716,7 +742,13 @@ async fn offline_policy_and_category_content_and_non_clean_review_reject_determi
         1,
         &good_dash_entries,
         good_dash_diff,
-    ));
+    );
+    good_dash_evidence.head_repository = Some("spinyfin/mono".to_owned());
+    good_dash_evidence.base_ref_name = Some("main".to_owned());
+    good_dash_evidence.base_default_branch = Some("main".to_owned());
+    good_dash_evidence.files[0].before_content = Some(r#"{"title":"Old","panels":[]}"#.to_owned());
+    good_dash_evidence.files[0].after_content = Some(r#"{"title":"New","panels":[]}"#.to_owned());
+    *h.evidence_source.result.lock().unwrap() = Ok(good_dash_evidence);
     let good_obs = h
         .service()
         .observe_eligibility(&h.task_id, PR, Some(&clean_open_probe(HEAD_1)))
@@ -725,14 +757,14 @@ async fn offline_policy_and_category_content_and_non_clean_review_reject_determi
     assert!(good_obs.eligible, "blockers: {:?}", good_obs.blockers);
 
     // Source comments: code change rejected; pure comment change accepted.
-    let bad_src_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n+// note\n+let x = 1;\n";
+    let bad_src_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1,2 @@\n+// note\n+let x = 1;\n";
     let bad_src_entries = vec![
         PrFileInventoryEntry::builder()
             .filename("src/lib.rs")
             .status("modified")
             .additions(2)
             .deletions(0)
-            .patch("@@ -1 +1,2 @@\n+// note\n+let x = 1;")
+            .patch("@@ -0,0 +1,2 @@\n+// note\n+let x = 1;")
             .build(),
     ];
     *h.evidence_source.result.lock().unwrap() = Ok(build_captured_evidence(
@@ -965,7 +997,9 @@ async fn live_kill_switch_revokes_only_automatic_merges_resets_gate_and_does_not
     .unwrap();
 
     // Seed a denied head to verify kill switch resets it to approve-everything.
-    svc.remember_denied_head(PR, "spinyfin/mono", HEAD_2);
+    let active_decision_id = h.db.current_auto_merge(PR).unwrap().unwrap().decision_id;
+    h.db.record_auto_merge_head_denied(&active_decision_id, "spinyfin/mono", HEAD_2)
+        .unwrap();
     h.auth_gate
         .publish_denied("spinyfin/mono", HEAD_2, "denied")
         .await
@@ -1079,6 +1113,7 @@ async fn restart_reconciliation_resolves_uncertain_submissions_and_repairs_or_al
     );
 
     // Next startup sees armed row with missing auth-gate status and repairs it.
+    h.auth_gate.statuses.lock().unwrap().clear();
     let report2 = svc.reconcile_startup().await.unwrap();
     assert_eq!(report2.gate_repaired, 1);
     assert_eq!(h.auth_gate.status(HEAD_1).as_deref(), Some("success"));
@@ -1164,6 +1199,7 @@ async fn disarm_stopped_merge_keeps_disarm_pending_when_dequeue_not_confirmed() 
         async fn disarm(&self, _pr_url: &str) -> Result<()> {
             Err(DequeueNotConfirmed {
                 reason: "mergeQueueEntry is null without a fresh RemovedFromMergeQueueEvent".to_owned(),
+                before_removed_event_id: None,
             }
             .into())
         }
@@ -1284,4 +1320,274 @@ async fn trunk_restart_reconciliation_handles_exact_head_drift_and_absent_withou
     let report3 = svc3.reconcile_startup().await.unwrap();
     assert_eq!(report3.reconciled_failed, 1);
     assert_eq!(h3.trunk.submits.lock().unwrap().len(), 1, "must never resubmit");
+}
+
+#[tokio::test]
+async fn approve_by_default_and_observation_kill_switch_on_sweep() {
+    let h = TestHarness::new("enforce", "direct");
+    // Kill switch is OFF by default; ordinary PR must still receive approve-by-default.
+    let svc = h.service();
+    let candidate = PendingMergeCheck {
+        work_item_id: h.task_id.clone(),
+        product_id: h.product_id.clone(),
+        pr_url: PR.to_owned(),
+    };
+    svc.reconcile_observed_pr(&candidate, &clean_open_probe(HEAD_1)).await;
+    assert_eq!(h.auth_gate.status(HEAD_1).as_deref(), Some("success"));
+
+    // Turning automatic_merge_observation OFF stops sweep-driven policy/diff fetches.
+    let h2 = TestHarness::new("enforce", "direct");
+    h2.flags.set(AUTOMATIC_MERGE_OBSERVATION_FLAG, false).unwrap();
+    *h2.evidence_source.result.lock().unwrap() = Err("must not be fetched when observation flag is off".to_owned());
+    let svc2 = h2.service();
+    let candidate2 = PendingMergeCheck {
+        work_item_id: h2.task_id.clone(),
+        product_id: h2.product_id.clone(),
+        pr_url: PR.to_owned(),
+    };
+    svc2.reconcile_observed_pr(&candidate2, &clean_open_probe(HEAD_1)).await;
+    assert_eq!(h2.auth_gate.status(HEAD_1).as_deref(), Some("success"));
+}
+
+#[tokio::test]
+async fn denied_head_persists_across_restart_and_retries_after_publish_failure() {
+    let h = TestHarness::new("enforce", "direct");
+    h.flags.set(AUTOMATIC_MERGE_INTENT_FLAG, true).unwrap();
+    let svc = h.service();
+    let obs = svc
+        .observe_eligibility(&h.task_id, PR, Some(&clean_open_probe(HEAD_1)))
+        .await
+        .unwrap();
+    let digest = obs.policy_digest.unwrap();
+    assert!(matches!(
+        svc.admit_and_submit(h.proposal(&digest), Some(&clean_open_probe(HEAD_1)))
+            .await
+            .unwrap(),
+        AutomaticAdmissionOutcome::Armed { .. }
+    ));
+    let decision_id = h.db.current_auto_merge(PR).unwrap().unwrap().decision_id;
+    h.db.record_auto_merge_head_denied(&decision_id, "spinyfin/mono", HEAD_2)
+        .unwrap();
+    h.auth_gate
+        .publish_denied("spinyfin/mono", HEAD_2, "denied")
+        .await
+        .unwrap();
+
+    // First restoration attempt fails -> denial MUST remain persisted in DB.
+    *h.auth_gate.fail_publish.lock().unwrap() = true;
+    svc.on_disarm_confirmed(PR, Some(HEAD_2)).await;
+    assert_eq!(h.db.auto_merge_denied_heads(Some(PR)).unwrap().len(), 1);
+    assert_eq!(h.auth_gate.status(HEAD_2).as_deref(), Some("failure"));
+
+    // Fresh service instance (simulating restart) retries and clears only on success.
+    *h.auth_gate.fail_publish.lock().unwrap() = false;
+    let restarted = h.service();
+    restarted.on_disarm_confirmed(PR, Some(HEAD_2)).await;
+    assert!(h.db.auto_merge_denied_heads(Some(PR)).unwrap().is_empty());
+    assert_eq!(h.auth_gate.status(HEAD_2).as_deref(), Some("success"));
+}
+
+#[tokio::test]
+async fn github_route_requires_auth_gate_and_rejects_fork_non_default_and_missing_probe() {
+    // Missing required auth gate blocks GitHub direct route.
+    let h = TestHarness::new("enforce", "direct");
+    *h.auth_gate.required_on_branch.lock().unwrap() = false;
+    let obs = h
+        .service()
+        .observe_eligibility(&h.task_id, PR, Some(&clean_open_probe(HEAD_1)))
+        .await
+        .unwrap();
+    assert!(!obs.eligible);
+    assert!(
+        obs.blockers
+            .iter()
+            .any(|b| matches!(b, DeterministicBlocker::TrunkAuthorizationGateNotRequired { .. }))
+    );
+
+    // Unavailable live probe fails closed when caller passes live_probe = None.
+    let h2 = TestHarness::new("enforce", "direct");
+    *h2.pr_probe.result.lock().unwrap() = Err("github unreachable".to_owned());
+    let obs2 = h2.service().observe_eligibility(&h2.task_id, PR, None).await.unwrap();
+    assert!(!obs2.eligible);
+    assert!(
+        obs2.blockers
+            .iter()
+            .any(|b| matches!(b, DeterministicBlocker::LiveProbeUnavailable { .. }))
+    );
+
+    // Fork head and non-default base branch are rejected.
+    let h3 = TestHarness::new("enforce", "direct");
+    {
+        let mut guard = h3.evidence_source.result.lock().unwrap();
+        let ev = guard.as_mut().unwrap();
+        ev.head_repository = Some("external/mono".to_owned());
+        ev.base_ref_name = Some("release-1".to_owned());
+        ev.base_default_branch = Some("main".to_owned());
+    }
+    let obs3 = h3
+        .service()
+        .observe_eligibility(&h3.task_id, PR, Some(&clean_open_probe(HEAD_1)))
+        .await
+        .unwrap();
+    assert!(!obs3.eligible);
+    assert!(
+        obs3.blockers
+            .iter()
+            .any(|b| matches!(b, DeterministicBlocker::ForkHeadNotAllowed { .. }))
+    );
+    assert!(
+        obs3.blockers
+            .iter()
+            .any(|b| matches!(b, DeterministicBlocker::NonDefaultBaseBranch { .. }))
+    );
+}
+
+#[tokio::test]
+async fn content_analyzers_and_diff_completeness_fail_closed() {
+    // Dashboard JSON rejects thresholds and links even in valid JSON.
+    let before = serde_json::json!({"title": "A", "panels": [{"thresholds": {"mode": "absolute"}, "links": []}]});
+    let after_thresh =
+        serde_json::json!({"title": "A", "panels": [{"thresholds": {"mode": "percentage"}, "links": []}]});
+    assert!(verify_dashboard_presentation_json(&before, &after_thresh).is_err());
+    let after_links = serde_json::json!({"title": "A", "panels": [{"thresholds": {"mode": "absolute"}, "links": [{"url": "https://x"}]}]});
+    assert!(verify_dashboard_presentation_json(&before, &after_links).is_err());
+
+    // Source comments reject inline code after block comment and pointer deref lines.
+    assert!(verify_source_comments_only_patch("src/a.rs", "@@ -1 +1 @@\n+/* note */ launch();").is_err());
+    assert!(verify_source_comments_only_patch("src/a.rs", "@@ -1 +1 @@\n+*ptr = 1;").is_err());
+    assert!(verify_source_comments_only_patch("src/a.rs", "@@ -1 +1 @@\n+*/ launch();").is_err());
+    assert!(verify_source_comments_only_patch("src/a.rs", "@@ -1 +1 @@\n+/* pure block comment */").is_ok());
+
+    // Truncated hunk or line-count mismatch marks patch_complete = false and complete = false.
+    let truncated_diff =
+        "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,3 @@\n line1\n+added1\n";
+    let entries = vec![
+        PrFileInventoryEntry::builder()
+            .filename("docs/a.md")
+            .status("modified")
+            .additions(2)
+            .deletions(0)
+            .patch("@@ -1,2 +1,3 @@\n line1\n+added1")
+            .build(),
+    ];
+    let ev = build_captured_evidence(
+        &CapturedPrRef {
+            canonical_pr_url: PR,
+            owner_repo: "spinyfin/mono",
+            pr_number: 9001,
+            base_sha: BASE_SHA,
+            head_sha: HEAD_1,
+        },
+        1,
+        &entries,
+        truncated_diff,
+    );
+    assert!(!ev.complete);
+    assert!(!ev.files[0].patch_complete);
+}
+
+#[tokio::test]
+async fn owner_hold_signals_trigger_disarm_policy_removal_and_revoked_uncertain_reconciliation() {
+    // C6: operator_questions, pending finding dispositions, and execution-scoped attention block readiness.
+    let h = TestHarness::new("enforce", "direct");
+    h.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES ('oq_1', ?1, 'exec_1', 'prop_1', '{}', 'open', '1700000000')",
+            [&h.task_id],
+        )
+        .unwrap();
+    let facts =
+        h.db.auto_merge_readiness_facts(&h.task_id, PR, HEAD_1)
+            .unwrap()
+            .unwrap();
+    assert!(facts.has_open_owner_question);
+
+    // C11: parking a task with an armed GitHub submission moves github_merge_intents to disarm_pending.
+    let h2 = TestHarness::new("enforce", "direct");
+    h2.flags.set(AUTOMATIC_MERGE_INTENT_FLAG, true).unwrap();
+    let svc2 = h2.service();
+    let obs2 = svc2
+        .observe_eligibility(&h2.task_id, PR, Some(&clean_open_probe(HEAD_1)))
+        .await
+        .unwrap();
+    let digest2 = obs2.policy_digest.unwrap();
+    assert!(matches!(
+        svc2.admit_and_submit(h2.proposal(&digest2), Some(&clean_open_probe(HEAD_1)))
+            .await
+            .unwrap(),
+        AutomaticAdmissionOutcome::Armed { .. }
+    ));
+    h2.db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET parked_at = '1700000000' WHERE id = ?1", [&h2.task_id])
+        .unwrap();
+    assert!(
+        h2.db.merge_disarm_pending(&h2.task_id, PR).unwrap(),
+        "parking an armed automatic merge must move github_merge_intents to disarm_pending"
+    );
+
+    // C12: removing BOSS_AUTO_MERGE.json on unchanged head revokes armed decision on sweep.
+    let h3 = TestHarness::new("enforce", "direct");
+    h3.flags.set(AUTOMATIC_MERGE_INTENT_FLAG, true).unwrap();
+    let svc3 = h3.service();
+    let obs3 = svc3
+        .observe_eligibility(&h3.task_id, PR, Some(&clean_open_probe(HEAD_1)))
+        .await
+        .unwrap();
+    let digest3 = obs3.policy_digest.unwrap();
+    assert!(matches!(
+        svc3.admit_and_submit(h3.proposal(&digest3), Some(&clean_open_probe(HEAD_1)))
+            .await
+            .unwrap(),
+        AutomaticAdmissionOutcome::Armed { .. }
+    ));
+    h3.policy_source.go_offline();
+    let cand3 = PendingMergeCheck {
+        work_item_id: h3.task_id.clone(),
+        product_id: h3.product_id.clone(),
+        pr_url: PR.to_owned(),
+    };
+    svc3.reconcile_observed_pr(&cand3, &clean_open_probe(HEAD_1)).await;
+    assert_eq!(
+        h3.db.current_auto_merge(PR).unwrap().unwrap().status,
+        AUTO_MERGE_STATUS_INVALIDATED
+    );
+
+    // C10: uncertain submission whose authorization is then revoked is still reconciled on startup and disarmed.
+    let h4 = TestHarness::new("enforce", "direct");
+    h4.flags.set(AUTOMATIC_MERGE_INTENT_FLAG, true).unwrap();
+    *h4.executor.next_auto_uncertain.lock().unwrap() = true;
+    let svc4 = h4.service();
+    let obs4 = svc4
+        .observe_eligibility(&h4.task_id, PR, Some(&clean_open_probe(HEAD_1)))
+        .await
+        .unwrap();
+    let digest4 = obs4.policy_digest.unwrap();
+    assert!(matches!(
+        svc4.admit_and_submit(h4.proposal(&digest4), Some(&clean_open_probe(HEAD_1)))
+            .await
+            .unwrap(),
+        AutomaticAdmissionOutcome::SubmissionUncertain { .. }
+    ));
+    h4.flags.set(AUTOMATIC_MERGE_INTENT_FLAG, false).unwrap();
+    svc4.on_flag_changed(false).await.unwrap();
+    assert!(h4.db.has_pending_auto_merge_work().unwrap());
+    *h4.queue_reader.snapshot.lock().unwrap() = PrMergeQueueSnapshot::builder()
+        .node_id("PR_1")
+        .pr_state("OPEN")
+        .head_oid(HEAD_1)
+        .entry_id("MQE_LATE")
+        .entry(MergeQueueEntry {
+            state: "QUEUED".to_owned(),
+            position: Some(1),
+            enqueued_at: None,
+        })
+        .auto_merge(false)
+        .build();
+    let report4 = svc4.reconcile_startup().await.unwrap();
+    assert_eq!(report4.reconciled_disarm_queued, 1);
+    assert!(h4.db.merge_disarm_pending(&h4.task_id, PR).unwrap());
 }

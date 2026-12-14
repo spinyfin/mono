@@ -30,6 +30,142 @@ pub const AUTO_MERGE_EVENT_SUBMISSION_UNCERTAIN: &str = "submission_uncertain";
 pub const AUTO_MERGE_EVENT_SUBMISSION_FAILED: &str = "submission_failed";
 pub const AUTO_MERGE_EVENT_DISARM_PENDING: &str = "disarm_pending";
 pub const AUTO_MERGE_EVENT_DISARMED: &str = "disarmed";
+pub const AUTO_MERGE_EVENT_HEAD_DENIED: &str = "head_denied";
+pub const AUTO_MERGE_EVENT_HEAD_DENIAL_CLEARED: &str = "head_denial_cleared";
+
+pub(super) const TRIGGER_DISARM_MIGRATION_ID: &str = "20261214_0600_auto_merge_trigger_disarm";
+
+/// Upgrade `auto_merge_intent_lifecycle` so trigger-driven invalidations (head
+/// move, park, changes_requested, blocked, revision, writer events) also move
+/// active automatic backend submissions to `disarm_pending` / `boss:withdraw`,
+/// and add `github_merge_disarm_baselines` so dequeue confirmation survives
+/// retries without altering the legacy `github_merge_intents` table definition.
+pub(super) fn migrate_trigger_disarm(conn: &Connection) -> Result<()> {
+    let withdraw = crate::trunk_merge_intents::TRUNK_INTENT_WITHDRAW;
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS github_merge_disarm_baselines (
+             work_item_id            TEXT NOT NULL,
+             pr_url                  TEXT NOT NULL,
+             before_removed_event_id TEXT NOT NULL,
+             updated_at              TEXT NOT NULL,
+             PRIMARY KEY (work_item_id, pr_url)
+         );
+         DROP TRIGGER IF EXISTS auto_merge_intent_lifecycle;
+         CREATE TRIGGER auto_merge_intent_lifecycle
+         AFTER UPDATE OF status ON merge_intents
+         WHEN OLD.status = 'active'
+          AND NEW.origin = 'automatic'
+          AND NEW.decision_id IS NOT NULL
+          AND NEW.status IS NOT OLD.status
+         BEGIN
+            INSERT INTO auto_merge_decision_lifecycle
+                (decision_id, event, at, reason, intent_id, detail)
+            SELECT
+                NEW.decision_id,
+                CASE NEW.status
+                    WHEN 'merged' THEN 'merged'
+                    WHEN 'superseded' THEN 'revoked'
+                    ELSE 'invalidated'
+                END,
+                strftime('%s', 'now'),
+                NEW.reason,
+                NEW.id,
+                NEW.detail
+            FROM auto_merge_current
+            WHERE decision_id = NEW.decision_id
+              AND status IN ({ACTIVE_STATUSES_SQL});
+
+            UPDATE auto_merge_current SET
+                status = CASE NEW.status
+                    WHEN 'merged' THEN 'merged'
+                    WHEN 'superseded' THEN 'revoked'
+                    ELSE 'invalidated'
+                END,
+                intent_id = CASE WHEN NEW.status = 'merged' THEN NEW.id ELSE intent_id END,
+                updated_at = strftime('%s', 'now')
+            WHERE decision_id = NEW.decision_id
+              AND status IN ({ACTIVE_STATUSES_SQL});
+
+            INSERT INTO auto_merge_decision_lifecycle
+                (decision_id, event, at, reason, intent_id, detail)
+            SELECT
+                NEW.decision_id,
+                'disarm_pending',
+                strftime('%s', 'now'),
+                NEW.reason,
+                NEW.id,
+                NEW.detail
+            WHERE NEW.status != 'merged'
+              AND NOT EXISTS (
+                  SELECT 1 FROM merge_intents mi
+                  WHERE mi.work_item_id = NEW.work_item_id
+                    AND mi.pr_url = NEW.pr_url
+                    AND mi.status = 'active'
+                    AND mi.origin != 'automatic'
+              )
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM github_merge_intents g
+                      WHERE g.work_item_id = NEW.work_item_id
+                        AND g.pr_url = NEW.pr_url
+                        AND g.status = 'active'
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM trunk_merge_intents tr
+                      WHERE tr.work_item_id = NEW.work_item_id
+                        AND tr.pr_url = NEW.pr_url
+                        AND tr.status = 'active'
+                        AND COALESCE(tr.last_trunk_state, '') != '{withdraw}'
+                  )
+              )
+              AND COALESCE((
+                  SELECT event FROM auto_merge_decision_lifecycle
+                  WHERE decision_id = NEW.decision_id
+                  ORDER BY id DESC LIMIT 1
+              ), '') != 'disarm_pending';
+
+            UPDATE github_merge_intents
+            SET status = 'disarm_pending'
+            WHERE NEW.status != 'merged'
+              AND work_item_id = NEW.work_item_id
+              AND pr_url = NEW.pr_url
+              AND status = 'active'
+              AND NOT EXISTS (
+                  SELECT 1 FROM merge_intents mi
+                  WHERE mi.work_item_id = NEW.work_item_id
+                    AND mi.pr_url = NEW.pr_url
+                    AND mi.status = 'active'
+                    AND mi.origin != 'automatic'
+              );
+
+            UPDATE trunk_merge_intents
+            SET last_trunk_state = '{withdraw}'
+            WHERE NEW.status != 'merged'
+              AND work_item_id = NEW.work_item_id
+              AND pr_url = NEW.pr_url
+              AND status = 'active'
+              AND COALESCE(last_trunk_state, '') != '{withdraw}'
+              AND NOT EXISTS (
+                  SELECT 1 FROM merge_intents mi
+                  WHERE mi.work_item_id = NEW.work_item_id
+                    AND mi.pr_url = NEW.pr_url
+                    AND mi.status = 'active'
+                    AND mi.origin != 'automatic'
+              );
+         END;"
+    ))?;
+    Ok(())
+}
+
+/// One per-head authorization-gate denial persisted in the decision lifecycle
+/// ledger until GitHub accepts the restoration `success` status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDeniedHead {
+    pub pr_url: String,
+    pub decision_id: String,
+    pub owner_repo: String,
+    pub head_sha: String,
+}
 
 /// Visible hold detail written onto a branch-writing execution while the engine
 /// waits for an automatic merge submission's backend cancellation to confirm.
@@ -1105,6 +1241,431 @@ impl WorkDb {
         Ok(true)
     }
 
+    /// Atomically record GitHub automatic-merge arming (or immediate squash
+    /// merge) together with its `github_merge_intents` tracking row in one
+    /// write transaction so a crash cannot leave an armed decision without a
+    /// tracking row to disarm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_github_auto_merge_armed(
+        &self,
+        decision_id: &str,
+        intent_id: &str,
+        work_item_id: &str,
+        pr_url: &str,
+        head_sha: &str,
+        receipt_desc: &str,
+        queue_detail: &str,
+        merged_immediately: bool,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let canonical = canonicalize_pr(pr_url)?;
+        if !merged_immediately {
+            let still_valid: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM auto_merge_current c
+                    JOIN merge_intents mi ON mi.id = ?2
+                    WHERE c.decision_id = ?1
+                      AND c.status IN (?3, ?4)
+                      AND mi.status = 'active'
+                      AND mi.origin = ?5
+                )",
+                params![
+                    decision_id,
+                    intent_id,
+                    AUTO_MERGE_STATUS_ACCEPTED,
+                    AUTO_MERGE_STATUS_ARMED,
+                    crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC,
+                ],
+                |row| row.get(0),
+            )?;
+            if !still_valid {
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        let now = now_string();
+        let next_status = if merged_immediately {
+            AUTO_MERGE_STATUS_MERGED
+        } else {
+            AUTO_MERGE_STATUS_ARMED
+        };
+        tx.execute(
+            "UPDATE auto_merge_current SET status = ?2, updated_at = ?3 WHERE decision_id = ?1",
+            params![decision_id, next_status, now],
+        )?;
+        append_lifecycle(
+            &tx,
+            decision_id,
+            AUTO_MERGE_STATUS_ARMED,
+            None,
+            Some(intent_id),
+            Some(receipt_desc),
+        )?;
+        let _ = crate::github_merge_intents::record_github_merge_intent_in_tx(
+            &tx,
+            &crate::github_merge_intents::GithubMergeIntentInsertInput::builder()
+                .work_item_id(work_item_id)
+                .pr_url(&canonical)
+                .head_sha(head_sha)
+                .build(),
+            queue_detail,
+        )?;
+        if merged_immediately {
+            tx.execute(
+                "UPDATE github_merge_intents
+                 SET status = 'merged', retired_at = ?3
+                 WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+                params![work_item_id, canonical, now],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
+                 WHERE id = ?1 AND merge_queue_state = 'queued'",
+                [work_item_id],
+            )?;
+            append_lifecycle(
+                &tx,
+                decision_id,
+                AUTO_MERGE_STATUS_MERGED,
+                Some("merged_immediately"),
+                Some(intent_id),
+                Some(receipt_desc),
+            )?;
+            crate::merge_intent::end_automatic_origin_in_tx(
+                &tx,
+                work_item_id,
+                &canonical,
+                &crate::merge_intent::MergeIntentEnd {
+                    status: boss_protocol::MERGE_INTENT_MERGED,
+                    reason: boss_protocol::MERGE_INTENT_REASON_MERGED,
+                    detail: Some(receipt_desc.to_owned()),
+                    decided_head_sha: Some(head_sha.to_owned()),
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Record that an automatic-merge decision's PR merged, regardless of
+    /// whether a disarm was pending, updating `auto_merge_current`, appending
+    /// `merged` to the lifecycle ledger, and ending any active automatic intent.
+    pub fn record_auto_merge_merged(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        decision_id: &str,
+        intent_id: Option<&str>,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let canonical = canonicalize_pr(pr_url)?;
+        let current = query_current(&tx, &canonical)?;
+        let Some(current) = current.filter(|c| c.decision_id == decision_id && c.work_item_id == work_item_id) else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let mut changed = false;
+        if current.status != AUTO_MERGE_STATUS_MERGED {
+            tx.execute(
+                "UPDATE auto_merge_current SET status = ?2, updated_at = ?3 WHERE decision_id = ?1",
+                params![decision_id, AUTO_MERGE_STATUS_MERGED, now_string()],
+            )?;
+            append_lifecycle(
+                &tx,
+                decision_id,
+                AUTO_MERGE_STATUS_MERGED,
+                Some("pr_merged"),
+                intent_id.or(current.intent_id.as_deref()),
+                None,
+            )?;
+            changed = true;
+        }
+        let ended = crate::merge_intent::end_automatic_origin_in_tx(
+            &tx,
+            work_item_id,
+            &canonical,
+            &crate::merge_intent::MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_MERGED,
+                reason: boss_protocol::MERGE_INTENT_REASON_MERGED,
+                detail: None,
+                decided_head_sha: Some(current.head_sha),
+            },
+        )?;
+        tx.commit()?;
+        Ok(changed || ended)
+    }
+
+    /// Persist a per-head authorization-gate denial in the lifecycle ledger so
+    /// restoration survives failed publishes and engine restarts.
+    pub fn record_auto_merge_head_denied(&self, decision_id: &str, owner_repo: &str, head_sha: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already_pending: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM auto_merge_decision_lifecycle l
+                WHERE l.decision_id = ?1 AND l.event = ?2 AND l.detail = ?3
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auto_merge_decision_lifecycle l2
+                      WHERE l2.decision_id = ?1 AND l2.event = ?4 AND l2.detail = ?3 AND l2.id > l.id
+                  )
+            )",
+            params![
+                decision_id,
+                AUTO_MERGE_EVENT_HEAD_DENIED,
+                head_sha,
+                AUTO_MERGE_EVENT_HEAD_DENIAL_CLEARED,
+            ],
+            |row| row.get(0),
+        )?;
+        if !already_pending {
+            append_lifecycle(
+                &tx,
+                decision_id,
+                AUTO_MERGE_EVENT_HEAD_DENIED,
+                Some(owner_repo),
+                None,
+                Some(head_sha),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark a persisted per-head authorization-gate denial as cleared ONLY
+    /// after GitHub accepts the restoration `success` commit status.
+    pub fn record_auto_merge_head_denial_cleared(
+        &self,
+        decision_id: &str,
+        owner_repo: &str,
+        head_sha: &str,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        append_lifecycle(
+            &tx,
+            decision_id,
+            AUTO_MERGE_EVENT_HEAD_DENIAL_CLEARED,
+            Some(owner_repo),
+            None,
+            Some(head_sha),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List every per-head authorization-gate denial whose restoration `success`
+    /// status has not yet been confirmed published.
+    pub fn auto_merge_denied_heads(&self, pr_url: Option<&str>) -> Result<Vec<PendingDeniedHead>> {
+        let conn = self.connect()?;
+        let canonical = pr_url.map(canonicalize_pr).transpose()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT d.pr_url, l.decision_id, COALESCE(l.reason, ''), COALESCE(l.detail, '')
+             FROM auto_merge_decision_lifecycle l
+             JOIN auto_merge_decisions d ON d.id = l.decision_id
+             WHERE l.event = ?1
+               AND COALESCE(l.detail, '') != ''
+               AND (?3 IS NULL OR d.pr_url = ?3)
+               AND NOT EXISTS (
+                   SELECT 1 FROM auto_merge_decision_lifecycle l2
+                   WHERE l2.decision_id = l.decision_id
+                     AND l2.event = ?2
+                     AND l2.detail = l.detail
+                     AND l2.id > l.id
+               )
+             ORDER BY l.id",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                AUTO_MERGE_EVENT_HEAD_DENIED,
+                AUTO_MERGE_EVENT_HEAD_DENIAL_CLEARED,
+                canonical,
+            ],
+            |row| {
+                Ok(PendingDeniedHead {
+                    pr_url: row.get(0)?,
+                    decision_id: row.get(1)?,
+                    owner_repo: row.get(2)?,
+                    head_sha: row.get(3)?,
+                })
+            },
+        )?;
+        collect_rows(rows)
+    }
+
+    /// List every `auto_merge_current` row (regardless of status: `accepted`,
+    /// `revoked`, `invalidated`, `vetoed`, etc.) that has an unresolved
+    /// `submission_attempted` or `submission_uncertain` ledger entry.
+    pub fn list_unresolved_auto_merge_submissions(&self) -> Result<Vec<AutoMergeCurrent>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.pr_url, c.decision_id, c.work_item_id, c.status, c.evidence_generation,
+                    c.policy_digest, c.head_sha, c.intent_id, c.updated_at
+             FROM auto_merge_current c
+             WHERE EXISTS (
+                 SELECT 1 FROM auto_merge_decision_lifecycle l
+                 WHERE l.decision_id = c.decision_id
+                   AND l.event IN (?1, ?2)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM auto_merge_decision_lifecycle l2
+                       WHERE l2.decision_id = c.decision_id
+                         AND l2.id > l.id
+                         AND l2.event IN (?3, ?4, ?5, ?6, ?7)
+                   )
+             )
+             ORDER BY c.updated_at",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                AUTO_MERGE_EVENT_SUBMISSION_ATTEMPTED,
+                AUTO_MERGE_EVENT_SUBMISSION_UNCERTAIN,
+                AUTO_MERGE_STATUS_ARMED,
+                AUTO_MERGE_EVENT_SUBMISSION_FAILED,
+                AUTO_MERGE_EVENT_DISARMED,
+                AUTO_MERGE_STATUS_MERGED,
+                AUTO_MERGE_EVENT_DISARM_PENDING,
+            ],
+            map_current,
+        )?;
+        collect_rows(rows)
+    }
+
+    /// Whether `(work_item_id, pr_url)` currently has an unresolved automatic
+    /// submission awaiting backend reconciliation.
+    pub fn has_unresolved_auto_merge_submission(&self, work_item_id: &str, pr_url: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let Ok(canonical) = canonicalize_pr(pr_url) else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM auto_merge_current c
+                WHERE c.work_item_id = ?1
+                  AND c.pr_url = ?2
+                  AND EXISTS (
+                      SELECT 1 FROM auto_merge_decision_lifecycle l
+                      WHERE l.decision_id = c.decision_id
+                        AND l.event IN (?3, ?4)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM auto_merge_decision_lifecycle l2
+                            WHERE l2.decision_id = c.decision_id
+                              AND l2.id > l.id
+                              AND l2.event IN (?5, ?6, ?7, ?8, ?9)
+                        )
+                  )
+            )",
+            params![
+                work_item_id,
+                canonical,
+                AUTO_MERGE_EVENT_SUBMISSION_ATTEMPTED,
+                AUTO_MERGE_EVENT_SUBMISSION_UNCERTAIN,
+                AUTO_MERGE_STATUS_ARMED,
+                AUTO_MERGE_EVENT_SUBMISSION_FAILED,
+                AUTO_MERGE_EVENT_DISARMED,
+                AUTO_MERGE_STATUS_MERGED,
+                AUTO_MERGE_EVENT_DISARM_PENDING,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    /// Record that an unresolved submission was reconciled against live backend
+    /// state and found not submitted. Appends `submission_failed` and ends
+    /// active authorization if it is still active (leaving already-revoked or
+    /// invalidated statuses intact).
+    pub fn record_auto_merge_submission_reconciled_not_submitted(
+        &self,
+        pr_url: &str,
+        decision_id: &str,
+        intent_id: Option<&str>,
+        reason: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let canonical = canonicalize_pr(pr_url)?;
+        append_lifecycle(
+            &tx,
+            decision_id,
+            AUTO_MERGE_EVENT_SUBMISSION_FAILED,
+            Some(reason),
+            intent_id,
+            Some(detail),
+        )?;
+        let _ = invalidate_current_for_pr(&tx, &canonical, AUTO_MERGE_STATUS_INVALIDATED, reason, Some(detail))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read the persisted pre-dequeue `RemovedFromMergeQueueEvent` id for a
+    /// pending GitHub merge-queue disarm. `None` means no dequeue has been
+    /// issued for a queued PR yet; `Some("")` means dequeue was issued when no
+    /// prior removal event existed.
+    pub fn merge_disarm_before_removed_event_id(&self, work_item_id: &str, pr_url: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        let Ok(canonical) = canonicalize_pr(pr_url) else {
+            return Ok(None);
+        };
+        let has_pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM github_merge_intents
+             WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'disarm_pending')",
+            params![work_item_id, canonical],
+            |row| row.get(0),
+        )?;
+        if !has_pending {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT before_removed_event_id FROM github_merge_disarm_baselines
+             WHERE work_item_id = ?1 AND pr_url = ?2",
+            params![work_item_id, canonical],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Persist the pre-dequeue `RemovedFromMergeQueueEvent` id (using `""` when
+    /// none existed before dequeue) once a queued PR receives a dequeue request.
+    /// Does not overwrite an already-persisted baseline id on subsequent retries.
+    pub fn record_merge_disarm_before_removed_event_id(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        before_event_id: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let canonical = canonicalize_pr(pr_url)?;
+        let value = before_event_id.unwrap_or("");
+        tx.execute(
+            "INSERT OR IGNORE INTO github_merge_disarm_baselines
+                (work_item_id, pr_url, before_removed_event_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![work_item_id, canonical, value, now_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear any persisted pre-dequeue removal-event baseline once a disarm
+    /// obligation completes.
+    pub fn clear_merge_disarm_before_removed_event_id(&self, work_item_id: &str, pr_url: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Ok(canonical) = canonicalize_pr(pr_url) else {
+            tx.commit()?;
+            return Ok(());
+        };
+        tx.execute(
+            "DELETE FROM github_merge_disarm_baselines WHERE work_item_id = ?1 AND pr_url = ?2",
+            params![work_item_id, canonical],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Record confirmed backend acceptance (`armed`) on `decision_id`.
     /// Returns `Ok(false)` if authorization was concurrently invalidated or
     /// revoked while the external call was in flight (signaling a late success
@@ -1340,7 +1901,55 @@ impl WorkDb {
             ],
             |row| row.get(0),
         )?;
-        Ok(has_lingering)
+        if has_lingering {
+            return Ok(true);
+        }
+        let has_unresolved: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM auto_merge_current c
+                WHERE EXISTS (
+                    SELECT 1 FROM auto_merge_decision_lifecycle l
+                    WHERE l.decision_id = c.decision_id
+                      AND l.event IN (?1, ?2)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM auto_merge_decision_lifecycle l2
+                          WHERE l2.decision_id = c.decision_id
+                            AND l2.id > l.id
+                            AND l2.event IN (?3, ?4, ?5, ?6, ?7)
+                      )
+                )
+            )",
+            params![
+                AUTO_MERGE_EVENT_SUBMISSION_ATTEMPTED,
+                AUTO_MERGE_EVENT_SUBMISSION_UNCERTAIN,
+                AUTO_MERGE_STATUS_ARMED,
+                AUTO_MERGE_EVENT_SUBMISSION_FAILED,
+                AUTO_MERGE_EVENT_DISARMED,
+                AUTO_MERGE_STATUS_MERGED,
+                AUTO_MERGE_EVENT_DISARM_PENDING,
+            ],
+            |row| row.get(0),
+        )?;
+        if has_unresolved {
+            return Ok(true);
+        }
+        let has_denied_heads: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM auto_merge_decision_lifecycle l
+                WHERE l.event = ?1
+                  AND COALESCE(l.detail, '') != ''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auto_merge_decision_lifecycle l2
+                      WHERE l2.decision_id = l.decision_id
+                        AND l2.event = ?2
+                        AND l2.detail = l.detail
+                        AND l2.id > l.id
+                  )
+            )",
+            params![AUTO_MERGE_EVENT_HEAD_DENIED, AUTO_MERGE_EVENT_HEAD_DENIAL_CLEARED],
+            |row| row.get(0),
+        )?;
+        Ok(has_denied_heads)
     }
 
     /// Live kill-switch stop: bump `auto_merge_control_epoch`, revoke all
@@ -1407,7 +2016,7 @@ impl WorkDb {
                 intent_id.as_deref(),
                 reason,
                 Some(detail),
-            )?;
+            )? || decision_has_pending_disarm_lifecycle(&tx, &decision_id)?;
             revoked.push(
                 RevokedAutoMerge::builder()
                     .work_item_id(work_item_id)
@@ -1515,7 +2124,7 @@ impl WorkDb {
                 intent_id.as_deref(),
                 reason,
                 Some(detail),
-            )?;
+            )? || decision_has_pending_disarm_lifecycle(&tx, &decision_id)?;
             if disarm_queued && seen_prs.insert(pr_url.clone()) {
                 revoked.push(
                     RevokedAutoMerge::builder()
@@ -1580,6 +2189,56 @@ impl WorkDb {
                 "policy_changed",
                 Some(detail),
             )? {
+                let disarm_queued = decision_has_pending_disarm_lifecycle(&tx, &decision_id)?;
+                revoked.push(
+                    RevokedAutoMerge::builder()
+                        .work_item_id(work_item_id)
+                        .product_id(product_id)
+                        .pr_url(pr_url)
+                        .head_sha(head_sha)
+                        .decision_id(decision_id)
+                        .disarm_queued(disarm_queued)
+                        .build(),
+                );
+            }
+        }
+        if !revoked.is_empty() {
+            bump_control_epoch(&tx)?;
+        }
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Invalidate all active automatic decisions in `repo_slug` when the
+    /// repository policy becomes missing, invalid, or unavailable.
+    pub fn invalidate_auto_merge_for_repo(
+        &self,
+        repo_slug: &str,
+        reason: &str,
+        detail: &str,
+    ) -> Result<Vec<RevokedAutoMerge>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target_repo = repo_slug.to_lowercase();
+        let mut stmt = tx.prepare(&format!(
+            "SELECT c.pr_url, c.decision_id, c.work_item_id, c.head_sha, COALESCE(t.product_id, '')
+             FROM auto_merge_current c
+             LEFT JOIN tasks t ON t.id = c.work_item_id
+             WHERE c.status IN ({ACTIVE_STATUSES_SQL})"
+        ))?;
+        let rows: Vec<(String, String, String, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let mut revoked = Vec::new();
+        for (pr_url, decision_id, work_item_id, head_sha, product_id) in rows {
+            if repo_scope_key(&pr_url).ok().as_deref() != Some(target_repo.as_str()) {
+                continue;
+            }
+            if invalidate_current_for_pr(&tx, &pr_url, AUTO_MERGE_STATUS_INVALIDATED, reason, Some(detail))? {
                 let disarm_queued = decision_has_pending_disarm_lifecycle(&tx, &decision_id)?;
                 revoked.push(
                     RevokedAutoMerge::builder()
@@ -1855,6 +2514,15 @@ impl WorkDb {
                 SELECT 1 FROM attention_groups g
                 WHERE g.association_task_id IN (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1)
                   AND g.state = 'open'
+             ) OR EXISTS(
+                SELECT 1 FROM operator_questions q
+                WHERE q.work_item_id IN (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1)
+                  AND q.status = 'open'
+             ) OR EXISTS(
+                SELECT 1 FROM pr_review_finding_dispositions d
+                WHERE d.work_item_id IN (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1)
+                  AND d.triggered_confirmation != 0
+                  AND d.owner_answered_at IS NULL
              )",
             [work_item_id],
             |r| r.get(0),
@@ -1863,8 +2531,14 @@ impl WorkDb {
         let has_blocking_attention: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM work_attention_items a
-                WHERE a.work_item_id IN (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1)
-                  AND a.status = 'open'
+                WHERE a.status = 'open'
+                  AND (
+                      a.work_item_id IN (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1)
+                      OR a.execution_id IN (
+                          SELECT e.id FROM work_executions e
+                          WHERE e.work_item_id IN (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1)
+                      )
+                  )
              )",
             [work_item_id],
             |r| r.get(0),
