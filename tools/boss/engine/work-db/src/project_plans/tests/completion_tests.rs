@@ -153,4 +153,3 @@ fn design_revision_requires_its_own_parent_plan_not_another_designs() {
         ProposalState::Applied
     );
 }
-
