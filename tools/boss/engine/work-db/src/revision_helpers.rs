@@ -1559,6 +1559,8 @@ impl BoardChains {
 pub(crate) fn attach_review_guide_eligibility(tasks: &mut [Task], chores: &mut [Task]) {
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         task.review_guide_eligible = Some(super::review_guide_sources::review_guide_card_eligible(&task.kind));
+        task.review_guide_skip_reason = super::review_guide_sources::review_guide_kind_is_doc_only(&task.kind)
+            .then(|| "Automatic guides are skipped for design and investigation documents.".to_owned());
     }
 }
 
@@ -1927,6 +1929,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.review_guide_error = src.review_guide_error.clone();
     dst.review_guide_update_status = src.review_guide_update_status.clone();
     dst.review_guide_eligible = src.review_guide_eligible;
+    dst.review_guide_skip_reason = src.review_guide_skip_reason.clone();
 }
 
 fn push_projection_row(task: Task, tasks: &mut Vec<Task>, chores: &mut Vec<Task>) {

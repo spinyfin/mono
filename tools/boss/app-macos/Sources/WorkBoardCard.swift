@@ -118,8 +118,8 @@ struct WorkBoardCardItem: View {
         let onOpenReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation?.showsDocumentButton == true
             ? { model.openReviewGuide(for: task) }
             : nil
-        let onRetryReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation?.showsRetry == true
-            ? { model.retryReviewGuide(for: task) }
+        let onRetryReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation.map { $0.showsRetry || $0.showsGenerate } == true
+            ? { model.generateReviewGuide(for: task) }
             : nil
         let reviewGuideMenuPresentation = ReviewGuideCardPresentation.from(
             lifecycle: task.reviewGuideLifecycle,
@@ -530,8 +530,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Invoked when the user taps the review-guide document button. `nil`
     /// hides it (also gated by `snapshot.reviewGuidePresentation`).
     var onOpenReviewGuide: (() -> Void)? = nil
-    /// Invoked when the user taps the review-guide Retry affordance. `nil`
-    /// hides it (also gated by `snapshot.reviewGuidePresentation`).
+    /// Requests a guide for the current PR head (Generate, Regenerate or Retry).
+    /// `nil` hides these actions.
     var onRetryReviewGuide: (() -> Void)? = nil
     /// Invoked when the user taps the screenshots affordance. `nil` hides
     /// the button (also gated by `snapshot.showsAttachmentsAffordance`).

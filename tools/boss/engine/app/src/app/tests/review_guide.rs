@@ -457,6 +457,10 @@ async fn generate_and_retry_wake_the_scheduler() {
 #[tokio::test]
 async fn manual_generation_refuses_a_revision_of_a_design_root() {
     let f = Fixture::new(false);
+    f.state
+        .feature_flags
+        .set("review_guide_manual_skip_override", false)
+        .unwrap();
     let db = &f.state.work_db;
     db.connect()
         .unwrap()
@@ -1295,6 +1299,10 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
 #[tokio::test]
 async fn on_demand_generation_refuses_design_work_and_still_serves_implementation_work() {
     let f = Fixture::new(false);
+    f.state
+        .feature_flags
+        .set("review_guide_manual_skip_override", false)
+        .unwrap();
     let db = &f.state.work_db;
     let product = create_product(db);
     let project = db
@@ -1352,4 +1360,39 @@ async fn on_demand_generation_refuses_design_work_and_still_serves_implementatio
     };
     assert_eq!(root_task_id, f.root);
     assert_eq!(attempt.status, "running");
+}
+
+#[tokio::test]
+async fn explicit_generation_overrides_document_skip_but_open_does_not() {
+    let f = Fixture::new(false);
+    f.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind = 'design' WHERE id = ?1", [&f.root])
+        .unwrap();
+    assert!(matches!(
+        f.request_with(&f.root, "open", true).await,
+        FrontendEvent::ReviewGuideGenerationRefused { .. }
+    ));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    let FrontendEvent::ReviewGuideRetryQueued {
+        attempt,
+        already_requested,
+        ..
+    } = f.request(&f.root, "explicit").await
+    else {
+        panic!("expected queued guide")
+    };
+    assert!(!already_requested);
+    let FrontendEvent::ReviewGuideRetryQueued {
+        attempt: repeated,
+        already_requested,
+        ..
+    } = f.request(&f.root, "repeated").await
+    else {
+        panic!("expected existing guide")
+    };
+    assert!(already_requested);
+    assert_eq!(repeated.id, attempt.id);
 }

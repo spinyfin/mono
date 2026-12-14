@@ -90,6 +90,7 @@ struct WorkCardRevisionRollup: Equatable, Identifiable {
 struct WorkCardSnapshotContext: Equatable {
     var column: WorkBoardColumnKey
     var reviewGuideRequestInFlight: Bool = false
+    var reviewGuideRequestError: String? = nil
     var automationBadge: AutomationProvenancePresentation? = nil
     var projectName: String?
     var isSelected: Bool = false
@@ -394,10 +395,12 @@ struct WorkCardSnapshot: Equatable {
         let reviewRequiredDetail: String? = column == .review ? task.reviewRequiredDetail : nil
         let reviewGuidePresentation: ReviewGuideCardPresentation? = (column == .review || context.reviewGuideRequestInFlight)
             ? ReviewGuideCardPresentation.from(
-                lifecycle: context.reviewGuideRequestInFlight ? "generating" : task.reviewGuideLifecycle,
+                lifecycle: context.reviewGuideRequestInFlight ? "generating" : (context.reviewGuideRequestError != nil ? "failed" : task.reviewGuideLifecycle),
                 readableVersionId: task.reviewGuideReadableVersionId,
                 staleSource: task.reviewGuideStaleSource ?? false,
-                error: task.reviewGuideError
+                error: context.reviewGuideRequestError ?? task.reviewGuideError,
+                canGenerate: task.generateReviewGuideMenuTitle != nil,
+                skipReason: task.reviewGuideSkipReason
             )
             : nil
         let mergeQueueState: String? = inMerging ? task.mergeQueueState : nil

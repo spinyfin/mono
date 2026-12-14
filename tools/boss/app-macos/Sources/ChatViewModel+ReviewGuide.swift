@@ -116,7 +116,7 @@ extension ChatViewModel {
     /// reported too; the engine counts the open without retrying the failed
     /// attempt.
     func shouldRequestReviewGuideOnOpen(_ task: WorkTask) -> Bool {
-        task.generateReviewGuideMenuTitle != nil && !hasCurrentReviewGuide(task)
+        task.reviewGuideEligible == true && task.generateReviewGuideMenuTitle != nil && !hasCurrentReviewGuide(task)
     }
 
     @MainActor
@@ -168,8 +168,11 @@ extension ChatViewModel {
     func generateReviewGuide(for task: WorkTask) {
         guard !retryingReviewGuideRootTaskIDs.contains(task.id) else { return }
         retryingReviewGuideRootTaskIDs.insert(task.id)
-        if engine.sendGenerateReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) == nil {
-            retryingReviewGuideRootTaskIDs.remove(task.id)
+        reviewGuideRequestErrors.removeValue(forKey: task.id)
+        if let requestID = engine.sendGenerateReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) {
+            reviewGuideRequests[requestID] = task.id
+        } else {
+            failReviewGuideRequests(message: "Reconnect to Boss and retry.", taskID: task.id)
             showDisconnectedActionNotice()
         }
     }
@@ -179,8 +182,11 @@ extension ChatViewModel {
     func retryReviewGuide(for task: WorkTask) {
         guard !retryingReviewGuideRootTaskIDs.contains(task.id) else { return }
         retryingReviewGuideRootTaskIDs.insert(task.id)
-        if engine.sendRetryReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) == nil {
-            retryingReviewGuideRootTaskIDs.remove(task.id)
+        reviewGuideRequestErrors.removeValue(forKey: task.id)
+        if let requestID = engine.sendRetryReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) {
+            reviewGuideRequests[requestID] = task.id
+        } else {
+            failReviewGuideRequests(message: "Reconnect to Boss and retry.", taskID: task.id)
             showDisconnectedActionNotice()
         }
     }
@@ -192,5 +198,16 @@ extension ChatViewModel {
     /// lands, not from this reply directly.
     func applyReviewGuideRetryQueued(rootTaskId: String) {
         retryingReviewGuideRootTaskIDs.remove(rootTaskId)
+        reviewGuideRequests = reviewGuideRequests.filter { $0.value != rootTaskId }
+        reviewGuideRequestErrors.removeValue(forKey: rootTaskId)
+    }
+
+    func failReviewGuideRequests(message: String, taskID: String? = nil) {
+        let ids = taskID.map { Set([$0]) } ?? retryingReviewGuideRootTaskIDs
+        for id in ids {
+            reviewGuideRequestErrors[id] = message
+            retryingReviewGuideRootTaskIDs.remove(id)
+        }
+        reviewGuideRequests = reviewGuideRequests.filter { !ids.contains($0.value) }
     }
 }

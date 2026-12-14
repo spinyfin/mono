@@ -148,7 +148,7 @@ extension ChatViewModel {
             // without this the Retry button stays a permanent no-op for
             // that task for the rest of the session.
             reviewGuideOpenRequests.removeAll()
-            retryingReviewGuideRootTaskIDs.removeAll()
+            failReviewGuideRequests(message: "Connection lost. Reconnect and retry.")
             // A `get_review_guide_content` request in flight when the link
             // drops can never complete; without this the viewer stays
             // `.loading` for the rest of the session, so fail it with a
@@ -336,6 +336,10 @@ extension ChatViewModel {
                 appendSystemMessage("Review guide open: \(message)")
                 return
             }
+            if let requestId, let taskID = reviewGuideRequests[requestId] {
+                failReviewGuideRequests(message: message, taskID: taskID)
+                return
+            }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
@@ -407,7 +411,7 @@ extension ChatViewModel {
             // a merge/CI failure as to the guide fetch, and painting it
             // into the markdown window would misattribute it.
             failLoadingReviewGuideViewerIfRequestMatches(message: message, requestId: requestId)
-            retryingReviewGuideRootTaskIDs.removeAll()
+            if requestId == nil { failReviewGuideRequests(message: message) }
             plannerActionInFlightProjectIDs.removeAll()
             deferredScopeActionInFlightIDs.removeAll()
             reviewTerminalVM.fail(message, requestID: requestId)
@@ -490,6 +494,10 @@ extension ChatViewModel {
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
+            if let requestId, let taskID = reviewGuideRequests[requestId] {
+                failReviewGuideRequests(message: message, taskID: taskID)
+                return
+            }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
@@ -690,8 +698,7 @@ extension ChatViewModel {
                 appendSystemMessage("Review guide open: \(message)")
                 return
             }
-            retryingReviewGuideRootTaskIDs.remove(rootTaskId)
-            workErrorMessage = message
+            failReviewGuideRequests(message: message, taskID: rootTaskId)
         case .conflictResolutionsList(let attempts):
             conflictResolutions = attempts.map(\.listEntry)
             var seenPRs = Set<String>()

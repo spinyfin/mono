@@ -402,6 +402,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         review_guide_update_status: None,
         // Derived; populated after mapping by attach_review_guide_state.
         review_guide_eligible: None,
+        review_guide_skip_reason: None,
         // Followup provenance; populated by map_task_with_parent_and_provenance
         // and map_task_with_external_ref_parent_source_and_provenance when the
         // SELECT includes those columns. None in all standard query paths.

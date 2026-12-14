@@ -96,6 +96,8 @@ final class WorkCardSnapshotTests: XCTestCase {
         "reviewGuideReadableVersionId",
         "reviewGuideStaleSource",
         "reviewGuideError",
+        "reviewGuideEligible",
+        "reviewGuideSkipReason",
         "reviewBlockedReason",
         "reviewCardSummary",
     ]
@@ -127,7 +129,6 @@ final class WorkCardSnapshotTests: XCTestCase {
         "reviewBlockedCategory",
         "docLinkState",
         "reviewGuideSelectedComparisonId",
-        "reviewGuideEligible",
         "originTaskShortId",
         "originPrNumber",
         "completedAt",
@@ -304,9 +305,6 @@ final class WorkCardSnapshotTests: XCTestCase {
             }),
             ("reviewGuideSelectedComparisonId", { t in
                 var t = t; t.reviewGuideSelectedComparisonId = "prgc_1"; return t
-            }),
-            ("reviewGuideEligible", { t in
-                var t = t; t.reviewGuideEligible = false; return t
             }),
             ("originTaskShortId", { t in var t = t; t.originTaskShortId = 9; return t }),
             ("originPrNumber", { t in var t = t; t.originPrNumber = 88; return t }),
@@ -928,6 +926,22 @@ final class WorkCardSnapshotTests: XCTestCase {
                 mutate: {
                     var t = $0; t.reviewRequiredDetail = "[\"alice\"]"; return t
                 }
+            ),
+            Case(
+                name: "reviewGuideEligible",
+                context: review,
+                base: {
+                    Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/3")
+                },
+                mutate: { var t = $0; t.reviewGuideEligible = true; return t }
+            ),
+            Case(
+                name: "reviewGuideSkipReason",
+                context: review,
+                base: {
+                    Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/3")
+                },
+                mutate: { var t = $0; t.reviewGuideSkipReason = "Automatic guides skip documents."; return t }
             ),
             Case(
                 name: "reviewGuideLifecycle",

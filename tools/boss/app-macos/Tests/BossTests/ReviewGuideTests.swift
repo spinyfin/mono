@@ -25,6 +25,35 @@ final class ReviewGuideTests: XCTestCase {
         XCTAssertTrue(model.retryingReviewGuideRootTaskIDs.isEmpty)
     }
 
+    func testMissingAndSkippedGuidesOfferExplicitGeneration() {
+        var task = Self.makeTask(id: "root", readableVersionId: nil)
+        task.reviewGuideEligible = false
+        task.reviewGuideSkipReason = "Automatic guides are skipped for documents."
+        XCTAssertEqual(task.generateReviewGuideMenuTitle, "Generate Review Guide")
+        XCTAssertFalse(makeModel().shouldRequestReviewGuideOnOpen(task))
+        let presentation = ReviewGuideCardPresentation.from(
+            lifecycle: nil, readableVersionId: nil, canGenerate: true, skipReason: task.reviewGuideSkipReason
+        )
+        XCTAssertEqual(presentation?.kind, .generate)
+        XCTAssertTrue(presentation?.tooltip.contains(task.reviewGuideSkipReason!) == true)
+        let stale = ReviewGuideCardPresentation.from(lifecycle: "idle", readableVersionId: "old", staleSource: true)
+        XCTAssertTrue(stale?.showsDocumentButton == true)
+        XCTAssertTrue(stale?.showsGenerate == true)
+        XCTAssertEqual(stale?.generationTitle, "Regenerate")
+    }
+
+    func testGenerationErrorsStayOnTheRequestingCard() {
+        let model = makeModel()
+        model.retryingReviewGuideRootTaskIDs = ["one", "two"]
+        model.reviewGuideRequests = ["request-one": "one", "request-two": "two"]
+        model.applyEventForTest(.workError(message: "capture failed", requestId: "request-one"))
+        XCTAssertEqual(model.reviewGuideRequestErrors["one"], "capture failed")
+        XCTAssertNil(model.reviewGuideRequestErrors["two"])
+        XCTAssertEqual(model.retryingReviewGuideRootTaskIDs, ["two"])
+        model.applyReviewGuideRetryQueued(rootTaskId: "two")
+        XCTAssertTrue(model.reviewGuideRequests.isEmpty)
+    }
+
     // MARK: - Opening
 
     func testGenerateMenuVisibilityAndLabelIncludingDoneWork() {
@@ -73,15 +102,17 @@ final class ReviewGuideTests: XCTestCase {
                 boardStyle: .classic, liveState: nil
             )
         }
-        XCTAssertNil(snapshot(.review).reviewGuidePresentation)
+        XCTAssertEqual(snapshot(.review).reviewGuidePresentation?.kind, .generate)
         model.retryingReviewGuideRootTaskIDs.insert(task.id)
         XCTAssertEqual(snapshot(.review).reviewGuidePresentation?.kind, .generating)
         XCTAssertEqual(snapshot(.done).reviewGuidePresentation?.kind, .generating)
         task.reviewGuideReadableVersionId = "old"
         XCTAssertEqual(snapshot(.review).reviewGuidePresentation?.kind, .refreshing)
         XCTAssertEqual(snapshot(.review).reviewGuidePresentation?.readableVersionId, "old")
+        model.reviewGuideRequests["request"] = task.id
         model.applyEventForTest(.workError(message: "capture failed", requestId: "request"))
-        XCTAssertNil(snapshot(.review).reviewGuidePresentation)
+        XCTAssertEqual(snapshot(.review).reviewGuidePresentation?.kind, .refreshFailed)
+        XCTAssertEqual(snapshot(.review).reviewGuidePresentation?.error, "capture failed")
     }
 
     func testFailedPresentationRendersEngineProvidedReason() {
@@ -201,7 +232,9 @@ final class ReviewGuideTests: XCTestCase {
         ]
         var ineligible = base
         ineligible["review_guide_eligible"] = false
+        ineligible["review_guide_skip_reason"] = "Automatic guides skip documents."
         XCTAssertEqual(client.parseTask(ineligible)?.reviewGuideEligible, false)
+        XCTAssertEqual(client.parseTask(ineligible)?.reviewGuideSkipReason, "Automatic guides skip documents.")
         var eligible = base
         eligible["review_guide_eligible"] = true
         XCTAssertEqual(client.parseTask(eligible)?.reviewGuideEligible, true)
@@ -219,7 +252,7 @@ final class ReviewGuideTests: XCTestCase {
         ))
         XCTAssertFalse(model.retryingReviewGuideRootTaskIDs.contains("root"))
         XCTAssertEqual(
-            model.workErrorMessage,
+            model.reviewGuideRequestErrors["root"],
             "review guides are only generated for implementation PRs"
         )
     }
@@ -347,8 +380,10 @@ final class ReviewGuideTests: XCTestCase {
         model.retryingReviewGuideRootTaskIDs.insert(task.id)
         model.generateReviewGuide(for: task)
         XCTAssertEqual(sent, 0)
+        model.reviewGuideRequests["request"] = task.id
         model.applyEventForTest(.workError(message: "source access refused", requestId: "request"))
-        XCTAssertEqual(model.workErrorMessage, "source access refused")
+        XCTAssertEqual(model.reviewGuideRequestErrors[task.id], "source access refused")
+        XCTAssertNil(model.workErrorMessage)
         XCTAssertFalse(model.retryingReviewGuideRootTaskIDs.contains(task.id))
     }
 

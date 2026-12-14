@@ -90,6 +90,7 @@ final class WorkPresentationUpdates {
         observe(model.$conflictResolutions)
         observe(model.$ciRemediations)
         observeKeyedSet(model.$retryingReviewGuideRootTaskIDs) { $0.retryingReviewGuideRootTaskIDs }
+        observeKeyed(model.$reviewGuideRequestErrors) { $0.reviewGuideRequestErrors }
         observeOptionalID(model.$revisionComposerTaskID) { $0.revisionComposerTaskID }
         // Snapshots bake in `now`-relative text (countdowns, parked chip,
         // badge freshness windows). Rebuild periodically; static done rows

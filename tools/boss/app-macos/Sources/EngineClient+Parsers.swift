@@ -291,6 +291,7 @@ extension EngineClient {
             reviewGuideStaleSource: payload["review_guide_stale_source"] as? Bool,
             reviewGuideError: payload["review_guide_error"] as? String,
             reviewGuideEligible: payload["review_guide_eligible"] as? Bool,
+            reviewGuideSkipReason: payload["review_guide_skip_reason"] as? String,
             originTaskShortId: (payload["origin_task_short_id"] as? NSNumber)?.intValue,
             originPrNumber: (payload["origin_pr_number"] as? NSNumber)?.intValue,
             completedAt: payload["completed_at"] as? String,

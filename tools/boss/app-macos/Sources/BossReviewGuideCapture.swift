@@ -26,6 +26,10 @@ enum BossReviewGuideCapture {
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let arguments = CommandLine.arguments
+        if arguments.contains("--capture-guide-cards") {
+            BossReviewGuideCardCapture.start(path: path)
+            return
+        }
         let count = arguments.first { $0.hasPrefix("--capture-findings=") }
             .flatMap { Int($0.dropFirst("--capture-findings=".count)) } ?? 2
         let collapsed = arguments.contains("--capture-findings-collapsed")
