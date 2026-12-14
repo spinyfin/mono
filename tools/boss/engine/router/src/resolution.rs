@@ -2,9 +2,9 @@ use boss_engine_driver::{DriverRegistry, ModelMenu};
 use boss_engine_effort::{
     PoolModelTier, SpawnConfig, SpawnResolutionError, SpawnResolutionInput, resolve_spawn_config_in,
 };
-use boss_protocol::{EffortLevel, ReviewModelTier};
+use boss_protocol::{EffortLevel, ReviewModelTier, ReviewProfile, TaskKind};
 
-use crate::{Choice, OverlayRecord, PinTarget, Rejection, RouteRequest, Tier, TierRule, WorkClass};
+use crate::{Choice, OverlayRecord, PinSource, PinTarget, Rejection, RouteRequest, Tier, TierRule, WorkClass};
 
 pub(crate) fn tier(request: &RouteRequest, rule: TierRule) -> Tier {
     match rule {
@@ -41,12 +41,27 @@ pub(crate) fn resolve(
     overlays: &mut [OverlayRecord],
 ) -> Result<SpawnConfig, (Rejection, String)> {
     let mut model_pin = None;
+    let mut product_default_model = request
+        .product_default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
     for pin in &request.pins {
-        match &pin.target {
-            PinTarget::Driver(pinned) if pinned != driver => {
+        match (&pin.source, &pin.target) {
+            (_, PinTarget::Driver(pinned)) if pinned != driver => {
                 return Err((Rejection::OwnerPin, format!("pinned to {pinned}")));
             }
-            PinTarget::Model(model) => {
+            (PinSource::ProductDefault, PinTarget::Model(model)) => {
+                let model = model.trim();
+                if model.is_empty() {
+                    continue;
+                }
+                if product_default_model.is_some_and(|previous| previous != model) {
+                    return Err((Rejection::OwnerPin, "conflicting product default models".into()));
+                }
+                product_default_model = Some(model);
+            }
+            (_, PinTarget::Model(model)) => {
                 if model.trim().is_empty() {
                     return Err((Rejection::OwnerPin, "model pin is empty".into()));
                 }
@@ -58,24 +73,23 @@ pub(crate) fn resolve(
             _ => {}
         }
     }
-    let review_tier = match rule {
-        TierRule::ReviewProfile => Some(
-            request
-                .review_profile
-                .ok_or((
-                    Rejection::MissingReviewProfile,
-                    "review classification is required".into(),
-                ))?
-                .model_tier(),
-        ),
-        TierRule::ReviewSolo => Some(ReviewModelTier::Fast),
-        TierRule::ReviewSupervisor => Some(ReviewModelTier::Balanced),
-        TierRule::ReviewPostMerge => Some(ReviewModelTier::Strong),
+    let role_model = match rule {
+        TierRule::ReviewProfile => {
+            let profile = request.review_profile.ok_or((
+                Rejection::MissingReviewProfile,
+                "review classification is required".into(),
+            ))?;
+            Some(
+                codex_review_member_model(driver, profile)
+                    .unwrap_or_else(|| (menu.review_model_for_tier)(profile.model_tier())),
+            )
+        }
+        TierRule::ReviewSolo => Some((menu.review_model_for_tier)(ReviewModelTier::Fast)),
+        TierRule::ReviewSupervisor => Some((menu.review_model_for_tier)(ReviewModelTier::Balanced)),
+        TierRule::ReviewPostMerge => Some((menu.review_model_for_tier)(ReviewModelTier::Strong)),
+        TierRule::ReviewGuide => Some(boss_engine_driver::codex::ASTRA_MODEL),
         _ => None,
     };
-    let role_model = review_tier
-        .map(|tier| (menu.review_model_for_tier)(tier))
-        .or_else(|| (rule == TierRule::ReviewGuide).then_some(boss_engine_driver::codex::ASTRA_MODEL));
     if rule == TierRule::ReviewGuide && model_pin.is_some_and(|model| Some(model.as_str()) != role_model) {
         return Err((
             Rejection::OwnerPin,
@@ -84,7 +98,9 @@ pub(crate) fn resolve(
     }
     // An unclassified document row can otherwise fall through the legacy
     // resolver's kind floor, which does not enforce dedicated-tier eligibility.
+    // DesignPostmortem reuses ProjectDesign dispatch but is ordinary-tier work.
     if matches!(request.work.class(), WorkClass::Design | WorkClass::Investigation)
+        && request.work.task_kind != TaskKind::DesignPostmortem
         && model_pin.is_none()
         && menu.design_investigation_model.is_none()
     {
@@ -106,14 +122,14 @@ pub(crate) fn resolve(
         .kind(&request.work.task_kind)
         .maybe_effort_level(effort)
         .maybe_reasoning(request.signals.reasoning)
-        .maybe_product_default_model(request.product_default_model.as_deref())
+        .maybe_product_default_model(product_default_model)
         .maybe_model_override(model_pin.map(String::as_str).or(role_model))
         .maybe_pool_model_override(match rule {
             TierRule::Strong => Some(PoolModelTier::Strong),
             TierRule::Standard => Some(PoolModelTier::Standard),
             _ => None,
         })
-        .design_reasoning_effort_xhigh(request.design_reasoning_effort_xhigh)
+        .design_reasoning_effort_xhigh(design_xhigh_for_rule(rule, request.design_reasoning_effort_xhigh))
         .build();
     let mut config = resolve_spawn_config_in(registry, &input).map_err(refusal)?;
     for (overlay, record) in request.overlays.iter().zip(overlays) {
@@ -139,6 +155,23 @@ pub(crate) fn choice(config: &SpawnConfig) -> Choice {
         model: config.model.clone(),
         effort: config.effort_value.map(str::to_owned),
     }
+}
+
+fn design_xhigh_for_rule(rule: TierRule, flagged: bool) -> bool {
+    flagged
+        && !matches!(
+            rule,
+            TierRule::ReviewProfile
+                | TierRule::ReviewSolo
+                | TierRule::ReviewSupervisor
+                | TierRule::ReviewPostMerge
+                | TierRule::ReviewGuide
+        )
+}
+
+fn codex_review_member_model(driver: &str, profile: ReviewProfile) -> Option<&'static str> {
+    (driver == "codex" && matches!(profile, ReviewProfile::Light | ReviewProfile::Standard))
+        .then_some(boss_engine_driver::codex::SOL_MODEL)
 }
 
 fn refusal(error: SpawnResolutionError) -> (Rejection, String) {

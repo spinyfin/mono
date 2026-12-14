@@ -209,6 +209,46 @@ fn pins_wait_and_multiple_holds_combine_without_silent_driver_changes() {
 }
 
 #[test]
+fn owner_pin_reaches_a_switched_off_driver_and_a_hold_still_waits() {
+    let mut request = request();
+    let mut fleet = fleet();
+    fleet.drivers.get_mut("agy-3p").unwrap().enabled = false;
+    let unpinned = route(&request, &fleet, &Policy::default());
+    assert_eq!(
+        unpinned
+            .candidates
+            .iter()
+            .find(|c| c.driver == "agy-3p")
+            .unwrap()
+            .rejection,
+        Some(Rejection::SwitchedOff)
+    );
+    assert_ne!(chosen(&unpinned).driver, "agy-3p");
+    request.pins.push(pin("agy-3p"));
+    let pinned = route(&request, &fleet, &Policy::default());
+    assert_eq!(chosen(&pinned).driver, "agy-3p");
+    assert_eq!(pinned.basis, Basis::Pin);
+    hold(&mut fleet, "agy-3p", Some(300));
+    let waiting = route(&request, &fleet, &Policy::default());
+    assert!(matches!(
+        waiting.outcome,
+        RouteOutcome::Wait {
+            next_eligible_at: Some(300),
+            ..
+        }
+    ));
+    assert_eq!(
+        waiting
+            .candidates
+            .iter()
+            .find(|c| c.driver == "agy-3p")
+            .unwrap()
+            .rejection,
+        Some(Rejection::Held)
+    );
+}
+
+#[test]
 fn switches_and_missing_fleet_entries_fail_closed() {
     let request = request();
     let mut fleet = fleet();
@@ -373,6 +413,36 @@ fn investigation_and_post_merge_effects_respect_owner_models() {
     let post_merge = route(&request, &fleet(), &Policy::default());
     assert_eq!(chosen(&post_merge).model, "sonnet");
     assert_eq!(post_merge.overlays[0].effective, vec![chosen(&post_merge).clone()]);
+    request.pins.push(Pin {
+        source: PinSource::ProductDefault,
+        target: PinTarget::Model("opus".into()),
+    });
+    let product_default = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&product_default).model, "sonnet");
+    assert_eq!(
+        product_default.overlays[0].effective,
+        vec![chosen(&product_default).clone()]
+    );
+}
+
+#[test]
+fn product_default_model_pins_yield_to_the_document_tier() {
+    let mut request = request();
+    request.work.execution_kind = ExecutionKind::InvestigationImplementation;
+    request.work.task_kind = TaskKind::Investigation;
+    request.signals.reasoning = Some(ReasoningMode::Investigation);
+    request.signals.effort_level = Some(EffortLevel::Large);
+    request.pins.push(pin("claude"));
+    request.pins.push(Pin {
+        source: PinSource::ProductDefault,
+        target: PinTarget::Model("sonnet".into()),
+    });
+    let product_default = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&product_default).driver, "claude");
+    assert_eq!(chosen(&product_default).model, "fable");
+    request.pins[1].source = PinSource::Owner;
+    let owner = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&owner).model, "sonnet");
 }
 
 #[test]

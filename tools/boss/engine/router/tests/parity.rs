@@ -64,7 +64,7 @@ fn ordinary_work_matches_the_same_driver_resolver_including_refusals() {
         revision.work.created_via = provenance.into();
         cases.push(revision);
     }
-    cases.push(request(ExecutionKind::TaskImplementation, TaskKind::DesignPostmortem));
+    cases.push(request(ExecutionKind::ProjectDesign, TaskKind::DesignPostmortem));
     for mut request in cases {
         for effort in [
             None,
@@ -93,6 +93,7 @@ fn ordinary_work_matches_the_same_driver_resolver_including_refusals() {
                         continue;
                     }
                     if matches!(request.work.class(), WorkClass::Design | WorkClass::Investigation)
+                        && request.work.task_kind != TaskKind::DesignPostmortem
                         && registry
                             .get(driver)
                             .unwrap()
@@ -158,53 +159,80 @@ fn review_profiles_use_driver_menus_and_role_qualification() {
         ReviewRole::PostMerge,
     ] {
         for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
-            let mut request = request(ExecutionKind::PrReview, TaskKind::Task);
-            request.work.review_role = Some(role);
-            request.review_profile = Some(profile);
-            request.review_effort = Some(EffortLevel::Large);
-            let decision = route(&request, &fleet(), &Policy::default());
-            for driver in DRIVERS {
-                let actual = candidate(&decision, driver);
-                let qualified = if role == ReviewRole::Member {
-                    ["claude", "codex", "agy"].contains(driver)
-                } else {
-                    *driver == "claude"
-                };
-                if !qualified {
+            for (task_kind, xhigh) in [(TaskKind::Task, false), (TaskKind::Design, true)] {
+                let mut request = request(ExecutionKind::PrReview, task_kind.clone());
+                request.work.review_role = Some(role);
+                request.review_profile = Some(profile);
+                request.review_effort = Some(EffortLevel::Large);
+                request.design_reasoning_effort_xhigh = xhigh;
+                let decision = route(&request, &fleet(), &Policy::default());
+                for driver in DRIVERS {
+                    let actual = candidate(&decision, driver);
+                    let qualified = if role == ReviewRole::Member {
+                        ["claude", "codex", "agy"].contains(driver)
+                    } else {
+                        *driver == "claude"
+                    };
+                    if !qualified {
+                        if task_kind == TaskKind::Design && actual.rejection == Some(Rejection::MissingCapability) {
+                            continue;
+                        }
+                        assert_eq!(
+                            actual.rejection,
+                            Some(Rejection::PendingRoleQualification),
+                            "{role:?}/{profile:?}/{task_kind:?}/{driver}"
+                        );
+                        continue;
+                    }
+                    let tier = match role {
+                        ReviewRole::Member => profile.model_tier(),
+                        ReviewRole::Solo => ReviewModelTier::Fast,
+                        ReviewRole::Supervisor => ReviewModelTier::Balanced,
+                        ReviewRole::PostMerge => ReviewModelTier::Strong,
+                    };
+                    let effort = match role {
+                        ReviewRole::Solo | ReviewRole::PostMerge => EffortLevel::Medium,
+                        _ => EffortLevel::Large,
+                    };
+                    let model = if *driver == "codex"
+                        && role == ReviewRole::Member
+                        && matches!(profile, ReviewProfile::Light | ReviewProfile::Standard)
+                    {
+                        boss_engine_driver::codex::SOL_MODEL
+                    } else {
+                        (registry
+                            .get(driver)
+                            .unwrap()
+                            .descriptor()
+                            .model_menu
+                            .review_model_for_tier)(tier)
+                    };
+                    let expected = resolve_spawn_config_in(
+                        &registry,
+                        &SpawnResolutionInput::builder()
+                            .task_driver(driver)
+                            .kind(&task_kind)
+                            .model_override(model)
+                            .effort_level(effort)
+                            .build(),
+                    )
+                    .unwrap();
                     assert_eq!(
-                        actual.rejection,
-                        Some(Rejection::PendingRoleQualification),
-                        "{role:?}/{driver}"
+                        actual.model.as_deref(),
+                        Some(expected.model.as_str()),
+                        "{role:?}/{profile:?}/{task_kind:?}/{driver}"
                     );
-                    continue;
+                    assert_eq!(
+                        actual.effort.as_deref(),
+                        expected.effort_value,
+                        "{role:?}/{profile:?}/{task_kind:?}/{driver}"
+                    );
+                    assert_eq!(
+                        actual.effort_source.as_deref(),
+                        Some(expected.effort_source.as_str()),
+                        "{role:?}/{profile:?}/{task_kind:?}/{driver}"
+                    );
                 }
-                let tier = match role {
-                    ReviewRole::Member => profile.model_tier(),
-                    ReviewRole::Solo => ReviewModelTier::Fast,
-                    ReviewRole::Supervisor => ReviewModelTier::Balanced,
-                    ReviewRole::PostMerge => ReviewModelTier::Strong,
-                };
-                let effort = match role {
-                    ReviewRole::Solo | ReviewRole::PostMerge => EffortLevel::Medium,
-                    _ => EffortLevel::Large,
-                };
-                let model = (registry
-                    .get(driver)
-                    .unwrap()
-                    .descriptor()
-                    .model_menu
-                    .review_model_for_tier)(tier);
-                let expected = resolve_spawn_config_in(
-                    &registry,
-                    &SpawnResolutionInput::builder()
-                        .task_driver(driver)
-                        .model_override(model)
-                        .effort_level(effort)
-                        .build(),
-                )
-                .unwrap();
-                assert_eq!(actual.model.as_deref(), Some(expected.model.as_str()));
-                assert_eq!(actual.effort.as_deref(), expected.effort_value);
             }
         }
     }
@@ -291,7 +319,15 @@ fn fixed_roles_preserve_current_profiles() {
         ExecutionKind::AutomationTriage,
         ExecutionKind::AnswerAgent,
     ] {
-        let mut request = request(kind.clone(), TaskKind::Task);
+        let mut request = request(
+            kind.clone(),
+            if kind == ExecutionKind::PrReviewGuide {
+                TaskKind::Design
+            } else {
+                TaskKind::Task
+            },
+        );
+        request.design_reasoning_effort_xhigh = kind == ExecutionKind::PrReviewGuide;
         request.signals = Signals::builder()
             .effort_level(EffortLevel::Large)
             .reasoning(ReasoningMode::Standard)
@@ -327,6 +363,7 @@ fn fixed_roles_preserve_current_profiles() {
         let actual = candidate(&decision, driver);
         assert_eq!(actual.model.as_deref(), Some(expected.model.as_str()));
         assert_eq!(actual.effort.as_deref(), expected.effort_value);
+        assert_eq!(actual.effort_source.as_deref(), Some(expected.effort_source.as_str()));
         assert_eq!(actual.verdict, Verdict::Chosen);
     }
 }

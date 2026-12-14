@@ -58,7 +58,10 @@ fn evaluate(
         Rejection::Unavailable,
         "driver is absent from the fleet snapshot".into(),
     ))?;
-    if !state.enabled {
+    // A switched-off driver is never automatically routed. An owner pin
+    // that names it still reaches it, subject to capability, qualification,
+    // resolution, and hold checks.
+    if !state.enabled && !driver_pin_names(request, driver) {
         return Err((Rejection::SwitchedOff, "routing switch is off".into()));
     }
     // Check both row and execution requirements. Document executions still need
@@ -117,4 +120,11 @@ fn evaluate(
         ));
     }
     Ok(())
+}
+
+fn driver_pin_names(request: &RouteRequest, driver: &str) -> bool {
+    request
+        .pins
+        .iter()
+        .any(|pin| matches!(&pin.target, PinTarget::Driver(pinned) if pinned == driver))
 }

@@ -26,8 +26,11 @@ pub enum DecisionMode {
     Enforced,
 }
 
-/// Pins are already resolved from row overrides and product defaults by the
-/// caller. Multiple constraints intersect; an impossible pin waits.
+/// Owner pins are the caller's resolved row overrides (`--driver`, `--model`).
+/// Product default models belong in [`RouteRequest::product_default_model`], or
+/// equivalently as `Pin { source: ProductDefault, target: Model }` — both yield
+/// to reasoning, dedicated tier, and driver vocabulary. Owner model pins remain
+/// hard overrides. Multiple constraints intersect; an impossible pin waits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
     pub source: PinSource,
@@ -67,6 +70,9 @@ pub struct RouteRequest {
     pub review_profile: Option<ReviewProfile>,
     /// Persisted batch effort, independent of the owning task's effort.
     pub review_effort: Option<EffortLevel>,
+    /// Product default model. Yields to reasoning, dedicated tier, and driver
+    /// vocabulary. Adapters should set this field (or a `ProductDefault` model
+    /// pin, which `resolve` folds into the same slot) rather than an owner pin.
     pub product_default_model: Option<String>,
     #[builder(default)]
     pub design_reasoning_effort_xhigh: bool,
