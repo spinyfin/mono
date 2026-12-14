@@ -2648,44 +2648,8 @@ mod tests {
         assert!(!can_nudge(&live, &state), "a blocking prompt is the owner's");
     }
 
-    #[tokio::test]
-    async fn recovery_inspects_idle_transcripts_but_leaves_starting_and_working_workers_alone() {
-        for (activity, expected_nudges) in [
-            (WorkerActivity::Idle, 1),
-            (WorkerActivity::Spawning, 0),
-            (WorkerActivity::Working, 0),
-        ] {
-            let (dir, db) = open_db();
-            let product_id = create_product(&db);
-            let work_item_id = create_active_chore(&db, &product_id, "test chore");
-            let transcript = write_transcript(&dir, "t.jsonl", &[NORMAL_LINE, SOCKET_ERROR_LINE]);
-            let db = Arc::new(db);
-            let exec_id = create_running_execution(&db, &work_item_id, &transcript, 0);
-            let live = Arc::new(LiveWorkerStateRegistry::new());
-            let coordinator = make_coordinator(db.clone(), 2);
-            let worker_id = coordinator.worker_pool().claim_worker(&exec_id, None).await.unwrap();
-            let slot_id = boss_execution_contracts::slot_id_from_worker_id(&worker_id).unwrap();
-            register_idle_slot(&live, slot_id, &exec_id, &work_item_id);
-            live.set_activity_for_test(slot_id, activity);
-            let nudger = RecordingNudger::new();
-            let mut nudged = HashSet::new();
-            let (outcome, sink, reaped) = run_pass(&db, &live, &coordinator, &nudger, &mut nudged).await;
-            assert_eq!(outcome.nudged, expected_nudges, "{activity:?}");
-            assert_eq!((outcome.resumed, outcome.escalated), (0, 0));
-            assert!(reaped.is_empty());
-            assert_eq!(nudged.contains(&exec_id), expected_nudges == 1);
-            assert_eq!(nudger.nudged_ids().await.len(), expected_nudges);
-            assert_eq!(sink.events().await.len(), expected_nudges);
-            assert_eq!(db.get_execution(&exec_id).unwrap().status, ExecutionStatus::Running);
-            if expected_nudges == 0 {
-                assert_eq!(outcome, TransientRecoveryOutcome::default());
-                assert_eq!(live.get(slot_id).unwrap().activity, activity);
-                assert!(live.get(slot_id).unwrap().recovery_status.is_none());
-            } else {
-                assert!(live.get(slot_id).unwrap().recovery_status.is_some());
-            }
-        }
-    }
+    #[path = "should_inspect_activity_tests.rs"]
+    mod should_inspect_activity_tests;
 
     // ─── event-driven reconcile (TransientErrorIdle) ───────────────────
 

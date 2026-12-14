@@ -18,7 +18,7 @@ use crate::work::{FeedbackTarget, WorkDb, WorkExecution, parse_pr_doc_artifact_i
 /// comment or its doc owner can no longer be resolved (raced/deleted
 /// mid-flight), mirroring the triage/reviewer fallback pattern above: a
 /// weaker prompt is better than no spawn at all.
-pub(super) async fn compose_answer_agent_prompt(work_db: &WorkDb, execution: &WorkExecution) -> String {
+pub(crate) async fn compose_answer_agent_prompt(work_db: &WorkDb, execution: &WorkExecution) -> String {
     let comment_id = &execution.work_item_id;
     let fallback = |reason: &str| -> String { fallback_prompt(&execution.id, comment_id, reason) };
 
@@ -72,7 +72,7 @@ pub(super) async fn compose_answer_agent_prompt(work_db: &WorkDb, execution: &Wo
 
     let mut prompt = String::new();
     prompt.push_str(
-        "You are a read-only \"mini-coordinator\" answer agent, spawned to answer one \
+        "You are a read-only answer agent, spawned to answer one \
          reviewer question left as a comment on a design/investigation document. Your \
          CLAUDE.md states the full read-only mandate and the one command you may run to \
          reply — read it before doing anything else.\n\n",
@@ -125,7 +125,7 @@ pub(super) async fn compose_answer_agent_prompt(work_db: &WorkDb, execution: &Wo
     prompt.push_str(&format!(
         "## Your task\n\n\
          Answer the question above as thoroughly and accurately as you can. You may read \
-         anything the Boss coordinator can see and read code in your leased workspace, but \
+         anything the engine can see and read code in your leased workspace, but \
          you may not edit, push, or mutate any state. When you have a complete answer, post \
          it with:\n\n\
          ```\n{cmd} --body \"<your comprehensive answer>\"\n```\n\n\
@@ -200,7 +200,7 @@ async fn compose_guide_answer_prompt(
         *pr_lifecycle == boss_protocol::DocOwnerPrLifecycle::Merged && workspace_positioned != Some(false);
     let mut prompt = String::new();
     prompt.push_str(
-        "You are a read-only \"mini-coordinator\" answer agent, spawned to answer one \
+        "You are a read-only answer agent, spawned to answer one \
          reviewer question left as a comment on a PR review guide. The guide is an \
          immutable explanation of one comparison; the current PR may have moved on. \
          Use the checkout guidance below to distinguish current code from the guide. Your \
@@ -240,7 +240,7 @@ async fn compose_guide_answer_prompt(
         prompt.push_str(
             "Your leased checkout is a fresh change off the default base branch. If the PR merged, \
              that branch includes the merged change and may be inspected as current code. The task \
-             is done, but that alone does not prove a merge: closed-unmerged chores are also done. \
+             is done, but that alone does not prove a merge: closed-unmerged items are also done. \
              Inspect the default-branch implementation and distinguish what you can verify there \
              from the captured PR comparison. If the PR closed unmerged or its changes are absent, \
              state that the current PR code was not available to you.\n",

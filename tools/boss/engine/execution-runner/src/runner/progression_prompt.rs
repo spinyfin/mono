@@ -7,7 +7,7 @@ use crate::work::{WorkDb, WorkExecution};
 /// The worker holds no checkout; the diagnosis packet is the brief. Falls
 /// back to a short diagnostic prompt if gathering fails, so a spawn still
 /// happens rather than dying in compose.
-pub(super) async fn compose_progression_prompt(
+pub(crate) async fn compose_progression_prompt(
     work_db: &WorkDb,
     execution: &WorkExecution,
     workspace: &std::path::Path,

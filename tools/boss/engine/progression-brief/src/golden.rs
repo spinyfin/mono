@@ -3,7 +3,7 @@
 
 const S16: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -76,7 +76,7 @@ Stored cross-PR observations follow. Engine probes below supply recent main-bran
 - attn_ID on=task_ID kind=churn_guard_parked title=Parked by churn guard — 4 recent failures
   The `pr_review_recovery` sweep stopped auto-redispatching this work item: it produced 4 terminal pr_review executions within the trailing 1h window (threshold 3), which usually means something structural is broken (a bad host, a repo/config issue) rather than a one-off blip.  Failing executions: (could not resolve the failing execution ids)  This clears automatically once the window drains below the threshold and the next sweep pass redispatches successfully. To bypass the guard and retry immediately, start the work item again from its card (or drag it to Doing).
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -91,7 +91,7 @@ Prior fingerprint actions: none recorded.
 
 const S14: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -146,7 +146,7 @@ Churn-window terminal count (1h, excluding progression): 0
 - attn_ID on=task_ID kind=worker_recovery_exhausted title=Recovery exhausted
   three API-error resumes failed
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -161,7 +161,7 @@ Prior fingerprint actions: none recorded.
 
 const S3: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -231,7 +231,7 @@ Should the API return 404 or 410 for retired ids? I need the owner to pick.
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -246,7 +246,7 @@ Prior fingerprint actions: none recorded.
 
 const S1: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -303,7 +303,7 @@ Churn-window terminal count (1h, excluding progression): 0
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -318,7 +318,7 @@ Prior fingerprint actions: none recorded.
 
 const S22: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -373,7 +373,7 @@ Churn-window terminal count (1h, excluding progression): 0
 - attn_ID on=task_ID kind=abandoned_branch_no_pr title=Branch has no PR
   pushed boss/orphan-branch more than 24h ago
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -388,7 +388,7 @@ Prior fingerprint actions: none recorded.
 
 const S11: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -443,7 +443,7 @@ Churn-window terminal count (1h, excluding progression): 0
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -458,7 +458,7 @@ Prior fingerprint actions: none recorded.
 
 const S2: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -515,7 +515,7 @@ Churn-window terminal count (1h, excluding progression): 0
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -530,7 +530,7 @@ Prior fingerprint actions: none recorded.
 
 const S13: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -610,7 +610,7 @@ Stored cross-PR observations follow. Engine probes below supply recent main-bran
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -625,7 +625,7 @@ Prior fingerprint actions: none recorded.
 
 const S5: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -702,7 +702,7 @@ Stored cross-PR observations follow. Engine probes below supply recent main-bran
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -717,7 +717,7 @@ Prior fingerprint actions: none recorded.
 
 const S7_DECLARED: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -789,7 +789,7 @@ need a decision on the retry budget
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -804,7 +804,7 @@ Prior fingerprint actions: none recorded.
 
 const S7_NUDGE: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -871,7 +871,7 @@ nudge loop bounded after silence
 - attn_ID on=task_ID kind=nudge_breaker_tripped title=Nudge breaker
   nudge loop bounded after silence
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -886,7 +886,7 @@ Prior fingerprint actions: none recorded.
 
 const S6: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -964,7 +964,7 @@ Stored cross-PR observations follow. Engine probes below supply recent main-bran
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 
@@ -979,7 +979,7 @@ Prior fingerprint actions: none recorded.
 
 const S9: &str = r#"# Progression diagnosis
 
-You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
+You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work from the packet below and act with `boss propose` verbs. Stored attempts are supplemented by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` if you need a live check.
 
 ## Item
 
@@ -1034,7 +1034,7 @@ Churn-window terminal count (1h, excluding progression): 0
 
 (none)
 
-## Operator questions
+## Owner questions
 
 (none)
 

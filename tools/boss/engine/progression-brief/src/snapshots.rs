@@ -37,7 +37,7 @@ const REQUIRED_SECTIONS: &[&str] = &[
     "## Declared blocker (2.9)",
     "## PR",
     "## Open attentions",
-    "## Operator questions",
+    "## Owner questions",
     "## Progression history",
     "Current fingerprint:",
     "Prior fingerprint actions: ",

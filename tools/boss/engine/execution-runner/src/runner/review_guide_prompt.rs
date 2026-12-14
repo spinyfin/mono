@@ -23,7 +23,7 @@ use crate::work::{WorkDb, WorkExecution};
 /// its git object store explicitly (`git --git-dir <store> …`) because the
 /// worker environment deliberately omits `GIT_DIR` — an ambient `GIT_DIR` at
 /// cube's shared store turns every bare `git` into a store operation.
-pub(super) fn compose_review_guide_prompt(
+pub(crate) fn compose_review_guide_prompt(
     work_db: &WorkDb,
     execution: &WorkExecution,
     workspace_path: &Path,
