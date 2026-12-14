@@ -1222,16 +1222,19 @@ async fn resolve_bg_retry_targets(
 fn record_bg_retry_classification(
     work_db: &WorkDb,
     binding: &GatekeeperBinding,
-    pr_url: &str,
-    head_sha: &str,
+    ci: &DiscoveredPrCi,
     resolved: &ResolvedCiJob,
     classification: &CiJobFailureClassification,
     retry_job_id: Option<&str>,
-    evidence: &str,
 ) -> Vec<String> {
-    if resolved.incomplete_build.is_some() || head_sha.trim().is_empty() {
+    let Some(head_sha) = ci.head_sha.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    if resolved.incomplete_build.is_some() {
         return Vec::new();
     }
+    let pr_url = ci.pr_url.as_str();
+    let evidence = classification.evidence.as_deref().unwrap_or("infrastructure failure");
     let mut owners: Vec<(String, String)> = Vec::new();
     if let Some(number) = pr_url::pr_number_from_url(pr_url)
         && let Ok(items) = work_db.find_work_items_by_pr(number as i64)
@@ -1555,16 +1558,14 @@ pub(super) async fn handle_bg_retry_ci_job(
             return;
         }
 
-        if rerun_flag && let Some(head_sha) = ci.head_sha.as_deref() {
+        if rerun_flag {
             touched_owners.extend(record_bg_retry_classification(
                 &ctx.work_db,
                 &binding,
-                &pr_url,
-                head_sha,
+                &ci,
                 &resolved,
                 &classification,
                 retry_job_id.as_deref(),
-                &evidence,
             ));
         }
 
