@@ -205,6 +205,9 @@ mod commands {
                     Some(command::Body::Upgrade(upgrade)) => {
                         apply_upgrade(&gateway.state_dir, &command.command_id, upgrade)
                     }
+                    Some(command::Body::FeatureFlags(flags)) => {
+                        apply_feature_flags(&gateway.state_dir, &command.command_id, flags)
+                    }
                     _ => CommandResult {
                         command_id: command.command_id.clone(),
                         code: ResultCode::Rejected.into(),
@@ -268,6 +271,28 @@ mod commands {
         let (config, _) = super::install_status_paths();
         let etc = config.parent();
         etc.is_some_and(|etc| etc.join("update-claimed.json").is_file() || etc.join("upgrade-active").is_file())
+    }
+
+    fn apply_feature_flags(
+        state_dir: &Path,
+        command_id: &str,
+        flags: &boss_protocol_spoke::v1::FeatureFlags,
+    ) -> CommandResult {
+        let path = boss_engine_driver::github_repo_admin_guard::replica_path(&state_dir.join("events.sock"));
+        match boss_engine_driver::github_repo_admin_guard::write_replica(&path, &flags.toml) {
+            Ok(()) => CommandResult {
+                command_id: command_id.into(),
+                code: ResultCode::Ok.into(),
+                reason: String::new(),
+                value: None,
+            },
+            Err(error) => CommandResult {
+                command_id: command_id.into(),
+                code: ResultCode::Rejected.into(),
+                reason: format!("cannot write feature-flags replica: {error}"),
+                value: None,
+            },
+        }
     }
 
     fn apply_upgrade(state_dir: &Path, command_id: &str, upgrade: &boss_protocol_spoke::v1::Upgrade) -> CommandResult {

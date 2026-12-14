@@ -42,6 +42,32 @@ const SESSION_SCHEMA_ENV: &str = "BOSS_SESSION_SCHEMA";
 const RUN_ID_ENV: &str = "BOSS_RUN_ID";
 const SPAWN_TOKEN_OPTION: &str = "@boss_spawn_token";
 pub const EVENT_SPOOL_ENV: &str = "BOSS_EVENT_SPOOL";
+/// Write the hub-supplied feature-flag replica and drop the TOML payload from
+/// the worker environment. `BOSS_FEATURE_FLAGS_PATH` stays so Codex and other
+/// process-env readers honour live toggles.
+pub(crate) fn materialise_feature_flags_replica(
+    environment: &mut BTreeMap<String, String>,
+    events_socket: Option<&Path>,
+) -> Result<()> {
+    let Some(toml) = environment.remove(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV) else {
+        return Ok(());
+    };
+    let path = environment
+        .get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV)
+        .map(PathBuf::from)
+        .or_else(|| events_socket.map(boss_engine_driver::github_repo_admin_guard::replica_path));
+    let Some(path) = path else {
+        return Ok(());
+    };
+    boss_engine_driver::github_repo_admin_guard::write_replica(&path, toml.as_bytes())
+        .with_context(|| format!("write feature-flags replica {}", path.display()))?;
+    environment.insert(
+        boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.to_owned(),
+        path.display().to_string(),
+    );
+    Ok(())
+}
+
 pub const HOST_ENV_DENY: &[&str] = &[
     "BOSS_CODEX_HOMES_DIR",
     "BOSS_GROK_HOMES_DIR",
@@ -552,6 +578,10 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
             environment.insert("BOSS_BIN".into(), binary.display().to_string());
         }
         insert_color_environment(&mut environment);
+        materialise_feature_flags_replica(
+            &mut environment,
+            self.store.observation_paths().as_ref().map(|(s, _)| s.as_path()),
+        )?;
         environment.insert(TMUX_SPAWN_TOKEN_ENV.to_owned(), record.spawn_token.clone());
         environment.insert(SESSION_SCHEMA_ENV.to_owned(), SESSION_SCHEMA.to_owned());
         environment.insert(RUN_ID_ENV.to_owned(), record.execution_id.clone());

@@ -438,6 +438,17 @@ impl FeatureFlagsStore {
         (self.clock.0)()
     }
 
+    /// Current on-disk override map as TOML bytes. A missing file is empty
+    /// (every flag at its registry default). Used to ship a replica to remote
+    /// workers so PreToolUse hooks honour live kill-switch toggles.
+    pub fn toml_bytes(&self) -> Result<Vec<u8>> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err).with_context(|| format!("read feature flags file: {}", self.path.display())),
+        }
+    }
+
     /// Re-read the file into memory. Missing file = empty overrides
     /// (every flag is at its registry default). A parse error returns
     /// `Err` without touching the in-memory map — callers should log

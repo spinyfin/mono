@@ -370,6 +370,13 @@ fn set_persists_only_to_target_path() {
     assert!(on_disk.contains("false"));
     // Temp file must have been cleaned up by the rename.
     assert!(!tmp.path().join("feature-flags.toml.tmp").exists());
+    assert_eq!(store.toml_bytes().unwrap(), on_disk.into_bytes());
+}
+
+#[test]
+fn toml_bytes_is_empty_when_the_file_is_missing() {
+    let (_tmp, store) = local_plain_store();
+    assert!(store.toml_bytes().unwrap().is_empty());
 }
 
 #[test]

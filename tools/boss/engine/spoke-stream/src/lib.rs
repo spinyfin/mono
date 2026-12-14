@@ -173,6 +173,23 @@ impl StreamManager {
         Some(connection.session.selection.has(feature))
     }
 
+    /// Host ids with a live, currently-active connection. Clones the slot map
+    /// first so a host lock is never held while the hosts map is locked.
+    pub async fn connected_host_ids(&self) -> Vec<String> {
+        let slots: Vec<(String, Host)> = {
+            let hosts = self.0.hosts.lock().await;
+            hosts.iter().map(|(id, host)| (id.clone(), host.clone())).collect()
+        };
+        let mut connected = Vec::new();
+        for (id, host) in slots {
+            let guard = host.lock().await;
+            if guard.as_ref().is_some_and(|c| c.active.load(Ordering::Acquire)) {
+                connected.push(id);
+            }
+        }
+        connected
+    }
+
     pub(crate) fn publish_capture(&self, host_id: &str, record: &boss_protocol_spoke::v1::Record) {
         use boss_protocol_spoke::v1::record::Body;
         let (Some(Body::Capture(capture)), Some(run)) = (&record.body, &record.run) else {

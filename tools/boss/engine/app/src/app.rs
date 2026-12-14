@@ -1856,6 +1856,7 @@ impl ServerState {
                 execution_coordinator_inner.set_host_adapter_provider(installation.install(
                     execution_coordinator_inner.host_adapter_provider(),
                     live_worker_states.clone(),
+                    feature_flags.clone(),
                 ));
             }
             if let Some(provider) = host_adapter_provider_override {

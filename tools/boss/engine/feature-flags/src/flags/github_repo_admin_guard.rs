@@ -17,7 +17,9 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          mutating `gh repo`/`gh ruleset`/`gh secret`/`gh variable` subcommands). Read-only \
          queries and normal PR, issue, check, and release workflows stay allowed. DEFAULT ON. \
          Kill switch: set false with `bossctl flags set github_repo_admin_guard false` to disable \
-         the guard at runtime with no code change or DB edit.",
+         the guard at runtime with no code change, DB edit, or worker restart. Local workers read \
+         the engine flags file; remote workers read a replica next to the events socket that the \
+         hub updates when this flag changes.",
     category: "worker-isolation",
     default_enabled: true,
     capability_id: None,

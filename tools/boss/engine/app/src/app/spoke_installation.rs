@@ -28,6 +28,7 @@ struct HostPaths {
 struct Composer {
     db: WorkDb,
     hosts: BTreeMap<String, HostPaths>,
+    feature_flags: Option<Arc<boss_feature_flags::FeatureFlagsStore>>,
 }
 
 #[async_trait]
@@ -60,6 +61,7 @@ impl SpawnComposer for Composer {
                     boss_execution_runner::WorkerSpawnOpts::builder()
                         .review_signal_checks(boss_engine_runtime::merge_poller::review_signal_checks_for_owner)
                         .bazel_workspace(paths.bazel_workspace)
+                        .maybe_feature_flags(self.feature_flags.clone())
                         .build(),
                 )
                 .build(),
@@ -141,6 +143,7 @@ impl Prepared {
         self,
         inner: Arc<dyn HostAdapterProvider>,
         signals: Arc<dyn boss_execution_contracts::DriverSignals>,
+        feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
     ) -> Arc<dyn HostAdapterProvider> {
         let Self { db, bound, hosts } = self;
         let custody_db = db.clone();
@@ -148,7 +151,11 @@ impl Prepared {
             inner,
             bound.stream.manager().clone(),
             Arc::new(db.clone()),
-            Arc::new(Composer { db, hosts }),
+            Arc::new(Composer {
+                db,
+                hosts,
+                feature_flags: Some(feature_flags),
+            }),
             SpokeAdapterConfig::builder().build(),
             signals,
         ));
@@ -288,6 +295,7 @@ mod tests {
         let missing = Composer {
             db: db.clone(),
             hosts: BTreeMap::new(),
+            feature_flags: None,
         }
         .compose(
             SpawnInput::builder()
@@ -314,18 +322,22 @@ mod tests {
                 bazel_workspace: true,
             },
         );
-        let composed = Composer { db, hosts }
-            .compose(
-                SpawnInput::builder()
-                    .worker_id("worker")
-                    .execution(&execution)
-                    .work_item(&item)
-                    .assignment(&assignment)
-                    .workspace(workspace.path())
-                    .build(),
-            )
-            .await
-            .expect("production composer should compose when host paths are present");
+        let composed = Composer {
+            db,
+            hosts,
+            feature_flags: None,
+        }
+        .compose(
+            SpawnInput::builder()
+                .worker_id("worker")
+                .execution(&execution)
+                .work_item(&item)
+                .assignment(&assignment)
+                .workspace(workspace.path())
+                .build(),
+        )
+        .await
+        .expect("production composer should compose when host paths are present");
         assert!(!composed.spawn.prompt_utf8.is_empty());
         assert_eq!(composed.outcome.wait_state, RunWaitState::WorkerPaneAlive);
         let spawn_config = composed

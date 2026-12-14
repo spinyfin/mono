@@ -7,7 +7,7 @@ use crate::cube::CubeJsonTransport;
 use async_trait::async_trait;
 use boss_tmux::{CommandOutput, CommandRunner};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::sync::{Arc, Mutex};
@@ -1779,6 +1779,34 @@ async fn terminal_settle_keeps_an_already_written_output_file() {
     );
     prune_stale_outputs(&supervisor.homes_root, Duration::ZERO, &[]);
     assert!(!dir.exists(), "output past retention is removed");
+}
+
+#[test]
+fn feature_flags_replica_is_written_and_toml_env_is_stripped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let replica = tmp.path().join("events.feature-flags.toml");
+    let mut env = BTreeMap::from([
+        (
+            boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.to_owned(),
+            replica.display().to_string(),
+        ),
+        (
+            boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
+            "github_repo_admin_guard = false\n".to_owned(),
+        ),
+        ("KEEP".to_owned(), "yes".to_owned()),
+    ]);
+    super::materialise_feature_flags_replica(&mut env, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&replica).unwrap(),
+        "github_repo_admin_guard = false\n"
+    );
+    assert!(!env.contains_key(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV));
+    assert_eq!(
+        env[boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV],
+        replica.display().to_string()
+    );
+    assert_eq!(env["KEEP"], "yes");
 }
 
 #[test]

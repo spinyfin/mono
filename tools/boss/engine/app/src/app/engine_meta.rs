@@ -327,6 +327,7 @@ pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequ
                     experiments: experiment_listings_to_wire(&ctx.server_state),
                 },
             );
+            push_feature_flag_replicas(&ctx.server_state);
         }
         Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
     }
@@ -448,6 +449,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.publish_driver_availability_if_changed().await;
             }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
+            push_feature_flag_replicas(&server_state);
             if recover_terminal && server_state.app_session.lock().await.is_some() {
                 let state = server_state.clone();
                 boss_task_scope::spawn(async move {
@@ -555,6 +557,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.publish_driver_availability_if_changed().await;
             }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
+            push_feature_flag_replicas(&server_state);
         }
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
@@ -590,6 +593,25 @@ fn experiment_listings_to_wire(server_state: &ServerState) -> Vec<boss_protocol:
         .into_iter()
         .map(boss_engine_runtime::cost_report::outcomes::experiment_list_entry)
         .collect()
+}
+
+/// Best-effort replica push so already-running remote workers honour the
+/// latest override map at their next PreToolUse. No connected hub is a
+/// no-op (local workers already read the engine file).
+fn push_feature_flag_replicas(server_state: &ServerState) {
+    let Some(stream) = server_state.hub_stream() else {
+        return;
+    };
+    let toml = match server_state.feature_flags.toml_bytes() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(?err, "feature-flags: could not snapshot overrides for remote replicas");
+            return;
+        }
+    };
+    boss_task_scope::spawn(async move {
+        stream.push_feature_flags(toml).await;
+    });
 }
 
 /// Build the wire-protocol flag list from the live store + capability

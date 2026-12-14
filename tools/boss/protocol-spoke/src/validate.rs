@@ -328,9 +328,10 @@ impl Validate for v1::Command {
             | command::Body::Capture(_)
             | command::Body::ProposalDecision(_)
             | command::Body::WorkerReply(_) => (RunScope::Required, "run command"),
-            command::Body::Inventory(_) | command::Body::Upgrade(_) | command::Body::NetworkProbe(_) => {
-                (RunScope::Forbidden, "host-scoped command")
-            }
+            command::Body::Inventory(_)
+            | command::Body::Upgrade(_)
+            | command::Body::NetworkProbe(_)
+            | command::Body::FeatureFlags(_) => (RunScope::Forbidden, "host-scoped command"),
             command::Body::Workspace(_) | command::Body::Read(_) => (RunScope::Optional, ""),
         };
         check_run(&self.run, scope, context)?;
@@ -357,6 +358,15 @@ impl Validate for v1::Command {
             }
             command::Body::Upgrade(upgrade) => upgrade.validate(),
             command::Body::WorkerReply(reply) => reply.validate(),
+            command::Body::FeatureFlags(flags) => {
+                if flags.toml.len() > crate::limits::MAX_FEATURE_FLAGS_TOML_BYTES {
+                    return Err(ValidationError::Invalid {
+                        field: "feature_flags.toml",
+                        reason: "must be at most 64KiB",
+                    });
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -779,6 +789,38 @@ mod tests {
             }));
             assert!(command.validate().is_err());
         }
+    }
+
+    #[test]
+    fn feature_flags_is_host_scoped_and_capped() {
+        let mut command = v1::Command {
+            sequence: 1,
+            command_id: "flags".into(),
+            not_after_unix_ms: 1,
+            run: None,
+            body: Some(command::Body::FeatureFlags(v1::FeatureFlags {
+                toml: b"github_repo_admin_guard = false\n".to_vec(),
+            })),
+        };
+        command.validate().expect("host feature-flags replica");
+        command.run = Some(run());
+        assert!(matches!(
+            command.validate(),
+            Err(ValidationError::Forbidden { field: "run", .. })
+        ));
+        command.run = None;
+        command.body = Some(command::Body::FeatureFlags(v1::FeatureFlags {
+            toml: vec![0; crate::limits::MAX_FEATURE_FLAGS_TOML_BYTES + 1],
+        }));
+        assert!(matches!(
+            command.validate(),
+            Err(ValidationError::Invalid {
+                field: "feature_flags.toml",
+                ..
+            })
+        ));
+        command.body = Some(command::Body::FeatureFlags(v1::FeatureFlags { toml: Vec::new() }));
+        command.validate().expect("empty replica is all-defaults");
     }
 
     #[test]

@@ -155,6 +155,11 @@ pub async fn compose_remote_spawn_with_config(
         bail!("{reason}");
     }
     opts.remote_workspace = true;
+    let flags_toml = opts
+        .feature_flags
+        .as_ref()
+        .and_then(|store| store.toml_bytes().ok())
+        .unwrap_or_default();
     let mut composed = compose_worker_spawn(
         db,
         worker_id,
@@ -215,6 +220,21 @@ pub async fn compose_remote_spawn_with_config(
         env.push(Env {
             name: "BOSS_RUN_ID".into(),
             value: execution.id.clone(),
+        });
+    }
+    let flags_path = boss_engine_driver::github_repo_admin_guard::replica_path(events_socket_path)
+        .display()
+        .to_string();
+    if seen.insert(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.to_owned()) {
+        env.push(Env {
+            name: boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.into(),
+            value: flags_path,
+        });
+    }
+    if seen.insert(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned()) {
+        env.push(Env {
+            name: boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.into(),
+            value: String::from_utf8(flags_toml).unwrap_or_default(),
         });
     }
 
@@ -392,15 +412,11 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         )
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
-    let remote_launch_options = crate::driver::LaunchOptions {
-        disable_github_repo_admin_guard: opts
-            .feature_flags
-            .as_deref()
-            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG)),
-        ..crate::driver::LaunchOptions::default()
-    };
-    let settings_json =
-        render_remote_settings_json_with_options(&settings_input, driver.as_ref(), &remote_launch_options);
+    let settings_json = render_remote_settings_json_with_options(
+        &settings_input,
+        driver.as_ref(),
+        &crate::driver::LaunchOptions::default(),
+    );
 
     let structured_output_kind = embedded_output_path
         .and_then(|_| crate::runner::designated_output_kind(execution, item))
@@ -832,6 +848,23 @@ mod tests {
                 .iter()
                 .all(|env| env.name != "ANTHROPIC_API_KEY" && env.name != "BOSS_EVENTS_SOCKET"),
             "credential or hub events env leaked: {:?}",
+            spawn.env
+        );
+        let replica = boss_engine_driver::github_repo_admin_guard::replica_path(Path::new("/spoke/run/events.sock"));
+        assert!(
+            spawn.env.iter().any(|env| {
+                env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV
+                    && env.value == replica.display().to_string()
+            }),
+            "remote replica path missing from env: {:?}",
+            spawn.env
+        );
+        assert!(
+            spawn
+                .env
+                .iter()
+                .any(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV),
+            "feature-flags replica payload missing from env: {:?}",
             spawn.env
         );
     }
