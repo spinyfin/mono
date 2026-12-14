@@ -1288,6 +1288,12 @@ impl ExecutionRunner for PaneSpawnRunner {
         // capabilities) goes through this Arc — never a hardcoded concrete
         // driver type. A second registered driver therefore actually runs.
         let driver = crate::driver::DriverRegistry::default()
+            .with_driver(
+                "kiro",
+                Arc::new(crate::driver::KiroDriver::with_workspace_reclamation(
+                    self.feature_flags.is_enabled("kiro_workspace_reclamation"),
+                )),
+            )
             .require(&spawn_config.driver)
             .map_err(|err| {
                 anyhow!(

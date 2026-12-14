@@ -200,7 +200,25 @@ async fn resolve_and_teardown(
         }
     };
 
-    let registry = DriverRegistry::default();
+    let mut registry = DriverRegistry::default();
+    if driver_slug == "kiro" {
+        // Re-read the persisted switch at teardown, including restart recovery:
+        // a flag changed after launch must still stop workspace mutation.
+        let flags = crate::feature_flags::FeatureFlagsStore::new(
+            crate::feature_flags::FeatureFlagsStore::default_path(work_db.path().parent().unwrap_or(Path::new("."))),
+        );
+        let enabled = match flags.load() {
+            Ok(()) => flags.is_enabled("kiro_workspace_reclamation"),
+            Err(error) => {
+                tracing::warn!(%error, "Kiro workspace reclamation disabled: could not read runtime flag");
+                false
+            }
+        };
+        registry = registry.with_driver(
+            "kiro",
+            std::sync::Arc::new(crate::driver::KiroDriver::with_workspace_reclamation(enabled)),
+        );
+    }
     let driver = match registry.require_for_transcript(&driver_slug) {
         Ok(driver) => driver,
         Err(_) => {

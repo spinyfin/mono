@@ -212,6 +212,7 @@ fn write_protected_paths(workspace_abs: &Path, process_home: &Path) -> Vec<Strin
         }
     };
     push_unique(&workspace_abs.join(".kiro"));
+    push_unique(&super::workspace::ownership_root());
     push_unique(&workspace_abs.join(".agents"));
     push_unique(&workspace_abs.join(".amazonq"));
     push_unique(&process_home.join(".kiro"));
