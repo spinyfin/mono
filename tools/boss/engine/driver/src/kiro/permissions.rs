@@ -439,6 +439,7 @@ pub fn install_kiro_permissions(input: &PermissionInput) -> anyhow::Result<Permi
             .expected_model(&existing.expected_model)
             .maybe_expected_effort(existing.expected_effort.as_deref())
             .maybe_resume_session_id(existing.resume_session_id.as_deref())
+            .maybe_workspace_agents_identity(existing.workspace_agents_identity.clone())
             .build(),
     )?;
     integrity::verify_digests_and_profile(&manifest)?;

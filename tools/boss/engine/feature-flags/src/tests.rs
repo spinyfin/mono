@@ -620,6 +620,26 @@ fn unchanged_flag_records_first_seen_lower_bound_and_preserves_it_across_reloads
 }
 
 #[test]
+fn peek_enabled_reads_overrides_without_writing_sidecar() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("feature-flags.toml");
+    std::fs::write(&path, "kiro_workspace_reclamation = false\n").unwrap();
+    let store = FeatureFlagsStore::new(path);
+    assert!(!store.peek_enabled("kiro_workspace_reclamation"));
+    assert!(store.peek_enabled("detect_pr_cold_fallback"));
+    assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
+}
+
+#[test]
+fn peek_enabled_missing_file_uses_registry_default() {
+    let tmp = TempDir::new().unwrap();
+    let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
+    assert!(store.peek_enabled("kiro_workspace_reclamation"));
+    assert!(!store.peek_enabled("not-a-registered-flag"));
+    assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
+}
+
+#[test]
 fn pre_existing_override_without_sidecar_is_recorded_as_lower_bound() {
     let (_tmp, store, _clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_010_000);
     // Simulate an existing installation upgrading to state-since tracking.

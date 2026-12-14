@@ -17,7 +17,7 @@
 //! ([`WorkDb::get_execution_driver_slug`]) only when no launch stamp
 //! exists.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::driver::DriverRegistry;
@@ -204,16 +204,9 @@ async fn resolve_and_teardown(
     if driver_slug == "kiro" {
         // Re-read the persisted switch at teardown, including restart recovery:
         // a flag changed after launch must still stop workspace mutation.
-        let flags = crate::feature_flags::FeatureFlagsStore::new(
-            crate::feature_flags::FeatureFlagsStore::default_path(work_db.path().parent().unwrap_or(Path::new("."))),
-        );
-        let enabled = match flags.load() {
-            Ok(()) => flags.is_enabled("kiro_workspace_reclamation"),
-            Err(error) => {
-                tracing::warn!(%error, "Kiro workspace reclamation disabled: could not read runtime flag");
-                false
-            }
-        };
+        let enabled = kiro_workspace_reclamation_enabled(work_db);
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks::record_reclamation(enabled);
         registry = registry.with_driver(
             "kiro",
             std::sync::Arc::new(crate::driver::KiroDriver::with_workspace_reclamation(enabled)),
@@ -252,6 +245,20 @@ async fn resolve_and_teardown(
 /// when that column was never written. A present-but-unregistered stamp
 /// is still returned so the caller reports `UnknownDriver` rather than
 /// tearing down as a different driver.
+const KIRO_WORKSPACE_RECLAMATION_FLAG: &str = "kiro_workspace_reclamation";
+
+/// Read the kill switch without writing the state-since sidecar. An empty
+/// database parent (`:memory:`) uses the registry default and performs no
+/// filesystem I/O.
+fn kiro_workspace_reclamation_enabled(work_db: &WorkDb) -> bool {
+    let Some(state_root) = work_db.path().parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+        return crate::feature_flags::FeatureFlagsStore::new(PathBuf::new())
+            .is_enabled(KIRO_WORKSPACE_RECLAMATION_FLAG);
+    };
+    crate::feature_flags::FeatureFlagsStore::new(crate::feature_flags::FeatureFlagsStore::default_path(state_root))
+        .peek_enabled(KIRO_WORKSPACE_RECLAMATION_FLAG)
+}
+
 fn launched_or_live_teardown_slug(work_db: &WorkDb, execution_id: &str) -> anyhow::Result<Option<String>> {
     match work_db.launched_driver_slug(execution_id) {
         Ok(Some(slug)) if !slug.trim().is_empty() => Ok(Some(slug)),
@@ -280,6 +287,7 @@ pub mod test_hooks {
 
     thread_local! {
         static CALL_COUNT: Cell<usize> = const { Cell::new(0) };
+        static LAST_RECLAMATION: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     pub fn record_call() {
@@ -288,10 +296,19 @@ pub mod test_hooks {
 
     pub fn reset() {
         CALL_COUNT.with(|c| c.set(0));
+        LAST_RECLAMATION.with(|c| c.set(None));
     }
 
     pub fn count() -> usize {
         CALL_COUNT.with(Cell::get)
+    }
+
+    pub fn record_reclamation(enabled: bool) {
+        LAST_RECLAMATION.with(|c| c.set(Some(enabled)));
+    }
+
+    pub fn last_reclamation() -> Option<bool> {
+        LAST_RECLAMATION.with(Cell::get)
     }
 }
 
@@ -300,6 +317,51 @@ mod tests {
     use super::*;
     use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
     use boss_protocol::DriverRuntimeState;
+
+    #[tokio::test]
+    async fn teardown_rereads_reclamation_flag_off_without_writing_sidecar() {
+        test_hooks::reset();
+        let (dir, db) = open_db();
+        std::fs::write(
+            dir.path().join("feature-flags.toml"),
+            "kiro_workspace_reclamation = false\n",
+        )
+        .unwrap();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "kiro flag-off teardown");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+        let (outcome, slug) = resolve_and_teardown(&db, &execution.id, None).await;
+        assert!(matches!(outcome, TeardownOutcome::Ok));
+        assert_eq!(slug.as_deref(), Some("kiro"));
+        assert_eq!(test_hooks::last_reclamation(), Some(false));
+        assert!(!dir.path().join("feature-flags-state.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn teardown_default_on_reclamation_does_not_write_sidecar() {
+        test_hooks::reset();
+        let (dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "kiro default teardown");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+        let (outcome, _) = resolve_and_teardown(&db, &execution.id, None).await;
+        assert!(matches!(outcome, TeardownOutcome::Ok));
+        assert_eq!(test_hooks::last_reclamation(), Some(true));
+        assert!(!dir.path().join("feature-flags-state.toml").exists());
+    }
+
+    #[test]
+    fn memory_db_uses_reclamation_default_without_writing_cwd() {
+        let db = crate::work::WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let cwd_state = std::path::Path::new("feature-flags-state.toml");
+        let existed = cwd_state.exists();
+        assert!(kiro_workspace_reclamation_enabled(&db));
+        assert_eq!(cwd_state.exists(), existed);
+    }
 
     #[tokio::test]
     async fn teardown_accepts_registered_kiro_stamp_and_rejects_unknown_stamp() {

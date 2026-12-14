@@ -527,14 +527,15 @@ pub(super) fn provision_with_workspace_reclamation(
     )?;
 
     let workspace_abs = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let workspace_ownership_root = if reclaim_workspace {
-        Some(super::workspace::prepare(&workspace_abs, run_id)?)
+    let (workspace_ownership_root, workspace_agents_identity) = if reclaim_workspace {
+        let root = super::workspace::prepare(&workspace_abs, run_id)?;
+        let owned = super::workspace::owned_agents(&workspace_abs)?;
+        super::integrity::verify_workspace_scopes_with_ownership(&workspace_abs, owned.as_ref())?;
+        (Some(root), owned)
     } else {
         super::integrity::verify_workspace_scopes_with_ownership(&workspace_abs, None)?;
-        None
+        (None, None)
     };
-    // Fail early before spawning a pane if the workspace itself carries foreign Kiro configuration.
-    super::integrity::verify_workspace_scopes(&workspace_abs)?;
 
     fs::write(
         workspace_path_stamp(&control_dir),
@@ -579,6 +580,7 @@ pub(super) fn provision_with_workspace_reclamation(
             .binary_identity(&binary_identity)
             .handshake_token(&handshake_token)
             .expected_model(DEFAULT_PROFILE_MODEL)
+            .maybe_workspace_agents_identity(workspace_agents_identity)
             .build(),
     )?;
 

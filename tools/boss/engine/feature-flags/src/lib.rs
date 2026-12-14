@@ -604,6 +604,22 @@ impl FeatureFlagsStore {
         self.get(name).unwrap_or(false)
     }
 
+    /// Read `name` from the override file without loading or writing the
+    /// state-since sidecar. Missing, unreadable, or unparseable files fall
+    /// back to the registry default. Unknown names are `false`.
+    pub fn peek_enabled(&self, name: &str) -> bool {
+        let Some(spec) = self.flags.iter().find(|spec| spec.name == name) else {
+            return false;
+        };
+        match std::fs::read_to_string(&self.path) {
+            Ok(contents) => toml::from_str::<FileShape>(&contents)
+                .ok()
+                .and_then(|parsed| parsed.flags.get(name).copied())
+                .unwrap_or(spec.default_enabled),
+            Err(_) => spec.default_enabled,
+        }
+    }
+
     /// Read a flag and its change generation together. Successful value changes
     /// remain observable even when a flag is toggled twice between reads.
     pub fn value_and_generation(&self, name: &str) -> (bool, u64) {

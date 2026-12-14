@@ -3,6 +3,7 @@
 //! a later run reclaim our empty directories without accepting foreign config.
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -49,7 +50,7 @@ struct Ownership {
     gitignore_identity: Option<(u64, u64)>,
 }
 
-fn receipt_path(workspace: &Path, ownership_root: &Path) -> PathBuf {
+pub(super) fn receipt_path(workspace: &Path, ownership_root: &Path) -> PathBuf {
     let key = super::integrity::workspace_root_key(&[workspace.to_path_buf()]);
     ownership_root.join(format!("{key}.json"))
 }
@@ -71,8 +72,14 @@ fn read(workspace: &Path, ownership_root: &Path) -> anyhow::Result<Option<Owners
     }
     super::home::check_private_entry(&path)?;
     let ownership: Ownership = serde_json::from_slice(&fs::read(path)?)?;
+    let canonical = match fs::canonicalize(workspace) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            anyhow::bail!("Kiro workspace ownership path missing");
+        }
+        result => result?,
+    };
     ensure!(
-        ownership.workspace == fs::canonicalize(workspace)?,
+        ownership.workspace == canonical,
         "Kiro workspace ownership path mismatch"
     );
     Ok(Some(ownership))
@@ -105,9 +112,12 @@ pub(super) fn prepare(workspace: &Path, run_id: &str) -> anyhow::Result<PathBuf>
     let receipt_parent = receipt.parent().context("workspace ownership parent")?;
     fs::create_dir_all(receipt_parent)?;
     super::home::check_private_entry(receipt_parent)?;
-    // Publish the receipt before exposing any new workspace directory. A crash
-    // between publication and rename is also recoverable; absence is harmless.
-    let staging = tempfile::tempdir_in(receipt_parent)?;
+    // Stage on the workspace filesystem so rename/hard_link cannot EXDEV.
+    // A crash leaves a `.boss-kiro-stage-*` directory in the workspace root,
+    // which the integrity check does not refuse.
+    let staging = tempfile::Builder::new()
+        .prefix(".boss-kiro-stage-")
+        .tempdir_in(workspace)?;
     let staged_root = staging.path().join("kiro");
     fs::create_dir(&staged_root)?;
     let agents = staged_root.join("agents");
@@ -132,7 +142,41 @@ pub(super) fn prepare(workspace: &Path, run_id: &str) -> anyhow::Result<PathBuf>
             None
         },
     };
+    // Publish the receipt before exposing any new workspace directory. A crash
+    // between publication and rename is recoverable; absence is harmless.
     boss_engine_utils::atomic_blob::write_blob_atomic_with_mode(&receipt, &serde_json::to_vec(&ownership)?, 0o600)?;
+    if let Err(error) = publish_staged_entries(
+        workspace,
+        created_root,
+        created_gitignore,
+        &staged_root,
+        &agents,
+        &root,
+        &ignore,
+    ) {
+        // Agents already landed: keep the receipt so a later reclaim can take
+        // the recorded directory. Never copy after recording an inode.
+        if created_root || !root.join("agents").exists() {
+            let _ = fs::remove_file(&receipt);
+        }
+        return Err(error).context("publishing Kiro workspace directories");
+    }
+    Ok(ownership_root)
+}
+
+fn publish_staged_entries(
+    #[cfg_attr(not(test), allow(unused_variables))] workspace: &Path,
+    created_root: bool,
+    created_gitignore: bool,
+    staged_root: &Path,
+    agents: &Path,
+    root: &Path,
+    ignore: &Path,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::take_publish_exdev(workspace) {
+        return Err(io::Error::new(io::ErrorKind::CrossesDevices, "cross-device link"));
+    }
     if created_root {
         fs::rename(staged_root, root)?;
     } else {
@@ -141,12 +185,29 @@ pub(super) fn prepare(workspace: &Path, run_id: &str) -> anyhow::Result<PathBuf>
             fs::hard_link(staged_root.join(".gitignore"), ignore)?;
         }
     }
-    Ok(ownership_root)
+    Ok(())
 }
 
 /// Remove only empty owned directories. A replaced directory, a symlink or any
 /// foreign file makes cleanup fail closed, retaining both content and receipt.
 pub(super) fn reclaim(workspace: &Path, run_id: Option<&str>, ownership_root: &Path) -> anyhow::Result<()> {
+    let receipt = receipt_path(workspace, ownership_root);
+    if !workspace.exists() {
+        match fs::remove_file(&receipt) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result.map_err(Into::into),
+        }
+    } else {
+        reclaim_existing(workspace, run_id, ownership_root, &receipt)
+    }
+}
+
+fn reclaim_existing(
+    workspace: &Path,
+    run_id: Option<&str>,
+    ownership_root: &Path,
+    receipt: &Path,
+) -> anyhow::Result<()> {
     let Some(ownership) = read(workspace, ownership_root)? else {
         return Ok(());
     };
@@ -155,16 +216,38 @@ pub(super) fn reclaim(workspace: &Path, run_id: Option<&str>, ownership_root: &P
     }
     let root = workspace.join(".kiro");
     let agents = root.join("agents");
-    if fs::symlink_metadata(&root).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
-        fs::remove_file(receipt_path(workspace, ownership_root))?;
+    if fs::symlink_metadata(&root).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        fs::remove_file(receipt)?;
         return Ok(());
     }
-    ensure!(
-        ownership.directories.root.matches(&root),
-        "Kiro workspace ownership changed: {}",
-        root.display()
-    );
-    if fs::symlink_metadata(&agents).is_ok() {
+    let agents_present = fs::symlink_metadata(&agents).is_ok();
+    let stale = !ownership.directories.root.matches(&root)
+        || gitignore_identity_mismatch(&ownership, &root)?
+        || (agents_present && !ownership.directories.agents.matches(&agents));
+    if stale {
+        if run_id.is_none() && !agents_present && kiro_tree_is_only_allowed_gitignore(&root)? {
+            fs::remove_file(receipt)?;
+            return Ok(());
+        }
+        ensure!(
+            ownership.directories.root.matches(&root),
+            "Kiro workspace ownership changed: {}",
+            root.display()
+        );
+        if agents_present {
+            ensure!(
+                ownership.directories.agents.matches(&agents),
+                "Kiro workspace ownership changed: {}",
+                agents.display()
+            );
+        }
+        ensure!(
+            !gitignore_identity_mismatch(&ownership, &root)?,
+            "Kiro workspace gitignore changed: {}",
+            root.join(".gitignore").display()
+        );
+    }
+    if agents_present {
         ensure!(
             ownership.directories.agents.matches(&agents),
             "Kiro workspace ownership changed: {}",
@@ -190,6 +273,57 @@ pub(super) fn reclaim(workspace: &Path, run_id: Option<&str>, ownership_root: &P
     if ownership.created_root {
         fs::remove_dir(&root)?;
     }
-    fs::remove_file(receipt_path(workspace, ownership_root))?;
+    fs::remove_file(receipt)?;
     Ok(())
+}
+
+fn gitignore_identity_mismatch(ownership: &Ownership, root: &Path) -> anyhow::Result<bool> {
+    let Some(identity) = ownership.gitignore_identity else {
+        return Ok(false);
+    };
+    let ignore = root.join(".gitignore");
+    match fs::symlink_metadata(&ignore) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("stat Kiro workspace gitignore"),
+        Ok(meta) => Ok(!(meta.is_file() && (meta.dev(), meta.ino()) == identity && fs::read(&ignore)? == b"*\n")),
+    }
+}
+
+fn kiro_tree_is_only_allowed_gitignore(root: &Path) -> anyhow::Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if entry.file_name() == ".gitignore" && meta.is_file() && fs::read(&path)? == b"*\n" {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub fn fail_next_publish_exdev(workspace: &Path) {
+        let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        PENDING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(workspace);
+    }
+
+    pub fn take_publish_exdev(workspace: &Path) -> bool {
+        let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending
+            .iter()
+            .position(|path| *path == workspace)
+            .map(|index| pending.remove(index))
+            .is_some()
+    }
 }

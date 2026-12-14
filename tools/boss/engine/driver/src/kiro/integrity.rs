@@ -374,6 +374,7 @@ pub struct KiroIntegrityArtifactsInput<'a> {
     pub expected_model: &'a str,
     pub expected_effort: Option<&'a str>,
     pub resume_session_id: Option<&'a str>,
+    pub workspace_agents_identity: Option<super::workspace::WorkspaceDirectories>,
 }
 
 pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> anyhow::Result<KiroIntegrityManifest> {
@@ -435,7 +436,7 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
         .posture(KiroWorkerPosture::for_kind(input.worker_kind))
         .workspace_path(workspace_abs)
         .workspace_key(ws_key)
-        .maybe_workspace_agents_identity(super::workspace::owned_agents(input.workspace_path)?)
+        .maybe_workspace_agents_identity(input.workspace_agents_identity.clone())
         .kiro_home(input.kiro_home.to_path_buf())
         .process_home(input.process_home.to_path_buf())
         .control_dir(input.control_dir.to_path_buf())
