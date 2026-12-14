@@ -18,7 +18,16 @@ fn requested_card() -> Task {
 }
 
 fn rendered_copy(task: &Task, summary: &str, responsibility: &str) -> MergePopoverStatus {
-    let status = resolve(task, None);
+    rendered_copy_with_hold(task, None, summary, responsibility)
+}
+
+fn rendered_copy_with_hold(
+    task: &Task,
+    review_hold: Option<&TaskRuntime>,
+    summary: &str,
+    responsibility: &str,
+) -> MergePopoverStatus {
+    let status = resolve(task, review_hold);
     assert_eq!(status.summary, summary);
     assert_eq!(status.next_step.as_deref(), Some(responsibility));
     // These are the two text blocks rendered by the merge popover. The detail
@@ -29,6 +38,7 @@ fn rendered_copy(task: &Task, summary: &str, responsibility: &str) -> MergePopov
     assert!(!status.detail.contains("you do not need"), "{rendered}");
     assert!(!status.detail.contains("Nothing is needed"), "{rendered}");
     assert!(!status.detail.contains("before taking further action"), "{rendered}");
+    assert!(!status.detail.contains("Wait for"), "{rendered}");
     status
 }
 
@@ -67,6 +77,61 @@ fn review_copy_assigns_responsibility_once() {
             "Waiting on Boss. Nothing is needed from you.",
         );
     }
+}
+
+#[test]
+fn quota_hold_copy_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.ai_review_state = Some("review_queued".into());
+    for (reason, label) in [
+        ("driver_quota", "Waiting for driver quota reset"),
+        ("provider_rate_limit", "Provider rate limit"),
+    ] {
+        let runtime = TaskRuntime::builder()
+            .work_item_id("card")
+            .dispatch_wait_reason(reason)
+            .dispatch_wait_label(label)
+            .build();
+        let status = rendered_copy_with_hold(
+            &task,
+            Some(&runtime),
+            "Merge: AI review has not started",
+            "Waiting on the dispatch hold. Nothing is needed from you.",
+        );
+        assert!(status.detail.contains(label), "{}", status.detail);
+        assert!(
+            status
+                .detail
+                .contains("The review starts when provider quota is available."),
+            "{}",
+            status.detail
+        );
+    }
+}
+
+#[test]
+fn cli_admission_hold_copy_assigns_responsibility_once() {
+    let mut task = requested_card();
+    task.ai_review_state = Some("review_queued".into());
+    let runtime = TaskRuntime::builder()
+        .work_item_id("card")
+        .dispatch_wait_reason("driver_cli_admission")
+        .dispatch_wait_label("Waiting for claude CLI admission: sign-in required")
+        .build();
+    let status = rendered_copy_with_hold(
+        &task,
+        Some(&runtime),
+        "Merge: AI review has not started",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains("sign-in required"), "{}", status.detail);
+    assert!(
+        status
+            .detail
+            .contains("The review starts once a driver's CLI is admitted."),
+        "{}",
+        status.detail
+    );
 }
 
 #[test]

@@ -488,7 +488,7 @@ enum BossCardStatusCapture {
         revising.hasInProgressRevision = true
         revising.mergePopoverStatus = WorkMergePopoverStatus(
             summary: "Merge: updating the pull request",
-            detail: "Boss is working on changes. Wait for the updated pull request and its review before taking further action.",
+            detail: "Boss is updating the pull request.",
             tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
         )
         var checks = baseTask(id: "mp-9", name: "Merge requested; checks running", number: 4340)
@@ -520,7 +520,7 @@ enum BossCardStatusCapture {
         conflictRunning.reviewBlockedReason = "Boss is resolving a merge conflict"
         conflictRunning.mergePopoverStatus = WorkMergePopoverStatus(
             summary: "Merge: resolving conflicts",
-            detail: "Boss is fixing the merge conflict. You do not need to do anything yet.",
+            detail: "Boss is fixing the merge conflict.",
             tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
         )
         let conflictRunningContext = WorkCardSnapshotContext(
@@ -561,7 +561,7 @@ enum BossCardStatusCapture {
         conflictRetried.reviewBlockedReason = "Boss is resolving a merge conflict"
         conflictRetried.mergePopoverStatus = WorkMergePopoverStatus(
             summary: "Merge: resolving conflicts",
-            detail: "Boss is fixing the merge conflict (Resolve merge conflict against main is running). You do not need to do anything yet.",
+            detail: "Boss is fixing the merge conflict (Resolve merge conflict against main is running).",
             tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you.",
             runningRevisionID: "rev-conflict-4278"
         )

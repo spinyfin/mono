@@ -397,7 +397,13 @@ fn runtime_dispatch_hold_is_rendered_in_the_engine_status() {
     quota_runtime.dispatch_wait_reason = Some("driver_quota".into());
     quota_runtime.dispatch_wait_label = Some("Provider quota exhausted".into());
     let quota = resolve(&tasks[0], Some(&quota_runtime));
-    assert!(quota.detail.contains("Wait for provider quota"));
+    assert!(
+        quota
+            .detail
+            .contains("The review starts when provider quota is available."),
+        "{}",
+        quota.detail
+    );
     let mut admission_runtime = runtime.clone();
     admission_runtime.dispatch_wait_reason = Some("driver_cli_admission".into());
     admission_runtime.dispatch_wait_label = Some("Waiting for claude CLI admission: sign-in required".into());
@@ -407,7 +413,7 @@ fn runtime_dispatch_hold_is_rendered_in_the_engine_status() {
     assert!(
         admission
             .detail
-            .contains("Wait for the driver's CLI to be admitted again"),
+            .contains("The review starts once a driver's CLI is admitted."),
         "{}",
         admission.detail
     );
@@ -993,7 +999,11 @@ fn ended_rereview_keeps_dispatch_and_quota_holds_actionable() {
         );
         for (reason, label, action) in [
             ("dispatch_paused", "Dispatch is paused", "Resume dispatch"),
-            ("driver_quota", "Provider quota exhausted", "Wait for provider quota"),
+            (
+                "driver_quota",
+                "Provider quota exhausted",
+                "The review starts when provider quota is available.",
+            ),
         ] {
             let runtime = TaskRuntime::builder()
                 .work_item_id("card")

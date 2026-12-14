@@ -16,7 +16,7 @@ final class WorkCardStatusTests: XCTestCase {
         card.ciRequiredDetail = #"[{"name":"Swift","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1"}]"#
         card.mergePopoverStatus = WorkMergePopoverStatus.parse([
             "summary": "Merge: resolving conflicts",
-            "detail": "Boss is fixing the merge conflict. You do not need to do anything yet.",
+            "detail": "Boss is fixing the merge conflict.",
             "tone": "progress"
         ])
         let merge = status(card, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
@@ -2642,7 +2642,7 @@ final class WorkCardStatusTests: XCTestCase {
         resolving.mergeQueueState = "resolving_conflicts"
         resolving.mergePopoverStatus = WorkMergePopoverStatus.parse([
             "summary": "Merge: resolving conflicts",
-            "detail": "Boss is fixing the merge conflict. You do not need to do anything yet.",
+            "detail": "Boss is fixing the merge conflict.",
             "tone": "progress"
         ])
         let merge = status(resolving, .merge)

@@ -6,8 +6,8 @@
 //! outside Boss says so. `merge_popover_invariant_tests.rs` holds that across
 //! every reason a merge request can end.
 use boss_engine_storage_values::dispatch_wait::{
-    DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_FOCUS_MODE,
-    actor_for_wait_reason,
+    DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, actor_for_wait_reason,
 };
 use boss_protocol::{
     MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
@@ -177,7 +177,7 @@ fn review_hold_next(reason: &str) -> (MergeStep, &'static str, &'static str) {
         // person what clears the hold.
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION => (
             MergeStep::Boss,
-            "Wait for the driver's CLI to be admitted again, or select a provider whose CLI is available.",
+            "The review starts once a driver's CLI is admitted.",
             "progress",
         ),
         DISPATCH_WAIT_REASON_FOCUS_MODE => (
@@ -193,8 +193,11 @@ fn review_hold_next(reason: &str) -> (MergeStep, &'static str, &'static str) {
             ),
             NEXT_ACTOR_EXTERNAL => (
                 MergeStep::External("the dispatch hold"),
-                if matches!(reason, "driver_quota" | "provider_rate_limit") {
-                    "Wait for provider quota to become available."
+                if matches!(
+                    reason,
+                    DISPATCH_WAIT_REASON_DRIVER_QUOTA | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
+                ) {
+                    "The review starts when provider quota is available."
                 } else {
                     "Boss starts the review when the dispatch hold clears."
                 },
