@@ -213,9 +213,24 @@ struct ParagraphBlock<'a> {
 fn paragraph_blocks(contents: &str) -> Vec<ParagraphBlock<'_>> {
     let mut blocks = Vec::new();
     let mut current: Option<ParagraphBlock<'_>> = None;
+    let mut fence = None;
 
     for (index, line) in contents.lines().enumerate() {
-        if line.trim().is_empty() {
+        let marker = fence_marker(line);
+        if let Some((character, length)) = fence {
+            if let Some((closing_character, closing_length, rest)) = marker
+                && closing_character == character
+                && closing_length >= length
+                && rest.trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((character, length, _)) = marker {
+            fence = Some((character, length));
+        }
+        if marker.is_some() || line.trim().is_empty() {
             if let Some(block) = current.take() {
                 blocks.push(block);
             }
@@ -237,6 +252,20 @@ fn paragraph_blocks(contents: &str) -> Vec<ParagraphBlock<'_>> {
     }
 
     blocks
+}
+
+/// Recognize fence markers with at most three leading spaces.
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let character = *trimmed.as_bytes().first()?;
+    if !matches!(character, b'`' | b'~') {
+        return None;
+    }
+    let length = trimmed.bytes().take_while(|&byte| byte == character).count();
+    (length >= 3).then(|| (character, length, &trimmed[length..]))
 }
 
 fn first_paragraph_after_h1(contents: &str) -> Option<ParagraphBlock<'_>> {
@@ -334,6 +363,55 @@ mod tests {
         assert!(findings.iter().any(|f| f.message.contains("Date:")));
         assert!(findings.iter().any(|f| f.message.contains("Task:")));
         assert!(findings.iter().any(|f| f.message.contains("Verdict:")));
+    }
+
+    #[tokio::test]
+    async fn ignores_metadata_inside_fenced_code() {
+        for opener in ["```http", "~~~http", "   ````http", "  ~~~~http"] {
+            let fence = opener.trim_start().trim_end_matches("http");
+            let contents = format!("# Title\n\n{opener}\nDate: today\n\nTask: example\nVerdict: success\n{fence}\n");
+            let findings = run_check(&contents).await;
+            assert!(findings.is_empty(), "{opener}: {findings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_prose_before_and_after_fences_with_original_line_numbers() {
+        for fence in ["```", "~~~"] {
+            let contents = format!(
+                "# Title\n\nIntro.\nDate: before\n{fence}http\nDate: ignored\n{fence}\nDate: after\nMore prose.\n"
+            );
+            let findings = run_check(&contents).await;
+            let lines: Vec<_> = findings.iter().map(|f| f.location.as_ref().unwrap().line).collect();
+            assert_eq!(lines, vec![Some(4), Some(8)], "{findings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unclosed_fences_ignore_metadata_to_end_of_file() {
+        for opener in ["```http", "~~~http"] {
+            let contents = format!("# Title\n\n{opener}\nDate: today\nTask: example\nVerdict: success\n");
+            let findings = run_check(&contents).await;
+            assert!(findings.is_empty(), "{findings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_matching_fences_of_sufficient_length_close_code_blocks() {
+        for (opener, closer) in [("````http", "`````"), ("~~~~http", "~~~~~")] {
+            let contents = format!(
+                "# Title\n\n{opener}\n```\n~~~\n    {closer}\n{closer}text\nDate: ignored\nTask: ignored\n{closer}\nDate: prose\nContinuation.\n"
+            );
+            let findings = run_check(&contents).await;
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].location.as_ref().unwrap().line, Some(11));
+        }
+    }
+
+    #[tokio::test]
+    async fn four_space_indentation_does_not_open_a_fence() {
+        let findings = run_check("# Title\n\n    ```http\nDate: prose\nContinuation.\n").await;
+        assert_eq!(findings.len(), 1, "{findings:?}");
     }
 
     #[tokio::test]
