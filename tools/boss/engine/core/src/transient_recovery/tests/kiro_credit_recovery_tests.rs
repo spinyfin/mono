@@ -1,9 +1,12 @@
 use super::*;
 use crate::driver::kiro::credit_rate_limit::MESSAGE;
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct KiroNudger {
     pane: String,
     fail: bool,
+    verified: bool,
     nudged: tokio::sync::Mutex<Vec<String>>,
     captures: std::sync::atomic::AtomicUsize,
     interrupts: std::sync::atomic::AtomicUsize,
@@ -11,6 +14,9 @@ struct KiroNudger {
 
 #[async_trait]
 impl WorkerNudger for KiroNudger {
+    fn verified_kiro_resume_enabled(&self) -> bool {
+        self.verified
+    }
     async fn capture_worker(&self, _: &str) -> Result<String, String> {
         self.captures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.pane.clone())
@@ -106,6 +112,7 @@ impl Fixture {
         KiroNudger {
             pane: refusal_pane(),
             fail,
+            verified: true,
             nudged: Default::default(),
             captures: Default::default(),
             interrupts: Default::default(),
@@ -189,6 +196,7 @@ async fn ordinary_idle_does_not_hold_or_resume() {
     let nudger = KiroNudger {
         pane: "> ask a question or describe a task".into(),
         fail: false,
+        verified: true,
         nudged: Default::default(),
         captures: Default::default(),
         interrupts: Default::default(),
@@ -207,6 +215,7 @@ async fn native_error_is_preferred_and_needs_no_pane_text() {
     let nudger = KiroNudger {
         pane: String::new(),
         fail: false,
+        verified: true,
         nudged: Default::default(),
         captures: Default::default(),
         interrupts: Default::default(),

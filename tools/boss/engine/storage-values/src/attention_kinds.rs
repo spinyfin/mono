@@ -1029,6 +1029,12 @@ declare_attention_kinds! {
          unknown; the generic reconciler's run-start evidence would leave the warning up for the rest \
          of a recovered run.";
 
+    /// Bounded in-place Kiro network retries stopped without releasing the worker.
+    KIRO_NETWORK_RECOVERY_ATTENTION_KIND = "kiro_network_recovery_unconfirmed",
+        ClearedBy::OwningExecutionTerminal,
+        "The recovery producer clears this on substantive progress in the same session; \
+         settlement also clears it when the preserved execution ends.";
+
     /// Attention-item `kind` raised when the engine stops auto-resuming a
     /// worker because the transient-error retry cap was reached.
     ATTENTION_KIND_RECOVERY_EXHAUSTED = "worker_recovery_exhausted",

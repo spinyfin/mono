@@ -23,6 +23,7 @@ use super::*;
 
 mod credit_recovery;
 mod kiro_turn_attribution;
+mod resume_transport;
 
 use std::ffi::OsString;
 use std::path::Path;

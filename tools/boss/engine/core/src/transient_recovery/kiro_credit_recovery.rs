@@ -52,6 +52,11 @@ struct Recovery {
     network_attempts: u32,
     #[serde(default)]
     network_turn: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    network_escalated: bool,
+    #[serde(default)]
+    delivery_error: Option<String>,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -154,7 +159,11 @@ pub(super) async fn recover(
                 Some(text) => {
                     note_pane_capture(cx.throttle, &execution.id, now);
                     pane_busy = pane_is_busy(&text);
-                    let observation = pane_observation(&text);
+                    let observation = if cx.nudger.verified_kiro_resume_enabled() {
+                        pane_observation(&text)
+                    } else {
+                        crate::driver::kiro::turn_failure::legacy_pane_observation(&text)
+                    };
                     pane_absent = observation.is_none();
                     observation.map(|(text, pane_identity)| {
                         let identity = if is_network_failure(&text) {
