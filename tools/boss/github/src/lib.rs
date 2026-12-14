@@ -240,23 +240,6 @@ impl DirectGitHubError {
 /// point cost is not recoverable from them, so
 /// [`boss_gh_telemetry::parse_rate_limit_headers`] reports no cost for
 /// that bucket rather than inventing one.
-/// Error from a direct HTTP call through [`send_instrumented`]: either
-/// runtime GitHub traffic is paused (no request sent) or `reqwest`
-/// reported a transport/protocol error.
-#[derive(Debug, thiserror::Error)]
-pub enum DirectGitHubError {
-    #[error("{0}")]
-    Paused(#[from] GitHubPausedError),
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
-}
-
-impl DirectGitHubError {
-    pub fn is_paused(&self) -> bool {
-        matches!(self, Self::Paused(_))
-    }
-}
-
 pub async fn send_instrumented(
     builder: reqwest::RequestBuilder,
     method: &str,

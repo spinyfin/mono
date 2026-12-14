@@ -439,6 +439,18 @@ extension EngineClient {
         ])
     }
 
+    /// Clear one feature flag's stored override so it reads the registry
+    /// default again. Engine replies with `feature_flag_set` carrying the
+    /// effective value now in force. Used by Resume GitHub, matching
+    /// `bossctl github resume`.
+    @discardableResult
+    func sendUnsetFeatureFlag(name: String) -> String? {
+        sendLine([
+            "type": "unset_feature_flag",
+            "name": name,
+        ])
+    }
+
     /// Report the capability IDs compiled into this build to the
     /// engine, with the transport's own capability. The engine interleaves
     /// large frames only for a connection that has sent this, so the client

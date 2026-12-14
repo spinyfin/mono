@@ -656,7 +656,7 @@ private struct WindowContentView: View, @MainActor Equatable {
                 EngineHealthBanner(
                     issues: model.bannerHealthIssues,
                     onUnpauseDispatch: { model.resumeDispatch() },
-                    onResumeGitHubTraffic: { _ = model.setFeatureFlag(name: "github_api_traffic", enabled: true) }
+                    onResumeGitHubTraffic: { model.resumeGitHubTraffic() }
                 )
                 .transition(bannerTransition)
             }
