@@ -377,14 +377,166 @@ final class ReviewGuideTests: XCTestCase {
         var sent = 0
         model.engine.outboundRecorder = { _ in sent += 1 }
         let task = Self.makeTask(id: "task_1", readableVersionId: nil)
+        model.taskIndexByID = [task.id: task]
         model.retryingReviewGuideRootTaskIDs.insert(task.id)
         model.generateReviewGuide(for: task)
         XCTAssertEqual(sent, 0)
         model.reviewGuideRequests["request"] = task.id
         model.applyEventForTest(.workError(message: "source access refused", requestId: "request"))
         XCTAssertEqual(model.reviewGuideRequestErrors[task.id], "source access refused")
-        XCTAssertNil(model.workErrorMessage)
+        XCTAssertNil(model.workErrorMessage, "Review card surfaces the error inline without a redundant banner")
         XCTAssertFalse(model.retryingReviewGuideRootTaskIDs.contains(task.id))
+    }
+
+    func testNonReviewCardGenerationErrorsSurfaceInWorkErrorMessage() {
+        let model = makeModel()
+        var doneTask = Self.makeTask(id: "done_task", readableVersionId: nil)
+        doneTask.status = "done"
+        model.taskIndexByID = [doneTask.id: doneTask]
+
+        model.retryingReviewGuideRootTaskIDs.insert(doneTask.id)
+        model.reviewGuideRequests["req_work_err"] = doneTask.id
+        model.applyEventForTest(.workError(message: "capture failed", requestId: "req_work_err"))
+        XCTAssertEqual(model.reviewGuideRequestErrors[doneTask.id], "capture failed")
+        XCTAssertEqual(model.workErrorMessage, "capture failed")
+        let headerValue = ReviewHeaderValue(model: model, rootID: doneTask.id, seriesID: nil, inline: true)
+        XCTAssertEqual(headerValue.reviewGuideRequestError, "capture failed")
+
+        model.workErrorMessage = nil
+        model.retryingReviewGuideRootTaskIDs.insert(doneTask.id)
+        model.reviewGuideRequests["req_err"] = doneTask.id
+        model.applyEventForTest(.error(message: "transport failure", requestId: "req_err"))
+        XCTAssertEqual(model.reviewGuideRequestErrors[doneTask.id], "transport failure")
+        XCTAssertEqual(model.workErrorMessage, "transport failure")
+
+        model.workErrorMessage = nil
+        model.retryingReviewGuideRootTaskIDs.insert(doneTask.id)
+        model.applyEventForTest(.reviewGuideGenerationRefused(
+            rootTaskId: doneTask.id,
+            reason: "doc_only",
+            message: "doc PR refused",
+            requestId: "req_refused"
+        ))
+        XCTAssertEqual(model.reviewGuideRequestErrors[doneTask.id], "doc PR refused")
+        XCTAssertEqual(model.workErrorMessage, "doc PR refused")
+    }
+
+    func testDisconnectErrorReconcilesWhenEngineProgressesAndPublishes() {
+        let model = makeModel()
+        let product = WorkProduct(
+            id: "prod_test",
+            name: "Test",
+            slug: "test",
+            description: "",
+            status: "active",
+            createdAt: "2026-05-14T00:00:00Z",
+            updatedAt: "2026-05-14T00:00:00Z"
+        )
+        var task = Self.makeTask(id: "root", readableVersionId: nil)
+        task.reviewGuideLifecycle = nil
+        model.applyWorkTree(
+            product: product, projects: [], tasks: [task], chores: [],
+            taskRuntimes: [], dependencies: [], ideas: [],
+            attentionItems: [], attentionGroups: [], attentionMembers: []
+        )
+
+        func snapshot(_ current: WorkTask) -> WorkCardSnapshot {
+            model.workCardSnapshot(
+                for: current, column: .review, isSelected: false, isFrontierHighlighted: false,
+                boardStyle: .classic, liveState: nil
+            )
+        }
+
+        // Disconnect while Generate is in flight records a client error.
+        model.retryingReviewGuideRootTaskIDs.insert(task.id)
+        model.reviewGuideRequests["req_1"] = task.id
+        model.applyEventForTest(.disconnected)
+        XCTAssertEqual(model.reviewGuideRequestErrors[task.id], "Connection lost. Reconnect and retry.")
+        XCTAssertEqual(snapshot(task).reviewGuidePresentation?.kind, .failed)
+
+        // An unrelated task update with identical review-guide state preserves the error.
+        var unrelated = task
+        unrelated.ciRequiredState = "passed"
+        model.handleUpdatedWorkItem(.task(unrelated))
+        XCTAssertEqual(model.reviewGuideRequestErrors[task.id], "Connection lost. Reconnect and retry.")
+        XCTAssertEqual(snapshot(unrelated).reviewGuidePresentation?.kind, .failed)
+
+        // Reconnect full snapshot showing engine progress clears the stale client error.
+        var generating = unrelated
+        generating.reviewGuideLifecycle = "generating"
+        model.applyWorkTree(
+            product: product, projects: [], tasks: [generating], chores: [],
+            taskRuntimes: [], dependencies: [], ideas: [],
+            attentionItems: [], attentionGroups: [], attentionMembers: []
+        )
+        XCTAssertNil(model.reviewGuideRequestErrors[task.id])
+        XCTAssertEqual(snapshot(generating).reviewGuidePresentation?.kind, .generating)
+
+        // Engine publication transitions cleanly to ready.
+        var ready = generating
+        ready.reviewGuideLifecycle = "ready"
+        ready.reviewGuideReadableVersionId = "prgv_1"
+        model.handleUpdatedWorkItem(.task(ready))
+        XCTAssertNil(model.reviewGuideRequestErrors[task.id])
+        XCTAssertEqual(snapshot(ready).reviewGuidePresentation?.kind, .ready)
+        XCTAssertEqual(snapshot(ready).reviewGuidePresentation?.readableVersionId, "prgv_1")
+    }
+
+    func testOnOpenQueuedReplyClearsStaleClientRequestError() {
+        let model = makeModel()
+        model.reviewGuideOpenRequests = ["open-request"]
+        model.reviewGuideRequestErrors["root"] = "Connection lost. Reconnect and retry."
+        let attempt = ReviewGuideAttempt(
+            id: "attempt", seriesId: "series", comparisonId: "comparison",
+            requestEpoch: 1, status: "queued", error: nil
+        )
+        model.applyEventForTest(.reviewGuideRetryQueued(
+            rootTaskId: "root", attempt: attempt, alreadyRequested: false, requestId: "open-request"
+        ))
+        XCTAssertNil(model.reviewGuideRequestErrors["root"])
+        XCTAssertTrue(model.reviewGuideOpenRequests.isEmpty)
+    }
+
+    func testRetryOrGenerateUsesIncrementalRetryOnlyForEngineRefreshFailure() {
+        let model = makeModel()
+        var sentTypes: [String] = []
+        model.engine.outboundRecorder = { payload in
+            if let type = payload["type"] as? String {
+                sentTypes.append(type)
+            }
+        }
+
+        // Engine-recorded refresh failure on an existing series with a captured comparison -> retry_review_guide.
+        var refreshFailed = Self.makeTask(id: "task_refresh", readableVersionId: "prgv_1")
+        refreshFailed.reviewGuideLifecycle = "failed"
+        refreshFailed.reviewGuideSelectedComparisonId = "prgc_2"
+        model.retryOrGenerateReviewGuide(for: refreshFailed)
+        XCTAssertEqual(sentTypes.last, "retry_review_guide")
+        model.retryingReviewGuideRootTaskIDs.removeAll()
+        model.reviewGuideRequestErrors.removeAll()
+
+        // Client request error -> generate_review_guide.
+        model.reviewGuideRequestErrors[refreshFailed.id] = "Connection lost. Reconnect and retry."
+        model.retryOrGenerateReviewGuide(for: refreshFailed)
+        XCTAssertEqual(sentTypes.last, "generate_review_guide")
+        model.retryingReviewGuideRootTaskIDs.removeAll()
+        model.reviewGuideRequestErrors.removeAll()
+
+        // No captured comparison -> generate_review_guide (Retry would return NoComparison).
+        var noComparison = Self.makeTask(id: "task_no_comp", readableVersionId: "prgv_1")
+        noComparison.reviewGuideLifecycle = "failed"
+        noComparison.reviewGuideSelectedComparisonId = nil
+        model.retryOrGenerateReviewGuide(for: noComparison)
+        XCTAssertEqual(sentTypes.last, "generate_review_guide")
+        model.retryingReviewGuideRootTaskIDs.removeAll()
+        model.reviewGuideRequestErrors.removeAll()
+
+        // Initial generation failure with no readable version -> generate_review_guide.
+        var initialFailed = Self.makeTask(id: "task_initial", readableVersionId: nil)
+        initialFailed.reviewGuideLifecycle = "failed"
+        initialFailed.reviewGuideSelectedComparisonId = "prgc_1"
+        model.retryOrGenerateReviewGuide(for: initialFailed)
+        XCTAssertEqual(sentTypes.last, "generate_review_guide")
     }
 
     func testOpenReviewGuideNoOpWithoutReadableVersion() {

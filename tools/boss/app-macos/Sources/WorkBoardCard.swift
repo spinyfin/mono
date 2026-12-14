@@ -118,15 +118,15 @@ struct WorkBoardCardItem: View {
         let onOpenReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation?.showsDocumentButton == true
             ? { model.openReviewGuide(for: task) }
             : nil
-        let onRetryReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation.map { $0.showsRetry || $0.showsGenerate } == true
-            ? { model.generateReviewGuide(for: task) }
-            : nil
-        let reviewGuideMenuPresentation = ReviewGuideCardPresentation.from(
-            lifecycle: task.reviewGuideLifecycle,
-            readableVersionId: task.reviewGuideReadableVersionId,
-            staleSource: task.reviewGuideStaleSource ?? false,
-            error: task.reviewGuideError
-        )
+        let onRetryReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation.flatMap { presentation in
+            if presentation.showsRetry {
+                return { model.retryOrGenerateReviewGuide(for: task) }
+            }
+            if presentation.showsGenerate {
+                return { model.generateReviewGuide(for: task) }
+            }
+            return nil
+        }
         let onOpenDesignDoc: (() -> Void)? = {
             guard snapshot.showsDesignDocAffordance else { return nil }
             return { model.openWorkItemDoc(task) }
@@ -298,6 +298,13 @@ struct WorkBoardCardItem: View {
                     openWindow(id: "transcript-viewer", value: TranscriptViewerRef(taskId: task.id))
                 }
                 if let title = task.generateReviewGuideMenuTitle {
+                    let requestError = model.reviewGuideRequestErrors[task.id]
+                    let reviewGuideMenuPresentation = ReviewGuideCardPresentation.from(
+                        lifecycle: requestError != nil ? "failed" : task.reviewGuideLifecycle,
+                        readableVersionId: task.reviewGuideReadableVersionId,
+                        staleSource: task.reviewGuideStaleSource ?? false,
+                        error: requestError ?? task.reviewGuideError
+                    )
                     if let failureTitle = reviewGuideMenuPresentation?.contextMenuFailureTitle {
                         Button(failureTitle) {}
                             .disabled(true)

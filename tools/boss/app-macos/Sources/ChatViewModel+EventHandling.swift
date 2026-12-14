@@ -148,7 +148,10 @@ extension ChatViewModel {
             // without this the Retry button stays a permanent no-op for
             // that task for the rest of the session.
             reviewGuideOpenRequests.removeAll()
-            failReviewGuideRequests(message: "Connection lost. Reconnect and retry.")
+            failReviewGuideRequests(
+                message: "Connection lost. Reconnect and retry.",
+                surfaceOffReviewBanner: false
+            )
             // A `get_review_guide_content` request in flight when the link
             // drops can never complete; without this the viewer stays
             // `.loading` for the rest of the session, so fail it with a
@@ -411,7 +414,9 @@ extension ChatViewModel {
             // a merge/CI failure as to the guide fetch, and painting it
             // into the markdown window would misattribute it.
             failLoadingReviewGuideViewerIfRequestMatches(message: message, requestId: requestId)
-            if requestId == nil { failReviewGuideRequests(message: message) }
+            if requestId == nil {
+                failReviewGuideRequests(message: message, surfaceOffReviewBanner: false)
+            }
             plannerActionInFlightProjectIDs.removeAll()
             deferredScopeActionInFlightIDs.removeAll()
             reviewTerminalVM.fail(message, requestID: requestId)
@@ -691,7 +696,10 @@ extension ChatViewModel {
                 applyReviewGuideContent(versionId: versionId, content: content, requestId: requestId)
             }
         case .reviewGuideRetryQueued(let rootTaskId, _, _, let requestId):
-            if let requestId, reviewGuideOpenRequests.remove(requestId) != nil { return }
+            if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
+                clearReviewGuideRequestError(for: rootTaskId)
+                return
+            }
             applyReviewGuideRetryQueued(rootTaskId: rootTaskId)
         case .reviewGuideGenerationRefused(let rootTaskId, _, let message, let requestId):
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {

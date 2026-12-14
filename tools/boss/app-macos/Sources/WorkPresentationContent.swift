@@ -38,6 +38,7 @@ struct ReviewHeaderValue: Equatable {
     let connected: Bool
     let merging: Bool
     let retrying: Bool
+    let reviewGuideRequestError: String?
     let feedback: ChatViewModel.MergeFeedbackNotice?
     let error: String?
     let findings: ReviewGuideFindings?
@@ -49,6 +50,7 @@ struct ReviewHeaderValue: Equatable {
         connected = model.isConnected
         merging = model.mergingWhenReadyIDs.contains(rootID)
         retrying = model.retryingReviewGuideRootTaskIDs.contains(rootID)
+        reviewGuideRequestError = model.reviewGuideRequestErrors[rootID]
         feedback = model.mergeFeedbackNotice.flatMap { $0.taskID == rootID ? $0 : nil }
         error = model.mergeErrorNoticesByTaskID[rootID]
         findings = seriesID.flatMap { model.reviewGuideFindingsBySeriesID[$0] }

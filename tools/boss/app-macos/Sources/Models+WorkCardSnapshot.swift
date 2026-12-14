@@ -393,12 +393,14 @@ struct WorkCardSnapshot: Equatable {
         let ciRequiredDetail: String? = (column == .review || inMerging) ? task.ciRequiredDetail : nil
         let reviewRequiredState: String? = column == .review ? task.reviewRequiredState : nil
         let reviewRequiredDetail: String? = column == .review ? task.reviewRequiredDetail : nil
+        let taskGuideActive = task.reviewGuideLifecycle == "queued" || task.reviewGuideLifecycle == "generating"
+        let effectiveGuideRequestError = taskGuideActive ? nil : context.reviewGuideRequestError
         let reviewGuidePresentation: ReviewGuideCardPresentation? = (column == .review || context.reviewGuideRequestInFlight)
             ? ReviewGuideCardPresentation.from(
-                lifecycle: context.reviewGuideRequestInFlight ? "generating" : (context.reviewGuideRequestError != nil ? "failed" : task.reviewGuideLifecycle),
+                lifecycle: context.reviewGuideRequestInFlight ? "generating" : (effectiveGuideRequestError != nil ? "failed" : task.reviewGuideLifecycle),
                 readableVersionId: task.reviewGuideReadableVersionId,
                 staleSource: task.reviewGuideStaleSource ?? false,
-                error: context.reviewGuideRequestError ?? task.reviewGuideError,
+                error: effectiveGuideRequestError ?? task.reviewGuideError,
                 canGenerate: task.generateReviewGuideMenuTitle != nil,
                 skipReason: task.reviewGuideSkipReason
             )

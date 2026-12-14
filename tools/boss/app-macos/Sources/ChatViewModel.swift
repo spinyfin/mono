@@ -1002,6 +1002,7 @@ final class ChatViewModel: ObservableObject {
     /// Guards against a duplicate tap on the card's Retry affordance.
     @Published var retryingReviewGuideRootTaskIDs: Set<String> = []
     @Published var reviewGuideRequestErrors: [String: String] = [:]
+    var reviewGuideRequestErrorBaselines: [String: ReviewGuideErrorBaseline] = [:]
     var reviewGuideRequests: [String: String] = [:]
 
     /// The root task whose review guide the navigator's Review tab is showing
