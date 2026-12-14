@@ -34,7 +34,15 @@ final class CoordinatorChatFollowState {
         isFollowing && !isUserScrolling && !isNativeLiveScrolling
     }
 
+    func trace(_ event: @autoclosure () -> String) {
+        guard Self.traceEnabled else { return }
+        print("CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrolling) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)")
+    }
+
+    static let traceEnabled = ProcessInfo.processInfo.environment["BOSS_CHAT_SCROLL_TRACE"] == "1"
+
     func pinToBottom() {
+        trace("pinToBottom")
         repinnedFromUnpinned = !isFollowing
         pinVersion &+= 1
         setFollowing(true)
@@ -67,6 +75,7 @@ final class CoordinatorChatFollowState {
     }
 
     func phaseChanged(_ phase: ScrollPhase, geometry next: CoordinatorChatScrollGeometry) {
+        trace("phaseGeometry \(next)")
         // Sample the final movement before leaving a user-driven phase, and
         // preserve the pre-gesture resting baseline when entering one so
         // geometry and phase callbacks can arrive in either order.
@@ -94,6 +103,7 @@ final class CoordinatorChatFollowState {
     }
 
     func clipBoundsChanged(_ next: CoordinatorChatScrollGeometry) {
+        trace("clip next=\(next.offsetY) bottom=\(next.bottomOffset)")
         defer { geometry = next }
         guard !isUserScrolling else { return }
         guard let baseline = nonUserBaseline else {
@@ -121,6 +131,7 @@ final class CoordinatorChatFollowState {
     }
 
     func geometryChanged(_ next: CoordinatorChatScrollGeometry) {
+        trace("geometry next=\(next) previous=\(String(describing: geometry))")
         defer { geometry = next }
         guard isUserScrolling else {
             // Preserve the resting baseline if a user scroll moves the clip
@@ -186,6 +197,7 @@ final class CoordinatorChatFollowState {
     }
 
     func nativeLiveScrolled(_ next: CoordinatorChatScrollGeometry) {
+        trace("native next=\(next)")
         let reference = isUserScrolling ? geometry : (liveScrollGeometry ?? nonUserBaseline ?? geometry)
         defer {
             geometry = next
@@ -199,6 +211,7 @@ final class CoordinatorChatFollowState {
 
     private func setFollowing(_ value: Bool) {
         guard isFollowing != value else { return }
+        trace("following -> \(value)")
         renderProbe?.followStateUpdates += 1
         isFollowing = value
     }
@@ -280,7 +293,11 @@ struct CoordinatorChatScrollGeometry: Equatable {
     }
 
     func hasSameViewport(as other: Self) -> Bool {
-        abs(containerSize.width - other.containerSize.width) < 1
+        // SwiftUI includes the traditional scrollbar in containerSize.width;
+        // AppKit's NSClipView excludes it. Alternating those samples must not
+        // discard a wheel movement as a resize. Both report the same document
+        // width, which is also the width that controls transcript reflow.
+        abs(contentSize.width - other.contentSize.width) < 1
             && abs(containerSize.height - other.containerSize.height) < 1
             && abs(bottomInset - other.bottomInset) < 1
     }

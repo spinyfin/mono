@@ -453,7 +453,17 @@ final class CoordinatorChatFollowTests: XCTestCase {
             if delta > 0 { assertAtTop(scroll) }
         }
         assertAtBottom(scroll)
+        let offsetBeforeComposer = scroll.documentVisibleRect.minY
+        let commandsBeforeComposer = probe.scrollCommands
         fixture.model.draft = String(repeating: "A longer draft grows the composer.\n", count: 12)
+        settle(host)
+        XCTAssertEqual(probe.scrollCommands, commandsBeforeComposer,
+                       "Growing the composer must not issue a scroll command")
+        XCTAssertEqual(scroll.documentVisibleRect.minY, offsetBeforeComposer, accuracy: 1,
+                       "Growing the composer must not move the scroll position")
+        XCTAssertEqual(probe.isFollowing?(), true,
+                       "Growing the composer must preserve tail-follow intent")
+        fixture.stream()
         settle(host)
         assertAtBottom(scroll)
     }
@@ -630,8 +640,14 @@ final class CoordinatorChatFollowTests: XCTestCase {
         if scrollUp {
             XCTAssertEqual(probe.scrollCommands, commandsBeforeReply)
             XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1)
-            fixture.model.draft = "Send again to resume following"
+            fixture.model.draft = "Send while continuing to read history"
             XCTAssertTrue(fixture.model.submitDraft())
+            settle(host)
+            XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1)
+            try AccessibilityTestHelpers.withAccessibilityTree {
+                let jump = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("coordinator-chat-jump-to-latest", in: host))
+                XCTAssertTrue(AccessibilityTestHelpers.performPress(jump))
+            }
             settle(host)
             assertAtBottom(scroll)
             fixture.model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(

@@ -173,11 +173,13 @@ struct CoordinatorChatStatusRow: View {
                 Text(summary.title)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
                     .accessibilityIdentifier("coordinator-chat-status-title")
                 if let queued = summary.queuedLabel {
                     Text("· \(queued)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                         .accessibilityIdentifier("coordinator-chat-status-queued")
                 }
 
@@ -208,6 +210,9 @@ struct CoordinatorChatStatusRow: View {
                     .accessibilityIdentifier("coordinator-chat-stop")
                 }
             }
+            // Reserve the Stop button's height so working/idle and running-agent
+            // state updates never resize the scroll viewport above.
+            .frame(minHeight: 22)
 
             if let retry = model.apiRetryStatus {
                 Label(retry.title, systemImage: "arrow.clockwise")

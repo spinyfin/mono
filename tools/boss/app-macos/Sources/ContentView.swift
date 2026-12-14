@@ -1051,7 +1051,7 @@ private struct BoardLoadPresentation: Equatable {
 /// scrolling must not remeasure the board, and board rows must not remeasure
 /// the chat. The parent supplies the panel size; content has no intrinsic-size
 /// feedback into the window's split view.
-private struct HostedCoordinatorChatPanel: NSViewRepresentable {
+struct HostedCoordinatorChatPanel: NSViewRepresentable {
     let model: CoordinatorChatModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
@@ -1078,7 +1078,7 @@ private struct HostedCoordinatorChatPanel: NSViewRepresentable {
     }
 }
 
-private struct HostedCoordinatorChatContent: View, @MainActor Equatable {
+struct HostedCoordinatorChatContent: View, @MainActor Equatable {
     let model: CoordinatorChatModel
     let colorScheme: ColorScheme
     let isEnabled: Bool

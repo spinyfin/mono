@@ -73,50 +73,55 @@ struct CoordinatorChatPanel: View {
             ScrollView {
                 // Oversized messages must keep their measured height; the
                 // rows between them are virtualized. See the segment type.
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(CoordinatorChatTranscriptSegment.segments(of: model.transcriptItems)) { segment in
-                        switch segment {
-                        case let .mounted(item):
-                            transcriptRow(item, waitingAgentIds: waitingAgentIds)
-                        case let .lazy(items):
-                            LazyVStack(alignment: .leading, spacing: 10) {
-                                ForEach(items) { item in
-                                    transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(CoordinatorChatTranscriptSegment.segments(of: model.transcriptItems)) { segment in
+                            switch segment {
+                            case let .mounted(item):
+                                transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                            case let .lazy(items):
+                                LazyVStack(alignment: .leading, spacing: 10) {
+                                    ForEach(items) { item in
+                                        transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if let streaming = model.streamingDisplay {
-                        CoordinatorChatStreamingRow(display: streaming)
-                            .equatable()
-                            .id("streaming-\(streaming.itemId)")
-                    }
+                        if let streaming = model.streamingDisplay {
+                            CoordinatorChatStreamingRow(display: streaming)
+                                .equatable()
+                                .id("streaming-\(streaming.itemId)")
+                        }
 
-                    ForEach(model.outgoing) { message in
-                        CoordinatorChatOutgoingRow(
-                            message: message,
-                            queuedLabel: model.queuedMessageLabel,
-                            onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
-                            onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
-                            onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
-                        )
-                        .id("outgoing-\(message.clientMessageId)")
-                    }
+                        ForEach(model.outgoing) { message in
+                            CoordinatorChatOutgoingRow(
+                                message: message,
+                                queuedLabel: model.queuedMessageLabel,
+                                onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
+                                onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
+                                onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
+                            )
+                            .id("outgoing-\(message.clientMessageId)")
+                        }
 
-                    if let failureReason = model.failureReason {
-                        failureStateCard(reason: failureReason)
-                            .id("coordinator-chat-failure")
+                        if let failureReason = model.failureReason {
+                            failureStateCard(reason: failureReason)
+                                .id("coordinator-chat-failure")
+                        }
                     }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
+                    // Place the bottom marker after the transcript padding so
+                    // marker-based and edge-based bottom scrolls land on the
+                    // same offset instead of jumping by 12 points.
                     Color.clear
                         .frame(height: 1)
                         .id(Self.bottomAnchorID)
                 }
                 .scrollTargetLayout()
                 .background(CoordinatorChatScrollLayoutCapture(follow: follow))
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             // Markdown blocks own rich selection via `.textual.textSelection(.enabled)`
             // and plain-text rows opt in on their leaf `Text` views; applying a second
