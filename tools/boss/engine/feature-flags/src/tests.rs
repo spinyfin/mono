@@ -727,3 +727,69 @@ fn offline_override_change_and_corrupt_sidecar_fall_back_to_lower_bound() {
     assert_eq!(flag.state_since_epoch_s, Some(1_700_060_000));
     assert!(!flag.state_since_exact);
 }
+
+#[test]
+fn sidecar_failure_does_not_prevent_set_or_unset() {
+    let (_tmp, store, _clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_000_000);
+    store.load().unwrap();
+    let sidecar = store.state_path().unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+
+    store.set(LOCAL_FLAG, false).unwrap();
+    assert_eq!(store.value_and_generation(LOCAL_FLAG), (false, 1));
+    assert!(!reopened(&store).is_enabled(LOCAL_FLAG));
+    let snap = store.snapshot_all(None);
+    assert!(snapshot_for(&snap, LOCAL_FLAG).state_since_exact);
+
+    assert!(store.unset(LOCAL_FLAG).unwrap());
+    assert_eq!(store.value_and_generation(LOCAL_FLAG), (true, 2));
+    assert_eq!(store.is_overridden(LOCAL_FLAG), Some(false));
+    let reloaded = reopened(&store);
+    assert!(reloaded.is_enabled(LOCAL_FLAG));
+    assert_eq!(reloaded.is_overridden(LOCAL_FLAG), Some(false));
+    assert!(!snapshot_for(&reloaded.snapshot_all(None), LOCAL_FLAG).state_since_exact);
+}
+
+#[test]
+fn sidecar_failure_does_not_prevent_experiment_control() {
+    let flags = test_support::splitting_experiment_flags(LOCAL_EXPERIMENT, LOCAL_EXPERIMENT_SPLIT);
+    let (_tmp, store, _clock) = clocked_store(flags, vec![experiment(LOCAL_EXPERIMENT, None)], 1_700_000_000);
+    store.load().unwrap();
+    let sidecar = store.state_path().unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+
+    store.set_experiment_state(LOCAL_EXPERIMENT, "all").unwrap();
+    assert_eq!(store.value_and_generation(LOCAL_EXPERIMENT), (true, 1));
+    assert_eq!(store.value_and_generation(LOCAL_EXPERIMENT_SPLIT), (false, 1));
+    let reloaded = reopened(&store);
+    assert!(reloaded.is_enabled(LOCAL_EXPERIMENT));
+    assert!(!reloaded.is_enabled(LOCAL_EXPERIMENT_SPLIT));
+    assert!(!snapshot_for(&reloaded.snapshot_all(None), LOCAL_EXPERIMENT).state_since_exact);
+}
+
+#[test]
+fn failed_sidecar_writes_cannot_resurrect_an_old_exact_timestamp() {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, store, clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_000_000);
+    store.load().unwrap();
+    store.set(LOCAL_FLAG, false).unwrap();
+    let sidecar = store.state_path().unwrap();
+    assert!(snapshot_for(&store.snapshot_all(None), LOCAL_FLAG).state_since_exact);
+    // Obstruct only the sidecar temp file, leaving an old exact record on disk.
+    std::fs::create_dir(sidecar.with_extension("toml.tmp")).unwrap();
+    clock.store(1_700_001_000, Ordering::SeqCst);
+    store.set(LOCAL_FLAG, true).unwrap();
+    assert!(!sidecar.exists(), "failed write must invalidate the old record");
+    clock.store(1_700_002_000, Ordering::SeqCst);
+    store.set(LOCAL_FLAG, false).unwrap();
+    assert_eq!(store.value_and_generation(LOCAL_FLAG), (false, 3));
+    let reloaded = reopened(&store);
+    let snap = reloaded.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert!(!flag.enabled);
+    assert!(!flag.state_since_exact);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_002_000));
+}

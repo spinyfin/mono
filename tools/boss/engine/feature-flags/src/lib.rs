@@ -641,7 +641,7 @@ impl FeatureFlagsStore {
         }
         self.write_map_to_disk(&proposed)?;
         if since_changed && let Some(sp) = self.state_path() {
-            self.write_state_to_disk(&sp, &proposed_since)?;
+            self.persist_state_best_effort(&sp, &proposed_since);
         }
         for (name, enabled) in values {
             let default = self
@@ -693,7 +693,7 @@ impl FeatureFlagsStore {
         }
         self.write_map_to_disk(&proposed)?;
         if effective_changed && let Some(sp) = self.state_path() {
-            self.write_state_to_disk(&sp, &proposed_since)?;
+            self.persist_state_best_effort(&sp, &proposed_since);
         }
         if effective_changed {
             *inner.generations.entry(name.to_owned()).or_default() += 1;
@@ -777,6 +777,22 @@ impl FeatureFlagsStore {
         let shape = FileShape { flags: flags.clone() };
         let serialized = toml::to_string_pretty(&shape).context("serialize feature flags to TOML")?;
         Self::write_atomic_toml(&self.path, &serialized, "feature-flags")
+    }
+
+    fn persist_state_best_effort(&self, path: &Path, state_since: &HashMap<String, FlagStateRecord>) {
+        if let Err(err) = self.write_state_to_disk(path, state_since) {
+            eprintln!("warning: could not persist feature flag duration metadata: {err:#}");
+            // An old exact record could match again after two failed writes
+            // toggle a flag back. Discard it so reload uses lower bounds.
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "warning: could not remove stale feature flag duration metadata {}: {err}",
+                    path.display()
+                );
+            }
+        }
     }
 
     fn write_state_to_disk(&self, path: &Path, state_since: &HashMap<String, FlagStateRecord>) -> Result<()> {
