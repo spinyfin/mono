@@ -5,7 +5,9 @@
 use super::*;
 use crate::run_cost::decode_codex_message_usage;
 use crate::work::CoordinatorDriver;
-use boss_engine_coordinator_chat::{Direction, Generation, GenerationStore, WireRecord};
+use boss_engine_coordinator_chat::{
+    Direction, Generation, GenerationStore, IntentRecord, IntentRecordKind, WireRecord,
+};
 
 const SOURCE: &str = "codex_rollout";
 
@@ -134,22 +136,35 @@ fn missing(result: &mut CoordinatorUsageCollection, record: Option<&CoordinatorT
 #[builder(on(String, into))]
 struct Capture {
     wire: TranscriptTail,
+    intent: TranscriptTail,
     root_session: Option<String>,
     #[builder(default)]
     new_requests: HashSet<String>,
+    #[builder(default)]
+    engine_intents: HashSet<u64>,
+    #[builder(default)]
+    delivered_engine_intents: BTreeMap<u64, i64>,
+    #[builder(default)]
+    intent_corrupted: bool,
+    #[builder(default)]
+    intent_read_error: bool,
     #[builder(default)]
     rollouts: HashMap<PathBuf, Rollout>,
     #[builder(default = true)]
     dirty: bool,
     active: Option<bool>,
     owner: Option<CoordinatorTmuxRecord>,
-    gap: Option<String>,
+    /// Permanent lost-data gap (e.g. a previously observed rollout disappeared).
+    lost_data_gap: Option<String>,
+    /// Transient error from listing rollouts; cleared once a later listing succeeds.
+    list_gap: Option<String>,
 }
 
 impl Capture {
     fn new(generation: &Generation) -> Self {
         Self::builder()
             .wire(TranscriptTail::new(generation.wire_path()))
+            .intent(TranscriptTail::new(generation.intent_path()))
             .build()
     }
 
@@ -176,10 +191,59 @@ impl Capture {
                 }
             }
         }
+        let intent_generation = self.intent.generation();
+        match self.intent.poll_lenient().await {
+            Ok(poll) => {
+                if self.intent_read_error {
+                    self.intent_read_error = false;
+                    self.dirty = true;
+                }
+                if (poll.skipped_lines > 0 || intent_generation != self.intent.generation()) && !self.intent_corrupted {
+                    self.intent_corrupted = true;
+                    self.dirty = true;
+                }
+                for value in poll.values {
+                    let Ok(record) = serde_json::from_value::<IntentRecord>(value) else {
+                        if !self.intent_corrupted {
+                            self.intent_corrupted = true;
+                            self.dirty = true;
+                        }
+                        continue;
+                    };
+                    match record.kind {
+                        IntentRecordKind::Queued { intent_id, origin, .. } => {
+                            if origin.is_engine() {
+                                self.engine_intents.insert(intent_id);
+                            }
+                        }
+                        IntentRecordKind::Sent { intent_id, .. } => {
+                            if self.engine_intents.contains(&intent_id) {
+                                let ts_s = i64::try_from(record.ts_ms / 1_000).unwrap_or(0);
+                                if self.delivered_engine_intents.insert(intent_id, ts_s) != Some(ts_s) {
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                        IntentRecordKind::Requeued { .. }
+                        | IntentRecordKind::Withdrawn { .. }
+                        | IntentRecordKind::Notice { .. } => {}
+                    }
+                }
+            }
+            Err(_) => {
+                if !self.intent_read_error {
+                    self.intent_read_error = true;
+                    self.dirty = true;
+                }
+            }
+        }
         let home = generation.dir().join("codex-home");
         let paths = rollout_paths(&home).await;
         match paths {
             Ok(paths) => {
+                if self.list_gap.take().is_some() {
+                    self.dirty = true;
+                }
                 for path in &paths {
                     let rollout = self
                         .rollouts
@@ -198,13 +262,19 @@ impl Capture {
                             .as_deref()
                             .is_none_or(|id| !present_sessions.contains(id))
                 }) {
-                    self.gap = Some("Codex rollout disappeared; known usage retained".into());
-                    self.dirty = true;
+                    let gap = Some("Codex rollout disappeared; known usage retained".to_owned());
+                    if self.lost_data_gap != gap {
+                        self.lost_data_gap = gap;
+                        self.dirty = true;
+                    }
                 }
             }
             Err(error) => {
-                self.gap = Some(format!("Codex rollouts could not be listed: {error}"));
-                self.dirty = true;
+                let gap = Some(format!("Codex rollouts could not be listed: {error}"));
+                if self.list_gap != gap {
+                    self.list_gap = gap;
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -222,12 +292,19 @@ impl Capture {
     fn snapshot(&self, id: &str, record: Option<&CoordinatorTmuxRecord>, now: i64) -> CoordinatorSessionSnapshot {
         let status = if record.is_some() { "active" } else { "completed" };
         let (effort, effort_source) = record.map(CoordinatorTmuxRecord::resolved_effort).unwrap_or_default();
+        let inbound_turns_measured = !self.intent_corrupted && !self.intent_read_error;
         let mut facts = BTreeMap::new();
-        let mut gap = self.gap.clone();
+        let mut gap = self.lost_data_gap.clone().or_else(|| self.list_gap.clone());
         for rollout in self.rollouts.values() {
-            gap = gap.or_else(|| rollout.gap.clone());
+            gap = gap.or_else(|| rollout.effective_gap());
             let Some(session) = &rollout.session else { continue };
+            let is_root = self.root_session.as_deref() == Some(session);
             for (key, fact) in &rollout.facts {
+                // Child lifecycle events belong to the child's own context, not
+                // the coordinator's; skip them so they never emit empty slices.
+                if !is_root && fact.input_tokens.is_none() {
+                    continue;
+                }
                 let mut fact = fact.clone();
                 fact.session_id = id.to_owned();
                 fact.status = status.into();
@@ -236,22 +313,56 @@ impl Capture {
                 fact.effort_value = effort.clone();
                 fact.effort_source = effort_source.clone();
                 // Child spend belongs to this coordinator; its context does not.
-                if self.root_session.as_deref() != Some(session) {
-                    fact.peak_context_tokens = None;
+                // Follow `message_fact_slice`: zero peak is neutral under `max`
+                // and zero compactions/inbound keep the root's sums known.
+                if !is_root {
+                    fact.peak_context_tokens = Some(0);
                     fact.context_unknown = false;
-                    fact.compactions = None;
-                    fact.inbound_turns = None;
+                    fact.compactions = Some(0);
                 }
+                fact.inbound_turns = inbound_turns_measured.then_some(0);
                 facts.insert(format!("{session}:{key}"), fact);
             }
         }
-        let mut availability = slice(record.and_then(|r| r.spawned_at).unwrap_or(now), None);
-        if !facts.values().any(|f| f.input_tokens.is_some()) {
-            availability.usage_unavailable = Some("Codex has not reported token usage".into());
+        if inbound_turns_measured {
+            for (&intent_id, &ts_s) in &self.delivered_engine_intents {
+                let mut fact = slice(ts_s, None);
+                fact.session_id = id.to_owned();
+                fact.status = status.into();
+                fact.spawn_token = record.map(|r| r.spawn_token.clone());
+                fact.launched_model = record.map(|r| r.model.clone());
+                fact.effort_value = effort.clone();
+                fact.effort_source = effort_source.clone();
+                fact.compactions = Some(0);
+                fact.inbound_turns = Some(1);
+                facts.insert(format!("inbound:{intent_id}"), fact);
+            }
         }
-        availability.session_id = id.into();
-        availability.status = status.into();
-        facts.insert("availability".into(), availability);
+        let has_measured_tokens = facts.values().any(|f| f.input_tokens.is_some());
+        if !has_measured_tokens {
+            let reason = gap
+                .clone()
+                .unwrap_or_else(|| "Codex has not reported token usage".to_owned());
+            for fact in facts.values_mut() {
+                fact.usage_unavailable = Some(reason.clone());
+            }
+        }
+        let slices = if facts.is_empty() {
+            let mut standin = slice(record.and_then(|r| r.spawned_at).unwrap_or(now), None);
+            standin.session_id = id.into();
+            standin.status = status.into();
+            standin.spawn_token = record.map(|r| r.spawn_token.clone());
+            standin.launched_model = record.map(|r| r.model.clone());
+            standin.effort_value = effort.clone();
+            standin.effort_source = effort_source.clone();
+            standin.usage_unavailable = Some(
+                gap.clone()
+                    .unwrap_or_else(|| "Codex has not reported token usage".to_owned()),
+            );
+            vec![standin]
+        } else {
+            Vec::new()
+        };
         CoordinatorSessionSnapshot::builder()
             .session_id(id)
             .status(status)
@@ -260,6 +371,7 @@ impl Capture {
             .maybe_experiment_arms(record.and_then(|r| r.experiment_arms.clone()))
             .maybe_effort_value(effort)
             .maybe_effort_source(effort_source)
+            .slices(slices)
             .facts(facts)
             .full_replacement(false)
             .maybe_capture_gap(gap)
@@ -315,6 +427,7 @@ struct Rollout {
     facts: BTreeMap<String, CoordinatorUsageSlice>,
     context: Option<(i64, i64)>,
     gap: Option<String>,
+    read_gap: Option<String>,
 }
 
 impl Rollout {
@@ -322,15 +435,23 @@ impl Rollout {
         Self::builder().tail(TranscriptTail::new(path)).build()
     }
 
+    fn effective_gap(&self) -> Option<String> {
+        self.gap.clone().or_else(|| self.read_gap.clone())
+    }
+
     async fn poll(&mut self) -> bool {
         let generation = self.tail.generation();
         match self.tail.poll_lenient().await {
             Ok(poll) => {
-                let changed = !poll.values.is_empty() || poll.skipped_lines > 0 || generation != self.tail.generation();
+                let mut changed = self.read_gap.take().is_some() || !poll.values.is_empty();
                 if poll.skipped_lines > 0 || generation != self.tail.generation() {
-                    self.gap = Some(
-                        "Codex rollout was truncated or contained unreadable records; known usage retained".into(),
+                    let gap = Some(
+                        "Codex rollout was truncated or contained unreadable records; known usage retained".to_owned(),
                     );
+                    if self.gap != gap {
+                        self.gap = gap;
+                        changed = true;
+                    }
                 }
                 for value in poll.values {
                     self.ingest(&value);
@@ -338,8 +459,13 @@ impl Rollout {
                 changed
             }
             Err(error) => {
-                self.gap = Some(format!("Codex rollout unreadable: {error}"));
-                true
+                let gap = Some(format!("Codex rollout unreadable: {error}"));
+                if self.read_gap != gap {
+                    self.read_gap = gap;
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
@@ -419,11 +545,6 @@ impl Rollout {
                 self.context = None;
                 fact.compactions = Some(1);
                 format!("compact:{}", value["timestamp"])
-            }
-            Some("task_started") => {
-                let Some(id) = payload["turn_id"].as_str() else { return };
-                fact.inbound_turns = Some(1);
-                format!("turn:{id}")
             }
             _ => return,
         };

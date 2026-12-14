@@ -42,14 +42,13 @@ final class CoordinatorChatModelTests: XCTestCase {
 
     @MainActor
     func testCodexUsageStatusCaptures() throws {
-        // Render the real status row with the reducer's before/after payloads.
-        // Only the known window gains provenance; unknown, empty and error
-        // states retain the existing presentation.
-        for after in [false, true] {
+        // Render the status row with and without context-window provenance
+        // across known-window, unknown-limit, unreported-usage and failed states.
+        for withProvenance in [false, true] {
             let known = CoordinatorChatModel()
             known.loadFixture(items: [], state: codexState(usage: CoordinatorChatUsage(
-                size: 400_000, used: 24_000, limitKind: after ? .contextWindow : nil,
-                model: after ? "gpt-6.2-sol" : nil
+                size: 400_000, used: 24_000, limitKind: withProvenance ? .contextWindow : nil,
+                model: withProvenance ? "gpt-6.2-sol" : nil
             )))
             let unknown = CoordinatorChatModel()
             unknown.loadFixture(items: [], state: codexState(usage: CoordinatorChatUsage(size: 0, used: 24_000)))
@@ -75,7 +74,7 @@ final class CoordinatorChatModelTests: XCTestCase {
             let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
             XCTAssertGreaterThan(data.count, 1000)
             if let directory = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
-                let name = after ? "codex-usage-after.png" : "codex-usage-before.png"
+                let name = withProvenance ? "codex-usage-with-provenance.png" : "codex-usage-without-provenance.png"
                 try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
             }
         }
