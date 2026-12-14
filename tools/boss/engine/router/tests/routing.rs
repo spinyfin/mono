@@ -32,10 +32,12 @@ fn fleet() -> FleetSnapshot {
                         enabled: true,
                         holds: vec![],
                         concurrency: None,
+                        ..DriverState::default()
                     },
                 )
             })
             .collect(),
+        ..FleetSnapshot::default()
     }
 }
 
@@ -645,6 +647,7 @@ fn fleet_concurrency_cap_overflows_unpinned_work_and_holds_explicit_pins() {
                 next_eligible_at: Some(600),
                 reason: Some("Waiting for Bedrock concurrency headroom".into()),
             }),
+            ..DriverState::default()
         },
     );
     let mut policy = Policy::default();

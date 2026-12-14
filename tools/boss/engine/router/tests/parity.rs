@@ -16,10 +16,12 @@ fn fleet() -> FleetSnapshot {
                         enabled: true,
                         holds: vec![],
                         concurrency: None,
+                        ..DriverState::default()
                     },
                 )
             })
             .collect(),
+        ..FleetSnapshot::default()
     }
 }
 
