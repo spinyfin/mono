@@ -163,20 +163,69 @@ async fn pane_refusal_holds_dispatch_then_resumes_the_same_worker() {
     assert!(f.reaper.reaped_ids().await.is_empty());
 }
 
+struct ResumeError {
+    inner: KiroNudger,
+    error: &'static str,
+}
+
+#[async_trait]
+impl WorkerNudger for ResumeError {
+    fn verified_kiro_resume_enabled(&self) -> bool {
+        true
+    }
+    async fn capture_worker(&self, id: &str) -> Result<String, String> {
+        self.inner.capture_worker(id).await
+    }
+    async fn nudge_worker(&self, _: &str, _: String) -> Result<(), String> {
+        Err(self.error.into())
+    }
+}
+
 #[tokio::test]
-async fn failed_resume_uses_provider_requeue_without_retry_budget_charge() {
+async fn owner_draft_keeps_the_worker_then_escalates_without_requeue() {
     let f = Fixture::new(&[]).await;
-    let nudger = f.nudger(true);
-    f.pass(&nudger, 0).await;
-    assert_eq!(f.pass(&nudger, 300).await.resumed, 1);
+    let nudger = ResumeError {
+        inner: KiroNudger {
+            pane: "> try again".into(),
+            ..f.nudger(false)
+        },
+        error: "Kiro composer is not empty and idle; no retry text written",
+    };
+    f.pass(&f.nudger(false), 0).await;
+    assert_eq!(f.pass(&nudger, 300).await.resumed, 0);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+    assert_eq!(f.pass(&nudger, 330).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 450).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 750).await.resumed, 0);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+    assert_claim_held(&f.coordinator, &f.exec).await;
+    let attention =
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_CREDIT_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap();
+    assert_eq!(attention.len(), 1);
+    assert!(
+        attention[0]
+            .body_markdown
+            .contains("same worker and workspace are preserved")
+    );
+}
+
+#[tokio::test]
+async fn lost_worker_on_credit_resume_still_requeues() {
+    let f = Fixture::new(&[]).await;
+    let loss = ResumeError {
+        inner: f.nudger(false),
+        error: "no worker pane mapped for that run id",
+    };
+    f.pass(&loss, 0).await;
+    assert_eq!(f.pass(&loss, 300).await.resumed, 1);
     assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
     let execution = f.db.get_execution(&f.exec).unwrap();
     assert_eq!(execution.status, ExecutionStatus::Orphaned);
-    assert_eq!(execution.transient_failure_count, 2);
-    assert_eq!(
-        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
-        f.clock + 600
-    );
 }
 
 #[tokio::test]
@@ -292,7 +341,10 @@ async fn corrupt_state_is_discarded_and_recovery_can_resume() {
 async fn requeue_retries_do_not_extend_the_refusal_hold_and_clean_up_after_reap() {
     let mut f = Fixture::new(&[]).await;
     f.reaper = RecordingReaper::reporting(PaneReleaseOutcome::NoLiveWorker);
-    let nudger = f.nudger(true);
+    let nudger = ResumeError {
+        inner: f.nudger(false),
+        error: "no worker pane mapped for that run id",
+    };
     f.pass(&nudger, 0).await;
     f.pass(&nudger, 300).await;
     f.pass(&nudger, 400).await;
@@ -451,9 +503,12 @@ async fn silent_retry_loop_requeues_when_in_place_resume_fails() {
     let f = silent_working_fixture().await;
     let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
     let log = silent_retry_log(&home, &silent_retry_rows("2026-12-11T09:14:52Z"));
-    let nudger = KiroNudger {
-        pane: "Kiro is working · 32m".into(),
-        ..f.nudger(true)
+    let nudger = ResumeError {
+        inner: KiroNudger {
+            pane: "Kiro is working · 32m".into(),
+            ..f.nudger(false)
+        },
+        error: "no worker pane mapped for that run id",
     };
     f.pass(&nudger, 300).await;
     std::fs::write(&log, silent_retry_rows("2026-12-11T09:20:00Z")).unwrap();

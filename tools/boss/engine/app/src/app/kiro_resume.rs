@@ -81,16 +81,12 @@ impl ServerState {
         // Do not use nudge_worker: it may queue behind a missing Stop, or
         // return success for a pane echo without a native turn starting.
         let sent = self.send_pane_text_checked(run, slot, &pending.text).await;
+        let wrote = sent.is_ok();
         let delivery = match sent {
             Ok(()) => self.confirm_kiro_resume(run, control.as_ref(), &pending).await,
             Err(error) => Err(anyhow::anyhow!("Kiro retry write failed: {error:?}")),
         };
-        if delivery.is_err() && !started(control.as_ref(), pending.generation)? {
-            // Revoke before keys: a late Return can no longer admit this
-            // prompt while cleanup is in flight. Keep the durable record on
-            // cleanup failure so neither a restart nor another retry forgets it.
-            self.clear_kiro_resume(run, control.as_ref(), &pending.text).await?;
-        } else {
+        if delivery.is_ok() || started(control.as_ref(), pending.generation)? {
             self.work_db.delete_metadata(&key)?;
             tracing::info!(
                 run_id = run,
@@ -98,6 +94,25 @@ impl ServerState {
                 "Kiro recovery verified a new native turn"
             );
             return Ok(());
+        }
+        if !wrote {
+            // authorize_input / dialog / liveness refused before keys. The
+            // write path already revoked any reservation it created.
+            self.work_db.delete_metadata(&key)?;
+            return delivery.context("retry write refused before keys were sent");
+        }
+        // Revoke before a late Return can admit this prompt while cleanup is
+        // in flight. Keep the durable record on cleanup failure so neither a
+        // restart nor another retry forgets the unsubmitted engine text.
+        if let Err(cleanup) = self.clear_kiro_resume(run, control.as_ref(), &pending.text).await {
+            return Err(anyhow::anyhow!(
+                "{}; cleanup also failed: {cleanup:#}",
+                delivery
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error:#}"))
+                    .unwrap_or_default()
+            ));
         }
         self.work_db.delete_metadata(&key)?;
         delivery.context("retry unconfirmed; engine retry text cleared")

@@ -676,6 +676,13 @@ impl ServerState {
             }
             Ok(boss_engine_runtime::agent_jsonl_progress::ResumeOutcome::Reestablished) => {
                 tracing::info!(run_id, "readopt: file progress ingress re-established");
+                if let Err(error) = self.settle_pending_kiro_resume(run_id).await {
+                    tracing::warn!(
+                        run_id,
+                        error = %format!("{error:#}"),
+                        "readopt: pending Kiro recovery delivery could not be settled before the native watcher"
+                    );
+                }
                 self.start_native_control_watch(run_id);
                 IngressReadoption::Reestablished
             }

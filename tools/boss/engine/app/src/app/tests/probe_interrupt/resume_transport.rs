@@ -36,7 +36,7 @@ impl CommandRunner for ResumeTerminal {
                     .iter()
                     .any(|call| call.last().is_some_and(|key| key == "C-u"))
             {
-                format!("> {}", self.input.lock().unwrap().replace("Continue", "Con\ntinue"))
+                v3_composer(&self.input.lock().unwrap().replace("Continue", "Con\ntinue"))
             } else {
                 self.initial.into()
             };
@@ -65,6 +65,15 @@ impl CommandRunner for ResumeTerminal {
         }
         Ok(output)
     }
+}
+
+pub(super) fn v3_composer(input: &str) -> String {
+    let prompt = if input.is_empty() {
+        "›  ask a question or describe a task ↵".to_owned()
+    } else {
+        format!("›  {input}")
+    };
+    format!("boss-worker · claude-sonnet-5.5 · low · ◔ 0%\n{prompt}")
 }
 
 pub(super) fn install(state: &ServerState, runner: Arc<ResumeTerminal>) {

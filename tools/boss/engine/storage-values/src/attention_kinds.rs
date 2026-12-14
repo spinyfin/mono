@@ -421,6 +421,12 @@ declare_attention_kinds! {
         "About pane retirement, not about this work item making progress — a new run starting says \
          nothing about whether husk retirement still fails.";
 
+    /// Bounded in-place Kiro credit-rate retries stopped without releasing the worker.
+    KIRO_CREDIT_RECOVERY_ATTENTION_KIND = "kiro_credit_recovery_unconfirmed",
+        ClearedBy::OwningExecutionTerminal,
+        "The recovery producer clears this on substantive progress in the same session; \
+         settlement also clears it when the preserved execution ends.";
+
     /// Bounded in-place Kiro network retries stopped without releasing the worker.
     KIRO_NETWORK_RECOVERY_ATTENTION_KIND = "kiro_network_recovery_unconfirmed",
         ClearedBy::OwningExecutionTerminal,

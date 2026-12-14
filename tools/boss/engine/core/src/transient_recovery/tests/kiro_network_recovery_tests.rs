@@ -221,6 +221,48 @@ async fn interrupted_connection_with_a_completed_native_turn_recovers_even_when_
 }
 
 #[tokio::test]
+async fn network_attention_resolves_after_a_later_credit_refusal_and_progress() {
+    let f = Fixture::new(&[]).await;
+    let mut nudger = network_nudger(&f, false);
+    f.pass(&nudger, 0).await;
+    for due in [30, 210, 570] {
+        assert_eq!(f.pass(&nudger, due).await.nudged, 1);
+        let rows = format!(
+            "{}\n{}\n",
+            serde_json::json!({"id":format!("start-{due}"), "payload":{"type":"turn_start", "turnId":format!("turn-{due}")}}),
+            serde_json::json!({"id":format!("error-{due}"), "payload":{"type":"error", "message":NETWORK_MESSAGE}})
+        );
+        std::fs::write(&f.transcript, rows).unwrap();
+    }
+    assert_eq!(f.pass(&nudger, 630).await.escalated, 1);
+    assert_eq!(
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    std::fs::write(
+        &f.transcript,
+        serde_json::json!({"id":"credit", "payload":{"type":"error", "message": MESSAGE}}).to_string(),
+    )
+    .unwrap();
+    nudger.pane = refusal_pane();
+    f.pass(&nudger, 631).await;
+    std::fs::write(&f.transcript, NORMAL_LINE).unwrap();
+    nudger.pane = "Kiro is working".into();
+    f.pass(&nudger, 640).await;
+    assert!(
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn kill_switch_restores_the_strict_detector() {
     let f = Fixture::new(&[NORMAL_LINE]).await;
     let nudger = KiroNudger {

@@ -15,6 +15,9 @@ use crate::driver::kiro::turn_failure::{
     from_pane, is_network_failure, is_recoverable, pane_is_busy, pane_observation,
 };
 use crate::driver::{ProviderLimitKind, ProviderLimitSignal};
+use boss_engine_storage_values::attention_kinds::{
+    KIRO_CREDIT_RECOVERY_ATTENTION_KIND, KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -57,6 +60,12 @@ struct Recovery {
     network_escalated: bool,
     #[serde(default)]
     delivery_error: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    credit_attempts: u32,
+    #[serde(default)]
+    #[builder(default)]
+    credit_escalated: bool,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -230,6 +239,7 @@ pub(super) async fn recover(
     {
         previous.recovered = true;
         previous.progress = watermark.clone();
+        resolve_recovery_attention(cx, &execution.id, previous);
         cx.work_db.set_metadata(&key, &serde_json::to_string(previous)?)?;
         if let Err(error) = cx.work_db.clear_live_provider_refusal("kiro", &execution.id) {
             tracing::warn!(execution_id = execution.id, %error, "could not clear Kiro live refusal after self-recovery");
@@ -277,6 +287,9 @@ pub(super) async fn recover(
             evidence = signal.provider_message,
             "Kiro live credit-rate refusal: holding dispatch before in-place resume"
         );
+        if let Some(previous) = recovery.as_mut() {
+            resolve_recovery_attention(cx, &execution.id, previous);
+        }
         recovery = Some(
             Recovery::builder()
                 .evidence(evidence)
@@ -304,6 +317,21 @@ pub(super) async fn recover(
             },
         );
     }
+    let in_flight = recovery
+        .resume_at
+        .is_some_and(|started| now < started + RESUME_GRACE_SECS);
+    if !in_flight && let Err(error) = cx.nudger.settle_failed_turn_worker(&execution.id).await {
+        tracing::warn!(
+            execution_id = execution.id,
+            %error,
+            "Kiro credit recovery cleanup remains unconfirmed; retrying before the next backoff"
+        );
+        recovery.delivery_error = Some(format!("Retry text cleanup remains unconfirmed: {error}"));
+        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+        if now < recovery.retry_at {
+            return Ok(RecoveryResult::Handled);
+        }
+    }
     if now < recovery.retry_at {
         return Ok(RecoveryResult::Handled);
     }
@@ -313,6 +341,7 @@ pub(super) async fn recover(
     {
         recovery.recovered = true;
         recovery.progress = watermark;
+        resolve_recovery_attention(cx, &execution.id, &mut recovery);
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
         if let Err(error) = cx.work_db.clear_live_provider_refusal("kiro", &execution.id) {
             tracing::warn!(execution_id = execution.id, %error, "could not clear Kiro live refusal after silent retry recovered");
@@ -323,11 +352,17 @@ pub(super) async fn recover(
         );
         return Ok(RecoveryResult::Handled);
     }
-    if let Some(resumed) = recovery.resume_at {
-        if now < resumed + RESUME_GRACE_SECS {
-            return Ok(RecoveryResult::Handled);
+    if in_flight {
+        return Ok(RecoveryResult::Handled);
+    }
+    if recovery.resume_at.is_none() {
+        if recovery.credit_attempts >= cx.policy.max_attempts() {
+            let last = recovery
+                .delivery_error
+                .clone()
+                .unwrap_or_else(|| "in-place credit resume retries exhausted".into());
+            return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &last, outcome).await;
         }
-    } else {
         recovery.resume_at = Some(now);
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
         let interrupted = if recovery.identity.starts_with("kiro-retry-turn:") {
@@ -348,7 +383,12 @@ pub(super) async fn recover(
                 tracing::info!(execution_id = execution.id, "Kiro credit-rate backoff elapsed; resume sent in place");
                 return Ok(RecoveryResult::Handled);
             }
-            Err(error) => tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume failed; requeueing provider limit"),
+            Err(error) => {
+                if keep_worker_after_resume_error(&error) {
+                    return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &error, outcome).await;
+                }
+                tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume lost the worker; requeueing provider limit");
+            }
         }
     }
     if recovery.requeue_at.is_none() {
@@ -374,6 +414,92 @@ pub(super) async fn recover(
         cx.work_db.delete_metadata(&key)?;
     }
     Ok(RecoveryResult::Handled)
+}
+
+fn keep_worker_after_resume_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ![
+        "no worker slot",
+        "no native boundary control",
+        "no local worker pane",
+        "no worker pane mapped",
+        "driver exited",
+        "no durable tmux identity",
+        "execution is terminal",
+        "worker session token changed",
+    ]
+    .iter()
+    .any(|lost| lower.contains(lost))
+}
+
+async fn hold_resumable_credit_failure(
+    cx: &RecoveryContext<'_>,
+    execution: &WorkExecution,
+    key: &str,
+    mut recovery: Recovery,
+    now: i64,
+    error: &str,
+    outcome: &mut TransientRecoveryOutcome,
+) -> anyhow::Result<RecoveryResult> {
+    recovery.resume_at = None;
+    recovery.delivery_error = Some(error.to_owned());
+    match cx.policy.decide(ErrorClass::Transient, recovery.credit_attempts) {
+        RecoveryDecision::Resume { attempt, backoff } => {
+            recovery.credit_attempts = attempt;
+            recovery.retry_at = now + backoff.as_secs() as i64;
+            cx.work_db.set_metadata(key, &serde_json::to_string(&recovery)?)?;
+            tracing::warn!(
+                execution_id = execution.id,
+                attempt,
+                retry_at = recovery.retry_at,
+                error,
+                "Kiro in-place credit resume refused; keeping the worker for a bounded retry"
+            );
+        }
+        RecoveryDecision::Escalate { .. } => {
+            if !recovery.credit_escalated {
+                cx.work_db.upsert_execution_attention(
+                    &execution.id,
+                    KIRO_CREDIT_RECOVERY_ATTENTION_KIND,
+                    "Kiro credit recovery needs inspection",
+                    &format!(
+                        "Kiro credit-rate recovery could not deliver a retry into the same session. Automatic retries have stopped; the same worker and workspace are preserved. Inspect its pane before continuing manually.\n\nLast credit error: {}\n\nLast delivery result: {error}",
+                        recovery.evidence
+                    ),
+                )?;
+                recovery.credit_escalated = true;
+                outcome.escalated += 1;
+            }
+            cx.work_db.set_metadata(key, &serde_json::to_string(&recovery)?)?;
+            tracing::warn!(
+                execution_id = execution.id,
+                error,
+                "Kiro in-place credit resume exhausted; keeping the worker for inspection"
+            );
+        }
+    }
+    Ok(RecoveryResult::Handled)
+}
+
+fn resolve_recovery_attention(cx: &RecoveryContext<'_>, execution_id: &str, recovery: &mut Recovery) {
+    if recovery.network_escalated {
+        if let Err(error) = cx
+            .work_db
+            .resolve_attention_kind_for_execution(execution_id, KIRO_NETWORK_RECOVERY_ATTENTION_KIND)
+        {
+            tracing::warn!(execution_id, %error, "could not resolve Kiro network recovery attention");
+        }
+        recovery.network_escalated = false;
+    }
+    if recovery.credit_escalated {
+        if let Err(error) = cx
+            .work_db
+            .resolve_attention_kind_for_execution(execution_id, KIRO_CREDIT_RECOVERY_ATTENTION_KIND)
+        {
+            tracing::warn!(execution_id, %error, "could not resolve Kiro credit recovery attention");
+        }
+        recovery.credit_escalated = false;
+    }
 }
 
 enum RetryLook {

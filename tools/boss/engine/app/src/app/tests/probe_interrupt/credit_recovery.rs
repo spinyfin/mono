@@ -182,7 +182,7 @@ async fn credit_resume_does_not_interrupt_again_while_cancel_boundary_is_unflush
 #[tokio::test(start_paused = true)]
 async fn interrupted_connection_after_turn_end_is_verified_without_a_probe_or_interrupt() {
     exercise_missing_stop_recovery(
-        "ran 105 commands · read 28 files · +3 more · 13 failed      2476.5s\nYour connection was interrupted. Please try again in a moment.\nCredits: turn 24.04 · session 24.04 | Time: 41m 41s\n> ask a question or describe a task",
+        "ran 105 commands · read 28 files · +3 more · 13 failed      2476.5s\nYour connection was interrupted. Please try again in a moment.\nCredits: turn 24.04 · session 24.04 | Time: 41m 41s\nboss-worker · claude-sonnet-5.5 · low · ◔ 0%\n›  ask a question or describe a task ↵",
         30, true,
     ).await;
 }
@@ -227,6 +227,169 @@ async fn unsubmitted_resume_is_cleared_and_reservation_released() {
             .is_none()
     );
     assert_eq!(state.pending_probe_count(&run), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_path_owner_draft_keeps_the_worker_without_requeue() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
+    state
+        .work_db
+        .start_execution_run(
+            &run,
+            "worker-1",
+            "repo",
+            "lease",
+            "workspace",
+            dir.path().to_str().unwrap(),
+        )
+        .unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state.work_db.force_started_at_for_test(&run, now - 600).unwrap();
+    let _worker = state
+        .execution_coordinator
+        .worker_pool()
+        .claim_worker(&run, None)
+        .await
+        .unwrap();
+    tmux_hosted(&state, &run, 1);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
+    fixture.append("turn_end", "first", None);
+    state
+        .work_db
+        .set_run_transcript_path_if_unset(&run, fixture.messages.to_str().unwrap())
+        .unwrap();
+    let idle = concat!(
+        "• You're using credits faster than your rate limit allows. Please wait a few minutes before trying again.\n",
+        "▸ Credits: turn 16.92 • session 16.92 | Time: 55m 45s\n",
+        "boss-worker · claude-sonnet-5.5 · low · ◔ 0%\n",
+        "›  ask a question or describe a task ↵"
+    );
+    let idle_runner = Arc::new(ResumeTerminal::new(idle, fixture.clone(), Some(1)));
+    install(&state, idle_runner);
+    assert_eq!(pass(&state, now).await.nudged, 0);
+    let draft = concat!(
+        "• You're using credits faster than your rate limit allows. Please wait a few minutes before trying again.\n",
+        "▸ Credits: turn 16.92 • session 16.92 | Time: 55m 45s\n",
+        "boss-worker · claude-sonnet-5.5 · low · ◔ 0%\n",
+        "›  try again ↵"
+    );
+    let runner = Arc::new(ResumeTerminal::new(draft, fixture, Some(1)));
+    install(&state, runner.clone());
+    assert_eq!(pass(&state, now + 300).await.resumed, 0);
+    assert_eq!(pass(&state, now + 300).await.nudged, 0);
+    assert!(!runner.recording.wrote_text());
+    assert_eq!(
+        state.work_db.get_execution(&run).unwrap().status,
+        boss_protocol::ExecutionStatus::Running
+    );
+    assert!(
+        state
+            .execution_coordinator
+            .worker_pool()
+            .claimed_execution_ids()
+            .await
+            .contains(&run)
+    );
+    assert!(state.worker_registry.pane_for_run(&run).is_some());
+}
+
+#[tokio::test]
+async fn readoption_settles_pending_delivery_before_the_native_watcher() {
+    use boss_engine_runtime::agent_jsonl_progress::{IngressCheckpoint, IngressCheckpointStore};
+    use boss_engine_runtime::spawn_flow::IngressReadoption;
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
+    tmux_hosted(&state, &run, 1);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
+    fixture.append("turn_end", "first", None);
+    let runner = Arc::new(ResumeTerminal::new("> Continue old step", fixture.clone(), Some(1)));
+    install(&state, runner.clone());
+    let driver = Arc::new(boss_engine_driver::kiro::KiroDriver::default());
+    let boss_engine_driver::ProgressIngress::AgentJsonlFile(ingress) =
+        boss_engine_driver::AgentDriver::progress_observation_wiring(
+            driver.as_ref(),
+            &boss_engine_driver::ProgressObservationConfig {
+                events_socket_path: dir.path().join("events.sock"),
+                lease_id: "fixture-lease".into(),
+                run_id: run.clone(),
+                workspace_path: dir.path().to_path_buf(),
+                forwarder_binary: dir.path().join("unused-forwarder"),
+            },
+        )
+    else {
+        panic!("Kiro must observe its verified durable directory")
+    };
+    let sink = super::NativeProgressSink {
+        state: state.clone(),
+        events: Arc::default(),
+    };
+    state
+        .agent_jsonl_progress_manager
+        .prepare_run(&run, driver.clone(), ingress, sink, state.work_db.clone())
+        .unwrap();
+    state.agent_jsonl_progress_manager.activate_run(&run);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(IngressCheckpoint::Attached { consumed_bytes, .. }) =
+                state.work_db.load_ingress_checkpoint(&run).unwrap()
+                && consumed_bytes == std::fs::metadata(&fixture.messages).unwrap().len()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    state.agent_jsonl_progress_manager.stop_run(&run);
+    state
+        .boundary_control_for_run(&run)
+        .unwrap()
+        .authorize_input("Continue old step")
+        .unwrap();
+    let admission: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.control.join("input-admission.json")).unwrap()).unwrap();
+    assert!(admission["permitted"].is_string());
+    state
+        .work_db
+        .set_metadata(
+            &format!("kiro_pending_resume.{run}"),
+            &serde_json::json!({"text":"Continue old step", "generation":1}).to_string(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .set_metadata(
+            &format!("kiro_credit_recovery.{run}"),
+            &serde_json::json!({
+                "evidence": "credits",
+                "identity": "credits",
+                "retry_at": boss_engine_utils::epoch_time::now_epoch_secs() + 180,
+                "resume_at": null,
+                "progress": "",
+                "recovered": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let execution = state.work_db.get_execution(&run).unwrap();
+    assert_eq!(
+        state.readopt_progress_ingress(&execution, Some(driver)).await,
+        IngressReadoption::Reestablished
+    );
+    assert!(
+        state
+            .work_db
+            .get_metadata(&format!("kiro_pending_resume.{run}"))
+            .unwrap()
+            .is_none()
+    );
+    let admission: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.control.join("input-admission.json")).unwrap()).unwrap();
+    assert!(admission["permitted"].is_null(), "{admission}");
+    assert!(state.boundary_control_for_run(&run).unwrap().check_health().is_ok());
+    assert!(!state.work_db.get_execution(&run).unwrap().status.is_terminal());
 }
 
 #[tokio::test(start_paused = true)]

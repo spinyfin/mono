@@ -57,15 +57,12 @@ pub(super) async fn recover(
     };
     if evidence.is_none() && inspection.trailing_error.is_some() {
         // A different structured failure belongs to normal driver classification.
+        super::resolve_recovery_attention(cx, &execution.id, &mut recovery);
         cx.work_db.delete_metadata(&key)?;
         return Ok(RecoveryResult::Unhandled);
     }
     if evidence.is_none() && progress != recovery.progress && !progress.is_empty() {
-        if recovery.network_escalated {
-            cx.work_db
-                .resolve_attention_kind_for_execution(&execution.id, KIRO_NETWORK_RECOVERY_ATTENTION_KIND)?;
-            recovery.network_escalated = false;
-        }
+        super::resolve_recovery_attention(cx, &execution.id, &mut recovery);
         recovery.recovered = true;
         recovery.progress = progress.clone();
     }
@@ -94,6 +91,21 @@ pub(super) async fn recover(
         }
     }
     cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+    let in_flight = recovery
+        .resume_at
+        .is_some_and(|started| now < started + super::RESUME_GRACE_SECS);
+    if !in_flight
+        && now < recovery.retry_at
+        && let Err(error) = cx.nudger.settle_failed_turn_worker(&execution.id).await
+    {
+        tracing::warn!(
+            execution_id = execution.id,
+            %error,
+            "Kiro network recovery cleanup remains unconfirmed; retrying before the next backoff"
+        );
+        recovery.delivery_error = Some(format!("Retry text cleanup remains unconfirmed: {error}"));
+        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+    }
     if recovery.recovered || now < recovery.retry_at {
         return Ok(RecoveryResult::Handled);
     }
