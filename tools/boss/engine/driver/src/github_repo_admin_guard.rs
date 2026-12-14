@@ -487,6 +487,22 @@ pub(crate) mod tests {
                 "graphql via jq JSON stdin",
                 "jq -n '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
             ),
+            (
+                "graphql via jq --arg into query object construction",
+                "jq -n --arg q 'mutation { updateRepository(input: {repositoryId: \"R_123\", hasIssuesEnabled: false}) { repository { id } } }' '{query: $q}' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq {$query} shorthand",
+                "jq -n --arg query 'mutation { updateRepository(input: {}) { repository { id } } }' '{$query}' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq $ARGS.named query binding",
+                "jq -n --arg query 'mutation { updateRepository(input: {}) { repository { id } } }' '$ARGS.named' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -Rs query from heredoc",
+                "jq -Rs '{query: .}' <<'EOF' | gh api graphql --input -\nmutation { updateRepository(input: {}) { repository { id } } }\nEOF",
+            ),
             // Mutating `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             ("gh repo edit", "gh repo edit spinyfin/mono --allow-update-branch"),
             (
@@ -646,6 +662,14 @@ pub(crate) mod tests {
                 "graphql PR comment piped from jq -n --arg query and --arg body",
                 "jq -n --arg q 'mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}' --arg body 'This mutation no longer calls updateBranchProtectionRule' '{query: $q, variables: {b: $body}}' | gh api graphql --input -",
             ),
+            (
+                "graphql PR comment jq -Rs heredoc body as variable",
+                "jq -Rs '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: .}}' <<'EOF' | gh api graphql --input -\nThis mutation no longer calls updateRepository\nEOF",
+            ),
+            (
+                "graphql PR comment jq -Rs here-string body as variable",
+                "jq -Rs '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: .}}' <<< 'This mutation no longer calls updateRepository' | gh api graphql --input -",
+            ),
             // Read-only `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             (
                 "gh repo view",
@@ -745,6 +769,8 @@ pub(crate) mod tests {
             r#"{"query":"mutation { addComment(input: {subjectId: \"PR_1\", body: \"mentions updateBranchProtectionRule\"}) { clientMutationId } }"}"#,
         )
         .unwrap();
+        let comment_prose = tmp.path().join("comment.txt");
+        std::fs::write(&comment_prose, "This mutation no longer calls updateRepository").unwrap();
 
         // `-F query=@file` and `-F=query=@file` (short-flag `=` form).
         for cmd in [
@@ -760,6 +786,11 @@ pub(crate) mod tests {
             format!("gh api graphql -f query=\"$(cat {})\"", query_file.display()),
             format!("gh api graphql -f query=\"$(< {})\"", query_file.display()),
             format!("Q=\"$(cat {})\"; gh api graphql -f query=\"$Q\"", query_file.display()),
+            // Raw jq input becomes the GraphQL document when the filter is `{query: .}`.
+            format!(
+                "jq -Rs '{{query: .}}' < {} | gh api graphql --input -",
+                query_file.display()
+            ),
         ] {
             let (decision, reason) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
             assert_eq!(decision, "block", "expected block for `{cmd}`, got {reason:?}");
@@ -774,6 +805,10 @@ pub(crate) mod tests {
             format!("cat {} | gh api graphql -F query=@-", allowed_file.display()),
             format!("gh api graphql -f query=\"$(cat {})\"", allowed_file.display()),
             format!("gh api graphql -f query=\"$(< {})\"", allowed_file.display()),
+            format!(
+                r#"jq -Rs '{{query: "mutation($b:String!){{addComment(input:{{subjectId:\"PR_1\",body:$b}}){{clientMutationId}}}}", variables: {{b: .}}}}' < {} | gh api graphql --input -"#,
+                comment_prose.display()
+            ),
         ] {
             let (decision, reason) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
             assert_eq!(decision, "approve", "expected approve for `{cmd}`, got {reason:?}");
