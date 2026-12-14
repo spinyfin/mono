@@ -14,7 +14,8 @@ if [[ ! -f "$engine_path" ]]; then
   exit 1
 fi
 
-repobin_path="$(dirname "$engine_path")/repobin"
+bin_dir="$(dirname "$engine_path")"
+repobin_path="${bin_dir}/repobin"
 # Inspect the packaged mode bits, not access(X_OK): seatbelt denies execution
 # of binaries inside a declared directory artifact even when their mode is
 # 0555. `find -perm -111` is in the hermetic test runtime's curated tool set
@@ -22,5 +23,18 @@ repobin_path="$(dirname "$engine_path")/repobin"
 if [[ ! -f "$repobin_path" ]] \
   || [[ -z "$(find "$repobin_path" -maxdepth 0 -type f -perm -111)" ]]; then
   echo "expected executable worker tool dispatcher at: $repobin_path" >&2
+  exit 1
+fi
+
+for bundled in claude-agent-acp codex-agent-acp codex-cli codex-code-mode-host; do
+  bundled_path="${bin_dir}/${bundled}"
+  if [[ ! -f "$bundled_path" ]] \
+    || [[ -z "$(find "$bundled_path" -maxdepth 0 -type f -perm -111)" ]]; then
+    echo "expected executable ${bundled} at: $bundled_path" >&2
+    exit 1
+  fi
+done
+if [[ -e "${bin_dir}/codex" ]]; then
+  echo "coordinator Codex CLI must be named codex-cli, not ${bin_dir}/codex" >&2
   exit 1
 fi

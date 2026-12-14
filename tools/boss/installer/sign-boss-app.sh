@@ -741,7 +741,7 @@ sign_app() {
     identifier="${entry%%$'\t'*}"
     rel="${entry#*$'\t'}"
     entitlement_args=()
-    if [[ "${rel}" == "Contents/Resources/bin/claude-agent-acp" ]]; then
+    if [[ "${rel}" == Contents/Resources/bin/*-agent-acp ]]; then
       entitlement_args=(--entitlements "${SCRIPT_DIR}/entitlements/adapter.entitlements")
     fi
     codesign --force --options runtime --timestamp \

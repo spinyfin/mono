@@ -29,6 +29,9 @@ filegroup(
         "//tools/boss/bossctl",
         "//tools/boss/claude-agent-acp:adapter",
         "//tools/boss/cli:boss",
+        "//tools/boss/codex-agent-acp:adapter",
+        "//tools/boss/codex-agent-acp:codex_cli",
+        "//tools/boss/codex-agent-acp:codex_code_mode_host",
         "//tools/boss/engine/core:engine",
         "//tools/boss/event-shim:boss-event",
         "//tools/cube",
@@ -375,5 +378,8 @@ sh_binary(
 
 exports_files(
     ["entitlements/adapter.entitlements"],
-    visibility = ["//tools/boss/claude-agent-acp:__pkg__"],
+    visibility = [
+        "//tools/boss/claude-agent-acp:__pkg__",
+        "//tools/boss/codex-agent-acp:__pkg__",
+    ],
 )

@@ -75,6 +75,13 @@ const BOSS_AGENT_HOST_BASENAME: &str = "boss-agent-host";
 /// Basename of the bundled Claude ACP adapter the native coordinator chat spawns.
 const CLAUDE_AGENT_ACP_BASENAME: &str = "claude-agent-acp";
 
+/// Basename of the bundled Codex ACP adapter the optional coordinator driver spawns.
+const CODEX_AGENT_ACP_BASENAME: &str = "codex-agent-acp";
+
+/// Basename of the coordinator Codex CLI shipped next to the adapter.
+/// Distinct from worker `codex` (a different pin).
+const CODEX_CLI_BASENAME: &str = "codex-cli";
+
 /// Basename of the repobin multiplexer. A candidate that resolves to
 /// this is a build-from-source shim, not a built binary — see
 /// [`is_build_from_source_shim`].
@@ -97,6 +104,12 @@ const BOSS_AGENT_HOST_RUNFILES_REL: &str = "tools/boss/agent-host/boss-agent-hos
 
 /// Workspace-relative path of the bundled `claude-agent-acp` adapter under runfiles / bazel-bin.
 const CLAUDE_AGENT_ACP_RUNFILES_REL: &str = "tools/boss/claude-agent-acp/claude-agent-acp";
+
+/// Workspace-relative path of the bundled `codex-agent-acp` adapter under runfiles / bazel-bin.
+const CODEX_AGENT_ACP_RUNFILES_REL: &str = "tools/boss/codex-agent-acp/codex-agent-acp";
+
+/// Workspace-relative path of the bundled coordinator `codex-cli` under runfiles / bazel-bin.
+const CODEX_CLI_RUNFILES_REL: &str = "tools/boss/codex-agent-acp/codex-cli";
 
 /// Directory name, relative to the worker settings dir, that holds the
 /// generated launcher(s). Each workspace gets its own subdirectory under
@@ -442,6 +455,78 @@ pub fn resolve_claude_agent_acp_for_engine(engine_path: &Path) -> Option<PathBuf
     let workspace_dir = std::env::var_os(BUILD_WORKSPACE_DIRECTORY_ENV).map(PathBuf::from);
     let boss_bin_dir = std::env::var_os(BOSS_BIN_DIR_ENV).map(PathBuf::from);
     resolve_claude_agent_acp(engine_path, workspace_dir.as_deref(), boss_bin_dir.as_deref())
+}
+
+/// Resolve the bundled `codex-agent-acp` adapter that belongs to the running
+/// engine. Same candidate order and shim rejection as
+/// [`resolve_claude_agent_acp`]: no `PATH` search, no stable-bin-dir candidate,
+/// and no env override (the coordinator's adapter-command setting is the
+/// override and is handled by the caller).
+pub fn resolve_codex_agent_acp(
+    engine_path: &Path,
+    workspace_dir: Option<&Path>,
+    boss_bin_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_engine_binary(
+        CODEX_AGENT_ACP_BASENAME,
+        CODEX_AGENT_ACP_RUNFILES_REL,
+        ResolvePaths {
+            engine_path,
+            workspace_dir,
+            env_override: None,
+            boss_bin_dir,
+            stable_bin_dir: None,
+        },
+        true,
+    )
+}
+
+/// [`resolve_codex_agent_acp`] fed from the running engine's own process.
+pub fn resolve_codex_agent_acp_from_process() -> Option<PathBuf> {
+    resolve_codex_agent_acp_for_engine(&std::env::current_exe().unwrap_or_default())
+}
+
+/// Resolve the Codex adapter using the engine path and the shared process
+/// environment (`BUILD_WORKSPACE_DIRECTORY`, `BOSS_BIN_DIR`).
+pub fn resolve_codex_agent_acp_for_engine(engine_path: &Path) -> Option<PathBuf> {
+    let workspace_dir = std::env::var_os(BUILD_WORKSPACE_DIRECTORY_ENV).map(PathBuf::from);
+    let boss_bin_dir = std::env::var_os(BOSS_BIN_DIR_ENV).map(PathBuf::from);
+    resolve_codex_agent_acp(engine_path, workspace_dir.as_deref(), boss_bin_dir.as_deref())
+}
+
+/// Resolve the bundled coordinator `codex-cli` that belongs to the running
+/// engine. Same candidate order as [`resolve_codex_agent_acp`]. Named
+/// `codex-cli` so it cannot collide with the worker Codex binary.
+pub fn resolve_codex_cli(
+    engine_path: &Path,
+    workspace_dir: Option<&Path>,
+    boss_bin_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_engine_binary(
+        CODEX_CLI_BASENAME,
+        CODEX_CLI_RUNFILES_REL,
+        ResolvePaths {
+            engine_path,
+            workspace_dir,
+            env_override: None,
+            boss_bin_dir,
+            stable_bin_dir: None,
+        },
+        true,
+    )
+}
+
+/// [`resolve_codex_cli`] fed from the running engine's own process.
+pub fn resolve_codex_cli_from_process() -> Option<PathBuf> {
+    resolve_codex_cli_for_engine(&std::env::current_exe().unwrap_or_default())
+}
+
+/// Resolve the coordinator Codex CLI using the engine path and the shared
+/// process environment (`BUILD_WORKSPACE_DIRECTORY`, `BOSS_BIN_DIR`).
+pub fn resolve_codex_cli_for_engine(engine_path: &Path) -> Option<PathBuf> {
+    let workspace_dir = std::env::var_os(BUILD_WORKSPACE_DIRECTORY_ENV).map(PathBuf::from);
+    let boss_bin_dir = std::env::var_os(BOSS_BIN_DIR_ENV).map(PathBuf::from);
+    resolve_codex_cli(engine_path, workspace_dir.as_deref(), boss_bin_dir.as_deref())
 }
 
 /// Resolve the absolute path of the `boss-event` shim that belongs to
@@ -1128,6 +1213,64 @@ mod tests {
     fn claude_agent_acp_is_none_rather_than_a_path_search() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(resolve_claude_agent_acp(&tmp.path().join("engine"), None, None), None);
+    }
+
+    // ── resolve_codex_agent_acp / resolve_codex_cli ─────────────────────────
+
+    #[test]
+    fn codex_agent_acp_resolves_bundle_runfiles_bazel_bin_then_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = tmp.path().join("bin/engine");
+        touch_exe(&engine);
+        let workspace = tmp.path().join("workspace");
+        let built = workspace.join("bazel-bin/tools/boss/codex-agent-acp/codex-agent-acp");
+        let sibling = tmp.path().join("bin/codex-agent-acp");
+        touch_exe(&built);
+        touch_exe(&sibling);
+        assert_eq!(
+            resolve_codex_agent_acp(&engine, Some(workspace.as_path()), None),
+            Some(built.clone())
+        );
+
+        let bundle = tmp.path().join("bundle");
+        touch_exe(&bundle.join("codex-agent-acp"));
+        assert_eq!(
+            resolve_codex_agent_acp(&engine, Some(workspace.as_path()), Some(bundle.as_path())),
+            Some(bundle.join("codex-agent-acp"))
+        );
+
+        std::fs::remove_file(&built).unwrap();
+        assert_eq!(resolve_codex_agent_acp(&engine, None, None), Some(sibling));
+    }
+
+    #[test]
+    fn codex_cli_resolves_bundle_then_bazel_bin_as_codex_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = tmp.path().join("bin/engine");
+        touch_exe(&engine);
+        let workspace = tmp.path().join("workspace");
+        let built = workspace.join("bazel-bin/tools/boss/codex-agent-acp/codex-cli");
+        touch_exe(&built);
+        touch_exe(&tmp.path().join("bin/codex"));
+        assert_eq!(
+            resolve_codex_cli(&engine, Some(workspace.as_path()), None),
+            Some(built.clone())
+        );
+
+        let bundle = tmp.path().join("bundle");
+        touch_exe(&bundle.join("codex-cli"));
+        touch_exe(&bundle.join("codex"));
+        assert_eq!(
+            resolve_codex_cli(&engine, Some(workspace.as_path()), Some(bundle.as_path())),
+            Some(bundle.join("codex-cli"))
+        );
+    }
+
+    #[test]
+    fn codex_agent_acp_and_cli_are_none_rather_than_a_path_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_codex_agent_acp(&tmp.path().join("engine"), None, None), None);
+        assert_eq!(resolve_codex_cli(&tmp.path().join("engine"), None, None), None);
     }
 
     // ── is_build_from_source_shim ───────────────────────────────────────────

@@ -69,7 +69,12 @@ rust_binary(
         "//tools/cube",
         "//tools/repobin",
     ] + select({
-        "@platforms//os:osx": ["//tools/boss/claude-agent-acp:adapter"],
+        "@platforms//os:osx": [
+            "//tools/boss/claude-agent-acp:adapter",
+            "//tools/boss/codex-agent-acp:adapter",
+            "//tools/boss/codex-agent-acp:codex_cli",
+            "//tools/boss/codex-agent-acp:codex_code_mode_host",
+        ],
         "//conditions:default": [],
     }),
     edition = "2024",
