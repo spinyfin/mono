@@ -1536,3 +1536,33 @@ async fn ready_preserves_approved_edit_when_main_renames_and_edits_another_regio
 
 #[path = "main_snapshot_tests.rs"]
 mod main_snapshot_tests;
+
+#[tokio::test]
+async fn remediation_loader_ignores_patchless_generated_lockfiles_only() {
+    let mut lock_metadata = metadata();
+    lock_metadata.changed_files = 2;
+    let fetcher = Fetcher {
+        metadata: Ok(lock_metadata),
+        comparison: Ok(json!({"merge_base_commit":{"sha":"base"},"files":[
+            {"filename":"Cargo.lock","status":"modified","sha":"lock-blob","additions":10000,"deletions":9999},
+            {"filename":"MODULE.bazel.lock","status":"modified","sha":"module-blob","additions":10000,"deletions":9999}
+        ]})),
+        requests: Mutex::new(vec![]),
+    };
+    let diff = remediation_diff::load_remediation_diff_with(&fetcher, "url", "approved", "repaired")
+        .await
+        .unwrap();
+    assert!(diff.is_empty());
+    let source_fetcher = Fetcher {
+        metadata: Ok(metadata()),
+        comparison: Ok(json!({"merge_base_commit":{"sha":"base"},"files":[
+            {"filename":"src/lib.rs","status":"modified","sha":"source-blob","additions":10000,"deletions":9999}
+        ]})),
+        ..fetcher
+    };
+    assert!(
+        remediation_diff::load_remediation_diff_with(&source_fetcher, "url", "approved", "repaired")
+            .await
+            .is_err()
+    );
+}

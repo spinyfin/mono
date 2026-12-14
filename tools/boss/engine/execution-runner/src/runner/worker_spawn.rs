@@ -1604,7 +1604,7 @@ pub async fn compose_worker_spawn(
                 .is_none_or(|flags| flags.is_enabled(crate::feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG));
             let target_sha_for_scope = member_and_batch
                 .as_ref()
-                .filter(|(_, batch)| batch.phase == boss_protocol::ReviewBatchPhase::PreMerge)
+                .filter(|(_, batch)| !batch.explicit && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge)
                 .map(|(_, batch)| batch.target_sha.as_str())
                 .or_else(|| {
                     member_and_batch

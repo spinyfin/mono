@@ -788,7 +788,7 @@ fn render_remediation_delta_rereviewer_prompt(
     )
 }
 
-fn render_remediation_diff_sections(
+pub(crate) fn render_remediation_diff_sections(
     diff: Option<&str>,
     rem: &RemediationReviewContext,
     pr_ref: &str,
@@ -865,7 +865,7 @@ fn render_remediation_rubric_section(scope: &ReviewScope) -> String {
              \n\
              Apply a **high bar** strictly to the remediation diff: push back only on real \
              problems introduced by or inside the remediation, not stylistic preferences or \
-             pre-existing PR code from `{BASE_BRANCH_SCOPE_NOTE}`.\n\
+             pre-existing PR code. {BASE_BRANCH_SCOPE_NOTE}\n\
              \n\
              Check the remediation diff for:\n\
              \n\
@@ -894,7 +894,13 @@ fn render_remediation_rubric_section(scope: &ReviewScope) -> String {
 
 /// Scope block injected into batch leaf / legacy reviewer prompts when reviewing
 /// an automatic merge-flow remediation head while a merge request stands.
-pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext) -> String {
+pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext, diff_embedded: bool) -> String {
+    let (diff_step, _) = render_remediation_diff_sections(None, rem, "<PR>", "<owner/repo>");
+    let availability = if diff_embedded {
+        "The embedded diff and file list are scoped to this remediation diff.".to_owned()
+    } else {
+        diff_step
+    };
     let files_note = if rem.diff_computed && rem.changed_files.is_empty() {
         "No authored PR files changed outside base-branch updates and generated lockfile regenerations.\n\n".to_owned()
     } else if !rem.changed_files.is_empty() {
@@ -925,8 +931,7 @@ pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext) -> S
          merge-flow remediation (conflict resolution, rebase, or CI fix) pushed `{target}`.\n\
          \n\
          - **Review ONLY the remediation's own diff** between `{approved}` and `{target}` \
-           (excluding changes brought in from the base branch). The embedded diff and file \
-           list are already scoped to this remediation diff.\n\
+           (excluding changes brought in from the base branch). {availability}\n\
          - **Do NOT review or raise findings on untouched PR files or hunks** from `{approved}`, \
            and do NOT re-raise prior-round findings outside the remediation diff.\n\
          - {BASE_BRANCH_SCOPE_NOTE}\n\
@@ -943,8 +948,7 @@ pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext) -> S
 pub fn render_supervisor_remediation_scope_block(rem: &RemediationReviewContext) -> String {
     let files_note = if rem.diff_computed && rem.changed_files.is_empty() {
         "Deterministic comparison found **no authored PR file changes** outside base-branch updates \
-         and generated lockfiles. Reject any leaf finding targeting untouched PR code or upstream \
-         base-branch code.\n\n"
+         and generated lockfiles. Valid leaf findings outside that diff must still be retained.\n\n"
             .to_owned()
     } else if !rem.changed_files.is_empty() {
         let list = rem
@@ -961,9 +965,10 @@ pub fn render_supervisor_remediation_scope_block(rem: &RemediationReviewContext)
         "## Automatic merge-remediation consolidation scope — HARD BOUNDARY\n\
          \n\
          A merge was already requested at commit `{approved}` before an automatic remediation \
-         (conflict resolution, rebase, or CI fix) pushed `{target}`. Only findings **inside \
-         the remediation's own diff** (`{approved}` → `{target}`, excluding base-branch changes) \
-         belong in `findings` to block this merge. {files_note}",
+         (conflict resolution, rebase, or CI fix) pushed `{target}`. Keep every valid leaf finding \
+         in `findings` regardless of location, including untouched PR and base-branch code. \
+         Do not reject a finding because it is outside the remediation diff. The engine decides \
+         which findings block this merge and surfaces out-of-diff findings separately. {files_note}",
         approved = rem.approved_head_sha,
         target = rem.target_sha,
     )
@@ -1373,5 +1378,42 @@ mod tests {
             !full_prompt.contains("(`category: \"tests\"`)\n\n- **Runtime kill switches**"),
             "full-PR rubric should not insert a blank line between mirror-tests and kill-switch bullets"
         );
+    }
+}
+
+#[cfg(test)]
+mod remediation_scope_tests {
+    use super::*;
+
+    #[test]
+    fn consolidation_preserves_valid_out_of_diff_leaf_findings_even_for_empty_diff() {
+        let rem = RemediationReviewContext::builder()
+            .approved_head_sha("approved")
+            .target_sha("repaired")
+            .diff_computed(true)
+            .build();
+        let prompt = render_supervisor_remediation_scope_block(&rem);
+        assert!(prompt.contains("Keep every valid leaf finding"));
+        assert!(prompt.contains("including untouched PR and base-branch code"));
+        assert!(prompt.contains("engine decides"));
+        assert!(!prompt.contains("Reject any leaf finding"));
+    }
+
+    #[test]
+    fn batch_diff_instructions_distinguish_embedded_empty_and_unavailable() {
+        let mut rem = RemediationReviewContext::builder()
+            .approved_head_sha("approved")
+            .target_sha("repaired")
+            .diff_computed(true)
+            .build();
+        let empty = render_batch_remediation_scope_block(&rem, false);
+        assert!(empty.contains("zero authored PR changes"));
+        assert!(!empty.contains("embedded diff and file list are scoped"));
+        rem.diff_computed = false;
+        let unavailable = render_batch_remediation_scope_block(&rem, false);
+        assert!(unavailable.contains("each against its own merge base"));
+        assert!(!unavailable.contains("embedded diff and file list are scoped"));
+        rem.changed_files.push("src/fix.rs".into());
+        assert!(render_batch_remediation_scope_block(&rem, true).contains("embedded diff and file list are scoped"));
     }
 }

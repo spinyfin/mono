@@ -1087,7 +1087,7 @@ async fn conflict_fix_under_standing_merge_request_scopes_review_prompts_to_reme
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
             .max_embed_diff_lines(500)
-            .delta_diff_source(pair_source)
+            .delta_diff_source(pair_source.clone())
             .build(),
     )
     .await
@@ -1098,5 +1098,37 @@ async fn conflict_fix_under_standing_merge_request_scopes_review_prompts_to_reme
             .contains("## Automatic merge-remediation consolidation scope — HARD BOUNDARY"),
         "{}",
         sup_composed.prompt_text
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batches SET explicit = 1 WHERE id = ?1",
+            [&pair_batch.id],
+        )
+        .unwrap();
+    let explicit_composed = compose_worker_spawn(
+        &db,
+        "review-1",
+        &pair_execs[0],
+        &root_work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .max_embed_diff_lines(500)
+            .delta_diff_source(pair_source)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !explicit_composed
+            .prompt_text
+            .contains("Automatic merge-remediation diff scope")
+    );
+    assert!(
+        explicit_composed
+            .prompt_text
+            .contains("+unrelated_project_plans_full_pr_hunk();")
     );
 }

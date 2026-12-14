@@ -112,6 +112,21 @@ pub fn render_post_merge_followup_provenance(origin_pr_url: &str) -> String {
     )
 }
 
+/// Title for findings discovered outside an automatic remediation's diff.
+pub fn render_out_of_remediation_followup_title(origin: ReviewOrigin, finding_count: usize) -> String {
+    format!(
+        "Out-of-remediation review findings: {}",
+        render_revision_title(origin, finding_count)
+    )
+}
+
+/// Preserve pre-merge provenance without claiming that the source PR already merged.
+pub fn render_out_of_remediation_followup_provenance(pr_url: &str) -> String {
+    format!(
+        "**Provenance:** these findings were identified during pre-merge review of {pr_url}, outside the automatic remediation diff. They did not block the standing merge request.\n\nThe follow-up PR description MUST state this provenance and link to {pr_url}.\n\n"
+    )
+}
+
 /// Render qualifying `ReviewResult` findings as human-readable revision
 /// instructions.
 ///
@@ -630,6 +645,12 @@ pub fn render_reviewer_initial_prompt(
         None => String::new(),
     };
 
+    let (diff_step, embedded_diff_section) = if let Some(rem) = ctx.and_then(|c| c.remediation_review.as_ref()) {
+        crate::delta_render::render_remediation_diff_sections(embedded_diff, rem, &pr_ref, repo_slug)
+    } else {
+        (diff_step, embedded_diff_section)
+    };
+
     // 2026-07-01 revision-review experiment: when this pass was triggered by
     // a revision's push (not the PR's first review), tell the reviewer what
     // was already reviewed so it can prioritise the delta — while explicitly
@@ -637,7 +658,10 @@ pub fn render_reviewer_initial_prompt(
     // would miss (the motivating incident: a crate extraction left two
     // complete copies of the same module in the PR).
     let revision_context_block = if let Some(rem) = ctx.and_then(|c| c.remediation_review.as_ref()) {
-        crate::delta_render::render_batch_remediation_scope_block(rem)
+        crate::delta_render::render_batch_remediation_scope_block(
+            rem,
+            embedded_diff.is_some_and(|d| !d.trim().is_empty()),
+        )
     } else {
         match ctx.and_then(|c| c.last_reviewed_sha.as_deref()) {
             Some(last_sha) if !last_sha.is_empty() => format!(

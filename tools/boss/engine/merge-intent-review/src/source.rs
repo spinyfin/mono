@@ -151,6 +151,26 @@ pub(super) async fn load_using(
     approved: &str,
     repaired: &str,
 ) -> Result<RangeDiff, SourceError> {
+    load_unverified(fetcher, pr_url, approved, repaired, false).await
+}
+
+/// Remediation review excludes eligible generated lockfiles before completeness checks.
+pub(super) async fn load_remediation_using(
+    fetcher: &dyn SourceFetcher,
+    pr_url: &str,
+    approved: &str,
+    repaired: &str,
+) -> Result<RangeDiff, SourceError> {
+    load_unverified(fetcher, pr_url, approved, repaired, true).await
+}
+
+async fn load_unverified(
+    fetcher: &dyn SourceFetcher,
+    pr_url: &str,
+    approved: &str,
+    repaired: &str,
+    ignore_generated_lockfiles: bool,
+) -> Result<RangeDiff, SourceError> {
     let metadata = fetcher.metadata(pr_url).await?;
     let (repository, base, heads) = comparison_endpoints(&metadata, approved, repaired)?;
     // Both comparisons use the pinned base tip; GitHub computes each head's
@@ -159,6 +179,21 @@ pub(super) async fn load_using(
     let after = fetcher.compare(repository, base, heads[1]).await?;
 
     let (mut before_raw, mut after_raw) = parse_comparison_pair(&metadata, approved, repaired, &before, &after)?;
+    if ignore_generated_lockfiles {
+        let eligible: BTreeSet<String> = before_raw
+            .entries
+            .iter()
+            .chain(&after_raw.entries)
+            .map(|entry| entry.file.filename.clone())
+            .filter(|path| is_eligible_lockfile_path(&before_raw, &after_raw, path))
+            .collect();
+        before_raw
+            .entries
+            .retain(|entry| !eligible.contains(&entry.file.filename));
+        after_raw
+            .entries
+            .retain(|entry| !eligible.contains(&entry.file.filename));
+    }
     let mut omitted = collect_missing_text_patch_paths(&before_raw, &after_raw);
     omitted.retain(|path| !is_eligible_lockfile_path(&before_raw, &after_raw, path));
     recover_omitted_text_patches(fetcher, repository, &mut before_raw, &mut after_raw, &omitted).await?;

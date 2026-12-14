@@ -276,7 +276,7 @@ impl WorkDb {
         let Some(batch) = self.review_batch(&payload.batch_id)? else {
             return Ok(None);
         };
-        if batch.phase != boss_protocol::ReviewBatchPhase::PreMerge {
+        if batch.explicit || batch.phase != boss_protocol::ReviewBatchPhase::PreMerge {
             return Ok(None);
         }
         self.active_merge_remediation_review_scope(
@@ -504,7 +504,7 @@ impl WorkDb {
         // does not. `PreMerge`/legacy title and instructions are unchanged.
         let previously_rejected_section =
             crate::review_scope_gate::render_previously_rejected_section(&previously_rejected);
-        let (title, instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
+        let (mut title, mut instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
             let title = boss_pr_review::render_post_merge_followup_title(origin, review_result.findings.len());
             let mut instructions = boss_pr_review::render_post_merge_followup_brief(
                 &review_result,
@@ -604,7 +604,8 @@ impl WorkDb {
         // merge request. Findings elsewhere in the PR are preserved on the
         // verdict, surfaced as a PR comment, and—when above the revision bar—
         // materialised as a standalone follow-up gated on the origin PR.
-        let active_remediation_filter = (batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+        let active_remediation_filter = (!batch.explicit
+            && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
             && !stale_head
             && !duplicate_head
             && deletion_signoff.is_empty())
@@ -658,12 +659,13 @@ impl WorkDb {
                 .collect();
             out_of_diff_comment_findings = out_verdict.to_review_result().findings;
 
+            title = boss_pr_review::render_revision_title(origin, in_diff_ord_result.findings.len());
+            instructions = boss_pr_review::render_revision_instructions(&in_diff_ord_result, origin);
+            instructions.push_str(&previously_rejected_section);
+            scoped_findings = in_diff_scoped;
+            effective_raise_scope_decision = !scoped_findings.is_empty();
             if in_diff_blocking {
                 effective_revision_warranted = in_diff_ord_warranted;
-                if !in_diff_ord_warranted {
-                    scoped_findings = in_diff_scoped;
-                    effective_raise_scope_decision = !scoped_findings.is_empty();
-                }
             } else {
                 effective_revision_warranted = false;
                 effective_raise_scope_decision = false;
@@ -692,9 +694,12 @@ impl WorkDb {
             )?)
         } else if out_of_diff_followup_needed {
             let followup_title =
-                boss_pr_review::render_post_merge_followup_title(origin, remaining_result.findings.len());
-            let mut followup_instructions = boss_pr_review::render_post_merge_followup_provenance(&batch.pr_url);
-            followup_instructions.push_str(&boss_pr_review::render_revision_instructions(&remaining_result, origin));
+                boss_pr_review::render_out_of_remediation_followup_title(origin, out_of_diff_comment_findings.len());
+            let mut followup_instructions =
+                boss_pr_review::render_out_of_remediation_followup_provenance(&batch.pr_url);
+            let mut followup_result = remaining_result.clone();
+            followup_result.findings = out_of_diff_comment_findings.clone();
+            followup_instructions.push_str(&boss_pr_review::render_revision_instructions(&followup_result, origin));
             followup_instructions.push_str(&previously_rejected_section);
             let depends_on = {
                 let conn = self.connect()?;
@@ -827,14 +832,13 @@ impl WorkDb {
         let below_bar_comment = if applied_by_this_call
             && let Some(filter) = active_remediation_filter
             && !out_of_diff_comment_findings.is_empty()
-            && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
         {
             let refs: Vec<&boss_pr_review::ReviewFinding> = out_of_diff_comment_findings.iter().collect();
             let mut body = boss_pr_review::render_out_of_remediation_diff_comment(
                 &refs,
                 &filter.approved_head_sha,
                 &verdict.target_sha,
-                remediating_task.is_some(),
+                out_of_diff_followup_needed && remediating_task.is_some(),
             );
             if bar_changed_outcome {
                 let in_diff_below_bar: Vec<&boss_pr_review::ReviewFinding> =
