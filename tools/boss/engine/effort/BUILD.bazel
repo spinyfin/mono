@@ -17,6 +17,7 @@ rust_library(
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-contracts:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/router:__pkg__",
         "//tools/boss/engine/storage-values:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
     ],

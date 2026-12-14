@@ -85,6 +85,7 @@ members = [
   "tools/boss/engine/driver-quota",
   "tools/boss/engine/quota-calibration",
   "tools/boss/engine/effort",
+  "tools/boss/engine/router",
   "tools/boss/engine/editorial",
   "tools/boss/engine/transcript-markdown",
   "tools/boss/engine/pr-template",

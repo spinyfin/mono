@@ -1407,6 +1407,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-router"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-engine-driver",
+ "boss-engine-effort",
+ "boss-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "boss-engine-runtime"
 version = "0.1.0"
 dependencies = [
