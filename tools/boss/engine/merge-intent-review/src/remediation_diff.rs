@@ -5,6 +5,8 @@
 
 use std::collections::BTreeSet;
 
+mod line_scope;
+
 use boss_engine_unified_patch::parse_hunk_header;
 use serde::{Deserialize, Serialize};
 
@@ -35,11 +37,10 @@ pub struct RemediationFileScope {
     pub previous_path: Option<String>,
     /// True when any finding anywhere in this file counts as inside the
     /// remediation diff (file added or dropped by the remediation, binary or
-    /// patchless change, or an approved hunk dropped without being absorbed by
-    /// `main`).
+    /// patchless change).
     pub whole_file: bool,
-    /// New-file line spans of hunks in `repaired_head` whose authored
-    /// contribution or adjacent context changed relative to `approved_head`.
+    /// Repaired-head lines changed relative to the approved contribution,
+    /// including deletion points for approved edits that were dropped.
     pub changed_spans: Vec<ChangedLineSpan>,
 }
 
@@ -149,7 +150,6 @@ fn normalize_repo_path(path: &str) -> &str {
 #[derive(Debug, Clone)]
 struct PositionedHunk {
     raw: String,
-    new_span: ChangedLineSpan,
     old_lines: Vec<String>,
     authored_lines: Vec<String>,
 }
@@ -169,10 +169,9 @@ fn parse_positioned_hunks(patch: &str) -> Option<Vec<PositionedHunk>> {
                  current_span: &mut Option<ChangedLineSpan>,
                  old_lines: &mut Vec<String>,
                  authored_lines: &mut Vec<String>| {
-        if let Some(span) = current_span.take() {
+        if current_span.take().is_some() {
             hunks.push(PositionedHunk {
                 raw: current_lines.join("\n"),
-                new_span: span,
                 old_lines: std::mem::take(old_lines),
                 authored_lines: std::mem::take(authored_lines),
             });
@@ -487,7 +486,8 @@ fn record_modified_pair(
             })
             .collect();
 
-        if changed_after.is_empty() && unabsorbed_before.is_empty() && before_file.status == after_file.status {
+        let changed_spans = line_scope::changed_spans(&before_hunks, &after_hunks, &unabsorbed_before);
+        if changed_spans.is_empty() && before_file.status == after_file.status {
             return;
         }
 
@@ -508,10 +508,8 @@ fn record_modified_pair(
             );
         }
 
-        let dropped_without_replacement = !unabsorbed_before.is_empty() && changed_after.is_empty();
         let status_changed = before_file.status != after_file.status;
-        let whole_file = dropped_without_replacement || status_changed || after_file.status == "removed";
-        let changed_spans = changed_after.iter().map(|h| h.new_span).collect();
+        let whole_file = status_changed || after_file.status == "removed";
         file_scopes.push(RemediationFileScope {
             path: after_file.path.clone(),
             previous_path,
@@ -546,7 +544,7 @@ pub async fn load_remediation_diff_with(
     approved: &str,
     repaired: &str,
 ) -> Result<RemediationDiff, SourceError> {
-    let mut comparison = source::load_using(fetcher, pr_url, approved, repaired).await?;
+    let mut comparison = source::load_remediation_using(fetcher, pr_url, approved, repaired).await?;
     if comparison.before.merge_base != comparison.after.merge_base
         && !crate::authored_file_changes_with(&comparison, true).is_empty()
     {
@@ -850,6 +848,49 @@ mod tests {
             "hunk absorbed by main is not a remediation diff: {diff:?}"
         );
         assert!(!diff.contains_finding("src/lib.rs", Some("~L11")));
+    }
+
+    #[test]
+    fn one_line_repair_in_large_pr_added_file_does_not_claim_other_lines() {
+        let before_patch = format!(
+            "@@ -0,0 +1,1000 @@\n{}",
+            (1..=1000).map(|i| format!("+line {i}")).collect::<Vec<_>>().join("\n")
+        );
+        let after_patch = before_patch.replace("+line 500\n", "+fixed line 500\n");
+        let before = pr_diff(
+            "base",
+            "approved",
+            vec![file_patch("src/new.rs", "added", &before_patch)],
+        );
+        let after = pr_diff(
+            "base",
+            "repaired",
+            vec![file_patch("src/new.rs", "added", &after_patch)],
+        );
+        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        assert!(diff.contains_finding("src/new.rs", Some("L500")));
+        assert!(!diff.contains_finding("src/new.rs", Some("L200")));
+        assert!(!diff.contains_finding("src/new.rs", Some("L800")));
+    }
+
+    #[test]
+    fn dropped_guard_and_separate_edit_both_belong_to_remediation() {
+        let before_patch = "@@ -10,2 +10,3 @@\n start\n+guard();\n end\n@@ -100,2 +101,3 @@\n other\n+old();\n end";
+        let after_patch = "@@ -100,2 +100,3 @@\n other\n+new();\n end";
+        let before = pr_diff(
+            "base",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after = pr_diff(
+            "base",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_patch)],
+        );
+        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        assert!(diff.contains_finding("src/lib.rs", Some("L11")));
+        assert!(diff.contains_finding("src/lib.rs", Some("L101")));
+        assert!(!diff.contains_finding("src/lib.rs", Some("L60")));
     }
 
     #[test]

@@ -536,6 +536,9 @@ async fn unrelated_full_review_findings_after_conflict_fix_do_not_end_merge_inte
             .description
             .contains("Design-completion gate has no runtime kill switch")
     );
+    assert!(followup.name.starts_with("Out-of-remediation review findings:"));
+    assert!(followup.description.contains("during pre-merge review"));
+    assert!(!followup.description.contains("post-merge review"));
     assert!(
         followup
             .description
@@ -657,8 +660,13 @@ fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_ends_standing_mer
     ]));
 
     let rem_diff = sample_conflict_remediation_diff();
+    let comments = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&comments);
     let experiments = ReviewVerdictExperiments::default()
-        .with_comment_poster(Arc::new(|_, _| Ok(())))
+        .with_comment_poster(Arc::new(move |_, body| {
+            sink.lock().unwrap().push(body.to_owned());
+            Ok(())
+        }))
         .with_remediation_diff_observer(Arc::new(move |_, _, _| Ok(rem_diff.clone())));
     let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(REPAIRED_HEAD);
 
@@ -678,6 +686,20 @@ fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_ends_standing_mer
     assert_eq!(revisions.len(), 1);
     assert_eq!(applied.remediation_id.as_deref(), Some(revisions[0].id.as_str()));
     assert_eq!(revisions[0].status, TaskStatus::Todo);
+    assert!(
+        revisions[0]
+            .description
+            .contains("Conflict resolution dropped lock release")
+    );
+    assert!(
+        !revisions[0]
+            .description
+            .contains("Unrelated finding outside conflict fix")
+    );
+    let comments = comments.lock().unwrap();
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].contains("Unrelated finding outside conflict fix"));
+    assert!(!comments[0].contains("Conflict resolution dropped lock release"));
 
     let (revision_warranted, gate_outcome): (bool, String) = scene
         .db
@@ -765,6 +787,89 @@ fn finding_in_same_file_but_untouched_hunk_does_not_end_standing_merge_intent() 
     );
     assert!(applied.remediation_id.is_some());
     assert!(applied.below_bar_comment.is_some());
+}
+
+#[test]
+fn explicitly_requested_review_keeps_full_pr_scope() {
+    let scene = ConflictRemediationScene::stage_with_findings(serde_json::json!([{
+        "id": "C1", "severity": "high", "category": "correctness", "confidence": "high",
+        "file": "tools/boss/engine/work-db/src/project_plans.rs", "location": "L88",
+        "title": "Full review defect", "detail": "An explicit review must cover this unchanged file.",
+        "sources": ["claude-1"]
+    }]));
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batches SET explicit = 1 WHERE cycle_root_id = ?1",
+            [&scene.candidate.work_item_id],
+        )
+        .unwrap();
+    assert!(
+        scene
+            .db
+            .review_verdict_active_remediation_scope(&scene.proposal_id)
+            .unwrap()
+            .is_none()
+    );
+    let rem_diff = sample_conflict_remediation_diff();
+    let experiments = ReviewVerdictExperiments::default()
+        .with_remediation_diff_observer(Arc::new(move |_, _, _| Ok(rem_diff.clone())));
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(REPAIRED_HEAD);
+    let applied =
+        apply_review_verdict_proposal_with(&scene.db, &scene.proposal_id, &checker, &|_| vec![], &experiments).unwrap();
+    let revisions = scene
+        .db
+        .list_revisions(
+            &scene.candidate.product_id,
+            None,
+            false,
+            Some(&scene.candidate.work_item_id),
+        )
+        .unwrap();
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(applied.remediation_id.as_deref(), Some(revisions[0].id.as_str()));
+    assert!(revisions[0].description.contains("Full review defect"));
+}
+
+#[test]
+fn scope_only_blocker_still_surfaces_unrelated_ordinary_findings() {
+    let scene = ConflictRemediationScene::stage_with_findings(serde_json::json!([
+        {"id":"C1", "severity":"high", "category":"architecture", "confidence":"high",
+         "file":"tools/boss/engine/core/src/conflict.rs", "location":"L43",
+         "title":"Repair needs a wider design", "detail":"Requires an additional capability.",
+         "scope_expanding":true, "scope_reason":"A", "sources":["claude-1"]},
+        {"id":"C2", "severity":"high", "category":"correctness", "confidence":"high",
+         "file":"tools/boss/engine/work-db/src/project_plans.rs", "location":"L88",
+         "title":"Unchanged code defect", "detail":"Must be surfaced separately.", "sources":["claude-1"]}
+    ]));
+    let rem_diff = sample_conflict_remediation_diff();
+    let experiments = ReviewVerdictExperiments::default()
+        .with_comment_poster(Arc::new(|_, _| Ok(())))
+        .with_remediation_diff_observer(Arc::new(move |_, _, _| Ok(rem_diff.clone())));
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(REPAIRED_HEAD);
+    let applied =
+        apply_review_verdict_proposal_with(&scene.db, &scene.proposal_id, &checker, &|_| vec![], &experiments).unwrap();
+    assert!(
+        applied
+            .below_bar_comment
+            .unwrap()
+            .body
+            .contains("Unchanged code defect")
+    );
+    assert!(
+        scene
+            .db
+            .list_revisions(
+                &scene.candidate.product_id,
+                None,
+                false,
+                Some(&scene.candidate.work_item_id)
+            )
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
