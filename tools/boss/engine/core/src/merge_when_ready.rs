@@ -21,7 +21,7 @@ pub use command_error::{MergeFailure, MergeabilityUnsettled, WaitingForChecks};
 mod retry;
 #[path = "merge_waiting.rs"]
 mod waiting;
-pub use retry::schedule_merge_retry;
+pub use retry::{merge_retry_not_before, schedule_merge_retry};
 pub use waiting::resume_waiting_merge;
 
 /// Outcome of a successful merge-when-ready call, whichever mechanism
@@ -95,6 +95,8 @@ pub struct DirectMergeSuccess {
 pub struct MergeNotAnswered {
     message: String,
     pub head_sha: Option<String>,
+    /// Epoch seconds GitHub said not to retry before, when a reset was obtained.
+    pub not_before: Option<i64>,
 }
 
 impl std::fmt::Display for MergeNotAnswered {
@@ -110,6 +112,7 @@ impl MergeNotAnswered {
         Self {
             message: message.into(),
             head_sha: None,
+            not_before: None,
         }
     }
 }
@@ -145,7 +148,11 @@ pub async fn gh_merge_when_ready_matching_head(
     orchestrate(&GithubMergeClient, pr_url, expected_head_sha)
         .await
         .map_err(|err| match err.downcast_ref::<MergeFailure>() {
-            Some(MergeFailure::NotAnswered(message)) => anyhow::Error::new(MergeNotAnswered::new(message.clone())),
+            Some(MergeFailure::NotAnswered(message)) => anyhow::Error::new(MergeNotAnswered {
+                message: message.clone(),
+                head_sha: expected_head_sha.filter(|head| !head.is_empty()).map(str::to_owned),
+                not_before: None,
+            }),
             _ => err,
         })
 }
@@ -669,12 +676,15 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
         args.push("--auto");
     }
     let started = std::time::Instant::now();
-    let output = gh_scope(callers::MERGE_WHEN_READY, gh_output(&args))
-        .await
-        .map_err(|err| {
+    let output = match gh_scope(callers::MERGE_WHEN_READY, gh_output(&args)).await {
+        Ok(output) => output,
+        Err(err) => {
             tracing::warn!(?err, pr_url, "could not run GitHub merge command");
-            MergeFailure::NotAnswered(format!("failed to spawn `gh pr merge`: {err}"))
-        })?;
+            return Err(MergeFailure::NotAnswered(
+                retry::annotate_rate_limit_deadline(format!("failed to spawn `gh pr merge`: {err}")).await,
+            ));
+        }
+    };
     tracing::info!(
         pr_url,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
@@ -690,7 +700,12 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
         String::from_utf8_lossy(&output.stdout)
     );
     tracing::warn!(pr_url, %output, "GitHub refused merge command");
-    Err(merge_failure_from_gh_output(&output))
+    match merge_failure_from_gh_output(&output) {
+        MergeFailure::NotAnswered(message) => Err(MergeFailure::NotAnswered(
+            retry::annotate_rate_limit_deadline(message).await,
+        )),
+        failure => Err(failure),
+    }
 }
 
 /// Probed PR head and base branch carried alongside a [`MergeFailure::Conflict`]
@@ -742,7 +757,9 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         tracing::warn!(stderr = %diagnostic, "could not read PR before merge");
         if is_transient_gh_failure(&diagnostic) {
-            return Err(MergeNotAnswered::new(diagnostic).into());
+            return Err(
+                MergeNotAnswered::new(retry::annotate_rate_limit_deadline(diagnostic.into_owned()).await).into(),
+            );
         }
         let failure = MergeFailure::classify(&diagnostic);
         if matches!(
@@ -771,19 +788,40 @@ fn reject_failed_checks(checks: &[serde_json::Value]) -> Result<()> {
 }
 
 async fn required_check_buckets(pr_url: &str) -> Result<Vec<serde_json::Value>> {
-    let output = gh_scope(
+    let output = match gh_scope(
         callers::MERGE_WHEN_READY,
         gh_output(&["pr", "checks", pr_url, "--required", "--json", "bucket"]),
     )
     .await
-    .map_err(|_| MergeFailure::RequiredChecksUnreadable)?;
+    {
+        Ok(output) => output,
+        Err(err) => {
+            let diagnostic = format!("{err:#}");
+            return Err(if is_transient_gh_failure(&diagnostic) {
+                MergeFailure::NotAnswered(
+                    retry::annotate_rate_limit_deadline(format!("failed to spawn `gh pr checks`: {err}")).await,
+                )
+                .into()
+            } else {
+                MergeFailure::RequiredChecksUnreadable.into()
+            });
+        }
+    };
+    let stderr = retry::annotate_rate_limit_deadline(String::from_utf8_lossy(&output.stderr).into_owned()).await;
     // gh exits 8 for pending checks and 1 for failed checks. Parse its typed
     // buckets even on those exits; an unparseable response is never approval.
-    parse_required_checks(&output.stdout, &output.stderr)
+    parse_required_checks(&output.stdout, stderr.as_bytes())
 }
 
 fn parse_required_checks(stdout: &[u8], stderr: &[u8]) -> Result<Vec<serde_json::Value>> {
     let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if is_transient_gh_failure(&message) {
+        return Err(MergeFailure::NotAnswered(format!(
+            "gh pr checks failed: {}",
+            String::from_utf8_lossy(stderr).trim()
+        ))
+        .into());
+    }
     if stdout.iter().all(u8::is_ascii_whitespace)
         && (message.contains("no required checks") || message.contains("no checks reported"))
     {

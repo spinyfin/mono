@@ -31,24 +31,41 @@ pub(super) async fn orchestrate(
     pr_url: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<DirectMergeSuccess> {
-    let probe = client.probe(pr_url).await?;
+    let known_head = expected_head_sha.filter(|head| !head.is_empty()).unwrap_or("");
+    let probe = match client.probe(pr_url).await {
+        Ok(probe) => probe,
+        Err(err) => return Err(fill_unanswered_head(err, known_head)),
+    };
     let head_sha = expected_head_sha
         .filter(|s| !s.is_empty())
         .unwrap_or(&probe.head_ref_oid)
         .to_owned();
     orchestrate_probed(client, pr_url, &probe, &head_sha)
         .await
-        .map_err(|err| {
-            if let Some(MergeFailure::NotAnswered(message)) = err.downcast_ref::<MergeFailure>() {
-                MergeNotAnswered {
-                    message: message.clone(),
-                    head_sha: Some(head_sha),
-                }
-                .into()
-            } else {
-                err
-            }
-        })
+        .map_err(|err| fill_unanswered_head(err, &head_sha))
+}
+
+fn fill_unanswered_head(err: anyhow::Error, head: &str) -> anyhow::Error {
+    if let Some(unanswered) = err.downcast_ref::<MergeNotAnswered>()
+        && unanswered.head_sha.is_none()
+        && !head.is_empty()
+    {
+        return MergeNotAnswered {
+            message: unanswered.to_string(),
+            head_sha: Some(head.to_owned()),
+            not_before: unanswered.not_before,
+        }
+        .into();
+    }
+    if let Some(MergeFailure::NotAnswered(message)) = err.downcast_ref::<MergeFailure>() {
+        return MergeNotAnswered {
+            message: message.clone(),
+            head_sha: (!head.is_empty()).then(|| head.to_owned()),
+            not_before: None,
+        }
+        .into();
+    }
+    err
 }
 
 async fn orchestrate_probed(

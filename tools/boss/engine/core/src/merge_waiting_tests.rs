@@ -1121,6 +1121,30 @@ fn retry_backoff_honors_server_deadline_and_caps_attempts_across_reopen() {
     );
 }
 
+#[test]
+fn retry_uses_recorded_rate_limit_reset_as_a_minimum() {
+    let (_dir, db, candidate, _) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    db.insert_github_api_calls(&[crate::work::GithubApiCallRow::builder()
+        .started_at_ms(1_000)
+        .caller("merge_poller.sweep")
+        .api("graphql")
+        .verb("POST")
+        .endpoint("graphql")
+        .outcome("ok")
+        .duration_ms(10)
+        .reset_at_ms(5_000_000)
+        .build()])
+        .unwrap();
+    let error = super::super::MergeNotAnswered::new("GraphQL: API rate limit already exceeded");
+    assert!(super::super::schedule_merge_retry(&db, &intent.id, &error, 100).unwrap());
+    assert!(!db.merge_retry_due(&intent.id, 4_999).unwrap());
+    assert!(db.merge_retry_due(&intent.id, 5_000).unwrap());
+}
+
 #[tokio::test]
 async fn exhausted_github_retries_pause_with_the_rate_limit_reason() {
     let (_dir, db, candidate, mut executor) = fixture();

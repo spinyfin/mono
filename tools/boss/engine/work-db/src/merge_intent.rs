@@ -932,7 +932,8 @@ impl WorkDb {
         pr_url: &str,
         approved_head_sha: Option<&str>,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None, None)
+        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None, None, None)
+            .map(|(intent, _)| intent)
     }
 
     /// [`Self::record_merge_intent`] for a request that a Merge press on a
@@ -969,7 +970,8 @@ impl WorkDb {
     /// Hold a merge locally when GitHub cannot queue it. The waiting marker
     /// and approved head commit atomically, so restart cannot lose the request.
     pub fn record_waiting_merge_intent(&self, work_item_id: &str, pr_url: &str, head_sha: &str) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None, None)
+        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None, None, None)
+            .map(|(intent, _)| intent)
     }
 
     /// Transfer the precise submission a disarm raced with to a local wait.
@@ -981,7 +983,16 @@ impl WorkDb {
         head_sha: &str,
         github_intent_id: &str,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, Some(github_intent_id), None)
+        self.record_merge_request(
+            work_item_id,
+            pr_url,
+            Some(head_sha),
+            true,
+            Some(github_intent_id),
+            None,
+            None,
+        )
+        .map(|(intent, _)| intent)
     }
 
     /// Keep the owner's confirmed revisions atomically with a locally waiting request.
@@ -992,7 +1003,40 @@ impl WorkDb {
         head_sha: &str,
         confirmation: &str,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None, Some(confirmation))
+        self.record_merge_request(
+            work_item_id,
+            pr_url,
+            Some(head_sha),
+            true,
+            None,
+            Some(confirmation),
+            None,
+        )
+        .map(|(intent, _)| intent)
+    }
+
+    /// Record the waiting request and its GitHub retry in one transaction.
+    /// Returns false when the retry budget is exhausted.
+    pub fn record_confirmed_waiting_merge_retry(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        head_sha: &str,
+        confirmation: &str,
+        now: i64,
+        not_before: i64,
+        reason: &str,
+    ) -> Result<bool> {
+        self.record_merge_request(
+            work_item_id,
+            pr_url,
+            Some(head_sha),
+            true,
+            None,
+            Some(confirmation),
+            Some((now, not_before, reason)),
+        )
+        .map(|(_, kept)| kept)
     }
 
     fn record_merge_request(
@@ -1003,7 +1047,8 @@ impl WorkDb {
         waiting: bool,
         rearmed_intent: Option<&str>,
         confirmation: Option<&str>,
-    ) -> Result<MergeIntent> {
+        retry: Option<(i64, i64, &str)>,
+    ) -> Result<(MergeIntent, bool)> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if waiting {
@@ -1051,9 +1096,14 @@ impl WorkDb {
                 [&id],
             )?;
         }
+        let kept = if let Some((now, not_before, reason)) = retry {
+            crate::merge_retry::schedule_github_merge_retry_in_tx(&tx, &id, now, not_before, reason)?
+        } else {
+            true
+        };
         let intent = query_intent(&tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
         tx.commit()?;
-        Ok(intent)
+        Ok((intent, kept))
     }
 
     /// The request standing for this exact item and PR.

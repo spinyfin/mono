@@ -1,7 +1,9 @@
 //! Durable, bounded GitHub merge retries, owned by the standing request.
 use crate::WorkDb;
 use anyhow::Result;
+use boss_backoff::exponential_delay;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::time::Duration;
 
 pub(crate) const MIGRATION_ID: &str = "20261213_2200_merge_github_retries";
 
@@ -29,6 +31,22 @@ impl WorkDb {
         Ok(next.is_none_or(|next| now >= next))
     }
 
+    /// Latest GitHub GraphQL window reset recorded by call telemetry, in
+    /// epoch seconds. Porcelain `gh` errors do not include that header.
+    pub fn latest_github_rate_limit_reset_secs(&self) -> Result<Option<i64>> {
+        let reset_at_ms: Option<i64> = self
+            .connect()?
+            .query_row(
+                "SELECT reset_at_ms FROM github_api_calls
+                 WHERE reset_at_ms IS NOT NULL
+                 ORDER BY started_at_ms DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(reset_at_ms.map(|ms| ms.div_euclid(1000)))
+    }
+
     /// Six failed attempts total; 60s exponential delay capped at 15 minutes.
     /// A server deadline is a minimum, never shortened by the backoff cap.
     /// Returns false when exhausted, leaving the caller to pause the request.
@@ -41,38 +59,52 @@ impl WorkDb {
     ) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let failures: u32 = tx
-            .query_row(
-                "SELECT failures FROM merge_github_retries WHERE intent_id = ?1",
-                [intent_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0)
-            + 1;
-        let next = now
-            .saturating_add((60_i64 << failures.min(5).saturating_sub(1)).min(900))
-            .max(not_before);
-        tx.execute(
-            "INSERT INTO merge_github_retries (intent_id, failures, next_retry_at) VALUES (?1, ?2, ?3)
-            ON CONFLICT(intent_id) DO UPDATE SET failures = excluded.failures, next_retry_at = excluded.next_retry_at",
-            params![intent_id, failures, next],
-        )?;
-        if failures >= 6 {
-            tx.commit()?;
-            return Ok(false);
-        }
-        let time = chrono::DateTime::from_timestamp(next, 0)
-            .unwrap_or_default()
-            .format("%H:%M UTC")
-            .to_string();
-        tx.execute(
-            "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND status = 'active'",
-            params![intent_id, format!("{reason}; Boss will retry at {time}")],
-        )?;
+        let kept = schedule_github_merge_retry_in_tx(&tx, intent_id, now, not_before, reason)?;
         tx.commit()?;
-        Ok(true)
+        Ok(kept)
     }
+}
+
+pub(crate) fn schedule_github_merge_retry_in_tx(
+    tx: &Connection,
+    intent_id: &str,
+    now: i64,
+    not_before: i64,
+    reason: &str,
+) -> Result<bool> {
+    let failures: u32 = tx
+        .query_row(
+            "SELECT failures FROM merge_github_retries WHERE intent_id = ?1",
+            [intent_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+        + 1;
+    let delay = exponential_delay(
+        Duration::from_secs(60),
+        Duration::from_secs(900),
+        failures.saturating_sub(1),
+    )
+    .as_secs() as i64;
+    let next = now.saturating_add(delay).max(not_before);
+    tx.execute(
+        "INSERT INTO merge_github_retries (intent_id, failures, next_retry_at) VALUES (?1, ?2, ?3)
+            ON CONFLICT(intent_id) DO UPDATE SET failures = excluded.failures, next_retry_at = excluded.next_retry_at",
+        params![intent_id, failures, next],
+    )?;
+    if failures >= 6 {
+        return Ok(false);
+    }
+    let time = chrono::DateTime::from_timestamp(next, 0)
+        .unwrap_or_default()
+        .format("%H:%M UTC")
+        .to_string();
+    tx.execute(
+        "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND status = 'active'",
+        params![intent_id, format!("{reason}; Boss will retry at {time}")],
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -123,5 +155,37 @@ mod tests {
         migrate(&upgraded.connect().unwrap()).unwrap();
         assert!(!upgraded.merge_retry_due(&intent.id, 299).unwrap());
         assert!(upgraded.merge_retry_due(&intent.id, 300).unwrap());
+    }
+
+    #[test]
+    fn confirmed_retry_is_recorded_in_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let product = crate::test_support::create_test_product_named(&db, "Retry");
+        let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
+        let url = "https://github.com/example/repo/pull/1";
+        db.update_work_item(
+            &task.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            db.record_confirmed_waiting_merge_retry(&task.id, url, "head", "conf-1", 100, 400, "GitHub rate limit")
+                .unwrap()
+        );
+        let intent = db.active_merge_intent(&task.id, url).unwrap().unwrap();
+        assert!(
+            intent
+                .detail
+                .as_deref()
+                .unwrap()
+                .starts_with("GitHub rate limit; Boss will retry at ")
+        );
+        assert!(!db.merge_retry_due(&intent.id, 399).unwrap());
+        assert!(db.merge_retry_due(&intent.id, 400).unwrap());
     }
 }

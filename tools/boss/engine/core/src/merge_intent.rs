@@ -20,14 +20,15 @@ use std::sync::{LazyLock, Mutex};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
     MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
-    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task, WorkItem,
+    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_REMERGE_LIMIT,
+    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task,
+    WorkItem,
 };
 
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{
-    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
+    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks, schedule_merge_retry,
 };
 use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb};
 
@@ -36,53 +37,6 @@ use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, Pend
 /// Each automatic fix is already bounded by its own budget; this bounds a
 /// merge that keeps being accepted and keeps not completing.
 pub(crate) const MAX_AUTOMATIC_MERGES: i64 = 3;
-
-/// How many settles in a row may find GitHub unreachable before the request
-/// ends. A momentary outage must not cancel a person's Merge click; an
-/// outage that outlasts this many settles is reported as what it is.
-pub(crate) const MAX_UNANSWERED_REMERGES: u32 = 5;
-
-/// One request's run of unanswered re-requests, with what it takes to tell
-/// whether the request still stands.
-struct UnansweredRemerges {
-    work_item_id: String,
-    pr_url: String,
-    tries: u32,
-}
-
-/// Consecutive re-requests that got no answer from GitHub, per request id.
-/// Kept in memory: a restart gives a request a fresh allowance, which only
-/// delays the sentence a long outage ends with. Entries for requests that
-/// ended some other way (a new head, withdrawn, merged) are dropped the next
-/// time any request records a try, so the map only ever holds live requests.
-static UNANSWERED_REMERGES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, UnansweredRemerges>>,
-> = std::sync::LazyLock::new(Default::default);
-
-fn note_unanswered_remerge(db: &WorkDb, intent: &MergeIntent) -> u32 {
-    let mut counts = UNANSWERED_REMERGES.lock().unwrap_or_else(|e| e.into_inner());
-    counts.retain(|id, run| {
-        id == &intent.id
-            || matches!(
-                db.active_merge_intent(&run.work_item_id, &run.pr_url),
-                Ok(Some(active)) if active.id == *id
-            )
-    });
-    let run = counts.entry(intent.id.clone()).or_insert_with(|| UnansweredRemerges {
-        work_item_id: intent.work_item_id.clone(),
-        pr_url: intent.pr_url.clone(),
-        tries: 0,
-    });
-    run.tries += 1;
-    run.tries
-}
-
-fn forget_unanswered_remerges(intent_id: &str) {
-    UNANSWERED_REMERGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(intent_id);
-}
 
 /// Why a merge may be requested again without asking the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,7 +627,6 @@ async fn settle_with_options(
             if db.is_merge_intent_awaiting_owner_decision(&intent.id, head.as_deref())? {
                 return Ok(None);
             }
-            forget_unanswered_remerges(&intent.id);
             let held = db.hold_merge_intent_for_owner_decision(&intent.id, head.as_deref(), &detail, false)?;
             Ok(held.then_some(Settled::ReviewProgress))
         }
@@ -686,7 +639,6 @@ async fn settle_with_options(
                     "Merge request ended: the automatic review asked for changes after the merge was requested. The revision that ended this request was “{name}”. Review the result, then merge again."
                 ));
             }
-            forget_unanswered_remerges(&intent.id);
             let ended = db.end_merge_intent(&intent.id, &end)?;
             if ended && let Some(parked) = parked_trunk {
                 // The request is over, so the parked submission has nothing
@@ -806,6 +758,10 @@ async fn remerge(
     } else {
         None
     };
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !db.merge_retry_due(&intent.id, now)? {
+        return Ok(None);
+    }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
     let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
     if let Err(err) = &result {
@@ -819,7 +775,6 @@ async fn remerge(
     let accepted = match result {
         Ok(accepted) => accepted,
         Err(err) if resolving && matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
-            forget_unanswered_remerges(&intent.id);
             crate::merge_when_ready::note_conflict_continuation_refusal(
                 &candidate.work_item_id,
                 Some(intent.id.clone()),
@@ -828,40 +783,32 @@ async fn remerge(
             return Ok(None);
         }
         Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
-            forget_unanswered_remerges(&intent.id);
             return Ok(None);
         }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
-            // No answer is not a refusal: the request stands and the next
-            // settle asks again, until the outage has outlasted the bound.
-            let message = format!("{err:#}");
-            let tries = note_unanswered_remerge(db, intent);
+            let error = err.downcast_ref::<MergeNotAnswered>().expect("typed temporary error");
             tracing::warn!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
                 head_sha = %head,
-                error = %message,
-                tries,
+                error = %error,
                 "merge intent: GitHub did not answer the merge requested again for a standing request",
             );
-            if tries < MAX_UNANSWERED_REMERGES {
+            if schedule_merge_retry(db, &intent.id, error, now)? {
                 return Ok(None);
             }
-            forget_unanswered_remerges(&intent.id);
             let end = MergeIntentEnd {
-                status: MERGE_INTENT_LAPSED,
-                reason: MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+                status: MERGE_INTENT_NEEDS_REVIEW,
+                reason: MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
                 detail: Some(format!(
-                    "Merge again when ready: GitHub did not answer {tries} automatic requests to merge at {} ({}).",
-                    short(&head),
-                    first_line(&message)
+                    "Merge paused: {} after six attempts. Merge again to retry.",
+                    error.retry_reason()
                 )),
                 decided_head_sha: Some(head),
             };
             return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
         }
         Err(err) => {
-            forget_unanswered_remerges(&intent.id);
             // GitHub's answer is the reason; the card shows its first line.
             let message = format!("{err:#}");
             tracing::warn!(
@@ -884,7 +831,6 @@ async fn remerge(
             return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
         }
     };
-    forget_unanswered_remerges(&intent.id);
     match db.record_merge_intent_rearm(&intent.id, &accepted.head_sha) {
         Ok(MergeIntentRearm::Recorded { automatic_merges }) => Ok(Some(Settled::Remerged {
             head: accepted.head_sha,

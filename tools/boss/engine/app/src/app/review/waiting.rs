@@ -70,21 +70,18 @@ pub(super) async fn accept_retry(
     let (sink, request_id) = reply;
     // The DB falls back to its observed PR head when the initial probe could
     // not run. A later different head still pauses for renewed approval.
-    let saved = work_db
-        .record_confirmed_waiting_merge_intent(
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let saved = merge_when_ready::merge_retry_not_before(work_db, error, now).and_then(|not_before| {
+        work_db.record_confirmed_waiting_merge_retry(
             work_item_id,
             pr_url,
             error.head_sha.as_deref().unwrap_or(""),
             confirmation,
+            now,
+            not_before,
+            error.retry_reason(),
         )
-        .and_then(|intent| {
-            merge_when_ready::schedule_merge_retry(
-                work_db,
-                &intent.id,
-                error,
-                boss_engine_utils::epoch_time::now_epoch_secs(),
-            )
-        });
+    });
     match saved {
         Ok(true) => {
             if !reply_already_sent {
@@ -104,9 +101,22 @@ pub(super) async fn accept_retry(
             event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.into() });
         }
         result => {
+            let _ = work_db.forget_confirmed_merge_revisions(confirmation);
             tracing::error!(?result, work_item_id, "could not schedule GitHub merge retry");
-            if !reply_already_sent {
-                refuse_merge_when_ready(sink, request_id, work_item_id, super::MERGE_REQUEST_SAVE_FAILED.into());
+            let message = super::MERGE_REQUEST_SAVE_FAILED.to_owned();
+            if reply_already_sent {
+                surface_ci_rebase_card_detail(
+                    work_db,
+                    publisher,
+                    product_id,
+                    work_item_id,
+                    pr_url,
+                    &message,
+                    "merge_retry_save_failed",
+                )
+                .await;
+            } else {
+                refuse_merge_when_ready(sink, request_id, work_item_id, message);
             }
         }
     }

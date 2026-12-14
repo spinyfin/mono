@@ -28,9 +28,10 @@ use boss_execution_contracts::NoopExecutionPublisher;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT,
     MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MERGE_INTENT_REASON_OWNER_DECLINED, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, OperatorAnswer, ProposalKind,
-    ProposalState, QueueCiEvidence, QueueCiRun, RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
+    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_OWNER_DECLINED,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, OperatorAnswer, ProposalKind, ProposalState, QueueCiEvidence,
+    QueueCiRun, RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
 };
 use boss_work_db::test_support::TraceLog;
 use std::sync::Mutex;
@@ -380,6 +381,20 @@ impl Fixture {
             &EquivalentReview,
         )
         .await;
+    }
+
+    fn make_merge_retry_due(&self) {
+        let Some(intent) = self.standing() else {
+            return;
+        };
+        self.db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_github_retries SET next_retry_at = 0 WHERE intent_id = ?1",
+                [&intent.id],
+            )
+            .unwrap();
     }
 
     fn open_decision_chores(&self) -> Vec<Task> {
@@ -2095,6 +2110,9 @@ async fn a_merge_github_never_answered_is_asked_for_again_on_the_next_settle() {
     );
     assert!(f.submitted_head().is_none());
     f.settle().await;
+    assert_eq!(f.github.merges().len(), 1, "backoff holds the next automatic request");
+    f.make_merge_retry_due();
+    f.settle().await;
     assert_eq!(f.github.merges().len(), 2);
     assert_eq!(f.submitted_head().as_deref(), Some(APPROVED));
     assert_eq!(f.standing().unwrap().automatic_merges, 1);
@@ -2109,16 +2127,22 @@ async fn an_outage_that_outlasts_the_bound_ends_the_request_without_blaming_a_re
     f.db.mark_conflict_resolution_succeeded(&repair, Some(APPROVED))
         .unwrap();
     *f.github.unanswered.lock().unwrap() = u32::MAX;
-    for _ in 0..MAX_UNANSWERED_REMERGES {
+    for i in 0..6 {
         assert!(f.standing().is_some());
+        if i > 0 {
+            f.make_merge_retry_due();
+        }
         f.settle().await;
     }
     assert!(f.standing().is_none());
     let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_LAPSED);
-    assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_REMERGE_UNANSWERED));
+    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(
+        shown.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED)
+    );
     let sentence = shown.detail.unwrap();
-    assert!(sentence.contains("did not answer 5 automatic requests"), "{sentence}");
+    assert!(sentence.contains("after six attempts"), "{sentence}");
     assert!(!sentence.contains("refused"), "{sentence}");
 }
 
