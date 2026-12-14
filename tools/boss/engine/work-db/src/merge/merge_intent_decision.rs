@@ -10,9 +10,9 @@
 //! while keeping the PR's own card in `Review` so polling, revisions, and Merge
 //! clicks continue unimpeded.
 
-use super::*;
 use crate::board_notifications::stage_task_board_change;
 use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx};
+use crate::*;
 use boss_protocol::{
     ChoiceDisposition, CreateChoreInput, CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,

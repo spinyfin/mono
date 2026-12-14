@@ -1,5 +1,5 @@
-use super::*;
 use crate::spoke_projection::{get_spoke_applied_write_on, insert_spoke_applied_write_on};
+use crate::*;
 
 /// The full-worker fallback rung (design's rung 3). Rung 1 (engine-direct
 /// mechanical rebase) and rung 0 (deterministic resolvers,
@@ -1327,10 +1327,10 @@ impl WorkDb {
             )
             .optional()?;
         if let Some(work_item_id) = deferred_item {
-            let released = super::conflict_deferral::end_deferral_in_tx(
+            let released = crate::conflict_deferral::end_deferral_in_tx(
                 &tx,
                 &work_item_id,
-                super::conflict_deferral::ConflictDeferralEnd::HumanRequest,
+                crate::conflict_deferral::ConflictDeferralEnd::HumanRequest,
                 &now,
             )?;
             tx.commit()?;
@@ -1408,12 +1408,12 @@ impl WorkDb {
                 AND deleted_at IS NULL",
             params![reset.work_item_id, reset.id, now],
         )?;
-        super::dispatch_helpers::resolve_attention_kind_in_tx(
+        crate::dispatch_helpers::resolve_attention_kind_in_tx(
             &tx,
             &reset.work_item_id,
             crate::LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND,
         )?;
-        super::dispatch_helpers::resolve_attention_kind_in_tx(
+        crate::dispatch_helpers::resolve_attention_kind_in_tx(
             &tx,
             &reset.work_item_id,
             CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND,
@@ -1973,7 +1973,7 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
     // execution is likewise queued to run once its prerequisite clears.
     if status == "blocked"
         && ((blocked_reason.as_deref() == Some("dependency") && queued)
-            || super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
+            || crate::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
             || conn.query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM operator_questions

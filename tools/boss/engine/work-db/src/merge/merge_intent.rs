@@ -63,7 +63,7 @@
 //! [`WorkDb::trace_ended_merge_intents`] logs each ending once, whoever made
 //! it.
 
-use super::*;
+use crate::*;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_CLOSED, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_MERGED, MERGE_INTENT_NEEDS_REVIEW,
@@ -75,7 +75,7 @@ use boss_protocol::{
     MERGE_INTENT_WITHDRAWN, MergeIntent,
 };
 
-pub(super) const MIGRATION_ID: &str = "20261118_2035_merge_intents";
+pub(crate) const MIGRATION_ID: &str = "20261118_2035_merge_intents";
 
 /// A person asked for this merge. Existing writers stamp this.
 pub const MERGE_INTENT_ORIGIN_HUMAN: &str = "human";
@@ -96,7 +96,7 @@ const INTENT_JSON: &str = "json_object(
 /// merge attempt. Any other block is not an automatic fix's to clear.
 pub(crate) const REMEDIATION_BLOCKED_REASONS: &str = "'merge_conflict', 'ci_failure', 'ci_failure_exhausted'";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS merge_intents (
             id                TEXT PRIMARY KEY,
@@ -175,7 +175,7 @@ fn clear_ended_on_revision_trigger() -> String {
 }
 
 /// Upgrade existing databases without relying on same-event trigger order.
-pub(super) fn migrate_dequeue_tracking(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_dequeue_tracking(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "merge_intents", "last_dequeue_at")? {
         conn.execute_batch("ALTER TABLE merge_intents ADD COLUMN last_dequeue_at INTEGER")?;
     }
@@ -188,7 +188,7 @@ pub(super) fn migrate_dequeue_tracking(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) const REARM_MIGRATION_ID: &str = "20261201_0520_merge_intent_rearm";
+pub(crate) const REARM_MIGRATION_ID: &str = "20261201_0520_merge_intent_rearm";
 
 /// Keep an ended request's sentence on the card until the person acts on it,
 /// and make every ending traceable.
@@ -198,7 +198,7 @@ pub(super) const REARM_MIGRATION_ID: &str = "20261201_0520_merge_intent_rearm";
 /// automatic fixes were still running therefore lost its explanation before
 /// the card returned to Ready, and the card gave no sign a merge had been
 /// asked for. `traced_at` lets the engine log an ending a trigger made.
-pub(super) fn migrate_rearm(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_rearm(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "merge_intents", "traced_at")? {
         conn.execute_batch("ALTER TABLE merge_intents ADD COLUMN traced_at TEXT")?;
     }
@@ -221,7 +221,7 @@ pub(super) fn migrate_rearm(conn: &Connection) -> Result<()> {
 
 /// Preserve the causing revision's name on new endings without changing the
 /// shipped trigger body. Existing endings remain readable through projection.
-pub(super) fn migrate_revision_cause(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_revision_cause(conn: &Connection) -> Result<()> {
     let trigger = lasting_revision_trigger().replace(
         " Review the result, then merge again.'",
         " The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",
@@ -232,7 +232,7 @@ pub(super) fn migrate_revision_cause(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) const REVIEW_FIX_HOLD_MIGRATION_ID: &str = "20261210_0545_merge_intent_review_fix_hold";
+pub(crate) const REVIEW_FIX_HOLD_MIGRATION_ID: &str = "20261210_0545_merge_intent_review_fix_hold";
 
 /// Allow a human's active standing merge request that has been explicitly held
 /// (`reason = 'waiting_for_review_fix'`) under the kill-switch flag to survive
@@ -240,7 +240,7 @@ pub(super) const REVIEW_FIX_HOLD_MIGRATION_ID: &str = "20261210_0545_merge_inten
 /// every other revision (including flag-off review revisions, scope-accepted
 /// revisions, post-merge follow-ups, and human-requested revisions) ending the
 /// request immediately.
-pub(super) fn migrate_review_fix_hold(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_review_fix_hold(conn: &Connection) -> Result<()> {
     let original = lasting_revision_trigger();
     let cause_needle = " Review the result, then merge again.'";
     let hold_needle = format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';");
@@ -273,14 +273,14 @@ pub(super) fn migrate_review_fix_hold(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) const CLEAR_DEQUEUE_ON_END_MIGRATION_ID: &str = "20261213_0345_merge_intent_clear_dequeue_on_end";
+pub(crate) const CLEAR_DEQUEUE_ON_END_MIGRATION_ID: &str = "20261213_0345_merge_intent_clear_dequeue_on_end";
 
 /// Retire a task's stored GitHub queue departure whenever its active standing
 /// merge request transitions to any terminal state (including trigger-driven
 /// `invalidated`, `withdrawn`, and `closed` transitions), while keeping the
 /// intent's `last_dequeue_at` replay watermark intact. Also clears rows that
 /// already ended before this trigger existed.
-pub(super) fn migrate_clear_dequeue_on_end(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_clear_dequeue_on_end(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "merge_intents")?
         || !table_exists(conn, "tasks")?
         || !crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_reason")?
@@ -328,13 +328,13 @@ pub(super) fn migrate_clear_dequeue_on_end(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) const DELTA_REVIEW_HOLD_MIGRATION_ID: &str = "20261213_2100_merge_intent_delta_review_hold";
+pub(crate) const DELTA_REVIEW_HOLD_MIGRATION_ID: &str = "20261213_2100_merge_intent_delta_review_hold";
 
 /// Allow an active standing merge request held in `reason = 'awaiting_delta_review'`
 /// (automatic AI review on a post-merge-request repair delta) to survive
 /// automatic pre-merge PR review-finding revision insertion alongside
 /// `waiting_for_review_fix`.
-pub(super) fn migrate_delta_review_hold(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_delta_review_hold(conn: &Connection) -> Result<()> {
     let original = crate::auto_merge_migration::revision_hold_trigger();
     let hold = format!("COALESCE(reason, '') = '{MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX}'");
     anyhow::ensure!(original.matches(&hold).count() == 1, "revision hold SQL changed");
@@ -548,7 +548,7 @@ fn revision_trigger() -> String {
 /// The automatic review asking for changes is the commonest case and the one
 /// a person is least likely to have seen happen, so its sentence names it.
 /// An intent that had already ended keeps its sentence on the card.
-pub(super) fn lasting_revision_trigger() -> String {
+pub(crate) fn lasting_revision_trigger() -> String {
     format!(
         "CREATE TRIGGER IF NOT EXISTS merge_intents_end_on_revision
          AFTER INSERT ON tasks
@@ -590,7 +590,7 @@ fn clear_ended_on_head_move_trigger() -> String {
 /// Board assembly reads `card_merge_intents`, so every write to the table is
 /// a board input change. `board_projection_schema::migrate` re-installs
 /// these whenever it rebuilds the journal triggers.
-pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
+pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
     // The journal's own migration runs before this table exists.
     if !table_exists(conn, "merge_intents")? {
         return Ok(());

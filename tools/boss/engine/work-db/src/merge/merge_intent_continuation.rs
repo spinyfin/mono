@@ -1,6 +1,6 @@
 //! Continue a merge request without manufacturing another approval.
 
-use super::*;
+use crate::*;
 use boss_protocol::MergeIntent;
 
 pub(crate) const REVIEW_FIX_REVIEW_PREFIX: &str = "Review updated commits before merging:";

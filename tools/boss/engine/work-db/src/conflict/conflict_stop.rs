@@ -1,11 +1,11 @@
 //! Durable reasons for conflict remediation that has no working fix vehicle.
-use super::*;
+use crate::*;
 
 pub const CONFLICT_WORKSPACE_FAILURE: &str = "workspace_preparation_failed: ";
 pub const REPEATED_DECLARED_BLOCKER_REASON: &str = "repeated_declared_blocker";
 
-pub(super) const MIGRATION_ID: &str = "20261109_1500_conflict_workspace_recovery";
-pub(super) const DECLARED_BLOCKER_MIGRATION_ID: &str = "20261203_1945_conflict_declared_blocker";
+pub(crate) const MIGRATION_ID: &str = "20261109_1500_conflict_workspace_recovery";
+pub(crate) const DECLARED_BLOCKER_MIGRATION_ID: &str = "20261203_1945_conflict_declared_blocker";
 
 /// Outcome of evaluating a dead conflict-resolution revision before superseding
 /// its attempt.
@@ -23,7 +23,7 @@ pub enum DeadConflictRevisionVerdict {
 /// Durable columns for tracking declared conflict-worker blockers, the base
 /// branch tip observed when an attempt ran, and the last failing shell command
 /// observed on an execution.
-pub(super) fn migrate_declared_blocker(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_declared_blocker(conn: &Connection) -> Result<()> {
     for (table, column, ddl) in [
         (
             "conflict_resolutions",
@@ -41,7 +41,7 @@ pub(super) fn migrate_declared_blocker(conn: &Connection) -> Result<()> {
             "ALTER TABLE work_executions ADD COLUMN last_failed_command TEXT",
         ),
     ] {
-        if !super::schema_init::table_has_column(conn, table, column)? {
+        if !crate::schema_init::table_has_column(conn, table, column)? {
             conn.execute_batch(ddl)?;
         }
     }
@@ -54,7 +54,7 @@ pub(super) fn migrate_declared_blocker(conn: &Connection) -> Result<()> {
 /// (host plus PR head and base) the last resume saw, whether its revision's
 /// failure was already consumed by a resume, and how many consecutive
 /// mechanical-rung lease failures it has had.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     for (column, ddl) in [
         (
             "workspace_resumes",
@@ -77,7 +77,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE conflict_resolutions ADD COLUMN rung1_lease_failures INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
-        if !super::schema_init::table_has_column(conn, "conflict_resolutions", column)? {
+        if !crate::schema_init::table_has_column(conn, "conflict_resolutions", column)? {
             conn.execute_batch(ddl)?;
         }
     }

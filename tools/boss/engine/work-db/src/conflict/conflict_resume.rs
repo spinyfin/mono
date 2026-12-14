@@ -7,7 +7,7 @@ use boss_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::*;
+use crate::*;
 
 const CONFLICT_CHURN_RESET_WATERMARK_PREFIX: &str = "conflict_churn_reset_watermark:";
 

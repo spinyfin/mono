@@ -1,0 +1,23 @@
+//! Merge blocking, intent, evidence, popover, and conflict-handoff persistence.
+
+pub(crate) mod merge_blocking;
+pub mod merge_conflict_handoff;
+pub(crate) mod merge_conflict_merging;
+pub mod merge_evidence;
+pub(crate) mod merge_intent;
+pub(crate) mod merge_intent_audit;
+pub(crate) mod merge_intent_continuation;
+pub mod merge_intent_decision;
+pub(crate) mod merge_popover;
+pub(crate) mod merge_retry;
+
+pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
+pub use merge_evidence::{MergeEvidence, MergeObservation};
+pub use merge_intent::{
+    MERGE_INTENT_CLAIMED_REASON, MERGE_INTENT_ORIGIN_AUTOMATIC, MERGE_INTENT_ORIGIN_HUMAN, MERGE_INTENT_ORIGIN_UNKNOWN,
+    MERGE_QUEUE_ENGINE_FIXABLE_REASONS, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm,
+    MergeIntentRemediation, MergeIntentReviewClearance, MergeQueueDeparture, merge_queue_reason_keeps_request,
+};
+pub use merge_intent_continuation::{
+    MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentReviewFixContext,
+};
