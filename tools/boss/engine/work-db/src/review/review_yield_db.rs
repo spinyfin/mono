@@ -219,11 +219,14 @@ impl WorkDb {
         generated_at_epoch_s: i64,
     ) -> Result<ReviewYieldReport> {
         let batches = self.review_yield_batches(request.since_epoch_s, request.until_epoch_s)?;
-        Ok(boss_pr_review::build_review_yield_report(
-            request,
-            generated_at_epoch_s,
-            &batches,
-        ))
+        let mut report = boss_pr_review::build_review_yield_report(request, generated_at_epoch_s, &batches);
+        report.scope_decisions = Some(self.review_scope_stats(&ReviewScopeStatsFilter {
+            product: None,
+            since_epoch_s: Some(request.since_epoch_s),
+            // The administrative report uses an inclusive end; usage uses an exclusive end.
+            until_epoch_s: Some(request.until_epoch_s.saturating_sub(1)),
+        })?);
+        Ok(report)
     }
 }
 

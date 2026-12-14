@@ -648,6 +648,10 @@ extension ChatViewModel {
             receiveTokenUsageSeries(report, requestId: requestId)
         case .experimentOutcomesReport(let report, let requestId):
             receiveExperimentOutcomes(report, requestId: requestId)
+        case .reviewYieldReport(let report, let requestId):
+            _ = reviewYield.receive(report, requestId: requestId)
+        case .findingDispositionReport(let report, let requestId):
+            _ = findingRejections.receive(report, requestId: requestId)
         case .solComparisonReport(let report, let requestId):
             receiveSolComparison(report, requestId: requestId)
         case .topCostConsumers(let report, let requestId):

@@ -1699,6 +1699,18 @@ final class EngineClient: @unchecked Sendable {
             } else {
                 emit(.error(message: "received invalid experiment_outcomes_report payload", requestId: envelopeRequestId))
             }
+        case "review_yield_report":
+            if let raw = payload["report"], let report = ReviewYieldReport.parse(raw) {
+                emit(.reviewYieldReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "Received invalid review_yield_report payload", requestId: envelopeRequestId))
+            }
+        case "finding_disposition_report":
+            if let raw = payload["report"], let report = FindingDispositionReport.parse(raw) {
+                emit(.findingDispositionReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "Received invalid finding_disposition_report payload", requestId: envelopeRequestId))
+            }
         case "sol_comparison_report":
             if let reportRaw = payload["report"],
                let report = SolComparisonReport.parse(reportRaw) {

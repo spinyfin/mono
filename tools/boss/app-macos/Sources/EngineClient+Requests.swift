@@ -354,6 +354,18 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    func sendGetReviewYield(since: Int64, until: Int64, experiment: String?) -> String? {
+        var payload: [String: Any] = ["type": "get_review_yield_report", "since_epoch_s": since, "until_epoch_s": until]
+        if let experiment { payload["experiment"] = experiment }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    func sendGetFindingRejections(since: Int64, until: Int64, product: String?) -> String? {
+        var filter: [String: Any] = ["since_epoch_secs": since, "until_epoch_secs": until]
+        if let product { filter["product_id"] = product }
+        return sendLine(["type": "get_finding_disposition_report", "filter": filter], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// Sol vs Astra PR-family comparison (`boss cost sol`). Never queued while
     /// disconnected.
     @discardableResult

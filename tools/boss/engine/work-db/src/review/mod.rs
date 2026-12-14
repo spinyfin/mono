@@ -13,6 +13,7 @@ pub(crate) mod review_quota_policy;
 pub(crate) mod review_recovery_eligibility;
 pub(crate) mod review_retry;
 pub(crate) mod review_scope_gate;
+pub(crate) mod review_scope_report;
 pub(crate) mod review_section;
 pub(crate) mod review_section_reason;
 pub(crate) mod review_skip_policy;

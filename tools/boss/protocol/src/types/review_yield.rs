@@ -418,9 +418,13 @@ pub struct ReviewYieldArmReport {
 }
 
 /// Reply to [`crate::FrontendRequest::GetReviewYieldReport`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ReviewYieldReport {
+    /// Scope decisions across all experiments in the same half-open window.
+    /// Older engines omit this field; clients must show it as unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_decisions: Option<super::ReviewScopeStatsReport>,
     pub generated_at_epoch_s: i64,
     pub since_epoch_s: i64,
     pub until_epoch_s: i64,

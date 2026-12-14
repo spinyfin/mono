@@ -14,7 +14,6 @@ use boss_protocol::{
     CreateRevisionInput, ExecutionStatus, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion,
     OperatorQuestionSubject, OperatorQuestionView, ReasoningMode,
 };
-use serde::Serialize;
 
 /// `created_via` prefix for the child decision chore. Exact
 /// `pr_review:<proposal_id>` lookups for ordinary remediations do not match.
@@ -108,70 +107,10 @@ pub(crate) struct PartitionedFindings {
     pub scoped: Vec<ConsolidatedFinding>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ReviewScopeStatsFilter {
-    /// Optional product id or slug filter.
-    pub product: Option<String>,
-    /// Inclusive lower bound on `raised_at` (Unix epoch seconds).
-    pub since_epoch_s: Option<i64>,
-    /// Inclusive upper bound on `raised_at` (Unix epoch seconds).
-    pub until_epoch_s: Option<i64>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ReviewScopeTriggerCounts {
-    pub a: u64,
-    pub b: u64,
-    pub c: u64,
-    pub d: u64,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ReviewScopeAnswerCounts {
-    pub in_scope: u64,
-    pub dropped: u64,
-    pub follow_up: u64,
-    pub unanswered: u64,
-}
-
-impl ReviewScopeAnswerCounts {
-    fn record(&mut self, answer: &str) {
-        match answer {
-            ANSWER_IN_SCOPE => self.in_scope += 1,
-            ANSWER_DROPPED => self.dropped += 1,
-            ANSWER_FOLLOW_UP => self.follow_up += 1,
-            _ => self.unanswered += 1,
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, bon::Builder)]
-#[builder(on(String, into))]
-pub struct ReviewScopeStatsBucket {
-    pub decisions_raised: u64,
-    pub findings_held: u64,
-    pub by_trigger: ReviewScopeTriggerCounts,
-    pub by_answer: ReviewScopeAnswerCounts,
-    pub by_trigger_answer: BTreeMap<String, ReviewScopeAnswerCounts>,
-    pub median_time_to_answer_secs: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReviewScopeProductStats {
-    pub product_id: String,
-    pub product_name: String,
-    pub product_slug: String,
-    #[serde(flatten)]
-    pub stats: ReviewScopeStatsBucket,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReviewScopeStatsReport {
-    pub since_epoch_s: Option<i64>,
-    pub until_epoch_s: Option<i64>,
-    pub products: Vec<ReviewScopeProductStats>,
-    pub totals: ReviewScopeStatsBucket,
-}
+pub use boss_protocol::{
+    ReviewScopeAnswerCounts, ReviewScopeProductStats, ReviewScopeStatsBucket, ReviewScopeStatsFilter,
+    ReviewScopeStatsReport, ReviewScopeTriggerCounts,
+};
 
 pub(crate) fn created_via_for_decision(cycle_root_id: &str, proposal_id: &str) -> String {
     format!("{CREATED_VIA_PREFIX}{cycle_root_id}:{proposal_id}")
@@ -960,6 +899,15 @@ pub(crate) fn load_prior_scope_decisions(conn: &Connection, cycle_root_id: &str)
     Ok(decisions)
 }
 
+fn record_answer(counts: &mut ReviewScopeAnswerCounts, answer: &str) {
+    match answer {
+        ANSWER_IN_SCOPE => counts.in_scope += 1,
+        ANSWER_DROPPED => counts.dropped += 1,
+        ANSWER_FOLLOW_UP => counts.follow_up += 1,
+        _ => counts.unanswered += 1,
+    }
+}
+
 struct StatsRow {
     decision_task_id: String,
     triggers: [i64; 4],
@@ -991,11 +939,11 @@ impl BucketAccumulator {
         if row.triggers[3] != 0 {
             self.bucket.by_trigger.d += 1;
         }
-        self.bucket.by_answer.record(&row.answer);
+        record_answer(&mut self.bucket.by_answer, &row.answer);
         for (trigger, flag) in ["a", "b", "c", "d"].into_iter().zip(row.triggers) {
             let counts = self.bucket.by_trigger_answer.entry(trigger.to_owned()).or_default();
             if flag != 0 {
-                counts.record(&row.answer);
+                record_answer(counts, &row.answer);
             }
         }
         if row.answer != ANSWER_UNANSWERED
@@ -1009,6 +957,23 @@ impl BucketAccumulator {
     fn finish(mut self) -> ReviewScopeStatsBucket {
         self.bucket.decisions_raised = self.decision_tasks.len() as u64;
         self.bucket.median_time_to_answer_secs = compute_median(&mut self.answer_latencies_secs);
+        let rate =
+            |count: u64| (self.bucket.findings_held > 0).then(|| count as f64 / self.bucket.findings_held as f64);
+        let t = &self.bucket.by_trigger;
+        self.bucket.trigger_rates = [("a", t.a), ("b", t.b), ("c", t.c), ("d", t.d)]
+            .into_iter()
+            .map(|(key, count)| (key.to_owned(), rate(count)))
+            .collect();
+        let a = &self.bucket.by_answer;
+        self.bucket.answer_rates = [
+            ("in_scope", a.in_scope),
+            ("dropped", a.dropped),
+            ("follow_up", a.follow_up),
+            ("unanswered", a.unanswered),
+        ]
+        .into_iter()
+        .map(|(key, count)| (key.to_owned(), rate(count)))
+        .collect();
         self.bucket
     }
 }
@@ -1125,6 +1090,7 @@ impl WorkDb {
             until_epoch_s: filter.until_epoch_s,
             products,
             totals: totals.finish(),
+            rows: crate::review_scope_report::review_scope_finding_rows(&conn, filter)?,
         })
     }
 

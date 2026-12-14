@@ -20,6 +20,9 @@ final class TokenUsageWindowStore: ObservableObject {
         observe(model.$experimentOutcomes)
         observe(model.$experimentRegistry)
         observe(model.$solComparison)
+        observe(model.$products)
+        observe(model.$reviewYield)
+        observe(model.$findingRejections)
         observe(model.$topRuns)
         observe(model.$tokenUsageFocus)
     }
