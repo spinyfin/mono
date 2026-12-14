@@ -525,6 +525,15 @@ const REPAIR_UNCONFIRMED: &str = "Boss could not confirm that the automatic fix 
 fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     let mut review = boss_protocol::MergeRepairReview::fallback(raw.trim());
     let cause = sanitize_cause(&review.detail);
+    if !review.items.is_empty() {
+        // The per-file items and the raw concern already carry the whole
+        // finding. Normalize before restating the concern so the compact
+        // review does not keep a duplicate of the raw reason in `detail`.
+        review = review.normalized();
+    }
+    // The popover and full-details headline use the readable restatement.
+    // Without per-file items the raw `detail` is the only full record of the
+    // comparison failure, so it stays for the details window.
     review.primary_concern = Some(sanitize_cause(
         review.primary_concern.as_deref().unwrap_or(&review.summary),
     ));
@@ -1805,7 +1814,7 @@ fn strip_presentation_prefixes(mut cause: &str) -> &str {
     cause.trim()
 }
 
-fn sanitize_cause(cause: &str) -> String {
+pub(crate) fn sanitize_cause(cause: &str) -> String {
     let stripped = strip_presentation_prefixes(cause);
     if stripped.contains("the PR changed beyond what the automatic fixes account for") {
         return "The pull request changed beyond what automatic fixes account for.".into();
