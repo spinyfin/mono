@@ -236,11 +236,12 @@ pub(super) fn attach_board_derivations(
 
     // review_section is classified from the projected status and queue state.
     crate::merge_conflict_merging::project(conn, &mut tasks, chores);
+    crate::merge_popover::attach(conn, &mut tasks, chores, runtimes);
     // Resolve which labelled Review-column section each card is grouped
     // under. Reads ready_for_review, has_in_progress_revision and
     // ai_review_state, so it must run after all three attaches above.
+    // merge_popover::attach must run first: the card summary reads merge_popover_status.
     attach_review_section(conn, &mut tasks, chores);
-    crate::merge_popover::attach(conn, &mut tasks, chores, runtimes);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, chores) {
         tracing::warn!(?err, "{caller}: failed to attach pr_updated_at; ignoring");
     }

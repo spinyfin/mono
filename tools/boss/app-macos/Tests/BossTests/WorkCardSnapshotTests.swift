@@ -97,6 +97,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "reviewGuideStaleSource",
         "reviewGuideError",
         "reviewBlockedReason",
+        "reviewCardSummary",
     ]
 
     /// `WorkTask` fields the snapshot intentionally ignores. Changing any of
@@ -1119,6 +1120,14 @@ final class WorkCardSnapshotTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0; t.prMergeableState = "conflicting"; return t
+                }
+            ),
+            Case(
+                name: "reviewCardSummary",
+                context: review,
+                base: { Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/3") },
+                mutate: {
+                    var t = $0; t.reviewCardSummary = "Review before merging: check changes in 5 files"; return t
                 }
             ),
             Case(
@@ -2343,6 +2352,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                 prURL: "https://github.com/x/y/pull/3"
             )
             task.reviewBlockedReason = reason
+            task.reviewCardSummary = "Review needs attention"
             return WorkBoardCardTitleRowSlice(
                 snapshot: WorkCardSnapshot.build(
                     task: task,
@@ -2352,12 +2362,12 @@ final class WorkCardSnapshotTests: XCTestCase {
         }
 
         let needsYou = slice(reason: "Needs you: merge conflict with main")
-        XCTAssertNil(needsYou.blockedByPrefix)
-        XCTAssertEqual(needsYou.blockedBy, "Needs you: merge conflict with main")
+        XCTAssertEqual(needsYou.blockedBy, "Review needs attention")
+        XCTAssertEqual(needsYou.blockedByDetails, "Needs you: merge conflict with main")
 
         let retrying = slice(reason: "CI retrying: HTTP 504 in checks (1/2)")
-        XCTAssertNil(retrying.blockedByPrefix)
-        XCTAssertEqual(retrying.blockedBy, "CI retrying: HTTP 504 in checks (1/2)")
+        XCTAssertEqual(retrying.blockedBy, "Review needs attention")
+        XCTAssertEqual(retrying.blockedByDetails, "CI retrying: HTTP 504 in checks (1/2)")
     }
 
     /// Engine `blockedStatusSummary` is the card sentence when both it and the
@@ -2381,18 +2391,35 @@ final class WorkCardSnapshotTests: XCTestCase {
                     ),
                 ]
             )
+            task.reviewCardSummary = "Waiting on prerequisites"
             let slice = WorkBoardCardTitleRowSlice(
                 snapshot: WorkCardSnapshot.build(
                     task: task,
                     context: WorkCardSnapshotContext(
-                        column: .doing,
+                        column: .backlog,
                         blockedBy: "Add parser support"
                     )
                 )
             )
-            XCTAssertNil(slice.blockedByPrefix)
-            XCTAssertEqual(slice.blockedBy, "Waiting for Add parser support — isse#259 (\(state), dependency)")
+            XCTAssertEqual(slice.blockedBy, "Waiting on prerequisites")
+            XCTAssertEqual(slice.blockedByDetails, "Waiting for Add parser support — isse#259 (\(state), dependency)")
             XCTAssertFalse(slice.blockedBy?.hasPrefix("Blocked by") ?? false)
+        }
+    }
+
+    func testBacklogTitlePreservesEngineCauseWithoutResolvedBlockers() {
+        for (reason, summary) in [
+            ("worker_failed", "Blocked: worker failed"),
+            ("dependency", "Waiting on prerequisites")
+        ] {
+            var task = Self.makeTask(status: "blocked")
+            task.blockedReason = reason
+            task.reviewCardSummary = summary
+            task.blockedStatusSummary = StatusReasonSummary(tone: "pending", summary: "Full engine reason", detail: "More context")
+            let slice = WorkBoardCardTitleRowSlice(snapshot: WorkCardSnapshot.build(
+                task: task, context: WorkCardSnapshotContext(column: .backlog)))
+            XCTAssertEqual(slice.blockedBy, summary)
+            XCTAssertEqual(slice.blockedByDetails, "Full engine reason\n\nMore context")
         }
     }
 

@@ -283,6 +283,7 @@ extension EngineClient {
             reviewSectionReported: payload["review_section"] != nil,
             prUpdatedAt: payload["pr_updated_at"] as? String,
             reviewBlockedReason: payload["review_blocked_reason"] as? String,
+            reviewCardSummary: payload["review_card_summary"] as? String,
             reviewBlockedCategory: payload["review_blocked_category"] as? String,
             docLinkState: parseDocLinkState(payload["doc_link_state"]),
             reviewGuideLifecycle: payload["review_guide_lifecycle"] as? String,

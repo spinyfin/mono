@@ -127,6 +127,11 @@ fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
     task.review_blocked_reason = task
         .review_section
         .and_then(|_| crate::review_section_reason::card_reason(task, ci_budget));
+    task.review_card_summary = task
+        .review_blocked_reason
+        .as_ref()
+        .map(|_| crate::review_section_reason::card_summary(task))
+        .or_else(|| (task.status == TaskStatus::Blocked).then(|| crate::review_section_reason::card_summary(task)));
 }
 
 /// Set `pr_updated_at` on every Review-lane card from `tasks.pr_updated_at`
@@ -689,6 +694,88 @@ mod tests {
     }
 
     #[test]
+    fn card_summary_keeps_long_review_and_concurrent_blocks_in_details() {
+        let mut task = ready_card();
+        let detail = format!(
+            "Review before merging: {}",
+            ["Changed request behavior in src/driver.rs."; 80].join("\n")
+        );
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("intent")
+                .work_item_id(&task.id)
+                .pr_url(task.pr_url.as_ref().unwrap())
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .detail(&detail)
+                .requested_at("1")
+                .build(),
+        );
+        task.ci_required_state = Some("fail".into());
+        attach_review_card(&mut task, None);
+        assert_eq!(task.review_section, Some(ReviewSection::Ready));
+        let summary = task.review_card_summary.as_deref().unwrap();
+        assert!(summary.starts_with("Review before merging:"));
+        assert!(summary.len() < 100);
+        let full = task.review_blocked_reason.as_deref().unwrap();
+        assert!(full.contains(&detail));
+        assert!(full.contains("Required CI failing"));
+        task.merge_intent = None;
+        task.ci_required_state = Some("success".into());
+        attach_review_card(&mut task, None);
+        assert_eq!(task.review_card_summary, None);
+    }
+
+    #[test]
+    fn card_summary_uses_structured_unique_files_without_copying_model_prose() {
+        let mut task = ready_card();
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("intent")
+                .work_item_id(&task.id)
+                .pr_url(task.pr_url.as_ref().unwrap())
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .detail("Review before merging: old unstructured explanation")
+                .requested_at("1")
+                .build(),
+        );
+        task.merge_popover_status = Some(
+            boss_protocol::MergePopoverStatus::builder()
+                .request_merge(false)
+                .summary("Merge: review needed")
+                .detail("Full explanation")
+                .tone("attention")
+                .repair_review(boss_protocol::MergeRepairReview {
+                    summary: "A verbose model summary".repeat(50),
+                    primary_concern: None,
+                    items: ["src/driver.rs", "src/quota.rs", "src/driver.rs"]
+                        .into_iter()
+                        .map(|file| boss_protocol::MergeRepairReviewItem {
+                            file: file.into(),
+                            description: "Changed request handling".into(),
+                        })
+                        .collect(),
+                    detail: "Full structured explanation".into(),
+                })
+                .build(),
+        );
+        attach_review_card(&mut task, None);
+        assert_eq!(
+            task.review_card_summary.as_deref(),
+            Some("Review before merging: check changes in 2 files")
+        );
+        assert_eq!(
+            task.merge_popover_status
+                .as_ref()
+                .unwrap()
+                .repair_review
+                .as_ref()
+                .unwrap()
+                .detail,
+            "Full structured explanation"
+        );
+    }
+
+    #[test]
     fn blocked_causes_publish_actions_and_unknown_causes_do_not_block() {
         for (cause, action) in [
             ("merge_conflict", "resolve the conflict"),
@@ -745,6 +832,123 @@ mod tests {
         assert_eq!(
             task.review_blocked_reason, None,
             "clearing blockers clears their visible reason"
+        );
+    }
+    #[test]
+    fn blocked_backlog_cards_keep_the_cause_even_without_resolved_prerequisites() {
+        for (cause, summary, expected) in [
+            ("worker_failed", "Blocked: worker failed", "Blocked: worker failed"),
+            (
+                "dependency",
+                "Waiting for missing dependency (missing)",
+                "Waiting on prerequisites",
+            ),
+        ] {
+            let mut task = ready_card();
+            task.status = TaskStatus::Blocked;
+            task.blocked_reason = Some(cause.into());
+            task.blocked_status_summary = Some(Box::new(
+                boss_protocol::StatusReasonSummary::builder()
+                    .tone("pending")
+                    .summary(summary)
+                    .build(),
+            ));
+            attach_review_card(&mut task, None);
+            assert_eq!(task.review_card_summary.as_deref(), Some(expected));
+            assert!(task.blocked_status_summary.as_ref().unwrap().blockers.is_empty());
+        }
+    }
+
+    #[test]
+    fn custom_blocked_labels_are_one_bounded_line_with_full_details_retained() {
+        let mut task = ready_card();
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some("Custom pause".into());
+        let full = "Blocked: étiquette\n".repeat(100);
+        task.blocked_status_summary = Some(Box::new(
+            boss_protocol::StatusReasonSummary::builder()
+                .tone("attention")
+                .summary(&full)
+                .detail("Full context")
+                .build(),
+        ));
+        attach_review_card(&mut task, None);
+        let line = task.review_card_summary.unwrap();
+        assert!(!line.contains('\n'));
+        assert!(line.chars().count() <= 101);
+        assert!(line.ends_with('…'));
+        assert_eq!(task.blocked_status_summary.unwrap().summary, full);
+    }
+
+    #[test]
+    fn running_repairs_keep_their_category_without_requesting_owner_action() {
+        for reason in ["merge_conflict", "ci_failure"] {
+            let mut task = ready_card();
+            task.blocked_reason = Some(reason.into());
+            task.ci_required_state = Some("pending".into());
+            task.has_in_progress_revision = true;
+            attach_review_card(&mut task, None);
+            assert_eq!(
+                task.review_card_summary.as_deref(),
+                Some(if reason == "merge_conflict" {
+                    "Merge conflict: repair running"
+                } else {
+                    "CI failing: repair running"
+                })
+            );
+            task.has_in_progress_revision = false;
+            task.has_in_progress_ci_fix_revision = true;
+            attach_review_card(&mut task, None);
+            assert!(task.review_card_summary.unwrap().ends_with("repair running"));
+        }
+    }
+
+    #[test]
+    fn exhausted_merge_intent_preserves_the_ci_cause() {
+        let mut task = ready_card();
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("intent")
+                .work_item_id(&task.id)
+                .pr_url(task.pr_url.as_ref().unwrap())
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .reason(boss_protocol::MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED)
+                .detail(boss_protocol::MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED)
+                .requested_at("1")
+                .build(),
+        );
+        attach_review_card(&mut task, None);
+        assert_eq!(
+            task.review_card_summary.as_deref(),
+            Some("CI failing: repair budget exhausted")
+        );
+    }
+
+    #[test]
+    fn summary_uses_intent_files_when_popover_has_no_repair_review() {
+        let mut task = ready_card();
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("intent")
+                .work_item_id(&task.id)
+                .pr_url(task.pr_url.as_ref().unwrap())
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .detail("Review before merging: Retry behavior changed.\n\nFiles:\n- `src/queue.rs`\n- `src/tests.rs`")
+                .requested_at("1")
+                .build(),
+        );
+        task.merge_popover_status = Some(
+            boss_protocol::MergePopoverStatus::builder()
+                .request_merge(false)
+                .summary("Review pending")
+                .detail("Waiting for re-review")
+                .tone("pending")
+                .build(),
+        );
+        attach_review_card(&mut task, None);
+        assert_eq!(
+            task.review_card_summary.as_deref(),
+            Some("Review before merging: check changes in 2 files")
         );
     }
 }

@@ -27,6 +27,15 @@ enum BossReviewSectionCapture {
             task.reviewSection = previousProjection && index < 2 ? .review : example.1
             task.reviewSectionReported = true
             task.reviewBlockedReason = example.2
+            task.reviewCardSummary = [
+                "Review before merging: changes need your review",
+                "Review before merging: changes need your review",
+                "CI failing: action needed",
+                "Merge blocked: action needed",
+                "Revision blocked: action needed",
+                nil,
+                "Answer needed to continue",
+            ][index]
             task.ciRequiredState = index == 1 || index == 2 ? "fail" : "success"
             if index == 1 || index == 2 {
                 task.ciRequiredDetail = #"[{"name":"mac-app-build","conclusion":"FAILURE"}]"#
@@ -126,14 +135,102 @@ enum BossReviewSectionCapture {
         return [owner, ready, second]
     }
 
+    static func longReasonTask() -> WorkTask {
+        var task = fixtures()[0]
+        task.name = "Pace each driver to its short-window quota"
+        let files = ["protocol/src/wire/requests.rs", "engine/core/src/driver.rs", "engine/core/src/quota.rs", "engine/work-db/src/limits.rs", "app-macos/Sources/Driver.swift"]
+        let explanation = "Review before merging: The AFTER patch contains changes beyond mechanical conflict resolution:\n" + files.map {
+            "In tools/boss/\($0), existing request handling and documentation changed. Compare the repaired behavior with the approved patch before merging."
+        }.joined(separator: "\n\n")
+        task.reviewBlockedReason = explanation
+        task.reviewCardSummary = "Review before merging: check changes in 5 files"
+        task.mergeIntent = WorkMergeIntent(status: "needs_review", detail: explanation)
+        task.mergePopoverStatus = WorkMergePopoverStatus(
+            repairReview: WorkMergeRepairReview(summary: task.reviewCardSummary!,
+                items: files.map { .init(file: "tools/boss/\($0)", description: "Request handling and documentation changed") },
+                detail: explanation, primaryConcern: "The conflict fix changed behavior beyond mechanical resolution."),
+            summary: "Merge: review needed", detail: explanation, tone: "attention"
+        )
+        return task
+    }
+
+    static func reasonCard() -> some View {
+        WorkBoardCardView(
+            snapshot: WorkCardSnapshot.build(task: longReasonTask(), context: WorkCardSnapshotContext(column: .review)),
+            onFocusAgent: { _ in }, onOpenTerminal: {}
+        ).frame(width: 340).padding(24)
+    }
+
+    static func reasonStates() -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(fixtures()) { task in
+                WorkBoardCardView(
+                    snapshot: WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review)),
+                    onFocusAgent: { _ in }, onOpenTerminal: {}
+                )
+            }
+        }.frame(width: 340).padding(24)
+    }
+
+    static func blockedReasonStates() -> some View {
+        let examples = [
+            ("CI retry", "Blocked: CI re-run after flaky failure", "Blocked: CI re-run after flaky failure"),
+            ("Worker failed", "Blocked: worker failed", "Blocked: worker failed"),
+            ("Missing prerequisite", "Waiting for missing dependency (missing)", "Waiting on prerequisites"),
+            ("One prerequisite", "Waiting for Add parser support (todo, dependency)", "Waiting on prerequisites"),
+            ("Several prerequisites", "Waiting for Add parser support and 2 other dependencies", "Waiting on prerequisites"),
+            ("Custom label", "Blocked: " + String(repeating: "An extended custom label. ", count: 12), "Blocked: " + String(repeating: "An extended custom label. ", count: 3) + "…"),
+            ("Conflict repair running", "Merge conflict: action needed", "Merge conflict: repair running"),
+            ("CI repair while checks pending", "CI failing: action needed", "CI failing: repair running"),
+            ("CI repair budget exhausted", "Review before merging: changes need your review", "CI failing: repair budget exhausted")
+        ]
+        return VStack(alignment: .leading, spacing: 12) {
+            ForEach(examples.indices, id: \.self) { index in
+                let example = examples[index]
+                var task = longReasonTask()
+                let _ = {
+                    task.name = example.0
+                    task.status = "blocked"
+                    task.reviewBlockedReason = index >= 6 ? example.1 : nil
+                    task.reviewCardSummary = index >= 6 && CommandLine.arguments.contains("--capture-before-summary") ? example.1 : example.2
+                    task.blockedStatusSummary = StatusReasonSummary(tone: "pending", summary: example.1, detail: "The complete engine explanation remains available here.")
+                }()
+                WorkBoardCardView(snapshot: WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: index >= 6 ? .review : .backlog)),
+                    onFocusAgent: { _ in }, onOpenTerminal: {})
+            }
+        }.frame(width: 340).padding(24)
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850),
                                      styleMask: [.titled], backing: .buffered, defer: false)
-        captureWindow.contentView = NSHostingView(rootView: view())
+        if CommandLine.arguments.contains("--capture-blocked-reasons") {
+            let host = NSHostingView(rootView: blockedReasonStates())
+            captureWindow.setContentSize(host.fittingSize)
+            captureWindow.contentView = host
+        } else if CommandLine.arguments.contains("--capture-short-reason-details") {
+            let host = NSHostingView(rootView: WorkCardReasonDetails(text: "Waiting for Add parser support"))
+            captureWindow.setContentSize(host.fittingSize)
+            captureWindow.contentView = host
+        } else if CommandLine.arguments.contains("--capture-card-reason-details") {
+            captureWindow.setContentSize(NSSize(width: 540, height: 520))
+            captureWindow.contentView = NSHostingView(rootView: WorkCardReasonDetails(text: longReasonTask().reviewBlockedReason!))
+        } else if CommandLine.arguments.contains("--capture-card-reason") {
+            captureWindow.setContentSize(NSSize(width: 388, height: 1100))
+            captureWindow.contentView = NSHostingView(rootView: reasonCard().frame(height: 1100, alignment: .top))
+        } else if CommandLine.arguments.contains("--capture-card-reasons") {
+            let host = NSHostingView(rootView: reasonStates())
+            captureWindow.setContentSize(host.fittingSize)
+            captureWindow.contentView = host
+        } else {
+            captureWindow.contentView = NSHostingView(rootView: view())
+        }
         window = captureWindow
+        captureWindow.contentView?.layoutSubtreeIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
             do {
+                captureWindow.contentView?.layoutSubtreeIfNeeded()
                 try BossWindowCapture.captureWindow(captureWindow, to: path)
                 NSApp.terminate(nil)
             } catch {

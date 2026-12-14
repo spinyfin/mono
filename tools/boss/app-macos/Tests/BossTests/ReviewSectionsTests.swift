@@ -98,6 +98,7 @@ final class ReviewSectionsTests: XCTestCase {
         var card = makeReviewItem(id: "owner-review", section: .ready)
         card.ciRequiredState = "fail"
         card.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "Review the conflict fix before merging")
+        card.reviewCardSummary = "Review before merging: check changes in 5 files"
         card.reviewBlockedReason = "Review the conflict fix before merging\nCI failing on mac-app-build — retry or fix"
         model.choresByProductID = ["prod_test": [card]]
         let sections = model.workSections(in: .review)
@@ -107,14 +108,15 @@ final class ReviewSectionsTests: XCTestCase {
             column: .review, blockedBy: "A cached dependency title"
         ))
         let title = WorkBoardCardTitleRowSlice(snapshot: snapshot)
-        XCTAssertEqual(title.blockedBy, card.reviewBlockedReason)
-        XCTAssertNil(title.blockedByPrefix)
+        XCTAssertEqual(title.blockedBy, card.reviewCardSummary)
+        XCTAssertEqual(title.blockedByDetails, card.reviewBlockedReason)
     }
 
     func testOperatorQuestionUsesReviewSectionEvenWhenChecksFail() {
         let model = makeModel()
         var card = makeReviewItem(id: "asked", section: .review)
         card.ciRequiredState = "fail"
+        card.reviewCardSummary = "Answer needed to continue"
         card.operatorQuestion = OperatorQuestion(
             id: "oq_asked", text: "Proceed with the split?", answerType: .yesNo,
             explanation: "Need a decision.", askedAt: "1", executionID: "exec_asked"
@@ -128,8 +130,37 @@ final class ReviewSectionsTests: XCTestCase {
             column: .review, blockedBy: "A cached dependency title"
         ))
         let title = WorkBoardCardTitleRowSlice(snapshot: snapshot)
-        XCTAssertEqual(title.blockedBy, card.reviewBlockedReason)
-        XCTAssertNil(title.blockedByPrefix)
+        XCTAssertEqual(title.blockedBy, card.reviewCardSummary)
+        XCTAssertEqual(title.blockedByDetails, card.reviewBlockedReason)
+    }
+
+    func testLongReasonKeepsDetailsAndBoundsCardHeight() throws {
+        let task = BossReviewSectionCapture.longReasonTask()
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
+        let title = WorkBoardCardTitleRowSlice(snapshot: snapshot)
+        XCTAssertEqual(title.blockedBy, task.reviewCardSummary)
+        XCTAssertEqual(title.blockedByDetails, task.reviewBlockedReason)
+        let host = NSHostingView(rootView: BossReviewSectionCapture.reasonCard())
+        host.frame.size.width = 388
+        host.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(host.fittingSize.height, 300)
+        var legacy = task
+        legacy.reviewCardSummary = nil
+        let oldTitle = WorkBoardCardTitleRowSlice(snapshot: WorkCardSnapshot.build(
+            task: legacy, context: WorkCardSnapshotContext(column: .review)
+        ))
+        XCTAssertEqual(oldTitle.blockedBy, "Review needs attention")
+        XCTAssertEqual(oldTitle.blockedByDetails, task.reviewBlockedReason)
+    }
+
+    func testReasonDetailsSizesShortTextAndCapsLongText() {
+        let short = NSHostingView(rootView: WorkCardReasonDetails(text: "Waiting for Add parser support"))
+        let long = NSHostingView(rootView: WorkCardReasonDetails(text: String(repeating: "A full explanation of the failure.\n", count: 100)))
+        short.layoutSubtreeIfNeeded()
+        long.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(short.fittingSize.height, 100)
+        XCTAssertGreaterThan(long.fittingSize.height, short.fittingSize.height)
+        XCTAssertLessThanOrEqual(long.fittingSize.height, 520)
     }
 
     func testEmptySectionsAreHidden() {

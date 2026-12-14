@@ -174,6 +174,7 @@ struct WorkCardSnapshot: Equatable {
     /// (`WorkTask.reviewBlockedReason`); carried for Review cards and for Doing
     /// cards held in PendingReview behind a stalled reviewer.
     let reviewBlockedReason: String?
+    let reviewCardSummary: String?
     let repoChip: RepoChipPresentation?
     let ciFailureBadge: CiFailureBadge?
     let isFrontierHighlighted: Bool
@@ -464,6 +465,7 @@ struct WorkCardSnapshot: Equatable {
             isAutoBlocked: context.isAutoBlocked,
             autoBlockTooltip: autoBlockTooltip,
             reviewBlockedReason: column == .review || column == .doing ? task.reviewBlockedReason : nil,
+            reviewCardSummary: task.reviewCardSummary,
             repoChip: context.repoChip,
             ciFailureBadge: context.ciFailureBadge,
             isFrontierHighlighted: context.isFrontierHighlighted,
