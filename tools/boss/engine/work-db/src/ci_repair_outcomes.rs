@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use super::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261202_1600_ci_repair_outcomes";
+pub(crate) const REVISION_TASK_INDEX_MIGRATION_ID: &str = "20261214_0417_ci_remediations_revision_task_idx";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -45,6 +46,15 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
          );",
     )?;
     Ok(())
+}
+
+pub(crate) fn migrate_revision_task_index(conn: &Connection) -> Result<()> {
+    crate::recurring_read_indexes::apply_with_stat1_guard(
+        conn,
+        "CREATE INDEX IF NOT EXISTS ci_remediations_revision_task_idx
+             ON ci_remediations(revision_task_id);",
+        "ANALYZE ci_remediations_revision_task_idx;",
+    )
 }
 
 /// Why a stored attempt is omitted from countable green / band-aid rates.
@@ -504,61 +514,77 @@ fn record_push_from_execution(
     Ok(())
 }
 
-fn family_has_ci_remediation(conn: &Connection, root: &str) -> Result<bool> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM ci_remediations c
-          WHERE c.work_item_id = ?1
-             OR EXISTS (
-                 SELECT 1 FROM tasks t
-                  WHERE t.id = c.work_item_id AND t.parent_task_id = ?1
-             )
-             OR EXISTS (
-                 SELECT 1 FROM tasks t
-                  WHERE t.id = c.revision_task_id AND (t.id = ?1 OR t.parent_task_id = ?1)
-             )",
-        [root],
-        |row| row.get(0),
-    )?;
-    Ok(n > 0)
+const FAMILY_CHILDREN_SQL: &str = "SELECT id FROM tasks WHERE parent_task_id = ?1";
+
+const FAMILY_HAS_CI_REMEDIATION_SQL: &str = "SELECT EXISTS (
+    SELECT 1
+      FROM ci_remediations c
+     WHERE c.work_item_id IN (SELECT value FROM json_each(?1))
+    UNION ALL
+    SELECT 1
+      FROM ci_remediations c
+     WHERE c.revision_task_id IN (SELECT value FROM json_each(?1))
+)";
+
+const PRUNE_OBSERVATIONS_FOR_ROOT_SQL: &str = "DELETE FROM ci_head_first_observations WHERE work_item_id = ?1";
+
+const PRUNE_STALE_OBSERVATIONS_SQL: &str = "DELETE FROM ci_head_first_observations
+ WHERE work_item_id = ?1
+   AND CAST(updated_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER) - 604800
+   AND NOT EXISTS (
+       SELECT 1
+         FROM work_executions e
+        WHERE e.work_item_id IN (SELECT value FROM json_each(?2))
+          AND e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+   )";
+
+const PRUNE_TERMINAL_FAMILY_SQL: &str = "DELETE FROM ci_head_first_observations
+ WHERE work_item_id = ?1
+   AND NOT EXISTS (
+       SELECT 1
+         FROM ci_remediations c
+         CROSS JOIN work_executions e ON e.id = c.worker_id
+        WHERE c.work_item_id IN (SELECT value FROM json_each(?2))
+          AND c.worker_id IS NOT NULL
+          AND e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+       UNION ALL
+       SELECT 1
+         FROM ci_remediations c
+         CROSS JOIN work_executions e ON e.work_item_id = c.revision_task_id
+        WHERE c.work_item_id IN (SELECT value FROM json_each(?2))
+          AND c.revision_task_id IS NOT NULL
+          AND e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+   )";
+
+fn family_work_item_ids_json(conn: &Connection, root: &str) -> Result<String> {
+    let mut ids = vec![root.to_owned()];
+    let mut stmt = conn.prepare_cached(FAMILY_CHILDREN_SQL)?;
+    let rows = stmt.query_map([root], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let id = row?;
+        if id != root {
+            ids.push(id);
+        }
+    }
+    Ok(serde_json::to_string(&ids)?)
 }
 
-fn prune_observations_without_remediation(conn: &Connection, root: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM ci_head_first_observations
-          WHERE work_item_id = ?1 AND ((CAST(updated_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER) - 604800
-            AND NOT EXISTS (SELECT 1 FROM work_executions e
-                WHERE (e.work_item_id = ?1 OR e.work_item_id IN (SELECT id FROM tasks WHERE parent_task_id = ?1))
-                  AND e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned'))) OR NOT EXISTS (
-              SELECT 1 FROM ci_remediations c
-               WHERE c.work_item_id = ci_head_first_observations.work_item_id
-                  OR EXISTS (
-                      SELECT 1 FROM tasks t
-                       WHERE t.id = c.work_item_id
-                         AND t.parent_task_id = ci_head_first_observations.work_item_id
-                  )
-                  OR EXISTS (
-                      SELECT 1 FROM tasks t
-                       WHERE t.id = c.revision_task_id
-                         AND (t.id = ci_head_first_observations.work_item_id
-                              OR t.parent_task_id = ci_head_first_observations.work_item_id)
-                  )
-          ))",
-        [root],
-    )?;
+fn family_has_ci_remediation(conn: &Connection, family_ids_json: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(FAMILY_HAS_CI_REMEDIATION_SQL)?;
+    let exists: bool = stmt.query_row([family_ids_json], |row| row.get(0))?;
+    Ok(exists)
+}
+
+fn prune_stale_observations(conn: &Connection, root: &str, family_ids_json: &str) -> Result<()> {
+    let mut stmt = conn.prepare_cached(PRUNE_STALE_OBSERVATIONS_SQL)?;
+    stmt.execute(params![root, family_ids_json])?;
     Ok(())
 }
 
 fn prune_terminal_family(conn: &Connection, root: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM ci_head_first_observations WHERE work_item_id = ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM ci_remediations c JOIN work_executions e
-                 ON e.id = c.worker_id OR e.work_item_id = c.revision_task_id
-               WHERE (c.work_item_id = ?1 OR c.work_item_id IN (SELECT id FROM tasks WHERE parent_task_id = ?1))
-                 AND e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
-           )",
-        [root],
-    )?;
+    let family_ids_json = family_work_item_ids_json(conn, root)?;
+    let mut stmt = conn.prepare_cached(PRUNE_TERMINAL_FAMILY_SQL)?;
+    stmt.execute(params![root, family_ids_json])?;
     Ok(())
 }
 
@@ -605,10 +631,13 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
     };
     let now = now_string();
     let root = chain_helpers::chain_root(conn, work_item_id)?;
-    prune_observations_without_remediation(conn, &root)?;
-    if !family_has_ci_remediation(conn, &root)? {
+    let family_ids_json = family_work_item_ids_json(conn, &root)?;
+    if !family_has_ci_remediation(conn, &family_ids_json)? {
+        let mut stmt = conn.prepare_cached(PRUNE_OBSERVATIONS_FOR_ROOT_SQL)?;
+        stmt.execute([&root])?;
         return Ok(());
     }
+    prune_stale_observations(conn, &root, &family_ids_json)?;
     if state == "in_progress" || state == "pending" {
         conn.execute(
             "INSERT OR IGNORE INTO ci_head_first_observations (
@@ -1845,5 +1874,539 @@ mod tests {
             )
             .unwrap();
         assert_eq!(other, 1);
+    }
+
+    fn explain_plan(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    fn seed_scale_remediations_and_executions(conn: &Connection, remediations: usize, executions: usize) {
+        conn.execute_batch(&format!(
+            r#"
+            BEGIN;
+            CREATE TEMP TABLE pad AS SELECT printf('%.3000c', 'x') AS k3;
+            WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {remediations})
+            INSERT INTO ci_remediations (
+                id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks,
+                log_excerpt, status, created_at, failure_kind, revision_task_id
+            )
+            SELECT printf('cir_scale_%05d', n),
+                   (SELECT id FROM products LIMIT 1),
+                   printf('task_other_%05d', n),
+                   printf('https://github.com/foo/bar/pull/%d', n + 100),
+                   n + 100,
+                   'feature',
+                   printf('sha_%05d', n),
+                   'fix',
+                   1,
+                   '[]',
+                   (SELECT k3 FROM pad),
+                   'succeeded',
+                   '1760000000',
+                   'pr_branch_ci',
+                   printf('rev_other_%05d', n)
+            FROM s;
+            WITH RECURSIVE e(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM e WHERE n < {executions})
+            INSERT INTO work_executions (
+                id, work_item_id, kind, status, repo_remote_url, pr_body_before, created_at
+            )
+            SELECT printf('exec_scale_%05d', n),
+                   printf('task_other_%05d', n),
+                   'chore_implementation',
+                   'completed',
+                   'git@github.com:foo/bar.git',
+                   (SELECT k3 FROM pad),
+                   '1760000000'
+            FROM e;
+            DROP TABLE pad;
+            COMMIT;
+            "#
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn rewritten_queries_use_indexes_across_statistics_regimes() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_with_repo(&db, "Plans", Some("git@github.com:foo/bar.git"));
+        let root = create_test_chore_manual(&db, product.id.clone(), "plan-root");
+        let conn = db.connect().unwrap();
+        seed_scale_remediations_and_executions(&conn, 500, 200);
+
+        let family_json = serde_json::to_string(&[root.id.as_str(), "rev_1"]).unwrap();
+
+        for regime in ["none", "fresh", "averages_only", "upgraded"] {
+            match regime {
+                "none" => conn
+                    .execute_batch("DELETE FROM sqlite_stat1; DELETE FROM sqlite_stat4;")
+                    .unwrap(),
+                "fresh" => conn.execute_batch("ANALYZE;").unwrap(),
+                "averages_only" => conn.execute_batch("ANALYZE; DELETE FROM sqlite_stat4;").unwrap(),
+                "upgraded" => {
+                    conn.execute_batch("DROP INDEX IF EXISTS ci_remediations_revision_task_idx; ANALYZE;")
+                        .unwrap();
+                    migrate_revision_task_index(&conn).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let children_plan = explain_plan(&conn, FAMILY_CHILDREN_SQL, &[&root.id]);
+            assert!(
+                children_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH tasks USING") && s.contains("idx_tasks_parent_kind_id")),
+                "[{regime}] expected idx_tasks_parent_kind_id seek: {children_plan:?}"
+            );
+            assert!(
+                !children_plan.iter().any(|s| s.starts_with("SCAN tasks")),
+                "[{regime}] unexpected tasks scan: {children_plan:?}"
+            );
+
+            let has_rem_plan = explain_plan(&conn, FAMILY_HAS_CI_REMEDIATION_SQL, &[&family_json]);
+            assert!(
+                has_rem_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH c USING") && s.contains("ci_remediations_work_item_idx")),
+                "[{regime}] expected ci_remediations_work_item_idx seek: {has_rem_plan:?}"
+            );
+            assert!(
+                has_rem_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH c USING") && s.contains("ci_remediations_revision_task_idx")),
+                "[{regime}] expected ci_remediations_revision_task_idx seek: {has_rem_plan:?}"
+            );
+            assert!(
+                !has_rem_plan.iter().any(|s| {
+                    s.contains("SCAN c") || s.contains("SCAN ci_remediations") || s.contains("BLOOM FILTER ON")
+                }),
+                "[{regime}] unexpected scan or bloom filter in FAMILY_HAS_CI_REMEDIATION_SQL: {has_rem_plan:?}"
+            );
+
+            let prune_root_plan = explain_plan(&conn, PRUNE_OBSERVATIONS_FOR_ROOT_SQL, &[&root.id]);
+            assert!(
+                prune_root_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH ci_head_first_observations USING")),
+                "[{regime}] expected PK seek on ci_head_first_observations: {prune_root_plan:?}"
+            );
+            assert!(
+                !prune_root_plan
+                    .iter()
+                    .any(|s| s.contains("SCAN ci_head_first_observations")),
+                "[{regime}] unexpected scan in PRUNE_OBSERVATIONS_FOR_ROOT_SQL: {prune_root_plan:?}"
+            );
+
+            let prune_stale_plan = explain_plan(&conn, PRUNE_STALE_OBSERVATIONS_SQL, &[&root.id, &family_json]);
+            assert!(
+                prune_stale_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH ci_head_first_observations USING")),
+                "[{regime}] expected PK seek on ci_head_first_observations: {prune_stale_plan:?}"
+            );
+            assert!(
+                prune_stale_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH e USING") && s.contains("work_item_id=?")),
+                "[{regime}] expected indexed work_executions lookup: {prune_stale_plan:?}"
+            );
+            assert!(
+                !prune_stale_plan.iter().any(|s| {
+                    s.contains("SCAN e")
+                        || s.contains("SCAN work_executions")
+                        || s.contains("SCAN ci_remediations")
+                        || s.contains("BLOOM FILTER ON")
+                }),
+                "[{regime}] unexpected scan or bloom filter in PRUNE_STALE_OBSERVATIONS_SQL: {prune_stale_plan:?}"
+            );
+
+            let prune_terminal_plan = explain_plan(&conn, PRUNE_TERMINAL_FAMILY_SQL, &[&root.id, &family_json]);
+            assert!(
+                prune_terminal_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH c USING") && s.contains("ci_remediations_work_item_idx")),
+                "[{regime}] expected ci_remediations_work_item_idx seek in prune_terminal_family: {prune_terminal_plan:?}"
+            );
+            assert!(
+                prune_terminal_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH e USING") && s.contains("id=?")),
+                "[{regime}] expected work_executions PK seek in prune_terminal_family: {prune_terminal_plan:?}"
+            );
+            assert!(
+                prune_terminal_plan
+                    .iter()
+                    .any(|s| s.contains("SEARCH e USING") && s.contains("work_item_id=?")),
+                "[{regime}] expected work_executions work_item_id seek in prune_terminal_family: {prune_terminal_plan:?}"
+            );
+            assert!(
+                !prune_terminal_plan.iter().any(|s| {
+                    s.contains("SCAN c")
+                        || s.contains("SCAN ci_remediations")
+                        || s.contains("SCAN e")
+                        || s.contains("SCAN work_executions")
+                        || s.contains("BLOOM FILTER ON")
+                }),
+                "[{regime}] unexpected scan or bloom filter in PRUNE_TERMINAL_FAMILY_SQL: {prune_terminal_plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn family_detection_and_observation_pruning_preserve_exact_semantics() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_with_repo(&db, "Semantics", Some("git@github.com:foo/bar.git"));
+        let root = create_test_chore_manual(&db, product.id.clone(), "root");
+        let other = create_test_chore_manual(&db, product.id.clone(), "other");
+        db.update_work_item(
+            &root.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(PR.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root.id)
+                    .name("child-rev")
+                    .description("fix CI")
+                    .autostart(false)
+                    .created_via("ci-fix:sem-1")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+
+        // 1) No remediation: family_has_ci_remediation is false, and even a fresh orphan observation is pruned.
+        {
+            let conn = db.connect().unwrap();
+            let ids = family_work_item_ids_json(&conn, &root.id).unwrap();
+            assert!(!family_has_ci_remediation(&conn, &ids).unwrap());
+            conn.execute(
+                "INSERT INTO ci_head_first_observations VALUES (?1, 'orphan', NULL, 1, ?2)",
+                params![&root.id, now_string()],
+            )
+            .unwrap();
+        }
+        poll(&db, &root.id, "head-no-rem", "in_progress");
+        let obs_count = |id: &str| -> i64 {
+            db.connect()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM ci_head_first_observations WHERE work_item_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            obs_count(&root.id),
+            0,
+            "orphan observation must be pruned when family has no remediation"
+        );
+
+        // 2) Remediation linked ONLY via revision_task_id = child.id is detected.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO ci_remediations (
+                    id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                    head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks,
+                    status, created_at, failure_kind, revision_task_id
+                 ) VALUES ('cir_by_rev', ?1, ?2, ?3, 9, 'feature', 'orig', 'fix', 1, '[]', 'running', '1760000000', 'pr_branch_ci', ?4)",
+                params![&product.id, &other.id, PR, &child.id],
+            )
+            .unwrap();
+            let ids = family_work_item_ids_json(&conn, &root.id).unwrap();
+            assert!(family_has_ci_remediation(&conn, &ids).unwrap());
+
+            // Seed a stale (>7d) observation on root and a live execution on child: stale observation must survive.
+            conn.execute(
+                "INSERT INTO ci_head_first_observations VALUES (?1, 'stale-live', NULL, 1, '1000')",
+                [&root.id],
+            )
+            .unwrap();
+        }
+        let (child_exec, _) = live_ci_execution(&db, &child.id);
+        poll(&db, &root.id, "head-fresh", "in_progress");
+        {
+            let conn = db.connect().unwrap();
+            let stale_kept: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ci_head_first_observations WHERE work_item_id = ?1 AND head_sha = 'stale-live'",
+                    [&root.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                stale_kept, 1,
+                "stale observation must survive while child has a live execution"
+            );
+        }
+
+        // Once the child execution becomes terminal, the stale (>7d) observation is pruned while fresh ones survive.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&child_exec.id],
+            )
+            .unwrap();
+        poll(&db, &root.id, "head-fresh", "in_progress");
+        {
+            let conn = db.connect().unwrap();
+            let stale_kept: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ci_head_first_observations WHERE work_item_id = ?1 AND head_sha = 'stale-live'",
+                    [&root.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let fresh_kept: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ci_head_first_observations WHERE work_item_id = ?1 AND head_sha = 'head-fresh'",
+                    [&root.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                stale_kept, 0,
+                "stale observation must be pruned once all family executions are terminal"
+            );
+            assert_eq!(fresh_kept, 1, "fresh observation must survive");
+        }
+
+        // 3) prune_terminal_family preserves observations while a remediation's revision_task_id has a live execution,
+        // and deletes them once terminal.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE ci_remediations SET work_item_id = ?1 WHERE id = 'cir_by_rev'",
+                [&root.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+                [&child_exec.id],
+            )
+            .unwrap();
+            prune_terminal_family(&conn, &root.id).unwrap();
+        }
+        assert_eq!(
+            obs_count(&root.id),
+            1,
+            "prune_terminal_family must keep observations while revision_task_id has a live execution"
+        );
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&child_exec.id],
+            )
+            .unwrap();
+            prune_terminal_family(&conn, &root.id).unwrap();
+        }
+        assert_eq!(
+            obs_count(&root.id),
+            0,
+            "prune_terminal_family must prune observations once remediation executions are terminal"
+        );
+    }
+
+    #[test]
+    fn merge_poller_probe_stays_bounded_with_large_ci_remediations_table() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_with_repo(&db, "Scale", Some("git@github.com:foo/bar.git"));
+        let plain_root = create_test_chore_manual(&db, product.id.clone(), "plain-root");
+        let rem_root = create_test_chore_manual(&db, product.id.clone(), "rem-root");
+        for root in [&plain_root, &rem_root] {
+            db.update_work_item(
+                &root.id,
+                WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some(format!("https://github.com/foo/bar/pull/{}", root.id)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let rem_child = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&rem_root.id)
+                    .name("ci-fix-child")
+                    .description("fix CI")
+                    .autostart(false)
+                    .created_via("ci-fix:scale-target")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        let _plain_child = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&plain_root.id)
+                    .name("review-child")
+                    .description("review fix")
+                    .autostart(false)
+                    .created_via("pr_review:scale")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+
+        let table_pages: u64 = {
+            let conn = db.connect().unwrap();
+            seed_scale_remediations_and_executions(&conn, 4_000, 1_000);
+            conn.execute(
+                "INSERT INTO ci_remediations (
+                    id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                    head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks,
+                    status, created_at, failure_kind, revision_task_id
+                 ) VALUES ('cir_scale_target', ?1, 'task_unrelated_owner', 'https://github.com/foo/bar/pull/99999',
+                           99999, 'feature', 'orig-sha', 'fix', 1, '[]', 'running', '1760000000', 'pr_branch_ci', ?2)",
+                params![product.id, rem_child.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ci_head_first_observations (work_item_id, head_sha, ci_result, ci_in_flight, updated_at)
+                 VALUES (?1, 'stale-head', NULL, 1, '1000')",
+                [&rem_root.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ci_head_first_observations (work_item_id, head_sha, ci_result, ci_in_flight, updated_at)
+                 VALUES (?1, 'orphan-head', NULL, 1, '1000')",
+                [&plain_root.id],
+            )
+            .unwrap();
+            conn.execute_batch("ANALYZE;").unwrap();
+            conn.query_row(
+                "SELECT count(*) FROM dbstat WHERE name = 'ci_remediations'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            table_pages > 2_000,
+            "fixture ci_remediations table must exceed SQLite's page cache, got {table_pages} pages"
+        );
+
+        let path = db.path().to_path_buf();
+        drop(db);
+        let db = WorkDb::open_existing(path).unwrap();
+        let steps = SqliteVmSteps::install(&db.connect().unwrap());
+
+        let (_, plain_measured) = crate::db_diagnostics::read_volume::measure(|| {
+            db.update_task_pr_poll_state_with_raw_ci(
+                &plain_root.id,
+                PrPollStateInput {
+                    pr_head_sha: Some("head-plain"),
+                    ci_required_state: "success",
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        });
+        let plain_vm = steps.take();
+
+        let (_, rem_measured) = crate::db_diagnostics::read_volume::measure(|| {
+            db.update_task_pr_poll_state_with_raw_ci(
+                &rem_root.id,
+                PrPollStateInput {
+                    pr_head_sha: Some("head-rem"),
+                    ci_required_state: "in_progress",
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        });
+        let rem_vm = steps.take();
+
+        // Also exercise prune_terminal_family against a remediation owned by
+        // rem_root with both worker_id and revision_task_id populated so both
+        // UNION ALL branches probe the 1,000-row work_executions table.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO ci_remediations (
+                    id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                    head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks,
+                    status, worker_id, created_at, failure_kind, revision_task_id
+                 ) VALUES ('cir_scale_terminal', ?1, ?2, 'https://github.com/foo/bar/pull/99998',
+                           99998, 'feature', 'orig-sha-2', 'fix', 1, '[]', 'succeeded',
+                           'exec_scale_00001', '1760000000', 'pr_branch_ci', ?3)",
+                params![product.id, rem_root.id, rem_child.id],
+            )
+            .unwrap();
+        }
+        let _ = steps.take();
+
+        let (_, terminal_measured) = crate::db_diagnostics::read_volume::measure(|| {
+            let conn = db.connect().unwrap();
+            prune_terminal_family(&conn, &rem_root.id).unwrap();
+        });
+        let terminal_vm = steps.take();
+
+        eprintln!(
+            "SCALE ({table_pages} ci_remediations pages): plain={{pages={}, full_scan_steps={}, vm={}}}, rem={{pages={}, full_scan_steps={}, vm={}}}, prune_terminal={{pages={}, full_scan_steps={}, vm={}}}",
+            plain_measured.pages,
+            plain_measured.full_scan_steps,
+            plain_vm,
+            rem_measured.pages,
+            rem_measured.full_scan_steps,
+            rem_vm,
+            terminal_measured.pages,
+            terminal_measured.full_scan_steps,
+            terminal_vm,
+        );
+
+        // Before the rewrite, both probes read >8,000 pages (>8,000 full-scan
+        // steps, ~181,000 VM steps) on this 4,000-row fixture. Indexed lookups
+        // stay O(log N) regardless of ci_remediations / work_executions size.
+        assert!(
+            plain_measured.pages < 100,
+            "plain_root probe read {} pages (ci_remediations is {table_pages} pages)",
+            plain_measured.pages
+        );
+        assert!(
+            rem_measured.pages < 100,
+            "rem_root probe read {} pages (ci_remediations is {table_pages} pages)",
+            rem_measured.pages
+        );
+        assert!(
+            terminal_measured.pages < 100,
+            "prune_terminal_family read {} pages (ci_remediations is {table_pages} pages)",
+            terminal_measured.pages
+        );
+        assert!(plain_vm <= 10_000, "plain_root probe used {plain_vm} VM steps");
+        assert!(rem_vm <= 10_000, "rem_root probe used {rem_vm} VM steps");
+        assert!(
+            terminal_vm <= 10_000,
+            "prune_terminal_family used {terminal_vm} VM steps"
+        );
+        assert_eq!(
+            terminal_measured.full_scan_steps, 0,
+            "prune_terminal_family must perform zero full-scan steps"
+        );
+
+        // Confirm semantics: plain_root's orphan was deleted and nothing recorded;
+        // rem_root's stale observation was pruned and prune_terminal_family then
+        // cleared its buffered observation (no live execution).
+        let conn = db.connect().unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ci_head_first_observations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

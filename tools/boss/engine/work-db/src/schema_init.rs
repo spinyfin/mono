@@ -1370,6 +1370,10 @@ mod floor_tests {
                 Box::new(|c| super::super::ci_repair_outcomes::migrate(c).unwrap()),
             ),
             (
+                super::super::ci_repair_outcomes::REVISION_TASK_INDEX_MIGRATION_ID,
+                Box::new(|c| super::super::ci_repair_outcomes::migrate_revision_task_index(c).unwrap()),
+            ),
+            (
                 stuck_snapshot::MIGRATION_ID,
                 Box::new(|c| stuck_snapshot::migrate(c).unwrap()),
             ),
