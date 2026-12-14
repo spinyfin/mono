@@ -1,3 +1,4 @@
+use super::measurement::{family_has_settled_execution, run_is_settled};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, RecordedLaunchArm, StageScope, TREATMENT,
     UNKNOWN_DRIVER, enrolment,
@@ -178,6 +179,7 @@ fn cohort(
                             .is_none_or(|drivers| event.run.driver.as_deref().is_some_and(|d| drivers.contains(&d)))
                         && in_window(&&event.run)
                         && super::run_stage(&event.run) == scope.primary_stage
+                        && (options.legacy_live_verdict || run_is_settled(&event.run))
                 }) {
                     use boss_feature_flags::QualificationSource;
                     let qualifies = match source {
@@ -201,6 +203,7 @@ fn cohort(
                         .chain(&family.post_merge_runs)
                         .filter(in_window)
                         .filter(|run| super::run_stage(run) == scope.primary_stage)
+                        .filter(|run| options.legacy_live_verdict || run_is_settled(run))
                     {
                         match qualification(family, run) {
                             Some(value) => measured.push((run.created_at_epoch_s, value)),
@@ -262,7 +265,15 @@ fn cohort(
             .iter()
             .filter(|family| {
                 family.exclusion.is_none()
-                    && (!options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
+                    && (options.legacy_live_verdict || family_has_settled_execution(family))
+                    && (!options.reached_stage
+                        || scope.is_none_or(|s| {
+                            if options.legacy_live_verdict {
+                                s.family_qualifies(family)
+                            } else {
+                                s.matching_runs(family).into_iter().any(run_is_settled)
+                            }
+                        }))
             })
             .count() as u64;
         let comparison_rate = days.map(|d| comparison_count as f64 / d);
@@ -291,7 +302,12 @@ fn cohort(
                 ),
                 GuardrailSample::Families | GuardrailSample::MergedFamilies => {
                     let merged = sample == GuardrailSample::MergedFamilies;
-                    let count = enrolled.iter().filter(|f| !merged || f.merged).count() as u64;
+                    let count = enrolled
+                        .iter()
+                        .filter(|f| {
+                            (!merged || f.merged) && (options.legacy_live_verdict || family_has_settled_execution(f))
+                        })
+                        .count() as u64;
                     let reason = if count == 0 {
                         Some("0 guardrail families in window")
                     } else if days.is_none() {
