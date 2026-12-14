@@ -894,17 +894,19 @@ app="${case_dir}/Boss.app"
 cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/claude-agent-acp"
 cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/codex-agent-acp"
 cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/codex-cli"
+cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/codex-code-mode-host"
 run_signer sign "${app}"
 expect_rc 0
 expect_log "--identifier ${BUNDLE_ID}.claude-agent-acp --entitlements ${installer}/entitlements/adapter.entitlements -s ${GOOD_HASH} ${app}/Contents/Resources/bin/claude-agent-acp"
 expect_log "--identifier ${BUNDLE_ID}.codex-agent-acp --entitlements ${installer}/entitlements/adapter.entitlements -s ${GOOD_HASH} ${app}/Contents/Resources/bin/codex-agent-acp"
-if grep -E 'codex-cli' "${FAKE_STATE}/log" | grep -q -- "--entitlements"; then
+expect_log "--identifier ${BUNDLE_ID}.codex-cli --entitlements ${installer}/entitlements/codex-cli.entitlements -s ${GOOD_HASH} ${app}/Contents/Resources/bin/codex-cli"
+expect_log "--identifier ${BUNDLE_ID}.codex-code-mode-host --entitlements ${installer}/entitlements/codex-cli.entitlements -s ${GOOD_HASH} ${app}/Contents/Resources/bin/codex-code-mode-host"
+if grep -E 'codex-cli' "${FAKE_STATE}/log" | grep -q -- "adapter.entitlements"; then
   fail "codex-cli must not receive adapter JIT entitlements"
 fi
-if [[ "$(log_count "--entitlements")" -ne 3 ]]; then
-  fail "only the two adapters and the app may receive entitlements"
+if [[ "$(log_count "--entitlements")" -ne 5 ]]; then
+  fail "the two adapters, codex-cli, code-mode host, and app may receive entitlements"
 fi
-expect_log "--identifier ${BUNDLE_ID}.codex-cli -s ${GOOD_HASH} ${app}/Contents/Resources/bin/codex-cli"
 
 begin "sign: a team id that codesign has to quote is accepted"
 digit_team="1ABCDE2345"

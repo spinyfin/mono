@@ -18,6 +18,32 @@ cp "${host}" "${runtime}/codex-code-mode-host"
 chmod 755 "${runtime}/codex-agent-acp" "${runtime}/codex-cli" "${runtime}/codex-code-mode-host"
 
 [[ "$("${runtime}/codex-agent-acp" --version)" == *"2.14.1-boss.1"* ]]
+[[ "$("${runtime}/codex-cli" --version)" == *"0.177.3"* ]]
+
+# The re-signed host embeds V8 with JIT on by default. Launch it under the
+# hardened-runtime signature (allow-jit + allow-unsigned-executable-memory)
+# with no production login. A crash here is the missing-entitlement failure.
+host_log="${TEST_TMPDIR}/host.log"
+if ! "${runtime}/codex-code-mode-host" --help >"${host_log}" 2>&1; then
+  echo "FAIL: re-signed code-mode host --help exited $?" >&2
+  cat "${host_log}" >&2 || true
+  exit 1
+fi
+"${runtime}/codex-code-mode-host" --listen grpc+stdio:// >"${host_log}" 2>&1 &
+host_pid=$!
+sleep 1
+if kill -0 "${host_pid}" 2>/dev/null; then
+  kill "${host_pid}" 2>/dev/null || true
+  wait "${host_pid}" 2>/dev/null || true
+else
+  wait "${host_pid}" 2>/dev/null
+  host_rc=$?
+  if [[ "${host_rc}" -ne 0 ]]; then
+    echo "FAIL: re-signed code-mode host --listen exited ${host_rc}" >&2
+    cat "${host_log}" >&2 || true
+    exit 1
+  fi
+fi
 
 # A local API-key auth.json is enough for Codex to open a session; it is not a
 # production ChatGPT login and is never used to send a prompt.
@@ -29,6 +55,7 @@ events="${TEST_TMPDIR}/events.jsonl"
 stderr="${TEST_TMPDIR}/agent.stderr"
 printf '%s\n' \
   '{"op":"request","method":"session/close","params":{"sessionId":"$session"}}' \
+  '{"op":"await_event","event":"response","timeout_ms":10000}' \
   '{"op":"shutdown"}' \
   >"${script}"
 
@@ -73,15 +100,22 @@ if ! grep -q '"event":"request_sent","method":"session/close"' "${events}"; then
   dump_probe
   exit 1
 fi
-# Codex closes stdout as part of session/close, so the JSON-RPC reply can be
-# lost. A protocol error is a failure; a closed stream plus exit 0 is the
-# clean shutdown the packaging smoke test is here to prove.
-if grep '"event":"response"' "${events}" | grep 'session/close' | grep -q '"error"'; then
-  if ! grep '"event":"response"' "${events}" | grep 'session/close' | grep -q 'the agent closed the stream'; then
-    echo "FAIL: session/close returned a protocol error" >&2
-    dump_probe
-    exit 1
-  fi
+# Wait for the JSON-RPC reply before closing stdin. A missing result, or an
+# error on that reply, means session/close was not handled.
+if ! grep '"event":"response"' "${events}" | grep -q '"method":"session/close"'; then
+  echo "FAIL: no session/close response event" >&2
+  dump_probe
+  exit 1
+fi
+if grep '"event":"response"' "${events}" | grep '"method":"session/close"' | grep -q '"error"'; then
+  echo "FAIL: session/close returned an error" >&2
+  dump_probe
+  exit 1
+fi
+if ! grep '"event":"response"' "${events}" | grep '"method":"session/close"' | grep -q '"result"'; then
+  echo "FAIL: session/close response had no result" >&2
+  dump_probe
+  exit 1
 fi
 if grep -q '"event":"shutdown_timed_out"' "${events}"; then
   echo "FAIL: adapter did not exit after session/close; probe SIGKILLed it" >&2
@@ -93,4 +127,4 @@ if ! grep -q '"event":"exit","code":0' "${events}"; then
   dump_probe
   exit 1
 fi
-echo 'PASS: standalone adapter version, initialize, session/new, and session/close shutdown'
+echo 'PASS: standalone adapter version, initialize, session/new, session/close reply, and clean exit'

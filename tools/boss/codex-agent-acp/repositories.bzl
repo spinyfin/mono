@@ -9,8 +9,15 @@ def _source_impl(ctx):
     )
     ctx.patch(ctx.attr.patch, strip = 1)
     lock = json.decode(ctx.read("package-lock.json"))
+    typecheck_packages = [
+        "node_modules/typescript",
+        "node_modules/@types/node",
+        "node_modules/@types/cross-spawn",
+        "node_modules/undici-types",
+    ]
     for path, package in lock["packages"].items():
-        if not path or package.get("optional", False) or package.get("dev", False):
+        typecheck = path in typecheck_packages or path.startswith("node_modules/@typescript/")
+        if not path or (not typecheck and (package.get("optional", False) or package.get("dev", False))):
             continue
         if "resolved" not in package or "integrity" not in package:
             continue
@@ -18,12 +25,19 @@ def _source_impl(ctx):
         # Preserve the lockfile's nested node_modules layout, URLs and
         # integrity hashes. Optional @openai/codex-{os} packages are omitted:
         # Boss ships the matching native CLI as sibling `codex-cli`.
+        strip_prefix = "package"
+        if path.startswith("node_modules/@types/"):
+            strip_prefix = path.rsplit("/", 1)[-1]
         ctx.download_and_extract(
             url = package["resolved"],
             integrity = package["integrity"],
             output = path,
-            stripPrefix = "node" if path == "node_modules/@types/node" else "package",
+            stripPrefix = strip_prefix,
         )
+    ctx.file("tsconfig.boss.json", json.encode({
+        "extends": "./tsconfig.json",
+        "exclude": ["node_modules", "dist", "src/__tests__", "src/**/*.test.ts"],
+    }))
     ctx.file("BUILD.bazel", ctx.read(ctx.attr.build_file))
 
 codex_acp_source = repository_rule(
@@ -31,33 +45,5 @@ codex_acp_source = repository_rule(
     attrs = {
         "patch": attr.label(mandatory = True),
         "build_file": attr.label(mandatory = True),
-    },
-)
-
-def _cli_impl(ctx):
-    tag = "rust-v0.177.3"
-    asset = ctx.attr.asset
-    ctx.download_and_extract(
-        url = "https://github.com/openai/codex/releases/download/" + tag + "/" + asset + ".tar.gz",
-        sha256 = ctx.attr.sha256,
-    )
-    host_asset = asset.replace("codex-", "codex-code-mode-host-", 1)
-    ctx.download_and_extract(
-        url = "https://github.com/openai/codex/releases/download/" + tag + "/" + host_asset + ".tar.gz",
-        sha256 = ctx.attr.host_sha256,
-    )
-    ctx.file(
-        "BUILD.bazel",
-        'package(default_visibility = ["@@//tools/boss/codex-agent-acp:__pkg__"])\n' +
-        'filegroup(name = "cli", srcs = ["{}"])\n'.format(asset) +
-        'filegroup(name = "code_mode_host", srcs = ["{}"])\n'.format(host_asset),
-    )
-
-codex_acp_cli = repository_rule(
-    implementation = _cli_impl,
-    attrs = {
-        "asset": attr.string(mandatory = True),
-        "sha256": attr.string(mandatory = True),
-        "host_sha256": attr.string(mandatory = True),
     },
 )

@@ -31,18 +31,19 @@ cross-runtime. The adapter, CLI, and code-mode host are macOS-only, like
 the bundled Claude adapter.
 
 The signed adapter smoke test verifies ad-hoc signing with the installer's
-JIT entitlements, the patched version, ACP `initialize` / `session/new`
-without a production login, and that `session/close` lets the packaged
-runtime exit within the probe's shutdown grace (without close, Codex is
-SIGKILLed after 10 s).
+adapter JIT entitlements, re-signs `codex-cli` and `codex-code-mode-host`
+with `codex-cli.entitlements` (JIT and unsigned executable memory) and
+launches the host, checks the patched version, ACP `initialize` /
+`session/new` without a production login, waits for a `session/close`
+JSON-RPC result, and then requires exit 0 with no `shutdown_timed_out`.
 
 ## Validation and maintenance
 
 Run through Bazel:
 
 ```sh
-bazel build //tools/boss/codex-agent-acp:adapter
-bazel test //tools/boss/codex-agent-acp:adapter_test
+bazel build //tools/boss/codex-agent-acp:adapter //tools/boss/codex-agent-acp:typecheck
+bazel test //tools/boss/codex-agent-acp:adapter_test //tools/boss/codex-agent-acp:patch_test
 ```
 
 The packaged executable tests run on macOS.
@@ -51,5 +52,7 @@ On upgrade, update the source URL/digest, CLI asset checksums, and Bun pins
 deliberately, rebase `boss.patch` against upstream, review lockfile
 dependencies and licenses, update the patched version and smoke-test
 expectation, and rerun the packaging tests. Keep `LICENSE` in sync with
-upstream. Remove the wait() patch only once an upstream release settles
-native subagents without holding the prompt open.
+upstream. openai/codex LICENSE and NOTICE are fetched with the CLI archive
+and bundled under `Resources/licenses/codex-cli`. Remove the wait() patch
+only once an upstream release settles native subagents without holding the
+prompt open.

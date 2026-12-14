@@ -655,20 +655,32 @@ codex_acp_source(
     patch = "//tools/boss/codex-agent-acp:boss.patch",
 )
 
-codex_acp_cli = use_repo_rule("//tools/boss/codex-agent-acp:repositories.bzl", "codex_acp_cli")
+# Coordinator Codex CLI pin (0.177.3). Distinct from the worker pin in
+# tools/boss/engine/core/codex_cli_version.bzl (codex_test_archives).
+codex_acp_cli = use_repo_rule("//tools/boss/engine/core:codex_release_archive.bzl", "codex_release_archive")
 
 codex_acp_cli(
     name = "codex_acp_cli_darwin_aarch64",
     asset = "codex-aarch64-apple-darwin",
+    build_visibility = ["@@//tools/boss/codex-agent-acp:__pkg__"],
+    cli_target = "cli",
     host_sha256 = "088606fb46287cc3e1ee976e4ec15f31c6c9b6e260d7823cc72bd00a5f744cd6",
+    license_sha256 = "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+    notice_sha256 = "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
     sha256 = "f6b0aa9a547a3e51c160103e7bc75d5070842e8986d9b134b52d25ee4b70ba34",
+    version = "0.177.3",
 )
 
 codex_acp_cli(
     name = "codex_acp_cli_darwin_x64",
     asset = "codex-x86_64-apple-darwin",
+    build_visibility = ["@@//tools/boss/codex-agent-acp:__pkg__"],
+    cli_target = "cli",
     host_sha256 = "9c51c3e2c5f7cde62d08e6da65347c42e726f36b904a9b43823685e6c510230c",
+    license_sha256 = "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+    notice_sha256 = "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
     sha256 = "01a5ec94887b2ae908799de10a68f9f7e5555e725a970e7b255f3eb74adcbef4",
+    version = "0.177.3",
 )
 
 gc_store_repositories = use_extension("//tools/cube:testdata/gc_store_repository.bzl", "gc_store_repositories")

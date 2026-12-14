@@ -685,6 +685,8 @@ macos_application(
         "//tools/boss/codex-agent-acp:codex_cli": "Resources/bin",
         "//tools/boss/codex-agent-acp:codex_code_mode_host": "Resources/bin",
         "//tools/boss/codex-agent-acp:license": "Resources/licenses/codex-agent-acp",
+        "//tools/boss/codex-agent-acp:cli_license": "Resources/licenses/codex-cli",
+        "//tools/boss/codex-agent-acp:cli_notice": "Resources/licenses/codex-cli",
         "//tools/boss/cli:boss": "Resources/bin",
         "//tools/boss/bossctl:bossctl": "Resources/bin",
         "//tools/boss/event-shim:boss-event": "Resources/bin",

@@ -5,9 +5,13 @@ MODULE.bazel cannot `load()` an arbitrary `.bzl` file to read
 indirectly, through `use_extension`/`use_repo_rule`), so the four
 `codex_test_*` repos are registered here instead, in lockstep with
 codex_cli_version.bzl. Bump procedure: see codex_cli_version.bzl.
+
+The coordinator ACP runtime uses the same archive rule with a distinct
+version pin in MODULE.bazel.
 """
 
 load(":codex_cli_version.bzl", "CODEX_CLI_VERSION")
+load(":codex_release_archive.bzl", "codex_release_archive")
 
 _PLATFORMS = {
     "codex_test_aarch64_macos": struct(
@@ -32,35 +36,16 @@ _PLATFORMS = {
     ),
 }
 
-def _codex_test_repo_impl(repo_ctx):
-    tag = "rust-v" + CODEX_CLI_VERSION
-    asset = repo_ctx.attr.asset
-    repo_ctx.download_and_extract(
-        url = "https://github.com/openai/codex/releases/download/" + tag + "/" + asset + ".tar.gz",
-        sha256 = repo_ctx.attr.sha256,
-    )
-    host_asset = asset.replace("codex-", "codex-code-mode-host-", 1)
-    repo_ctx.download_and_extract(
-        url = "https://github.com/openai/codex/releases/download/" + tag + "/" + host_asset + ".tar.gz",
-        sha256 = repo_ctx.attr.host_sha256,
-    )
-    repo_ctx.file(
-        "BUILD.bazel",
-        'filegroup(name = "codex", srcs = ["{}"], visibility = ["@//tools/boss/engine/driver:__pkg__"])\n'.format(asset) +
-        'filegroup(name = "code_mode_host", srcs = ["{}"], visibility = ["@//tools/boss/engine/driver:__pkg__"])\n'.format(host_asset),
-    )
-
-_codex_test_repo = repository_rule(
-    implementation = _codex_test_repo_impl,
-    attrs = {
-        "asset": attr.string(mandatory = True),
-        "sha256": attr.string(mandatory = True),
-        "host_sha256": attr.string(mandatory = True),
-    },
-)
-
 def _codex_test_archives_impl(_module_ctx):
     for repo_name, platform in _PLATFORMS.items():
-        _codex_test_repo(name = repo_name, asset = platform.asset, sha256 = platform.sha256, host_sha256 = platform.host_sha256)
+        codex_release_archive(
+            name = repo_name,
+            version = CODEX_CLI_VERSION,
+            asset = platform.asset,
+            sha256 = platform.sha256,
+            host_sha256 = platform.host_sha256,
+            cli_target = "codex",
+            build_visibility = ["@//tools/boss/engine/driver:__pkg__"],
+        )
 
 codex_test_archives = module_extension(implementation = _codex_test_archives_impl)
