@@ -21,7 +21,7 @@ pub(super) fn migrate_revision_hold(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn revision_hold_trigger() -> String {
+pub(crate) fn revision_hold_trigger() -> String {
     let trigger = origin_aware_revision_trigger().replace(
         "Review the result, then merge again.'",
         "The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",

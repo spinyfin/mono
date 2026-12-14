@@ -1,11 +1,11 @@
 //! Confirmed merge observations, independent of task completion.
-use super::*;
+use crate::*;
 use boss_github::pr_url::canonical_pr_url;
 pub(crate) use boss_github::pr_url::same_pr as same_binding;
 
 pub(crate) const MIGRATION_ID: &str = "20261115_0110_merge_evidence";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS pr_merge_evidence (
             root_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -17,7 +17,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     install_journal_triggers(conn)
 }
 
-pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
+pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
     // Older migrations rebuild board triggers before this table exists.
     if !table_exists(conn, "pr_merge_evidence")? {
         return Ok(());

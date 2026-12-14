@@ -1,10 +1,10 @@
 //! Merge lifecycle observations in the existing, unpruned task-field ledger.
 //! Triggers observe writes; they never change merge decisions or card state.
-use super::*;
+use crate::*;
 
-pub(super) const MIGRATION_ID: &str = "20261203_1757_merge_intent_audit";
+pub(crate) const MIGRATION_ID: &str = "20261203_1757_merge_intent_audit";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS merge_intent_audit_cursor (
             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -206,7 +206,7 @@ fn install_one_lifecycle_trigger(conn: &Connection, spec: &LifecycleTriggerSpec,
 }
 
 /// Recreate lifecycle observers after origin and decision columns exist.
-pub(super) fn install_lifecycle_triggers_with_provenance(conn: &Connection) -> Result<()> {
+pub(crate) fn install_lifecycle_triggers_with_provenance(conn: &Connection) -> Result<()> {
     drop_lifecycle_triggers(conn)?;
     for spec in LIFECYCLE_TRIGGER_SPECS {
         install_one_lifecycle_trigger(conn, spec, true)?;
@@ -214,7 +214,7 @@ pub(super) fn install_lifecycle_triggers_with_provenance(conn: &Connection) -> R
     Ok(())
 }
 
-pub(super) fn drop_lifecycle_triggers(conn: &Connection) -> Result<()> {
+pub(crate) fn drop_lifecycle_triggers(conn: &Connection) -> Result<()> {
     let names: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'merge_lifecycle_%'")?
         .query_map([], |row| row.get(0))?

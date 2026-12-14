@@ -1,7 +1,7 @@
 //! Durable ladder decisions; history preserves intermediate tiers and retries.
-use super::*;
+use crate::*;
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     for column in ["ladder_outcomes", "ladder_reason"] {
         if !schema_init::table_has_column(conn, "conflict_resolutions", column)? {
             conn.execute_batch(&format!("ALTER TABLE conflict_resolutions ADD COLUMN {column} TEXT"))?;

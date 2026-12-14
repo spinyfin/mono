@@ -32,7 +32,7 @@ pub(crate) const CI_REMEDIATIONS_BOARD_JOURNAL_MIGRATION_ID: &str = "20261204_18
 const GITHUB_DEQUEUE_FAILED_CHECKS: &str = "failed_checks";
 const GITHUB_DEQUEUE_MERGE_CONFLICT: &str = "merge_conflict";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     if table_exists(conn, "merge_intents")? && !table_has_column(conn, "merge_intents", "last_dequeue_reason")? {
         conn.execute_batch("ALTER TABLE merge_intents ADD COLUMN last_dequeue_reason TEXT")?;
     }
@@ -42,7 +42,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 /// Observed GitHub dequeue cause stored on the task row so it survives
 /// without a Boss merge request. A later enqueue, submission, or merge
 /// clears the columns. Columns on `tasks` reuse that table's board journal.
-pub(super) fn migrate_github_queue_departures(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_github_queue_departures(conn: &Connection) -> Result<()> {
     if table_exists(conn, "tasks")? && !table_has_column(conn, "tasks", "github_dequeue_reason")? {
         conn.execute_batch(
             "ALTER TABLE tasks ADD COLUMN github_dequeue_reason TEXT;
@@ -87,7 +87,7 @@ pub(super) fn migrate_github_queue_departures(conn: &Connection) -> Result<()> {
 
 /// Journal `ci_remediations` into `board_changes` so incremental board
 /// projections stay fresh when CI repair state changes.
-pub(super) fn migrate_ci_remediations_board_journal(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_ci_remediations_board_journal(conn: &Connection) -> Result<()> {
     install_journal_triggers(conn)
 }
 
@@ -195,7 +195,7 @@ pub(crate) fn reconcile_conflict_dequeue(conn: &Connection, id: &str) -> Result<
 /// Item-scoped board_changes for Trunk intents, conflict-resolution rows, and
 /// CI remediation rows that board derivations read. Named `board_changes_*` so
 /// `board_projection_schema::refine_triggers` recreates them.
-pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
+pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
     if table_exists(conn, "trunk_merge_intents")? {
         conn.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS board_changes_trunk_merge_intents_INSERT
@@ -1607,9 +1607,9 @@ fn later_check_covers_current_head(task: &Task, current_head: &str) -> bool {
         && matches!(
             task.ai_review_state.as_deref(),
             Some(
-                super::AI_REVIEW_STATE_REVIEWED_ALL_CLEAR
-                    | super::AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
-                    | super::AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS
+                crate::AI_REVIEW_STATE_REVIEWED_ALL_CLEAR
+                    | crate::AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
+                    | crate::AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS
             )
         )
 }

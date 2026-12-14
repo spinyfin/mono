@@ -21,10 +21,10 @@
 //! (`conflict_deferral` in `boss-engine`); this module only keeps the rows
 //! consistent. See `tools/boss/docs/conflict-resolution-deferral.md`.
 
-use super::*;
+use crate::*;
 use rusqlite::TransactionBehavior;
 
-pub(super) const MIGRATION_ID: &str = "20261111_1900_conflict_resolution_deferral";
+pub(crate) const MIGRATION_ID: &str = "20261111_1900_conflict_resolution_deferral";
 
 /// Status of a ledger row that records a conflict whose resolution is being
 /// held back. Deliberately not one of the in-flight statuses.
@@ -148,7 +148,7 @@ impl ConflictDeferralState {
     }
 }
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     for (column, ddl) in [
         (
             "deferral_arm",
@@ -159,7 +159,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE conflict_resolutions ADD COLUMN deferral_end_reason TEXT",
         ),
     ] {
-        if !super::schema_init::table_has_column(conn, "conflict_resolutions", column)? {
+        if !crate::schema_init::table_has_column(conn, "conflict_resolutions", column)? {
             conn.execute_batch(ddl)?;
         }
     }
@@ -175,7 +175,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 /// `board_projection_schema::refine_triggers` drops every trigger with that
 /// prefix and rebuilds only the ones `board_projection_schema::migrate`
 /// defines, so a later board-input migration would silently delete these.
-pub(super) fn create_board_journal_triggers(conn: &Connection) -> Result<()> {
+pub(crate) fn create_board_journal_triggers(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS conflict_deferral_board_insert
             AFTER INSERT ON conflict_resolutions WHEN NEW.status = '{CONFLICT_STATUS_DEFERRED}'
@@ -205,7 +205,7 @@ fn query_open_deferral(conn: &Connection, work_item_id: &str) -> Result<Option<C
 
 /// `true` when `work_item_id` has an open deferred conflict. For readers
 /// that only need the fact, such as the stuck report.
-pub(super) fn has_open_deferral(conn: &Connection, work_item_id: &str) -> Result<bool> {
+pub(crate) fn has_open_deferral(conn: &Connection, work_item_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM conflict_resolutions
@@ -218,21 +218,21 @@ pub(super) fn has_open_deferral(conn: &Connection, work_item_id: &str) -> Result
 
 /// The ids among `work_item_ids` that have an open deferred conflict, in one
 /// statement however many ids are asked about.
-pub(super) fn open_deferrals_among(conn: &Connection, work_item_ids: &[&str]) -> Result<Vec<String>> {
+pub(crate) fn open_deferrals_among(conn: &Connection, work_item_ids: &[&str]) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT work_item_id FROM conflict_resolutions
          WHERE status = '{CONFLICT_STATUS_DEFERRED}'
            AND work_item_id IN (SELECT value FROM json_each(?1))"
     ))?;
     let ids = stmt
-        .query_map([super::query_ensure::id_array(work_item_ids)], |row| row.get(0))?
+        .query_map([crate::query_ensure::id_array(work_item_ids)], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(ids)
 }
 
 /// End the open deferral of `work_item_id`. Returns the ended row, or `None`
 /// when nothing was deferred.
-pub(super) fn end_deferral_in_tx(
+pub(crate) fn end_deferral_in_tx(
     conn: &Connection,
     work_item_id: &str,
     end: ConflictDeferralEnd,
@@ -470,7 +470,7 @@ mod tests {
     fn board_trigger_rebuild_keeps_the_deferral_triggers() {
         let (db, ..) = db_with_review_item();
         let conn = db.connect().unwrap();
-        super::super::board_projection_schema::refine_triggers(&conn).unwrap();
+        crate::board_projection_schema::refine_triggers(&conn).unwrap();
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'conflict_deferral_board_%'",

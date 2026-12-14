@@ -17,8 +17,8 @@
 //!    archives it and mints a port-sized revision on the same PR. Either way the
 //!    attempt's `architectural_mismatch` exit is closed.
 
-use super::prerequisite_question::RestartOptions;
-use super::*;
+use crate::prerequisite_question::RestartOptions;
+use crate::*;
 use rusqlite::{Transaction, TransactionBehavior};
 
 use boss_protocol::{
@@ -26,13 +26,13 @@ use boss_protocol::{
     OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
 };
 
-pub(super) const MIGRATION_ID: &str = "20261102_1500_conflict_architectural_mismatch";
+pub(crate) const MIGRATION_ID: &str = "20261102_1500_conflict_architectural_mismatch";
 
 /// Persist the human's operator-forced admission on an execution an answer
 /// created, so a writer wait, pool cap, preflight, or drain race cannot drop
 /// it. Independent of [`MIGRATION_ID`]: that migration may already have
 /// applied on databases this binary upgrades.
-pub(super) const OPERATOR_FORCED_ADMISSION_MIGRATION_ID: &str = "20261103_1800_operator_forced_admission";
+pub(crate) const OPERATOR_FORCED_ADMISSION_MIGRATION_ID: &str = "20261103_1800_operator_forced_admission";
 
 const TERMINAL_EXECUTION_STATUSES: &str = "'completed', 'failed', 'cancelled', 'orphaned', 'abandoned'";
 
@@ -40,7 +40,7 @@ const TERMINAL_EXECUTION_STATUSES: &str = "'completed', 'failed', 'cancelled', '
 /// replaces with a port revision.
 pub const ARCHIVE_MECHANISM_CONFLICT_REWRITE_ANSWER: &str = "conflict_rewrite_answer";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     for (table, column, ddl) in [
         (
             "conflict_resolutions",
@@ -58,7 +58,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE operator_questions ADD COLUMN conflict_resolution_id TEXT",
         ),
     ] {
-        if !super::schema_init::table_has_column(conn, table, column)? {
+        if !crate::schema_init::table_has_column(conn, table, column)? {
             conn.execute_batch(ddl)?;
         }
     }
@@ -68,8 +68,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 /// Persist operator-forced admission on `work_executions` and copy it onto a
 /// later non-terminal execution of the same work item (a restart). Consume it
 /// when the row becomes terminal so a cancelled wait does not keep forcing.
-pub(super) fn migrate_operator_forced_admission(conn: &Connection) -> Result<()> {
-    if !super::schema_init::table_has_column(conn, "work_executions", "operator_forced_admission")? {
+pub(crate) fn migrate_operator_forced_admission(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "work_executions", "operator_forced_admission")? {
         conn.execute_batch(
             "ALTER TABLE work_executions ADD COLUMN operator_forced_admission INTEGER NOT NULL DEFAULT 0",
         )?;
@@ -224,7 +224,7 @@ impl WorkDb {
 /// fix vehicle until the owner explicitly starts it. A withdrawn mismatch
 /// question without `dismissal_json` (a later blocked-reason change, archive,
 /// or delete) is not this hold.
-pub(super) fn conflict_revision_awaits_mismatch_answer(conn: &Connection, revision_task_id: &str) -> Result<bool> {
+pub(crate) fn conflict_revision_awaits_mismatch_answer(conn: &Connection, revision_task_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM operator_questions
@@ -286,7 +286,7 @@ pub(crate) fn mark_operator_forced_admission_in_tx(tx: &Transaction<'_>, work_it
 /// asked about it. The stored evidence stays until the question is answered,
 /// so a later blocked declaration can re-raise it if the first question was
 /// withdrawn.
-pub(super) fn take_pending_question(
+pub(crate) fn take_pending_question(
     tx: &Transaction<'_>,
     execution_id: &str,
 ) -> Result<Option<(String, OperatorQuestion)>> {
@@ -311,7 +311,7 @@ pub(super) fn take_pending_question(
 /// Whether this execution already has an open architectural-mismatch question.
 /// A later blocked declaration without a question of its own keeps that
 /// question instead of withdrawing it.
-pub(super) fn execution_has_open_mismatch_question(conn: &Connection, execution_id: &str) -> Result<bool> {
+pub(crate) fn execution_has_open_mismatch_question(conn: &Connection, execution_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM operator_questions
          WHERE execution_id = ?1 AND status = 'open' AND conflict_resolution_id IS NOT NULL)",
@@ -321,7 +321,7 @@ pub(super) fn execution_has_open_mismatch_question(conn: &Connection, execution_
 }
 
 /// Tie the question inserted for `proposal_id` to its attempt.
-pub(super) fn link_question(
+pub(crate) fn link_question(
     tx: &Transaction<'_>,
     execution_id: &str,
     proposal_id: &str,
@@ -335,7 +335,7 @@ pub(super) fn link_question(
 }
 
 /// The attempt a question was raised for, if it is a mismatch question.
-pub(super) fn attempt_for_question(conn: &Connection, question_id: &str) -> Result<Option<String>> {
+pub(crate) fn attempt_for_question(conn: &Connection, question_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT conflict_resolution_id FROM operator_questions WHERE id = ?1",
@@ -384,7 +384,7 @@ What was attempted: {}",
 
 /// What an answer did, for the RPC layer.
 #[derive(Debug, Default)]
-pub(super) struct AnswerEffect {
+pub(crate) struct AnswerEffect {
     /// Tasks the answer created, changed or retired, for board invalidation.
     pub touched: Vec<String>,
     /// The task whose ready execution must dispatch now, as an explicit launch.
@@ -394,7 +394,7 @@ pub(super) struct AnswerEffect {
 }
 
 /// What the repo owner answered, and the context to apply it in.
-pub(super) struct Answer<'a> {
+pub(crate) struct Answer<'a> {
     pub attempt_id: &'a str,
     pub choice: &'a str,
     pub pr_checker: &'a dyn PrStateChecker,
@@ -405,7 +405,7 @@ pub(super) struct Answer<'a> {
 
 /// Apply the repo owner's choice for `answer.attempt_id`, inside the answer
 /// transaction. `asker` is the parked conflict revision.
-pub(super) fn answer_in_tx(
+pub(crate) fn answer_in_tx(
     pending: &mut PendingEvents,
     tx: &Transaction<'_>,
     asker: &Task,
@@ -437,7 +437,7 @@ pub(super) fn answer_in_tx(
         boss_protocol::ChoiceDisposition::ForceMerge => {
             let block = force_merge_block(question, &timestamp);
             let minted_execution =
-                super::pr_flow::restart_after_answer_from(pending, tx, asker, question, &block, restart, attribution)?
+                crate::pr_flow::restart_after_answer_from(pending, tx, asker, question, &block, restart, attribution)?
                     .minted;
             if !suppress_start {
                 let _ = mark_operator_forced_admission_in_tx(tx, &asker.id)?;

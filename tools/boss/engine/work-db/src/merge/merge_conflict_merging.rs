@@ -1,5 +1,5 @@
 //! A merge request remains live while the engine resolves its conflict.
-use super::*;
+use crate::*;
 use boss_protocol::OpenMergeRevision;
 
 pub const RESOLVING_MERGE_CONFLICT: &str = "resolving_conflicts";

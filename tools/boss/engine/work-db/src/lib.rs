@@ -807,12 +807,7 @@ mod ci_repair_outcomes;
 mod ci_superseded_budget;
 mod comment_thread_entries;
 mod comments;
-mod conflict_deferral;
-mod conflict_ladder_telemetry;
-mod conflict_mismatch;
-mod conflict_res;
-mod conflict_resume;
-mod conflict_stop;
+mod conflict;
 mod connection_wait;
 mod coordinator_guidance_cache;
 mod coordinator_handoff_store;
@@ -900,16 +895,7 @@ mod legacy_store_cleanup;
 mod list_filter;
 pub mod lock_stats;
 mod mappers;
-mod merge_blocking;
-pub mod merge_conflict_handoff;
-mod merge_conflict_merging;
-pub mod merge_evidence;
-mod merge_intent;
-mod merge_intent_audit;
-mod merge_intent_continuation;
-pub mod merge_intent_decision;
-mod merge_popover;
-mod merge_retry;
+mod merge;
 mod metrics_db;
 mod navigator_projection;
 mod operator_answer_outcome;
@@ -1029,14 +1015,7 @@ pub use ci_merge_rebase::CiMergeRebase;
 pub use ci_repair_outcomes::{
     CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome, CiRepairOutcomeTotals, CiRepairPush,
 };
-pub use conflict_deferral::{
-    CONFLICT_DEFERRAL_ARM_DEFERRED, CONFLICT_STATUS_DEFERRAL_ENDED, CONFLICT_STATUS_DEFERRED, ConflictDeferralEnd,
-    ConflictDeferralRecord, ConflictDeferralState,
-};
-pub use conflict_stop::{
-    CONFLICT_WORKSPACE_FAILURE, DeadConflictRevisionVerdict, MAX_RUNG1_LEASE_FAILURES,
-    REPEATED_DECLARED_BLOCKER_REASON, conflict_workspace_failed,
-};
+pub use conflict::*;
 pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
 };
@@ -1120,16 +1099,7 @@ pub use mappers::ConflictResolutionInsertInput;
 pub use mappers::ProducerConflictInsertInput;
 pub use mappers::SpeculativeConflictInsertInput;
 pub use mappers::*;
-pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
-pub use merge_evidence::{MergeEvidence, MergeObservation};
-pub use merge_intent::{
-    MERGE_INTENT_CLAIMED_REASON, MERGE_INTENT_ORIGIN_AUTOMATIC, MERGE_INTENT_ORIGIN_HUMAN, MERGE_INTENT_ORIGIN_UNKNOWN,
-    MERGE_QUEUE_ENGINE_FIXABLE_REASONS, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm,
-    MergeIntentRemediation, MergeIntentReviewClearance, MergeQueueDeparture, merge_queue_reason_keeps_request,
-};
-pub use merge_intent_continuation::{
-    MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentReviewFixContext,
-};
+pub use merge::*;
 pub use origin_gaps::{BlockerKind, OriginGap, OriginGapIntake, OriginGapIntakeOutcome, OriginGapKindCount};
 pub use output_types::AutomationDedupSuppression;
 pub use output_types::AutomationSiblingTask;
