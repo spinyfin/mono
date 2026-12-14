@@ -957,6 +957,15 @@ pub struct Task {
     #[builder(into)]
     pub blocked_status_summary: Option<Box<StatusReasonSummary>>,
 
+    /// Engine-derived list of currently unmet `blocks` prerequisites for this
+    /// item, irrespective of the item's own status (`todo`, parked, queued,
+    /// `blocked`, etc.). Non-empty iff at least one `blocks` prerequisite is
+    /// not yet satisfied; empty once all prerequisites are satisfied or for
+    /// terminal (`done` / `archived`) items. Derived projection, not stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub unmet_prerequisites: Vec<WaitBlockerRef>,
+
     /// `true` when at least one non-blocked (`todo` or `active`) descendant
     /// revision in the chain has structured CI-fix intent (an engine-triggered
     /// `ci-fix:*` revision or a human-filed CI-fix revision) whose targeted

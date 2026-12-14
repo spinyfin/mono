@@ -139,7 +139,11 @@ struct WorkCardPopoverView: View {
 
             WorkDeferredScopeSection(model: model, workItemID: task.id)
 
-            WorkDependenciesSection(model: model, taskID: task.id)
+            WorkDependenciesSection(
+                model: model,
+                taskID: task.id,
+                unmetPrerequisites: task.unmetPrerequisites
+            )
 
             executionsSection
 
@@ -723,12 +727,16 @@ struct RepoOverridePicker: View {
 struct WorkDependenciesSection: View {
     let model: ChatViewModel
     let taskID: String
+    var unmetPrerequisites: [WaitBlockerRef] = []
     var onNavigate: ((WorkDependencyRow) -> Void)? = nil
 
     var body: some View {
         WorkPresentationContent(model: model, read: {
             [
-                model.dependencyPrereqsByTaskID[taskID] ?? [],
+                Self.mergedPrereqs(
+                    cached: model.dependencyPrereqsByTaskID[taskID] ?? [],
+                    unmet: unmetPrerequisites
+                ),
                 model.dependencyDependents(for: taskID),
                 model.deferredScopeOrigins(for: taskID),
                 model.deferredScopeFollowups(for: taskID),
@@ -737,6 +745,39 @@ struct WorkDependenciesSection: View {
             content(prereqs: rows[0], dependents: rows[1], deferredFrom: rows[2], deferredTo: rows[3])
         }
         .id(taskID)
+    }
+
+    /// Merge engine-projected `unmetPrerequisites` into the popover's
+    /// prerequisite list so cross-product or uncached unmet prerequisites
+    /// still surface their authoritative engine name and status.
+    static func mergedPrereqs(
+        cached: [WorkDependencyRow],
+        unmet: [WaitBlockerRef]
+    ) -> [WorkDependencyRow] {
+        guard !unmet.isEmpty else { return cached }
+        var byID: [String: WorkDependencyRow] = [:]
+        var order: [String] = []
+        for row in cached {
+            byID[row.id] = row
+            order.append(row.id)
+        }
+        for ref in unmet {
+            let engineRow = WorkDependencyRow(
+                id: ref.workItemID,
+                title: ref.title,
+                status: ref.status,
+                kind: ref.kind == "project" ? .project : .task
+            )
+            if let existing = byID[ref.workItemID] {
+                if existing.kind == .unknown || existing.status == "unknown" {
+                    byID[ref.workItemID] = engineRow
+                }
+            } else {
+                byID[ref.workItemID] = engineRow
+                order.append(ref.workItemID)
+            }
+        }
+        return order.compactMap { byID[$0] }
     }
 
     @ViewBuilder private func content(

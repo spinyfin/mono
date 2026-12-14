@@ -951,15 +951,15 @@ fn summarize_open_revisions(
         .build()
 }
 
-/// Attach `blocked_status_summary` on every `status == blocked` card and
-/// `in_progress_revision_status` on every chain-root card with open revisions.
+/// Attach `blocked_status_summary` on every `status == blocked` card,
+/// `unmet_prerequisites` on every non-terminal card with unmet `blocks`
+/// prerequisites, and `in_progress_revision_status` on every chain-root card
+/// with open revisions.
 ///
-/// Runs zero SQL statements when no card is blocked on a dependency or waiting
-/// on a blocker. Otherwise each dependency-blocked (or waiting-dependency)
-/// item still resolves gating via `deps::gating_prereqs_for` (several point
-/// queries per item), then blocker metadata is loaded in one batched query.
-/// Statement counts are recorded on `db.status_reason` when `trace`
-/// is provided.
+/// Unmet `blocks` prerequisites are discovered in one batched indexed query
+/// (`deps::unmet_blocks_prereqs_batch`); blocker metadata is then loaded in one
+/// batched query. Statement counts are recorded on `db.status_reason` when
+/// `trace` is provided.
 pub(crate) fn attach(
     conn: &Connection,
     tasks: &mut [Task],
@@ -1000,7 +1000,11 @@ pub(crate) fn attach(
     let mut dep_item_ids: Vec<String> = Vec::new();
     let mut blocker_ids: Vec<String> = Vec::new();
     let mut main_red_ids: Vec<String> = Vec::new();
+    let mut open_items: Vec<(&str, &TaskKind)> = Vec::new();
     for t in tasks.iter().chain(chores.iter()) {
+        if !t.status.is_terminal() {
+            open_items.push((t.id.as_str(), &t.kind));
+        }
         if t.status == TaskStatus::Blocked && t.blocked_reason.as_deref() == Some("dependency") {
             dep_item_ids.push(t.id.clone());
         } else if t.status == TaskStatus::Blocked && t.blocked_reason.as_deref() == Some(BLOCKED_REASON_WAITING_MAIN_CI)
@@ -1027,9 +1031,13 @@ pub(crate) fn attach(
     let main_red_waits = crate::ci_main_red_wait::active_waits_by_work_item(conn, &main_red_refs)?;
 
     let started = Instant::now();
+    let counter = super::db_diagnostics::StatementCounter::install(conn);
+    let unmet_by_item = deps::unmet_blocks_prereqs_batch(conn, &open_items)?;
+    for prereqs in unmet_by_item.values() {
+        blocker_ids.extend(prereqs.iter().cloned());
+    }
     let needs_lookups = !dep_item_ids.is_empty() || !blocker_ids.is_empty();
-    let (gating_by_item, blocker_rows, wait_roots, query_count) = if needs_lookups {
-        let counter = super::db_diagnostics::StatementCounter::install(conn);
+    let (gating_by_item, blocker_rows, wait_roots) = if needs_lookups {
         let mut gating_by_item: HashMap<String, Vec<String>> = HashMap::new();
         for id in &dep_item_ids {
             let prereqs = deps::gating_prereqs_for(conn, id)?;
@@ -1040,17 +1048,24 @@ pub(crate) fn attach(
         blocker_ids.dedup();
         let blocker_id_refs: Vec<&str> = blocker_ids.iter().map(String::as_str).collect();
         let blocker_rows = load_blocker_rows(conn, &blocker_id_refs)?;
-        let walk_refs: Vec<&str> = dep_item_ids.iter().map(String::as_str).collect();
-        let wait_roots = resolve_among(conn, &walk_refs)?;
-        (gating_by_item, blocker_rows, wait_roots, counter.total())
+        let wait_roots = if dep_item_ids.is_empty() {
+            HashMap::new()
+        } else {
+            let walk_refs: Vec<&str> = dep_item_ids.iter().map(String::as_str).collect();
+            resolve_among(conn, &walk_refs)?
+        };
+        (gating_by_item, blocker_rows, wait_roots)
     } else {
-        (HashMap::new(), HashMap::new(), HashMap::new(), 0)
+        (HashMap::new(), HashMap::new(), HashMap::new())
     };
-    if needs_lookups && let Some(trace) = trace.as_mut() {
+    let query_count = counter.total();
+    if (needs_lookups || query_count > 0)
+        && let Some(trace) = trace.as_mut()
+    {
         trace.record_nplus1(
             segment::DB_STATUS_REASON,
             elapsed_ms(started),
-            dep_item_ids.len(),
+            dep_item_ids.len() + unmet_by_item.len(),
             query_count,
         );
     }
@@ -1071,7 +1086,8 @@ pub(crate) fn attach(
         root_rev_summaries.insert(root_id.clone(), summary);
     }
 
-    // 4. Populate `blocked_status_summary` and `in_progress_revision_status`.
+    // 4. Populate `blocked_status_summary`, `unmet_prerequisites`, and
+    //    `in_progress_revision_status`.
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         if task.status == TaskStatus::Blocked {
             task.blocked_status_summary = Some(Box::new(classify_blocked_task(
@@ -1086,6 +1102,32 @@ pub(crate) fn attach(
         } else {
             task.blocked_status_summary = None;
         }
+        task.unmet_prerequisites = if task.status.is_terminal() {
+            Vec::new()
+        } else {
+            unmet_by_item
+                .get(&task.id)
+                .map(|ids| {
+                    ids.iter()
+                        .map(|id| {
+                            blocker_rows
+                                .get(id.as_str())
+                                .map(BlockerRow::to_ref)
+                                .unwrap_or_else(|| {
+                                    WaitBlockerRef::builder()
+                                        .work_item_id(id)
+                                        .product_id(&task.product_id)
+                                        .kind(if id.starts_with("proj_") { "project" } else { "task" })
+                                        .title(id)
+                                        .status("unknown")
+                                        .state_label("unknown")
+                                        .build()
+                                })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         task.in_progress_revision_status = root_rev_summaries.remove(&task.id).map(Box::new);
     }
     Ok(())
@@ -1779,5 +1821,171 @@ mod tests {
             in_prog.link_url.as_deref(),
             Some("https://buildkite.com/brianduff/isse/builds/36089")
         );
+    }
+
+    #[test]
+    fn todo_backlog_chore_projects_unmet_prerequisites_and_clears_when_done() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let product = make_product(&db, "UnmetPrereqs");
+        let prereq = make_chore(&db, &product.id, "Ship schema migration");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/brianduff/isse/pull/310' WHERE id = ?1",
+                [&prereq.id],
+            )
+            .unwrap();
+        }
+        let backlog = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Migrate legacy audit rows")
+                    .description("Runs after schema migration lands.")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        // Record the `blocks` edge while keeping the backlog item in `todo`
+        // (autostart off, not deferred, no blocked_reason).
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at) VALUES (?1, ?2, 'blocks', '2026-12-14T12:00:00Z')",
+                params![&backlog.id, &prereq.id],
+            )
+            .unwrap();
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let card = tree.chores.iter().find(|c| c.id == backlog.id).unwrap();
+        assert_eq!(card.status, TaskStatus::Todo);
+        assert_eq!(card.blocked_reason, None);
+        assert_eq!(card.blocked_status_summary, None);
+        assert_eq!(card.unmet_prerequisites.len(), 1);
+        assert_eq!(card.unmet_prerequisites[0].work_item_id, prereq.id);
+        assert_eq!(card.unmet_prerequisites[0].title, "Ship schema migration");
+        assert_eq!(card.unmet_prerequisites[0].status, "in_review");
+        assert_eq!(card.unmet_prerequisites[0].state_label.as_deref(), Some("in review"));
+        assert_eq!(
+            card.unmet_prerequisites[0].pr_url.as_deref(),
+            Some("https://github.com/brianduff/isse/pull/310")
+        );
+        assert_eq!(card.unmet_prerequisites[0].pr_label.as_deref(), Some("isse#310"));
+
+        // Single-item projection (`get_work_item` / `boss task show`) must agree.
+        let single = match db.get_work_item(&backlog.id).unwrap() {
+            WorkItem::Chore(t) | WorkItem::Task(t) => t,
+            other => panic!("expected chore, got {other:?}"),
+        };
+        assert_eq!(single.unmet_prerequisites, card.unmet_prerequisites);
+
+        // Once the prerequisite finishes, `unmet_prerequisites` clears.
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&prereq.id])
+            .unwrap();
+        let done_tree = db.get_work_tree(&product.id).unwrap();
+        let done_card = done_tree.chores.iter().find(|c| c.id == backlog.id).unwrap();
+        assert_eq!(done_card.status, TaskStatus::Todo);
+        assert!(done_card.unmet_prerequisites.is_empty());
+
+        let done_single = match db.get_work_item(&backlog.id).unwrap() {
+            WorkItem::Chore(t) | WorkItem::Task(t) => t,
+            other => panic!("expected chore, got {other:?}"),
+        };
+        assert!(done_single.unmet_prerequisites.is_empty());
+    }
+
+    #[test]
+    fn parked_queued_and_blocked_items_project_unmet_prerequisites() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let product = make_product(&db, "UnmetAllStatuses");
+        let prereq = make_chore(&db, &product.id, "Land base API");
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&prereq.id])
+            .unwrap();
+
+        let parked = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Parked follower")
+                    .description("")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let queued = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Queued follower")
+                    .description("")
+                    .autostart(true)
+                    .build(),
+            )
+            .unwrap();
+        let blocked = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Blocked follower")
+                    .description("")
+                    .autostart(true)
+                    .build(),
+            )
+            .unwrap();
+
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET parked_at = '1765700000', parked_by = 'human', parked_via = 'direct' WHERE id = ?1",
+                [&parked.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency', last_status_actor = 'engine' WHERE id = ?1",
+                [&blocked.id],
+            )
+            .unwrap();
+            for dep_id in [&parked.id, &queued.id, &blocked.id] {
+                conn.execute(
+                    "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at) VALUES (?1, ?2, 'blocks', '2026-12-14T12:00:00Z')",
+                    params![dep_id, &prereq.id],
+                )
+                .unwrap();
+            }
+        }
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let parked_card = tree.chores.iter().find(|c| c.id == parked.id).unwrap();
+        assert_eq!(parked_card.status, TaskStatus::Todo);
+        assert!(parked_card.parked_at.is_some());
+        assert_eq!(parked_card.unmet_prerequisites.len(), 1);
+        assert_eq!(parked_card.unmet_prerequisites[0].title, "Land base API");
+        assert_eq!(parked_card.unmet_prerequisites[0].status, "active");
+
+        let queued_card = tree.chores.iter().find(|c| c.id == queued.id).unwrap();
+        assert_eq!(queued_card.status, TaskStatus::Todo);
+        assert!(queued_card.autostart);
+        assert_eq!(queued_card.unmet_prerequisites.len(), 1);
+        assert_eq!(queued_card.unmet_prerequisites[0].work_item_id, prereq.id);
+
+        // Blocked item retains its existing `blocked_status_summary` unchanged
+        // while also exposing `unmet_prerequisites`.
+        let blocked_card = tree.chores.iter().find(|c| c.id == blocked.id).unwrap();
+        assert_eq!(blocked_card.status, TaskStatus::Blocked);
+        let summary = blocked_card
+            .blocked_status_summary
+            .as_ref()
+            .expect("blocked card keeps blocked_status_summary");
+        assert!(
+            summary.summary.contains("Land base API"),
+            "expected blocked summary to name prerequisite, got: {}",
+            summary.summary
+        );
+        assert_eq!(blocked_card.unmet_prerequisites.len(), 1);
+        assert_eq!(blocked_card.unmet_prerequisites[0].work_item_id, prereq.id);
     }
 }

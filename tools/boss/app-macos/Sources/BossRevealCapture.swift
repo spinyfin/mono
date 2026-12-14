@@ -221,6 +221,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.startAIReviewCycleLimitPopover(path: path)
             return
         }
+        if state == "unmet-prerequisites" {
+            BossCardStatusCapture.startUnmetPrerequisites(path: path)
+            return
+        }
         if state == "review-head" {
             BossReviewHeadCapture.start(path: path)
             return

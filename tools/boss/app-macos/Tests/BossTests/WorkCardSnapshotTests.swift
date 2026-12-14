@@ -67,6 +67,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "inRevisionBlockedOnly",
         "inProgressRevisionStatus",
         "blockedStatusSummary",
+        "unmetPrerequisites",
         "hasInProgressCiFixRevision",
         "hasAttachments",
         "sourceAutomationId",
@@ -661,6 +662,28 @@ final class WorkCardSnapshotTests: XCTestCase {
                         tone: "pending",
                         summary: "Waiting for isse#259 to merge (dependency)"
                     )
+                    return t
+                }
+            ),
+            Case(
+                name: "unmetPrerequisites",
+                context: backlog,
+                base: {
+                    var t = Self.makeTask(id: "task_1", status: "todo")
+                    t.unmetPrerequisites = []
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.unmetPrerequisites = [
+                        WaitBlockerRef(
+                            workItemID: "task_prereq",
+                            productID: "prod_test",
+                            title: "Ship schema migration",
+                            status: "in_review",
+                            stateLabel: "in review"
+                        ),
+                    ]
                     return t
                 }
             ),
