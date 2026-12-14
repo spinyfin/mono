@@ -62,7 +62,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         guard case .reading(var reading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
         XCTAssertEqual(reading.displayWindows.count, 2)
         let roster = DriverQuotaSection.roster(from: snapshot)
-        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "bedrock", "claude", "codex", "grok", "kiro"])
+        XCTAssertEqual(roster.map(\.driver), DriverSlug.allCases.map(\.rawValue).sorted())
         let pending = roster.filter { $0.outcome == .pending }
         XCTAssertEqual(pending.count, 3)
         for entry in pending {
@@ -226,7 +226,7 @@ final class DriverQuotaSectionTests: XCTestCase {
             "generated_at_epoch_s": 11,
         ])
         let roster = DriverQuotaSection.roster(from: decoded)
-        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "bedrock", "claude", "codex", "grok", "kiro"])
+        XCTAssertEqual(roster.map(\.driver), DriverSlug.allCases.map(\.rawValue).sorted())
         for slug in ["agy", "agy-3p", "codex", "grok", "kiro"] {
             let entry = roster.first { $0.driver == slug }
             guard case .unavailable = entry?.outcome else {
@@ -237,6 +237,7 @@ final class DriverQuotaSectionTests: XCTestCase {
 
     func testRosterOnAnEmptySnapshotSaysNotCheckedRatherThanFailed() {
         let roster = DriverQuotaSection.roster(from: .empty)
+        XCTAssertEqual(roster.map(\.driver), DriverSlug.allCases.map(\.rawValue).sorted())
         for entry in roster {
             if entry.driver == "bedrock" {
                 XCTAssertEqual(entry.outcome, .notTracked)
