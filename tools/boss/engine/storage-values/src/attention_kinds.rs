@@ -421,6 +421,12 @@ declare_attention_kinds! {
         "About pane retirement, not about this work item making progress — a new run starting says \
          nothing about whether husk retirement still fails.";
 
+    /// Bounded in-place Kiro network retries stopped without releasing the worker.
+    KIRO_NETWORK_RECOVERY_ATTENTION_KIND = "kiro_network_recovery_unconfirmed",
+        ClearedBy::OwningExecutionTerminal,
+        "The recovery producer clears this on substantive progress in the same session; \
+         settlement also clears it when the preserved execution ends.";
+
     /// Repeated legacy store cleanup failure; background retries continue.
     LEGACY_STORE_CLEANUP_FAILED_ATTENTION_KIND = "legacy_store_cleanup_failed",
         ClearedBy::HumanDecision,
@@ -1028,12 +1034,6 @@ declare_attention_kinds! {
          (terminal status or a committed reap) is the producer observing that liveness is no longer \
          unknown; the generic reconciler's run-start evidence would leave the warning up for the rest \
          of a recovered run.";
-
-    /// Bounded in-place Kiro network retries stopped without releasing the worker.
-    KIRO_NETWORK_RECOVERY_ATTENTION_KIND = "kiro_network_recovery_unconfirmed",
-        ClearedBy::OwningExecutionTerminal,
-        "The recovery producer clears this on substantive progress in the same session; \
-         settlement also clears it when the preserved execution ends.";
 
     /// Attention-item `kind` raised when the engine stops auto-resuming a
     /// worker because the transient-error retry cap was reached.
