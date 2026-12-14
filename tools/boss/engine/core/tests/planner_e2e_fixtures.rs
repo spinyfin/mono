@@ -1017,7 +1017,9 @@ async fn planner_no_api_key_is_recorded_no_op() {
     )
     .await;
 
-    assert_eq!(outcome, PopulateOutcome::PlannerFailed);
+    assert!(
+        matches!(outcome, PopulateOutcome::PlannerFailed { ref detail } if detail.contains("no utility-model credential"))
+    );
     assert!(materialized_tasks(&db, &product_id, &project_id).is_empty());
     assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
 }
