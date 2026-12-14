@@ -91,41 +91,15 @@ pub(super) fn attempt_stored_project_plan(
     }
 
     if plan.entries.is_empty() {
-        return Ok(PlanAttempt::Terminal {
-            outcome: PopulateOutcome::EmptyBreakdown,
-            patch: PlannerRunPatch::builder()
-                .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
-                .result_summary("stored project plan contains no entries")
-                .build(),
-            title: "Auto-populate: empty stored project plan",
-            body: format!(
-                "The stored project plan for this design contains no implementation entries. \
-                 No tasks were created. Inspect the stored plan with \
-                 `bossctl work project-plan {}` and create the implementation tasks manually \
-                 from the merged design.",
-                record.design_task_id
-            ),
-        });
+        return Ok(stored_plan_empty_attempt(&record.design_task_id));
     }
 
     if plan.entries.len() > max_tasks {
-        let count = plan.entries.len();
-        return Ok(PlanAttempt::Terminal {
-            outcome: PopulateOutcome::RejectedTooMany { count, max: max_tasks },
-            patch: PlannerRunPatch::builder()
-                .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
-                .result_summary(format!("rejected: stored plan has {count} tasks, cap is {max_tasks}"))
-                .build(),
-            title: "Auto-populate rejected: too many tasks",
-            body: format!(
-                "The stored project plan has {count} tasks, over the cap of {max_tasks}. The whole \
-                 proposal was rejected (nothing is silently truncated) and no tasks were \
-                 created. Re-run `boss project plan <project> --cap {count}` (or higher), or \
-                 inspect the stored plan with `bossctl work project-plan {}` and create the \
-                 implementation tasks manually.",
-                record.design_task_id
-            ),
-        });
+        return Ok(stored_plan_too_many_attempt(
+            &record.design_task_id,
+            plan.entries.len(),
+            max_tasks,
+        ));
     }
 
     let all_existing_tasks = db.project_plan_existing_tasks(project_id)?;
@@ -207,39 +181,10 @@ pub(super) fn attempt_stored_project_plan(
                 ));
             }
             ValidationResult::NoBreakdown | ValidationResult::EmptyBreakdown => {
-                return Ok(PlanAttempt::Terminal {
-                    outcome: PopulateOutcome::EmptyBreakdown,
-                    patch: PlannerRunPatch::builder()
-                        .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
-                        .result_summary("stored project plan contains no entries")
-                        .build(),
-                    title: "Auto-populate: empty stored project plan",
-                    body: format!(
-                        "The stored project plan for this design contains no implementation entries. \
-                         No tasks were created. Inspect the stored plan with \
-                         `bossctl work project-plan {}` and create the implementation tasks manually \
-                         from the merged design.",
-                        record.design_task_id
-                    ),
-                });
+                return Ok(stored_plan_empty_attempt(&record.design_task_id));
             }
             ValidationResult::RejectedTooMany { count, max } => {
-                return Ok(PlanAttempt::Terminal {
-                    outcome: PopulateOutcome::RejectedTooMany { count, max },
-                    patch: PlannerRunPatch::builder()
-                        .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
-                        .result_summary(format!("rejected: stored plan has {count} tasks, cap is {max}"))
-                        .build(),
-                    title: "Auto-populate rejected: too many tasks",
-                    body: format!(
-                        "The stored project plan has {count} tasks, over the cap of {max}. The whole \
-                         proposal was rejected (nothing is silently truncated) and no tasks were \
-                         created. Re-run `boss project plan <project> --cap {count}` (or higher), or \
-                         inspect the stored plan with `bossctl work project-plan {}` and create the \
-                         implementation tasks manually.",
-                        record.design_task_id
-                    ),
-                });
+                return Ok(stored_plan_too_many_attempt(&record.design_task_id, count, max));
             }
         }
     }
@@ -268,6 +213,41 @@ fn build_doc_ref_summary(
         .pr_url
         .clone()
         .unwrap_or_else(|| format!("project_plan:{}", record.design_task_id))
+}
+
+fn stored_plan_empty_attempt(design_task_id: &str) -> PlanAttempt {
+    PlanAttempt::Terminal {
+        outcome: PopulateOutcome::EmptyBreakdown,
+        patch: PlannerRunPatch::builder()
+            .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
+            .result_summary("stored project plan contains no entries")
+            .build(),
+        title: "Auto-populate: empty stored project plan",
+        body: format!(
+            "The stored project plan for this design contains no implementation entries. \
+             No tasks were created. Inspect the stored plan with \
+             `bossctl work project-plan {design_task_id}` and create the implementation tasks manually \
+             from the merged design."
+        ),
+    }
+}
+
+fn stored_plan_too_many_attempt(design_task_id: &str, count: usize, max: usize) -> PlanAttempt {
+    PlanAttempt::Terminal {
+        outcome: PopulateOutcome::RejectedTooMany { count, max },
+        patch: PlannerRunPatch::builder()
+            .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
+            .result_summary(format!("rejected: stored plan has {count} tasks, cap is {max}"))
+            .build(),
+        title: "Auto-populate rejected: too many tasks",
+        body: format!(
+            "The stored project plan has {count} tasks, over the cap of {max}. The whole \
+             proposal was rejected (nothing is silently truncated) and no tasks were \
+             created. Re-run `boss project plan <project> --cap {count}` (or higher), or \
+             inspect the stored plan with `bossctl work project-plan {design_task_id}` and create the \
+             implementation tasks manually."
+        ),
+    }
 }
 
 fn stale_project_plan_attempt(
@@ -413,9 +393,8 @@ pub(super) fn project_plan_to_planner_output(
             }
             description = description.trim_end().to_owned();
         }
-        description.push_str(&format!(
-            "\n\nExpected implementation footprint (from the design):\n{footprint_brief}\n\n{effort_line}"
-        ));
+        crate::planner::insert_footprint_block(&mut description, &footprint_brief);
+        description.push_str(&effort_line);
 
         tasks.push(ProposedTask {
             handle,

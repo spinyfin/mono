@@ -25,6 +25,18 @@ pub(crate) fn validate_breakdown_footprints(doc: &str) -> Result<Vec<(String, Ta
     }
 }
 
+pub(crate) fn insert_footprint_block(description: &mut String, brief: &str) {
+    // Creation lifts the effort audit into columns and drops its footer.
+    // Keep worker-facing content before that footer so it survives insert.
+    let at = description
+        .find(super::EFFORT_AUDIT_PREFIX)
+        .unwrap_or(description.len());
+    description.insert_str(
+        at,
+        &format!("\n\nExpected implementation footprint (from the design):\n{brief}\n\n"),
+    );
+}
+
 pub(crate) fn attach_task_footprints(
     output: &mut PlannerOutput,
     footprints: &[(String, TaskFootprint)],
@@ -41,19 +53,7 @@ pub(crate) fn attach_task_footprints(
                 task.name
             ));
         }
-        // Creation lifts the effort audit into columns and drops its footer.
-        // Keep worker-facing content before that footer so it survives insert.
-        let at = task
-            .description
-            .find(super::EFFORT_AUDIT_PREFIX)
-            .unwrap_or(task.description.len());
-        task.description.insert_str(
-            at,
-            &format!(
-                "\n\nExpected implementation footprint (from the design):\n{}\n\n",
-                matches[0].1.brief()
-            ),
-        );
+        insert_footprint_block(&mut task.description, &matches[0].1.brief());
     }
     Ok(())
 }
