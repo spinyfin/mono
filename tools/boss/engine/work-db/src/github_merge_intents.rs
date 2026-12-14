@@ -95,9 +95,15 @@ pub(crate) fn record_github_merge_intent_in_tx(
     // continuation marker in the same transaction as the submission record.
     tx.execute(
         "UPDATE merge_intents SET reason = NULL, detail = NULL
-         WHERE work_item_id = ?1 AND pr_url = ?2 AND approved_head_sha = ?3
-           AND status = 'active' AND reason = 'waiting_for_checks'",
-        params![input.work_item_id, input.pr_url, input.head_sha],
+         WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'
+           AND (reason = 'waiting_for_checks' OR id IN (SELECT intent_id FROM merge_github_retries))",
+        params![input.work_item_id, input.pr_url],
+    )?;
+    tx.execute(
+        "DELETE FROM merge_github_retries WHERE intent_id IN (
+            SELECT id FROM merge_intents WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'
+        )",
+        params![input.work_item_id, input.pr_url],
     )?;
     crate::merge_blocking::clear_github_queue_departure(tx, &input.work_item_id, &input.pr_url)?;
 

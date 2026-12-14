@@ -1122,7 +1122,21 @@ fn retry_backoff_honors_server_deadline_and_caps_attempts_across_reopen() {
 }
 
 #[test]
-fn retry_uses_recorded_rate_limit_reset_as_a_minimum() {
+fn secondary_rate_limit_retries_after_sixty_seconds() {
+    let (_dir, db, candidate, _) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    let error =
+        super::super::MergeNotAnswered::new("You have exceeded a secondary rate limit\nx-ratelimit-reset: 5000");
+    assert!(super::super::schedule_merge_retry(&db, &intent.id, &error, 100).unwrap());
+    assert!(!db.merge_retry_due(&intent.id, 159).unwrap());
+    assert!(db.merge_retry_due(&intent.id, 160).unwrap());
+}
+
+#[test]
+fn retry_ignores_unrelated_recorded_rate_limit_reset() {
     let (_dir, db, candidate, _) = fixture();
     let intent = db
         .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
@@ -1136,13 +1150,14 @@ fn retry_uses_recorded_rate_limit_reset_as_a_minimum() {
         .endpoint("graphql")
         .outcome("ok")
         .duration_ms(10)
+        .points_remaining(4999)
         .reset_at_ms(5_000_000)
         .build()])
         .unwrap();
     let error = super::super::MergeNotAnswered::new("GraphQL: API rate limit already exceeded");
     assert!(super::super::schedule_merge_retry(&db, &intent.id, &error, 100).unwrap());
-    assert!(!db.merge_retry_due(&intent.id, 4_999).unwrap());
-    assert!(db.merge_retry_due(&intent.id, 5_000).unwrap());
+    assert!(!db.merge_retry_due(&intent.id, 159).unwrap());
+    assert!(db.merge_retry_due(&intent.id, 160).unwrap());
 }
 
 #[tokio::test]

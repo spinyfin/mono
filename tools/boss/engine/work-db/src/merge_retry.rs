@@ -31,22 +31,6 @@ impl WorkDb {
         Ok(next.is_none_or(|next| now >= next))
     }
 
-    /// Latest GitHub GraphQL window reset recorded by call telemetry, in
-    /// epoch seconds. Porcelain `gh` errors do not include that header.
-    pub fn latest_github_rate_limit_reset_secs(&self) -> Result<Option<i64>> {
-        let reset_at_ms: Option<i64> = self
-            .connect()?
-            .query_row(
-                "SELECT reset_at_ms FROM github_api_calls
-                 WHERE reset_at_ms IS NOT NULL
-                 ORDER BY started_at_ms DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(reset_at_ms.map(|ms| ms.div_euclid(1000)))
-    }
-
     /// Six failed attempts total; 60s exponential delay capped at 15 minutes.
     /// A server deadline is a minimum, never shortened by the backoff cap.
     /// Returns false when exhausted, leaving the caller to pause the request.
@@ -155,6 +139,56 @@ mod tests {
         migrate(&upgraded.connect().unwrap()).unwrap();
         assert!(!upgraded.merge_retry_due(&intent.id, 299).unwrap());
         assert!(upgraded.merge_retry_due(&intent.id, 300).unwrap());
+    }
+
+    #[test]
+    fn successful_submission_clears_retry_detail_and_restarts_backoff() {
+        for rearm in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+            let product = crate::test_support::create_test_product_named(&db, "Retry");
+            let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
+            let url = "https://github.com/example/repo/pull/1";
+            db.update_work_item(
+                &task.id,
+                boss_protocol::WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some(url.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let intent = db.record_waiting_merge_intent(&task.id, url, "head").unwrap();
+            for _ in 0..5 {
+                assert!(
+                    db.schedule_github_merge_retry(&intent.id, 100, 5000, "GitHub rate limit")
+                        .unwrap()
+                );
+            }
+            if rearm {
+                db.record_merge_intent_rearm(&intent.id, "repaired-head").unwrap();
+            } else {
+                db.record_github_merge_intent(
+                    crate::GithubMergeIntentInsertInput::builder()
+                        .work_item_id(&task.id)
+                        .pr_url(url)
+                        .head_sha("head")
+                        .build(),
+                    "{}",
+                )
+                .unwrap();
+            }
+            let submitted = db.active_merge_intent(&task.id, url).unwrap().unwrap();
+            assert_eq!(submitted.detail, None);
+            assert_eq!(submitted.reason, None);
+            assert!(db.merge_retry_due(&intent.id, 100).unwrap());
+            assert!(
+                db.schedule_github_merge_retry(&intent.id, 100, 0, "GitHub rate limit")
+                    .unwrap()
+            );
+            assert!(!db.merge_retry_due(&intent.id, 159).unwrap());
+            assert!(db.merge_retry_due(&intent.id, 160).unwrap());
+        }
     }
 
     #[test]

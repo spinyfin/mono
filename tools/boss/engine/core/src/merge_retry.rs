@@ -16,15 +16,15 @@ pub fn schedule_merge_retry(db: &WorkDb, intent_id: &str, error: &MergeNotAnswer
     )
 }
 
-/// Earliest time this error may be retried: parsed headers, a supplied
-/// deadline, and the latest recorded GitHub reset, whichever is later.
-pub fn merge_retry_not_before(db: &WorkDb, error: &MergeNotAnswered, now: i64) -> Result<i64> {
+/// Earliest time this error may be retried, using deadlines from its response.
+pub fn merge_retry_not_before(_db: &WorkDb, error: &MergeNotAnswered, now: i64) -> Result<i64> {
     let text = error.to_string().to_ascii_lowercase();
-    let mut deadline = server_deadline(&text, now).max(error.not_before.unwrap_or(0));
-    if boss_github::availability::is_rate_limit_failure(&error.to_string()) {
-        deadline = deadline.max(db.latest_github_rate_limit_reset_secs()?.unwrap_or(0));
-    }
-    Ok(deadline)
+    Ok(server_deadline(&text, now).max(error.not_before.unwrap_or(0)))
+}
+
+fn is_secondary_limit(message: &str) -> bool {
+    let text = message.to_ascii_lowercase();
+    text.contains("secondary") || text.contains("abuse")
 }
 
 impl MergeNotAnswered {
@@ -41,7 +41,8 @@ impl MergeNotAnswered {
 /// current window reset and fold it into the diagnostic so [`server_deadline`]
 /// can honour it. Porcelain `gh` stderr does not include those headers.
 pub(super) async fn annotate_rate_limit_deadline(message: String) -> String {
-    if !boss_github::availability::is_rate_limit_failure(&message)
+    if is_secondary_limit(&message)
+        || !boss_github::availability::is_rate_limit_failure(&message)
         || message.to_ascii_lowercase().contains("x-ratelimit-reset:")
     {
         return message;
@@ -63,12 +64,16 @@ async fn github_rate_limit_reset_secs() -> Option<i64> {
 }
 
 fn parse_github_rate_limit_reset(body: &serde_json::Value) -> Option<i64> {
-    body.get("resources")
-        .and_then(|resources| resources.get("graphql"))
-        .and_then(|graphql| graphql.get("reset"))
-        .and_then(|value| value.as_i64())
+    let resources = body.get("resources");
+    ["graphql", "core"]
+        .into_iter()
+        .filter_map(|bucket| resources?.get(bucket))
+        .filter(|bucket| bucket.get("remaining").and_then(|v| v.as_i64()) == Some(0))
+        .filter_map(|bucket| bucket.get("reset").and_then(|v| v.as_i64()))
+        .max()
         .or_else(|| {
             boss_gh_telemetry::parse_rate_limit(body)
+                .filter(|limit| limit.remaining == 0)
                 .and_then(|limit| limit.reset_at_ms)
                 .map(|ms| ms.div_euclid(1000))
         })
@@ -85,7 +90,8 @@ fn server_deadline(text: &str, now: i64) -> i64 {
                 deadline = deadline.max(date.timestamp());
             }
         }
-        if let Some((_, value)) = line.split_once("x-ratelimit-reset:")
+        if !is_secondary_limit(text)
+            && let Some((_, value)) = line.split_once("x-ratelimit-reset:")
             && let Some(epoch) = value.split_whitespace().next().and_then(|v| v.parse::<i64>().ok())
         {
             deadline = deadline.max(epoch);
@@ -106,6 +112,47 @@ mod tests {
             1798761600
         );
         assert_eq!(server_deadline("retry-after: garbage\nx-ratelimit-reset: 0", 100), 100);
+    }
+
+    #[tokio::test]
+    async fn secondary_limits_do_not_inherit_primary_window_resets() {
+        let message = "You have exceeded a secondary rate limit".to_string();
+        assert_eq!(annotate_rate_limit_deadline(message.clone()).await, message);
+        assert_eq!(
+            server_deadline(&format!("{message}\nx-ratelimit-reset: 5000"), 100),
+            100
+        );
+    }
+
+    #[test]
+    fn only_exhausted_buckets_supply_reset_deadlines() {
+        assert_eq!(
+            parse_github_rate_limit_reset(&serde_json::json!({
+                "resources": {
+                    "graphql": { "remaining": 4999, "reset": 5000 },
+                    "core": { "remaining": 0, "reset": 300 }
+                }
+            })),
+            Some(300)
+        );
+        assert_eq!(
+            parse_github_rate_limit_reset(&serde_json::json!({
+                "resources": {
+                    "graphql": { "remaining": 4999, "reset": 5000 },
+                    "core": { "remaining": 1, "reset": 6000 }
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            parse_github_rate_limit_reset(&serde_json::json!({
+                "data": { "rateLimit": {
+                    "cost": 1, "limit": 5000, "remaining": 4999, "used": 1,
+                    "resetAt": "2026-07-24T17:00:00Z"
+                } }
+            })),
+            None
+        );
     }
 
     #[test]

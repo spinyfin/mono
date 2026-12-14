@@ -131,6 +131,14 @@ async fn checks_restarting_during_final_direct_attempt_are_verified() {
 
 #[test]
 fn absent_required_checks_are_distinct_from_unreadable_checks() {
+    assert!(
+        parse_required_checks(
+            b"",
+            b"no required checks reported on the 'fix-connection-timeout' branch"
+        )
+        .unwrap()
+        .is_empty()
+    );
     assert!(parse_required_checks(b"", b"no checks reported").unwrap().is_empty());
     assert_eq!(
         parse_required_checks(b"", b"garbled required-check payload")

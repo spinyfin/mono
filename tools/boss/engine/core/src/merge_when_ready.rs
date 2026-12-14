@@ -815,17 +815,17 @@ async fn required_check_buckets(pr_url: &str) -> Result<Vec<serde_json::Value>> 
 
 fn parse_required_checks(stdout: &[u8], stderr: &[u8]) -> Result<Vec<serde_json::Value>> {
     let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if stdout.iter().all(u8::is_ascii_whitespace)
+        && (message.contains("no required checks") || message.contains("no checks reported"))
+    {
+        return Ok(vec![]);
+    }
     if is_transient_gh_failure(&message) {
         return Err(MergeFailure::NotAnswered(format!(
             "gh pr checks failed: {}",
             String::from_utf8_lossy(stderr).trim()
         ))
         .into());
-    }
-    if stdout.iter().all(u8::is_ascii_whitespace)
-        && (message.contains("no required checks") || message.contains("no checks reported"))
-    {
-        return Ok(vec![]);
     }
     serde_json::from_slice(stdout).map_err(|_| MergeFailure::RequiredChecksUnconfirmed.into())
 }
