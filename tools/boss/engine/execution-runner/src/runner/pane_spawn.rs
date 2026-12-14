@@ -48,6 +48,13 @@ mod sol_spawn {
             opts,
         )
         .await?;
+        if composed.review_deferral.is_some() {
+            tracing::info!(
+                execution_id = %execution.id,
+                "deferred review skips worker model policy and launch validation"
+            );
+            return Ok(composed);
+        }
         apply_sol_policy(db, execution, work_item, &mut composed.spawn_config)?;
         if composed.spawn_config.model == boss_engine_effort::sol::SOL_MODEL {
             crate::driver::codex::validate_sol_available().await?;
