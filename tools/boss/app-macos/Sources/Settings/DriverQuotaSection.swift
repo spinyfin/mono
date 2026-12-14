@@ -336,41 +336,46 @@ extension DriverQuotaReading {
         return nil
     }
 
-    /// The one shared formatter for the drivers' reset instants, so a
-    /// provider-specific string never reaches this view — the engine
-    /// normalises every driver's reading to `resets_at_epoch_s` at parse
-    /// time, and this is the single place that turns it into text.
-    ///
-    /// Within the coming week (including the recent past, so a reset that
-    /// just elapsed still shows a time of day rather than silently dropping
-    /// it): weekday name and local time, e.g. "Friday at 4:04 PM". Beyond
-    /// that in either direction: a plain local date, in one consistent
-    /// style. Always the machine's local time zone — the zone name itself is
-    /// never printed, and sub-second precision never survives to here.
+    /// Friendly local dates shared by resets, pause badges and explanations.
+    /// Calendar-day buckets remain stable across daylight-saving transitions.
     static func formattedResetInstant(_ date: Date, now: Date, calendar: Calendar = .current) -> String {
-        let startOfToday = calendar.startOfDay(for: now)
-        let startOfTarget = calendar.startOfDay(for: date)
-        let daysAhead = calendar.dateComponents([.day], from: startOfToday, to: startOfTarget).day ?? 0
-
-        if daysAhead > -7, daysAhead < 7 {
-            let formatter = DateFormatter()
-            formatter.calendar = calendar
-            formatter.timeZone = calendar.timeZone
-            // The format string already hardcodes English wording ('at'), so
-            // pin the locale rather than let the weekday name and am/pm
-            // symbols localise around it — otherwise a non-English or
-            // 24-hour host renders something like "vendredi at 4:04 PM".
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "EEEE 'at' h:mm a"
-            return formatter.string(from: date)
-        }
+        let daysAhead = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
+            to: calendar.startOfDay(for: date)).day ?? 0
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .none
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        if daysAhead == 0 {
+            formatter.dateFormat = "h:mm a"
+            return formatter.string(from: date)
+        }
+        formatter.amSymbol = "am"
+        formatter.pmSymbol = "pm"
+        let time = calendar.component(.minute, from: date) == 0 ? "ha" : "h:mma"
+        if !sameYear {
+            formatter.dateFormat = "MMM d, yyyy, " + time
+        } else if daysAhead == 1 {
+            formatter.dateFormat = "'Tomorrow' " + time
+        } else if (2...7).contains(daysAhead) {
+            formatter.dateFormat = "EEEE " + time
+        } else {
+            formatter.dateFormat = "MMM d, " + time
+        }
         return formatter.string(from: date)
     }
+
+    /// Exact local timestamp for hover details, including seconds and UTC offset.
+    static func absoluteResetInstant(_ epoch: Int?, calendar: Calendar = .current) -> String? {
+        guard let epoch, epoch > 0 else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "MMM d, yyyy 'at' h:mm:ss a OOOO"
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+    }
+
 }
 
 extension DriverQuotaSnapshot {
@@ -616,7 +621,7 @@ struct DriverQuotaRow: View {
 
     private func timeText(_ epoch: Int) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(epoch))
-        return date.formatted(date: Calendar.current.isDate(date, inSameDayAs: now) ? .omitted : .abbreviated, time: .shortened)
+        return DriverQuotaReading.formattedResetInstant(date, now: now)
     }
 
     var body: some View {
@@ -627,6 +632,7 @@ struct DriverQuotaRow: View {
                     .frame(width: 8, height: 8)
                 Text(entry.displayName).font(.body.weight(.medium))
                 Text(statusText)
+                    .help(DriverQuotaReading.absoluteResetInstant(pauseUntil) ?? statusText)
                     .foregroundStyle(statusText.hasPrefix("Paused") ? .orange : .secondary)
                 Spacer(minLength: 4)
                 if checking {
@@ -668,7 +674,10 @@ struct DriverQuotaRow: View {
             }
             DisclosureGroup("Details") {
                 VStack(alignment: .leading, spacing: 6) {
-                    if pacing != nil { Text(explanation) }
+                    if pacing != nil {
+                        Text(explanation)
+                            .help(DriverQuotaReading.absoluteResetInstant(pauseUntil) ?? explanation)
+                    }
                     if let pacing {
                         Text("\(pacing.activeWorkers) active workers · \(pacing.overrideMode.menuButtonLabel)")
                         if let history = pacing.measuredHistoryLine {
@@ -710,6 +719,7 @@ struct DriverQuotaRow: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(window.title): \(window.reading.usedPercentText) used\(detailLine(for: window.reading).map { ", \($0)" } ?? "")")
                 .font(.caption).foregroundStyle(.secondary)
+                .help(DriverQuotaReading.absoluteResetInstant(window.reading.resetsAtEpochS) ?? window.reading.resetsAtText ?? "Reset time not reported")
             DriverQuotaBar(usedPercent: window.reading.usedPercent)
             if !window.appliesToDispatch {
                 Text("Not used by Boss").font(.caption).foregroundStyle(.secondary)
@@ -743,9 +753,7 @@ struct DriverQuotaRow: View {
     /// `nil` when there is nothing to say beyond the reset clause itself.
     func detailLine(for reading: DriverQuotaReading) -> String? {
         var parts: [String] = []
-        if let reset = reading.resetsAtEpochS {
-            parts.append("\(reset <= Int(now.timeIntervalSince1970) ? "reset" : "resets") \(timeText(reset))")
-        } else if let resets = reading.resetsText(now: now) { parts.append(resets) }
+        if let resets = reading.resetsText(now: now) { parts.append(resets) }
         if isStale { parts.append("read \(observedText)") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

@@ -17,7 +17,13 @@ enum BossDriverQuotaCapture {
         )
         captureWindow.title = "Boss [agent capture]"
         captureWindow.contentView = NSHostingView(rootView:
-            Form { DriverQuotaSection() }.formStyle(.grouped).environmentObject(model)
+            Form {
+                if CommandLine.arguments.contains("--capture-quota-dates") {
+                    dateRows
+                } else {
+                    DriverQuotaSection()
+                }
+            }.formStyle(.grouped).environmentObject(model)
                 .frame(width: 640, height: 760))
         window = captureWindow
         captureWindow.contentView?.layoutSubtreeIfNeeded()
@@ -28,6 +34,24 @@ enum BossDriverQuotaCapture {
             } catch {
                 fputs("driver quota capture failed: \(error)\n", stderr)
                 exit(1)
+            }
+        }
+    }
+
+    /// Fixed local calendar dates keep before/after captures directly comparable.
+    private static var dateRows: some View {
+        let calendar = Calendar.current
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 9))!
+        let offsets = [0, 1, 3, 7, 14, 30]
+        return Section("Driver Quota · reset date buckets") {
+            ForEach(offsets, id: \.self) { offset in
+                let date = calendar.date(byAdding: .day, value: offset, to: now)!
+                let reset = calendar.date(bySettingHour: 14, minute: 0, second: 0, of: date)!
+                DriverQuotaRow(entry: DriverQuotaEntry(driver: "claude",
+                    observedAtEpochS: Int(now.timeIntervalSince1970),
+                    outcome: .reading(DriverQuotaReading(usedPercent: 100, window: .weekly,
+                        resetsAtEpochS: Int(reset.timeIntervalSince1970), source: "capture fixture"))),
+                    now: now, checking: false)
             }
         }
     }
