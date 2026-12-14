@@ -278,6 +278,12 @@ enum BossWindowCapture {
     /// Fixture captures must use their own window rather than a startup WindowGroup.
     @MainActor
     static func captureWindow(_ window: NSWindow, to path: String) throws {
+        let (_, rep) = try windowBitmap(window)
+        try writeCapture(rep, window: window, to: path)
+    }
+
+    @MainActor
+    static func windowBitmap(_ window: NSWindow) throws -> (NSView, NSBitmapImageRep) {
         guard BossEnginePaths.isIsolatedInstance else {
             throw CaptureError.notIsolated
         }
@@ -296,7 +302,11 @@ enum BossWindowCapture {
             throw CaptureError.bitmapFailed
         }
         frameView.cacheDisplay(in: bounds, to: rep)
+        return (frameView, rep)
+    }
 
+    @MainActor
+    static func writeCapture(_ rep: NSBitmapImageRep, window: NSWindow, to path: String) throws {
         let (nonBlank, total) = sampleNonBlankPixels(rep)
         let fraction = total == 0 ? 0.0 : Double(nonBlank) / Double(total)
         // A real Boss chrome+detail render has substantial non-blank content

@@ -588,7 +588,11 @@ struct BossCodeBlockStyle: StructuredText.CodeBlockStyle {
 
     @ViewBuilder
     func makeBody(configuration: Configuration) -> some View {
-        if editorial {
+        if configuration.languageHint?.lowercased() == "mermaid" {
+            MermaidDiagramView(source: String(configuration.codeBlock.content.characters))
+                .textual.blockSpacing(.init(top: 0, bottom: 16))
+                .proseMeasureClamped()
+        } else if editorial {
             Overflow {
                 configuration.label
                     .textual.lineSpacing(.fontScaled(0.35))

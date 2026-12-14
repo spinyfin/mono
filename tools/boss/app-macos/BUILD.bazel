@@ -1,4 +1,5 @@
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_application", "macos_unit_test")
+load("@build_bazel_rules_apple//apple:resources.bzl", "apple_resource_bundle")
 load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/boss/engine/core:bundled_binaries.bzl", "BUNDLED_APP_ADDITIONAL_CONTENTS")
@@ -136,12 +137,24 @@ swift_library(
     }),
     module_name = "Boss",
     deps = [
+        ":mermaid_resources",
         "//tools/boss/app-macos/Sources/CrashWatchdog",
         "//tools/boss/app-macos/Sources/DiagnosticIO",
         "//tools/boss/app-macos/Sources/PaneLayout",
         "//tools/boss/app-macos/Sources/UpdateCore",
         "@ghostty_kit//:GhosttyKit",
         "@swiftpkg_textual//:Textual",
+    ],
+)
+
+apple_resource_bundle(
+    name = "mermaid_resources",
+    bundle_name = "BossMermaid",
+    resources = [
+        "Sources/Resources/Mermaid/index.html",
+        "Sources/Resources/Mermaid/viewer.js",
+        "@mermaid//:LICENSE",
+        "@mermaid//:dist/mermaid.min.js",
     ],
 )
 
@@ -411,6 +424,26 @@ macos_unit_test(
     minimum_os_version = "15.0",
     runner = "//tools/test-sandbox:macos_direct_test_runner",
     deps = [":engine_reconnect_integration_tests_lib"],
+)
+
+macos_unit_test(
+    name = "MermaidTests",
+    size = "medium",
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":mermaid_tests_lib"],
+)
+
+swift_library(
+    name = "mermaid_tests_lib",
+    testonly = True,
+    srcs = ["Tests/Mermaid/MermaidTests.swift"] + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "MermaidTests",
+    deps = [":boss_mac_app_lib"],
 )
 
 swift_library(

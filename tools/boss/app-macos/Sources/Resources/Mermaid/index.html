@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    />
+    <title>Mermaid diagram</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font:
+          13px -apple-system,
+          sans-serif;
+      }
+      body {
+        margin: 0;
+        background: transparent;
+      }
+      #viewport {
+        overflow: auto;
+        max-height: 600px;
+        padding: 8px;
+        box-sizing: border-box;
+      }
+      svg {
+        display: block;
+        max-width: none !important;
+        user-select: text;
+      }
+    </style>
+    <script src="mermaid.min.js" defer></script>
+    <script src="viewer.js" defer></script>
+  </head>
+  <body>
+    <div id="viewport" role="img" aria-label="Mermaid diagram"><div id="diagram"></div></div>
+  </body>
+</html>
