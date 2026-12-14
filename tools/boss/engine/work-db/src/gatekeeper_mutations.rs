@@ -349,11 +349,24 @@ impl WorkDb {
     /// Pre-flight check for a background coordinator CI job retry: validates
     /// active evaluating turn ownership, verifies `pr_url` belongs to the
     /// active event's work item or PR revision chain, and enforces the
-    /// per-PR/job rate limit (1 background retry per job per hour).
+    /// per-head-SHA bound (or 1-hour fallback when `head_sha` is unknown or
+    /// `bg_coordinator_infra_ci_rerun` is off).
     pub fn check_bg_ci_retry_allowed(
         &self,
         binding: &GatekeeperBinding,
         pr_url: &str,
+        job_key: &str,
+        build_scope: Option<&str>,
+    ) -> Result<()> {
+        self.check_bg_ci_retry_allowed_for_head(binding, pr_url, None, job_key, build_scope)
+    }
+
+    /// Head-scoped pre-flight check for a background coordinator CI job retry.
+    pub fn check_bg_ci_retry_allowed_for_head(
+        &self,
+        binding: &GatekeeperBinding,
+        pr_url: &str,
+        head_sha: Option<&str>,
         job_key: &str,
         build_scope: Option<&str>,
     ) -> Result<()> {
@@ -364,6 +377,7 @@ impl WorkDb {
         check_bg_ci_retry_rate_limit(
             &conn,
             pr_url,
+            head_sha,
             job_key,
             build_scope,
             boss_engine_utils::epoch_time::now_epoch_secs(),
@@ -373,8 +387,8 @@ impl WorkDb {
 
     /// Atomically reserve a background coordinator CI job retry in
     /// `gatekeeper_actions` (visible in `boss gatekeeper digest`) under the
-    /// active gatekeeper turn, re-checking PR scope and the 1-retry-per-hour
-    /// rate limit inside the transaction.
+    /// active gatekeeper turn, re-checking PR scope and the per-head-SHA (or
+    /// 1-retry-per-hour fallback) bound inside the transaction.
     pub fn reserve_gatekeeper_ci_retry(
         &self,
         binding: &GatekeeperBinding,
@@ -384,10 +398,19 @@ impl WorkDb {
         mut detail: serde_json::Value,
     ) -> Result<String> {
         let reservation = next_id("ci_retry");
+        let head_sha = detail
+            .get("head_sha")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         detail["pr_url"] = serde_json::json!(
             boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase())
         );
         detail["job_key"] = serde_json::json!(job_key.trim().to_ascii_lowercase());
+        if let Some(ref sha) = head_sha {
+            detail["head_sha"] = serde_json::json!(sha);
+        }
         if let Some(scope) = build_scope.map(str::trim).filter(|s| !s.is_empty()) {
             detail["build_scope"] = serde_json::json!(scope);
         }
@@ -398,6 +421,7 @@ impl WorkDb {
             check_bg_ci_retry_rate_limit(
                 tx,
                 pr_url,
+                head_sha.as_deref(),
                 job_key,
                 build_scope,
                 boss_engine_utils::epoch_time::now_epoch_secs(),
@@ -431,9 +455,15 @@ impl WorkDb {
     }
 }
 
-/// Rolling rate-limit window for background coordinator CI job retries: at most
-/// one background retry per `(pr_url, job_key)` per hour.
+/// Rolling fallback rate-limit window for background coordinator CI job retries
+/// when `head_sha` is unknown or `bg_coordinator_infra_ci_rerun` is off.
 pub const BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS: i64 = 3600;
+
+/// Maximum automatic background-coordinator CI retries allowed per
+/// `(pr_url, head_sha, job_key)`. Combined with at most one pre-dispatch
+/// `ci_infra_triage` retry, this bounds total automatic re-runs to at most two
+/// per check on any single head commit.
+pub const MAX_BG_CI_RETRIES_PER_HEAD_JOB: i64 = 1;
 
 fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::GatekeeperEvent, pr_url: &str) -> Result<()> {
     if event.trigger_kind.is_ci_judgement() {
@@ -474,6 +504,7 @@ fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::Gatekeep
 fn check_bg_ci_retry_rate_limit(
     conn: &Connection,
     pr_url: &str,
+    head_sha: Option<&str>,
     job_key: &str,
     build_scope: Option<&str>,
     now_epoch: i64,
@@ -490,7 +521,64 @@ fn check_bg_ci_retry_rate_limit(
         .filter(|s| !s.is_empty())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let per_head_enabled = crate::gatekeeper_resolution::infra_ci_rerun_enabled(conn)?;
     let cutoff = now_epoch.saturating_sub(BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS);
+    if per_head_enabled && let Some(head) = head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized_head = head.to_ascii_lowercase();
+        let head_retries: i64 = conn.query_row(
+            "SELECT COUNT(*)
+               FROM gatekeeper_actions
+              WHERE action_kind = 'retry_ci_job'
+                AND LOWER(COALESCE(json_extract(detail_json, '$.pr_url'), '')) = ?1
+                AND LOWER(COALESCE(json_extract(detail_json, '$.head_sha'), '')) = ?2
+                AND (LOWER(COALESCE(json_extract(detail_json, '$.job_key'), '')) = ?3
+                     OR LOWER(COALESCE(json_extract(detail_json, '$.retry_build_key'), '')) = ?3
+                     OR (?4 != '' AND LOWER(COALESCE(json_extract(detail_json, '$.build_scope'), '')) = ?4
+                         AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'succeeded'))",
+            params![canonical_pr, normalized_head, normalized_job, build_scope],
+            |row| row.get(0),
+        )?;
+        if head_retries >= MAX_BG_CI_RETRIES_PER_HEAD_JOB {
+            return Err(refuse(
+                Refusal::RateLimited,
+                format!(
+                    "Rate limit exceeded for head `{head}`: background coordinator already retried job `{job_key}` \
+                     on `{canonical_pr}` at commit `{head}` (limit: {MAX_BG_CI_RETRIES_PER_HEAD_JOB} automatic retry \
+                     per check per head commit). Escalate to the human instead."
+                ),
+            ));
+        }
+        // Still honour recent reservations recorded without a head SHA.
+        let headless_last_retry_at: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(CAST(created_at AS INTEGER))
+                   FROM gatekeeper_actions
+                  WHERE action_kind = 'retry_ci_job'
+                    AND CAST(created_at AS INTEGER) > ?1
+                    AND LOWER(COALESCE(json_extract(detail_json, '$.pr_url'), '')) = ?2
+                    AND TRIM(COALESCE(json_extract(detail_json, '$.head_sha'), '')) = ''
+                    AND (LOWER(COALESCE(json_extract(detail_json, '$.job_key'), '')) = ?3
+                         OR LOWER(COALESCE(json_extract(detail_json, '$.retry_build_key'), '')) = ?3
+                         OR (?4 != '' AND LOWER(COALESCE(json_extract(detail_json, '$.build_scope'), '')) = ?4
+                             AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'succeeded'))",
+                params![cutoff, canonical_pr, normalized_job, build_scope],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(ts) = headless_last_retry_at {
+            let elapsed = now_epoch.saturating_sub(ts);
+            let remaining = BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS.saturating_sub(elapsed).max(1);
+            return Err(refuse(
+                Refusal::RateLimited,
+                format!(
+                    "Rate limit exceeded: background coordinator already retried job `{job_key}` on `{canonical_pr}` \
+                     {elapsed}s ago (limit: 1 retry per job per hour; retry allowed again in {remaining}s)."
+                ),
+            ));
+        }
+        return Ok(());
+    }
     let last_retry_at: Option<i64> = conn
         .query_row(
             "SELECT MAX(CAST(created_at AS INTEGER))

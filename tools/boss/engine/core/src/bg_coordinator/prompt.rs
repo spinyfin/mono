@@ -189,11 +189,31 @@ pub fn compose_turn_prompt(
         _ => anyhow::bail!("gatekeeper event must reference a task"),
     };
     let mut origin_brief: Option<String> = None;
+    let initial_pr = db.get_pr_status_snapshot(&item.id).ok().flatten();
+    let mut resolved_pr_url = initial_pr
+        .as_ref()
+        .and_then(|s| s.pr_url.clone())
+        .or_else(|| item.pr_url.clone())
+        .filter(|u| !u.trim().is_empty());
+    let mut resolved_pr_head_sha = initial_pr.and_then(|s| s.head_sha).filter(|s| !s.trim().is_empty());
     let mut cursor = item.parent_task_id.clone();
     for _ in 0..16 {
         let Some(parent_id) = cursor else { break };
         match db.get_work_item(&parent_id) {
             Ok(boss_protocol::WorkItem::Task(parent) | boss_protocol::WorkItem::Chore(parent)) => {
+                if resolved_pr_url.is_none() || resolved_pr_head_sha.is_none() {
+                    let parent_pr = db.get_pr_status_snapshot(&parent.id).ok().flatten();
+                    if resolved_pr_url.is_none() {
+                        resolved_pr_url = parent_pr
+                            .as_ref()
+                            .and_then(|s| s.pr_url.clone())
+                            .or_else(|| parent.pr_url.clone())
+                            .filter(|u| !u.trim().is_empty());
+                    }
+                    if resolved_pr_head_sha.is_none() {
+                        resolved_pr_head_sha = parent_pr.and_then(|s| s.head_sha).filter(|s| !s.trim().is_empty());
+                    }
+                }
                 if parent.parent_task_id.is_none() {
                     origin_brief = Some(parent.description);
                     break;
@@ -300,6 +320,8 @@ pub fn compose_turn_prompt(
         "trigger_kind": event.trigger_kind,
         "task": item.id,
         "name": item.name,
+        "pr_url": resolved_pr_url,
+        "pr_head_sha": resolved_pr_head_sha,
         "execution": execution.as_ref().map(|e| e.id.as_str()).unwrap_or(""),
         "execution_kind": execution.as_ref().map(|e| &e.kind),
         "status": execution.as_ref().map(|e| &e.status),
@@ -330,7 +352,13 @@ pub fn compose_turn_prompt(
          in the outcome reason, then close the event with \
          `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`."
     } else {
-        "Evaluate this event and resolve it through boss gatekeeper resolve."
+        "Evaluate this event and resolve it through boss gatekeeper resolve. \
+         Questions whose only sensible answer is a safe, reversible, mechanical retry must not reach the owner: \
+         when an event or pending question recommends restarting or re-running failed CI checks on the PR, inspect \
+         the failing check logs first with `bossctl ci log --pr <repo#n> [--job <name>]`, trigger the re-run \
+         yourself with `bossctl ci retry --pr <repo#n> [--job <name>] --reason \"<infrastructure cause>\"` when \
+         infrastructure-classified, and resolve with `--outcome answer` (escalating only if the per-head retry \
+         bound is exhausted or the failure is non-infrastructure or ambiguous)."
     };
     out.push_str(&format!(
         "{instruction}\n\
@@ -579,5 +607,62 @@ mod followup_prompt_tests {
         assert!(prompt.contains(boss_work_db::project_plans::EDITORIAL_REVIEW_GUIDANCE));
         let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
         assert!(evidence.contains("Storage slice"));
+    }
+
+    #[test]
+    fn operator_question_turn_prompt_includes_chain_pr_metadata_and_infra_rerun_guidance() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let root = create_active_chore(&db, &product, "PR owner chore");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review',
+                 pr_url = 'https://github.com/spinyfin/mono/pull/4686',
+                 pr_head_sha = 'deadbeef4686' WHERE id = ?1",
+                [&root],
+            )
+            .unwrap();
+        let revision = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("CI fix revision")
+                    .ci_fix(true)
+                    .build(),
+                &boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
+            )
+            .unwrap();
+        let event = GatekeeperEvent::builder()
+            .id("gk_ci_q")
+            .work_item_id(revision.id)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json(
+                serde_json::json!({
+                    "question": "Restart the last failed check now, or park it?",
+                    "recommendation": "Start the checks again now",
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            before_fence.contains("https://github.com/spinyfin/mono/pull/4686"),
+            "{before_fence}"
+        );
+        assert!(before_fence.contains("deadbeef4686"), "{before_fence}");
+        assert!(before_fence.contains("bossctl ci log"), "{before_fence}");
+        assert!(before_fence.contains("bossctl ci retry"), "{before_fence}");
+        assert!(
+            before_fence.contains("mechanical retry must not reach the owner"),
+            "{before_fence}"
+        );
     }
 }

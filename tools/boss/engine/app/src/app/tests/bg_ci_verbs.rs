@@ -18,13 +18,15 @@ use super::background_confinement::child_requests;
 use super::*;
 
 struct StubMergeProbe {
-    probes: std::collections::HashMap<String, PrLifecycleProbe>,
+    probes: Arc<StdMutex<std::collections::HashMap<String, PrLifecycleProbe>>>,
 }
 
 #[async_trait]
 impl MergeProbe for StubMergeProbe {
     async fn probe(&self, pr_url: &str) -> anyhow::Result<PrLifecycleProbe> {
         self.probes
+            .lock()
+            .unwrap()
             .get(pr_url)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown PR in stub probe: {pr_url}"))
@@ -48,17 +50,30 @@ struct ReaderBehavior {
     retry_not_allowed: bool,
     ci_clean: bool,
     ci_in_flight: bool,
+    #[builder(default)]
+    per_job_logs: std::collections::HashMap<String, String>,
     on_retry: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 #[async_trait]
 impl CiLogReader for StubCiLogReader {
-    async fn read_log_tail(&self, _job_id: &str, n_lines: usize) -> anyhow::Result<String> {
-        Ok(boss_ci_log_reader::tail_lines(&self.log, n_lines))
+    async fn read_log_tail(&self, job_id: &str, n_lines: usize) -> anyhow::Result<String> {
+        let log = self
+            .behavior
+            .per_job_logs
+            .get(job_id)
+            .map(String::as_str)
+            .unwrap_or(&self.log);
+        Ok(boss_ci_log_reader::tail_lines(log, n_lines))
     }
 
-    async fn read_log_full(&self, _job_id: &str) -> anyhow::Result<String> {
-        Ok(self.log.clone())
+    async fn read_log_full(&self, job_id: &str) -> anyhow::Result<String> {
+        Ok(self
+            .behavior
+            .per_job_logs
+            .get(job_id)
+            .cloned()
+            .unwrap_or_else(|| self.log.clone()))
     }
 
     async fn read_build_record(&self) -> anyhow::Result<Option<BuildkiteBuild>> {
@@ -162,6 +177,7 @@ struct BgCiFixture {
     _dir: tempfile::TempDir,
     item: Task,
     pr_url: String,
+    probes: Arc<StdMutex<std::collections::HashMap<String, PrLifecycleProbe>>>,
     retry_calls: Arc<AtomicUsize>,
     retried_job_ids: Arc<StdMutex<Vec<String>>>,
 }
@@ -207,8 +223,9 @@ impl BgCiFixture {
         let calls_for_factory = retry_calls.clone();
         let ids_for_factory = retried_job_ids.clone();
 
+        let probes = Arc::new(StdMutex::new(probes));
         let (state, dir) = test_server_state_with_overrides(ServerStateOverrides {
-            merge_probe: Some(Arc::new(StubMergeProbe { probes })),
+            merge_probe: Some(Arc::new(StubMergeProbe { probes: probes.clone() })),
             ci_log_reader: Some(Arc::new(move |_provider, _url| {
                 Box::new(StubCiLogReader {
                     behavior: behavior.clone(),
@@ -295,6 +312,7 @@ impl BgCiFixture {
             _dir: dir,
             item: revision,
             pr_url,
+            probes,
             retry_calls,
             retried_job_ids,
         }
@@ -880,18 +898,31 @@ async fn no_failed_job_build_returns_metadata_rebuilds_and_limits_aliases() {
     let error = fx
         .state
         .work_db
-        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor, successor_scope)
+        .check_bg_ci_retry_allowed_for_head(&binding, &fx.pr_url, Some("sha-head-42"), successor, successor_scope)
         .unwrap_err();
     assert!(error.to_string().contains("Rate limit"), "{error}");
     let conn = fx.state.work_db.connect().unwrap();
     conn.execute("UPDATE gatekeeper_actions SET created_at = CAST(strftime('%s','now') AS INTEGER) - 3601 WHERE action_kind = 'retry_ci_job'", []).unwrap();
     drop(conn);
+    // Per-head-SHA bound still blocks a repeat rebuild on the same head commit even after an hour.
+    let same_head_err = fx
+        .state
+        .work_db
+        .check_bg_ci_retry_allowed_for_head(&binding, &fx.pr_url, Some("sha-head-42"), successor, successor_scope)
+        .unwrap_err();
+    assert!(same_head_err.to_string().contains("sha-head-42"), "{same_head_err}");
+    let same_head_again = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "hour elapsed on same head"}))
+        .await;
+    assert_eq!(same_head_again["reason"], "rate_limited", "{same_head_again}");
+    // Advancing the PR to a new head commit resets the per-head bound.
+    fx.probes.lock().unwrap().get_mut(&fx.pr_url).unwrap().head_ref_oid = Some("sha-head-43".into());
     fx.state
         .work_db
-        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor, successor_scope)
+        .check_bg_ci_retry_allowed_for_head(&binding, &fx.pr_url, Some("sha-head-43"), successor, successor_scope)
         .unwrap();
     let again = fx
-        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "hour elapsed"}))
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "new commit pushed"}))
         .await;
     assert_eq!(again["type"], "ci_job_retried", "{again}");
 }
@@ -1184,4 +1215,613 @@ async fn failed_trigger_beside_failing_script_is_not_selected_or_retried() {
         .await;
     assert_ne!(trigger_reply["type"], "ci_job_retried", "{trigger_reply}");
     assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["script-id"]);
+}
+
+const REMOTE_CACHE_TRANSFER_LOG: &str = "\
+Runner name: builder-mac-3
+Runner OS: macOS
+WARNING: Remote Cache: Connection timed out talking to remote cache
+ERROR: java.io.IOException: RemoteCacheClient failed missing CAS blob during remote_cache transfer
+FAILED: Build did NOT complete successfully
+";
+
+fn seed_progression_rerun_question(fx: &BgCiFixture, event_id: &str, question_id: &str, spawn_token: &str) -> String {
+    let parent_id = fx.item.parent_task_id.clone().expect("PR owner parent");
+    let prog_exec = fx
+        .state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&parent_id)
+                .kind(boss_protocol::ExecutionKind::Progression)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let question = boss_protocol::OperatorQuestion {
+        text: "Restart the last failed check on PR 42 now, or park it?".into(),
+        explanation: "Context:\nPR 42 failed during the remote build cache outage while main is green.\nStart the checks again now:\nRe-runs bazel-build-test after the remote build cache rollback.\nPark it:\nStops automatic PR upkeep until unparked.\nRecommendation:\nStart the checks again now because the failure came from the resolved remote build cache outage.\nDetails:\nTwo sibling checks are already running again; bazel-build-test still needs a restart.".into(),
+        answer_type: boss_protocol::OperatorAnswerType::multiple_choice(vec![
+            boss_protocol::OperatorChoiceOption::retry_ci("Start the checks again now"),
+            boss_protocol::OperatorChoiceOption::park("Park it"),
+        ]),
+    };
+    let question_json = serde_json::to_string(&question).unwrap();
+    {
+        let conn = fx.state.work_db.connect().unwrap();
+        // Retire the fixture's revision event so the PR owner itself holds the active question event.
+        conn.execute(
+            "UPDATE gatekeeper_events SET state = 'resolved', disposition = 'answered' WHERE id = 'gk_ci'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO progression_question_prior_state (execution_id, state_json)
+             VALUES (?1, '{\"status\":\"blocked\",\"blocked_reason\":\"ci_failure_exhausted\",\"blocked_detail\":null,\"blocked_attempt_id\":null,\"autostart\":true,\"dispatch_failed_reason\":null,\"dispatch_failed_error\":null,\"dispatch_failed_at\":null,\"last_status_actor\":\"engine\",\"basis\":null}')",
+            [&prog_exec.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO task_blocked_signals (work_item_id, reason, created_at, cleared_at)
+             VALUES (?1, 'ci_failure_exhausted', '1', NULL)",
+            [&parent_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks
+                SET status = 'blocked',
+                    blocked_reason = 'awaiting_gatekeeper',
+                    blocked_detail = ?2,
+                    autostart = 0,
+                    ci_attempts_used = 3
+              WHERE id = ?1",
+            params![parent_id, question.text],
+        )
+        .unwrap();
+        let (parent_updated_at, parent_description): (String, String) = conn
+            .query_row(
+                "SELECT updated_at, description FROM tasks WHERE id = ?1",
+                [&parent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let parent_desc_sha = boss_work_db::gatekeeper::task_description_sha256(&parent_description);
+        conn.execute(
+            "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, operator_question_id,
+             trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256, state,
+             coordinator_spawn_token, created_at, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'operator_question', ?6, ?7, ?8, 'evaluating',
+             ?9, strftime('%s', 'now'), strftime('%s', 'now'))",
+            params![
+                event_id,
+                parent_id,
+                fx.item.product_id,
+                prog_exec.id,
+                question_id,
+                question_json,
+                parent_updated_at,
+                parent_desc_sha,
+                spawn_token,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status,
+             created_at, gatekeeper_event_id, complete_item_on_yes)
+             VALUES (?1, ?2, ?3, 'prp_prog_ci', ?4, 'pending_gatekeeper', strftime('%s', 'now'), ?5, 0)",
+            params![question_id, parent_id, prog_exec.id, question_json, event_id],
+        )
+        .unwrap();
+    }
+    fx.state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: event_id.into(),
+        spawn_token: spawn_token.into(),
+    }));
+    parent_id
+}
+
+#[tokio::test]
+async fn infra_rerun_recommendation_question_triggers_rerun_records_on_card_and_publishes_no_owner_question() {
+    // Reproduces the PR #4686 state: two sibling checks are already running
+    // again (`OpenPrCiStatus::InFlight`), `bazel-build-test` is still failed
+    // on `probe.pr_checks` with a remote cache error (exit 34), no
+    // `ci_remediations` row exists, and progression asked "Restart the last
+    // failed check … now, or park it?" recommending "Start the checks again now".
+    let mut running_lint = bk_job("job-lint", "lint", "builder-mac-1", 0);
+    running_lint.outcome.state = "running".into();
+    running_lint.outcome.exit_status = None;
+    let mut running_checks = bk_job("job-checks", "checks", "builder-mac-2", 0);
+    running_checks.outcome.state = "running".into();
+    running_checks.outcome.exit_status = None;
+    let failed_bazel = bk_job("job-bazel-34", "bazel-build-test", "builder-mac-3", 34);
+
+    let fx = BgCiFixture::with_behavior(
+        REMOTE_CACHE_TRANSFER_LOG,
+        vec![],
+        vec![running_lint, running_checks, failed_bazel],
+        Arc::new(ReaderBehavior {
+            ci_in_flight: true,
+            ..Default::default()
+        }),
+    );
+    {
+        let mut map = fx.probes.lock().unwrap();
+        let probe = map.get_mut(&fx.pr_url).unwrap();
+        probe.pr_checks = vec![
+            boss_observation_contracts::PrHeadCheck::builder()
+                .name("buildkite/mono/lint")
+                .state("pending")
+                .status_label("running")
+                .target_url("https://buildkite.com/spinyfin/mono/builds/500#job-lint")
+                .build(),
+            boss_observation_contracts::PrHeadCheck::builder()
+                .name("buildkite/mono/checks")
+                .state("pending")
+                .status_label("running")
+                .target_url("https://buildkite.com/spinyfin/mono/builds/500#job-checks")
+                .build(),
+            boss_observation_contracts::PrHeadCheck::builder()
+                .name("buildkite/mono/bazel-build-test")
+                .state("failed")
+                .status_label("failed")
+                .conclusion("FAILURE")
+                .target_url("https://buildkite.com/spinyfin/mono/builds/500#job-bazel-34")
+                .build(),
+        ];
+    }
+    let parent_id = seed_progression_rerun_question(&fx, "gk_prog_1", "oq_prog_1", "spawn-prog-1");
+
+    // 1. Answering/dismissing the question WITHOUT performing the CI re-run is refused
+    //    and instructs the coordinator to run `bossctl ci log` + `bossctl ci retry` first.
+    let premature = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_prog_1",
+            "outcome": placeholder_outcome("Try answering without retrying Buildkite"),
+            "resolution": {
+                "outcome": "answer",
+                "answer": {"kind": "multiple_choice", "value": "Start the checks again now"}
+            }
+        }))
+        .await;
+    assert_eq!(premature["type"], "gatekeeper_rejected", "{premature}");
+    assert_eq!(premature["reason"], "human_only", "{premature}");
+    assert!(
+        premature["message"].as_str().unwrap().contains("bossctl ci retry"),
+        "{premature}"
+    );
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // 2. `read_ci_job_log` discovers the live failed check from `probe.pr_checks`
+    //    even while sibling checks are InFlight, and classifies it as `infra`.
+    let log_reply = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
+    assert_eq!(log_reply["type"], "ci_job_log", "{log_reply}");
+    assert_eq!(log_reply["log"]["job_id"], "job-bazel-34");
+    assert_eq!(log_reply["log"]["classification"]["verdict"], "infra");
+
+    // 3. `retry_ci_job` without `--job` skips the two running checks and re-runs
+    //    only the still-failed infrastructure check on the current head.
+    let retry_reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "reason": "Remote build cache outage resolved; re-running bazel-build-test on current head"
+        }))
+        .await;
+    assert_eq!(retry_reply["type"], "ci_job_retried", "{retry_reply}");
+    assert_eq!(retry_reply["receipt"]["job_id"], "job-bazel-34");
+    assert_eq!(retry_reply["receipt"]["head_sha"], "sha-head-42");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["job-bazel-34"]);
+
+    // 4. Resolving the event withdraws the pending multiple-choice card (never
+    //    publishing a question to the owner), restores the PR owner to `in_review`
+    //    with `autostart = true`, and records the action on both the card and timeline.
+    let resolve_reply = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_prog_1",
+            "outcome": placeholder_outcome("Re-ran bazel-build-test after remote cache rollback"),
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(resolve_reply["type"], "gatekeeper_event", "{resolve_reply}");
+    assert_eq!(resolve_reply["detail"]["event"]["disposition"], "answered");
+
+    let questions = fx.state.work_db.list_operator_questions(&parent_id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Withdrawn);
+    assert!(
+        !questions
+            .iter()
+            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open),
+        "no question card may reach the owner: {questions:?}"
+    );
+
+    let digest = fx
+        .state
+        .work_db
+        .gatekeeper_digest_filtered(None, Some(&parent_id), 10)
+        .unwrap();
+    assert_eq!(digest.owner_pending_count, 0, "owner_pending_count must be 0");
+    let event_detail = digest
+        .events
+        .iter()
+        .find(|e| e.event.id == "gk_prog_1")
+        .expect("gk_prog_1 in timeline digest");
+    assert!(
+        event_detail
+            .actions
+            .iter()
+            .any(|a| a.action_kind == GatekeeperActionKind::RetryCiJob),
+        "timeline digest must carry retry_ci_job audit action"
+    );
+
+    let boss_protocol::WorkItem::Chore(updated_parent) = fx.state.work_db.get_work_item(&parent_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(updated_parent.status, boss_protocol::TaskStatus::InReview);
+    assert_eq!(updated_parent.blocked_reason, None);
+    assert!(
+        updated_parent.autostart,
+        "pre-progression autostart must be restored on the PR owner"
+    );
+    assert_eq!(
+        updated_parent.ci_attempts_used, 3,
+        "infra check re-run must not silently reset spent coding-worker budget"
+    );
+    assert!(
+        updated_parent
+            .ci_failure_classifications
+            .iter()
+            .any(|c| c.job_id == "job-bazel-34"
+                && c.verdict == "infra"
+                && c.decision == "retried"
+                && c.retry_job_id.as_deref() == Some("job-bazel-34-retry")),
+        "card must carry the recorded infra retry classification: {:?}",
+        updated_parent.ci_failure_classifications
+    );
+    let open_exhausted_signals: i64 = fx
+        .state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM task_blocked_signals
+              WHERE work_item_id = ?1 AND reason = 'ci_failure_exhausted' AND cleared_at IS NULL",
+            [&parent_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(open_exhausted_signals, 0);
+}
+
+#[tokio::test]
+async fn repeat_infra_failure_after_per_head_bound_escalates_to_owner_and_new_head_resets_bound() {
+    let fx = BgCiFixture::new(
+        REMOTE_CACHE_TRANSFER_LOG,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-attempt-1")],
+        vec![bk_job("job-attempt-1", "bazel-build-test", "builder-mac-3", 34)],
+    );
+    let parent_id = seed_progression_rerun_question(&fx, "gk_head_1", "oq_head_1", "spawn-head-1");
+
+    // First infra failure on `sha-head-42`: retried automatically, no owner question.
+    let first_retry = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "First infra retry on sha-head-42"
+        }))
+        .await;
+    assert_eq!(first_retry["type"], "ci_job_retried", "{first_retry}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+
+    // Passing `--answer "Start the checks again now"` after an audited `retry_ci_job`
+    // also withdraws the card cleanly without `bg_coordinator_resume_answers`.
+    let first_resolve = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_head_1",
+            "outcome": placeholder_outcome("Retried bazel-build-test once on sha-head-42"),
+            "resolution": {
+                "outcome": "answer",
+                "answer": {"kind": "multiple_choice", "value": "Start the checks again now"}
+            }
+        }))
+        .await;
+    assert_eq!(first_resolve["type"], "gatekeeper_event", "{first_resolve}");
+    assert!(
+        !fx.state
+            .work_db
+            .list_operator_questions(&parent_id)
+            .unwrap()
+            .iter()
+            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open)
+    );
+
+    // Backdate the first retry by 2 hours so only the per-head-SHA bound (not the
+    // 1-hour fallback) stands between the repeat failure and a second retry.
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_actions
+                SET created_at = CAST(strftime('%s', 'now') AS INTEGER) - 7200
+              WHERE action_kind = 'retry_ci_job'",
+            [],
+        )
+        .unwrap();
+
+    // Repeat failure on the SAME `sha-head-42` with the same infra signature.
+    seed_progression_rerun_question(&fx, "gk_head_2", "oq_head_2", "spawn-head-2");
+    let second_retry = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "Repeat infra failure on sha-head-42"
+        }))
+        .await;
+    assert_eq!(second_retry["type"], "gatekeeper_rejected", "{second_retry}");
+    assert_eq!(second_retry["reason"], "rate_limited", "{second_retry}");
+    assert!(
+        second_retry["message"].as_str().unwrap().contains("sha-head-42"),
+        "{second_retry}"
+    );
+    assert_eq!(
+        fx.retry_calls.load(Ordering::SeqCst),
+        1,
+        "repeat failure past per-head bound must not call Buildkite again"
+    );
+
+    // Because `retry_ci_job` was refused on `gk_head_2`, `--outcome answer` cannot
+    // withdraw the card without a retry; forwarding escalates the card to the owner.
+    let refused_answer = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_head_2",
+            "outcome": placeholder_outcome("Attempt un-retried resolution"),
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(refused_answer["type"], "gatekeeper_rejected", "{refused_answer}");
+
+    let escalated = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_head_2",
+            "outcome": placeholder_outcome("Escalated repeat remote cache failure after bounded retry"),
+            "resolution": {
+                "outcome": "forward",
+                "text": "Restart bazel-build-test again on PR 42, or park it?",
+                "explanation": "Context:\nPR 42 hit the same remote cache error again after one automatic re-run.\nStart the checks again now:\nTriggers another check run after the automatic re-run failed with the same cache error.\nPark it:\nPauses automatic upkeep on PR 42.\nRecommendation:\nPark it until the remote cache issue is confirmed resolved.\nDetails:\nPR 42 failed twice on commit sha-head-42 with RemoteCacheClient errors."
+            }
+        }))
+        .await;
+    assert_eq!(escalated["type"], "gatekeeper_event", "{escalated}");
+    assert_eq!(escalated["detail"]["event"]["disposition"], "forwarded");
+    let open_questions: Vec<_> = fx
+        .state
+        .work_db
+        .list_operator_questions(&parent_id)
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.status == boss_protocol::OperatorQuestionStatus::Open)
+        .collect();
+    assert_eq!(open_questions.len(), 1, "repeat failure must escalate to owner");
+    assert_eq!(
+        fx.state
+            .work_db
+            .gatekeeper_digest_filtered(None, Some(&parent_id), 10)
+            .unwrap()
+            .owner_pending_count,
+        1
+    );
+
+    // Once a new commit (`sha-head-43`) is pushed, the per-head bound resets.
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'new_push' WHERE id = 'oq_head_2'",
+            [],
+        )
+        .unwrap();
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'sha-head-43' WHERE id = ?1",
+            [&parent_id],
+        )
+        .unwrap();
+    fx.probes.lock().unwrap().get_mut(&fx.pr_url).unwrap().head_ref_oid = Some("sha-head-43".into());
+    seed_progression_rerun_question(&fx, "gk_head_3", "oq_head_3", "spawn-head-3");
+    let new_head_retry = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "Fresh commit sha-head-43 hit transient cache error"
+        }))
+        .await;
+    assert_eq!(new_head_retry["type"], "ci_job_retried", "{new_head_retry}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn non_infra_failure_and_mixed_failures_refuse_blanket_retry_and_follow_escalation_path() {
+    // 1. Pure non-infrastructure failure on a progression re-run question:
+    //    `retry_ci_job` is refused with `non_infra_failure`, un-retried `--outcome answer`
+    //    is refused, and forwarding publishes the owner decision card.
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-det-q")],
+        vec![bk_job("job-det-q", "bazel-build-test", "empiricist", 1)],
+    );
+    let parent_id = seed_progression_rerun_question(&fx, "gk_det_1", "oq_det_1", "spawn-det-1");
+
+    let refused = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "reason": "Attempt automatic retry on deterministic test failure"
+        }))
+        .await;
+    assert_eq!(refused["type"], "gatekeeper_rejected", "{refused}");
+    assert_eq!(refused["reason"], "non_infra_failure", "{refused}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    let forwarded = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_det_1",
+            "outcome": placeholder_outcome("Deterministic test failure; forwarded decision to owner"),
+            "resolution": {
+                "outcome": "forward",
+                "text": "Give PR 42 a fresh repair budget, or park it?",
+                "explanation": "Context:\nPR 42 exhausted its repair budget on a deterministic test assertion failure.\nStart the checks again now:\nResets the repair budget for app_test.\nPark it:\nHolds PR 42 for manual inspection.\nRecommendation:\nPark it while inspecting the failing assertion in app_test.\nDetails:\n//tools/boss/engine/app:app_test failed deterministically on PR 42."
+            }
+        }))
+        .await;
+    assert_eq!(forwarded["type"], "gatekeeper_event", "{forwarded}");
+    assert_eq!(forwarded["detail"]["event"]["disposition"], "forwarded");
+    assert!(
+        fx.state
+            .work_db
+            .list_operator_questions(&parent_id)
+            .unwrap()
+            .iter()
+            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open)
+    );
+
+    // 2. Multiple infrastructure-failed checks on the current head: omitting `--job`
+    //    retries all of them and records an audit entry for each check.
+    let fx_multi = BgCiFixture::new(
+        DISK_FULL_LOG,
+        vec![
+            bk_failure("buildkite/mono/bazel-build-test", "job-m1"),
+            bk_failure("buildkite/mono/checks", "job-m2"),
+        ],
+        vec![
+            bk_job("job-m1", "bazel-build-test", "rascal", 36),
+            bk_job("job-m2", "checks", "rascal", 36),
+        ],
+    );
+    let multi_reply = fx_multi
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "reason": "Re-run all disk-full checks on current head"
+        }))
+        .await;
+    assert_eq!(multi_reply["type"], "ci_job_retried", "{multi_reply}");
+    assert_eq!(fx_multi.retry_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *fx_multi.retried_job_ids.lock().unwrap(),
+        vec!["job-m1".to_owned(), "job-m2".to_owned()]
+    );
+    let multi_actions = fx_multi
+        .state
+        .work_db
+        .list_gatekeeper_actions_for_event("gk_ci")
+        .unwrap();
+    assert_eq!(
+        multi_actions
+            .iter()
+            .filter(|a| a.action_kind == GatekeeperActionKind::RetryCiJob)
+            .count(),
+        2
+    );
+
+    // 2b. Mixed infra + deterministic failures on the current head: omitting `--job`
+    //     refuses with `non_infra_failure` BEFORE retrying any check (no partial or
+    //     blanket retry), while explicit `--job bazel-build-test` retries only the infra check.
+    let mut mixed_logs = std::collections::HashMap::new();
+    mixed_logs.insert("job-mix-infra".into(), DISK_FULL_LOG.into());
+    mixed_logs.insert("job-mix-det".into(), DETERMINISTIC_TEST_LOG.into());
+    let fx_mixed = BgCiFixture::with_behavior(
+        DISK_FULL_LOG,
+        vec![
+            bk_failure("buildkite/mono/bazel-build-test", "job-mix-infra"),
+            bk_failure("buildkite/mono/checks", "job-mix-det"),
+        ],
+        vec![
+            bk_job("job-mix-infra", "bazel-build-test", "rascal", 36),
+            bk_job("job-mix-det", "checks", "empiricist", 1),
+        ],
+        Arc::new(ReaderBehavior {
+            per_job_logs: mixed_logs,
+            ..Default::default()
+        }),
+    );
+    let mixed_no_job = fx_mixed
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "reason": "Must not blanket-retry when checks is deterministic"
+        }))
+        .await;
+    assert_eq!(mixed_no_job["type"], "gatekeeper_rejected", "{mixed_no_job}");
+    assert_eq!(mixed_no_job["reason"], "non_infra_failure", "{mixed_no_job}");
+    assert_eq!(
+        fx_mixed.retry_calls.load(Ordering::SeqCst),
+        0,
+        "mixed build without --job must not partially retry the infra job before checking the deterministic job"
+    );
+    let mixed_explicit_infra = fx_mixed
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "Retry only the disk-full job"
+        }))
+        .await;
+    assert_eq!(mixed_explicit_infra["type"], "ci_job_retried", "{mixed_explicit_infra}");
+    assert_eq!(
+        *fx_mixed.retried_job_ids.lock().unwrap(),
+        vec!["job-mix-infra".to_owned()]
+    );
+
+    // 3. Kill switch `bg_coordinator_infra_ci_rerun` turned off restores the
+    //    single-job selector requirement and `YesNo`-only question withdrawal.
+    let fx_off = BgCiFixture::new(
+        DISK_FULL_LOG,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-off")],
+        vec![bk_job("job-off", "bazel-build-test", "rascal", 36)],
+    );
+    fx_off
+        .state
+        .feature_flags
+        .set(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG, false)
+        .unwrap();
+    fx_off.state.work_db.set_bg_coordinator_infra_ci_rerun(false).unwrap();
+    seed_progression_rerun_question(&fx_off, "gk_off_1", "oq_off_1", "spawn-off-1");
+    let no_job_off = fx_off
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "flag off"}))
+        .await;
+    assert_eq!(no_job_off["type"], "gatekeeper_rejected", "{no_job_off}");
+    let explicit_off = fx_off
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "explicit job with kill switch off"
+        }))
+        .await;
+    assert_eq!(explicit_off["type"], "ci_job_retried", "{explicit_off}");
+    let withdraw_off = fx_off
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_off_1",
+            "outcome": placeholder_outcome("Kill switch off restores human_only refusal on multiple-choice"),
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(withdraw_off["type"], "gatekeeper_rejected", "{withdraw_off}");
+    assert_eq!(withdraw_off["reason"], "human_only", "{withdraw_off}");
 }

@@ -630,6 +630,104 @@ impl WorkDb {
         tx.commit()?;
         Ok(Some(attempt_id))
     }
+
+    /// Upsert a background-coordinator CI job retry into `ci_failure_classifications`
+    /// so the PR card, merge popover, and `ci_infra_triage` reflect the fresh retry.
+    pub fn upsert_bg_coordinator_ci_retry_classification(
+        &self,
+        input: CiFailureClassificationInsertInput,
+    ) -> Result<CiFailureClassification> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = next_id("cfc");
+        let now = now_string();
+        tx.execute(
+            "INSERT INTO ci_failure_classifications
+                (id, product_id, work_item_id, pr_url, head_sha, check_name,
+                 build_id, job_id, host, verdict, decision, matched_signature,
+                 signal_label, log_excerpt, retry_job_id, retry_source_job_id,
+                 prior_host, retry_host, retry_requested, same_host_retry,
+                 refunded_attempt_id, provider_url, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 1, ?19, ?20, ?21, ?22)
+             ON CONFLICT(work_item_id, head_sha, job_id) DO UPDATE SET
+                 check_name        = excluded.check_name,
+                 build_id          = COALESCE(excluded.build_id, ci_failure_classifications.build_id),
+                 host              = COALESCE(excluded.host, ci_failure_classifications.host),
+                 verdict           = excluded.verdict,
+                 decision          = excluded.decision,
+                 matched_signature = COALESCE(excluded.matched_signature, ci_failure_classifications.matched_signature),
+                 signal_label      = COALESCE(excluded.signal_label, ci_failure_classifications.signal_label),
+                 log_excerpt       = COALESCE(excluded.log_excerpt, ci_failure_classifications.log_excerpt),
+                 retry_job_id      = COALESCE(excluded.retry_job_id, ci_failure_classifications.retry_job_id),
+                 retry_requested   = 1,
+                 provider_url      = COALESCE(excluded.provider_url, ci_failure_classifications.provider_url),
+                 created_at        = excluded.created_at",
+            params![
+                id,
+                input.product_id,
+                input.work_item_id,
+                input.pr_url,
+                input.head_sha,
+                input.check_name,
+                input.build_id,
+                input.job_id,
+                input.host,
+                input.verdict,
+                input.decision,
+                input.matched_signature,
+                input.signal_label,
+                input.log_excerpt,
+                input.retry_job_id,
+                input.retry_source_job_id,
+                input.prior_host,
+                input.retry_host,
+                i64::from(input.same_host_retry),
+                input.refunded_attempt_id,
+                input.provider_url,
+                now,
+            ],
+        )?;
+        let stored = tx.query_row(
+            &format!(
+                "SELECT {SELECT_COLUMNS}
+                   FROM ci_failure_classifications
+                  WHERE work_item_id = ?1 AND head_sha = ?2 AND job_id = ?3"
+            ),
+            params![input.work_item_id, input.head_sha, input.job_id],
+            map_row,
+        )?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Stored `(check_name, job_id, provider_url)` targets from `ci_failure_classifications`
+    /// for `work_item_id` (optionally scoped to `head_sha`) when no `ci_remediations` row
+    /// exists yet and sibling checks are in flight.
+    pub fn stored_classification_failures_for_head(
+        &self,
+        work_item_id: &str,
+        head_sha: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT check_name, job_id, provider_url
+               FROM ci_failure_classifications
+              WHERE work_item_id = ?1
+                AND (?2 IS NULL OR head_sha = ?2)
+                AND provider_url IS NOT NULL
+                AND TRIM(provider_url) != ''
+              ORDER BY created_at DESC, id DESC
+              LIMIT 10",
+        )?;
+        let rows = stmt.query_map(params![work_item_id, head_sha], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        collect_rows(rows)
+    }
 }
 
 pub(crate) fn coordinator_refund_used_in_tx(
