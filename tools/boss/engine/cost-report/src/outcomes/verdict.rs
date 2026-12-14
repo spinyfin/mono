@@ -386,10 +386,14 @@ pub(super) fn build(
     let control = sample(families, CONTROL, options, scope, metric);
     // Randomization uses settled enrolled families, independently of merge or stage reach.
     let settled_enrolled = |arm| {
-        families.iter().copied().filter(|family| {
-            enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
-                && family_has_settled_execution(family)
-        }).count() as u64
+        families
+            .iter()
+            .copied()
+            .filter(|family| {
+                enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
+                    && family_has_settled_execution(family)
+            })
+            .count() as u64
     };
     let settled_context;
     let context = if options.legacy_live_verdict {
@@ -397,12 +401,19 @@ pub(super) fn build(
     } else {
         let treatment_families = settled_enrolled(TREATMENT);
         let control_families = settled_enrolled(CONTROL);
+        let ratio = super::health::sample_ratio(
+            treatment_families,
+            control_families,
+            options
+                .expected_treatment_share
+                .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0),
+        );
         settled_context = VerdictContext {
             ratio_warning: super::health::ratio_warning(treatment_families, control_families, options),
             sample_ratio: Some(SampleRatioCheck {
                 treatment_families,
                 control_families,
-                two_sided_p_value: super::health::sample_ratio(treatment_families, control_families, options.expected_treatment_share.unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0)).two_sided_p_value,
+                two_sided_p_value: ratio.two_sided_p_value,
             }),
             guardrail: context.guardrail.clone(),
         };
