@@ -61,10 +61,10 @@ use boss_engine_storage_values::attention_kinds::{
 };
 use boss_protocol::{
     Attention, AttentionGroup, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
-    CreateAttentionInput, CreateAttentionItemInput, DeferredScopeBlockerKind, DeferredScopeCategory,
-    DeferredScopeProposalPayload, EffortEscalationProposalPayload, FollowupTaskProposalPayload,
-    PrCreatedProposalPayload, ProposalKind, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchStatus,
-    ReviewReportProposalPayload, ReviewVerdictProposalPayload, RunDoneProposalPayload, WaitProposalPayload,
+    CreateAttentionInput, CreateAttentionItemInput, DeferredScopeCategory, DeferredScopeProposalPayload,
+    EffortEscalationProposalPayload, FollowupTaskProposalPayload, PrCreatedProposalPayload, ProposalKind,
+    ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchStatus, ReviewReportProposalPayload,
+    ReviewVerdictProposalPayload, RunDoneProposalPayload, WaitProposalPayload,
 };
 
 /// `work_attention_items.kind` for an `attention` proposal that did not
@@ -1088,25 +1088,6 @@ fn apply_deferred_scope(
         crate::query_execution(tx, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
     let mut pending_events = PendingEvents::new();
 
-    if !flags.deferred_scope_classified_routing {
-        let marker_line = unclassified_deferred_scope_marker(payload_json)?;
-        let item = crate::deferred_scope::DeferredScopeItem {
-            marker_line,
-            parse_warning: None,
-        };
-        let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
-        return Ok(ApplyDecision::Applied(
-            ApplyOutcome::builder()
-                .applied_ref(execution.work_item_id)
-                .decision_reason(
-                    "Recorded deferred-scope declaration; classified routing is off so no task, candidate, or origin gap was created",
-                )
-                .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
-                .pending_events(pending_events)
-                .build(),
-        ));
-    }
-
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
     let marker_line = payload.marker_line();
@@ -1118,6 +1099,7 @@ fn apply_deferred_scope(
     let audit_line = crate::deferred_scope::render_audit_line(epoch, &item);
 
     if flags.major_deferred_scope_owner_gate
+        && payload.category != Some(DeferredScopeCategory::Blocked)
         && payload.finding.is_none()
         && let Some(detection) =
             crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
@@ -1161,6 +1143,24 @@ fn apply_deferred_scope(
             }
             crate::deferred_scope_owner_gate::MajorDeferralRoute::OriginUnavailable => {}
         }
+    }
+
+    if !flags.deferred_scope_classified_routing {
+        let item = crate::deferred_scope::DeferredScopeItem {
+            marker_line,
+            parse_warning: None,
+        };
+        let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+        return Ok(ApplyDecision::Applied(
+            ApplyOutcome::builder()
+                .applied_ref(execution.work_item_id)
+                .decision_reason(
+                    "Recorded deferred-scope declaration; classified routing is off so no task, candidate, or origin gap was created",
+                )
+                .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
+                .pending_events(pending_events)
+                .build(),
+        ));
     }
 
     let (applied_ref, decision_reason) = match payload.category {
@@ -1249,16 +1249,9 @@ Marker (verbatim):
             }
         }
         Some(DeferredScopeCategory::Blocked) => {
-            let raw_kind = payload
+            let blocker_kind = payload
                 .blocker_kind
                 .context("blocked deferred_scope proposal requires blocker_kind")?;
-            let blocker_kind = match raw_kind {
-                DeferredScopeBlockerKind::Access => crate::origin_gaps::BlockerKind::Access,
-                DeferredScopeBlockerKind::Credentials => crate::origin_gaps::BlockerKind::Credentials,
-                DeferredScopeBlockerKind::HardwareEnvironment => crate::origin_gaps::BlockerKind::HardwareEnvironment,
-                DeferredScopeBlockerKind::OwnerDecision => crate::origin_gaps::BlockerKind::OwnerDecision,
-                DeferredScopeBlockerKind::Other => crate::origin_gaps::BlockerKind::Other,
-            };
             let unblock_condition = payload
                 .unblock_condition
                 .as_deref()
@@ -1297,45 +1290,6 @@ Marker (verbatim):
             .pending_events(pending_events)
             .build(),
     ))
-}
-
-/// Audit-line marker when classified routing is off. Classified payloads keep
-/// their marker; unclassified historical payloads still record summary/reason
-/// (and an optional finding) so the declaration is never dropped.
-fn unclassified_deferred_scope_marker(payload_json: &str) -> Result<String> {
-    if let Ok(payload) = serde_json::from_str::<DeferredScopeProposalPayload>(payload_json) {
-        return Ok(payload.marker_line());
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
-    let summary = value
-        .get("summary")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let reason = value
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let mut line = format!(
-        "{} summary=\"{}\" reason=\"{}\"",
-        crate::deferred_scope::DEFERRED_SCOPE_MARKER,
-        crate::deferred_scope::sanitize_marker_field(summary),
-        crate::deferred_scope::sanitize_marker_field(reason),
-    );
-    if let Some(finding) = value
-        .get("finding")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        line.push_str(&format!(
-            " finding=\"{}\"",
-            crate::deferred_scope::sanitize_marker_field(finding)
-        ));
-    }
-    Ok(line)
 }
 
 /// `followup_task` is [`ProposalApplyPolicy::Gated`] — task creation always

@@ -1788,19 +1788,6 @@ fn audit_only_deferral_covers_finding(conn: &Connection, work_item_id: &str, fin
             }
             continue;
         }
-        if serde_json::from_str::<serde_json::Value>(&payload_json)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("finding")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .as_deref()
-            == Some(finding_id)
-        {
-            return Ok(true);
-        }
     }
     Ok(false)
 }

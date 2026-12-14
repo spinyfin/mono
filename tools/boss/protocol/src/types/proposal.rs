@@ -557,6 +557,11 @@ pub struct DeferredScopeProposalPayload {
     pub unblock_condition: Option<String>,
 }
 
+/// Collapse whitespace and quotes for single-line audit marker fields.
+pub fn sanitize_marker_field(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
+}
+
 impl DeferredScopeProposalPayload {
     /// Render the canonical single-line `[deferred-scope]` marker carrying
     /// the required classification, any `blocked` metadata, and optional
@@ -570,38 +575,15 @@ impl DeferredScopeProposalPayload {
             out.push_str(&format!(" blocker_kind=\"{}\"", kind.as_str()));
         }
         if let Some(unblock) = self.unblock_condition.as_deref() {
-            out.push_str(&format!(" unblock=\"{}\"", Self::sanitize_marker_field(unblock)));
+            out.push_str(&format!(" unblock=\"{}\"", sanitize_marker_field(unblock)));
         }
         out.push_str(&format!(
             " summary=\"{}\" reason=\"{}\"",
-            Self::sanitize_marker_field(&self.summary),
-            Self::sanitize_marker_field(&self.reason),
+            sanitize_marker_field(&self.summary),
+            sanitize_marker_field(&self.reason),
         ));
         if let Some(finding) = self.finding.as_deref() {
-            out.push_str(&format!(" finding=\"{}\"", Self::sanitize_marker_field(finding)));
-        }
-        out
-    }
-}
-
-impl DeferredScopeProposalPayload {
-    /// Collapse whitespace and replace double quotes with single quotes so a
-    /// `[deferred-scope]` marker stays a single well-formed line.
-    pub fn sanitize_marker_field(raw: &str) -> String {
-        raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
-    }
-
-    /// Format a single-line `[deferred-scope]` marker from `summary`, `reason`,
-    /// and an optional review-finding link.
-    pub fn format_marker_line(summary: &str, reason: &str, finding: Option<&str>) -> String {
-        let mut out = String::from("[deferred-scope]");
-        out.push_str(&format!(
-            " summary=\"{}\" reason=\"{}\"",
-            Self::sanitize_marker_field(summary),
-            Self::sanitize_marker_field(reason),
-        ));
-        if let Some(finding) = finding {
-            out.push_str(&format!(" finding=\"{}\"", Self::sanitize_marker_field(finding)));
+            out.push_str(&format!(" finding=\"{}\"", sanitize_marker_field(finding)));
         }
         out
     }

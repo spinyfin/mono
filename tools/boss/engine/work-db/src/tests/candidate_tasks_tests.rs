@@ -523,7 +523,7 @@ fn blocked_deferrals_record_capability_gaps_and_owner_decisions_without_creating
         "category": "blocked",
         "blocker_kind": "hardware_environment",
         "unblock_condition": "Run inside an interactive macOS GUI session",
-        "summary": "live restart window interruption verification",
+        "summary": "8 of 10 live restart window interruption verification checks remain",
         "reason": "headless worker sandbox has no GUI session",
     })
     .to_string();
@@ -551,7 +551,7 @@ fn blocked_deferrals_record_capability_gaps_and_owner_decisions_without_creating
         "blocker_kind": "owner_decision",
         "unblock_condition": "Repo owner approves writing sample fixtures to shared staging",
         "summary": "shared staging write verification",
-        "reason": "policy choice belongs to repo owner",
+        "reason": "requirement revised; policy choice belongs to repo owner",
         "question": {
             "text": "Allow verification runs to write sample objects to shared staging?",
             "answer_type": {"kind": "yes_no"},
@@ -1012,4 +1012,42 @@ fn retiring_an_accepted_candidate_leaves_it_in_place() {
     let stored = db.get_candidate(&candidate_id).unwrap().unwrap();
     assert_eq!(stored.state, "accepted");
     assert_eq!(stored.accepted_task_id.as_deref(), Some(accepted_task.id.as_str()));
+}
+
+#[test]
+fn classified_routing_off_preserves_the_major_deferral_owner_gate() {
+    let db = WorkDb::open(temp_db_path("routing-off-major-owner-gate")).unwrap();
+    let product = create_test_product(&db);
+    let origin = create_test_chore_manual(&db, product.id.clone(), "Verify comparison coverage");
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&origin.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url(TEST_REPO_REMOTE_URL)
+                .build(),
+        )
+        .unwrap();
+    let payload =
+        serde_json::json!({"summary": "8 of 10 comparison slots remain unfilled", "reason": "batch size limit"})
+            .to_string();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: &execution.id,
+            work_item_id: &origin.id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &payload,
+            idempotency_key: "routing-off-major",
+        },
+        ProposalApplyFlags::default()
+            .with_deferred_scope_classified_routing(false)
+            .with_major_deferred_scope_owner_gate(true),
+    )
+    .unwrap()
+    .unwrap();
+    let questions = db.list_operator_questions(&origin.id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 1);
+    assert!(db.list_candidates(&product.id).unwrap().is_empty());
 }

@@ -1848,6 +1848,23 @@ mod tests {
     /// appended just after commit — see the module doc on
     /// `crate::proposal_apply` for why that half can't be atomic too).
     #[test]
+    fn historical_followup_has_no_classification_parse_warning() {
+        let (_dir, db) = open_db();
+        let (execution_id, _) = execution_for_new_chore(&db, "Verify historical followup");
+        let conn = db.connect().unwrap();
+        let task = crate::deferred_scope::create_followup_in_tx(
+            &conn,
+            None,
+            &execution_id,
+            "historical-proposal",
+            "[deferred-scope] summary=\"Additional verification\" reason=\"Needs access\"",
+        )
+        .unwrap();
+        assert!(task.description.contains("Additional verification"));
+        assert!(!task.description.contains("Parse warning"), "{}", task.description);
+    }
+
+    #[test]
     fn auto_apply_deferred_scope_later_creates_candidate_and_appends_audit_line_without_creating_task() {
         let (_dir, db) = open_db();
         let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");

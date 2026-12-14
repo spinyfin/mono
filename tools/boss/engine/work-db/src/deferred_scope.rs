@@ -74,20 +74,29 @@ pub(crate) fn deferral_source_proposal_and_finding(source_key: &str) -> Option<(
     }
 }
 
-/// Collapse whitespace and replace double quotes with single quotes so a
-/// `[deferred-scope]` marker stays a single well-formed line.
-pub(crate) fn sanitize_marker_field(raw: &str) -> String {
-    DeferredScopeProposalPayload::sanitize_marker_field(raw)
+/// Collapse whitespace and strip double quotes so a `[deferred-scope]` marker
+/// stays a single well-formed line.
+pub(crate) use boss_protocol::sanitize_marker_field;
+
+/// Historical marker for legacy test fixtures.
+#[cfg(test)]
+fn marker_line(summary: &str, reason: &str) -> String {
+    DeferredScopeProposalPayload::builder()
+        .summary(summary)
+        .reason(reason)
+        .build()
+        .marker_line()
 }
 
-/// Historical `[deferred-scope] summary="…" reason="…"` marker.
-pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
-    DeferredScopeProposalPayload::format_marker_line(summary, reason, None)
-}
-
-/// Historical [`marker_line`] naming one review finding.
+/// Historical marker naming one review finding in legacy test fixtures.
+#[cfg(test)]
 pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
-    DeferredScopeProposalPayload::format_marker_line(summary, reason, Some(finding_id))
+    boss_protocol::DeferredScopeProposalPayload::builder()
+        .summary(summary)
+        .reason(reason)
+        .finding(finding_id)
+        .build()
+        .marker_line()
 }
 
 /// The review finding named by the first `[deferred-scope]` marker in `text`.
@@ -255,10 +264,18 @@ pub fn parse_classified_marker(marker_line: &str) -> std::result::Result<Classif
     })
 }
 
-/// `[deferred-scope]` is well-formed when the line satisfies the classified
-/// marker contract (`category="later"|"blocked"`, `summary="…"`, `reason="…"`,
-/// plus `blocker_kind="…"` and `unblock="…"` when `category="blocked"`).
+/// Historical markers require summary and reason. Markers with a category
+/// additionally satisfy the classified contract, including blocker kind and
+/// unblock condition for blocked declarations.
 fn validate_deferred_scope_fields(rest: &str) -> Option<String> {
+    if !rest.contains("category=") {
+        let missing: Vec<_> = ["summary", "reason"]
+            .into_iter()
+            .filter(|key| extract_quoted(rest, key).is_none_or(|value| value.trim().is_empty()))
+            .map(|key| format!("{key}= missing or empty"))
+            .collect();
+        return (!missing.is_empty()).then(|| missing.join("; "));
+    }
     parse_classified_marker(&format!("{DEFERRED_SCOPE_MARKER} {}", rest.trim())).err()
 }
 
@@ -578,15 +595,15 @@ mod tests {
     }
 
     #[test]
-    fn marker_without_category_is_rejected_with_clear_error() {
+    fn historical_marker_is_well_formed_but_not_classified() {
         let legacy = "[deferred-scope] summary=\"wiring for the third data source\" reason=\"needs Buildkite access\"";
         let err = parse_classified_marker(legacy).expect_err("category-less marker must be rejected");
         assert!(err.contains("category= missing"), "error: {err}");
 
         let items = detect_deferred_scope_items(legacy);
         assert_eq!(items.len(), 1);
-        assert!(!items[0].is_well_formed());
-        assert!(items[0].parse_warning.as_deref().unwrap().contains("category= missing"));
+        assert!(items[0].is_well_formed());
+        assert!(items[0].parse_warning.is_none());
     }
 
     #[test]
@@ -611,7 +628,6 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(!items[0].is_well_formed());
         let warning = items[0].parse_warning.as_deref().unwrap();
-        assert!(warning.contains("category"), "warning: {warning}");
         assert!(warning.contains("summary"), "warning: {warning}");
         assert!(warning.contains("reason"), "warning: {warning}");
     }
@@ -696,6 +712,10 @@ mod tests {
 
         let plain = marker_line(summary, reason);
         let expected_plain = DeferredScopeProposalPayload {
+            category: None,
+            blocker_kind: None,
+            question: None,
+            unblock_condition: None,
             finding: None,
             summary: summary.to_owned(),
             reason: reason.to_owned(),
@@ -705,6 +725,10 @@ mod tests {
 
         let with_finding = finding_marker_line(summary, reason, finding);
         let expected_with_finding = DeferredScopeProposalPayload {
+            category: None,
+            blocker_kind: None,
+            question: None,
+            unblock_condition: None,
             finding: Some(finding.to_owned()),
             summary: summary.to_owned(),
             reason: reason.to_owned(),

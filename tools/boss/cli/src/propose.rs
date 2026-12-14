@@ -1510,8 +1510,8 @@ fn deferred_scope_payload_from_args(
     args: DeferredScopeArgs,
 ) -> Result<boss_protocol::DeferredScopeProposalPayload, CliError> {
     use boss_protocol::{
-        ChoiceDisposition, DeferredScopeBlockerKind, DeferredScopeCategory, DeferredScopeProposalPayload,
-        OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
+        DeferredScopeBlockerKind, DeferredScopeCategory, DeferredScopeProposalPayload, OperatorAnswerType,
+        OperatorQuestion,
     };
 
     let category = DeferredScopeCategory::from(args.category);
@@ -1588,31 +1588,12 @@ fn deferred_scope_payload_from_args(
                         OperatorAnswerType::YesNo
                     }
                     "multiple-choice" => {
-                        if args.choices.len() < 2 {
-                            return Err(CliError::usage(
-                                "--answer-type multiple-choice requires at least two --choices values",
-                            ));
-                        }
-                        if !args.dispositions.is_empty() && args.dispositions.len() != args.choices.len() {
-                            return Err(CliError::usage(format!(
-                                "--dispositions count ({}) must match --choices count ({})",
-                                args.dispositions.len(),
-                                args.choices.len()
-                            )));
-                        }
-                        let mut options = Vec::with_capacity(args.choices.len());
-                        for (idx, label) in args.choices.iter().enumerate() {
-                            let disposition = match args.dispositions.get(idx) {
-                                Some(raw) => raw
-                                    .trim()
-                                    .parse::<ChoiceDisposition>()
-                                    .map_err(|msg| CliError::usage(format!("--dispositions: {msg}")))?,
-                                None => ChoiceDisposition::Resume,
-                            };
-                            options.push(OperatorChoiceOption::new(label.trim().to_owned(), disposition));
-                        }
-                        OperatorAnswerType::validate_worker_options(&options)
-                            .map_err(|msg| CliError::usage(format!("--choices: {msg}")))?;
+                        let dispositions = if args.dispositions.is_empty() {
+                            vec!["resume".to_owned(); args.choices.len()]
+                        } else {
+                            args.dispositions.clone()
+                        };
+                        let options = worker_choice_options(&args.choices, &dispositions, &[], &[])?;
                         OperatorAnswerType::multiple_choice(options)
                     }
                     other => return Err(CliError::usage(format!("unsupported --answer-type `{other}`"))),
@@ -1660,6 +1641,61 @@ pub(crate) fn read_queue_ci_evidence(
 /// Assemble the blocked declaration's question from its flags. clap has
 /// already enforced which flags must travel together; what it cannot express
 /// is that the two question shapes exclude each other's flags.
+fn worker_choice_options(
+    choices: &[String],
+    dispositions: &[String],
+    choice_addendums: &[String],
+    choice_targets: &[String],
+) -> Result<Vec<boss_protocol::OperatorChoiceOption>, CliError> {
+    if dispositions.len() != choices.len() {
+        return Err(CliError::usage(format!(
+            "--dispositions count ({}) must match --choices count ({})",
+            dispositions.len(),
+            choices.len()
+        )));
+    }
+    if !choice_addendums.is_empty() && choice_addendums.len() != choices.len() {
+        return Err(CliError::usage(format!(
+            "--choice-addendums count ({}) must match --choices count ({})",
+            choice_addendums.len(),
+            choices.len()
+        )));
+    }
+    if !choice_targets.is_empty() && choice_targets.len() != choices.len() {
+        return Err(CliError::usage(format!(
+            "--choice-targets count ({}) must match --choices count ({})",
+            choice_targets.len(),
+            choices.len()
+        )));
+    }
+    let mut options = Vec::with_capacity(choices.len());
+    for (idx, (raw_label, raw_disposition)) in choices.iter().zip(dispositions).enumerate() {
+        let disposition = raw_disposition
+            .trim()
+            .parse::<boss_protocol::ChoiceDisposition>()
+            .map_err(|message| CliError::usage(format!("--dispositions: {message}")))?;
+        let addendum = choice_addendums
+            .get(idx)
+            .map(|raw| raw.trim())
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(str::to_owned);
+        let target = choice_targets
+            .get(idx)
+            .map(|raw| raw.trim())
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(str::to_owned);
+        options.push(boss_protocol::OperatorChoiceOption {
+            disposition,
+            label: raw_label.trim().to_owned(),
+            addendum,
+            target,
+        });
+    }
+    boss_protocol::OperatorAnswerType::validate_worker_options(&options)
+        .map_err(|message| CliError::usage(format!("--choices: {message}")))?;
+    Ok(options)
+}
+
 fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protocol::OperatorQuestion>, CliError> {
     let question = args.question.clone();
     let answer_type = args.answer_type.as_deref();
@@ -1742,52 +1778,7 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
             ))
         }
         Some("multiple-choice") => {
-            if dispositions.len() != choices.len() {
-                return Err(CliError::usage(format!(
-                    "--dispositions count ({}) must match --choices count ({})",
-                    dispositions.len(),
-                    choices.len()
-                )));
-            }
-            if !choice_addendums.is_empty() && choice_addendums.len() != choices.len() {
-                return Err(CliError::usage(format!(
-                    "--choice-addendums count ({}) must match --choices count ({})",
-                    choice_addendums.len(),
-                    choices.len()
-                )));
-            }
-            if !choice_targets.is_empty() && choice_targets.len() != choices.len() {
-                return Err(CliError::usage(format!(
-                    "--choice-targets count ({}) must match --choices count ({})",
-                    choice_targets.len(),
-                    choices.len()
-                )));
-            }
-            let mut options = Vec::with_capacity(choices.len());
-            for (idx, (raw_label, raw_disposition)) in choices.into_iter().zip(dispositions).enumerate() {
-                let disposition = raw_disposition
-                    .trim()
-                    .parse::<boss_protocol::ChoiceDisposition>()
-                    .map_err(|message| CliError::usage(format!("--dispositions: {message}")))?;
-                let addendum = choice_addendums
-                    .get(idx)
-                    .map(|raw| raw.trim())
-                    .filter(|trimmed| !trimmed.is_empty())
-                    .map(str::to_owned);
-                let target = choice_targets
-                    .get(idx)
-                    .map(|raw| raw.trim())
-                    .filter(|trimmed| !trimmed.is_empty())
-                    .map(str::to_owned);
-                options.push(boss_protocol::OperatorChoiceOption {
-                    disposition,
-                    label: raw_label.trim().to_owned(),
-                    addendum,
-                    target,
-                });
-            }
-            boss_protocol::OperatorAnswerType::validate_worker_options(&options)
-                .map_err(|message| CliError::usage(format!("--choices: {message}")))?;
+            let options = worker_choice_options(&choices, &dispositions, &choice_addendums, &choice_targets)?;
             Ok(question.map(|text| boss_protocol::OperatorQuestion {
                 text,
                 answer_type: boss_protocol::OperatorAnswerType::multiple_choice(options),

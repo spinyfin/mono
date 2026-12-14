@@ -434,19 +434,12 @@ fn deferred_declarations_for(work_db: &WorkDb, work_item_id: &str) -> Vec<String
                 match serde_json::from_str::<DeferredScopeProposalPayload>(&proposal.payload_json) {
                     Ok(payload) => out.push(payload.marker_line()),
                     Err(err) => {
-                        if let Ok(legacy) = serde_json::from_str::<serde_json::Value>(&proposal.payload_json)
-                            && let Some(summary) = legacy.get("summary").and_then(serde_json::Value::as_str)
-                            && let Some(reason) = legacy.get("reason").and_then(serde_json::Value::as_str)
-                        {
-                            out.push(format!("[deferred-scope] summary=\"{summary}\" reason=\"{reason}\""));
-                        } else {
-                            tracing::warn!(
-                                work_item_id,
-                                proposal_id = %proposal.id,
-                                error = %err,
-                                "pr_review: deferred-scope proposal payload did not parse; dropping from brief packet"
-                            );
-                        }
+                        tracing::warn!(
+                            work_item_id,
+                            proposal_id = %proposal.id,
+                            error = %err,
+                            "pr_review: deferred-scope proposal payload did not parse; dropping from brief packet"
+                        );
                     }
                 }
             }
