@@ -24,6 +24,31 @@ use super::{Connection, Result};
 pub(super) const MIGRATION_ID: &str = "20261121_1800_recurring_read_indexes";
 pub(super) const PERIODIC_SWEEP_MIGRATION_ID: &str = "20261122_0630_work_db_periodic_sweep_indexes";
 
+/// Indexes for per-card board runtime reads:
+/// - `work_executions_live_work_item_idx` is a tiny partial index holding only
+///   live (`running` / `waiting_human`) non-progression executions so
+///   `query_live_execution_for_work_item` avoids scanning terminal history and
+///   building a temp B-tree on every non-live board card.
+/// - `work_runs_execution_latest_idx` covers `query_latest_run`
+///   (`execution_id`, `created_at`, `id`, `status`) so per-card latest-run
+///   lookups avoid both table lookups and a temp B-tree for `id DESC`.
+pub(super) const BOARD_RUNTIME_INDEXES_MIGRATION_ID: &str = "20261214_0437_board_runtime_indexes";
+
+pub(super) const BOARD_RUNTIME_INDEXES_SQL: &str = "
+    CREATE INDEX IF NOT EXISTS work_executions_live_work_item_idx
+        ON work_executions(work_item_id, created_at, id)
+        WHERE kind != 'progression' AND status IN ('running', 'waiting_human');
+    CREATE INDEX IF NOT EXISTS work_runs_execution_latest_idx
+        ON work_runs(execution_id, created_at, id, status);";
+
+const BOARD_RUNTIME_INDEXES_ANALYZE_SQL: &str = "
+    ANALYZE work_executions_live_work_item_idx;
+    ANALYZE work_runs_execution_latest_idx;";
+
+pub(super) fn migrate_board_runtime_indexes(conn: &Connection) -> Result<()> {
+    apply_with_stat1_guard(conn, BOARD_RUNTIME_INDEXES_SQL, BOARD_RUNTIME_INDEXES_ANALYZE_SQL)
+}
+
 /// Partial index of live rows with a durable merge-queue projection, so the
 /// merge poller's per-pass membership read follows the live queue.
 pub(super) const MERGE_QUEUE_INDEX_MIGRATION_ID: &str = "20261122_1600_tasks_merge_queue_live_idx";
@@ -236,6 +261,62 @@ mod tests {
         assert!(
             ready_stats > 0,
             "upgrading a never-analyzed database must still populate sqlite_stat1 for pre-existing indexes"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn board_runtime_indexes_upgrade_and_eliminate_temp_btrees() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS work_executions_live_work_item_idx;
+                 DROP INDEX IF EXISTS work_runs_execution_latest_idx;",
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM schema_migrations WHERE id = ?1",
+                [super::BOARD_RUNTIME_INDEXES_MIGRATION_ID],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let upgraded = crate::WorkDb::open(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        let plan_of = |sql: &str| -> Vec<String> {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(["probe"], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        let live_plan = plan_of(crate::dispatch_helpers::QUERY_LIVE_EXECUTION_FOR_WORK_ITEM_SQL);
+        assert!(
+            live_plan
+                .iter()
+                .any(|step| step.contains("work_executions_live_work_item_idx")),
+            "{live_plan:#?}"
+        );
+        assert!(
+            live_plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "{live_plan:#?}"
+        );
+
+        let run_plan = plan_of(crate::dispatch_helpers::QUERY_LATEST_RUN_SQL);
+        assert!(
+            run_plan
+                .iter()
+                .any(|step| step.contains("COVERING INDEX work_runs_execution_latest_idx")),
+            "{run_plan:#?}"
+        );
+        assert!(
+            run_plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "{run_plan:#?}"
         );
         drop(dir);
     }

@@ -779,19 +779,19 @@ pub(crate) fn dispatch_retry_at_for_execution(execution: &WorkExecution, now_sec
     }
 }
 
-pub(crate) fn query_latest_run(conn: &Connection, execution_id: &str) -> Result<Option<(String, String)>> {
-    conn.prepare_cached(
-        "SELECT id, status
+pub(crate) const QUERY_LATEST_RUN_SQL: &str = "SELECT id, status
          FROM work_runs
          WHERE execution_id = ?1
          ORDER BY created_at DESC, id DESC
-         LIMIT 1",
-    )?
-    .query_row([execution_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })
-    .optional()
-    .map_err(Into::into)
+         LIMIT 1";
+
+pub(crate) fn query_latest_run(conn: &Connection, execution_id: &str) -> Result<Option<(String, String)>> {
+    conn.prepare_cached(QUERY_LATEST_RUN_SQL)?
+        .query_row([execution_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()
+        .map_err(Into::into)
 }
 
 /// A `progression` run is bound to the stuck item it is unsticking, but it is
@@ -828,25 +828,25 @@ pub(crate) fn query_latest_execution_for_work_item(
 /// answer "is this work item already being worked?" must key off this,
 /// not the latest row. Mirrors the status set of the method
 /// [`WorkDb::get_live_execution_for_work_item`].
-pub(crate) fn query_live_execution_for_work_item(
-    conn: &Connection,
-    work_item_id: &str,
-) -> Result<Option<WorkExecution>> {
-    conn.prepare_cached(
-        "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
+pub(crate) const QUERY_LIVE_EXECUTION_FOR_WORK_ITEM_SQL: &str = "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                 cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                 created_at, started_at, finished_at,
                 pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition
-         FROM work_executions
+         FROM work_executions INDEXED BY work_executions_live_work_item_idx
          WHERE work_item_id = ?1
            AND kind != 'progression'
            AND status IN ('running', 'waiting_human')
          ORDER BY created_at DESC, id DESC
-         LIMIT 1",
-    )?
-    .query_row([work_item_id], map_execution)
-    .optional()
-    .map_err(Into::into)
+         LIMIT 1";
+
+pub(crate) fn query_live_execution_for_work_item(
+    conn: &Connection,
+    work_item_id: &str,
+) -> Result<Option<WorkExecution>> {
+    conn.prepare_cached(QUERY_LIVE_EXECUTION_FOR_WORK_ITEM_SQL)?
+        .query_row([work_item_id], map_execution)
+        .optional()
+        .map_err(Into::into)
 }
 
 /// Most-recent execution for `work_item_id` whose status is NOT

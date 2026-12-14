@@ -260,11 +260,16 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
 
     let mut stmt = conn.prepare(
         "SELECT e.id, e.work_item_id, e.kind, e.status, e.created_at, e.started_at,
-                (SELECT r.id FROM work_runs r WHERE r.execution_id = e.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1),
-                (SELECT r.status FROM work_runs r WHERE r.execution_id = e.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                CASE WHEN e.status IN ('running', 'waiting_human') THEN
+                    (SELECT r.id FROM work_runs r WHERE r.execution_id = e.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                END,
+                CASE WHEN e.status IN ('running', 'waiting_human') THEN
+                    (SELECT r.status FROM work_runs r WHERE r.execution_id = e.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                END
          FROM work_executions e
          WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
            AND e.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')
+           AND (e.status IN ('running', 'waiting_human') OR e.kind = 'revision_implementation')
          ORDER BY e.created_at ASC, e.id ASC",
     )?;
     let rows = stmt.query_map([&open_members], |row| {

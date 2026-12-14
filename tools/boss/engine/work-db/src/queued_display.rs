@@ -145,27 +145,27 @@ pub(super) fn for_execution(
 /// to retries of the current pending execution.
 fn previous_abnormal_outcome(conn: &Connection, execution: &WorkExecution) -> Result<Option<(String, Option<String>)>> {
     let current_run: Option<(String, Option<String>)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT status, finished_at FROM work_runs
              WHERE execution_id = ?1
              ORDER BY created_at DESC, id DESC LIMIT 1",
-            params![execution.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        )?
+        .query_row(params![execution.id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((status, finished_at)) = current_run {
         return Ok(abnormal_outcome(status, finished_at));
     }
     let previous: Option<(String, Option<String>, String)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT CASE WHEN e.cancel_reason IN ('waiting for prerequisites', 'dependency blocked') THEN 'completed' ELSE e.status END, e.finished_at, e.kind
              FROM work_executions e
              WHERE e.work_item_id = ?1 AND e.id != ?2
                AND (e.created_at < ?3 OR (e.created_at = ?3 AND e.id < ?2))
              ORDER BY e.created_at DESC, e.id DESC LIMIT 1",
-            params![execution.work_item_id, execution.id, execution.created_at],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        )?
+        .query_row(params![execution.work_item_id, execution.id, execution.created_at], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
     let Some((status, finished_at, kind)) = previous else {
         return Ok(None);

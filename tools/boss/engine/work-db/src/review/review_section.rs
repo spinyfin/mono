@@ -153,6 +153,11 @@ pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chore
 /// `revision_implementation` writer. Running and waiting_human writers are
 /// already the owner's turn or in-progress work; they do not fold a question.
 fn family_writer_live_by_id(conn: &Connection, tasks: &[Task], chores: &[Task]) -> HashSet<String> {
+    // `classify_review_section_for_family` only consults `family_writer_live`
+    // when a card has an open owner question; skip the query when none does.
+    if !tasks.iter().chain(chores).any(has_open_owner_question) {
+        return HashSet::new();
+    }
     let writers = revision_implementation_writers(conn, tasks).unwrap_or_else(|error| {
         tracing::warn!(?error, "Revision writer lookup for review section failed");
         Default::default()

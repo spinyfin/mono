@@ -1478,6 +1478,12 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            super::super::recurring_read_indexes::BOARD_RUNTIME_INDEXES_MIGRATION_ID,
+            Box::new(|c| {
+                super::super::recurring_read_indexes::migrate_board_runtime_indexes(c).unwrap();
+            }),
+        ));
+        steps.push((
             "20261120_1630_run_usage_unavailable",
             Box::new(|c| {
                 c.execute_batch("ALTER TABLE work_runs ADD COLUMN usage_unavailable TEXT DEFAULT 'No provider token usage observed'")

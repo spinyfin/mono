@@ -350,6 +350,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: queued_display::migrate,
         },
         Migration {
+            id: recurring_read_indexes::BOARD_RUNTIME_INDEXES_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: recurring_read_indexes::migrate_board_runtime_indexes,
+        },
+        Migration {
             id: cancel_provenance::MIGRATION_ID.into(),
             legacy_version: None,
             apply: cancel_provenance::migrate,
