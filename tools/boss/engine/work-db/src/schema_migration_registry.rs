@@ -1233,6 +1233,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: cost_report_db::migrate_duration_window_index,
         },
         Migration {
+            id: cost_report_db::EXPERIMENT_DURATION_INDEXES_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: cost_report_db::migrate_experiment_duration_indexes,
+        },
+        Migration {
             id: "20261029_0735_work_executions_item_kind_status_finished_idx".into(),
             legacy_version: None,
             apply: |conn| {

@@ -45,8 +45,8 @@ pub struct ExperimentExecutionCohort<'a> {
     pub family_enrolments: &'a [FamilyEnrolmentRecord],
     /// Executions the duration window dropped as outside the affected stage.
     /// Counted here so the SQL load can stay on the selected stage without
-    /// losing the named exclusion. None means the ledger detail read was omitted.
-    pub off_stage_executions: Option<u64>,
+    /// losing the named exclusion.
+    pub off_stage_executions: u64,
 }
 
 #[derive(Default)]
@@ -307,8 +307,8 @@ pub fn build_experiment_execution_outcomes(
         };
         record_excluded_family(&mut exclusions, reason, root);
     }
-    if let Some(count) = cohort.off_stage_executions {
-        exclusions.entry(STAGE_NOT_AFFECTED).or_default().executions += count;
+    if cohort.off_stage_executions > 0 {
+        exclusions.entry(STAGE_NOT_AFFECTED).or_default().executions += cohort.off_stage_executions;
     }
     let mut selected_records = records.clone();
     selected_records.duration_executions = selected_executions;
@@ -360,12 +360,6 @@ pub fn build_experiment_execution_outcomes(
             }
         },
     );
-    if cohort.off_stage_executions.is_none() {
-        report.notes.push(UsageNote {
-            code: "duration_ledger_detail_unavailable".to_owned(),
-            detail: "The family ledger has at least 256 roots: off-stage execution counts are unknown and key-less family executions are not included in duration distributions.".to_owned(),
-        });
-    }
     if let Some(tally) = exclusions.get(PREDICATE_NOT_RECORDED) {
         let since = QualificationSource::ExperimentMatches
             .recorded_since_utc()
@@ -613,7 +607,7 @@ mod tests {
                 experiment: "alpha",
                 focus: None,
                 family_enrolments: &family_enrolments,
-                off_stage_executions: Some(0),
+                off_stage_executions: 0,
             },
         )
     }
@@ -766,7 +760,7 @@ mod tests {
             experiment: "alpha",
             focus: None,
             family_enrolments: &family_enrolments,
-            off_stage_executions: Some(0),
+            off_stage_executions: 0,
         };
         let r = build_experiment_execution_outcomes(&q, &records, Some(100), &events, cohort);
         let g = &r
@@ -935,7 +929,7 @@ mod tests {
                 experiment: "alpha",
                 focus: None,
                 family_enrolments: &enrolments,
-                off_stage_executions: Some(0),
+                off_stage_executions: 0,
             },
         );
         assert!(r.groups.is_empty());
@@ -1005,7 +999,7 @@ mod tests {
                 experiment: "alpha",
                 focus: Some(focus),
                 family_enrolments: &family_enrolments,
-                off_stage_executions: Some(0),
+                off_stage_executions: 0,
             },
         );
         assert_eq!(r.groups.len(), 2);
@@ -1035,7 +1029,7 @@ mod tests {
                 experiment: "alpha",
                 focus: None,
                 family_enrolments: &family_enrolments,
-                off_stage_executions: Some(4),
+                off_stage_executions: 4,
             },
         );
         assert_eq!(exclusion_counts(&r)[STAGE_NOT_AFFECTED], (0, 4));
@@ -1057,7 +1051,7 @@ mod tests {
                 experiment: "alpha",
                 focus: None,
                 family_enrolments: &enrolments,
-                off_stage_executions: Some(0),
+                off_stage_executions: 0,
             },
         );
         assert_eq!(exclusion_counts(&r)[FAMILY_NOT_ENROLLED], (1, 0));

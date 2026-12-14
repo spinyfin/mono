@@ -401,8 +401,15 @@ fn experiment_arms_migration_upgrades_a_database_without_the_column() {
     record(&db, &execution.id, Some(TREATED));
     let conn = db.connect().unwrap();
     conn.execute_batch(
-        "ALTER TABLE work_executions DROP COLUMN experiment_arms;
-        DELETE FROM schema_migrations WHERE id = '20261127_2050_execution_experiment_arms';",
+        "DROP INDEX IF EXISTS work_executions_experiment_arms_window_idx;
+        DROP INDEX IF EXISTS work_executions_null_arms_work_item_idx;
+        DROP INDEX IF EXISTS work_executions_null_arms_owner_task_idx;
+        DROP INDEX IF EXISTS work_runs_duration_covering_idx;
+        ALTER TABLE work_executions DROP COLUMN experiment_arms;
+        DELETE FROM schema_migrations WHERE id IN (
+            '20261127_2050_execution_experiment_arms',
+            '20261214_0125_work_executions_experiment_duration_indexes'
+        );",
     )
     .unwrap();
     drop(conn);

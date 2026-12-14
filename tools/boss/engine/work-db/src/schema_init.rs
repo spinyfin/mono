@@ -1472,6 +1472,12 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            super::super::cost_report_db::EXPERIMENT_DURATION_INDEXES_MIGRATION_ID,
+            Box::new(|c| {
+                super::super::cost_report_db::migrate_experiment_duration_indexes(c).unwrap();
+            }),
+        ));
+        steps.push((
             "20261120_1630_run_usage_unavailable",
             Box::new(|c| {
                 c.execute_batch("ALTER TABLE work_runs ADD COLUMN usage_unavailable TEXT DEFAULT 'No provider token usage observed'")
