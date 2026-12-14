@@ -403,7 +403,6 @@ def _group_input_chunks(group, cwd, written_files, shell_vars):
 
 
 _JQ_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_JQ_VAR_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _JQ_ARGS_NAMED_RE = re.compile(
     r"^\$ARGS\.named(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[['\"]([^'\"]+)['\"]\])?$"
 )
@@ -440,6 +439,7 @@ def _scan_jq_string(text, index):
                         interpolated = interpolated or inner_interp
                         if decoded is None:
                             return None, end, interpolated
+                        chunks.append(decoded)
                         index = end
                         continue
                     if text[index] == "(":
@@ -553,73 +553,54 @@ def _jq_unwrap_parens(expr):
     return text
 
 
-def _jq_expr_uses_input(expr):
-    """True when `.` is the jq input document rather than `$ARGS.named` field access."""
-    blanked = []
+def _jq_string_literals(expr):
+    """Decode literal portions, including strings that contain jq interpolation."""
+    literals = []
     index = 0
     while index < len(expr):
         if expr[index] == '"':
             decoded, end, _ = _scan_jq_string(expr, index)
-            if decoded is None:
-                blanked.append(expr[index:])
-                break
-            blanked.append(" " * (end - index))
+            if decoded is not None:
+                literals.append(decoded)
             index = end
-            continue
-        blanked.append(expr[index])
-        index += 1
-    return re.search(r"(?<![A-Za-z0-9_])\.", "".join(blanked)) is not None
+        else:
+            index += 1
+    # Concatenation can split the operation keyword from its guarded field.
+    return literals + ["".join(literals)]
 
 
 def _jq_expr_query_sources(expr):
-    """Return (arg_names, uses_input, string_literals) for a jq query-field expression."""
+    """Return (arg_names, uses_input, literals); None names means all bindings."""
     expr = _jq_unwrap_parens(expr)
-    if not expr:
-        return set(), True, []
-    match = _JQ_ARGS_NAMED_RE.match(expr)
+    literals = _jq_string_literals(expr)
+    match = _JQ_ARGS_NAMED_RE.fullmatch(expr)
     if match:
         key = match.group(1) or match.group(2) or "query"
-        return {key}, False, []
+        return {key}, False, literals
     match = re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)", expr)
-    if match:
-        name = match.group(1)
-        return (set() if name == "ARGS" else {name}), False, []
+    if match and match.group(1) != "ARGS":
+        return {match.group(1)}, False, literals
     if expr.startswith('"'):
         decoded, end, interpolated = _scan_jq_string(expr, 0)
         if decoded is not None and end == len(expr) and not interpolated:
-            return set(), False, [decoded]
-    if expr == "." or (expr.startswith(".") and not expr.startswith("..")):
-        return set(), True, []
-    arg_names = {name for name in _JQ_VAR_RE.findall(expr) if name != "ARGS"}
-    return arg_names, _jq_expr_uses_input(expr), []
+            return set(), False, literals
+    # Unknown expressions may transform any binding or input into the query.
+    return None, True, literals
 
 
 def jq_filter_query_sources(filter_text):
-    """Which `--arg` names, stdin, and string literals feed the output `query` field."""
+    """Exclude sources only for a complete, understood output constructor."""
     if not filter_text or not filter_text.strip():
-        return set(), True, []
-    stripped = filter_text.strip()
-    if stripped.startswith("{"):
-        try:
-            parsed = json.loads(stripped)
-        except ValueError:
-            parsed = None
-        else:
-            if isinstance(parsed, dict):
-                query = parsed.get("query")
-                literals = [query] if isinstance(query, str) else []
-                return set(), False, literals
-    if stripped == ".":
-        return set(), True, []
+        return None, True, []
+    stripped = _jq_unwrap_parens(filter_text)
     if stripped == "$ARGS.named":
         return {"query"}, False, []
-    start = _skip_ws(stripped, 0)
-    fields, _end = _parse_jq_object_fields(stripped, start)
-    if fields is None:
-        return set(), True, []
-    if "query" not in fields:
-        return set(), True, []
-    return _jq_expr_query_sources(fields["query"])
+    fields, end = _parse_jq_object_fields(stripped, 0)
+    if fields is not None and _skip_ws(stripped, end) == len(stripped):
+        if "query" not in fields:
+            return set(), False, []
+        return _jq_expr_query_sources(fields["query"])
+    return None, True, _jq_string_literals(stripped)
 
 
 def parse_jq_invocation(args):
@@ -726,27 +707,31 @@ def _named_jq_document(kind, value, cwd, written_files, shell_vars):
     return value
 
 
-def collect_jq_query_texts(rest, group, cwd, written_files, shell_vars):
+def collect_jq_query_texts(rest, group, cwd, written_files, shell_vars, pipe_input):
     """Collect GraphQL documents from a piped `jq` that builds a `{query, variables}` payload."""
     parsed = parse_jq_invocation(rest[1:])
     filter_text = parsed["filter"]
     if parsed["from_file"]:
-        filter_text = read_local_file(parsed["from_file"], cwd, written_files)
+        path = expand_vars(parsed["from_file"], shell_vars, cwd, written_files)
+        filter_text = read_local_file(path, cwd, written_files)
     arg_names, uses_input, literals = jq_filter_query_sources(filter_text)
     chunks = list(literals)
-    for name in arg_names:
+    for name in parsed["named"] if arg_names is None else arg_names:
         binding = parsed["named"].get(name)
         if binding is None:
             continue
         kind, value = binding
+        value = expand_vars(value, shell_vars, cwd, written_files)
         document = _named_jq_document(kind, value, cwd, written_files, shell_vars)
         if document:
             chunks.append(document)
     if uses_input and not parsed["null_input"]:
+        chunks.extend(pipe_input)
         chunks.extend(_group_input_chunks(group, cwd, written_files, shell_vars))
         for path in parsed["file_args"]:
             if path == "-":
                 continue
+            path = expand_vars(path, shell_vars, cwd, written_files)
             content = read_local_file(path, cwd, written_files)
             if content:
                 chunks.append(content)
@@ -755,20 +740,20 @@ def collect_jq_query_texts(rest, group, cwd, written_files, shell_vars):
 
 def collect_stdin_texts(group, cwd, written_files, shell_vars=None):
     """Collect heredoc, here-string, input-redirection, and piped upstream texts for stdin."""
-    chunks = _group_input_chunks(group, cwd, written_files, shell_vars)
+    direct_input = _group_input_chunks(group, cwd, written_files, shell_vars)
+    chunks = []
     for upstream in getattr(group, "pipe_sources", []):
-        up_rest = [
-            expand_vars(tok, shell_vars, cwd, written_files)
-            for tok in peel_keywords_and_prefixes(upstream)
-        ]
+        raw_rest = peel_keywords_and_prefixes(upstream)
+        up_rest = [expand_vars(tok, shell_vars, cwd, written_files) for tok in raw_rest]
         if not up_rest:
             chunks.extend(_group_input_chunks(upstream, cwd, written_files, shell_vars))
             continue
         prog = os.path.basename(up_rest[0])
         if prog == "jq":
-            chunks.extend(collect_jq_query_texts(
-                up_rest, upstream, cwd, written_files, shell_vars
-            ))
+            # Keep jq's lexical bindings intact; expand only values and paths.
+            chunks = collect_jq_query_texts(
+                raw_rest, upstream, cwd, written_files, shell_vars, chunks
+            )
             continue
         chunks.extend(_group_input_chunks(upstream, cwd, written_files, shell_vars))
         if prog == "cat":
@@ -804,7 +789,7 @@ def collect_stdin_texts(group, cwd, written_files, shell_vars=None):
                     continue
                 if isinstance(parsed, dict) and isinstance(parsed.get("query"), str):
                     chunks.append(stripped)
-    return chunks
+    return direct_input + chunks
 
 
 def extract_graphql_documents(text):
