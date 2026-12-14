@@ -913,10 +913,11 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     // looks up pending pre-merge review admission, GitHub conflict-dequeue
     // rows on active requests, and the revision that ended a request. Combined
     // harness measurement: 5,650,727 board steps and 32,177 queued-display
-    // steps. The queued-display baseline also reflects execution rows loading
-    // the dispatch wait, launch and progression columns the CLI now renders;
-    // each pending task's runtime reads its executions through that wider
-    // column list.
+    // steps. Heads now come from the existing task row read, without a
+    // dedicated tasks.pr_head_sha lookup. The queued-display baseline also
+    // reflects execution rows loading the dispatch wait, launch and progression
+    // columns the CLI now renders; each pending task runtime reads its
+    // executions through that wider column list.
     // Both measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
     const BASELINE_BOARD_STEPS: usize = 5_650_727;
