@@ -434,6 +434,54 @@ async fn confinement_refuses_non_infra_retry_for_background_coordinator() {
     );
 }
 
+/// A long `--keep_going` build log (shape of mono#4686's linux
+/// `bazel-build-test` job) whose only failed actions ended in Bazel exit 34,
+/// printed more than the classifier's trailing window before the generic
+/// `ERROR: Build did NOT complete successfully` summary.
+fn early_exit_34_log() -> String {
+    let mut log = String::from(
+        "--- [bazel-build] building and checking Clippy\n\
+ERROR: /var/lib/buildkite-agent/builds/zoologist-2/spinyfin/mono/tools/boss/engine/driver/BUILD.bazel:5:13: Compiling Rust rlib //tools/boss/engine/driver:driver (Rustc) failed: (Exit 34): Multiple errors during bulk transfer: io.grpc.StatusRuntimeException: DEADLINE_EXCEEDED: CallOptions deadline exceeded after 59.999926149s.\n\
+ERROR: /var/lib/buildkite-agent/builds/zoologist-2/spinyfin/mono/tools/boss/engine/driver/BUILD.bazel:40:10: Compiling Rust bin //tools/boss/engine/driver:driver_test (Rustc) failed: (Exit 34): Multiple errors during bulk transfer: Missing digest: 2e5308e375ddf1fc139c646e0826b73a92fcd65c9e5037e171f46dc622a3f8f8/4793476\n",
+    );
+    for n in 0..boss_ci_log_reader::transient::LOG_TAIL_LINES {
+        log.push_str(&format!("[{n} / 20,000] Compiling Rust rlib //pkg{n}:lib; 3s remote\n"));
+    }
+    log.push_str("INFO: Elapsed time: 912.114s\nERROR: Build did NOT complete successfully\n^^^ +++\n[bazel-build] build/Clippy FAILED\n");
+    log
+}
+
+#[tokio::test]
+async fn exit_34_targets_far_above_the_build_summary_are_retried_as_infra() {
+    let fx = BgCiFixture::new(
+        &early_exit_34_log(),
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-34")],
+        vec![bk_job("job-34", "bazel-build-test", "zoologist-2", 1)],
+    );
+
+    let read_reply = fx
+        .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+        .await;
+    assert_eq!(read_reply["type"], "ci_job_log", "{read_reply}");
+    assert_eq!(read_reply["log"]["classification"]["verdict"], "infra", "{read_reply}");
+    assert_eq!(
+        read_reply["log"]["classification"]["matched_signature"],
+        "bazel_exit_34"
+    );
+
+    let retry_reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "every failed target hit Bazel exit 34 remote transfer errors"
+        }))
+        .await;
+    assert_eq!(retry_reply["type"], "ci_job_retried", "{retry_reply}");
+    assert_eq!(retry_reply["receipt"]["matched_signature"], "bazel_exit_34");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn bg_retry_enforces_per_pr_job_hourly_rate_limit() {
     let fx = BgCiFixture::new(

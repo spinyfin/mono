@@ -1,0 +1,185 @@
+//! The bounded log text the CI failure classifier reads for one job.
+//!
+//! The classifier reads the last [`LOG_TAIL_LINES`] lines of a job log. A
+//! `--keep_going` Bazel build can print its per-action failures (for example
+//! `Compiling Rust rlib //pkg:lib (Rustc) failed: (Exit 34): Multiple errors
+//! during bulk transfer`) thousands of lines before the generic `ERROR: Build
+//! did NOT complete successfully` summary. A plain tail then holds only that
+//! summary, and the summary decides the verdict instead of the per-target
+//! exit codes. [`classifier_log`] keeps the tail and puts every earlier Bazel
+//! failure block in front of it, so the classifier sees each failed target's
+//! own line wherever it was printed.
+
+use crate::tail_lines;
+use crate::transient::LOG_TAIL_LINES;
+
+/// Most lines carried from before the tail, across all failure blocks.
+const MAX_CARRIED_LINES: usize = 2_000;
+
+/// Most lines carried from one failure block: its header plus the start of
+/// the action output Bazel prints under it (the rustc diagnostic, the
+/// remote-transfer exception, the disk-full message).
+const MAX_BLOCK_LINES: usize = 40;
+
+/// Classifier input for a cleaned (see
+/// [`crate::transient::clean_buildkite_log`]) full job log.
+///
+/// A log of at most [`LOG_TAIL_LINES`] lines is returned whole. A longer log
+/// returns the failure blocks found before the last [`LOG_TAIL_LINES`] lines,
+/// in log order and capped at [`MAX_CARRIED_LINES`], followed by those last
+/// lines.
+pub fn classifier_log(cleaned: &str) -> String {
+    let lines: Vec<&str> = cleaned.lines().collect();
+    if lines.len() <= LOG_TAIL_LINES {
+        return tail_lines(cleaned, LOG_TAIL_LINES);
+    }
+    let tail_start = lines.len() - LOG_TAIL_LINES;
+    let mut carried: Vec<&str> = Vec::new();
+    let mut idx = 0;
+    while idx < tail_start && carried.len() < MAX_CARRIED_LINES {
+        if !is_failure_header(lines[idx].trim()) {
+            idx += 1;
+            continue;
+        }
+        let end = block_end(&lines, idx, tail_start);
+        let room = MAX_CARRIED_LINES - carried.len();
+        carried.extend(lines[idx..end].iter().take(room));
+        idx = end;
+    }
+    carried.extend_from_slice(&lines[tail_start..]);
+    carried.join("\n")
+}
+
+/// A line that starts a Bazel failure block: an `ERROR:` action or target
+/// header, a failed or timed-out test target, or a compiler / checkleft
+/// `error[...]` diagnostic.
+fn is_failure_header(trimmed: &str) -> bool {
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("FAIL: //")
+        || trimmed.starts_with("TIMEOUT: //")
+        || trimmed.starts_with("error[")
+}
+
+/// End (exclusive) of the failure block starting at `start`: the next line
+/// Bazel prints on its own behalf (another header, an `INFO:` / `WARNING:`
+/// message, a progress line) or `limit`, whichever comes first, and never
+/// more than [`MAX_BLOCK_LINES`] lines.
+fn block_end(lines: &[&str], start: usize, limit: usize) -> usize {
+    let cap = limit.min(start + MAX_BLOCK_LINES);
+    (start + 1..cap)
+        .find(|&n| starts_bazel_message(lines[n].trim()))
+        .unwrap_or(cap)
+}
+
+fn starts_bazel_message(trimmed: &str) -> bool {
+    is_failure_header(trimmed)
+        || ["INFO:", "WARNING:", "FAILED:", "FAIL:", "TIMEOUT:", "Target ", "["]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transient::{JobEvidence, TransientSignal, Verdict, classify_job, clean_buildkite_log};
+
+    fn failed_job(log: String) -> JobEvidence {
+        JobEvidence {
+            state: "failed".to_owned(),
+            exit_status: Some(1),
+            signal_reason: None,
+            log_tail: Some(log),
+        }
+    }
+
+    /// Progress output a `--keep_going` build keeps printing after its first
+    /// failures, long enough to push them out of the trailing window.
+    fn progress(lines: usize) -> String {
+        (0..lines)
+            .map(|n| format!("[{n} / 20,000] Compiling Rust rlib //pkg{n}:lib; 3s remote\n"))
+            .collect()
+    }
+
+    /// The failed-target lines of the linux `bazel-build-test` job on mono
+    /// build 34967 (mono#4686): every failed action ended in Bazel exit 34,
+    /// and the job's last failure line was only the generic summary.
+    const EXIT_34_ACTIONS: &str = "\
+ERROR: /var/lib/buildkite-agent/builds/zoologist-2/spinyfin/mono/tools/boss/engine/driver/BUILD.bazel:5:13: Compiling Rust rlib //tools/boss/engine/driver:driver (Rustc) failed: (Exit 34): Multiple errors during bulk transfer: io.grpc.StatusRuntimeException: DEADLINE_EXCEEDED: CallOptions deadline exceeded after 59.999926149s. [closed=[], open=[[remote_addr=rbe.local/192.168.4.142:50051]]]
+ERROR: /var/lib/buildkite-agent/builds/zoologist-2/spinyfin/mono/tools/boss/build-provenance/BUILD.bazel:20:10: Compiling Rust bin //tools/boss/build-provenance:build-provenance_test (Rustc) failed: (Exit 34): Multiple errors during bulk transfer: io.grpc.StatusRuntimeException: DEADLINE_EXCEEDED: CallOptions deadline exceeded after 59.999931207s.
+ERROR: /var/lib/buildkite-agent/builds/zoologist-2/spinyfin/mono/tools/boss/build-provenance/BUILD.bazel:4:13: Compiling Rust rlib //tools/boss/build-provenance:build-provenance (RustcMetadata) failed: (Exit 34): Multiple errors during bulk transfer: io.grpc.StatusRuntimeException: DEADLINE_EXCEEDED: CallOptions deadline exceeded after 59.999902511s.
+ERROR: /var/lib/buildkite-agent/builds/zoologist-2/spinyfin/mono/tools/boss/engine/driver/BUILD.bazel:40:10: Compiling Rust bin //tools/boss/engine/driver:driver_test (Rustc) failed: (Exit 34): Multiple errors during bulk transfer: Missing digest: 2e5308e375ddf1fc139c646e0826b73a92fcd65c9e5037e171f46dc622a3f8f8/4793476
+";
+
+    const SUMMARY: &str = "\
+INFO: Elapsed time: 912.114s, Critical Path: 301.52s
+INFO: 14211 processes: 9120 remote cache hit, 5091 remote.
+ERROR: Build did NOT complete successfully
+^^^ +++
+[bazel-build] build/Clippy FAILED
+";
+
+    fn long_log(actions: &str) -> String {
+        format!(
+            "--- [bazel-build] building and checking Clippy\n{}{actions}{}{SUMMARY}",
+            progress(200),
+            progress(LOG_TAIL_LINES)
+        )
+    }
+
+    #[test]
+    fn exit_34_targets_before_the_tail_classify_the_job_as_infra() {
+        let log = clean_buildkite_log(&long_log(EXIT_34_ACTIONS));
+
+        // The trailing window alone holds only the generic summary.
+        assert!(matches!(
+            classify_job(&failed_job(tail_lines(&log, LOG_TAIL_LINES))),
+            Verdict::Deterministic { .. }
+        ));
+
+        match classify_job(&failed_job(classifier_log(&log))) {
+            Verdict::Transient { signal, evidence, .. } => {
+                assert_eq!(signal, TransientSignal::BazelExit34);
+                assert!(evidence.contains("//tools/boss/engine/driver:driver (Rustc) failed: (Exit 34)"));
+            }
+            other => panic!("expected infra bazel_exit_34, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_compile_error_before_the_tail_still_vetoes_exit_34() {
+        let actions = format!(
+            "{EXIT_34_ACTIONS}ERROR: /builds/mono/tools/boss/engine/core/BUILD.bazel:14:13: Compiling Rust rlib //tools/boss/engine/core:core (Rustc) failed: (Exit 1): process_wrapper failed\nerror[E0308]: mismatched types\n  --> tools/boss/engine/core/src/lib.rs:10:5\n"
+        );
+        let log = clean_buildkite_log(&long_log(&actions));
+        match classify_job(&failed_job(classifier_log(&log))) {
+            Verdict::Deterministic { evidence, .. } => {
+                assert!(evidence.contains("//tools/boss/engine/core:core"), "{evidence}");
+            }
+            other => panic!("expected deterministic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn short_logs_are_returned_whole() {
+        let log = format!("{EXIT_34_ACTIONS}{SUMMARY}");
+        assert_eq!(classifier_log(&log), log.trim_end_matches('\n'));
+    }
+
+    #[test]
+    fn carried_blocks_stop_at_bazel_messages_and_are_bounded() {
+        let mut early = String::new();
+        for n in 0..(MAX_CARRIED_LINES * 2) {
+            early.push_str(&format!(
+                "ERROR: action {n} failed: (Exit 34)\ncause line {n}\nINFO: noise {n}\n"
+            ));
+        }
+        let log = format!("{early}{}", progress(LOG_TAIL_LINES));
+        let window = classifier_log(&log);
+        let lines: Vec<&str> = window.lines().collect();
+        assert_eq!(lines.len(), MAX_CARRIED_LINES + LOG_TAIL_LINES);
+        assert_eq!(lines[0], "ERROR: action 0 failed: (Exit 34)");
+        assert_eq!(lines[1], "cause line 0");
+        assert_eq!(lines[2], "ERROR: action 1 failed: (Exit 34)");
+        assert!(!window.contains("INFO: noise"));
+    }
+}
