@@ -32,6 +32,10 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         let mapper = UsageSeriesMapper(report: report(buckets: [(day0, [cell()])], width: .hour), plotCalendar: calendar)
         XCTAssertEqual(mapper.plotSpans[0].start, Date(timeIntervalSince1970: Double(day0)))
         XCTAssertEqual(calendar.component(.minute, from: mapper.plotSpans[0].start), 30)
+        let snapping = UsageSeriesGeometry.chartCalendar(.hour, base: calendar)
+        let interval = try XCTUnwrap(snapping.dateInterval(of: .hour, for: mapper.plotSpans[0].start))
+        XCTAssertEqual(interval.start, mapper.plotSpans[0].start)
+        XCTAssertEqual(interval.end, mapper.plotSpans[0].end)
         XCTAssertEqual(mapper.plotSpans[0].end.timeIntervalSince(mapper.plotSpans[0].start), 3600)
     }
 

@@ -366,8 +366,7 @@ struct TokenUsageOverTimeView: View {
                 shadeMarks(shades)
                 ForEach(bars) { bar in
                     BarMark(
-                        xStart: .value("Start", mapper.plotSpans[bar.bucketIndex].start),
-                        xEnd: .value("End", mapper.plotSpans[bar.bucketIndex].end),
+                        x: .value("Bucket", bar.x, unit: UsageSeriesGeometry.unit(mapper.report.bucketWidth)),
                         y: .value("Value", bar.value)
                     )
                     .foregroundStyle(by: .value("Series", bar.seriesKey))

@@ -165,7 +165,7 @@ struct UsageBucketSpan: Equatable, Identifiable, Sendable {
 
 /// One drawn bar. `seriesKey` is the unique engine group key (or class/metric
 /// identifier) used for identity and styling; `series` is the display label.
-/// `x` is the bucket start; bars use the mapped span edges without calendar snapping.
+/// `x` is the bucket start, snapped in the matching chart calendar.
 struct UsageBarPoint: Equatable, Identifiable, Sendable {
     var bucketIndex: Int
     var seriesKey: String
@@ -250,6 +250,9 @@ enum UsageSeriesGeometry {
     /// week buckets start on Monday 00:00:00 UTC (`WEEK_EPOCH_OFFSET_S = 4 * 86_400`).
     static func chartCalendar(_ width: UsageBucketWidth, base: Calendar) -> Calendar {
         var calendar = base
+        // Hour buckets are real instants on UTC hour boundaries, including in
+        // zones whose local hours start thirty or forty-five minutes later.
+        if width == .hour { calendar.timeZone = .gmt }
         if width == .week {
             calendar.firstWeekday = 2
         }
