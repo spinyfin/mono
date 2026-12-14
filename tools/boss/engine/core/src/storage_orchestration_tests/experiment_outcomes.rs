@@ -88,6 +88,398 @@ fn arm<'a>(outcomes: &'a ExperimentOutcomes, name: &str) -> &'a ArmOutcomes {
 }
 
 #[test]
+fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_from_family_outcomes() {
+    use crate::cost_report::duration_outcomes::{ExperimentExecutionCohort, build_experiment_execution_outcomes};
+    use boss_usage_report::UsageRowsQuery;
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let f = family(&db, &product, "first launch", "claude", TREATED);
+    let revision = create_test_chore(&db, &product, "codex revision");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET kind='revision', parent_task_id=?2 WHERE id=?1",
+            params![revision.id, f.root.id],
+        )
+        .unwrap();
+    let second = create_ready_chore_execution(&db, &revision.id);
+    launch(&db, &second, "codex", TREATED);
+    let unpublished = create_test_chore(&db, &product, "no PR yet");
+    let ongoing = create_ready_chore_execution(&db, &unpublished.id);
+    launch(&db, &ongoing, "codex", CONTROL);
+    for (execution, finish) in [(&f.first, Some(130)), (&second, Some(160)), (&ongoing, None)] {
+        run(&db, execution, 900, None); // Recovered run outside the execution window.
+        raw(&db)
+            .execute(
+                "UPDATE work_executions SET started_at='100', finished_at=?2, status=?3 WHERE id=?1",
+                params![
+                    execution.id,
+                    finish.map(|v| v.to_string()),
+                    if finish.is_some() { "completed" } else { "running" }
+                ],
+            )
+            .unwrap();
+    }
+    raw(&db)
+        .execute(
+            "UPDATE metadata SET value='100' WHERE key='execution_guardrails_since'",
+            [],
+        )
+        .unwrap();
+    let wait = db
+        .record_declared_wait(
+            crate::work::DeclareDurableWaitInput::builder()
+                .execution_id(&ongoing.id)
+                .reason("CI wait")
+                .declared_at_epoch(110)
+                .expires_at_epoch(120)
+                .granted_secs(10)
+                .build(),
+        )
+        .unwrap();
+    db.record_wait_expired_by_id(&wait.wait_id, 150).unwrap();
+    let family_report = build_experiment_outcomes(
+        Some("alpha"),
+        &db.family_outcome_records(Some("alpha"), None, None).unwrap(),
+    );
+    assert_eq!(arm(&family_report, "treatment").outcomes.families, 1);
+    assert_eq!(arm(&family_report, "treatment").by_driver[0].driver, "claude");
+    assert_eq!(arm(&family_report, "control").outcomes.families, 0);
+    let (records, _) = db
+        .usage_duration_records_for_window(100, 101, true, None, None, &[])
+        .unwrap();
+    assert!(
+        records.runs.is_empty(),
+        "execution-only projection skips token-window rows"
+    );
+    assert_eq!(
+        records.duration_runs.len(),
+        3,
+        "recovered runs outside the window still contribute"
+    );
+    let ids = records
+        .duration_executions
+        .iter()
+        .map(|e| e.execution_id.clone())
+        .collect::<Vec<_>>();
+    let q = UsageRowsQuery::builder()
+        .experiment("alpha")
+        .since_epoch_s(100)
+        .until_epoch_s(101)
+        .generated_at_epoch_s(1000)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(1000)
+        .build();
+    let roots: Vec<&str> = records
+        .duration_executions
+        .iter()
+        .filter_map(|e| e.experiment_family_root.as_deref())
+        .collect();
+    let enrolments = db.experiment_family_enrolment_records("alpha", &roots).unwrap();
+    let report = build_experiment_execution_outcomes(
+        &q,
+        &records,
+        db.execution_guardrails_since().unwrap(),
+        &db.execution_guardrail_counts(&ids, 1000).unwrap(),
+        ExperimentExecutionCohort {
+            experiment: "alpha",
+            focus: None,
+            family_enrolments: &enrolments,
+            off_stage_executions: Some(0),
+        },
+    );
+    let codex = report
+        .groups
+        .iter()
+        .find(|g| g.duration.driver == "codex" && g.duration.experiment_arm == "treatment")
+        .unwrap();
+    assert_eq!(codex.duration.wall.median_ms, Some(60_000.0));
+    assert_eq!(codex.duration.complete_active.coverage.missing, 1);
+    let ongoing = report
+        .groups
+        .iter()
+        .find(|g| g.duration.experiment_arm == "control")
+        .unwrap();
+    assert_eq!(ongoing.duration.wall.coverage.censored, 1);
+    assert!(ongoing.duration.wall.median_ms.is_none());
+    assert_eq!(ongoing.guardrails.covered.waits_expired, 1);
+    assert_eq!(ongoing.guardrails.wait_expiry_rate, Some(1.0));
+    assert_eq!(ongoing.guardrails.ongoing_instrumented_executions, 1);
+    assert_eq!(report.report.wall.coverage.measured, 2);
+    assert_eq!(report.report.censored_age.median_ms, Some(900_000.0));
+}
+
+fn stamp_execution(db: &WorkDb, execution: &WorkExecution, started: i64, finished: Option<i64>, kind: &str) {
+    raw(db)
+        .execute(
+            "UPDATE work_executions SET started_at=?2, finished_at=?3, status=?4, kind=?5 WHERE id=?1",
+            params![
+                execution.id,
+                started.to_string(),
+                finished.map(|v| v.to_string()),
+                if finished.is_some() { "completed" } else { "running" },
+                kind
+            ],
+        )
+        .unwrap();
+}
+
+fn record_run_matches(db: &WorkDb, execution: &WorkExecution, matches: &[&str]) {
+    let run = db
+        .create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&execution.id)
+                .agent_id("worker")
+                .status("completed")
+                .build(),
+        )
+        .unwrap();
+    db.record_run_experiment_matches(
+        &run.id,
+        &matches.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>(),
+        None,
+    )
+    .unwrap();
+}
+
+fn duration_outcomes_for(
+    db: &WorkDb,
+    experiment: &str,
+    since: i64,
+    until: i64,
+    focus: Option<boss_feature_flags::ExperimentFocus>,
+) -> boss_protocol::ExperimentExecutionOutcomes {
+    use crate::cost_report::duration_outcomes::{ExperimentExecutionCohort, build_experiment_execution_outcomes};
+    use boss_usage_report::UsageRowsQuery;
+    let include_matches = focus.as_ref().is_some_and(|focus| focus.run_predicate.is_some());
+    let (family_records, _) = db
+        .experiment_comparison_records(experiment, Some(since), Some(until))
+        .unwrap();
+    let ledger_roots = db.duration_ledger_family_roots().unwrap();
+    let family_roots: Vec<&str> = ledger_roots.iter().map(String::as_str).collect();
+    let (records, off_stage_executions) = db
+        .usage_duration_records_for_window(
+            since,
+            until,
+            include_matches,
+            Some(experiment),
+            focus.as_ref().map(|focus| focus.primary_stage),
+            &family_roots,
+        )
+        .unwrap();
+    let ids: Vec<_> = records
+        .duration_executions
+        .iter()
+        .map(|e| e.execution_id.clone())
+        .collect();
+    let mut family_enrolments: Vec<_> = family_records
+        .iter()
+        .map(|family| boss_engine_storage_values::FamilyEnrolmentRecord {
+            family_root: family.family_root.clone(),
+            first_driver: family.first_driver.clone(),
+            launch_arms: family.launch_arms.clone(),
+        })
+        .collect();
+    let uncovered: Vec<String> = {
+        let covered: std::collections::HashSet<&str> = family_enrolments
+            .iter()
+            .map(|family| family.family_root.as_str())
+            .collect();
+        records
+            .duration_executions
+            .iter()
+            .filter_map(|execution| execution.experiment_family_root.as_deref())
+            .filter(|root| !covered.contains(root))
+            .map(str::to_owned)
+            .collect()
+    };
+    if !uncovered.is_empty() {
+        let uncovered_refs: Vec<&str> = uncovered.iter().map(String::as_str).collect();
+        family_enrolments.extend(
+            db.experiment_family_enrolment_records(experiment, &uncovered_refs)
+                .unwrap(),
+        );
+    }
+    let q = UsageRowsQuery::builder()
+        .experiment(experiment)
+        .since_epoch_s(since)
+        .until_epoch_s(until)
+        .generated_at_epoch_s(1000)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(1000)
+        .build();
+    build_experiment_execution_outcomes(
+        &q,
+        &records,
+        db.execution_guardrails_since().unwrap(),
+        &db.execution_guardrail_counts(&ids, 1000).unwrap(),
+        ExperimentExecutionCohort {
+            experiment,
+            focus,
+            family_enrolments: &family_enrolments,
+            off_stage_executions,
+        },
+    )
+}
+
+#[test]
+fn execution_durations_exclude_a_family_mixed_by_a_launch_outside_the_window() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let f = family(&db, &product, "mixed later", "claude", CONTROL);
+    stamp_execution(&db, &f.first, 50, Some(80), "chore_implementation");
+    let revision = create_test_chore(&db, &product, "later treatment");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET kind='revision', parent_task_id=?2 WHERE id=?1",
+            params![revision.id, f.root.id],
+        )
+        .unwrap();
+    let later = create_ready_chore_execution(&db, &revision.id);
+    launch(&db, &later, "claude", TREATED);
+    stamp_execution(&db, &later, 100, Some(160), "chore_implementation");
+    let report = duration_outcomes_for(&db, "alpha", 100, 101, None);
+    assert_eq!(report.report.wall.coverage.measured, 0);
+    let mixed = report
+        .exclusions
+        .iter()
+        .find(|exclusion| exclusion.reason == "family_mixed_or_unknown_arm")
+        .expect("mixed family counted");
+    assert_eq!((mixed.families, mixed.executions), (1, 1));
+}
+
+#[test]
+fn execution_durations_select_matching_ci_fix_revisions_and_drop_non_matching_ones() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let key = "ci_fix_standard_tier_v2";
+    let arms = format!(r#"{{"{key}":"treatment"}}"#);
+    let f = family(&db, &product, "ci-fix family", "claude", &arms);
+    stamp_execution(&db, &f.first, 100, Some(140), "chore_implementation");
+    record_run_matches(&db, &f.first, &[]);
+
+    let mut matching_id = String::new();
+    let mut non_matching_id = String::new();
+    for (name, matches, finished) in [
+        ("matching ci-fix", &[key][..], 160),
+        ("investigation ci-fix", &[][..], 180),
+    ] {
+        let revision = create_test_chore(&db, &product, name);
+        raw(&db)
+            .execute(
+                "UPDATE tasks SET kind='revision', parent_task_id=?2, created_via='ci-fix:attempt' WHERE id=?1",
+                params![revision.id, f.root.id],
+            )
+            .unwrap();
+        let execution = create_ready_chore_execution(&db, &revision.id);
+        launch(&db, &execution, "claude", &arms);
+        stamp_execution(&db, &execution, 100, Some(finished), "revision_implementation");
+        record_run_matches(&db, &execution, matches);
+        if matches.is_empty() {
+            non_matching_id = execution.id;
+        } else {
+            matching_id = execution.id;
+        }
+    }
+
+    let spec = boss_feature_flags::experiment_spec(key).expect("registered v2");
+    let report = duration_outcomes_for(&db, key, 100, 101, Some(spec.focus));
+    assert_eq!(report.report.wall.coverage.measured, 1, "{:?}", report.exclusions);
+    let group = report
+        .groups
+        .iter()
+        .find(|group| group.duration.pipeline_stage == "ci_fix_revision")
+        .expect("matching CI-fix revision remains in the affected stage");
+    assert_eq!(group.duration.wall.coverage.measured, 1);
+    assert_eq!(group.duration.wall.median_ms, Some(60_000.0));
+    let not_matched = report
+        .exclusions
+        .iter()
+        .find(|exclusion| exclusion.reason == "execution_predicate_not_matched")
+        .expect("non-matching revision counted");
+    assert_eq!(not_matched.executions, 1);
+    let outside_stage = report
+        .exclusions
+        .iter()
+        .find(|exclusion| exclusion.reason == "execution_outside_affected_stage")
+        .expect("root chore is outside the affected stage");
+    assert_eq!(outside_stage.executions, 1);
+    let (records, _) = db
+        .usage_duration_records_for_window(100, 101, true, None, None, &[])
+        .unwrap();
+    let matching_run = records
+        .duration_runs
+        .iter()
+        .find(|run| run.execution_id == matching_id)
+        .unwrap();
+    assert_eq!(matching_run.experiment_matches.as_deref(), Some(&[key.to_owned()][..]));
+    let non_matching_run = records
+        .duration_runs
+        .iter()
+        .find(|run| run.execution_id == non_matching_id)
+        .unwrap();
+    assert_eq!(non_matching_run.experiment_matches.as_deref(), Some(&[][..]));
+}
+
+#[test]
+fn enrolled_family_executions_without_the_recorded_key_stay_in_the_duration_cohort() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let f = family(&db, &product, "recovered later", "claude", TREATED);
+    stamp_execution(&db, &f.first, 50, Some(90), "chore_implementation");
+    raw(&db)
+        .execute(
+            "UPDATE pr_family_outcomes SET opened_at='50' WHERE work_item_id=?1",
+            [&f.root.id],
+        )
+        .unwrap();
+    assert!(
+        db.experiment_comparison_records("alpha", Some(100), Some(101))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let revision = create_test_chore(&db, &product, "later recovered");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET kind='revision', parent_task_id=?2 WHERE id=?1",
+            params![revision.id, f.root.id],
+        )
+        .unwrap();
+    let recovered = create_ready_chore_execution(&db, &revision.id);
+    stamp_execution(&db, &recovered, 100, Some(160), "chore_implementation");
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET experiment_arms = NULL, driver = 'claude' WHERE id = ?1",
+            params![recovered.id],
+        )
+        .unwrap();
+    let report = duration_outcomes_for(&db, "alpha", 100, 101, None);
+    let treatment: u32 = report
+        .groups
+        .iter()
+        .filter(|group| group.duration.experiment_arm == "treatment")
+        .map(|group| group.duration.wall.coverage.measured)
+        .sum();
+    assert_eq!(
+        (report.report.wall.coverage.measured, treatment),
+        (1, 1),
+        "groups={:?} exclusions={:?}",
+        report
+            .groups
+            .iter()
+            .map(|group| (
+                group.duration.driver.clone(),
+                group.duration.pipeline_stage.clone(),
+                group.duration.execution_kind.clone(),
+                group.duration.experiment_arm.clone(),
+                group.duration.wall.coverage.measured,
+            ))
+            .collect::<Vec<_>>(),
+        report.exclusions
+    );
+}
+
+#[test]
 fn an_experiment_compares_arms_excludes_mixed_and_stopped_families_and_splits_by_driver() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
@@ -289,4 +681,26 @@ fn historical_codex_family_matches_usage_report_after_driver_resolution() {
         arm(&outcomes, "treatment").outcomes.tokens_per_merged_family,
         Some(usage.overall.total_tokens as f64)
     );
+}
+
+#[test]
+fn duration_ledgers_report_unknown_counts_and_count_missing_review_members() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let f = family(&db, &product, "unassigned review", "claude", TREATED);
+    stamp_execution(&db, &f.first, 100, Some(140), "pr_review");
+    // No batch member means pre-merge review, rather than post-merge or supervisor.
+    let roots: Vec<String> = (0..256).map(|n| format!("ledger-root-{n}")).collect();
+    let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    for stage in ["post_merge_review", "review_supervisor", "review_guide"] {
+        let (records, off_stage) = db
+            .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage), &refs)
+            .unwrap();
+        assert!(records.duration_executions.is_empty(), "{stage}");
+        assert_eq!(off_stage, None, "{stage}");
+        let (_, small_count) = db
+            .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage), &[])
+            .unwrap();
+        assert_eq!(small_count, Some(1), "{stage}");
+    }
 }

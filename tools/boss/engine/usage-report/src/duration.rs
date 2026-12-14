@@ -88,6 +88,33 @@ pub fn build_execution_duration_report(
     query: &UsageRowsQuery,
     records: &UsageWindowRecords,
 ) -> ExecutionDurationReport {
+    build_execution_duration_report_observing(query, records, true, |_| {})
+}
+
+/// One classified execution's identity, cell key, metric-measurement flags,
+/// and whether it is still running (right-censored).
+#[derive(bon::Builder)]
+pub struct DurationObservation<'a> {
+    pub execution: &'a UsageDurationExecutionRecord,
+    pub task: Option<&'a UsageTaskRecord>,
+    pub driver: &'a str,
+    pub driver_source: DriverSource,
+    pub pipeline_stage: &'a str,
+    pub experiment_arm: &'a str,
+    pub measured: [(DurationMetric, bool); 5],
+    pub censored: bool,
+}
+
+/// Build the same report while exposing each execution's classified sample to
+/// consumers that need additional denominators (such as distinct families).
+/// The observer sees the same filters, completeness and correction rules as
+/// the aggregate; it must not reinterpret missing measurements as zero.
+pub fn build_execution_duration_report_observing(
+    query: &UsageRowsQuery,
+    records: &UsageWindowRecords,
+    include_timing: bool,
+    mut observe: impl FnMut(DurationObservation<'_>),
+) -> ExecutionDurationReport {
     let mut notes = Vec::new();
     if records.host_timing_since_epoch_s.is_none() {
         notes.push(UsageNote {
@@ -122,6 +149,12 @@ pub fn build_execution_duration_report(
     let mut timing = Vec::new();
 
     for exec in &records.duration_executions {
+        let anchor = exec
+            .execution_started_at_epoch_s
+            .unwrap_or(exec.execution_created_at_epoch_s);
+        if anchor < query.since_epoch_s || anchor >= query.until_epoch_s {
+            continue;
+        }
         let task = tasks.get(exec.task_key()).copied();
         let sample = Sample::from_execution(exec, task, query.experiment.as_deref(), &runs_by_execution);
         if !sample.passes(&compiled_filters) {
@@ -150,6 +183,7 @@ pub fn build_execution_duration_report(
             active_eval,
             ..
         } = &classified
+            && include_timing
             && let Some(evidence) = &exec.timing
         {
             timing.push(ExecutionDurationTimingRow {
@@ -165,12 +199,25 @@ pub fn build_execution_duration_report(
             sample.end_reason,
             exec.timing.as_ref(),
         );
-        groups.entry(sample.group_key()).or_default().add(
+        let group = groups.entry(sample.group_key()).or_default();
+        let before = group.measured_counts();
+        group.add(
             &classified,
             &sample.exec.execution_status,
             sample.end_reason,
             exec.timing.as_ref(),
         );
+        let after = group.measured_counts();
+        observe(DurationObservation {
+            execution: exec,
+            task,
+            driver: sample.launch_slug.unwrap_or(NONE_VALUE),
+            driver_source: sample.driver_source,
+            pipeline_stage: sample.pipeline_stage,
+            experiment_arm: &sample.experiment_arm,
+            measured: std::array::from_fn(|i| (after[i].0, after[i].1 > before[i].1)),
+            censored: matches!(classified, Classified::Censored { .. }),
+        });
     }
 
     let mut caveats = Vec::new();
@@ -905,6 +952,19 @@ struct Acc {
 }
 
 impl Acc {
+    fn measured_counts(&self) -> [(DurationMetric, u32); 5] {
+        [
+            (DurationMetric::RawWall, self.wall.measured),
+            (DurationMetric::CompleteActive, self.complete_active.measured),
+            (DurationMetric::WallExclSleep, self.wall_excl_sleep.measured),
+            (
+                DurationMetric::WallExclSleepAndEngineDown,
+                self.wall_excl_sleep_and_engine_down.measured,
+            ),
+            (DurationMetric::SleepCleanActive, self.sleep_clean_active.measured),
+        ]
+    }
+
     fn add(
         &mut self,
         classified: &Classified,
