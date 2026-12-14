@@ -36,6 +36,7 @@ mod fail_closed;
 mod guard_chain;
 use crate::guard_python;
 
+pub use crate::guard_python::with_command_tokenizer;
 pub use fail_closed::materialize_fail_closed_guard;
 pub mod guard_trace;
 mod pane_monitor;

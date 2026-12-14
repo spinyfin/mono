@@ -8,10 +8,12 @@
 //!
 //! `codex-cli` 0.177.3 rejects `approval_policy = "untrusted"`. `codex-acp`
 //! 2.14.1 falls back to its own Auto mode unless `INITIAL_AGENT_MODE` is set
-//! explicitly. The spawn_agent guard is defense in depth for
-//! `fork_turns: "none"` (Codex defaults to forking). Codex execpolicy
-//! prefixes are enumerated per subcommand so a global flag before the
-//! verb (`boss --json project delete`) is not precleared.
+//! explicitly. The spawn_agent PreToolUse script is installed as a
+//! fail-closed wrapper, but `codex-cli` 0.177.3 does not deliver
+//! `spawn_agent` to PreToolUse (openai/codex#49736), so the wrapper does
+//! not block child spawns on the qualified CLI. Codex execpolicy prefixes
+//! are enumerated per subcommand so a global flag before the verb
+//! (`boss --json project delete`) is not precleared.
 
 use std::fs;
 #[cfg(test)]
@@ -32,7 +34,7 @@ use boss_engine_codex_hook_trust::{
 use boss_engine_codex_hook_trust::{command_hook_trusted_hash, hook_state_key};
 use boss_engine_driver::codex::{
     HOOK_TRUST_ATTESTATION_FILENAME, MaterializedGuard, append_hooks_toml, materialize_fail_closed_guard,
-    toml_basic_string,
+    toml_basic_string, with_command_tokenizer,
 };
 use boss_engine_driver::scoped_home::trust_path_variants;
 use serde::Deserialize;
@@ -103,7 +105,7 @@ pub fn project_doc_max_bytes() -> usize {
     coordinator_permissions_policy().codex_project_doc_max_bytes
 }
 
-const SPAWN_AGENT_GUARD_SCRIPT: &str = r#"#!/usr/bin/env python3
+const SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE: &str = r#"#!/usr/bin/env python3
 """Coordinator PreToolUse guard (spawn_agent fork_turns + jj --config/--tool).
 
 Speak Claude Code's hook dialect (approve / block). The fail-closed shim
@@ -117,14 +119,19 @@ private handoff credentials. Namespaced tool names
 (collaborationspawn_agent, collaboration.spawn_agent) are treated as
 spawn_agent.
 
-Also deny jj log/diff/status invocations that pass --config or --tool,
-which can launch an arbitrary program while the execpolicy prefix still
-matches. Other tools are approved so matcher `.*` does not block the rest
-of the session.
+Also deny jj log/diff/status invocations that pass --config, --config-file,
+or --tool, which can launch an arbitrary program while the execpolicy
+prefix still matches. Every shell segment is inspected (&&, ;, |, newlines)
+using the shared tokenizer. Other tools are approved so matcher `.*` does
+not block the rest of the session.
 """
 import json
+import os
+import re
 import shlex
 import sys
+
+# COMMAND_TOKENIZER_FRAGMENT
 
 DENY_REASON = (
     'Coordinator spawn_agent must pass fork_turns: "none". '
@@ -139,10 +146,16 @@ MALFORMED = (
 )
 
 JJ_DENY = (
-    "Blocked: coordinator jj log/diff/status must not pass --config or "
-    "--tool, which can launch an arbitrary program outside the read-only "
-    "sandbox."
+    "Blocked: coordinator jj log/diff/status must not pass --config, "
+    "--config-file, or --tool, which can launch an arbitrary program "
+    "outside the read-only sandbox."
 )
+
+JJ_SUBS = ("log", "diff", "status")
+JJ_VALUE_FLAGS = {
+    "-R", "--repository", "--config", "--config-file",
+    "--at-operation", "--at-op", "--tool",
+}
 
 
 def deny(reason):
@@ -164,29 +177,66 @@ def spawn_tool_name(tool):
     return compact.endswith("spawnagent") or compact == "agent"
 
 
-def jj_argv(command):
-    if not isinstance(command, str) or not command.strip():
-        return None
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return None
-    i = 0
-    while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
-        i += 1
-    tokens = tokens[i:]
-    if len(tokens) < 2:
-        return None
-    if tokens[0] == "jj" and tokens[1] in ("log", "diff", "status"):
-        return tokens
-    return None
+def bash_like(tool):
+    if not isinstance(tool, str) or not tool:
+        return False
+    compact = tool.replace(".", "").replace("_", "").replace("-", "").lower()
+    return compact in ("bash", "shell", "execcommand") or compact.endswith("bash")
 
 
 def has_jj_escape(tokens):
-    for token in tokens[2:]:
-        if token in ("--config", "--tool") or token.startswith("--config=") or token.startswith("--tool="):
+    for token in tokens:
+        if token in ("--config", "--tool", "--config-file") or token.startswith(
+            ("--config=", "--tool=", "--config-file=")
+        ):
             return True
     return False
+
+
+def skip_jj_global_flags(args):
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if not token.startswith("-"):
+            break
+        if "=" in token:
+            index += 1
+            continue
+        if token in JJ_VALUE_FLAGS:
+            index += 2
+            continue
+        index += 1
+    return args[index:]
+
+
+def jj_escape_in_command(command):
+    if not isinstance(command, str):
+        return False
+    for group in command_groups(command):
+        rest = strip_prefixes(without_redirections(list(group)))
+        if not rest:
+            continue
+        if os.path.basename(rest[0]) != "jj":
+            continue
+        args = rest[1:]
+        sub = skip_jj_global_flags(args)
+        if sub and sub[0] in JJ_SUBS and has_jj_escape(args):
+            return True
+    return False
+
+
+def command_from_payload(payload, tool_input):
+    command = None
+    if isinstance(tool_input, dict):
+        command = tool_input.get("command")
+        if command is None:
+            command = tool_input.get("cmd")
+    arguments = payload.get("arguments")
+    if command is None and isinstance(arguments, dict):
+        command = arguments.get("command")
+        if command is None:
+            command = arguments.get("cmd")
+    return command
 
 
 def main():
@@ -198,11 +248,11 @@ def main():
     if not isinstance(payload, dict):
         deny(MALFORMED)
     tool = payload.get("tool_name") or payload.get("toolName")
+    if not isinstance(tool, str) or not tool.strip():
+        deny(MALFORMED)
     tool_input = payload.get("tool_input")
     if tool_input is None:
         tool_input = payload.get("toolInput")
-    if tool_input is None:
-        tool_input = {}
 
     if spawn_tool_name(tool):
         if not isinstance(tool_input, dict):
@@ -212,14 +262,20 @@ def main():
             deny(DENY_REASON)
         allow()
 
-    command = None
-    if isinstance(tool_input, dict):
-        command = tool_input.get("command")
-    arguments = payload.get("arguments")
-    if command is None and isinstance(arguments, dict):
-        command = arguments.get("command")
-    tokens = jj_argv(command) if command is not None else None
-    if tokens is not None and has_jj_escape(tokens):
+    if bash_like(tool):
+        if not isinstance(tool_input, dict):
+            deny(MALFORMED)
+        command = command_from_payload(payload, tool_input)
+        if not isinstance(command, str):
+            deny(MALFORMED)
+        if jj_escape_in_command(command):
+            deny(JJ_DENY)
+        allow()
+
+    if tool_input is None:
+        tool_input = {}
+    command = command_from_payload(payload, tool_input)
+    if isinstance(command, str) and jj_escape_in_command(command):
         deny(JJ_DENY)
     allow()
 
@@ -227,6 +283,11 @@ def main():
 if __name__ == "__main__":
     main()
 "#;
+
+fn spawn_agent_guard_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE))
+}
 
 /// Launch env for a Codex coordinator session. Always sets
 /// `INITIAL_AGENT_MODE=read-only`; never Auto.
@@ -332,7 +393,7 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
     let materialized = materialize_fail_closed_guard(
         codex_home,
         SPAWN_AGENT_GUARD_NAME,
-        SPAWN_AGENT_GUARD_SCRIPT,
+        spawn_agent_guard_script(),
         SPAWN_AGENT_GUARD_MATCHER,
     )
     .context("materialising coordinator spawn_agent fail-closed guard")?;
@@ -460,8 +521,11 @@ fn spawn_agent_trusted_hash(config_path: &Path, guard_command: &Path) -> (String
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use boss_engine_codex_hook_trust::{ObservedHook, TrustGateError};
@@ -527,6 +591,21 @@ mod tests {
         path.canonicalize().unwrap_or(path)
     }
 
+    /// Coordinator-qualified CLI (`codex-cli` 0.177.3). Distinct from the
+    /// worker pin in `BOSS_TEST_CODEX`. Packaged only on macOS.
+    fn qualified_codex_cli() -> Option<PathBuf> {
+        let raw = std::env::var("BOSS_TEST_CODEX_ACP_CLI").unwrap_or_default();
+        if raw.is_empty() {
+            assert!(
+                !cfg!(target_os = "macos"),
+                "Bazel must provide BOSS_TEST_CODEX_ACP_CLI on macOS"
+            );
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        Some(path.canonicalize().unwrap_or(path))
+    }
+
     fn check_execpolicy(codex_bin: &Path, codex_home: &Path, rules_path: &Path, argv: &[&str]) -> Value {
         let output = Command::new(codex_bin)
             .env("CODEX_HOME", codex_home)
@@ -568,7 +647,7 @@ mod tests {
         materialize_fail_closed_guard(
             codex_home,
             SPAWN_AGENT_GUARD_NAME,
-            SPAWN_AGENT_GUARD_SCRIPT,
+            spawn_agent_guard_script(),
             SPAWN_AGENT_GUARD_MATCHER,
         )
         .unwrap()
@@ -645,6 +724,9 @@ mod tests {
             &["boss", "task", "delete", "task-id"][..],
             &["boss", "handoff", "write", "--authorization", "tok", "-"][..],
             &["boss", "project", "list"][..],
+            &["boss", "project", "depend", "rm", "a", "b"][..],
+            &["boss", "product", "list"][..],
+            &["boss", "automation", "list"][..],
             &["bossctl", "agents", "list"][..],
             &["gh", "pr", "view", "12", "--json", "title"][..],
             &["gh", "pr", "edit", "12", "--title", "new"][..],
@@ -676,6 +758,21 @@ mod tests {
             "expected prompt override for boss project delete, got {project_delete}"
         );
 
+        for (argv, label) in [
+            (&["boss", "product", "delete", "prod-1"][..], "boss product delete"),
+            (
+                &["boss", "automation", "delete", "auto-1"][..],
+                "boss automation delete",
+            ),
+        ] {
+            let verdict = check_execpolicy(&codex_bin, &codex_home, &rules_path, argv);
+            assert_eq!(
+                verdict.get("decision").and_then(Value::as_str),
+                Some("prompt"),
+                "expected prompt override for {label}, got {verdict}"
+            );
+        }
+
         let gh_merge_argv: Vec<&str> = "gh pr merge 12".split_whitespace().collect();
         for not_precleared in [
             &["boss", "--json", "project", "delete", "proj-1"][..],
@@ -702,6 +799,14 @@ mod tests {
         assert!(
             !rules.contains("prefix_rule(pattern=[\"bossctl\"],"),
             "blanket [\"bossctl\"] allow must not be emitted:\n{rules}"
+        );
+        assert!(
+            !rules.contains("prefix_rule(pattern=[\"boss\", \"product\"],"),
+            "blanket [\"boss\", \"product\"] allow must not be emitted:\n{rules}"
+        );
+        assert!(
+            !rules.contains("prefix_rule(pattern=[\"boss\", \"automation\"],"),
+            "blanket [\"boss\", \"automation\"] allow must not be emitted:\n{rules}"
         );
         for rule in &coordinator_permissions_policy().shell_allow {
             assert!(
@@ -834,7 +939,10 @@ mod tests {
     }
 
     #[test]
-    fn spawn_agent_guard_uses_pinned_codex_pretooluse_fixtures() {
+    /// Dialect coverage for reconstructed PreToolUse JSON. These fixtures are
+    /// not captured from a running 0.177.3 session; that CLI does not deliver
+    /// `spawn_agent` to PreToolUse (see the qualified-CLI loopback test).
+    fn spawn_agent_guard_evaluates_synthetic_pretooluse_dialects() {
         let tmp = tempfile::tempdir().unwrap();
         let guard = materialize_guard_wrapper(tmp.path());
 
@@ -869,14 +977,6 @@ mod tests {
             }
             SpawnAgentGuardVerdict::Allow => panic!("expected deny for collaboration.spawn_agent all fixture"),
         }
-
-        let bytes = fs::read(test_codex_binary()).expect("read pinned Codex binary");
-        assert!(
-            bytes
-                .windows(b"spawn_agent".len())
-                .any(|window| window == b"spawn_agent"),
-            "pinned Codex binary must contain spawn_agent so the PreToolUse fixture name is not invented"
-        );
     }
 
     #[test]
@@ -898,6 +998,11 @@ mod tests {
             "jj diff --config=ui.editor=true",
             "jj status --tool emacs",
             "jj log --tool=/bin/sh",
+            "jj diff --config-file /tmp/review.toml",
+            "jj log --config-file=/tmp/review.toml",
+            "boss task list && jj diff --tool /bin/sh",
+            "jj status;jj diff --config ui.paginate=never",
+            "jj log -r @\njj diff --config-file /tmp/x.toml",
         ] {
             let payload = json!({"tool_name": "Bash", "tool_input": {"command": command}});
             match evaluate_spawn_agent_guard(&guard, &payload).unwrap() {
@@ -905,6 +1010,31 @@ mod tests {
                     assert!(reason.contains("--config") || reason.contains("--tool"), "{reason}");
                 }
                 SpawnAgentGuardVerdict::Allow => panic!("expected deny for {command}"),
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_agent_guard_blocks_missing_tool_name_and_malformed_bash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = materialize_guard_wrapper(tmp.path());
+
+        for payload in [
+            json!({"tool_input": {"command": "jj log -r @"}}),
+            json!({"tool_name": "", "tool_input": {"command": "jj log -r @"}}),
+            json!({"tool_name": "Bash"}),
+            json!({"tool_name": "Bash", "tool_input": "jj log"}),
+            json!({"tool_name": "Bash", "tool_input": {"command": 12}}),
+            json!({"tool_name": "Bash", "tool_input": {}}),
+        ] {
+            match evaluate_spawn_agent_guard(&guard, &payload).unwrap() {
+                SpawnAgentGuardVerdict::Deny { reason } => {
+                    assert!(
+                        reason.contains("fail-closed") || reason.contains("Blocked"),
+                        "malformed payload must fail closed, got {reason} for {payload}"
+                    );
+                }
+                SpawnAgentGuardVerdict::Allow => panic!("expected deny for {payload}"),
             }
         }
     }
@@ -975,5 +1105,516 @@ mod tests {
         observer.fail_with("silence is not success");
         let err = materialize_coordinator_codex_home(&home, &workspace, &observer).unwrap_err();
         assert!(err.to_string().contains("silence is not success"));
+    }
+
+    /// Loopback Responses API: first POST is a `spawn_agent` function_call,
+    /// later POSTs complete with assistant text so a child cannot loop.
+    struct ResponsesSpawnLoopback {
+        addr: SocketAddr,
+        captured: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ResponsesSpawnLoopback {
+        fn spawn(fork_turns: &str) -> std::io::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let captured_clone = std::sync::Arc::clone(&captured);
+            let fork = fork_turns.to_owned();
+            let join = std::thread::spawn(move || serve_responses_spawn(listener, captured_clone, fork));
+            Ok(Self {
+                addr,
+                captured,
+                join: Some(join),
+            })
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}/v1", self.addr)
+        }
+
+        fn captured_bodies(&self) -> Vec<String> {
+            self.captured
+                .lock()
+                .expect("captured lock")
+                .iter()
+                .map(|(_, body)| body.clone())
+                .collect()
+        }
+
+        fn shutdown(&mut self) {
+            if let Ok(mut conn) = TcpStream::connect(self.addr) {
+                let _ = conn.set_nodelay(true);
+                let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = write!(
+                    conn,
+                    "POST /__shutdown HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.flush();
+                let _ = conn.shutdown(Shutdown::Write);
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    impl Drop for ResponsesSpawnLoopback {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn sse_event(kind: &str, data: &str) -> String {
+        format!("event: {kind}\ndata: {data}\n\n")
+    }
+
+    fn spawn_agent_function_call_sse(fork_turns: &str, resp_id: &str, call_id: &str) -> String {
+        let arguments = json!({
+            "task_name": "coord_probe",
+            "fork_turns": fork_turns,
+            "message": "report CHILD_PROBE and end the turn",
+        })
+        .to_string();
+        let item = json!({
+            "type": "function_call",
+            "name": "spawn_agent",
+            "call_id": call_id,
+            "arguments": arguments,
+        });
+        let created = json!({"type": "response.created", "response": {"id": resp_id}});
+        let done = json!({"type": "response.output_item.done", "item": item});
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": resp_id,
+                "usage": {"input_tokens": 1, "output_tokens": 8, "total_tokens": 9}
+            }
+        });
+        format!(
+            "{}{}{}",
+            sse_event("response.created", &created.to_string()),
+            sse_event("response.output_item.done", &done.to_string()),
+            sse_event("response.completed", &completed.to_string())
+        )
+    }
+
+    fn assistant_done_sse(resp_id: &str) -> String {
+        let item = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "CHILD_PROBE"}]
+        });
+        let created = json!({"type": "response.created", "response": {"id": resp_id}});
+        let done = json!({"type": "response.output_item.done", "item": item});
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": resp_id,
+                "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
+            }
+        });
+        format!(
+            "{}{}{}",
+            sse_event("response.created", &created.to_string()),
+            sse_event("response.output_item.done", &done.to_string()),
+            sse_event("response.completed", &completed.to_string())
+        )
+    }
+
+    fn serve_responses_spawn(
+        listener: TcpListener,
+        captured: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+        fork_turns: String,
+    ) {
+        let addr = listener.local_addr().ok();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seq = std::sync::Arc::new(AtomicUsize::new(0));
+        while let Ok((stream, _)) = listener.accept() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let captured = std::sync::Arc::clone(&captured);
+            let stop = std::sync::Arc::clone(&stop);
+            let seq = std::sync::Arc::clone(&seq);
+            let fork = fork_turns.clone();
+            std::thread::spawn(move || {
+                if handle_responses_connection(stream, &captured, &seq, &fork) {
+                    stop.store(true, Ordering::SeqCst);
+                    if let Some(addr) = addr {
+                        let _ = TcpStream::connect(addr);
+                    }
+                }
+            });
+        }
+    }
+
+    fn handle_responses_connection(
+        stream: TcpStream,
+        captured: &Mutex<Vec<(String, String)>>,
+        seq: &AtomicUsize,
+        fork_turns: &str,
+    ) -> bool {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+            return false;
+        }
+        let mut content_length = 0usize;
+        let mut header = String::new();
+        loop {
+            header.clear();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                break;
+            }
+            if let Some(val) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = val.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            let _ = reader.read_exact(&mut body);
+        }
+        let is_shutdown = req_line.contains("/__shutdown");
+        let body_str = String::from_utf8_lossy(&body).into_owned();
+        if !is_shutdown {
+            captured
+                .lock()
+                .expect("captured lock")
+                .push((req_line.clone(), body_str));
+        }
+        let n = if is_shutdown {
+            0
+        } else {
+            seq.fetch_add(1, Ordering::SeqCst)
+        };
+        let sse = if n == 0 {
+            spawn_agent_function_call_sse(fork_turns, "resp_spawn", "call_spawn")
+        } else {
+            assistant_done_sse(&format!("resp_done_{n}"))
+        };
+        let (status, content_type, resp_body) = if is_shutdown {
+            ("200 OK", "text/plain", "bye".to_owned())
+        } else if req_line.contains("GET ") {
+            ("200 OK", "application/json", "{}".to_owned())
+        } else {
+            ("200 OK", "text/event-stream", sse)
+        };
+        let mut stream = reader.into_inner();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+        is_shutdown
+    }
+
+    fn wrap_guard_with_capture(wrapper: &Path, capture_dir: &Path) -> PathBuf {
+        fs::create_dir_all(capture_dir).unwrap();
+        let real = wrapper.with_extension("sh.real");
+        fs::rename(wrapper, &real).expect("rename production wrapper aside");
+        let script = format!(
+            "#!/bin/bash\n\
+             set -euo pipefail\n\
+             capture_dir={capture}\n\
+             real={real}\n\
+             tmp=$(mktemp)\n\
+             cat > \"$tmp\"\n\
+             cp \"$tmp\" \"$capture_dir/$(date +%s%N).json\"\n\
+             exec \"$real\" < \"$tmp\"\n",
+            capture = shlex_single(&capture_dir.to_string_lossy()),
+            real = shlex_single(&real.to_string_lossy()),
+        );
+        fs::write(wrapper, script).unwrap();
+        let mut perms = fs::metadata(wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(wrapper, perms).unwrap();
+        wrapper.to_path_buf()
+    }
+
+    fn shlex_single(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    fn sanitise_pretooluse(payload: &Value) -> Value {
+        let mut obj = match payload {
+            Value::Object(map) => map.clone(),
+            other => {
+                let mut wrap = serde_json::Map::new();
+                wrap.insert("payload".into(), other.clone());
+                wrap
+            }
+        };
+        obj.insert("session_id".into(), json!("sess_coord_live"));
+        obj.insert("cwd".into(), json!("/tmp/boss-coord-session"));
+        Value::Object(obj)
+    }
+
+    fn load_captured_payloads(capture_dir: &Path) -> Vec<Value> {
+        let mut files: Vec<_> = fs::read_dir(capture_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .filter_map(|path| {
+                let raw = fs::read_to_string(&path).ok()?;
+                serde_json::from_str(&raw).ok()
+            })
+            .collect()
+    }
+
+    fn spawn_agent_payloads(payloads: &[Value]) -> Vec<Value> {
+        payloads
+            .iter()
+            .filter(|payload| {
+                let name = payload
+                    .get("tool_name")
+                    .or_else(|| payload.get("toolName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let compact = name.replace(['.', '_', '-'], "").to_ascii_lowercase();
+                compact.ends_with("spawnagent") || compact == "agent"
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn count_rollout_threads(codex_home: &Path) -> usize {
+        let sessions = codex_home.join("sessions");
+        if !sessions.is_dir() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut stack = vec![sessions];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    struct QualifiedSpawnRun {
+        stdout: String,
+        stderr: String,
+        spawn_payloads: Vec<Value>,
+        all_payloads: Vec<Value>,
+        rollout_threads: usize,
+        request_bodies: Vec<String>,
+    }
+
+    fn drive_qualified_spawn_agent(codex_bin: &Path, fork_turns: &str) -> QualifiedSpawnRun {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let codex_home = tmp.path().join("codex-home");
+        let capture_dir = tmp.path().join("pretooluse");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(codex_home.join("guards")).unwrap();
+        fs::create_dir_all(codex_home.join("rules")).unwrap();
+
+        let wrapper = materialize_guard_wrapper(&codex_home);
+        wrap_guard_with_capture(&wrapper, &capture_dir);
+        fs::write(
+            codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
+            render_coordinator_codex_execpolicy(),
+        )
+        .unwrap();
+        fs::write(
+            codex_home.join("config.toml"),
+            render_coordinator_codex_config(&workspace, &wrapper),
+        )
+        .unwrap();
+
+        let api = ResponsesSpawnLoopback::spawn(fork_turns).expect("bind Responses loopback");
+        let provider = format!(
+            r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
+            api.base_url()
+        );
+
+        let mut child = Command::new(codex_bin)
+            .current_dir(&workspace)
+            .env("CODEX_HOME", &codex_home)
+            .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
+            .env("HOME", tmp.path())
+            .args([
+                "exec",
+                "--json",
+                "--strict-config",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-hook-trust",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "model_provider=boss_coord_probe",
+                "-c",
+                provider.as_str(),
+                "-c",
+                "agents.enabled=true",
+                "Spawn exactly one child with the collaboration spawn_agent tool and end the turn.",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn qualified codex exec");
+
+        enum Line {
+            Stdout(String),
+            Stderr(String),
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Line>();
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
+        let tx_out = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx_out.send(Line::Stdout(line)).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(Line::Stderr(line)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut stdout_lines = Vec::new();
+        let mut stderr_lines = Vec::new();
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                Ok(Line::Stdout(line)) => stdout_lines.push(line),
+                Ok(Line::Stderr(line)) => stderr_lines.push(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        while let Ok(line) = rx.try_recv() {
+            match line {
+                Line::Stdout(line) => stdout_lines.push(line),
+                Line::Stderr(line) => stderr_lines.push(line),
+            }
+        }
+
+        let all_payloads = load_captured_payloads(&capture_dir);
+        let spawn_payloads = spawn_agent_payloads(&all_payloads);
+        QualifiedSpawnRun {
+            stdout: stdout_lines.join("\n"),
+            stderr: stderr_lines.join("\n"),
+            spawn_payloads,
+            all_payloads,
+            rollout_threads: count_rollout_threads(&codex_home),
+            request_bodies: api.captured_bodies(),
+        }
+    }
+
+    #[test]
+    fn spawn_agent_pretooluse_against_qualified_codex_cli() {
+        let Some(codex) = qualified_codex_cli() else {
+            return;
+        };
+
+        let all = drive_qualified_spawn_agent(&codex, "all");
+        let none = drive_qualified_spawn_agent(&codex, "none");
+
+        assert!(
+            all.stdout.contains("thread.started") || none.stdout.contains("thread.started"),
+            "qualified 0.177.3 CLI never reached thread.started\nall stderr:\n{}\nnone stderr:\n{}",
+            all.stderr,
+            none.stderr
+        );
+
+        if all.spawn_payloads.is_empty() && none.spawn_payloads.is_empty() {
+            // openai/codex#49736: PreToolUse is not invoked for spawn_agent, so
+            // the coordinator guard never sees the tool and cannot block a
+            // child. Synthetic fixtures cover the script dialect only.
+            assert!(
+                all.all_payloads.is_empty() && none.all_payloads.is_empty(),
+                "PreToolUse ran but never for spawn_agent: all={:?} none={:?}",
+                all.all_payloads,
+                none.all_payloads
+            );
+            assert!(
+                !all.request_bodies.is_empty() && !none.request_bodies.is_empty(),
+                "loopback received no Responses requests; cannot conclude the hook is inert\nall stderr:\n{}\nnone stderr:\n{}",
+                all.stderr,
+                none.stderr
+            );
+            eprintln!(
+                "qualified Codex 0.177.3 did not deliver spawn_agent to PreToolUse \
+                 (openai/codex#49736). captured_hooks all={} none={} rollouts all={} none={} requests all={} none={}",
+                all.all_payloads.len(),
+                none.all_payloads.len(),
+                all.rollout_threads,
+                none.rollout_threads,
+                all.request_bodies.len(),
+                none.request_bodies.len()
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = materialize_guard_wrapper(tmp.path());
+        for payload in &all.spawn_payloads {
+            let sanitised = sanitise_pretooluse(payload);
+            match evaluate_spawn_agent_guard(&guard, &sanitised).unwrap() {
+                SpawnAgentGuardVerdict::Deny { reason } => {
+                    assert!(reason.contains("fork_turns"), "{reason}");
+                }
+                SpawnAgentGuardVerdict::Allow => {
+                    panic!("fork_turns=all must be denied before a child starts: {sanitised}")
+                }
+            }
+        }
+        assert!(
+            all.rollout_threads <= 1,
+            "fork_turns=all was denied by PreToolUse but a child session still started (rollouts={})",
+            all.rollout_threads
+        );
+
+        assert!(
+            !none.spawn_payloads.is_empty(),
+            "fork_turns=none PreToolUse was not captured; all={:?}",
+            all.spawn_payloads
+        );
+        for payload in &none.spawn_payloads {
+            let sanitised = sanitise_pretooluse(payload);
+            assert_eq!(
+                evaluate_spawn_agent_guard(&guard, &sanitised).unwrap(),
+                SpawnAgentGuardVerdict::Allow,
+                "fork_turns=none must proceed: {sanitised}"
+            );
+        }
     }
 }

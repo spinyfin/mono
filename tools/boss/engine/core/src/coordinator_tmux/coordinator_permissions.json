@@ -6,12 +6,24 @@
       "codex_prefixes": [
         ["boss", "task"],
         ["boss", "chore"],
-        ["boss", "product"],
+        ["boss", "product", "create"],
+        ["boss", "product", "list"],
+        ["boss", "product", "show"],
+        ["boss", "product", "update"],
+        ["boss", "product", "move"],
+        ["boss", "product", "set-default-model"],
+        ["boss", "product", "set-default-driver"],
+        ["boss", "product", "set-merge-mechanism"],
+        ["boss", "product", "audit-effort"],
+        ["boss", "product", "set-editorial-rules"],
+        ["boss", "product", "set-external-tracker"],
+        ["boss", "product", "sync-external-tracker"],
         ["boss", "project", "list"],
         ["boss", "project", "show"],
         ["boss", "project", "create"],
         ["boss", "project", "update"],
         ["boss", "project", "deps"],
+        ["boss", "project", "depend"],
         ["boss", "project", "park"],
         ["boss", "project", "unpark"],
         ["boss", "project", "move"],
@@ -27,7 +39,16 @@
         ["boss", "comment"],
         ["boss", "decision"],
         ["boss", "idea"],
-        ["boss", "automation"],
+        ["boss", "automation", "create"],
+        ["boss", "automation", "list"],
+        ["boss", "automation", "show"],
+        ["boss", "automation", "update"],
+        ["boss", "automation", "enable"],
+        ["boss", "automation", "disable"],
+        ["boss", "automation", "run"],
+        ["boss", "automation", "runs"],
+        ["boss", "automation", "tasks"],
+        ["boss", "automation", "suppressions"],
         ["boss", "attention"],
         ["boss", "coordinator"],
         ["boss", "gatekeeper"],
@@ -65,6 +86,14 @@
     {
       "tokens": ["boss", "project", "delete"],
       "justification": "Deleting a project is destructive and requires explicit operator confirmation."
+    },
+    {
+      "tokens": ["boss", "product", "delete"],
+      "justification": "Archiving a product is destructive and requires explicit operator confirmation."
+    },
+    {
+      "tokens": ["boss", "automation", "delete"],
+      "justification": "Deleting an automation is destructive and requires explicit operator confirmation."
     }
   ],
   "claude_tools_allow": ["Read", "Glob", "Grep", "TodoWrite"]
