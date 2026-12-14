@@ -120,7 +120,7 @@ pub(super) struct CoordinatorState {
     pub(super) idle_tracker: Arc<StdMutex<CoordinatorIdleTracker>>,
     /// Captures token usage for the Boss coordinator session behind the
     /// pluggable `CoordinatorUsageSource` interface.
-    #[builder(default = Arc::new(boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_claude_transcripts()))]
+    #[builder(default = Arc::new(boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_provider_transcripts()))]
     pub(super) usage_recorder: Arc<boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder>,
     /// Model slug the Boss coordinator session launches with. Pushed
     /// verbatim in the same `EnginePoolConfig` payload as the pool sizes.

@@ -1,8 +1,7 @@
 //! Coordinator session token usage capture behind a pluggable source interface.
 //!
-//! The Boss coordinator currently runs as a long-lived Claude Code CLI session
-//! in a dedicated tmux pane (`boss-session`). [`ClaudeTranscriptCoordinatorUsageSource`]
-//! reads token usage directly from that session's Claude Code JSONL transcripts
+//! [`ClaudeTranscriptCoordinatorUsageSource`] retains its legacy public name
+//! and reads the active provider's transcripts: Claude Code JSONL transcripts
 //! and sibling `<session_id>/subagents/*.jsonl` files — never estimating from
 //! text length — deduplicates records by `message.id` and `turn_duration` by
 //! `uuid`, buckets usage by `(session_id, UTC hour, model)`, and persists
@@ -18,6 +17,8 @@
 //! usage that was already measured: the snapshot carries a `capture_gap`, which
 //! the store merges into the stored slices and records as a coverage gap.
 //!
+//! Interactive Codex generations read their isolated rollouts through the same
+//! recorder; their overlapping ACP totals are never persisted as spend.
 //! New background chat generations capture driver result counters from their
 //! engine-owned ACP journals. Legacy and interactive sessions retain transcript
 //! capture; a session is never counted from both sources.
@@ -46,6 +47,7 @@ use crate::work::{
 use boss_protocol::{BG_COORDINATOR_USAGE_KIND, COORDINATOR_USAGE_KIND};
 
 pub(crate) mod acp;
+mod codex;
 
 /// Source identifier persisted on slices captured from Claude Code transcripts.
 pub const CLAUDE_TRANSCRIPT_SOURCE: &str = "claude_transcript";
@@ -56,6 +58,11 @@ const HOUR_SECS: i64 = 3_600;
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorUsageContext {
+    /// Engine-owned interactive chat generations, including isolated Codex homes.
+    pub chat_store_root: Option<PathBuf>,
+    /// Runtime kill switch; disabling capture must not prune its stored facts.
+    #[builder(default = true)]
+    pub codex_capture_enabled: bool,
     /// Coordinator session working directory (`boss-session` in production, or
     /// the fixture-scoped session directory in an isolated engine). `None` when
     /// the interactive directory could not be resolved; the background lane
@@ -230,6 +237,10 @@ impl CoordinatorUsageRecorder {
     }
 
     pub fn for_claude_transcripts() -> Self {
+        Self::for_provider_transcripts()
+    }
+
+    pub fn for_provider_transcripts() -> Self {
         Self::new(Arc::new(ClaudeTranscriptCoordinatorUsageSource::new()))
     }
 
@@ -716,13 +727,13 @@ struct SourceState {
     pending: HashMap<String, (String, EmitKey)>,
 }
 
-/// Reads coordinator session usage from Claude Code's project transcript
-/// directory (`~/.claude/projects/<encoded-cwd>/*.jsonl` plus sibling
-/// `<session_id>/subagents/*.jsonl`).
+/// Combines Claude project transcripts, isolated Codex generation rollouts,
+/// and background ACP journals. Kept under its original name for callers.
 #[derive(Default)]
 pub struct ClaudeTranscriptCoordinatorUsageSource {
     state: Mutex<SourceState>,
     acp: acp::JournalSource,
+    codex: codex::CodexSource,
 }
 
 impl ClaudeTranscriptCoordinatorUsageSource {
@@ -734,11 +745,12 @@ impl ClaudeTranscriptCoordinatorUsageSource {
 #[async_trait::async_trait]
 impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
     fn source_name(&self) -> &'static str {
-        CLAUDE_TRANSCRIPT_SOURCE
+        "provider_transcripts"
     }
 
     async fn acknowledge(&self, persisted_session_ids: &[String]) {
         self.acp.acknowledge(persisted_session_ids).await;
+        self.codex.acknowledge(persisted_session_ids).await;
         let mut state = self.state.lock().await;
         for session_id in persisted_session_ids {
             if let Some((kind, key)) = state.pending.remove(session_id)
@@ -759,15 +771,35 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
         let mut collection = CoordinatorUsageCollection::default();
         let mut lanes = Vec::new();
         if let Some(working_dir) = &context.working_directory {
-            let interactive = self
+            let mut interactive = self
                 .collect_lane(
                     COORDINATOR_USAGE_KIND,
                     working_dir,
-                    context.live_record.as_ref(),
+                    context
+                        .live_record
+                        .as_ref()
+                        .filter(|r| r.driver == crate::work::CoordinatorDriver::Claude),
                     true,
                     context,
                 )
                 .await;
+            // Rollouts own Codex spend; ACP counters are presentation only.
+            // Keep historical Claude sessions readable without assigning them
+            // the current Codex launch's identity.
+            let codex = self.codex.collect(context).await;
+            interactive.snapshots.extend(codex.snapshots);
+            interactive.active_session_ids.extend(codex.active_session_ids);
+            interactive.covered_spawn_tokens.extend(codex.covered_spawn_tokens);
+            if codex.live_context.is_some() {
+                interactive.live_context = codex.live_context;
+            }
+            interactive.listed_session_ids = match (interactive.listed_session_ids, codex.listed_session_ids) {
+                (Some(mut claude), Some(codex)) => {
+                    claude.extend(codex);
+                    Some(claude)
+                }
+                _ => None,
+            };
             lanes.push(lane_from(&interactive, COORDINATOR_USAGE_KIND));
             collection.listed_session_ids = interactive.listed_session_ids;
             collection.live_context = interactive.live_context;

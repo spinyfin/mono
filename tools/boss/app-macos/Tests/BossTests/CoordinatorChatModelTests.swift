@@ -1,8 +1,85 @@
 import Foundation
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
 final class CoordinatorChatModelTests: XCTestCase {
+    @MainActor
+    private func codexState(
+        usage: CoordinatorChatUsage?, phase: CoordinatorChatConnectionPhase = .idle
+    ) -> CoordinatorChatConnectionState {
+        CoordinatorChatConnectionState(
+            authState: .authenticated, cancelRequested: false, lastSeq: 10, phase: phase,
+            supportsAsyncTasks: true, supportsBackgroundSubagents: false,
+            agentName: "@agentclientprotocol/codex-acp", agentVersion: "2.14.1-boss.1",
+            mode: "read-only", model: "gpt-6.2-sol", sessionId: "codex-session", usage: usage
+        )
+    }
+
+    @MainActor
+    func testCodexUsageSurvivesReconnectAndResetsWithTheGeneration() {
+        let model = CoordinatorChatModel()
+        let usage = CoordinatorChatUsage(size: 400_000, used: 24_000, limitKind: .contextWindow, model: "gpt-6.2-sol")
+        model.loadFixture(generation: "codex-generation", items: [], state: codexState(usage: usage))
+        XCTAssertEqual(model.statusSummary.contextLabel, "Context 6% · 24k of 400k window")
+        XCTAssertEqual(model.connectionState.agentName, "@agentclientprotocol/codex-acp")
+        XCTAssertEqual(model.connectionState.model, "gpt-6.2-sol")
+        XCTAssertNil(model.connectionState.usage?.costAmount)
+        model.connectionLost()
+        model.appSessionRegistered()
+        model.apply(CoordinatorChatTopicEvent(generation: "codex-generation", update: .state(codexState(usage: usage))))
+        XCTAssertEqual(model.connectionState.usage, usage)
+        XCTAssertTrue(model.transcriptItems.isEmpty)
+        model.apply(CoordinatorChatTopicEvent(generation: "next-generation", update: .state(codexState(usage: nil))))
+        XCTAssertNil(model.connectionState.usage)
+        XCTAssertNil(model.statusSummary.contextLabel)
+        let unknown = CoordinatorChatUsage(size: 0, used: 24_000, model: "gpt-6.2-sol")
+        model.apply(CoordinatorChatTopicEvent(generation: "next-generation", update: .state(codexState(usage: unknown))))
+        XCTAssertEqual(model.statusSummary.contextLabel, "Context 24k used · effective limit not reported")
+        XCTAssertNil(model.statusSummary.contextFraction)
+    }
+
+    @MainActor
+    func testCodexUsageStatusCaptures() throws {
+        // Render the status row with and without context-window provenance
+        // across known-window, unknown-limit, unreported-usage and failed states.
+        for withProvenance in [false, true] {
+            let known = CoordinatorChatModel()
+            known.loadFixture(items: [], state: codexState(usage: CoordinatorChatUsage(
+                size: 400_000, used: 24_000, limitKind: withProvenance ? .contextWindow : nil,
+                model: withProvenance ? "gpt-6.2-sol" : nil
+            )))
+            let unknown = CoordinatorChatModel()
+            unknown.loadFixture(items: [], state: codexState(usage: CoordinatorChatUsage(size: 0, used: 24_000)))
+            let empty = CoordinatorChatModel()
+            empty.loadFixture(items: [], state: codexState(usage: nil))
+            let failed = CoordinatorChatModel()
+            failed.loadFixture(items: [], state: codexState(usage: nil, phase: .failed(reason: "Connection lost")))
+            let host = NSHostingView(rootView: VStack(alignment: .leading, spacing: 16) {
+                Text("Codex · reported window").font(.caption)
+                CoordinatorChatStatusRow(model: known)
+                Text("Codex · unknown limit").font(.caption)
+                CoordinatorChatStatusRow(model: unknown)
+                Text("Codex · usage not reported").font(.caption)
+                CoordinatorChatStatusRow(model: empty)
+                Text("Codex · connection failed before usage").font(.caption)
+                CoordinatorChatStatusRow(model: failed)
+            }.padding(16).frame(width: 620, height: 320).background(Color(nsColor: .windowBackgroundColor)))
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(x: 0, y: 0, width: 620, height: 320)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(data.count, 1000)
+            if let directory = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+                let name = withProvenance ? "codex-usage-with-provenance.png" : "codex-usage-without-provenance.png"
+                try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
+            }
+        }
+    }
+
     /// A model whose streaming publish timer runs on a manual clock.
     @MainActor
     private func makeClockedModel(publishInterval: Duration) -> (ManualRefetchClock, CoordinatorChatModel) {

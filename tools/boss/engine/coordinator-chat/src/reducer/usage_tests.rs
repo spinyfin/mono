@@ -189,3 +189,78 @@ fn result_without_context_does_not_replace_last_reading() {
     assert_eq!(reducer.state.usage.as_ref().unwrap().used, 120);
     assert_eq!(reducer.items.items.len(), 1);
 }
+
+#[test]
+fn codex_context_and_model_survive_snapshot_reconnect_without_using_spend_as_context() {
+    let mut records = init_records(&[]);
+    let mut init: Value = serde_json::from_str(&records[1].line).unwrap();
+    init["result"]["agentInfo"]["name"] = json!("@agentclientprotocol/codex-acp");
+    records[1].line = init.to_string();
+    let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+    for record in &records {
+        reducer.apply_record(record);
+    }
+    for record in [
+        wire(
+            3,
+            Direction::ToAgent,
+            json!({"id":2,"method":"session/new","params":{}}),
+        ),
+        wire(
+            4,
+            Direction::FromAgent,
+            json!({"id":2,"result":{"sessionId":"root",
+            "configOptions":[{"id":"model","currentValue":"gpt-6.2-sol"}]}}),
+        ),
+        wire(
+            5,
+            Direction::FromAgent,
+            json!({"method":"session/update","params":{"sessionId":"root",
+            "update":{"sessionUpdate":"usage_update","used":24000,"size":400000}}}),
+        ),
+    ] {
+        reducer.apply_record(&record);
+    }
+    let reading = reducer.state().usage.clone().unwrap();
+    assert_eq!(reading.limit_kind, Some(CoordinatorChatContextLimitKind::ContextWindow));
+    assert_eq!(reading.model.as_deref(), Some("gpt-6.2-sol"));
+    let mut old = reducer.snapshot();
+    old.schema_version = 8;
+    assert!(ConversationReducer::from_snapshot(old, CredentialRedactor::none()).is_err());
+    let mut reconnected = ConversationReducer::from_snapshot(reducer.snapshot(), CredentialRedactor::none()).unwrap();
+    for record in [
+        wire(
+            6,
+            Direction::FromAgent,
+            json!({"id":3,"result":{"stopReason":"end_turn",
+            "usage":{"inputTokens":900000,"outputTokens":1000}}}),
+        ),
+        wire(
+            7,
+            Direction::FromAgent,
+            json!({"method":"session/update","params":{"sessionId":"root",
+            "update":{"sessionUpdate":"subagent_spawned","subagentSessionId":"child","name":"research"}}}),
+        ),
+        wire(
+            8,
+            Direction::FromAgent,
+            json!({"method":"session/update","params":{"sessionId":"child",
+            "update":{"sessionUpdate":"usage_update","used":300000,"size":1000000}}}),
+        ),
+    ] {
+        reducer.apply_record(&record);
+        reconnected.apply_record(&record);
+    }
+    assert_eq!(reducer.state(), reconnected.state());
+    assert_eq!(reconnected.state().usage.as_ref(), Some(&reading));
+    reconnected.apply_record(&wire(
+        9,
+        Direction::FromAgent,
+        json!({"method":"session/update",
+        "params":{"sessionId":"root","update":{"sessionUpdate":"usage_update","used":24000,"size":0}}}),
+    ));
+    let unknown_limit = reconnected.state().usage.as_ref().unwrap();
+    assert_eq!(unknown_limit.limit_kind, None);
+    assert_eq!(unknown_limit.size, 0);
+    assert_eq!(unknown_limit.used, 24000);
+}

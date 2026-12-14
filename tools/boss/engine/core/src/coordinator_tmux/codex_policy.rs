@@ -464,9 +464,9 @@ fn evaluate_spawn_agent_guard_with_path(
         .stdin
         .as_mut()
         .ok_or_else(|| anyhow!("spawn_agent guard stdin missing"))?;
-    stdin
-        .write_all(payload.to_string().as_bytes())
-        .context("writing spawn_agent guard payload")?;
+    // A missing interpreter can make the wrapper deny before reading stdin.
+    // Still collect and validate its verdict before accepting a broken pipe.
+    let write_result = stdin.write_all(payload.to_string().as_bytes());
     let output = child.wait_with_output().context("waiting for spawn_agent guard")?;
     if !output.status.success() {
         bail!(
@@ -478,6 +478,7 @@ fn evaluate_spawn_agent_guard_with_path(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
+        write_result.context("writing spawn_agent guard payload")?;
         return Ok(SpawnAgentGuardVerdict::Allow);
     }
     let parsed: Value = serde_json::from_str(trimmed).with_context(|| format!("parsing guard stdout: {trimmed}"))?;
@@ -486,6 +487,11 @@ fn evaluate_spawn_agent_guard_with_path(
             let reason = parsed.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
             if reason.trim().is_empty() {
                 bail!("spawn_agent guard blocked without a reason: {trimmed}");
+            }
+            if let Err(error) = write_result
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(error).context("writing spawn_agent guard payload");
             }
             Ok(SpawnAgentGuardVerdict::Deny { reason })
         }
@@ -1044,7 +1050,8 @@ mod tests {
         let guard = materialize_guard_wrapper(tmp.path());
         let empty_path = tmp.path().join("empty-path");
         fs::create_dir_all(&empty_path).unwrap();
-        let payload = json!({"tool_name": "spawn_agent", "tool_input": {"fork_turns": "none"}});
+        // Exceed pipe capacity so an early denial reliably interrupts the write.
+        let payload = json!({"tool_name": "spawn_agent", "tool_input": {"fork_turns": "none", "prompt": "x".repeat(1024 * 1024)}});
         match evaluate_spawn_agent_guard_with_path(&guard, &payload, Some(empty_path.as_os_str())).unwrap() {
             SpawnAgentGuardVerdict::Deny { reason } => {
                 assert!(
