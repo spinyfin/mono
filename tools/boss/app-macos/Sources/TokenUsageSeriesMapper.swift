@@ -306,24 +306,37 @@ enum UsageSeriesGeometry {
         return plot(first)...plot(max(end, until))
     }
 
-    static func bucketLabel(_ start: Date, width: UsageBucketWidth, timeZone: TimeZone? = nil) -> String {
-        let style: Date.FormatStyle
+    static func bucketLabel(
+        _ start: Date,
+        width: UsageBucketWidth,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
         switch width {
         case .hour:
-            style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day().hour().minute()
+            return FriendlyDate.format(start, now: now, calendar: calendar)
         case .day:
-            style = Date.FormatStyle(timeZone: timeZone ?? .gmt).month(.abbreviated).day().year()
+            return FriendlyDate.dateOnly(start, now: now, calendar: calendar)
         case .week:
-            style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day().year()
+            return "Week of \(FriendlyDate.dateOnly(start, now: now, calendar: calendar))"
         case .month:
-            style = Date.FormatStyle(timeZone: .gmt).month(.wide).year()
+            return FriendlyDate.monthYear(start, now: now, calendar: calendar)
         }
-        let text = start.formatted(style)
+    }
+
+    static func axisTickLabel(
+        _ date: Date,
+        width: UsageBucketWidth,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
         switch width {
-        case .hour: return "\(text) UTC"
-        case .day: return timeZone == nil ? "\(text) (UTC day)" : text
-        case .week: return "Week of \(text) UTC"
-        case .month: return text
+        case .hour:
+            return FriendlyDate.format(date, now: now, calendar: calendar)
+        case .day, .week:
+            return FriendlyDate.dateOnly(date, now: now, calendar: calendar)
+        case .month:
+            return FriendlyDate.monthYear(date, now: now, calendar: calendar, abbreviated: true)
         }
     }
 }
@@ -456,7 +469,7 @@ struct UsageSeriesMapper {
         let captureEpoch = notes.first { $0.code == "capture_started" }?.epochS
             ?? (report.spansCaptureBoundary ? report.captureStartEpochS : nil)
         if let captureEpoch {
-            let date = TokenUsageFormatter.utcDateString(epochS: captureEpoch)
+            let date = TokenUsageFormatter.localDateString(epochS: captureEpoch, calendar: plotCalendar)
             add(to: captureEpoch, "No token data before \(date)")
         }
         // Two `dimension_started` notes can exist: the grouping dimension's
@@ -468,13 +481,13 @@ struct UsageSeriesMapper {
                 && $0.epochS == report.coverage.dimensionFromEpochS
         }
         if let dimensionIndex, let epoch = notes[dimensionIndex].epochS, let dimension = report.groupBy {
-            add(to: epoch, "\(dimension.pickerLabel) not recorded before \(TokenUsageFormatter.utcDateString(epochS: epoch))")
+            add(to: epoch, "\(dimension.pickerLabel) not recorded before \(TokenUsageFormatter.localDateString(epochS: epoch, calendar: plotCalendar))")
         }
         if includeCompletedTask {
             for (index, note) in notes.enumerated()
             where note.code == "dimension_started" && index != dimensionIndex {
                 if let epoch = note.epochS {
-                    add(to: epoch, "Completed-task times backfilled before \(TokenUsageFormatter.utcDateString(epochS: epoch))")
+                    add(to: epoch, "Completed-task times backfilled before \(TokenUsageFormatter.localDateString(epochS: epoch, calendar: plotCalendar))")
                 }
             }
         }
@@ -726,10 +739,16 @@ struct UsageSeriesMapper {
         }
     }
 
-    func title(forBucket index: Int) -> String {
-        UsageSeriesGeometry.bucketLabel(
-            spans[index].start, width: report.bucketWidth,
-            timeZone: report.timeZone.flatMap(TimeZone.init(identifier:))
+    func title(forBucket index: Int, now: Date = Date()) -> String {
+        var labelCalendar = plotCalendar
+        if report.bucketWidth == .day, let zone = report.timeZone.flatMap(TimeZone.init(identifier:)) {
+            labelCalendar.timeZone = zone
+        }
+        return UsageSeriesGeometry.bucketLabel(
+            spans[index].start,
+            width: report.bucketWidth,
+            now: now,
+            calendar: labelCalendar
         )
     }
 

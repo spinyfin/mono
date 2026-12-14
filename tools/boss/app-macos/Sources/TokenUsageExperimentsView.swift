@@ -300,7 +300,8 @@ struct TokenUsageExperimentsView: View {
                 }
 
                 if let asOf = snapshot.pricingTableAsOf {
-                    Text("Estimated cost is API-equivalent list price from the engine pricing table (as of \(asOf)), not billing.")
+                    let friendlyAsOf = FriendlyDate.dateOnly(calendarDate: asOf) ?? asOf
+                    Text("Estimated cost is API-equivalent list price from the engine pricing table (as of \(friendlyAsOf)), not billing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

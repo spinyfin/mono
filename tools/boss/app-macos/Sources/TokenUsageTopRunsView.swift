@@ -263,9 +263,10 @@ struct TokenUsageTopRunsView: View {
         }
         .width(min: 70, ideal: 90)
         TableColumn("Started") { item in
-            Text(item.row.startedAtEpochS.map(TokenUsageFormatter.utcTimestampString(epochS:)) ?? "—")
+            Text(FriendlyDate.format(epochSeconds: item.row.startedAtEpochS) ?? "—")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(item.row.startedAtEpochS == nil ? .secondary : .primary)
+                .help(FriendlyDate.absolute(epochSeconds: item.row.startedAtEpochS) ?? "")
         }
         .width(min: 120, ideal: 140)
     }
@@ -362,6 +363,7 @@ struct TokenUsageTopRunsView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(TokenUsageFormatter.topRunsHeadline(report))
                 .font(.callout.monospacedDigit())
+                .help("\(FriendlyDate.absolute(Date(timeIntervalSince1970: TimeInterval(report.sinceEpochS)))) to \(FriendlyDate.absolute(Date(timeIntervalSince1970: TimeInterval(report.untilEpochS))))")
             ForEach(TokenUsageFormatter.topRunsNotes(report, estimateRequested: estimateUsd), id: \.self) { note in
                 Text(note)
                     .font(.caption)
@@ -427,7 +429,11 @@ private struct TopRunSummaryInspector: View {
                 labeled("Driver", TokenUsageFormatter.topRunDriver(row))
                 labeled("Model", row.model ?? "not recorded")
                 labeled("Effort", row.effortLevel ?? "not recorded")
-                labeled("Started", row.startedAtEpochS.map(TokenUsageFormatter.utcTimestampString(epochS:)) ?? "not recorded")
+                labeled(
+                    "Started",
+                    FriendlyDate.format(epochSeconds: row.startedAtEpochS) ?? "not recorded",
+                    help: FriendlyDate.absolute(epochSeconds: row.startedAtEpochS)
+                )
                 Text("Token classes")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -460,7 +466,7 @@ private struct TopRunSummaryInspector: View {
         .accessibilityIdentifier("token-usage-top-run-summary")
     }
 
-    private func labeled(_ title: String, _ value: String) -> some View {
+    private func labeled(_ title: String, _ value: String, help: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -468,6 +474,7 @@ private struct TopRunSummaryInspector: View {
             Text(value)
                 .font(.callout)
                 .textSelection(.enabled)
+                .help(help ?? "")
         }
     }
 
@@ -502,7 +509,11 @@ private struct TopCreditRunSummaryInspector: View {
                 labeled("Driver", TokenUsageFormatter.driverLabel(row.driver))
                 labeled("Model", row.model ?? "not recorded")
                 labeled("Effort", row.effortLevel ?? "not recorded")
-                labeled("Started", row.startedAtEpochS.map(TokenUsageFormatter.utcTimestampString(epochS:)) ?? "not recorded")
+                labeled(
+                    "Started",
+                    FriendlyDate.format(epochSeconds: row.startedAtEpochS) ?? "not recorded",
+                    help: FriendlyDate.absolute(epochSeconds: row.startedAtEpochS)
+                )
                 Text("Credits")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -523,7 +534,7 @@ private struct TopCreditRunSummaryInspector: View {
         .accessibilityIdentifier("token-usage-top-credit-run-summary")
     }
 
-    private func labeled(_ title: String, _ value: String) -> some View {
+    private func labeled(_ title: String, _ value: String, help: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -531,6 +542,7 @@ private struct TopCreditRunSummaryInspector: View {
             Text(value)
                 .font(.callout)
                 .textSelection(.enabled)
+                .help(help ?? "")
         }
     }
 }

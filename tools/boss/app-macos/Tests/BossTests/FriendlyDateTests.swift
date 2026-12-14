@@ -130,6 +130,19 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertEqual(FriendlyDate.dateOnly(dateFrom("2025-07-04T12:00:00-05:00"), now: now, calendar: calendar), "Jul 4, 2025")
     }
 
+    func testCalendarDateAndMonthYearOmitCurrentYearAndShowDifferentYear() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-14T09:00:00-06:00")
+        XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2026-11-27", now: now, calendar: calendar), "Nov 27")
+        XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2025-11-27", now: now, calendar: calendar), "Nov 27, 2025")
+        XCTAssertNil(FriendlyDate.dateOnly(calendarDate: "not-a-date", now: now, calendar: calendar))
+
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar), "November")
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar, abbreviated: true), "Nov")
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2027-01-15T12:00:00-06:00"), now: now, calendar: calendar), "January 2027")
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2027-01-15T12:00:00-06:00"), now: now, calendar: calendar, abbreviated: true), "Jan 2027")
+    }
+
     // MARK: - Relative (past and future)
 
     func testRelativePastAndFuturePhrasing() {

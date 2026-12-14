@@ -359,7 +359,13 @@ final class TokenUsageDurationTests: XCTestCase {
             TokenUsageFormatter.durationTimingBounds(0, 5_000),
             "[0, 5000]"
         )
-        XCTAssertTrue(TokenUsageFormatter.utcTimestampString(epochS: 1_800_000_000).contains(":"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let now = Date(timeIntervalSince1970: 1_797_260_400) // Dec 14, 2026 09:00 CST
+        let timestamp = TokenUsageFormatter.localTimestampString(epochS: 1_800_000_000, now: now, calendar: calendar)
+        XCTAssertEqual(timestamp, "Jan 15, 2027, 2 AM")
+        XCTAssertFalse(timestamp.contains("UTC"))
+        XCTAssertFalse(timestamp.contains("2027-"))
     }
 
     func testCoverageStringMatchesCLIAndNamesSleepOverlapExclusions() {

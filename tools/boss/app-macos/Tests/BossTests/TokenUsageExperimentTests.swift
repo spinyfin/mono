@@ -291,13 +291,22 @@ final class TokenUsageExperimentTests: XCTestCase {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let health = try decoder.decode(ExperimentHealth.self, from: Data(json.utf8))
         let arm = try XCTUnwrap(health.overall.arms.first)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = Date(timeIntervalSince1970: 1_797_260_400) // Dec 14, 2026 09:00 CST
         XCTAssertNil(arm.qualifyingEvents)
         XCTAssertEqual(arm.qualificationRecordedSince, "2026-12-03T17:50:39Z")
         XCTAssertEqual(
-            arm.eventSummary,
-            "Treatment: unknown qualifying events · rate unknown; 30 runs with unknown qualification (qualification not recorded before 2026-12-03T17:50:39Z)"
+            arm.eventSummary(now: now, calendar: calendar),
+            "Treatment: unknown qualifying events · rate unknown; 30 runs with unknown qualification (qualification not recorded before Dec 3, 11:50 AM)"
         )
+        XCTAssertFalse(arm.eventSummary(now: now, calendar: calendar).contains("2026-12-03"))
+        XCTAssertFalse(arm.eventSummary(now: now, calendar: calendar).contains("UTC"))
         XCTAssertFalse(arm.eventSummary.contains("0 known qualifying events"))
+        XCTAssertEqual(
+            arm.comparisonProjection.summary(now: now, calendar: calendar),
+            "10/15 families · ~1.0 days at current rate (Dec 4)"
+        )
         XCTAssertEqual(
             arm.guardrailProjection?.summary,
             "unknown/40 qualifying events · not projected: qualification not recorded before 2026-12-03T17:50:39Z; select a window after measurement began with --since"
@@ -2476,7 +2485,10 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(meanUsd?.metric, "Mean estimated cost per ci_fix_revision run")
     }
 
-    func testPostCutoffAndMixedUnknownQualificationNotesAvoidFalsePreCutoffClaim() {
+    func testPostCutoffAndMixedUnknownQualificationNotesAvoidFalsePreCutoffClaim() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = Date(timeIntervalSince1970: 1_797_260_400) // Dec 14, 2026 09:00 CST
         let pending = ExperimentGateProjection(requiredPerArm: 15, unit: "families", observed: 10)
         let postCutoff = ExperimentArmHealth(
             arm: "treatment",
@@ -2488,10 +2500,11 @@ final class TokenUsageExperimentTests: XCTestCase {
             comparisonProjection: pending
         )
         XCTAssertEqual(
-            postCutoff.eventSummary,
-            "Treatment: unknown qualifying events · rate unknown; 2 runs with unknown qualification (2 runs after 2026-12-03T17:50:39Z launched without a qualification record)"
+            postCutoff.eventSummary(now: now, calendar: calendar),
+            "Treatment: unknown qualifying events · rate unknown; 2 runs with unknown qualification (2 runs after Dec 3, 11:50 AM launched without a qualification record)"
         )
-        XCTAssertFalse(postCutoff.eventSummary.contains("qualification not recorded before"))
+        XCTAssertFalse(postCutoff.eventSummary(now: now, calendar: calendar).contains("qualification not recorded before"))
+        XCTAssertFalse(postCutoff.eventSummary(now: now, calendar: calendar).contains("2026-12-03"))
 
         let mixed = ExperimentArmHealth(
             arm: "control",
@@ -2505,8 +2518,8 @@ final class TokenUsageExperimentTests: XCTestCase {
             comparisonProjection: pending
         )
         XCTAssertEqual(
-            mixed.eventSummary,
-            "Control: 1 known qualifying events · 1.00/day over 1.0 days; 3 runs with unknown qualification (count is a lower bound; 2 runs before 2026-12-03T17:50:39Z (qualification not recorded); 1 run after 2026-12-03T17:50:39Z launched without a qualification record)"
+            mixed.eventSummary(now: now, calendar: calendar),
+            "Control: 1 known qualifying events · 1.00/day over 1.0 days; 3 runs with unknown qualification (count is a lower bound; 2 runs before Dec 3, 11:50 AM (qualification not recorded); 1 run after Dec 3, 11:50 AM launched without a qualification record)"
         )
     }
 }

@@ -45,6 +45,10 @@ struct ExperimentArmHealth: Codable, Equatable, Hashable, Sendable {
     var guardrailProjection: ExperimentGateProjection?
 
     var eventSummary: String {
+        eventSummary()
+    }
+
+    func eventSummary(now: Date = Date(), calendar: Calendar = .current) -> String {
         let events = qualifyingEvents.map { "\($0) known qualifying events" } ?? "unknown qualifying events"
         let rate = qualifyingEventsPerDay.map { String(format: "%.2f/day", $0) } ?? "rate unknown"
         let window = windowDays.map { String(format: " over %.1f days", $0) } ?? ""
@@ -53,7 +57,9 @@ struct ExperimentArmHealth: Codable, Equatable, Hashable, Sendable {
             before: unknownQualificationRunsBeforeRecording ?? 0,
             after: unknownQualificationRunsAfterRecording ?? 0,
             hasKnownEvents: qualifyingEvents != nil,
-            recordedSince: qualificationRecordedSince
+            recordedSince: qualificationRecordedSince,
+            now: now,
+            calendar: calendar
         )
         return "\(arm.capitalized): \(events) · \(rate)\(window); \(unknownQualificationRuns) runs with unknown qualification\(unknownNote)"
     }
@@ -63,14 +69,17 @@ struct ExperimentArmHealth: Codable, Equatable, Hashable, Sendable {
         before: UInt64,
         after: UInt64,
         hasKnownEvents: Bool,
-        recordedSince: String?
+        recordedSince: String?,
+        now: Date = Date(),
+        calendar: Calendar = .current
     ) -> String {
         guard unknown > 0 else { return "" }
         var parts: [String] = []
         if hasKnownEvents {
             parts.append("count is a lower bound")
         }
-        if let since = recordedSince {
+        if let rawSince = recordedSince {
+            let since = FriendlyDate.display(rawSince, now: now, calendar: calendar)
             let runWord: (UInt64) -> String = { $0 == 1 ? "run" : "runs" }
             if before > 0, after > 0 {
                 parts.append(
@@ -96,6 +105,10 @@ struct ExperimentGateProjection: Codable, Equatable, Hashable, Sendable {
     var notProjectedReason: String?
 
     var summary: String {
+        summary()
+    }
+
+    func summary(now: Date = Date(), calendar: Calendar = .current) -> String {
         let observedText = (observedUnknown == true) ? "unknown" : "\(observed)"
         let progress = "\(observedText)/\(requiredPerArm) \(unit)"
         guard let days = daysRemaining else {
@@ -103,7 +116,7 @@ struct ExperimentGateProjection: Codable, Equatable, Hashable, Sendable {
         }
         if days == 0 { return "\(progress) · reached" }
         let date = projectedEpochS.map {
-            " (\(Date(timeIntervalSince1970: Double($0)).formatted(date: .abbreviated, time: .omitted)))"
+            " (\(FriendlyDate.dateOnly(Date(timeIntervalSince1970: TimeInterval($0)), now: now, calendar: calendar)))"
         } ?? ""
         return "\(progress) · ~\(String(format: "%.1f", days)) days at current rate\(date)"
     }
@@ -204,10 +217,16 @@ struct TokenUsageExperimentHealthView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(cohort.arms, id: \.arm) { arm in
-                Text(arm.eventSummary).font(.callout.weight(.medium))
-                Text("Comparison: \(arm.comparisonProjection.summary)").font(.caption)
+                Text(arm.eventSummary)
+                    .font(.callout.weight(.medium))
+                    .help(FriendlyDate.absolute(arm.qualificationRecordedSince) ?? "")
+                Text("Comparison: \(arm.comparisonProjection.summary)")
+                    .font(.caption)
+                    .help(FriendlyDate.absolute(epochSeconds: arm.comparisonProjection.projectedEpochS) ?? "")
                 if let gate = arm.guardrailProjection {
-                    Text("Guardrail: \(gate.summary)").font(.caption)
+                    Text("Guardrail: \(gate.summary)")
+                        .font(.caption)
+                        .help(FriendlyDate.absolute(epochSeconds: gate.projectedEpochS) ?? "")
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)

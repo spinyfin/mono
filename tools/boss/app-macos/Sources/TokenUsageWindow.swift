@@ -1088,10 +1088,15 @@ struct TokenUsageWindow: View {
     }
 
     private func nameCell(_ node: TokenUsageTableNode) -> some View {
-        HStack(spacing: 6) {
+        let timestampHelp: String = {
+            guard node.kind == .run, node.coordinatorContext != nil else { return "" }
+            return FriendlyDate.absolute(epochSeconds: node.startedAtEpochS ?? node.createdAtEpochS) ?? ""
+        }()
+        return HStack(spacing: 6) {
             Text(node.name)
                 .font(node.kind == .tasklessHeader || node.kind == .coordinator ? .headline : .body)
                 .lineLimit(1)
+                .help(timestampHelp)
             if node.kind == .task || node.kind == .revision || node.kind == .coordinator {
                 Text(node.kindLabel)
                     .font(.caption2)
@@ -1258,10 +1263,11 @@ struct TokenUsageWindow: View {
                         .font(.caption.monospacedDigit())
                 }
                 if report.spansCaptureBoundary {
-                    let floorDate = TokenUsageFormatter.utcDateString(epochS: report.captureStartEpochS)
+                    let floorDate = TokenUsageFormatter.localDateString(epochS: report.captureStartEpochS)
                     Text("Totals are a floor: runs before \(floorDate) have no token data.")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                        .help(FriendlyDate.absolute(epochSeconds: report.captureStartEpochS) ?? "")
                 }
                 if report.truncated {
                     Text("More than \(report.runCap) runs matched; only the most recent are shown. Narrow the range or add a filter.")
@@ -1905,6 +1911,7 @@ struct TokenUsageInspector: View {
                         Text(TokenUsageFormatter.coordinatorDayLine(day, usageKind: context.usageKind))
                             .font(.callout)
                             .monospacedDigit()
+                            .help(FriendlyDate.absolute(epochSeconds: day.dayStartEpochS) ?? "")
                         Text("Experiments: \(TokenUsageFormatter.coordinatorArms(day.experimentArms))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1921,9 +1928,9 @@ struct TokenUsageInspector: View {
         labeled("Launched effort", node.launchedEffort ?? "not recorded")
         labeled("Host", node.hostId ?? "not recorded")
         labeled("Experiment arms", TokenUsageFormatter.experimentArms(node.experimentArms))
-        labeled("Created", epoch(node.createdAtEpochS))
-        labeled("Started", epoch(node.startedAtEpochS))
-        labeled("Finished", epoch(node.finishedAtEpochS))
+        labeled("Created", epoch(node.createdAtEpochS), help: FriendlyDate.absolute(epochSeconds: node.createdAtEpochS))
+        labeled("Started", epoch(node.startedAtEpochS), help: FriendlyDate.absolute(epochSeconds: node.startedAtEpochS))
+        labeled("Finished", epoch(node.finishedAtEpochS), help: FriendlyDate.absolute(epochSeconds: node.finishedAtEpochS))
         if let url = node.prUrl, let parsed = URL(string: url) {
             Link("Pull request", destination: parsed)
         }
@@ -2072,7 +2079,7 @@ struct TokenUsageInspector: View {
         }
     }
 
-    private func labeled(_ title: String, _ value: String) -> some View {
+    private func labeled(_ title: String, _ value: String, help: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -2080,12 +2087,12 @@ struct TokenUsageInspector: View {
             Text(value)
                 .font(.callout)
                 .textSelection(.enabled)
+                .help(help ?? "")
         }
     }
 
     private func epoch(_ value: Int64?) -> String {
-        guard let value else { return "—" }
-        return Date(timeIntervalSince1970: TimeInterval(value)).formatted(date: .abbreviated, time: .shortened)
+        FriendlyDate.format(epochSeconds: value) ?? "—"
     }
 }
 

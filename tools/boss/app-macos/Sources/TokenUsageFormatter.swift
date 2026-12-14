@@ -737,36 +737,43 @@ enum TokenUsageFormatter {
     static func coordinatorDayLine(
         _ day: CoordinatorDayUsage,
         usageKind: String = TokenUsageTree.coordinatorKind,
-        timeZone: TimeZone = .current
+        now: Date = Date(),
+        calendar: Calendar = .current
     ) -> String {
-        let date = DateFormatter()
-        date.calendar = Calendar(identifier: .gregorian)
-        date.locale = Locale(identifier: "en_US_POSIX")
-        date.timeZone = timeZone
-        date.dateFormat = "yyyy-MM-dd"
+        let dayText = FriendlyDate.dateOnly(
+            Date(timeIntervalSince1970: TimeInterval(day.dayStartEpochS)),
+            now: now,
+            calendar: calendar
+        )
         let inbound = usageKind == TokenUsageTree.bgCoordinatorKind ? "resolved questions" : "inbound turns"
-        return "\(date.string(from: Date(timeIntervalSince1970: TimeInterval(day.dayStartEpochS)))) · peak \(peakContext(day.peakContextTokens)) · "
+        return "\(dayText) · peak \(peakContext(day.peakContextTokens)) · "
             + "compactions \(contextCount(day.compactions)) · \(inbound) \(contextCount(day.inboundTurns))"
     }
 
-    /// Format a UTC epoch second as `YYYY-MM-DD` for the capture-boundary banner.
-    static func utcDateString(epochS: Int64) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochS)))
+    /// Format an epoch second as a friendly local date (omitting the current year).
+    static func localDateString(
+        epochS: Int64,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        FriendlyDate.dateOnly(
+            Date(timeIntervalSince1970: TimeInterval(epochS)),
+            now: now,
+            calendar: calendar
+        )
     }
 
-    /// Format a UTC epoch second as `YYYY-MM-DD HH:mm UTC` for coordinator usage slices.
-    static func utcTimestampString(epochS: Int64) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd HH:mm 'UTC'"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochS)))
+    /// Format an epoch second as a friendly local date and time.
+    static func localTimestampString(
+        epochS: Int64,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        FriendlyDate.format(
+            Date(timeIntervalSince1970: TimeInterval(epochS)),
+            now: now,
+            calendar: calendar
+        )
     }
 
     private static func append(_ existing: String?, _ extra: String) -> String {

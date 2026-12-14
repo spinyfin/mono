@@ -41,6 +41,7 @@ struct TokenUsageReviewView: View {
                     } else if let report = state.report {
                         Text("Reviews created \(epoch(report.sinceEpochS)) – \(epoch(report.untilEpochS)); outcomes as of \(epoch(report.generatedAtEpochS)).")
                             .font(.caption).foregroundStyle(.secondary)
+                            .help("Reviews created \(absoluteEpoch(report.sinceEpochS)) – \(absoluteEpoch(report.untilEpochS)); outcomes as of \(absoluteEpoch(report.generatedAtEpochS)).")
                         if section == .scope {
                             productPicker
                             ReviewScopeView(report: report.scopeDecisions, product: product, reveal: reveal)
@@ -138,7 +139,11 @@ struct TokenUsageReviewView: View {
     }
 
     private func epoch(_ value: Int64) -> String {
-        Date(timeIntervalSince1970: TimeInterval(value)).formatted(date: .abbreviated, time: .shortened)
+        FriendlyDate.format(Date(timeIntervalSince1970: TimeInterval(value)))
+    }
+
+    private func absoluteEpoch(_ value: Int64) -> String {
+        FriendlyDate.absolute(Date(timeIntervalSince1970: TimeInterval(value)))
     }
 }
 

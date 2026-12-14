@@ -145,9 +145,13 @@ extension TokenUsageFormatter {
         return "Showing the top \(report.limit) credit-billed runs; more exist in this range."
     }
 
-    static func topRunsHeadline(_ report: TopCostReport) -> String {
+    static func topRunsHeadline(
+        _ report: TopCostReport,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
         let runs = report.rows.count == 1 ? "1 run" : "\(report.rows.count) runs"
-        return "Top \(runs) by total tokens · \(rangeSentence(sinceEpochS: report.sinceEpochS, untilEpochS: report.untilEpochS))"
+        return "Top \(runs) by total tokens · \(rangeSentence(sinceEpochS: report.sinceEpochS, untilEpochS: report.untilEpochS, now: now, calendar: calendar))"
     }
 
     /// Gross-input runs mixed with net-input runs are not like for like when
@@ -164,9 +168,14 @@ extension TokenUsageFormatter {
         return "Codex input already includes cache reads, so ranking by Total is not comparable across drivers."
     }
 
-    /// Range line for the Top runs header, in UTC like the other window dates.
-    static func rangeSentence(sinceEpochS: Int64, untilEpochS: Int64) -> String {
-        "\(utcDateString(epochS: sinceEpochS)) to \(utcDateString(epochS: untilEpochS)) UTC"
+    /// Range line for the Top runs header, in friendly local dates.
+    static func rangeSentence(
+        sinceEpochS: Int64,
+        untilEpochS: Int64,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        "\(localDateString(epochS: sinceEpochS, now: now, calendar: calendar)) to \(localDateString(epochS: untilEpochS, now: now, calendar: calendar))"
     }
 
     static let maxExecutionRows = 5

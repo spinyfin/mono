@@ -1116,7 +1116,7 @@ enum ExperimentComparisonBuilder {
 
         var warnings: [String] = []
         if usageReport.spansCaptureBoundary {
-            let floorDate = TokenUsageFormatter.utcDateString(epochS: usageReport.captureStartEpochS)
+            let floorDate = TokenUsageFormatter.localDateString(epochS: usageReport.captureStartEpochS)
             warnings.append("Totals are a floor: runs before \(floorDate) have no token data.")
         }
         if let capped = usageReport.coverage.notes.first(where: { $0.code == "experiment_comparison_capped" }) {
@@ -1524,7 +1524,7 @@ enum ExperimentComparisonBuilder {
         guard let line else { return "ESTIMATE" }
         var parts = ["ESTIMATE"]
         if let fitted = line.fittedAtEpochS {
-            parts.append("fitted \(utcDate(fitted))")
+            parts.append("fitted \(FriendlyDate.dateOnly(Date(timeIntervalSince1970: TimeInterval(fitted))))")
         }
         if let rSquared = line.rSquared {
             parts.append(String(format: "R² %.3f", rSquared))
@@ -1554,14 +1554,6 @@ enum ExperimentComparisonBuilder {
             parts.append("lower bound: some Kiro runs recorded no main credits")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    private static func utcDate(_ epoch: Int64) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
     }
 
     private static func buildDriverBreakdowns(

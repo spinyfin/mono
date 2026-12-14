@@ -443,8 +443,23 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(unavailableTotal.annotation, "No provider token usage observed")
     }
 
-    func testUtcDateStringFormatsCaptureStartEpoch() {
-        XCTAssertEqual(TokenUsageFormatter.utcDateString(epochS: 1_785_144_180), "2026-07-27")
+    func testLocalDateAndTimestampStringsUseFriendlyDateAndOmitCurrentYear() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let now = Date(timeIntervalSince1970: 1_797_260_400) // Dec 14, 2026 09:00 CST
+
+        let sameYear = TokenUsageFormatter.localDateString(epochS: 1_785_144_180, now: now, calendar: calendar)
+        XCTAssertEqual(sameYear, "Jul 27")
+        XCTAssertFalse(sameYear.contains("2026"))
+        XCTAssertFalse(sameYear.contains("UTC"))
+
+        let nextYear = TokenUsageFormatter.localDateString(epochS: 1_800_000_000, now: now, calendar: calendar)
+        XCTAssertEqual(nextYear, "Jan 15, 2027")
+        XCTAssertFalse(nextYear.contains("UTC"))
+
+        let ts = TokenUsageFormatter.localTimestampString(epochS: 1_785_144_180, now: now, calendar: calendar)
+        XCTAssertFalse(ts.contains("UTC"))
+        XCTAssertFalse(ts.contains("2026-"))
     }
 
     func testUsageUnavailableCaveatIsTheReasonNotAGrokSpecificMessage() {
@@ -849,13 +864,21 @@ final class TokenUsageFormatterTests: XCTestCase {
             compactions: 2,
             inboundTurns: 5
         )
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        let nowSameYear = Date(timeIntervalSince1970: 1_797_260_400) // Dec 14, 2026
+        let nowNextYear = Date(timeIntervalSince1970: 1_800_000_000) // Jan 15, 2027
         XCTAssertEqual(
-            TokenUsageFormatter.coordinatorDayLine(day, timeZone: .gmt),
-            "2026-11-24 · peak Unknown · compactions 2 · inbound turns 5"
+            TokenUsageFormatter.coordinatorDayLine(day, now: nowSameYear, calendar: utc),
+            "Nov 24 · peak Unknown · compactions 2 · inbound turns 5"
         )
         XCTAssertEqual(
-            TokenUsageFormatter.coordinatorDayLine(day, usageKind: TokenUsageTree.bgCoordinatorKind, timeZone: .gmt),
-            "2026-11-24 · peak Unknown · compactions 2 · resolved questions 5"
+            TokenUsageFormatter.coordinatorDayLine(day, usageKind: TokenUsageTree.bgCoordinatorKind, now: nowSameYear, calendar: utc),
+            "Nov 24 · peak Unknown · compactions 2 · resolved questions 5"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.coordinatorDayLine(day, now: nowNextYear, calendar: utc),
+            "Nov 24, 2026 · peak Unknown · compactions 2 · inbound turns 5"
         )
         XCTAssertEqual(
             TokenUsageFormatter.inboundTurnsInspectorLabel(usageKind: TokenUsageTree.coordinatorKind),

@@ -472,15 +472,16 @@ struct TokenUsageOverTimeView: View {
     // MARK: - Banner and notes
 
     private func captureBanner(_ report: TokenUsageSeriesReport) -> some View {
-        let date = TokenUsageFormatter.utcDateString(epochS: report.captureStartEpochS)
+        let date = TokenUsageFormatter.localDateString(epochS: report.captureStartEpochS)
         return Text("Totals are a floor: runs before \(date) have no token data. That region is shaded and shows no line or bar.")
             .font(.caption)
             .foregroundStyle(.orange)
+            .help(FriendlyDate.absolute(epochSeconds: report.captureStartEpochS) ?? "")
     }
 
     private func notes(_ report: TokenUsageSeriesReport, mapper: UsageSeriesMapper) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(report.bucketWidth.label.capitalized) buckets (\(report.bucketWidth == .day ? (report.timeZone ?? "UTC") : "UTC")), chosen by the engine from the range.")
+            Text("\(report.bucketWidth.label.capitalized) buckets, chosen by the engine from the range.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let gross = report.coverage.byCaveat.first(where: { $0.code == "gross_input" }), gross.runs > 0 {
@@ -519,10 +520,18 @@ private struct UsageChartStyle: ViewModifier {
             )
             .chartXScale(domain: domain ?? Date.distantPast...Date.distantFuture)
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 6)) { _ in
+                AxisMarks(values: .automatic(desiredCount: 6)) { value in
                     AxisGridLine()
                     AxisTick()
-                    AxisValueLabel(format: xFormat)
+                    AxisValueLabel {
+                        if let date = value.as(Date.self) {
+                            Text(UsageSeriesGeometry.axisTickLabel(
+                                date,
+                                width: mapper.report.bucketWidth,
+                                calendar: mapper.plotCalendar
+                            ))
+                        }
+                    }
                 }
             }
             .chartYAxis {
@@ -557,15 +566,6 @@ private struct UsageChartStyle: ViewModifier {
             base.chartYScale(domain: 0.0...1.0)
         } else {
             base
-        }
-    }
-
-    private var xFormat: Date.FormatStyle {
-        let base = Date.FormatStyle(timeZone: mapper.plotCalendar.timeZone)
-        switch mapper.report.bucketWidth {
-        case .hour: return base.day().hour()
-        case .day, .week: return base.month(.abbreviated).day()
-        case .month: return base.month(.abbreviated).year(.twoDigits)
         }
     }
 
