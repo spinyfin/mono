@@ -15,46 +15,37 @@ fn answer_agent_input() -> WorkerSetupInput {
 #[test]
 fn worker_kind_for_execution_maps_every_kind() {
     use boss_protocol::ExecutionKind;
-    // Restricted kinds get their reduced posture.
-    assert_eq!(
-        worker_kind_for_execution(&ExecutionKind::AnswerAgent),
-        WorkerKind::AnswerAgent
-    );
-    assert_eq!(
-        worker_kind_for_execution(&ExecutionKind::PrReview),
-        WorkerKind::Reviewer
-    );
-    assert_eq!(
-        worker_kind_for_execution(&ExecutionKind::AutomationTriage),
-        WorkerKind::Triage
-    );
-    assert_eq!(
-        worker_kind_for_execution(&ExecutionKind::PrReviewGuide),
-        WorkerKind::ReviewGuide
-    );
-    // Everything else is a Standard implementer.
-    for kind in [
-        ExecutionKind::TaskImplementation,
-        ExecutionKind::ChoreImplementation,
-        ExecutionKind::RevisionImplementation,
-        ExecutionKind::ProjectDesign,
-        ExecutionKind::ProductDesign,
-        ExecutionKind::InvestigationImplementation,
-        ExecutionKind::CiRemediation,
-        ExecutionKind::ConflictResolution,
-    ] {
-        assert_eq!(worker_kind_for_execution(&kind), WorkerKind::Standard, "kind {kind:?}");
+    for kind in ExecutionKind::ALL {
+        let expected = match kind {
+            ExecutionKind::PrReview => WorkerKind::Reviewer,
+            ExecutionKind::AutomationTriage => WorkerKind::Triage,
+            ExecutionKind::AnswerAgent => WorkerKind::AnswerAgent,
+            ExecutionKind::PrReviewGuide => WorkerKind::ReviewGuide,
+            ExecutionKind::Progression => WorkerKind::Progression,
+            ExecutionKind::ChoreImplementation
+            | ExecutionKind::CiRemediation
+            | ExecutionKind::ConflictResolution
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::ProductDesign
+            | ExecutionKind::ProjectDesign
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::TaskImplementation => WorkerKind::Standard,
+        };
+        assert_eq!(worker_kind_for_execution(kind), expected, "kind {kind:?}");
     }
 }
 
 #[test]
-fn forced_permission_mode_is_dontask_only_for_answer_agent() {
+fn forced_permission_mode_is_dontask_for_restricted_kinds() {
     // The forced CLI mode is derived from WorkerKind (not a separate switch on
     // ExecutionKind), so it cannot diverge from the settings posture.
-    assert_eq!(WorkerKind::AnswerAgent.forced_permission_mode(), Some("dontAsk"));
-    assert_eq!(WorkerKind::Standard.forced_permission_mode(), None);
-    assert_eq!(WorkerKind::Reviewer.forced_permission_mode(), None);
-    assert_eq!(WorkerKind::Triage.forced_permission_mode(), None);
+    for kind in WorkerKind::ALL {
+        let expected = match kind {
+            WorkerKind::AnswerAgent | WorkerKind::ReviewGuide | WorkerKind::Progression => Some("dontAsk"),
+            WorkerKind::Standard | WorkerKind::Reviewer | WorkerKind::Triage => None,
+        };
+        assert_eq!(kind.forced_permission_mode(), expected, "{kind:?}");
+    }
 }
 
 #[test]

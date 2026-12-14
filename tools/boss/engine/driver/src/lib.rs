@@ -66,6 +66,21 @@ pub(crate) const LARGE_EFFORT_PROMPT_ADDENDUM: &str = "Begin with a written plan
      open, pick the option consistent with the project's design and conventions, state which you picked and why \
      in your summary, and continue.";
 
+/// Declares [`WorkerKind`] and its `ALL` list from one variant list, so
+/// a new variant cannot be left out of `ALL`.
+macro_rules! worker_kind_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every variant, generated from the enum definition.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+        }
+    };
+}
+
+worker_kind_enum! {
 /// Worker posture for the [`Capability::PermissionPolicy`] capability's
 /// deny-rule selection (reviewer read-only, triage no-work, answer-agent
 /// allowlist).
@@ -97,6 +112,7 @@ pub enum WorkerKind {
     /// Checkout-free progression agent for a stuck work item: allowlist-only
     /// (`dontAsk`), no file edits, no VCS, no GitHub writes.
     Progression,
+}
 }
 
 /// All inputs Boss provides to a driver for its [`Capability::PermissionPolicy`]:

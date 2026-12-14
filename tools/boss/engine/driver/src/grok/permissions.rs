@@ -459,21 +459,21 @@ mod tests {
 
     #[test]
     fn restricted_kinds_render_the_deny_by_default_setting_and_others_render_none() {
-        for kind in [
-            WorkerKind::Progression,
-            WorkerKind::AnswerAgent,
-            WorkerKind::ReviewGuide,
-        ] {
-            let settings = render_restricted_claude_settings(kind).expect("a restricted kind renders settings");
-            let parsed: serde_json::Value = serde_json::from_str(&settings).unwrap();
-            assert_eq!(
-                parsed,
-                serde_json::json!({"permissions": {"defaultMode": "dontAsk"}}),
-                "{kind:?}: the mode and nothing else"
-            );
-        }
-        for kind in [WorkerKind::Standard, WorkerKind::Reviewer, WorkerKind::Triage] {
-            assert_eq!(render_restricted_claude_settings(kind), None, "{kind:?}");
+        for &kind in WorkerKind::ALL {
+            match kind {
+                WorkerKind::Progression | WorkerKind::AnswerAgent | WorkerKind::ReviewGuide => {
+                    let settings = render_restricted_claude_settings(kind).expect("a restricted kind renders settings");
+                    let parsed: serde_json::Value = serde_json::from_str(&settings).unwrap();
+                    assert_eq!(
+                        parsed,
+                        serde_json::json!({"permissions": {"defaultMode": "dontAsk"}}),
+                        "{kind:?}: the mode and nothing else"
+                    );
+                }
+                WorkerKind::Standard | WorkerKind::Reviewer | WorkerKind::Triage => {
+                    assert_eq!(render_restricted_claude_settings(kind), None, "{kind:?}");
+                }
+            }
         }
     }
 
@@ -672,25 +672,25 @@ mod tests {
 
     #[test]
     fn every_deny_by_default_kind_admits_its_submit_verb_as_bare_boss() {
-        for kind in [
-            WorkerKind::AnswerAgent,
-            WorkerKind::ReviewGuide,
-            WorkerKind::Progression,
-        ] {
-            assert_eq!(permission_mode_for_worker_kind(kind), Some("dontAsk"));
-            let settings = render_restricted_claude_settings(kind).expect("dontAsk settings");
-            assert!(settings.contains("dontAsk"), "{kind:?}: {settings}");
-            let args = extra_args(kind, None, Path::new("/ws"), false);
-            let submit = grok_admissible_submit_allow_rule(kind).expect("a restricted kind has a submit verb");
-            assert!(
-                args.windows(2).any(|pair| pair == ["--allow", submit]),
-                "{kind:?}: merged Grok launch must --allow {submit}: {args:?}"
-            );
-            assert!(args.windows(2).any(|pair| pair == ["--permission-mode", "dontAsk"]));
-        }
-        for kind in [WorkerKind::Standard, WorkerKind::Reviewer, WorkerKind::Triage] {
-            assert_eq!(grok_admissible_submit_allow_rule(kind), None);
-            assert_eq!(permission_mode_for_worker_kind(kind), None);
+        for &kind in WorkerKind::ALL {
+            match kind {
+                WorkerKind::AnswerAgent | WorkerKind::ReviewGuide | WorkerKind::Progression => {
+                    assert_eq!(permission_mode_for_worker_kind(kind), Some("dontAsk"));
+                    let settings = render_restricted_claude_settings(kind).expect("dontAsk settings");
+                    assert!(settings.contains("dontAsk"), "{kind:?}: {settings}");
+                    let args = extra_args(kind, None, Path::new("/ws"), false);
+                    let submit = grok_admissible_submit_allow_rule(kind).expect("a restricted kind has a submit verb");
+                    assert!(
+                        args.windows(2).any(|pair| pair == ["--allow", submit]),
+                        "{kind:?}: merged Grok launch must --allow {submit}: {args:?}"
+                    );
+                    assert!(args.windows(2).any(|pair| pair == ["--permission-mode", "dontAsk"]));
+                }
+                WorkerKind::Standard | WorkerKind::Reviewer | WorkerKind::Triage => {
+                    assert_eq!(grok_admissible_submit_allow_rule(kind), None);
+                    assert_eq!(permission_mode_for_worker_kind(kind), None);
+                }
+            }
         }
     }
 

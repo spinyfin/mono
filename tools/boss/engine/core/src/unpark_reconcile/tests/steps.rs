@@ -579,14 +579,7 @@ async fn the_churn_guard_still_trips_on_executions_that_die_after_the_unpark() {
 
 #[tokio::test]
 async fn every_worker_failure_reaches_step_7_without_a_step_5_redispatch() {
-    for basis in [
-        WorkerFailureBasis::OperatorNo,
-        WorkerFailureBasis::DeclaredBlocked,
-        WorkerFailureBasis::NudgeBreaker,
-        WorkerFailureBasis::DeliveredWithoutPr,
-        WorkerFailureBasis::ForeignPrBinding,
-        WorkerFailureBasis::MergedUnsupportedBase,
-    ] {
+    for &basis in WorkerFailureBasis::ALL {
         let f = Fixture::new();
         let chore = f.worker_failed(basis.as_str(), basis);
         f.db.connect()

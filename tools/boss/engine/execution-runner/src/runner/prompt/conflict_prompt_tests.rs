@@ -159,22 +159,8 @@ fn every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers
     let conflict = sample_conflict_attempt();
     let ci = sample_ci_attempt();
     let registry = crate::driver::DriverRegistry::default();
-    let all_kinds = [
-        ExecutionKind::TaskImplementation,
-        ExecutionKind::ChoreImplementation,
-        ExecutionKind::ProjectDesign,
-        ExecutionKind::ProductDesign,
-        ExecutionKind::InvestigationImplementation,
-        ExecutionKind::RevisionImplementation,
-        ExecutionKind::ConflictResolution,
-        ExecutionKind::CiRemediation,
-        ExecutionKind::PrReview,
-        ExecutionKind::PrReviewGuide,
-        ExecutionKind::AutomationTriage,
-        ExecutionKind::AnswerAgent,
-        ExecutionKind::Progression,
-    ];
-    for kind in all_kinds {
+    for kind in ExecutionKind::ALL {
+        let kind = kind.clone();
         let mut execution = base_execution();
         execution.kind = kind.clone();
         let work_item = if kind == ExecutionKind::RevisionImplementation {

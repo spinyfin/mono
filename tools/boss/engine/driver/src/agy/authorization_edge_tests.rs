@@ -142,7 +142,7 @@ fn final_permission_settings_install_verify_and_probe_for_every_kind() {
     // The fixture installs the real renderer output for each kind, with the
     // kind flags set exactly as `ToolUseInterceptionConfig::from_permission_input`
     // sets them, so the review-guide guard is part of that kind's chain.
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let fx = Fixture::new("run-final-settings");
         fx.install_with(kind, |c| {
             c.is_standard_worker = kind == WorkerKind::Standard;
@@ -161,15 +161,6 @@ fn final_permission_settings_install_verify_and_probe_for_every_kind() {
         probe_authorization(&fx.process_home).unwrap_or_else(|e| panic!("{kind:?}: {e:#}"));
     }
 }
-
-const ALL_KINDS: [WorkerKind; 6] = [
-    WorkerKind::Standard,
-    WorkerKind::Reviewer,
-    WorkerKind::Triage,
-    WorkerKind::AnswerAgent,
-    WorkerKind::ReviewGuide,
-    WorkerKind::Progression,
-];
 
 const BOSS_BIN: &str = "/opt/boss-tools/boss";
 const CUBE_BIN: &str = "/opt/boss-tools/cube";
@@ -252,13 +243,15 @@ fn engine_executable_variables_cannot_evade_structural_denies() {
 
 #[test]
 fn non_writing_kinds_deny_shell_mediated_writes_on_allowed_prefixes() {
-    for kind in [
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::ReviewGuide,
-        WorkerKind::Progression,
-    ] {
+    for &kind in WorkerKind::ALL {
+        match kind {
+            WorkerKind::Standard => continue,
+            WorkerKind::Reviewer
+            | WorkerKind::Triage
+            | WorkerKind::AnswerAgent
+            | WorkerKind::ReviewGuide
+            | WorkerKind::Progression => {}
+        }
         let fx = Fixture::new("run-nonwriting-redirects");
         fx.install_with(kind, |c| {
             c.is_standard_worker = false;

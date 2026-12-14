@@ -1029,15 +1029,15 @@ fn can_nudge(live_states: &LiveWorkerStateRegistry, state: &LiveWorkerState) -> 
 }
 
 fn should_inspect(activity: WorkerActivity) -> bool {
-    matches!(
-        activity,
+    match activity {
         WorkerActivity::Idle
-            | WorkerActivity::WaitingForInput
-            | WorkerActivity::WaitingOnWork
-            | WorkerActivity::WaitOverdue
-            | WorkerActivity::Errored
-            | WorkerActivity::Terminated
-    )
+        | WorkerActivity::WaitingForInput
+        | WorkerActivity::WaitingOnWork
+        | WorkerActivity::WaitOverdue
+        | WorkerActivity::Errored
+        | WorkerActivity::Terminated => true,
+        WorkerActivity::Spawning | WorkerActivity::Working => false,
+    }
 }
 
 /// Tear the recovered worker's pane down through
@@ -2619,17 +2619,18 @@ mod tests {
     fn nudge_only_non_human_parked_workers() {
         let live = LiveWorkerStateRegistry::new();
         live.register_spawn(1, "run-1", "claude-opus-4-7", 0, None);
-        for (activity, expected) in [
-            (WorkerActivity::Spawning, false),
-            (WorkerActivity::Working, false),
-            (WorkerActivity::Idle, true),
-            (WorkerActivity::WaitingForInput, true),
-            (WorkerActivity::WaitingOnWork, true),
-            (WorkerActivity::WaitOverdue, true),
-            (WorkerActivity::Errored, false),
-            (WorkerActivity::Terminated, false),
-        ] {
-            live.set_activity_for_test(1, activity);
+        for activity in WorkerActivity::ALL {
+            let expected = match activity {
+                WorkerActivity::Idle
+                | WorkerActivity::WaitingForInput
+                | WorkerActivity::WaitingOnWork
+                | WorkerActivity::WaitOverdue => true,
+                WorkerActivity::Spawning
+                | WorkerActivity::Working
+                | WorkerActivity::Errored
+                | WorkerActivity::Terminated => false,
+            };
+            live.set_activity_for_test(1, *activity);
             let state = live.get(1).unwrap();
             assert_eq!(can_nudge(&live, &state), expected, "{activity:?}");
         }
@@ -2647,34 +2648,42 @@ mod tests {
         assert!(!can_nudge(&live, &state), "a blocking prompt is the owner's");
     }
 
-    #[test]
-    fn should_inspect_covers_every_worker_activity_variant() {
-        // Exhaustive over WorkerActivity so adding a variant forces a
-        // deliberate decision here rather than silently defaulting.
-        for activity in [
-            WorkerActivity::Spawning,
-            WorkerActivity::Working,
-            WorkerActivity::WaitingForInput,
-            WorkerActivity::WaitingOnWork,
-            WorkerActivity::WaitOverdue,
-            WorkerActivity::Idle,
-            WorkerActivity::Errored,
-            WorkerActivity::Terminated,
+    #[tokio::test]
+    async fn recovery_inspects_idle_transcripts_but_leaves_starting_and_working_workers_alone() {
+        for (activity, expected_nudges) in [
+            (WorkerActivity::Idle, 1),
+            (WorkerActivity::Spawning, 0),
+            (WorkerActivity::Working, 0),
         ] {
-            let expected = match activity {
-                WorkerActivity::Idle
-                | WorkerActivity::WaitingForInput
-                | WorkerActivity::WaitingOnWork
-                | WorkerActivity::WaitOverdue
-                | WorkerActivity::Errored
-                | WorkerActivity::Terminated => true,
-                WorkerActivity::Spawning | WorkerActivity::Working => false,
-            };
-            assert_eq!(
-                should_inspect(activity),
-                expected,
-                "unexpected should_inspect verdict for {activity:?}",
-            );
+            let (dir, db) = open_db();
+            let product_id = create_product(&db);
+            let work_item_id = create_active_chore(&db, &product_id, "test chore");
+            let transcript = write_transcript(&dir, "t.jsonl", &[NORMAL_LINE, SOCKET_ERROR_LINE]);
+            let db = Arc::new(db);
+            let exec_id = create_running_execution(&db, &work_item_id, &transcript, 0);
+            let live = Arc::new(LiveWorkerStateRegistry::new());
+            let coordinator = make_coordinator(db.clone(), 2);
+            let worker_id = coordinator.worker_pool().claim_worker(&exec_id, None).await.unwrap();
+            let slot_id = boss_execution_contracts::slot_id_from_worker_id(&worker_id).unwrap();
+            register_idle_slot(&live, slot_id, &exec_id, &work_item_id);
+            live.set_activity_for_test(slot_id, activity);
+            let nudger = RecordingNudger::new();
+            let mut nudged = HashSet::new();
+            let (outcome, sink, reaped) = run_pass(&db, &live, &coordinator, &nudger, &mut nudged).await;
+            assert_eq!(outcome.nudged, expected_nudges, "{activity:?}");
+            assert_eq!((outcome.resumed, outcome.escalated), (0, 0));
+            assert!(reaped.is_empty());
+            assert_eq!(nudged.contains(&exec_id), expected_nudges == 1);
+            assert_eq!(nudger.nudged_ids().await.len(), expected_nudges);
+            assert_eq!(sink.events().await.len(), expected_nudges);
+            assert_eq!(db.get_execution(&exec_id).unwrap().status, ExecutionStatus::Running);
+            if expected_nudges == 0 {
+                assert_eq!(outcome, TransientRecoveryOutcome::default());
+                assert_eq!(live.get(slot_id).unwrap().activity, activity);
+                assert!(live.get(slot_id).unwrap().recovery_status.is_none());
+            } else {
+                assert!(live.get(slot_id).unwrap().recovery_status.is_some());
+            }
         }
     }
 

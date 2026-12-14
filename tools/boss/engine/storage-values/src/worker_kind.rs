@@ -2,6 +2,21 @@
 
 use boss_protocol::ExecutionKind;
 
+/// Declares [`WorkerKind`] and its `ALL` list from one variant list, so
+/// a new variant cannot be left out of `ALL`.
+macro_rules! worker_kind_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every variant, generated from the enum definition.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+        }
+    };
+}
+
+worker_kind_enum! {
 /// The worker posture shared by prompt rendering and engine-owned permission installers.
 ///
 /// New kinds should document their read/write access contract in a comment
@@ -57,6 +72,7 @@ pub enum WorkerKind {
     /// mutate GitHub, or push; there is no PR deliverable and the run ends with
     /// `"$BOSS_BIN" propose done`.
     Progression,
+}
 }
 
 impl WorkerKind {

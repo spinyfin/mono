@@ -1396,34 +1396,23 @@ mod compose_worker_spawn_tests {
     #[test]
     fn prompt_addendum_is_prepended_only_for_implementing_kinds() {
         let addendum = Some(MEDIUM_ADDENDUM);
-        for kind in [
-            ExecutionKind::PrReview,
-            ExecutionKind::AutomationTriage,
-            ExecutionKind::AnswerAgent,
-            ExecutionKind::Progression,
-            ExecutionKind::PrReviewGuide,
-        ] {
-            assert_eq!(
-                prompt_addendum_to_prepend(&kind, addendum),
-                None,
-                "{kind:?} must not receive the implementation addendum",
-            );
-        }
-        for kind in [
-            ExecutionKind::ChoreImplementation,
-            ExecutionKind::CiRemediation,
-            ExecutionKind::ConflictResolution,
-            ExecutionKind::InvestigationImplementation,
-            ExecutionKind::ProductDesign,
-            ExecutionKind::ProjectDesign,
-            ExecutionKind::RevisionImplementation,
-            ExecutionKind::TaskImplementation,
-        ] {
-            assert_eq!(
-                prompt_addendum_to_prepend(&kind, addendum),
-                addendum,
-                "{kind:?} is an implementing kind and must keep the addendum",
-            );
+        for kind in ExecutionKind::ALL {
+            let expected = match kind {
+                ExecutionKind::PrReview
+                | ExecutionKind::AutomationTriage
+                | ExecutionKind::AnswerAgent
+                | ExecutionKind::Progression
+                | ExecutionKind::PrReviewGuide => None,
+                ExecutionKind::ChoreImplementation
+                | ExecutionKind::CiRemediation
+                | ExecutionKind::ConflictResolution
+                | ExecutionKind::InvestigationImplementation
+                | ExecutionKind::ProductDesign
+                | ExecutionKind::ProjectDesign
+                | ExecutionKind::RevisionImplementation
+                | ExecutionKind::TaskImplementation => addendum,
+            };
+            assert_eq!(prompt_addendum_to_prepend(kind, addendum), expected, "{kind:?}");
         }
         assert_eq!(
             prompt_addendum_to_prepend(&ExecutionKind::PrReview, None),
@@ -2265,15 +2254,22 @@ mod repo_guidance_prompt_tests {
     async fn every_coding_kind_gets_the_block_and_the_others_never_read_the_file() {
         let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
         let (_product, item) = chore_setup(&db, None);
-        for (kind, expected) in [
-            (ExecutionKind::ChoreImplementation, true),
-            (ExecutionKind::TaskImplementation, true),
-            (ExecutionKind::RevisionImplementation, true),
-            (ExecutionKind::ConflictResolution, true),
-            (ExecutionKind::CiRemediation, true),
-            (ExecutionKind::PrReview, true),
-            (ExecutionKind::InvestigationImplementation, false),
-        ] {
+        for kind in ExecutionKind::ALL {
+            let expected = match kind {
+                ExecutionKind::ChoreImplementation
+                | ExecutionKind::TaskImplementation
+                | ExecutionKind::RevisionImplementation
+                | ExecutionKind::ConflictResolution
+                | ExecutionKind::CiRemediation
+                | ExecutionKind::PrReview
+                | ExecutionKind::PrReviewGuide => true,
+                ExecutionKind::AnswerAgent
+                | ExecutionKind::AutomationTriage
+                | ExecutionKind::InvestigationImplementation
+                | ExecutionKind::ProductDesign
+                | ExecutionKind::ProjectDesign
+                | ExecutionKind::Progression => false,
+            };
             let source = FixedSource::loaded("- a rule\n");
             let prompt = compose(
                 &db,
@@ -2555,26 +2551,40 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap()
     };
 
-    // Implementation, revision, ci_remediation, conflict_resolution, progression with explicit effort_level
-    for kind in [
-        ExecutionKind::TaskImplementation,
-        ExecutionKind::ChoreImplementation,
-        ExecutionKind::RevisionImplementation,
-        ExecutionKind::CiRemediation,
-        ExecutionKind::ConflictResolution,
-        ExecutionKind::Progression,
-        ExecutionKind::InvestigationImplementation,
-    ] {
-        let cfg = resolve_kind(
-            kind.clone(),
-            Some(&TaskKind::Chore),
-            Some(EffortLevel::Medium),
-            Some(ReasoningMode::Standard),
-            Some("claude"),
-            false,
-        );
-        assert_eq!(cfg.persisted_effort_value(), Some("high"), "{kind:?}");
-        assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel, "{kind:?}");
+    for kind in ExecutionKind::ALL {
+        match kind {
+            ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::CiRemediation
+            | ExecutionKind::ConflictResolution
+            | ExecutionKind::Progression
+            | ExecutionKind::InvestigationImplementation => {
+                let cfg = resolve_kind(
+                    kind.clone(),
+                    Some(&TaskKind::Chore),
+                    Some(EffortLevel::Medium),
+                    Some(ReasoningMode::Standard),
+                    Some("claude"),
+                    false,
+                );
+                assert_eq!(cfg.persisted_effort_value(), Some("high"), "{kind:?}");
+                assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel, "{kind:?}");
+            }
+            ExecutionKind::ProductDesign
+            | ExecutionKind::ProjectDesign
+            | ExecutionKind::AutomationTriage
+            | ExecutionKind::AnswerAgent => {
+                let cfg = resolve_kind(kind.clone(), None, None, None, Some("claude"), false);
+                assert_eq!(cfg.effort_value, None, "{kind:?}");
+                assert_eq!(cfg.persisted_effort_value(), Some("default"), "{kind:?}");
+                assert_eq!(cfg.effort_source, EffortResolutionSource::DriverDefault, "{kind:?}");
+            }
+            ExecutionKind::PrReview | ExecutionKind::PrReviewGuide => {
+                // Covered by the dedicated review-batch and review-guide spawn
+                // helpers below; those kinds do not take the main-pool path.
+            }
+        }
     }
 
     // Design with explicit xhigh override
@@ -2588,19 +2598,6 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
     );
     assert_eq!(design_xhigh.persisted_effort_value(), Some("xhigh"));
     assert_eq!(design_xhigh.effort_source, EffortResolutionSource::DesignXhighOverride);
-
-    // ProductDesign, ProjectDesign, AutomationTriage, AnswerAgent without effort_level -> DriverDefault ("default")
-    for kind in [
-        ExecutionKind::ProductDesign,
-        ExecutionKind::ProjectDesign,
-        ExecutionKind::AutomationTriage,
-        ExecutionKind::AnswerAgent,
-    ] {
-        let cfg = resolve_kind(kind.clone(), None, None, None, Some("claude"), false);
-        assert_eq!(cfg.effort_value, None, "{kind:?}");
-        assert_eq!(cfg.persisted_effort_value(), Some("default"), "{kind:?}");
-        assert_eq!(cfg.effort_source, EffortResolutionSource::DriverDefault, "{kind:?}");
-    }
 
     // Kiro amazon-ergo has no effort knob -> persisted effort_value = None, effort_source = NoEffortKnob
     let kiro_ergo = resolve_kind(

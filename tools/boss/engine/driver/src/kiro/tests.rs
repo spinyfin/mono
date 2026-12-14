@@ -1003,17 +1003,7 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
     let fx = KiroTestFixture::new(None, true);
     let driver = KiroDriver::default();
 
-    for (idx, kind) in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::ReviewGuide,
-        WorkerKind::Progression,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (idx, kind) in WorkerKind::ALL.iter().copied().enumerate() {
         let run_id = format!("run-kind-{idx}");
         let state = driver
             .provision_workspace(&fx.workspace, "brief", &run_id)

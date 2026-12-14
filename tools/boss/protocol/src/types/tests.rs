@@ -639,11 +639,9 @@ fn task_roundtrips_with_effort_provenance() {
 #[test]
 fn status_actor_parses_all_values() {
     use std::str::FromStr;
-    assert_eq!(StatusActor::from_str("human").unwrap(), StatusActor::Human);
-    assert_eq!(StatusActor::from_str("boss").unwrap(), StatusActor::Boss);
-    assert_eq!(StatusActor::from_str("engine").unwrap(), StatusActor::Engine);
-    assert_eq!(StatusActor::from_str("boothby").unwrap(), StatusActor::Boothby);
-    assert_eq!(StatusActor::from_str("progression").unwrap(), StatusActor::Progression);
+    for actor in StatusActor::ALL {
+        assert_eq!(StatusActor::from_str(actor.as_str()).unwrap(), *actor);
+    }
 }
 
 #[test]
@@ -652,7 +650,8 @@ fn status_actor_rejects_unknown_values_with_documented_message() {
     let err = StatusActor::from_str("gremlin").unwrap_err();
     assert!(err.contains("gremlin"), "error should echo the offending value: {err}");
     // The message documents the full closed set of accepted actors.
-    for expected in ["human", "boss", "engine", "boothby", "progression"] {
+    for actor in StatusActor::ALL {
+        let expected = actor.as_str();
         assert!(err.contains(expected), "error should list `{expected}`: {err}");
     }
 }
@@ -1467,16 +1466,7 @@ fn automatic_revision_prefixes_exclude_owner_recovery_stamps() {
 
 #[test]
 fn task_kind_display_and_parse_are_inverses() {
-    let all = [
-        TaskKind::Chore,
-        TaskKind::Design,
-        TaskKind::Followup,
-        TaskKind::Investigation,
-        TaskKind::ProjectTask,
-        TaskKind::Revision,
-        TaskKind::Task,
-    ];
-    for kind in &all {
+    for kind in TaskKind::ALL {
         let s = kind.to_string();
         let back: TaskKind = s
             .parse()
@@ -1511,20 +1501,7 @@ fn task_kind_serde_uses_wire_strings() {
 
 #[test]
 fn execution_kind_display_and_parse_are_inverses() {
-    let all = [
-        ExecutionKind::AnswerAgent,
-        ExecutionKind::AutomationTriage,
-        ExecutionKind::ChoreImplementation,
-        ExecutionKind::CiRemediation,
-        ExecutionKind::ConflictResolution,
-        ExecutionKind::InvestigationImplementation,
-        ExecutionKind::PrReview,
-        ExecutionKind::ProductDesign,
-        ExecutionKind::ProjectDesign,
-        ExecutionKind::RevisionImplementation,
-        ExecutionKind::TaskImplementation,
-    ];
-    for kind in &all {
+    for kind in ExecutionKind::ALL {
         let s = kind.to_string();
         let back: ExecutionKind = s
             .parse()

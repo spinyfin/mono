@@ -163,13 +163,10 @@ fn control_default_reviewer_and_remote_workers_carry_no_ci_watch_gate() {
         ))
         .is_none()
     );
-    for kind in [
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::ReviewGuide,
-        WorkerKind::Progression,
-    ] {
+    for kind in WorkerKind::ALL {
+        if matches!(kind, WorkerKind::Standard) {
+            continue;
+        }
         let mut other = sample_input();
         other.worker_kind = kind.clone();
         assert!(
