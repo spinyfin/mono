@@ -282,16 +282,43 @@ pub(crate) fn append_rendered_findings(out: &mut String, result: &ReviewResult) 
             title = f.title,
             file = f.file,
             category = category,
-            confidence = match f.confidence {
-                ReviewFindingConfidence::High => "high",
-                ReviewFindingConfidence::Medium => "medium",
-                ReviewFindingConfidence::Low => "low",
-            },
+            confidence = f.confidence.as_str(),
             detail = f.detail,
         ));
     }
 
     out.push_str(&format!("**Review summary:** {}\n", result.summary));
+}
+
+pub(crate) fn format_reviewed_sha_suffix(head_sha: &str) -> String {
+    if head_sha.is_empty() {
+        String::new()
+    } else {
+        format!(" of `{head_sha}`")
+    }
+}
+
+pub(crate) fn format_comment_finding_bullet(f: &ReviewFinding, include_confidence: bool) -> String {
+    let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
+    let confidence = if include_confidence {
+        format!(" ({} confidence)", f.confidence.as_str())
+    } else {
+        String::new()
+    };
+    let detail = f
+        .detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "- **[{severity}] {title}** — `{file}`{loc}, {category}{confidence}: {detail}\n",
+        severity = f.severity.as_str(),
+        title = f.title,
+        file = f.file,
+        category = f.category.as_str(),
+    )
 }
 
 /// The one PR comment that carries the findings revision bar `bar` stopped
@@ -320,15 +347,7 @@ pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str, bar
         findings.len()
     );
     for f in findings {
-        let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
-        out.push_str(&format!(
-            "- **[{severity}] {title}** — `{file}`{loc}, {category}: {detail}\n",
-            severity = f.severity.as_str(),
-            title = f.title,
-            file = f.file,
-            category = f.category.as_str(),
-            detail = f.detail.trim().replace('\n', " "),
-        ));
+        out.push_str(&format_comment_finding_bullet(f, false));
     }
     out
 }

@@ -18,8 +18,7 @@ use crate::render::{
     KILL_SWITCH_RUBRIC, MIRROR_TESTS_RUBRIC, ReviewerReportDestination, render_merged_parent_deletion_block,
 };
 use crate::types::{
-    PrReviewContext, RemediationReviewContext, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence,
-    ReviewFindingSeverity, ReviewScope,
+    PrReviewContext, RemediationReviewContext, ReviewFinding, ReviewFindingCategory, ReviewFindingSeverity, ReviewScope,
 };
 
 /// One finding from the immediately preceding pre-merge review round.
@@ -895,11 +894,12 @@ fn render_remediation_rubric_section(scope: &ReviewScope) -> String {
 /// Scope block injected into batch leaf / legacy reviewer prompts when reviewing
 /// an automatic merge-flow remediation head while a merge request stands.
 pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext, diff_embedded: bool) -> String {
-    let (diff_step, _) = render_remediation_diff_sections(None, rem, "<PR>", "<owner/repo>");
     let availability = if diff_embedded {
-        "The embedded diff and file list are scoped to this remediation diff.".to_owned()
+        "The embedded diff and file list are scoped to this remediation diff."
+    } else if rem.diff_computed && rem.changed_files.is_empty() {
+        "Deterministic comparison found zero authored PR changes outside base-branch updates and generated lockfiles (see Review step 2 below)."
     } else {
-        diff_step
+        "Follow Review step 2 below to compare the PR's authored changes (each against its own merge base)."
     };
     let files_note = if rem.diff_computed && rem.changed_files.is_empty() {
         "No authored PR files changed outside base-branch updates and generated lockfile regenerations.\n\n".to_owned()
@@ -917,13 +917,6 @@ pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext, diff
     } else {
         String::new()
     };
-    let approved_ref = rem
-        .approved_hunks_reference
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|r| format!("### Approved PR hunks replaced or omitted in repaired head\n\n{r}\n\n"))
-        .unwrap_or_default();
     format!(
         "## Automatic merge-remediation diff scope — HARD BOUNDARY\n\
          \n\
@@ -936,8 +929,7 @@ pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext, diff
            and do NOT re-raise prior-round findings outside the remediation diff.\n\
          - {BASE_BRANCH_SCOPE_NOTE}\n\
          \n\
-         {files_note}\
-         {approved_ref}",
+         {files_note}",
         approved = rem.approved_head_sha,
         target = rem.target_sha,
     )
@@ -982,11 +974,7 @@ pub fn render_out_of_remediation_diff_comment(
     head_sha: &str,
     followup_created: bool,
 ) -> String {
-    let reviewed = if head_sha.is_empty() {
-        String::new()
-    } else {
-        format!(" of `{head_sha}`")
-    };
+    let reviewed = crate::render::format_reviewed_sha_suffix(head_sha);
     let approved_note = if approved_head.is_empty() {
         String::new()
     } else {
@@ -1004,26 +992,7 @@ pub fn render_out_of_remediation_diff_comment(
         findings.len()
     );
     for f in findings {
-        let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
-        let severity = f.severity.as_str();
-        let category = f.category.as_str();
-        let confidence = match f.confidence {
-            ReviewFindingConfidence::High => "high",
-            ReviewFindingConfidence::Medium => "medium",
-            ReviewFindingConfidence::Low => "low",
-        };
-        let detail = f
-            .detail
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push_str(&format!(
-            "- **[{severity}] {title}** — `{file}`{loc}, {category} ({confidence} confidence): {detail}\n",
-            title = f.title,
-            file = f.file,
-        ));
+        out.push_str(&crate::render::format_comment_finding_bullet(f, true));
     }
     out
 }
@@ -1404,16 +1373,50 @@ mod remediation_scope_tests {
         let mut rem = RemediationReviewContext::builder()
             .approved_head_sha("approved")
             .target_sha("repaired")
+            .approved_hunks_reference("@@ -10,2 +10,3 @@\n+approved_only();")
             .diff_computed(true)
             .build();
         let empty = render_batch_remediation_scope_block(&rem, false);
         assert!(empty.contains("zero authored PR changes"));
         assert!(!empty.contains("embedded diff and file list are scoped"));
+        assert!(!empty.contains("<PR>"));
+        assert!(!empty.contains("<owner/repo>"));
+        assert!(!empty.contains("2. "));
         rem.diff_computed = false;
         let unavailable = render_batch_remediation_scope_block(&rem, false);
-        assert!(unavailable.contains("each against its own merge base"));
+        assert!(unavailable.contains("Review step 2"));
         assert!(!unavailable.contains("embedded diff and file list are scoped"));
+        assert!(!unavailable.contains("<PR>"));
+        assert!(!unavailable.contains("<owner/repo>"));
+        assert!(!unavailable.contains("2. "));
         rem.changed_files.push("src/fix.rs".into());
         assert!(render_batch_remediation_scope_block(&rem, true).contains("embedded diff and file list are scoped"));
+
+        // Full batch prompt renders the real repo/PR in Review step 2 and emits approved_hunks_reference once.
+        let ctx = PrReviewContext::builder()
+            .pr_number(42)
+            .base_sha("base-sha")
+            .head_sha("repaired")
+            .changed_files(vec!["src/fix.rs".into()])
+            .remediation_review(rem)
+            .build();
+        let full_prompt = crate::render::render_reviewer_initial_prompt(
+            &ReviewBriefPacket::from_task("Fix conflict", "Resolve conflict."),
+            "https://github.com/org/repo/pull/42",
+            "/tmp/out.json",
+            ReviewScope::Code,
+            Some(&ctx),
+            "org/repo",
+        );
+        assert!(!full_prompt.contains("<PR>"), "{full_prompt}");
+        assert!(!full_prompt.contains("<owner/repo>"), "{full_prompt}");
+        assert!(full_prompt.contains("gh pr view 42 --repo org/repo"), "{full_prompt}");
+        assert_eq!(
+            full_prompt
+                .matches("### Approved PR hunks replaced or omitted in repaired head")
+                .count(),
+            1,
+            "approved_hunks_reference must be rendered once:\n{full_prompt}"
+        );
     }
 }

@@ -235,6 +235,16 @@ pub enum ReviewFindingConfidence {
     Low,
 }
 
+impl ReviewFindingConfidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
 /// A resolution other than a code change that a finding itself accepts as
 /// satisfying it. Emitted by the review supervisor as a structured field, never
 /// parsed out of the finding's prose.

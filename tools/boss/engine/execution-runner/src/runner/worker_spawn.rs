@@ -1675,9 +1675,7 @@ pub async fn compose_worker_spawn(
             let mut remediation_review_ctx: Option<crate::pr_review::RemediationReviewContext> = None;
 
             if pr_review_context.is_none()
-                && (remediation_review_scope.is_some()
-                    || (remediation_diff_review_enabled
-                        && member_and_batch.as_ref().is_some_and(|(_, batch)| batch.explicit)))
+                && remediation_review_scope.is_some()
                 && let Some((_, batch)) = member_and_batch.as_ref()
                 && let Ok(pr_number) = u64::try_from(batch.pr_number)
             {
