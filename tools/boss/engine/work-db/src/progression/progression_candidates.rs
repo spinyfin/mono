@@ -15,10 +15,10 @@
 //! - `progression_candidates` keeps the rows where every clause holds. The sweep
 //!   reads this view.
 //! - `progression_candidate_base` evaluates every clause except dependency
-//!   health. `progression_prereq_task_edges` expands open task and project
-//!   prerequisites; `progression_dependency_waiting` walks those edges
-//!   transitively to detect cycles and identifies ordinary unfinished waits.
-//!   Neither depends on a prerequisite's progression candidacy or age.
+//!   health. Clause 4 expands open task and project prerequisites from each
+//!   dependent item by index, walking transitively to detect cycles and
+//!   identifying ordinary unfinished waits without scanning retained edges.
+//!   It does not depend on a prerequisite's progression candidacy or age.
 //! - `progression_chain_roots`, `progression_family_keys`,
 //!   `progression_live_families` and `progression_ladder_families` give
 //!   clause 2 its "item, its revisions and its PR chain" reach. A chain root
@@ -504,12 +504,18 @@ fn stuck_since_sql(a: &str) -> String {
     let debounce = boss_engine_storage_values::progression::STUCK_EPISODE_RECOVERY_SECS;
     let deferred_status = crate::conflict_deferral::CONFLICT_STATUS_DEFERRED;
     let cycle_since = format!(
-        "COALESCE((SELECT MAX(CAST(d.created_at AS INTEGER))
-          FROM work_item_dependencies d
-          WHERE d.relation = 'blocks'
-            AND (d.dependent_id = {a}.id OR d.prerequisite_id = {a}.id)
-            AND d.dependent_id IN (SELECT work_item_id FROM progression_dependency_cycles)
-            AND d.prerequisite_id IN (SELECT work_item_id FROM progression_dependency_cycles)), {NOW})"
+        "COALESCE((SELECT MAX(created_at) FROM (
+              SELECT CAST(d.created_at AS INTEGER) AS created_at
+              FROM work_item_dependencies d
+              WHERE d.dependent_id = {a}.id AND d.relation = 'blocks'
+                AND d.dependent_id IN (SELECT work_item_id FROM progression_dependency_cycles)
+                AND d.prerequisite_id IN (SELECT work_item_id FROM progression_dependency_cycles)
+              UNION ALL
+              SELECT CAST(d.created_at AS INTEGER) AS created_at
+              FROM work_item_dependencies d
+              WHERE d.prerequisite_id = {a}.id AND d.relation = 'blocks'
+                AND d.dependent_id IN (SELECT work_item_id FROM progression_dependency_cycles)
+                AND d.prerequisite_id IN (SELECT work_item_id FROM progression_dependency_cycles))), {NOW})"
     );
     format!(
         "CASE WHEN ({current_kind}) IS NULL THEN COALESCE(CAST({a}.updated_at AS INTEGER), {NOW})
@@ -678,95 +684,103 @@ fn ladder_families_select() -> String {
     )
 }
 
-/// Clause 4 uses graph health rather than progression candidacy. A failed or
-/// throttled prerequisite still owns its recovery; its dependents keep waiting.
-fn dependency_held_sql(a: &str) -> String {
-    format!("{a}.id IN (SELECT work_item_id FROM progression_dependency_waiting)")
-}
-
-/// Open `blocks` edges expanded to task prerequisites. Include the dependent
-/// among project members: depending on one's own project is a cycle. Parked
-/// projects hold dependents directly, without walking their members.
-fn prereq_task_edges_sql() -> String {
+/// Joins and predicate that expand one `work_item_dependencies d` row (already
+/// bound to `d.relation = 'blocks'` by its caller) to its open prerequisite
+/// task id `COALESCE(m.id, p.id)`. Includes the dependent among project
+/// members so depending on one's own project is a cycle. Parked projects hold
+/// dependents directly, without walking their members.
+fn open_prereq_edge_joins_and_filter() -> (String, String) {
     let live = crate::live_chain_writer_sql("p");
     let writer = crate::revision_sequencing::has_writer_sql("p.id");
     let conflict_in_flight = crate::revision_sequencing::conflict_fix_in_flight_sql("p.id");
     let conflict_prefix = boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX;
     let recovery_prefix = boss_protocol::CREATED_VIA_CONFLICT_RECOVERY_PREFIX;
     let recovery_start = recovery_prefix.len() + 1;
-    format!(
-        "SELECT d.dependent_id AS dependent_id, d.prerequisite_id AS prerequisite_task_id
-             FROM work_item_dependencies d
-             JOIN tasks p ON p.id = d.prerequisite_id
-             LEFT JOIN tasks t ON t.id = d.dependent_id
-             LEFT JOIN progression_chain_roots tc ON tc.task_id = t.id
-             LEFT JOIN progression_chain_roots pc ON pc.task_id = p.id
-             -- A recovery inherits the conflict revision's ordering identity.
-             LEFT JOIN tasks source ON source.id = CASE
-                 WHEN t.created_via LIKE '{recovery_prefix}%'
-                 THEN substr(t.created_via, {recovery_start}) ELSE t.id END
-             LEFT JOIN progression_chain_roots sc ON sc.task_id = source.id
-             WHERE d.relation = 'blocks' AND p.deleted_at IS NULL
-               AND CASE
-                 -- Conflict writer exclusion precedes status satisfaction,
-                 -- matching gating_prereqs_for.
-                 WHEN t.kind = 'revision' AND source.kind = 'revision'
-                      AND source.created_via LIKE '{conflict_prefix}%'
-                      AND sc.root_id = pc.root_id
-                 THEN CASE WHEN p.id > source.id THEN {conflict_in_flight} ELSE {writer} END
-                 WHEN p.status IN ('done', 'archived') THEN 0
-                 WHEN t.kind = 'revision' AND tc.root_id = pc.root_id
-                 THEN NOT (p.status = 'in_review' OR (p.kind = 'revision' AND NOT {live}))
-                 ELSE 1
-               END
-             UNION
-             SELECT d.dependent_id, m.id
-             FROM projects pj
-             CROSS JOIN work_item_dependencies d ON d.prerequisite_id = pj.id AND d.relation = 'blocks'
-             CROSS JOIN tasks m ON m.project_id = pj.id AND m.deleted_at IS NULL
-               AND m.status NOT IN ('done', 'archived')
-             WHERE pj.status NOT IN ('done', 'archived') AND pj.parked_at IS NULL"
-    )
+    let joins = format!(
+        "LEFT JOIN tasks p ON p.id = d.prerequisite_id AND p.deleted_at IS NULL
+         LEFT JOIN projects pj ON pj.id = d.prerequisite_id
+           AND pj.status NOT IN ('done', 'archived') AND pj.parked_at IS NULL
+         LEFT JOIN tasks m ON m.project_id = pj.id AND m.deleted_at IS NULL
+           AND m.status NOT IN ('done', 'archived')
+         LEFT JOIN tasks dep ON dep.id = d.dependent_id
+         LEFT JOIN progression_chain_roots tc ON tc.task_id = dep.id
+         LEFT JOIN progression_chain_roots pc ON pc.task_id = p.id
+         -- A recovery inherits the conflict revision's ordering identity.
+         LEFT JOIN tasks source ON source.id = CASE
+             WHEN dep.created_via LIKE '{recovery_prefix}%'
+             THEN substr(dep.created_via, {recovery_start}) ELSE dep.id END
+         LEFT JOIN progression_chain_roots sc ON sc.task_id = source.id"
+    );
+    let filter = format!(
+        "((p.id IS NOT NULL AND CASE
+              -- Conflict writer exclusion precedes status satisfaction,
+              -- matching gating_prereqs_for.
+              WHEN dep.kind = 'revision' AND source.kind = 'revision'
+                   AND source.created_via LIKE '{conflict_prefix}%'
+                   AND sc.root_id = pc.root_id
+              THEN CASE WHEN p.id > source.id THEN {conflict_in_flight} ELSE {writer} END
+              WHEN p.status IN ('done', 'archived') THEN 0
+              WHEN dep.kind = 'revision' AND tc.root_id = pc.root_id
+              THEN NOT (p.status = 'in_review' OR (p.kind = 'revision' AND NOT {live}))
+              ELSE 1
+          END)
+          OR (pj.id IS NOT NULL AND m.id IS NOT NULL))"
+    );
+    (joins, filter)
 }
 
-/// Tasks waiting on unfinished work, independent of how that work is dispatched.
-/// The transitive closure uses UNION (not UNION ALL), so even corrupt cycles
-/// terminate. Only cycle members are nominated; other dependents wait for the
-/// repair upstream. Missing/archived/deleted edges belong to their direct
-/// dependent. A done edge is satisfied, so it is only a stale block once no
-/// unfinished prerequisite remains.
-fn dependency_waiting_view_sql() -> &'static str {
-    "CREATE VIEW progression_dependency_waiting AS
-     WITH RECURSIVE reach(dependent_id, prerequisite_id) AS (
-         SELECT dependent_id, prerequisite_task_id FROM progression_prereq_task_edges
-         UNION
-         SELECT r.dependent_id, e.prerequisite_task_id
-         FROM reach r
-         JOIN progression_prereq_task_edges e ON e.dependent_id = r.prerequisite_id
-     ),
-     waiting(work_item_id) AS (
-         SELECT dependent_id FROM progression_prereq_task_edges
-         UNION
-         SELECT d.dependent_id FROM work_item_dependencies d
-         JOIN projects p ON p.id = d.prerequisite_id
-         WHERE d.relation = 'blocks' AND p.parked_at IS NOT NULL
-           AND p.status NOT IN ('done', 'archived')
-     ),
-     broken(work_item_id) AS (
-         SELECT d.dependent_id FROM work_item_dependencies d
-         LEFT JOIN tasks t ON t.id = d.prerequisite_id
-         LEFT JOIN projects p ON p.id = d.prerequisite_id
-         WHERE d.relation = 'blocks'
-           AND ((t.id IS NULL AND p.id IS NULL)
-                OR t.deleted_at IS NOT NULL OR t.status = 'archived' OR p.status = 'archived')
-         UNION
-         SELECT dependent_id FROM reach WHERE dependent_id = prerequisite_id
-         UNION
-         SELECT work_item_id FROM progression_dependency_cycles
-     )
-     SELECT work_item_id FROM waiting
-     EXCEPT
-     SELECT work_item_id FROM broken"
+/// Clause 4 uses graph health rather than progression candidacy. A failed or
+/// throttled prerequisite still owns its recovery; its dependents keep waiting.
+///
+/// Evaluated per item starting from `{a}.id` via `work_item_dependencies_dependent_idx`
+/// so cost follows that item's reachable open prerequisites rather than every
+/// retained `blocks` edge in the database. The transitive closure uses UNION
+/// (not UNION ALL), so even corrupt cycles terminate. Only cycle members are
+/// nominated; other dependents wait for the repair upstream.
+/// Missing/archived/deleted edges belong to their direct dependent. A done edge
+/// is satisfied, so it is only a stale block once no unfinished prerequisite
+/// remains.
+fn dependency_held_sql(a: &str) -> String {
+    let (joins, filter) = open_prereq_edge_joins_and_filter();
+    format!(
+        "((EXISTS (SELECT 1
+                   FROM work_item_dependencies d
+                   {joins}
+                   WHERE d.dependent_id = {a}.id AND d.relation = 'blocks'
+                     AND {filter})
+           OR EXISTS (SELECT 1
+                      FROM work_item_dependencies d
+                      JOIN projects pp ON pp.id = d.prerequisite_id
+                      WHERE d.dependent_id = {a}.id AND d.relation = 'blocks'
+                        AND pp.parked_at IS NOT NULL
+                        AND pp.status NOT IN ('done', 'archived')))
+          AND NOT EXISTS (SELECT 1
+                          FROM progression_dependency_cycles c
+                          WHERE c.work_item_id = {a}.id)
+          AND NOT EXISTS (SELECT 1
+                          FROM work_item_dependencies d
+                          LEFT JOIN tasks pt ON pt.id = d.prerequisite_id
+                          LEFT JOIN projects pp ON pp.id = d.prerequisite_id
+                          WHERE d.dependent_id = {a}.id AND d.relation = 'blocks'
+                            AND ((pt.id IS NULL AND pp.id IS NULL)
+                                 OR pt.deleted_at IS NOT NULL OR pt.status = 'archived'
+                                 OR pp.status = 'archived'))
+          AND NOT EXISTS (WITH RECURSIVE reach(prerequisite_id) AS (
+                              SELECT COALESCE(m.id, p.id)
+                              FROM work_item_dependencies d
+                              {joins}
+                              WHERE d.dependent_id = {a}.id AND d.relation = 'blocks'
+                                AND {filter}
+                              UNION
+                              SELECT COALESCE(m.id, p.id)
+                              FROM reach r
+                              CROSS JOIN work_item_dependencies d
+                                ON d.dependent_id = r.prerequisite_id AND d.relation = 'blocks'
+                              {joins}
+                              WHERE {filter}
+                          )
+                          SELECT 1 FROM reach WHERE prerequisite_id = {a}.id))"
+    )
 }
 
 /// Clause 6, create-budget half: revisions and precursors a progression run
@@ -960,8 +974,7 @@ fn views_sql() -> String {
     let create_budget_exhausted = create_budget_exhausted_sql("t", &max_creates, &create_window);
     let run_state = run_state_select(&cooldown);
     let driver_streak_view = crate::post_start_streak::progression_driver_streak_executions_view_sql();
-    let prereq_edges = prereq_task_edges_sql();
-    let dependency_waiting = dependency_waiting_view_sql();
+    let (open_prereq_joins, open_prereq_filter) = open_prereq_edge_joins_and_filter();
     let dependency_cycles = crate::work_dependencies::cycle::members_sql();
     format!(
         "{DROP_VIEWS}
@@ -971,10 +984,6 @@ fn views_sql() -> String {
          -- Progression executions belonging to a cross-item driver post-start
          -- failure streak; excluded from per-item infrastructure-failure strikes.
          {driver_streak_view};
-
-         -- Open `blocks` edges, including project members for cycle detection.
-         CREATE VIEW progression_prereq_task_edges AS
-         {prereq_edges};
 
          -- Every task with the root of its revision chain, walked up from the
          -- task. A revision whose parent is missing roots at itself, as
@@ -996,20 +1005,22 @@ fn views_sql() -> String {
 
          -- Follow waiting gates only back to actual progressing work. UNION
          -- terminates cycles; a cycle of idle waits cannot keep itself live.
-         -- Both arms start from rows that are live or waiting (executions in
-         -- those statuses, open prerequisite edges) and look families up from
-         -- them, never the other way round.
+         -- Both arms start from live or waiting executions and seek dependency
+         -- edges and family keys from them, never scanning retained edges.
          CREATE VIEW progression_live_families AS
          WITH RECURSIVE waiting_edges(prerequisite_family, dependent_family) AS MATERIALIZED (
              SELECT pk.family_key, dk.family_key
-             FROM progression_prereq_task_edges p
-             CROSS JOIN work_executions e ON e.work_item_id = p.dependent_id
-               AND e.status = 'waiting_dependency'
-             CROSS JOIN progression_family_keys pk ON pk.task_id = p.prerequisite_task_id
-             CROSS JOIN progression_family_keys dk ON dk.task_id = p.dependent_id
-             WHERE dk.family_key NOT IN (
-                 SELECT ck.family_key FROM progression_dependency_cycles c
-                 CROSS JOIN progression_family_keys ck ON ck.task_id = c.work_item_id)
+             FROM work_executions e
+             CROSS JOIN work_item_dependencies d
+               ON d.dependent_id = e.work_item_id AND d.relation = 'blocks'
+             {open_prereq_joins}
+             CROSS JOIN progression_family_keys pk ON pk.task_id = COALESCE(m.id, p.id)
+             CROSS JOIN progression_family_keys dk ON dk.task_id = e.work_item_id
+             WHERE e.status = 'waiting_dependency'
+               AND {open_prereq_filter}
+               AND dk.family_key NOT IN (
+                   SELECT ck.family_key FROM progression_dependency_cycles c
+                   CROSS JOIN progression_family_keys ck ON ck.task_id = c.work_item_id)
          ),
          live(family_key) AS (
              SELECT k.family_key FROM work_executions e
@@ -1067,8 +1078,6 @@ fn views_sql() -> String {
              WHERE +t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
          ) s;
 
-         {dependency_waiting};
-
          CREATE VIEW progression_candidate_clauses AS
          SELECT b.work_item_id AS work_item_id,
                 b.stuck_kind AS stuck_kind,
@@ -1078,19 +1087,16 @@ fn views_sql() -> String {
                 b.c2_no_live_work AS c2_no_live_work,
                 b.c2_no_inflight_ladder AS c2_no_inflight_ladder,
                 b.c3_not_capacity_wait AS c3_not_capacity_wait,
-                (t.blocked_reason IS NOT 'dependency' OR NOT x.dependency_held) AS c4_dependency_clear,
+                (t.blocked_reason IS NOT 'dependency' OR NOT ({dependency_held})) AS c4_dependency_clear,
                 b.c5_stuck_long_enough AS c5_stuck_long_enough,
                 b.c6_cooldown_and_budget_clear AS c6_cooldown_and_budget_clear,
                 b.progression_live AS progression_live,
                 b.in_cooldown AS in_cooldown,
                 b.infrastructure_failing AS infrastructure_failing,
                 b.launch_backoff_until AS launch_backoff_until,
-                x.dependency_held AS dependency_held
+                ({dependency_held}) AS dependency_held
          FROM progression_candidate_base b
-         JOIN tasks t ON t.id = b.work_item_id
-         JOIN (SELECT t.id AS work_item_id, {dependency_held} AS dependency_held
-               FROM tasks t WHERE +t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')) x
-              ON x.work_item_id = b.work_item_id;
+         JOIN tasks t ON t.id = b.work_item_id;
 
          -- Cheapest clauses first: the stuck-age clause reconstructs the item's
          -- stuck episode from its ledger, so it runs only for rows every other
@@ -1320,8 +1326,10 @@ impl WorkDb {
     /// still candidates: an item that other work picked up, or that another
     /// pass minted a run for, between the read and the write is not given a
     /// second writer. An item that became a candidate after the read waits for
-    /// the next pass. See [`Self::mint_progression_executions_in_one_transaction`]
-    /// for the previous shape, kept behind a kill switch.
+    /// the next pass. See
+    /// [`Self::mint_cleared_progression_executions_in_one_transaction`] for
+    /// the single-transaction fallback used when
+    /// `progression_sweep_split_transaction` is off.
     pub fn mint_progression_executions(&self) -> Result<ProgressionMint> {
         self.mint_cleared_progression_executions(None)
     }
@@ -1346,14 +1354,23 @@ impl WorkDb {
         between: &dyn Fn(),
     ) -> Result<ProgressionMint> {
         // Before the candidates are read: an item whose question is withdrawn
-        // here is a candidate again in this same pass.
-        let retraction = {
+        // here is a candidate again in this same pass. Probe on the reader
+        // connection first so idle passes skip the write lock; the retraction
+        // re-evaluates inside the write transaction when a candidate exists.
+        let has_retractable = {
+            let reader = self.reader()?;
+            let conn = reader.connect()?;
+            crate::progression_ladder::has_retractable_questions(&conn)?
+        };
+        let retraction = if has_retractable {
             let mut conn = self.connect()?;
             let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut pending = PendingEvents::new();
             let retraction = crate::progression_ladder::retract_unwarranted_questions(&mut tx, &mut pending)?;
             commit_and_publish(tx, pending, self.event_bus())?;
             retraction
+        } else {
+            crate::progression_ladder::LadderRetraction::default()
         };
         let read = self.read_progression_pass(cleared)?;
         between();
@@ -1414,10 +1431,10 @@ impl WorkDb {
         Ok(mint)
     }
 
-    /// The pass as it was before the read moved out of the write transaction:
-    /// the retraction, the whole candidate predicate and the mint in one
-    /// `IMMEDIATE` transaction. The sweep uses it only while the
-    /// `progression_sweep_split_transaction` kill switch is off.
+    /// Single-transaction fallback for a sweep pass: runs the retraction,
+    /// candidate predicate, and mint in one `IMMEDIATE` transaction. The sweep
+    /// uses this only when the `progression_sweep_split_transaction` kill
+    /// switch is off.
     pub fn mint_cleared_progression_executions_in_one_transaction(
         &self,
         cleared: Option<&HashSet<String>>,

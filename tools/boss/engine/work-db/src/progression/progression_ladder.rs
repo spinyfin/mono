@@ -690,6 +690,28 @@ pub(crate) struct LadderRetraction {
     pub failed: Vec<(String, String)>,
 }
 
+/// SQL selecting open `infrastructure_failure` ladder questions whose item is
+/// no longer infrastructure-failing. Drives from `progression_ladder` with
+/// `CROSS JOIN` so `operator_questions` and `tasks` are sought by primary key.
+pub(crate) const RETRACTABLE_QUESTIONS_SQL: &str = "SELECT l.work_item_id, l.question_id, l.prior_state_json
+     FROM progression_ladder l
+     CROSS JOIN operator_questions q ON q.id = l.question_id AND q.status = 'open'
+     CROSS JOIN progression_run_state s ON s.work_item_id = l.work_item_id
+     WHERE l.question_reason = ?1 AND NOT s.infrastructure_failing
+     ORDER BY l.work_item_id";
+
+/// Reader-side probe for [`retract_unwarranted_questions`]: returns true when
+/// at least one open `infrastructure_failure` ladder question is eligible for
+/// retraction, so passes with nothing to withdraw skip the write transaction.
+pub(crate) fn has_retractable_questions(conn: &Connection) -> Result<bool> {
+    let any: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM ({RETRACTABLE_QUESTIONS_SQL}))"),
+        [LadderReason::InfrastructureFailure.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(any)
+}
+
 /// Withdraw every open `infrastructure_failure` question whose item is no
 /// longer infrastructure-failing, and put the item back the way "keep trying"
 /// does (its pre-question state, the stuck-after grace waived once), in the
@@ -708,14 +730,7 @@ pub(crate) fn retract_unwarranted_questions(
     pending: &mut PendingEvents,
 ) -> Result<LadderRetraction> {
     let asked: Vec<(String, String, Option<String>)> = {
-        let mut stmt = tx.prepare(
-            "SELECT l.work_item_id, l.question_id, l.prior_state_json
-             FROM progression_ladder l
-             JOIN operator_questions q ON q.id = l.question_id AND q.status = 'open'
-             JOIN progression_run_state s ON s.work_item_id = l.work_item_id
-             WHERE l.question_reason = ?1 AND NOT s.infrastructure_failing
-             ORDER BY l.work_item_id",
-        )?;
+        let mut stmt = tx.prepare(RETRACTABLE_QUESTIONS_SQL)?;
         stmt.query_map([LadderReason::InfrastructureFailure.as_str()], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?

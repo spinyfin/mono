@@ -43,9 +43,9 @@ fn hold_writer_lock(db: &WorkDb) -> crate::db_diagnostics::OwnedConnection {
 }
 
 /// While another connection holds the writer lock, the read half of a pass
-/// completes: it reads the candidates without taking the lock. The previous
-/// shape, one `IMMEDIATE` transaction around the whole pass, cannot even
-/// begin until the lock is released.
+/// completes: it reads the candidates without taking the lock. By contrast,
+/// the single-transaction fallback (`IMMEDIATE` around the whole pass)
+/// cannot begin until the lock is released.
 #[test]
 fn the_candidate_read_does_not_take_the_writer_lock() {
     let (_dir, db) = open_db();
@@ -164,20 +164,19 @@ fn a_candidate_held_by_the_owner_after_the_read_is_not_minted() {
     assert!(progression_runs(&db, &item).is_empty());
 }
 
-/// When the read finds nothing to do, the write half takes no writer lock.
+/// When an idle pass has nothing to retract or mint, it takes no writer lock
+/// at all (neither before the read nor after it).
 #[test]
-fn a_pass_with_nothing_to_mint_takes_no_writer_lock_after_the_read() {
+fn a_pass_with_nothing_to_mint_takes_no_writer_lock() {
     let (_dir, db) = open_db();
-    let read = db.read_progression_pass(None).unwrap();
-    assert_eq!(read, crate::progression_candidates::ProgressionPassRead::default());
     let holder = hold_writer_lock(&db);
     db.connect().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
-    let mint = db.mint_read_progression_pass(&read).unwrap();
-    assert!(mint.minted.is_empty() && mint.asked.is_empty());
+    let mint = db.mint_cleared_progression_executions(None).unwrap();
+    assert!(mint.minted.is_empty() && mint.asked.is_empty() && mint.retracted.is_empty());
     holder.execute_batch("ROLLBACK").unwrap();
 }
 
-/// The kill-switch path still mints exactly as before.
+/// The single-transaction fallback mints candidates and avoids double-minting.
 #[test]
 fn the_single_transaction_pass_still_mints() {
     let (_dir, db) = open_db();

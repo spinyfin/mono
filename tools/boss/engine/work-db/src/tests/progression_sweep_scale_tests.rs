@@ -2,15 +2,13 @@
 //! one reads, and that the work a pass does follows the open items and the
 //! candidates rather than the history behind them.
 //!
-//! Before the candidate views were rewritten, one listing of the candidates on
-//! this fixture took about 10.9 million full-scan steps: each open item's
-//! stuck-episode reconstruction tested every ledger event against the whole
-//! attention table, every tracked cooldown run walked the task table, and the
-//! revision-chain walk over every task was materialized dozens of times per
-//! statement.
+//! Every statement seeks history tables (tasks, executions, runs, attention,
+//! status audit, operator questions, proposals, and retained dependency edges)
+//! rather than walking them, except the listings' single walk of open tasks
+//! through `tasks_open_idx`.
 //!
 //! ```sh
-//! bazel test //tools/boss/engine/work-db:work_db_test --test_filter=progression_sweep_scale \
+//! bazel test //tools/boss/engine/work-db:work_db_scale_test --test_filter=progression_sweep_scale \
 //!   --test_output=all --test_arg=--nocapture
 //! ```
 use super::wait_scale_fixture::open_seeded;
@@ -30,6 +28,7 @@ const HISTORY_TABLES: &[&str] = &[
     "operator_questions",
     "operator_question_links",
     "worker_proposals",
+    "work_item_dependencies",
 ];
 
 /// Done history appended by [`grow_history`]: every row is finished work on
@@ -70,6 +69,9 @@ SELECT printf('attn_hist%05d_%s', n, a.suffix),
        a.kind, 'resolved', 'Finished attention', 'Resolved long ago.', '1700000050', '1700000090'
 FROM hist_n
 JOIN (SELECT 't' AS suffix, 'ci_failure' AS kind UNION ALL SELECT 'e', 'worker_recovery_exhausted') a;
+INSERT INTO work_item_dependencies(dependent_id, prerequisite_id, relation, created_at)
+SELECT printf('task_hist%05d', n), printf('task_hist%05d', n - 1), 'blocks', '1700000000'
+FROM hist_n WHERE n > 0;
 DROP TABLE hist_n;
 "#;
 
@@ -186,6 +188,11 @@ fn sweep_statements() -> Vec<(&'static str, String, Vec<&'static str>)> {
             vec![],
         ),
         (
+            "retractable questions",
+            crate::progression_ladder::RETRACTABLE_QUESTIONS_SQL.into(),
+            vec![],
+        ),
+        (
             "single-item clauses",
             "SELECT * FROM progression_candidate_clauses WHERE work_item_id = ?1".into(),
             vec![],
@@ -243,10 +250,10 @@ fn progression_sweep_statements_seek_history_instead_of_walking_it() {
     assert_no_history_walks("grown history, statistics", &db);
 }
 
-/// The guard above must catch a walk: an attention lookup in the shape the
-/// candidate view used to have walks the attention table.
+/// The guard above must catch a walk: an OR attention lookup across item and
+/// execution ids walks the attention table instead of seeking it.
 #[test]
-fn history_walk_guard_rejects_the_old_attention_lookup() {
+fn history_walk_guard_rejects_or_attention_lookup() {
     let (_dir, db) = open_seeded("progression-sweep-guard");
     let conn = db.connect().unwrap();
     let walks = history_walks(
@@ -257,7 +264,7 @@ fn history_walk_guard_rejects_the_old_attention_lookup() {
                     OR wa.execution_id IN (SELECT wx.id FROM work_executions wx WHERE wx.work_item_id = t.id)))",
         &[],
     );
-    assert!(!walks.is_empty(), "the old lookup should walk attention rows");
+    assert!(!walks.is_empty(), "an OR attention lookup should walk attention rows");
 }
 
 struct Pass {

@@ -440,7 +440,7 @@ pub async fn run_one_pass(work_db: Arc<WorkDb>) -> ProgressionSweepOutcome {
 /// not reach an agent, and the next pass tries again. `split_transaction` is
 /// the `progression_sweep_split_transaction` kill switch: on, the candidates
 /// are read outside the minting transaction and re-checked inside it; off, the
-/// whole pass runs in one write transaction as it used to.
+/// whole pass runs in a single `IMMEDIATE` write transaction.
 pub async fn run_gated_pass<P: Prober + 'static>(
     work_db: Arc<WorkDb>,
     gate: &NetworkGate<P>,
