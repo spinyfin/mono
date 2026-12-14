@@ -2779,6 +2779,14 @@ pub async fn rescue_stranded_ci_remediation_attempt(
 /// re-set the "ci failing" badge on every app restart, even after the
 /// task is `done`.
 pub async fn on_pr_merged(work_db: &WorkDb, publisher: &dyn ExecutionPublisher, candidate: &PendingMergeCheck) {
+    if let Err(err) = work_db.clear_main_red_waits_for_parent(&candidate.work_item_id, false) {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            ?err,
+            "ci_watch: failed to clear main-red waits on PR merge",
+        );
+    }
     let abandoned =
         match work_db.abandon_active_ci_remediations_for_work_item(&candidate.work_item_id, "pr_merged", true) {
             Ok(rows) => rows,

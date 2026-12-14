@@ -2078,6 +2078,7 @@ mod main_red_finalize_tests {
                     timestamp: Some("2026-12-14T01:00:00Z".to_owned()),
                     url: Some(url.to_owned()),
                 }],
+                contexts_truncated: false,
             }],
         }
     }

@@ -2185,7 +2185,7 @@ pub async fn maybe_clear_blocked(
             // but when it is the only active signal, falling to `other`
             // meant nothing ever dispatched and the flake tag stuck to the
             // card after CI had gone green.
-            "ci_failure" | "ci_failure_exhausted" | "ci_flaky_retriggered" => {
+            "ci_failure" | "ci_failure_exhausted" | "ci_flaky_retriggered" | "waiting_main_ci" => {
                 if !ci_clean {
                     continue;
                 }
@@ -2879,6 +2879,14 @@ pub(crate) async fn mark_closed_unmerged(
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
 ) -> bool {
+    if let Err(err) = work_db.clear_main_red_waits_for_parent(&candidate.work_item_id, false) {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            ?err,
+            "merge poller: failed to clear main-red waits on closed-unmerged PR",
+        );
+    }
     let updated = match work_db.mark_chore_pr_closed_unmerged(&candidate.work_item_id, &candidate.pr_url) {
         Ok(Some(task)) => task,
         Ok(None) => return false,

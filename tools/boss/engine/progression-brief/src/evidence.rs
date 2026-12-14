@@ -50,29 +50,7 @@ impl EvidenceProvider for EngineEvidence<'_> {
     }
 
     async fn main_checks(&self, repo: &str) -> Result<Value> {
-        let (owner, name) = repo.split_once('/').context("invalid repository slug")?;
-        // Ten commits is an explicitly sampled recent-history window, not an
-        // admission limit. Missing contexts and unfinished runs stay unknown.
-        let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{... on Commit{history(first:10){nodes{oid committedDate statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{... on CheckRun{name conclusion completedAt detailsUrl} ... on StatusContext{context state createdAt targetUrl}}}}}}}}}}}";
-        let output = boss_github::gh_runner::run_gh(
-            &[
-                "api",
-                "graphql",
-                "-f",
-                &format!("query={query}"),
-                "-f",
-                &format!("owner={owner}"),
-                "-f",
-                &format!("name={name}"),
-            ],
-            "progression main check history",
-        )
-        .await?;
-        let value: Value = serde_json::from_str(&output)?;
-        if value.get("errors").is_some() {
-            bail!("GitHub history query: {}", value["errors"]);
-        }
-        Ok(value)
+        boss_github::check_runs::fetch_default_branch_check_history(repo).await
     }
 
     async fn conflict(&self, base: &str, head: &str, remote: &str) -> Result<String> {

@@ -49,7 +49,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             updated_at              TEXT NOT NULL,
             resolved_at             TEXT,
             resolved_main_sha       TEXT,
-            resolved_main_build_url TEXT
+            resolved_main_build_url TEXT,
+            resume_execution_id     TEXT,
+            probe_error_count       INTEGER NOT NULL DEFAULT 0,
+            unreadable_since        TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_ci_main_red_waits_active_check
              ON ci_main_red_waits(status, repo_slug, check_name);
@@ -82,6 +85,9 @@ pub struct CiMainRedWait {
     pub resolved_at: Option<String>,
     pub resolved_main_sha: Option<String>,
     pub resolved_main_build_url: Option<String>,
+    pub resume_execution_id: Option<String>,
+    pub probe_error_count: i64,
+    pub unreadable_since: Option<String>,
 }
 
 /// Result of resolving one `ci_main_red_waits` row when a later `main` build
@@ -112,13 +118,32 @@ fn map_wait_row(row: &Row<'_>) -> rusqlite::Result<CiMainRedWait> {
         resolved_at: row.get(13)?,
         resolved_main_sha: row.get(14)?,
         resolved_main_build_url: row.get(15)?,
+        resume_execution_id: row.get(16)?,
+        probe_error_count: row.get(17)?,
+        unreadable_since: row.get(18)?,
     })
 }
 
 const WAIT_SELECT_COLS: &str = "id, work_item_id, parent_work_item_id, revision_task_id, \
     remediation_attempt_id, repo_slug, check_name, claimed_main_sha, failing_main_sha, \
     failing_main_build_url, status, created_at, updated_at, resolved_at, resolved_main_sha, \
-    resolved_main_build_url";
+    resolved_main_build_url, resume_execution_id, probe_error_count, unreadable_since";
+
+const ACTIVE_WAIT_TASK_FILTER: &str = "status = 'waiting'
+            AND EXISTS (
+                SELECT 1 FROM tasks t
+                 WHERE t.id = ci_main_red_waits.work_item_id
+                   AND t.deleted_at IS NULL
+                   AND t.status = 'blocked'
+                   AND t.blocked_reason = 'waiting_main_ci'
+            )";
+
+/// Consecutive GitHub probe errors before waiting items fall back to the
+/// ordinary owner-question / worker-failed path. One transient error is
+/// tolerated.
+pub(crate) const MAIN_RED_PROBE_ERROR_LIMIT: i64 = 2;
+/// Seconds a check may stay unreadable or unobserved before the same fallback.
+pub(crate) const MAIN_RED_UNREADABLE_SECS: i64 = 15 * 60;
 
 fn short_sha(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
@@ -156,6 +181,13 @@ pub(crate) fn has_active_wait_for_item_in_tx(conn: &Connection, work_item_id: &s
              SELECT 1 FROM ci_main_red_waits
               WHERE status = 'waiting'
                 AND (work_item_id = ?1 OR parent_work_item_id = ?1)
+                AND EXISTS (
+                    SELECT 1 FROM tasks t
+                     WHERE t.id = ci_main_red_waits.work_item_id
+                       AND t.deleted_at IS NULL
+                       AND t.status = 'blocked'
+                       AND t.blocked_reason = 'waiting_main_ci'
+                )
          )",
         [work_item_id],
         |row| row.get(0),
@@ -313,7 +345,7 @@ impl WorkDb {
             &format!(
                 "SELECT {WAIT_SELECT_COLS}
                    FROM ci_main_red_waits
-                  WHERE status = 'waiting'
+                  WHERE {ACTIVE_WAIT_TASK_FILTER}
                     AND LOWER(repo_slug) = LOWER(?1)
                     AND check_name = ?2
                   ORDER BY created_at DESC, id DESC
@@ -332,33 +364,47 @@ impl WorkDb {
         let mut stmt = conn.prepare(&format!(
             "SELECT {WAIT_SELECT_COLS}
                FROM ci_main_red_waits
-              WHERE status = 'waiting'
+              WHERE {ACTIVE_WAIT_TASK_FILTER}
               ORDER BY created_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map([], map_wait_row)?;
         collect_rows(rows)
     }
 
-    /// Most recent `'resolved'` main-red wait for `work_item_id` or its chain
-    /// root, so a resumed revision's prompt can cite the green `main` commit.
-    pub fn latest_resolved_main_red_wait_for_item(&self, work_item_id: &str) -> Result<Option<CiMainRedWait>> {
+    /// The `'resolved'` wait whose resume execution is `execution_id`, if any.
+    /// Only that dispatch is told `main` went green; later revisions on the
+    /// same PR do not inherit the notice.
+    pub fn resolved_main_red_wait_for_resume_execution(&self, execution_id: &str) -> Result<Option<CiMainRedWait>> {
         let conn = self.connect()?;
-        let root_id = get_chain_root_task(&conn, work_item_id)?
-            .map(|root| root.id)
-            .unwrap_or_else(|| work_item_id.to_owned());
         conn.query_row(
             &format!(
                 "SELECT {WAIT_SELECT_COLS}
                    FROM ci_main_red_waits
                   WHERE status = 'resolved'
-                    AND (work_item_id = ?1 OR parent_work_item_id = ?2)
-                  ORDER BY resolved_at DESC, id DESC
+                    AND resume_execution_id = ?1
                   LIMIT 1"
             ),
-            params![work_item_id, root_id],
+            [execution_id],
             map_wait_row,
         )
         .optional()
+        .map_err(Into::into)
+    }
+
+    /// True when this repo/check recently fell back because main CI was
+    /// unreadable, so new PRs must not be admitted into a silent wait.
+    pub fn main_red_admit_blocked(&self, repo_slug: &str, check_name: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM ci_main_red_waits
+                  WHERE status = 'unreadable'
+                    AND LOWER(repo_slug) = LOWER(?1)
+                    AND check_name = ?2
+             )",
+            params![repo_slug, check_name],
+            |row| row.get(0),
+        )
         .map_err(Into::into)
     }
 
@@ -697,6 +743,19 @@ impl WorkDb {
         green_main_sha: &str,
         green_build_url: Option<&str>,
     ) -> Result<Vec<ResolvedMainRedWake>> {
+        self.resolve_main_red_waits(repo_slug, check_name, green_main_sha, green_build_url, None)
+    }
+
+    /// Resolve one waiting row (or every waiting row for the check when
+    /// `wait_id` is `None`) once a later `main` build passes `check_name`.
+    pub fn resolve_main_red_waits(
+        &self,
+        repo_slug: &str,
+        check_name: &str,
+        green_main_sha: &str,
+        green_build_url: Option<&str>,
+        wait_id: Option<&str>,
+    ) -> Result<Vec<ResolvedMainRedWake>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let waits: Vec<CiMainRedWait> = {
@@ -706,9 +765,10 @@ impl WorkDb {
                   WHERE status = 'waiting'
                     AND LOWER(repo_slug) = LOWER(?1)
                     AND check_name = ?2
+                    AND (?3 IS NULL OR id = ?3)
                   ORDER BY created_at ASC, id ASC"
             ))?;
-            let rows = stmt.query_map(params![repo_slug, check_name], map_wait_row)?;
+            let rows = stmt.query_map(params![repo_slug, check_name, wait_id], map_wait_row)?;
             collect_rows(rows)?
         };
         if waits.is_empty() {
@@ -725,8 +785,9 @@ impl WorkDb {
                     resolved_main_build_url = ?5
               WHERE status = 'waiting'
                 AND LOWER(repo_slug) = LOWER(?1)
-                AND check_name = ?2",
-            params![repo_slug, check_name, now, green_main_sha, green_build_url],
+                AND check_name = ?2
+                AND (?6 IS NULL OR id = ?6)",
+            params![repo_slug, check_name, now, green_main_sha, green_build_url, wait_id],
         )?;
 
         let mut pending = PendingEvents::new();
@@ -766,7 +827,7 @@ impl WorkDb {
                             let pr_url = get_chain_root_task(&tx, &rev.id)?
                                 .and_then(|root| root.pr_url)
                                 .filter(|u| !u.is_empty());
-                            insert_execution(
+                            let resume = insert_execution(
                                 &tx,
                                 CreateExecutionInput::builder()
                                     .work_item_id(&rev.id)
@@ -778,6 +839,11 @@ impl WorkDb {
                                     .maybe_pr_url(pr_url)
                                     .build(),
                             )?;
+                            tx.execute(
+                                "UPDATE ci_main_red_waits SET resume_execution_id = ?2 WHERE id = ?1",
+                                params![wait.id, resume.id],
+                            )?;
+                            wait.resume_execution_id = Some(resume.id);
                         }
                         redispatched_revision_id = Some(rev.id.clone());
                         stage_task_board_change(&mut pending, &tx, &rev.id)?;
@@ -882,6 +948,216 @@ impl WorkDb {
             commit_and_publish(tx, pending, &self.event_bus)?;
         }
         Ok(cleared || unblocked)
+    }
+
+    /// Record a probe error or unobserved check against waiting rows. Returns
+    /// `true` when the consecutive-error or unreadable-duration bound has been
+    /// reached and waiting items should fall back to the owner-question path.
+    pub fn note_main_ci_unreadable(&self, repo_slug: &str, check_name: &str, is_error: bool) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let error_delta: i64 = if is_error { 1 } else { 0 };
+        tx.execute(
+            "UPDATE ci_main_red_waits
+                SET probe_error_count = probe_error_count + ?4,
+                    unreadable_since = COALESCE(unreadable_since, ?3),
+                    updated_at = ?3
+              WHERE status = 'waiting'
+                AND LOWER(repo_slug) = LOWER(?1)
+                AND check_name = ?2",
+            params![repo_slug, check_name, now, error_delta],
+        )?;
+        let now_secs: i64 = now.parse().unwrap_or(0);
+        let bound: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM ci_main_red_waits
+                  WHERE status = 'waiting'
+                    AND LOWER(repo_slug) = LOWER(?1)
+                    AND check_name = ?2
+                    AND (
+                        probe_error_count >= ?3
+                        OR (
+                            unreadable_since IS NOT NULL
+                            AND CAST(unreadable_since AS INTEGER) > 0
+                            AND (?4 - CAST(unreadable_since AS INTEGER)) >= ?5
+                        )
+                    )
+             )",
+            params![
+                repo_slug,
+                check_name,
+                MAIN_RED_PROBE_ERROR_LIMIT,
+                now_secs,
+                MAIN_RED_UNREADABLE_SECS
+            ],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(bound)
+    }
+
+    /// Reset probe-error counters after a live Failing or Passing observation
+    /// and lift the unreadable admit-block for this check.
+    pub fn clear_main_ci_unreadable(&self, repo_slug: &str, check_name: &str) -> Result<()> {
+        let conn = self.connect()?;
+        let now = now_string();
+        conn.execute(
+            "UPDATE ci_main_red_waits
+                SET probe_error_count = 0,
+                    unreadable_since = NULL,
+                    updated_at = ?3
+              WHERE status = 'waiting'
+                AND LOWER(repo_slug) = LOWER(?1)
+                AND check_name = ?2",
+            params![repo_slug, check_name, now],
+        )?;
+        conn.execute(
+            "UPDATE ci_main_red_waits
+                SET status = 'cleared',
+                    resolved_at = ?3,
+                    updated_at = ?3
+              WHERE status = 'unreadable'
+                AND LOWER(repo_slug) = LOWER(?1)
+                AND check_name = ?2",
+            params![repo_slug, check_name, now],
+        )?;
+        Ok(())
+    }
+
+    /// Convert active waits into the ordinary worker-failed / in_review path
+    /// (kill-switch off, or persistent unreadable main CI). `mark_unreadable`
+    /// keeps an admit-block so new PRs are not silently deferred until a live
+    /// main observation returns.
+    pub fn abandon_active_main_red_waits(
+        &self,
+        repo_slug: Option<&str>,
+        check_name: Option<&str>,
+        reason: &str,
+        mark_unreadable: bool,
+    ) -> Result<Vec<ResolvedMainRedWake>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let waits: Vec<CiMainRedWait> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {WAIT_SELECT_COLS}
+                   FROM ci_main_red_waits
+                  WHERE status = 'waiting'
+                    AND (?1 IS NULL OR LOWER(repo_slug) = LOWER(?1))
+                    AND (?2 IS NULL OR check_name = ?2)
+                  ORDER BY created_at ASC, id ASC"
+            ))?;
+            let rows = stmt.query_map(params![repo_slug, check_name], map_wait_row)?;
+            collect_rows(rows)?
+        };
+        if waits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_string();
+        let new_status = if mark_unreadable { "unreadable" } else { "abandoned" };
+        let mut pending = PendingEvents::new();
+        let mut wakes = Vec::with_capacity(waits.len());
+        for mut wait in waits {
+            tx.execute(
+                "UPDATE ci_main_red_waits
+                    SET status = ?2,
+                        resolved_at = ?3,
+                        updated_at = ?3
+                  WHERE id = ?1 AND status = 'waiting'",
+                params![wait.id, new_status, now],
+            )?;
+            wait.status = new_status.to_owned();
+            wait.resolved_at = Some(now.clone());
+            wait.updated_at = now.clone();
+
+            let mut product_id = String::new();
+            let mut redispatched_revision_id = None;
+            let mut unblocked_parent_id = None;
+            let diagnostic = format!(
+                "Stopped waiting for main to pass {} ({reason}). Falling back to ordinary CI-failure handling.",
+                wait.check_name
+            );
+
+            if let Some(ref rev_id) = wait.revision_task_id {
+                if let Some(rev) = query_task(&tx, rev_id)? {
+                    product_id = rev.product_id.clone();
+                    if can_resume_waiting_revision(&rev) {
+                        if let Some(ref attempt_id) = wait.remediation_attempt_id {
+                            let restored = tx.execute(
+                                "UPDATE ci_remediations
+                                    SET consumes_budget = 1
+                                  WHERE id = ?1 AND consumes_budget = 0",
+                                [attempt_id],
+                            )?;
+                            if restored > 0 {
+                                tx.execute(
+                                    "UPDATE tasks
+                                        SET ci_attempts_used = ci_attempts_used + 1
+                                      WHERE id = ?1",
+                                    [&wait.parent_work_item_id],
+                                )?;
+                            }
+                        }
+                        crate::task_status_audit::execute(
+                            &tx,
+                            "abandon_active_main_red_waits",
+                            "engine",
+                            "UPDATE tasks
+                                SET status = 'blocked',
+                                    blocked_reason = 'worker_failed',
+                                    blocked_detail = ?2,
+                                    autostart = 0,
+                                    last_status_actor = 'engine',
+                                    updated_at = ?3
+                              WHERE id = ?1",
+                            params![rev.id, diagnostic, now],
+                        )?;
+                        redispatched_revision_id = Some(rev.id.clone());
+                        stage_task_board_change(&mut pending, &tx, &rev.id)?;
+                    }
+                }
+                if wait.parent_work_item_id != *rev_id
+                    && let Some(parent) = query_task(&tx, &wait.parent_work_item_id)?
+                {
+                    if product_id.is_empty() {
+                        product_id = parent.product_id.clone();
+                    }
+                    stage_task_board_change(&mut pending, &tx, &parent.id)?;
+                }
+            } else if let Some(parent) = query_task(&tx, &wait.parent_work_item_id)? {
+                product_id = parent.product_id.clone();
+                if parent.status == TaskStatus::Blocked
+                    && parent.blocked_reason.as_deref() == Some(BLOCKED_REASON_WAITING_MAIN_CI)
+                    && parent.deleted_at.is_none()
+                    && !parent.is_parked()
+                {
+                    crate::task_status_audit::execute(
+                        &tx,
+                        "abandon_active_main_red_waits",
+                        "engine",
+                        "UPDATE tasks
+                            SET status = 'in_review',
+                                blocked_reason = NULL,
+                                blocked_detail = NULL,
+                                last_status_actor = 'engine',
+                                updated_at = ?2
+                          WHERE id = ?1",
+                        params![parent.id, now],
+                    )?;
+                    unblocked_parent_id = Some(parent.id.clone());
+                    stage_task_board_change(&mut pending, &tx, &parent.id)?;
+                }
+            }
+
+            wakes.push(ResolvedMainRedWake {
+                wait,
+                product_id,
+                redispatched_revision_id,
+                unblocked_parent_id,
+            });
+        }
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(wakes)
     }
 }
 
@@ -1031,13 +1307,55 @@ mod tests {
                 .is_none()
         );
         let resolved = db
-            .latest_resolved_main_red_wait_for_item(&revision.id)
+            .resolved_main_red_wait_for_resume_execution(&latest_exec.id)
             .unwrap()
             .unwrap();
         assert_eq!(
             resolved.resolved_main_sha.as_deref(),
             Some("deadbeef1234567890abcdef1234567890abcdef")
         );
+        assert!(
+            db.resolved_main_red_wait_for_resume_execution(&exec.id)
+                .unwrap()
+                .is_none(),
+            "the original failed execution must not inherit the resume notice"
+        );
+    }
+
+    #[test]
+    fn merged_parent_is_not_listed_as_an_active_wait() {
+        let (_dir, db, parent, revision, _attempt_id, exec) = setup_ci_fix_revision();
+        let claim = MainRedClaim {
+            main_commit: "98d12bff94ab1234567890abcdef1234567890ab".to_owned(),
+            check_name: "bazel-build-test".to_owned(),
+        };
+        db.record_main_red_wait(
+            &exec.id,
+            &claim,
+            "acme/widget",
+            "98d12bff94ab1234567890abcdef1234567890ab",
+            None,
+            "reproduces",
+        )
+        .unwrap();
+        assert!(
+            db.active_main_red_for_check("acme/widget", "bazel-build-test")
+                .unwrap()
+                .is_some()
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'done', blocked_reason = NULL, blocked_detail = NULL WHERE id IN (?1, ?2)",
+                params![parent.id, revision.id],
+            )
+            .unwrap();
+        assert!(
+            db.active_main_red_for_check("acme/widget", "bazel-build-test")
+                .unwrap()
+                .is_none()
+        );
+        assert!(db.list_active_main_red_waits().unwrap().is_empty());
     }
 
     #[test]

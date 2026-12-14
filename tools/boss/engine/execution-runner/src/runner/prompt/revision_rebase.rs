@@ -8,7 +8,7 @@ pub(crate) fn revision_conflict_notice(
     let root = db
         .get_revision_chain_root_task_id(&execution.work_item_id)
         .unwrap_or_else(|| execution.work_item_id.clone());
-    if let Some(wait) = db.latest_resolved_main_red_wait_for_item(&execution.work_item_id)?
+    if let Some(wait) = db.resolved_main_red_wait_for_resume_execution(&execution.id)?
         && let Some(green_sha) = wait.resolved_main_sha.as_deref()
     {
         let short_fail = wait.failing_main_sha.get(..12).unwrap_or(&wait.failing_main_sha);
