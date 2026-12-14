@@ -1643,3 +1643,481 @@ async fn command_merge_probe_is_pr_behind_base_fast_paths_behind_and_falls_back_
     assert!(!probe_client.is_pr_behind_base(pr_url, &blocked_probe).await.unwrap());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn graphql_error_classifier_covers_partial_and_access_failure_classes() {
+    use crate::probe::{GraphqlErrorClass, classify_graphql_error_entry};
+
+    let alias_map = two_repo_alias_map();
+
+    let bad_scopes = serde_json::json!({
+        "type": "INSUFFICIENT_SCOPES",
+        "message": "Your token has not been granted the required scopes to execute this query."
+    });
+    assert_eq!(
+        classify_graphql_error_entry(&bad_scopes, &alias_map),
+        GraphqlErrorClass::Inaccessible
+    );
+
+    let rate_limited = serde_json::json!({
+        "type": "RATE_LIMITED",
+        "message": "API rate limit already exceeded for user ID 1."
+    });
+    assert_eq!(
+        classify_graphql_error_entry(&rate_limited, &alias_map),
+        GraphqlErrorClass::RateLimited
+    );
+
+    let pr_deleted = serde_json::json!({
+        "type": "NOT_FOUND",
+        "path": ["query", "repo0", "pr1"],
+        "message": "Could not resolve to a PullRequest with the number of 2."
+    });
+    assert_eq!(
+        classify_graphql_error_entry(&pr_deleted, &alias_map),
+        GraphqlErrorClass::PrNotFound
+    );
+
+    let repo_deleted = serde_json::json!({
+        "type": "NOT_FOUND",
+        "path": ["repo0"],
+        "message": "Could not resolve to a Repository with the name 'acme/widgets'."
+    });
+    assert_eq!(
+        classify_graphql_error_entry(&repo_deleted, &alias_map),
+        GraphqlErrorClass::Inaccessible
+    );
+
+    let saml_forbidden = serde_json::json!({
+        "type": "FORBIDDEN",
+        "path": ["repo1"],
+        "message": "Resource protected by organization SAML enforcement."
+    });
+    assert_eq!(
+        classify_graphql_error_entry(&saml_forbidden, &alias_map),
+        GraphqlErrorClass::Inaccessible
+    );
+
+    let transient_timeout = serde_json::json!({
+        "type": "SERVICE_UNAVAILABLE",
+        "message": "Something went wrong while executing your query."
+    });
+    assert_eq!(
+        classify_graphql_error_entry(&transient_timeout, &alias_map),
+        GraphqlErrorClass::Transient
+    );
+}
+
+#[tokio::test]
+async fn batched_probe_handles_json_rate_limit_and_partial_errors_without_cli_storms() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let thirty_urls: Vec<String> = (1..=30)
+        .map(|n| format!("https://github.com/acme/repo/pull/{n}"))
+        .collect();
+
+    // 1. HTTP-200 JSON `RATE_LIMITED` error (empty stderr) must stop immediately without bisecting.
+    let rate_calls = Arc::new(AtomicUsize::new(0));
+    let rate_ref = rate_calls.clone();
+    let mut rate_probe = CommandMergeProbe::new();
+    rate_probe.test_runner = Some(Arc::new(move |_args| {
+        rate_ref.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: serde_json::json!({
+                    "errors": [{
+                        "type": "RATE_LIMITED",
+                        "message": "API rate limit already exceeded for user ID 1."
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+                stderr: Vec::new(),
+            })
+        })
+    }));
+    crate::poll_metrics::TEST_RATE_LIMIT_REMAINING
+        .scope(std::sync::atomic::AtomicI64::new(5000), async {
+            let res = rate_probe.probe_batch_via_graphql(&thirty_urls).await;
+            assert_eq!(rate_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(rate_limit_throttle_factor(), 8.0);
+            assert!(res.values().all(|r| r.is_err()));
+        })
+        .await;
+
+    // 2. Partial-batch response with 1 healthy PR, 1 deleted PR (`NOT_FOUND`), and 1 SAML `FORBIDDEN` repo:
+    // resolves all three directly from the batch response with 0 `gh pr view` CLI calls!
+    let partial_cli = Arc::new(AtomicUsize::new(0));
+    let partial_cli_ref = partial_cli.clone();
+    let mut partial_probe = CommandMergeProbe::new();
+    partial_probe.test_runner = Some(Arc::new(move |args| {
+        if args.first().map(String::as_str) == Some("pr") {
+            partial_cli_ref.fetch_add(1, Ordering::SeqCst);
+        }
+        let is_queue_cap = args.iter().any(|a| a.contains("mergeQueue(branch:"));
+        Box::pin(async move {
+            if is_queue_cap {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: serde_json::json!({
+                        "data": {
+                            "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4990, "used": 10, "resetAt": "2026-12-13T22:00:00Z" },
+                            "repository": { "mergeQueue": { "id": "MQ_1" } }
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            // BTreeMap groups ("acme", "locked") as repo0 and ("acme", "open") as repo1.
+            let commits = serde_json::json!({ "nodes": [{ "commit": {
+                "oid": "head-1",
+                "statusCheckRollup": { "contexts": {
+                    "totalCount": 1,
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "name": "ci/build",
+                        "isRequired": true,
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS"
+                    }]
+                }}
+            }}]});
+            let pr0 = serde_json::json!({
+                "repository": { "defaultBranchRef": { "name": "main" } },
+                "baseRef": { "target": { "oid": "base-1" } },
+                "state": "OPEN",
+                "mergedAt": null,
+                "closedAt": null,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "baseRefOid": "base-1",
+                "headRefOid": "head-1",
+                "headRefName": "feat",
+                "baseRefName": "main",
+                "labels": { "nodes": [] },
+                "reviewDecision": "APPROVED",
+                "reviews": { "nodes": [] },
+                "mergeQueueEntry": null,
+                "autoMergeRequest": null,
+                "mergeCommit": null,
+                "updatedAt": "2026-12-13T20:00:00Z",
+                "commits": commits
+            });
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: serde_json::json!({
+                    "data": {
+                        "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4991, "used": 9, "resetAt": "2026-12-13T22:00:00Z" },
+                        "repo0": null,
+                        "repo1": { "pr0": pr0, "pr1": null }
+                    },
+                    "errors": [
+                        {
+                            "type": "FORBIDDEN",
+                            "path": ["repo0"],
+                            "message": "Resource protected by organization SAML enforcement."
+                        },
+                        {
+                            "type": "NOT_FOUND",
+                            "path": ["repo1", "pr1"],
+                            "message": "Could not resolve to a PullRequest with the number of 404."
+                        }
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+                stderr: b"gh: GraphQL partial errors\n".to_vec(),
+            })
+        })
+    }));
+    let healthy_url = "https://github.com/acme/open/pull/100".to_owned();
+    let deleted_url = "https://github.com/acme/open/pull/404".to_owned();
+    let forbidden_url = "https://github.com/acme/locked/pull/7".to_owned();
+    let partial_out = partial_probe
+        .probe_batch_via_graphql(&[healthy_url.clone(), deleted_url.clone(), forbidden_url.clone()])
+        .await;
+    assert_eq!(
+        partial_cli.load(Ordering::SeqCst),
+        0,
+        "0 CLI fallbacks for NOT_FOUND or FORBIDDEN"
+    );
+    assert!(matches!(
+        partial_out[&healthy_url].as_ref().unwrap().state,
+        PrLifecycleState::Open(_)
+    ));
+    assert_eq!(
+        partial_out[&deleted_url].as_ref().unwrap().state,
+        PrLifecycleState::ClosedUnmerged
+    );
+    assert!(
+        partial_out[&forbidden_url]
+            .as_ref()
+            .is_err_and(|e| crate::probe::is_inaccessible_probe_error(e)),
+        "repo-level FORBIDDEN must remain an inaccessible error, not ClosedUnmerged",
+    );
+}
+
+#[tokio::test]
+async fn whole_response_forbidden_without_data_skips_bisection_and_cli_fallback() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let cli_c = cli_calls.clone();
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new(move |args| {
+        if args.first().map(String::as_str) == Some("pr") {
+            cli_c.fetch_add(1, Ordering::SeqCst);
+        } else {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: serde_json::json!({
+                    "errors": [{
+                        "type": "FORBIDDEN",
+                        "message": "Resource protected by organization SAML enforcement."
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+                stderr: b"gh: Resource protected by organization SAML enforcement.\n".to_vec(),
+            })
+        })
+    }));
+
+    let urls = vec![
+        "https://github.com/locked-org/repo/pull/1".to_owned(),
+        "https://github.com/locked-org/repo/pull/2".to_owned(),
+        "https://github.com/locked-org/repo/pull/3".to_owned(),
+        "https://github.com/locked-org/repo/pull/4".to_owned(),
+    ];
+    let results = probe.probe_batch_via_graphql(&urls).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "whole-scope FORBIDDEN without data must not bisect"
+    );
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        0,
+        "whole-scope FORBIDDEN without data must not fall back to gh pr view"
+    );
+    for url in &urls {
+        assert!(
+            results[url]
+                .as_ref()
+                .is_err_and(|e| crate::probe::is_inaccessible_probe_error(e)),
+            "expected inaccessible error prefix for {url}, got {:?}",
+            results[url]
+        );
+    }
+}
+
+#[test]
+fn whole_batch_inaccessible_ignores_scoped_forbidden_when_a_pathless_error_is_present() {
+    let body = serde_json::json!({
+        "data": {
+            "repo0": { "pr0": { "state": "OPEN" }, "pr1": { "state": "OPEN" } },
+            "repo1": null
+        },
+        "errors": [
+            {
+                "type": "FORBIDDEN",
+                "path": ["repo1"],
+                "message": "Resource protected by organization SAML enforcement."
+            },
+            {
+                "type": "SERVICE_UNAVAILABLE",
+                "message": "Something went wrong while executing your query."
+            }
+        ]
+    });
+
+    assert_eq!(
+        classify_whole_batch_inaccessible("", Some(&body), &two_repo_alias_map()),
+        None,
+        "the scoped FORBIDDEN must not make the healthy repo's PRs inaccessible"
+    );
+}
+
+#[test]
+fn whole_batch_inaccessible_requires_absent_data_or_an_unscoped_inaccessible_error() {
+    let no_data = serde_json::json!({
+        "errors": [{
+            "type": "FORBIDDEN",
+            "path": ["repo1"],
+            "message": "Resource protected by organization SAML enforcement."
+        }]
+    });
+    assert!(matches!(
+        classify_whole_batch_inaccessible("", Some(&no_data), &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::Inaccessible(_))
+    ));
+
+    let pathless = serde_json::json!({
+        "data": { "repo0": { "pr0": { "state": "OPEN" } } },
+        "errors": [{
+            "type": "FORBIDDEN",
+            "message": "Resource protected by organization SAML enforcement."
+        }]
+    });
+    assert!(matches!(
+        classify_whole_batch_inaccessible("", Some(&pathless), &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::Inaccessible(_))
+    ));
+
+    let insufficient_scopes = serde_json::json!({
+        "errors": [{
+            "type": "INSUFFICIENT_SCOPES",
+            "message": "Your token has not been granted the required scopes to execute this query."
+        }]
+    });
+    assert!(matches!(
+        classify_whole_batch_inaccessible("", Some(&insufficient_scopes), &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::PassLevel(_))
+    ));
+}
+
+#[tokio::test]
+async fn request_auth_failure_aborts_remaining_chunks_without_per_url_penalty() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new(move |_args| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"HTTP 401: Bad credentials\n".to_vec(),
+            })
+        })
+    }));
+
+    let urls: Vec<String> = (1..=60)
+        .map(|n| format!("https://github.com/acme/repo/pull/{n}"))
+        .collect();
+    let results = probe.probe_batch_via_graphql(&urls).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "an auth failure must abort the remaining chunks instead of querying them"
+    );
+    assert_eq!(results.len(), urls.len());
+    for url in &urls {
+        let err = results[url].as_ref().unwrap_err();
+        assert!(
+            crate::probe::is_pass_level_probe_error(err),
+            "{url} should carry a pass-level auth error, got {err}"
+        );
+        assert!(
+            !crate::probe::is_inaccessible_probe_error(err),
+            "a request-level auth failure must not be a permanent per-URL error: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn field_level_forbidden_on_non_null_pr_node_routes_to_cli_fallback_not_inaccessible() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let cli_calls_ref = cli_calls.clone();
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new(move |args| {
+        let is_cli = args.first().map(String::as_str) == Some("pr");
+        let is_queue_cap = args.iter().any(|a| a.contains("mergeQueue(branch:"));
+        if is_cli {
+            cli_calls_ref.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            if is_queue_cap {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: serde_json::json!({
+                        "data": {
+                            "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4990, "used": 10, "resetAt": "2026-12-13T22:00:00Z" },
+                            "repository": { "mergeQueue": null }
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            if is_cli {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"HTTP 502 Bad Gateway\n".to_vec(),
+                });
+            }
+            // Batch GraphQL returns a non-null PR node alongside a field-level
+            // FORBIDDEN deep under statusCheckRollup.
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: serde_json::json!({
+                    "data": {
+                        "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4991, "used": 9, "resetAt": "2026-12-13T22:00:00Z" },
+                        "repo0": {
+                            "pr0": {
+                                "repository": { "defaultBranchRef": { "name": "main" } },
+                                "baseRef": { "target": { "oid": "base-1" } },
+                                "state": "MERGED",
+                                "mergedAt": "2026-12-13T20:00:00Z",
+                                "closedAt": "2026-12-13T20:00:00Z",
+                                "mergeable": "UNKNOWN",
+                                "mergeStateStatus": "UNKNOWN",
+                                "baseRefOid": "base-1",
+                                "headRefOid": "head-1",
+                                "headRefName": "feat",
+                                "baseRefName": "main",
+                                "labels": { "nodes": [] },
+                                "reviewDecision": "APPROVED",
+                                "reviews": { "nodes": [] },
+                                "mergeQueueEntry": null,
+                                "autoMergeRequest": null,
+                                "mergeCommit": { "oid": "merge-1" },
+                                "updatedAt": "2026-12-13T20:00:00Z",
+                                "commits": { "nodes": [{ "commit": { "oid": "head-1", "statusCheckRollup": null } }] }
+                            }
+                        }
+                    },
+                    "errors": [{
+                        "type": "FORBIDDEN",
+                        "path": ["repo0", "pr0", "commits", "nodes", 0, "commit", "statusCheckRollup"],
+                        "message": "Resource not accessible by integration"
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+                stderr: Vec::new(),
+            })
+        })
+    }));
+
+    let url = "https://github.com/acme/repo/pull/42".to_owned();
+    let results = probe.probe_batch_via_graphql(std::slice::from_ref(&url)).await;
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        1,
+        "a nested field-level FORBIDDEN on a non-null PR node must fall back to CLI instead of permanently backing off the PR"
+    );
+    let err = results[&url].as_ref().unwrap_err();
+    assert!(
+        !crate::probe::is_inaccessible_probe_error(err),
+        "a nested field-level FORBIDDEN must not produce a permanent inaccessible error, got {err}"
+    );
+}

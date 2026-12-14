@@ -1279,6 +1279,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bon",
+ "boss-backoff",
  "boss-ci-log-reader",
  "boss-engine-gh-invocation",
  "boss-engine-recovery",

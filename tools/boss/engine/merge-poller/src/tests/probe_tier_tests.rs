@@ -1007,3 +1007,415 @@ fn memory_forgets_untracked_prs_and_never_remembers_an_unmerged_verdict() {
     );
     assert_eq!(DORMANT_AFTER_SECS, 14 * 24 * 60 * 60);
 }
+
+#[tokio::test(start_paused = true)]
+async fn per_url_error_backoff_preserves_single_blip_grace_and_backs_off_inaccessible_prs() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let _healthy = row(&db, &mono, 1);
+    let _transient = row(&db, &mono, 2);
+    let _inaccessible = row(&db, &mono, 3);
+    let merging = row(&db, &mono, 4);
+    db.record_merge_intent(&merging, &pr(4), Some("head-4")).unwrap();
+
+    let probe = TierProbe::new();
+    probe.stub.set_err(&pr(2), "HTTP 502 Bad Gateway");
+    probe.stub.set_err(
+        &pr(3),
+        &format!(
+            "{} Resource protected by organization SAML enforcement",
+            crate::probe::INACCESSIBLE_PROBE_ERROR_PREFIX
+        ),
+    );
+    probe.stub.set_err(&pr(4), "HTTP 502 Bad Gateway");
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // Pass 1 (t = 0s): all 4 PRs probed in Full.
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 3, 4]), HashSet::new()));
+
+    // Pass 2 (t = 60s):
+    // - PR 2 had 1 transient failure -> 0 added backoff (retried immediately so single blips add 0 latency);
+    // - PR 3 had an inaccessible failure -> immediately backed off for 300s (skipped at t=60..240);
+    // - PR 4 has an active merge request -> never backed off on transient failures.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 4]), HashSet::new()));
+
+    // Pass 3 (t = 120s): PR 2 hit its 2nd consecutive transient failure at t=60 -> backed off 120s until t=180s.
+    // PR 4 (merge in flight) still probed without backoff!
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 4]), HashSet::new()));
+
+    // Pass 4 (t = 180s): PR 2's 120s transient backoff expires -> retried; PR 3 still backed off until t=300s.
+    probe.stub.set(&pr(2), PrLifecycleState::Open(OpenPrStatus::clean()));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 4]), HashSet::new()));
+
+    // Pass 5 (t = 300s): PR 3's 300s permanent backoff expires -> rechecked once, fails again -> backs off 600s.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 3, 4]), HashSet::new()));
+
+    tokio::time::advance(Duration::from_secs(300)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(
+        probe.take(),
+        (set_of(&[1, 2, 4]), HashSet::new()),
+        "2nd inaccessible failure backs off 600s, so t=600s is still withheld"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_level_auth_or_query_rejection_does_not_back_off_prs_and_recovery_probes_all() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let _first = row(&db, &mono, 1);
+    let _second = row(&db, &mono, 2);
+    let _third = row(&db, &mono, 3);
+    let merging = row(&db, &mono, 4);
+    db.record_merge_intent(&merging, &pr(4), Some("head-4")).unwrap();
+
+    let probe = TierProbe::new();
+    let auth_error = format!(
+        "{} HTTP 401: Bad credentials",
+        crate::probe::PASS_LEVEL_PROBE_ERROR_PREFIX
+    );
+    for n in 1..=3 {
+        probe.stub.set_err(&pr(n), &auth_error);
+    }
+    probe.stub.set_err(&pr(4), crate::query_rejection::QUERY_REJECTED);
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // One pass sees an auth outage on most PRs and a request-level query
+    // rejection on the merging PR. Neither is evidence about those PRs.
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 3, 4]), HashSet::new()));
+    {
+        let tiering = state.tiering();
+        for n in 1..=4 {
+            assert!(
+                !tiering.memory.is_backed_off_for(&pr(n), n == 4, Instant::now()),
+                "pass-level failure must not back off PR {n}"
+            );
+        }
+    }
+
+    // GitHub recovers: the next pass must probe every PR, including the one
+    // with a merge in flight.
+    for n in 1..=4 {
+        probe.stub.set(&pr(n), PrLifecycleState::Open(OpenPrStatus::clean()));
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 3, 4]), HashSet::new()));
+}
+
+#[tokio::test]
+async fn fallback_budget_deferral_records_no_backoff() {
+    let url = pr(1);
+    let probe = CommandMergeProbe::new();
+    let results = probe
+        .probe_batch_with_deadline(std::slice::from_ref(&url), Instant::now(), ProbeDepth::Full)
+        .await;
+    let err = results[&url].as_ref().unwrap_err();
+    assert!(
+        crate::probe_budget::is_deadline_error(err),
+        "the fallback-budget branch must use the deadline error marker, got {err}"
+    );
+
+    let now = Instant::now();
+    let mut memory = ProbeMemory::default();
+    let live: HashSet<&str> = [url.as_str()].into_iter().collect();
+    memory.track(&live, now);
+    memory.observe_error(&url, err, ProbeDepth::Full, false, false, now);
+    for elapsed_secs in [1, 60, 600] {
+        assert!(
+            !memory.is_backed_off_for(&url, false, now + Duration::from_secs(elapsed_secs)),
+            "a fallback-budget deferral must not back off the unqueried PR"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_retiring_terminal_prs_demote_to_shallow_cadence_until_reopened() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let _open = row(&db, &mono, 1);
+    // PR 2 merges into a non-default base branch, so `refuse_unlanded_base`
+    // deliberately keeps the row in `in_review` instead of retiring it to `done`.
+    let _refused_merge = row(&db, &mono, 2);
+    // PR 3 is a `human_driven` card whose PR closed unmerged; `mark_chore_pr_closed_unmerged`
+    // leaves `human_driven` rows in `in_review` by design.
+    let human_closed = row(&db, &mono, 3);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET human_driven = 1 WHERE id = ?1", [&human_closed])
+        .unwrap();
+
+    let probe = TierProbe::new();
+    let mut non_default_merged = PrLifecycleProbe::builder()
+        .url(pr(2))
+        .state(PrLifecycleState::Merged)
+        .base_ref_name("feature-base")
+        .base_branch_error("PR targets `feature-base` instead of default branch `main`")
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .build();
+    non_default_merged.updated_at = Some("2026-12-13T18:00:00Z".to_owned());
+    probe.stub.set_probe(&pr(2), non_default_merged);
+    probe.stub.set(&pr(3), PrLifecycleState::ClosedUnmerged);
+
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // Pass 1 (t = 0s): all 3 probed in Full; PR 2 & PR 3 stay `in_review`.
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 3]), HashSet::new()));
+    assert!(!is_done(&db, &human_closed));
+
+    // Passes at t = 60s, 120s, 180s, 240s: neither PR 2 nor PR 3 burns Full probes!
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        pass(&db, probe.as_ref(), &state).await;
+        assert_eq!(probe.take(), (set_of(&[1]), HashSet::new()));
+    }
+
+    // At t = 300s (`SHALLOW_PROBE_INTERVAL`): closed-unmerged PR 3 gets a cheap
+    // shallow recheck (and if reopened on GitHub, returns to Full next pass);
+    // already-merged PR 2 stays quiet until its 1-hour recheck window.
+    probe.stub.set(&pr(3), PrLifecycleState::Open(OpenPrStatus::clean()));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1]), set_of(&[3])));
+
+    // Next pass (t = 360s): reopened PR 3 is back in Full!
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 3]), HashSet::new()));
+}
+
+/// Transient backoff earned while a PR is idle must be bypassed and cleared as
+/// soon as a merge is requested or the PR is remembered as queued.
+#[tokio::test(start_paused = true)]
+async fn transient_backoff_earned_while_idle_is_cleared_when_merge_requested() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let _healthy = row(&db, &mono, 1);
+    let merging_later = row(&db, &mono, 2);
+
+    let probe = TierProbe::new();
+    probe.stub.set_err(&pr(2), "HTTP 502 Bad Gateway");
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // Pass 1 (grace) & Pass 2 (arms 120s transient backoff) while PR 2 is idle.
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take().0, set_of(&[1, 2]));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take().0, set_of(&[1, 2]));
+
+    // Confirm PR 2 is currently backed off while still idle.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(
+        probe.take().0,
+        set_of(&[1]),
+        "idle PR 2 should be withheld during transient backoff"
+    );
+
+    // Now a merge is requested for PR 2 while its transient backoff is still active.
+    db.record_merge_intent(&merging_later, &pr(2), Some("head-2")).unwrap();
+    probe
+        .stub
+        .set_with_base_head(&pr(2), PrLifecycleState::Merged, "base", "head-2");
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let outcome = pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(
+        probe.take().0,
+        set_of(&[1, 2]),
+        "active merge must bypass and clear idle transient backoff immediately"
+    );
+    assert_eq!(outcome.merged, 1);
+    assert!(is_done(&db, &merging_later));
+}
+
+/// A PR remembered as queued (even without a local merge_intent row) must be
+/// treated as merging by both `plan_tiers` and `probe_by_tier` so transient
+/// errors never back it off.
+#[tokio::test(start_paused = true)]
+async fn queued_pr_without_merge_intent_never_accumulates_transient_backoff() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let _queued = row(&db, &mono, 1);
+
+    let probe = TierProbe::new();
+    let mut queued_probe = PrLifecycleProbe::builder()
+        .url(pr(1))
+        .state(PrLifecycleState::Open(OpenPrStatus::clean()))
+        .in_merge_queue(true)
+        .labels(Vec::new())
+        .review(PrReviewState::Approved { reviewers: Vec::new() })
+        .build();
+    queued_probe.updated_at = Some("2026-12-13T18:00:00Z".to_owned());
+    probe.stub.set_probe(&pr(1), queued_probe);
+
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // Pass 1 observes PR 1 in the merge queue -> `memory.is_queued` is true.
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take().0, set_of(&[1]));
+
+    // Subsequent transient failures must not back off the queued PR.
+    probe.stub.set_err(&pr(1), "HTTP 503 Service Unavailable");
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        pass(&db, probe.as_ref(), &state).await;
+        assert_eq!(
+            probe.take().0,
+            set_of(&[1]),
+            "queued PR must stay in Full on every pass without transient backoff"
+        );
+    }
+}
+
+/// A backed-off stranded-blocked PR is skipped by the stranded-blocked walk
+/// instead of being walked with no probe result.
+#[tokio::test(start_paused = true)]
+async fn backed_off_stranded_blocked_pr_is_skipped_by_stranded_walk() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let stranded = row(&db, &mono, 1);
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = NULL WHERE id = ?1",
+            [&stranded],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conflict_resolutions
+                 (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, status,
+                  revision_task_id, created_at)
+             VALUES ('cr-stranded-backoff', ?1, ?2, ?3, 1, 'branch-1', 'main', 'pending', ?2, '0')",
+            rusqlite::params![&mono, &stranded, &pr(1)],
+        )
+        .unwrap();
+    }
+    assert_eq!(db.list_chores_stranded_blocked_remediation().unwrap().len(), 1);
+
+    let probe = TierProbe::new();
+    probe.stub.set_err(
+        &pr(1),
+        &format!("{} SAML enforcement", crate::probe::INACCESSIBLE_PROBE_ERROR_PREFIX),
+    );
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // Pass 1 probes PR 1, hits permanent error, arms 300s backoff.
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take().0, set_of(&[1]));
+
+    // Pass 2 (t = 60s): PR 1 is backed off -> not probed AND skipped by StrandedBlocked walk.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (HashSet::new(), HashSet::new()));
+    let timings = state.trace().timings();
+    let stranded_phase = timings
+        .phases
+        .iter()
+        .find(|phase| phase.phase == PassPhase::StrandedBlocked)
+        .unwrap();
+    assert_eq!(
+        stranded_phase.items_done, 0,
+        "backed-off stranded-blocked PR must be filtered out of StrandedBlocked walk"
+    );
+}
+
+/// A backed-off `blocked_ci` PR must not receive dequeue timeline queries on
+/// `merge_poller.merge_queue` while its lifecycle probe is backed off, unless
+/// it has an active merge in flight.
+#[tokio::test(start_paused = true)]
+async fn backed_off_blocked_ci_pr_skips_dequeue_query_unless_merging() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::{Arc, Mutex};
+
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let idle_blocked = row(&db, &mono, 1);
+    let merging_blocked = row(&db, &mono, 2);
+    db.mark_chore_blocked_ci_failure(&idle_blocked, &pr(1), None).unwrap();
+    db.mark_chore_blocked_ci_failure(&merging_blocked, &pr(2), None)
+        .unwrap();
+    db.record_merge_intent(&merging_blocked, &pr(2), Some("head-2"))
+        .unwrap();
+
+    let probe = TierProbe::new();
+    let saml_err = format!("{} SAML enforcement", crate::probe::INACCESSIBLE_PROBE_ERROR_PREFIX);
+    probe.stub.set_err(&pr(1), &saml_err);
+    probe.stub.set_err(&pr(2), &saml_err);
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    let dequeue_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let queries_ref = dequeue_queries.clone();
+    let dequeue_runner: crate::probe::TestProbeRunner = Arc::new(move |args| {
+        let query = args
+            .iter()
+            .find_map(|a| a.strip_prefix("query="))
+            .unwrap_or("")
+            .to_owned();
+        queries_ref.lock().unwrap().push(query);
+        Box::pin(async move {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: serde_json::json!({ "data": {} }).to_string().into_bytes(),
+                stderr: Vec::new(),
+            })
+        })
+    });
+
+    crate::merge_queue::TEST_DEQUEUE_RUNNER
+        .scope(dequeue_runner, async {
+            // Pass 1 (t = 0s): both fail with permanent SAML error -> 300s backoff armed.
+            // Neither is queried for dequeue events on pass 1 because probe_results has Err.
+            pass(&db, probe.as_ref(), &state).await;
+            assert_eq!(probe.take().0, set_of(&[1, 2]));
+            assert!(
+                dequeue_queries.lock().unwrap().is_empty(),
+                "pass 1 failed probes should not trigger dequeue queries"
+            );
+
+            // Pass 2 (t = 60s): both are backed off (absent from probe_results).
+            // Idle blocked_ci PR 1 must be skipped; actively merging PR 2 is kept.
+            tokio::time::advance(Duration::from_secs(60)).await;
+            pass(&db, probe.as_ref(), &state).await;
+            assert_eq!(probe.take(), (HashSet::new(), HashSet::new()));
+
+            let queries = dequeue_queries.lock().unwrap();
+            assert_eq!(
+                queries.len(),
+                1,
+                "only the actively merging blocked_ci PR should trigger a dequeue query"
+            );
+            assert!(
+                queries[0].contains("number: 2"),
+                "expected dequeue query for merging PR 2, got: {}",
+                queries[0]
+            );
+            assert!(
+                !queries[0].contains("number: 1"),
+                "backed-off idle blocked_ci PR 1 must not be queried for dequeue events, got: {}",
+                queries[0]
+            );
+        })
+        .await;
+}

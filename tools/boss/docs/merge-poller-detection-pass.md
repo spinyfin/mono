@@ -150,7 +150,10 @@ taken when the chunk starts, and the bisect fallback runs inside the chunk.
 A chunk that GitHub rejects or that never returns costs its own PRs only: the
 chunks after it are still sent. A chunk reached with its allowance already
 spent is deferred, and its PRs sort to the front of the next pass. A rate-limit
-rejection stops the rest of the call.
+rejection stops the rest of the call. So does a request-level auth or
+invalid-query rejection: those are pass-level failures, so the remaining
+chunks receive the same error without being queried and no PR earns per-URL
+backoff for them.
 
 The snapshot the walks write from ages from when the oldest contributing
 chunk started, not from when the last chunk finished. If later chunks run

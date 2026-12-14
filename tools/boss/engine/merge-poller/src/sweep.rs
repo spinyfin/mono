@@ -225,17 +225,38 @@ pub async fn reconcile_batch(
     host: Option<&dyn SweepHost>,
     pr_urls: &[String],
 ) -> (SweepOutcome, Vec<PollObservation>) {
+    reconcile_batch_with_state(
+        work_db,
+        probe,
+        publisher,
+        SweepHandlers {
+            cube_client,
+            completion_handler,
+            host,
+            parked_ids: None,
+        },
+        None,
+        pr_urls,
+    )
+    .await
+}
+
+/// [`reconcile_batch`] sharing the loop's [`crate::PassState`] so adaptive and
+/// shared-CI wakes honour and update the same per-URL probe backoff memory as
+/// full sweeps.
+pub(crate) async fn reconcile_batch_with_state(
+    work_db: &WorkDb,
+    probe: &dyn MergeProbe,
+    publisher: &dyn ExecutionPublisher,
+    handlers: SweepHandlers<'_>,
+    pass_state: Option<&crate::PassState>,
+    pr_urls: &[String],
+) -> (SweepOutcome, Vec<PollObservation>) {
     with_pr_apply_locks(
         work_db,
         pr_urls,
         Box::pin(reconcile_batch_unlocked(
-            work_db,
-            probe,
-            publisher,
-            cube_client,
-            completion_handler,
-            host,
-            pr_urls,
+            work_db, probe, publisher, handlers, pass_state, pr_urls,
         )),
     )
     .await
@@ -245,11 +266,16 @@ async fn reconcile_batch_unlocked(
     work_db: &WorkDb,
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
-    cube_client: Option<&dyn CubeClient>,
-    completion_handler: Option<&dyn CompletionRequests>,
-    host: Option<&dyn SweepHost>,
+    handlers: SweepHandlers<'_>,
+    pass_state: Option<&crate::PassState>,
     pr_urls: &[String],
 ) -> (SweepOutcome, Vec<PollObservation>) {
+    let SweepHandlers {
+        cube_client,
+        completion_handler,
+        host,
+        ..
+    } = handlers;
     let mut outcome = SweepOutcome::default();
     let wanted: std::collections::HashSet<&str> = pr_urls.iter().map(String::as_str).collect();
     if wanted.is_empty() {
@@ -293,16 +319,69 @@ async fn reconcile_batch_unlocked(
             probe_urls.push(url);
         }
     }
+    let merge_in_flight = crate::pass::load_merge_in_flight_ids(work_db);
+    let mut merging_urls = crate::pass::urls_for_ids(
+        in_review
+            .iter()
+            .chain(blocked_conflict.iter())
+            .chain(blocked_ci.iter())
+            .chain(blocked_other.iter())
+            .chain(stranded_blocked.iter()),
+        merge_in_flight.as_ref(),
+    );
+    let mut skipped_backed_off = std::collections::HashSet::new();
+    let mut lifecycle_urls = lifecycle_urls;
+    if let Some(state) = pass_state {
+        let now = tokio::time::Instant::now();
+        let mut tiering = state.tiering();
+        for url in &probe_urls {
+            tiering.memory.ensure_tracked(url, now);
+            if tiering.memory.is_queued(url) {
+                merging_urls.insert(url.clone());
+            }
+        }
+        for url in &merging_urls {
+            tiering.memory.clear_transient_backoff(url);
+        }
+        probe_urls.retain(|url| {
+            let backed_off = tiering.memory.is_backed_off_for(url, merging_urls.contains(url), now);
+            if backed_off {
+                skipped_backed_off.insert(url.clone());
+            }
+            !backed_off
+        });
+        lifecycle_urls.retain(|url| !skipped_backed_off.contains(url));
+    }
     if probe_urls.is_empty() {
         tracing::debug!(
             pr_count = pr_urls.len(),
-            "merge poller: reconcile found no live candidate for any requested PR; \
+            skipped_backed_off = skipped_backed_off.len(),
+            "merge poller: reconcile found no live un-backed-off candidate for any requested PR; \
              skipping until the next full sweep",
         );
         return (outcome, pr_urls.iter().map(|url| (url.clone(), None)).collect());
     }
     let source_observation_sequences = allocate_source_observation_sequences(work_db, &probe_urls);
     let probe_results = crate::shared_ci::probe_full_batch_with_lifecycle(probe, &probe_urls, &lifecycle_urls).await;
+    if let Some(state) = pass_state {
+        let now = tokio::time::Instant::now();
+        let ci_interests: std::collections::HashSet<String> =
+            crate::shared_ci::interested_urls(probe).into_iter().collect();
+        let mut tiering = state.tiering();
+        for (url, result) in &probe_results {
+            match result {
+                Ok(probed) => tiering.memory.observe_full(url, probed, now),
+                Err(err) => tiering.memory.observe_error(
+                    url,
+                    err,
+                    crate::probe::ProbeDepth::Full,
+                    merging_urls.contains(url),
+                    ci_interests.contains(url),
+                    now,
+                ),
+            }
+        }
+    }
     for (url, result) in &probe_results {
         if result.is_ok() {
             accept_observation(work_db, url, &source_observation_sequences);
@@ -316,7 +395,7 @@ async fn reconcile_batch_unlocked(
         .chain(blocked_ci.iter())
         .chain(blocked_other.iter())
     {
-        if !seen.insert(candidate.work_item_id.clone()) {
+        if skipped_backed_off.contains(&candidate.pr_url) || !seen.insert(candidate.work_item_id.clone()) {
             continue;
         }
         sweep_one(
@@ -366,21 +445,47 @@ async fn reconcile_batch_unlocked(
         }
     }
     for candidate in stranded_blocked {
-        sweep_stranded_blocked_remediation(work_db, &probe_results, publisher, host, candidate, &mut outcome).await;
+        if skipped_backed_off.contains(&candidate.pr_url) {
+            continue;
+        }
+        sweep_stranded_blocked_remediation(
+            work_db,
+            &probe_results,
+            publisher,
+            completion_handler,
+            host,
+            candidate,
+            &mut outcome,
+        )
+        .await;
     }
-    // See the matching gate in `run_one_pass`: a `trunk_queue` product's
-    // dequeue/eviction signal is owned by the Trunk queue poller, not
-    // GitHub's merge-queue timeline. Bounded dequeue batches cover the
-    // due set, exactly like the full sweep's.
+    // On sub-sweep adaptive / shared-CI wakes, only query merge-queue dequeue
+    // timelines for `in_review` rows that actually have a merge request/queue
+    // state (or test stubs without `updatedAt`); the periodic full sweep covers
+    // unrecorded external queue activity when `updatedAt` changes.
+    let adaptive_rebounce_in_review: Vec<PendingMergeCheck> = in_review
+        .iter()
+        .filter(|c| !skipped_backed_off.contains(&c.pr_url))
+        .filter(|c| {
+            merge_in_flight.as_ref().is_none_or(|ids| ids.contains(&c.work_item_id))
+                || probe_results
+                    .get(&c.pr_url)
+                    .and_then(|r| r.as_ref().ok())
+                    .is_none_or(|p| p.in_merge_queue || p.auto_merge_enabled || p.updated_at.is_none())
+        })
+        .cloned()
+        .collect();
     run_merge_queue_rebounce_pass_with_context(
         work_db,
         publisher,
-        in_review,
+        &adaptive_rebounce_in_review,
         blocked_ci,
         None,
         crate::merge_queue::QueueExitContext {
             completion_handler,
             host,
+            probe_results: Some(&probe_results),
+            merge_in_flight: merge_in_flight.as_ref(),
         },
         &mut outcome,
     )
@@ -428,7 +533,10 @@ async fn reconcile_batch_unlocked(
     // Observe every *requested* URL, not just the probed ones, so a URL that
     // has left every candidate list reports `None` and loses its slot rather
     // than silently keeping one.
-    (outcome, poll_observations(pr_urls, &probe_results))
+    (
+        outcome,
+        crate::pass::poll_observations_with_ci(pr_urls, &probe_results, probe, Some(&merging_urls)),
+    )
 }
 
 /// Reconcile a single PR-bearing work item's check, mergeability and
@@ -570,9 +678,10 @@ async fn reconcile_pr_on_demand_inner(
         }
     }
     for row in stranded_blocked {
-        sweep_stranded_blocked_remediation(work_db, &probe_results, publisher, None, row, &mut outcome).await;
+        sweep_stranded_blocked_remediation(work_db, &probe_results, publisher, None, None, row, &mut outcome).await;
     }
 
+    let merge_in_flight = crate::pass::load_merge_in_flight_ids(work_db);
     run_merge_queue_rebounce_pass_with_context(
         work_db,
         publisher,
@@ -582,6 +691,8 @@ async fn reconcile_pr_on_demand_inner(
         crate::merge_queue::QueueExitContext {
             completion_handler: None,
             host: None,
+            probe_results: Some(&probe_results),
+            merge_in_flight: merge_in_flight.as_ref(),
         },
         &mut outcome,
     )
@@ -1609,6 +1720,7 @@ pub(crate) async fn sweep_stranded_blocked_remediation(
     work_db: &WorkDb,
     probe_results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
     publisher: &dyn ExecutionPublisher,
+    completion_handler: Option<&dyn CompletionRequests>,
     host: Option<&dyn SweepHost>,
     candidate: &PendingMergeCheck,
     outcome: &mut SweepOutcome,
@@ -1653,8 +1765,24 @@ pub(crate) async fn sweep_stranded_blocked_remediation(
         }
     };
     let PrLifecycleState::Open(open) = &probe_result.state else {
-        // Merged / closed-unmerged: not a dirty-PR strand. Leave the row
-        // for the lifecycle paths that own those transitions.
+        // Stranded-blocked rows (`status = 'blocked'`, `blocked_reason IS NULL`)
+        // appear on no other candidate list, so retire merged/closed PRs here
+        // rather than leaving them in `always_full` forever.
+        sweep_one_inner(
+            work_db,
+            probe_results,
+            &HashMap::new(),
+            (publisher, "stranded_blocked_terminal"),
+            SweepHandlers {
+                cube_client: None,
+                completion_handler,
+                host,
+                parked_ids: None,
+            },
+            candidate,
+            outcome,
+        )
+        .await;
         return;
     };
     // Design §Q1: conflict pre-empts CI. A conflicting PR re-canonicalises

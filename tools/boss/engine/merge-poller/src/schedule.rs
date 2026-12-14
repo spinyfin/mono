@@ -981,17 +981,38 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                 let arms = loop_arms(sweep_enabled());
                 tokio::select! {
                     _ = crate::shared_ci::wait_for_due(probe.as_ref()), if arms.adaptive => {
-                        let urls = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
-                        if let Some((outcome, _)) = reconcile_batch_within_budget(
-                            &metrics,
-                            gh_scope(callers::MERGE_POLLER_ADAPTIVE, reconcile_batch(
-                                work_db.as_ref(), probe.as_ref(), publisher.as_ref(),
-                                Some(cube_client.as_ref()), Some(completion_handler.as_ref()),
-                                Some(host.as_ref()), &urls,
-                            )),
-                            &urls,
-                        ).await {
-                            record_sweep_metrics(&metrics, &outcome);
+                        let mut due = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
+                        for extra in schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW) {
+                            if !due.contains(&extra) {
+                                due.push(extra);
+                            }
+                        }
+                        if !due.is_empty() {
+                            record_adaptive_batch(&metrics, due.len());
+                            if let Some((outcome, observations)) = reconcile_batch_within_budget(
+                                &metrics,
+                                gh_scope(callers::MERGE_POLLER_ADAPTIVE, crate::sweep::reconcile_batch_with_state(
+                                    work_db.as_ref(),
+                                    probe.as_ref(),
+                                    publisher.as_ref(),
+                                    SweepHandlers {
+                                        cube_client: Some(cube_client.as_ref()),
+                                        completion_handler: Some(completion_handler.as_ref()),
+                                        host: Some(host.as_ref()),
+                                        parked_ids: None,
+                                    },
+                                    Some(&pass_state),
+                                    &due,
+                                )),
+                                &due,
+                            ).await {
+                                record_sweep_metrics(&metrics, &outcome);
+                                let now = Instant::now();
+                                for (pr_url, tier) in &observations {
+                                    schedule.reschedule(pr_url, *tier, now, interval);
+                                }
+                                ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                            }
                         }
                         if let Some(service) = probe.ci_observations() {
                             service.defer_due();
@@ -1028,7 +1049,6 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                                 "merge poller: trunk queue pass",
                             );
                         }
-                        // continue listening; a Trunk pass is not a full sweep
                     }
                     _ = tokio::time::sleep(pr_wait), if arms.adaptive => {
                         // Everything due within the coalescing window goes
@@ -1041,7 +1061,14 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                         // them. Reaching forward by the window is what makes
                         // the due set bigger than one; see
                         // `ADAPTIVE_COALESCE_WINDOW`.
-                        let due = schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW);
+                        let mut due = schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW);
+                        let ci_due = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
+                        let drained_shared_ci = !ci_due.is_empty();
+                        for extra in ci_due {
+                            if !due.contains(&extra) {
+                                due.push(extra);
+                            }
+                        }
                         if due.is_empty() {
                             continue;
                         }
@@ -1059,13 +1086,17 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             &metrics,
                             gh_scope(
                                 callers::MERGE_POLLER_ADAPTIVE,
-                                reconcile_batch(
+                                crate::sweep::reconcile_batch_with_state(
                                     work_db.as_ref(),
                                     probe.as_ref(),
                                     publisher.as_ref(),
-                                    Some(cube_client.as_ref()),
-                                    Some(completion_handler.as_ref()),
-                                    Some(host.as_ref()),
+                                    SweepHandlers {
+                                        cube_client: Some(cube_client.as_ref()),
+                                        completion_handler: Some(completion_handler.as_ref()),
+                                        host: Some(host.as_ref()),
+                                        parked_ids: None,
+                                    },
+                                    Some(&pass_state),
                                     &due,
                                 ),
                             ),
@@ -1076,8 +1107,18 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             // Timed out: these PRs hold no adaptive slot for
                             // now; the next full sweep's observations re-add
                             // the ones that still warrant one.
+                            if drained_shared_ci
+                                && let Some(service) = probe.ci_observations()
+                            {
+                                service.defer_due();
+                            }
                             continue;
                         };
+                        if drained_shared_ci
+                            && let Some(service) = probe.ci_observations()
+                        {
+                            service.defer_due();
+                        }
                         record_sweep_metrics(&metrics, &outcome);
                         if outcome.total_transitions() > 0 {
                             tracing::info!(
@@ -1096,7 +1137,6 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             schedule.reschedule(pr_url, *tier, now, interval);
                         }
                         ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
-                        // continue listening in this same wait loop
                     }
                     _ = kick.notified() => {
                         let now = Instant::now();
@@ -1113,7 +1153,6 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             quiesce_ms = quiesce_window.as_millis(),
                             "merge poller: kick within quiesce window, absorbing",
                         );
-                        // continue listening; periodic sleep arm will eventually fire
                     }
                     event = pr_reconcile_requests.recv(), if arms.requested && !pr_requests_closed => {
                         // Due passengers retain the batched query savings of the adaptive path.
@@ -1135,7 +1174,6 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             }
                             ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
                         }
-                        // continue listening; a keyed PR reconcile is not a full sweep
                     }
                 }
             }

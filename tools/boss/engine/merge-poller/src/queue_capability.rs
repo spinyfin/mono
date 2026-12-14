@@ -4,6 +4,10 @@ use crate::probe::CommandMergeProbe;
 use std::time::{Duration, Instant};
 
 pub(crate) type CapabilityCache = std::collections::HashMap<(String, String, String), (bool, Instant)>;
+pub(crate) type CapabilityFailureBackoff = std::collections::HashMap<(String, String, String), (Instant, u32)>;
+
+const CAPABILITY_FAILURE_BASE_SECS: u64 = 30;
+const CAPABILITY_FAILURE_MAX_SECS: u64 = 300;
 
 impl CommandMergeProbe {
     pub(super) async fn enrich_queue_capabilities(
@@ -61,12 +65,18 @@ impl CommandMergeProbe {
         {
             return Some(available);
         }
+        if !probe.in_merge_queue
+            && let Some((retry_after, _)) = self.merge_queue_failure_backoff.lock().unwrap().get(&key).copied()
+            && Instant::now() < retry_after
+        {
+            return cached.map(|(available, _)| available);
+        }
         // Membership itself proves support without another API call.
         let available = if probe.in_merge_queue {
             true
         } else {
             let query = MERGE_QUEUE_CAPABILITY_QUERY;
-            let output = self
+            let Some(output) = self
                 .output(&[
                     "api",
                     "graphql",
@@ -80,29 +90,67 @@ impl CommandMergeProbe {
                     &format!("branch={branch}"),
                 ])
                 .await
-                .ok()?;
+                .ok()
+            else {
+                self.record_capability_failure(&key);
+                return None;
+            };
+            let parsed_body = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
+            if let Some(ref body) = parsed_body {
+                crate::record_rate_limit(body);
+            }
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                if crate::is_rate_limit_error(&stderr) {
+                if crate::is_rate_limit_error(&stderr)
+                    || parsed_body
+                        .as_ref()
+                        .is_some_and(crate::probe::body_has_rate_limit_error)
+                {
                     crate::record_rate_limit_remaining(0, "rate_limit_rejection");
                     let _ = crate::probe::RATE_LIMIT_REJECTED.try_with(|flag| flag.set(true));
+                } else {
+                    self.record_capability_failure(&key);
                 }
                 tracing::warn!(owner, repo, branch, %stderr, "GitHub merge queue capability lookup failed");
                 return None;
             }
-            let body: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-            parse_capability(&body)?
+            let Some(body) = parsed_body else {
+                self.record_capability_failure(&key);
+                return None;
+            };
+            if crate::probe::body_has_rate_limit_error(&body) {
+                crate::record_rate_limit_remaining(0, "rate_limit_rejection");
+                let _ = crate::probe::RATE_LIMIT_REJECTED.try_with(|flag| flag.set(true));
+                return None;
+            }
+            let Some(available) = parse_capability(&body) else {
+                self.record_capability_failure(&key);
+                return None;
+            };
+            available
         };
+        self.merge_queue_failure_backoff.lock().unwrap().remove(&key);
         self.merge_queue_cache
             .lock()
             .unwrap()
             .insert(key, (available, Instant::now()));
         Some(available)
     }
+
+    fn record_capability_failure(&self, key: &(String, String, String)) {
+        let mut backoff = self.merge_queue_failure_backoff.lock().unwrap();
+        let failures = backoff.get(key).map(|(_, count)| count.saturating_add(1)).unwrap_or(1);
+        let delay = boss_backoff::exponential_delay(
+            Duration::from_secs(CAPABILITY_FAILURE_BASE_SECS),
+            Duration::from_secs(CAPABILITY_FAILURE_MAX_SECS),
+            failures.saturating_sub(1),
+        );
+        backoff.insert(key.clone(), (Instant::now() + delay, failures));
+    }
 }
 
 /// Whether `$branch` of `$owner/$repo` has a GitHub merge queue.
-pub(crate) const MERGE_QUEUE_CAPABILITY_QUERY: &str = "query($owner:String!,$repo:String!,$branch:String!) { repository(owner:$owner,name:$repo) { mergeQueue(branch:$branch) { id } } }";
+pub(crate) const MERGE_QUEUE_CAPABILITY_QUERY: &str = "query($owner:String!,$repo:String!,$branch:String!) { rateLimit { cost limit remaining used resetAt } repository(owner:$owner,name:$repo) { mergeQueue(branch:$branch) { id } } }";
 
 pub(crate) fn parse_capability(body: &serde_json::Value) -> Option<bool> {
     if body
