@@ -562,9 +562,6 @@ impl DeferredScopeProposalPayload {
     /// the required classification, any `blocked` metadata, and optional
     /// review-finding link.
     pub fn marker_line(&self) -> String {
-        fn clean(raw: &str) -> String {
-            raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
-        }
         let mut out = String::from("[deferred-scope]");
         if let Some(category) = self.category {
             out.push_str(&format!(" category=\"{}\"", category.as_str()));
@@ -573,15 +570,15 @@ impl DeferredScopeProposalPayload {
             out.push_str(&format!(" blocker_kind=\"{}\"", kind.as_str()));
         }
         if let Some(unblock) = self.unblock_condition.as_deref() {
-            out.push_str(&format!(" unblock=\"{}\"", clean(unblock)));
+            out.push_str(&format!(" unblock=\"{}\"", Self::sanitize_marker_field(unblock)));
         }
         out.push_str(&format!(
             " summary=\"{}\" reason=\"{}\"",
-            clean(&self.summary),
-            clean(&self.reason),
+            Self::sanitize_marker_field(&self.summary),
+            Self::sanitize_marker_field(&self.reason),
         ));
         if let Some(finding) = self.finding.as_deref() {
-            out.push_str(&format!(" finding=\"{}\"", clean(finding)));
+            out.push_str(&format!(" finding=\"{}\"", Self::sanitize_marker_field(finding)));
         }
         out
     }
@@ -607,12 +604,6 @@ impl DeferredScopeProposalPayload {
             out.push_str(&format!(" finding=\"{}\"", Self::sanitize_marker_field(finding)));
         }
         out
-    }
-
-    /// Render the canonical single-line `[deferred-scope]` marker carrying
-    /// `summary`, `reason`, and any optional review-finding link.
-    pub fn marker_line(&self) -> String {
-        Self::format_marker_line(&self.summary, &self.reason, self.finding.as_deref())
     }
 }
 
