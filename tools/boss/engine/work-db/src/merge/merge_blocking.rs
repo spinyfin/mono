@@ -144,6 +144,9 @@ fn github_dequeue_is(reason: Option<&str>, expected: &str) -> bool {
 /// Keep same-head queue conflicts: they can involve another queued PR even
 /// when this PR merges cleanly with main. Unknown heads need a recorded repair.
 pub(crate) fn reconcile_conflict_dequeue(conn: &Connection, id: &str) -> Result<bool> {
+    if !crate::merge_intent::end_reconciliation_enabled(conn)? {
+        return Ok(false);
+    }
     let task_changed = conn.execute(
         "UPDATE tasks SET github_dequeue_reason = NULL, github_dequeue_pr_url = NULL,
              github_dequeue_at = NULL, github_dequeue_head_sha = NULL
@@ -270,6 +273,42 @@ pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
 
 fn sql_placeholders(count: usize) -> String {
     vec!["?"; count].join(",")
+}
+
+/// Run one best-effort `attach` query, logging prepare, bind/execute, and
+/// row-mapping failures instead of silently dropping the data they would
+/// have contributed to the card. `None` means the query failed; callers
+/// leave the corresponding signals untouched, matching the old
+/// `if let Ok(..)` chain's fall-through.
+fn attach_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    caller: &str,
+    what: &str,
+) -> Option<Vec<T>> {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            tracing::warn!(?err, "{caller}: failed to prepare {what}");
+            return None;
+        }
+    };
+    let rows = match stmt.query_map(params, map) {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(?err, "{caller}: failed to execute {what}");
+            return None;
+        }
+    };
+    match collect_rows(rows) {
+        Ok(rows) => Some(rows),
+        Err(err) => {
+            tracing::warn!(?err, "{caller}: failed to read {what} rows");
+            None
+        }
+    }
 }
 
 /// Latest relevant Trunk merge intent row for a card's current PR.
@@ -444,16 +483,20 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
                      AND (t.github_dequeue_head_sha IS NULL OR t.pr_head_sha IS NULL
                           OR t.github_dequeue_head_sha = t.pr_head_sha)))"
         );
-        if let Ok(mut stmt) = conn.prepare(&gh_eviction_sql)
-            && let Ok(mapped) = stmt.query_map(params_from_iter(active_intent_ids.iter().copied()), |row| {
+        if let Some(gh_rows) = attach_rows(
+            conn,
+            &gh_eviction_sql,
+            params_from_iter(active_intent_ids.iter().copied()),
+            |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                 ))
-            })
-            && let Ok(gh_rows) = collect_rows(mapped)
-        {
+            },
+            caller,
+            "merge-intent queue-departure evidence",
+        ) {
             for (id, last_dequeue_reason, fix_owed_since) in gh_rows {
                 apply_github_dequeue_reason(
                     signals.entry(id).or_default(),
@@ -494,12 +537,14 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
                AND CAST(t.created_at AS INTEGER) <= CAST(mi.ended_at AS INTEGER)
              ORDER BY t.rowid ASC"
         );
-        if let Ok(mut stmt) = conn.prepare(&ending_sql)
-            && let Ok(mapped) = stmt.query_map(params_from_iter(ending_ids.iter().copied()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            && let Ok(rows) = collect_rows(mapped)
-        {
+        if let Some(rows) = attach_rows(
+            conn,
+            &ending_sql,
+            params_from_iter(ending_ids.iter().copied()),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            caller,
+            "ending-revision lookup",
+        ) {
             for (id, name) in rows {
                 signals.entry(id).or_default().ending_revision.get_or_insert(name);
             }

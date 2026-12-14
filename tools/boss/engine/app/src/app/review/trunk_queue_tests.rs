@@ -335,6 +335,7 @@ async fn trunk_queue_merge_submits_and_marks_task_queued() {
         kinds,
         [
             "requested",
+            "owner_override",
             "attempt_recorded",
             "merge_attempted",
             "enqueued",
@@ -627,7 +628,13 @@ async fn trunk_queue_merge_auth_failure_is_loud_with_no_fallback() {
     let kinds: Vec<_> = events.iter().map(|event| event["event"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
-        ["requested", "attempt_recorded", "merge_attempted", "attempt_failed"]
+        [
+            "requested",
+            "owner_override",
+            "attempt_recorded",
+            "merge_attempted",
+            "attempt_failed"
+        ]
     );
     let rows = state.work_db.list_task_field_audit(&work_item_id).unwrap();
     let failed = rows

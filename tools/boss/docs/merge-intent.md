@@ -28,6 +28,8 @@ Every accepted Merge When Ready records one, replacing any intent already standi
 
 A request refused for a reason other than pending checks or a deferred conflict creates no standing intent: the person saw the error. Its receipt remains in the lifecycle ledger. If the approved head cannot be read, the intent is recorded without one, and the item is later treated as changed (see below).
 
+**The Merge press is an intentional owner override of the AI review gate.** `handle_merge_when_ready` submits the pressed head without requiring a completed current AI review; the press is the person's explicit decision about the PR as it stands, not the engine re-authorizing itself. When it proceeds on a head whose review is still due or running, the engine records an `owner_override` / `ai_review_not_current` merge observation. Automatic continuation of a standing request is different: `review_section_allows_settle` is an engine action with no fresh human decision behind it, so it holds the merge until the current head's AI review clears. Do not "fix" the press by routing it through the settle gate without a product decision to add an explicit confirmation step; the distinction is deliberate.
+
 ## What ends an intent
 
 | Event                                                                                                                                        | Status         | Reason                      | Stays on the card |
@@ -56,6 +58,7 @@ Notes on the rows that are easy to get wrong:
 - **Removal from the queue by hand is a withdrawal.** The dequeue reason comes from GitHub's timeline. Failed checks and a merge conflict are what the engine fixes, so the intent stands through them — unless a CI fix will not be minted, in which case it ends as `needs_review` rather than wait forever. Any other reason, including one the engine does not recognise, ends it, so that a later fix cannot act on a request someone took back.
 - **Un-parking does not revive it.** A parked item gets no upkeep, so what was approved may be stale by the time it returns.
 - **The rules are enforced where the card is written.** Finishing, deletion, a move out of review, a PR rebind, parking, requested changes, a non-remediation revision and an unrelated block are SQLite triggers on `tasks` (`merge_intents_follow_task`, `merge_intents_end_on_revision`), so every writer of those columns is covered without knowing about intents. The module documentation in `tools/boss/engine/work-db/src/merge_intent.rs` is the reference.
+- **End-of-intent conflict reconciliation is kill-switched.** `merge_intent_end_reconciliation` (default on) gates both halves of the cleanup that runs when an intent ends: the `merge_intents_clear_dequeue_on_end` trigger, which now clears only a `merge_conflict` queue departure (a `failed_checks` departure and its badge survive a trigger-driven ending), and the retirement of `in_review` conflict-fix revisions whose implementation runs all ended without publishing. Turning it off restores the previous behaviour, leaving both the badge and those revision rows alone.
 
 An intent that "stays on the card" is shown until the person acts on it: the card leaves review, is bound to another PR, or a merge is requested again. A later revision or a moved PR head does not take the sentence off. The request is still gone and Merge still has to be clicked again, and a card that drops the sentence while fixes are still running returns to Ready looking as if no merge was ever asked for.
 
@@ -79,6 +82,8 @@ On every clean probe of an open PR that is not parked, the merge poller's host s
 2. No submission is live: no active `github_merge_intents` row and no active `trunk_merge_intents` row. A live submission owns what happens next.
 3. No CI remediation or conflict resolution attempt is pending or running.
 4. No fix is owed. If the PR left the merge queue on failed checks, the intent waits until a CI remediation attempt exists for that merge-queue episode (the same identity as `ci_remediation_exists_for_merge_queue_episode`), including an older terminal attempt for the same head. If no attempt will be minted — automatic PR maintenance is off, the CI-fix budget is spent or zero, a person suppressed CI remediation, or the episode is already handled — the intent ends immediately as `needs_review` instead of standing. As a backstop, an owed fix older than ten minutes with no attempt is treated as no decision and the card returns to Review.
+
+The `merge_review_standing_request_readmission` flag (default on) controls the deferred admission sweep's standing-request arm: it admits a fresh pre-merge review when an active request's observed head has no batch or verdict, including a merge-flow push after an older review completed. Turning it off restores the previous behaviour, where only failed batches under the generation cap and completed batches with a `stale_head` verdict were re-admitted.
 
 Then it compares the approved head with the head the poller last stored:
 
