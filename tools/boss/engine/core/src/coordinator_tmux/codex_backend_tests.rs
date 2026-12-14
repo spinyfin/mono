@@ -47,6 +47,94 @@ fn codex_admission_is_local_and_claude_still_requires_background_subagents() {
     .unwrap();
 }
 
+fn sample_auth(last_refresh: &str, access: &str, refresh: &str) -> String {
+    json!({
+        "OPENAI_API_KEY": null,
+        "tokens": {
+            "id_token": "id-test",
+            "access_token": access,
+            "refresh_token": refresh,
+            "account_id": "acct-test"
+        },
+        "last_refresh": last_refresh
+    })
+    .to_string()
+}
+
+#[test]
+fn only_missing_or_invalid_auth_is_reported_as_login_required() {
+    let missing = classify_snapshot_error(boss_codex_auth::CodexAuthError::SourceMissing {
+        path: PathBuf::from("/missing-auth.json"),
+    });
+    assert!(missing.downcast_ref::<CodexLoginRequired>().is_some(), "{missing:#}");
+
+    let invalid = classify_snapshot_error(boss_codex_auth::CodexAuthError::InvalidAuthShape {
+        path: PathBuf::from("/auth.json"),
+        reason: "empty credentials".to_owned(),
+    });
+    assert!(invalid.downcast_ref::<CodexLoginRequired>().is_some(), "{invalid:#}");
+
+    for error in [
+        boss_codex_auth::CodexAuthError::SourceIsSymlink {
+            path: PathBuf::from("/link.json"),
+        },
+        boss_codex_auth::CodexAuthError::SourceNotRegularFile {
+            path: PathBuf::from("/dir"),
+        },
+        boss_codex_auth::CodexAuthError::Io {
+            path: PathBuf::from("/auth.json"),
+            source: std::io::Error::new(std::io::ErrorKind::Other, "disk full"),
+        },
+        boss_codex_auth::CodexAuthError::Lock {
+            path: PathBuf::from("/auth.json.boss-lock"),
+            source: std::io::Error::new(std::io::ErrorKind::Other, "busy"),
+        },
+    ] {
+        let classified = classify_snapshot_error(error);
+        assert!(
+            classified.downcast_ref::<CodexLoginRequired>().is_none(),
+            "local filesystem failure must not look like a login prompt: {classified:#}"
+        );
+    }
+}
+
+#[test]
+fn generation_auth_adoption_writes_newer_refresh_back_and_leaves_unchanged_copy() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let source = dir.path().join("source.json");
+    let original = sample_auth("2026-01-01T00:00:00Z", "access-old", "refresh-old");
+    fs::write(&source, &original).unwrap();
+    let generation = dir.path().join("gen-rotated");
+    let home = generation.join("codex-home");
+    fs::create_dir_all(&home).unwrap();
+    let snapshot = boss_codex_auth::snapshot_auth_into_codex_home(&source, &home).unwrap();
+    persist_auth_provision(&generation, &snapshot).unwrap();
+    let rotated = sample_auth("2026-07-26T12:00:00Z", "access-new", "refresh-new");
+    fs::write(home.join(boss_codex_auth::AUTH_JSON_NAME), &rotated).unwrap();
+    let outcome = adopt_generation_auth(&generation).unwrap();
+    assert!(
+        matches!(outcome, Some(boss_codex_auth::AdoptOutcome::Adopted { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), rotated);
+    assert!(!home.join(boss_codex_auth::AUTH_JSON_NAME).exists());
+
+    let unchanged_source = dir.path().join("unchanged-source.json");
+    let unchanged = sample_auth("2026-01-01T00:00:00Z", "access-same", "refresh-same");
+    fs::write(&unchanged_source, &unchanged).unwrap();
+    let unchanged_generation = dir.path().join("gen-unchanged");
+    let unchanged_home = unchanged_generation.join("codex-home");
+    fs::create_dir_all(&unchanged_home).unwrap();
+    let unchanged_snapshot =
+        boss_codex_auth::snapshot_auth_into_codex_home(&unchanged_source, &unchanged_home).unwrap();
+    persist_auth_provision(&unchanged_generation, &unchanged_snapshot).unwrap();
+    let outcome = adopt_generation_auth(&unchanged_generation).unwrap();
+    assert_eq!(outcome, Some(boss_codex_auth::AdoptOutcome::Unchanged));
+    assert_eq!(fs::read_to_string(&unchanged_source).unwrap(), unchanged);
+    assert!(!unchanged_home.join(boss_codex_auth::AUTH_JSON_NAME).exists());
+}
+
 struct PanePid(libc::pid_t);
 #[async_trait::async_trait]
 impl CommandRunner for PanePid {

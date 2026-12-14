@@ -1,19 +1,25 @@
 //! The optional coordinator's qualified Codex runtime. Transport, journalling,
 //! permissions and handoff delivery remain owned by the existing chat host.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use boss_codex_auth::{AdoptOutcome, AuthFingerprint, AuthIsolationPolicy, AuthSnapshot, CodexAuthError};
 use boss_engine_coordinator_chat::service::HostFrame;
-use boss_engine_coordinator_chat::{ConversationReducer, CredentialRedactor, HostEndpoint};
+use boss_engine_coordinator_chat::{ConversationReducer, CredentialRedactor, GenerationStore, HostEndpoint};
 use boss_tmux::Tmux;
 use serde_json::{Value, json};
 
 use super::{chat_backend as chat, codex_policy};
 use crate::work::{CoordinatorDriver, CoordinatorTmuxRecord};
+
+/// Sidecar next to `codex-home/` that survives an engine restart. It stores
+/// only the source path and provision fingerprint — never credential bytes.
+const AUTH_PROVISION_FILE: &str = "codex-auth-provision.json";
 
 /// Explicit paths let isolated fixtures use the same provisioning and host path.
 #[derive(Clone, Debug)]
@@ -92,10 +98,12 @@ pub(super) async fn prepare(
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
     let provision_paths = paths.clone();
     let provision_home = home.clone();
+    let provision_generation = generation.to_path_buf();
     let cwd = cwd.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        boss_codex_auth::snapshot_auth_into_codex_home(&provision_paths.auth_source, &provision_home)
-            .map_err(|error| CodexLoginRequired(error.to_string()))?;
+        let snapshot = boss_codex_auth::snapshot_auth_into_codex_home(&provision_paths.auth_source, &provision_home)
+            .map_err(classify_snapshot_error)?;
+        persist_auth_provision(&provision_generation, &snapshot)?;
         let observer = boss_engine_codex_hook_trust::CodexAppServerObserver::new(provision_paths.cli);
         codex_policy::materialize_coordinator_codex_home(&provision_home, &cwd, &observer)?;
         Ok(())
@@ -255,6 +263,137 @@ impl std::fmt::Display for CodexLoginRequired {
     }
 }
 impl std::error::Error for CodexLoginRequired {}
+
+fn classify_snapshot_error(error: CodexAuthError) -> anyhow::Error {
+    match error {
+        CodexAuthError::SourceMissing { .. } | CodexAuthError::InvalidAuthShape { .. } => {
+            anyhow!(CodexLoginRequired(error.to_string()))
+        }
+        other => anyhow!(other),
+    }
+}
+
+fn persist_auth_provision(generation_dir: &Path, snapshot: &AuthSnapshot) -> Result<()> {
+    let path = generation_dir.join(AUTH_PROVISION_FILE);
+    let body = json!({
+        "source_path": snapshot.source_path,
+        "fingerprint": snapshot.fingerprint.as_str(),
+    });
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(body.to_string().as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.sync_all().with_context(|| format!("syncing {}", path.display()))?;
+    Ok(())
+}
+
+fn read_auth_provision(generation_dir: &Path) -> Result<Option<AuthSnapshot>> {
+    let path = generation_dir.join(AUTH_PROVISION_FILE);
+    match fs::read_to_string(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        Ok(body) => {
+            let value: Value = serde_json::from_str(&body).with_context(|| format!("parsing {}", path.display()))?;
+            let source_path = value
+                .get("source_path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow!("{} is missing source_path", path.display()))?;
+            let fingerprint = value
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .filter(|fingerprint| !fingerprint.is_empty())
+                .ok_or_else(|| anyhow!("{} is missing fingerprint", path.display()))?;
+            let home = generation_dir.join("codex-home");
+            Ok(Some(AuthSnapshot {
+                auth_path: home.join(boss_codex_auth::AUTH_JSON_NAME),
+                fingerprint: AuthFingerprint::from_stored(fingerprint),
+                source_path,
+                policy: AuthIsolationPolicy::SnapshotWithRefreshAdoption,
+            }))
+        }
+    }
+}
+
+fn remove_generation_auth_copy(home: &Path) {
+    let auth_path = home.join(boss_codex_auth::AUTH_JSON_NAME);
+    match fs::remove_file(&auth_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(
+                path = %auth_path.display(),
+                error = %error,
+                "failed to delete coordinator Codex auth copy after adoption"
+            );
+        }
+    }
+}
+
+/// Adopt a mid-generation OAuth refresh back into the operator source, then
+/// delete the generation's credential copy. Missing provision metadata is a
+/// no-op so older generations remain adoptable as live sessions.
+pub(super) fn adopt_generation_auth(generation_dir: &Path) -> Result<Option<AdoptOutcome>> {
+    let Some(snapshot) = read_auth_provision(generation_dir)? else {
+        return Ok(None);
+    };
+    let home = generation_dir.join("codex-home");
+    match boss_codex_auth::adopt_refresh_if_newer(&snapshot, &home) {
+        Ok(outcome) => {
+            tracing::info!(
+                generation = %generation_dir.display(),
+                ?outcome,
+                "codex auth: coordinator generation adopt finished"
+            );
+            if !matches!(outcome, AdoptOutcome::RunAuthMissing) {
+                remove_generation_auth_copy(&home);
+            }
+            Ok(Some(outcome))
+        }
+        Err(error) => {
+            tracing::warn!(
+                generation = %generation_dir.display(),
+                error = %error,
+                "codex auth: coordinator generation adopt failed; leaving home for retry"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Best-effort refresh adoption for a recorded Codex generation after its
+/// runtime has stopped and before a replacement is provisioned.
+pub(super) fn adopt_recorded_generation_auth(
+    tmux: &Tmux,
+    record: &CoordinatorTmuxRecord,
+    ctx: Option<&chat::ChatLaunchContext>,
+) {
+    if record.driver != CoordinatorDriver::Codex {
+        return;
+    }
+    let Some(generation_id) = record.chat_generation_id.as_deref().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let Ok(store_root) = chat::resolve_generation_store_root(tmux, ctx) else {
+        return;
+    };
+    let Ok(generation) = GenerationStore::new(store_root).open(generation_id) else {
+        return;
+    };
+    if let Err(error) = adopt_generation_auth(generation.dir()) {
+        tracing::warn!(
+            generation = generation_id,
+            error = %format!("{error:#}"),
+            "codex auth: could not read coordinator generation provision metadata"
+        );
+    }
+}
 
 /// Called only for a session replacement, after detaching ChatService. An
 /// engine disconnect deliberately leaves the host and session running.

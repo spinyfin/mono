@@ -1399,7 +1399,6 @@ pub async fn adopt_chat_session(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> Result<ChatService> {
-    codex_backend::validate_selection(record.driver, chat_ctx)?;
     let generation_id = record
         .chat_generation_id
         .as_deref()
@@ -1705,15 +1704,9 @@ pub(super) async fn evaluate_live_chat_session(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> LiveChatCheck {
-    if let Err(error) = codex_backend::validate_selection(record.driver, chat_ctx) {
-        return LiveChatCheck::NeedsRecreate {
-            failed_check: "chat_driver_disabled",
-            observed: error.to_string(),
-            threshold: "enabled",
-            process_disposition: "driver_disabled",
-            auth_state: CoordinatorChatAuthState::Unknown,
-        };
-    }
+    // The coordinator_codex flag gates new Codex admissions only. A recorded
+    // live Codex session is health-checked and adopted even when the flag is
+    // off; its replacement (crash recovery or explicit reset) uses Claude.
     let matching_live = chat_ctx.and_then(|ctx| ctx.live_service.as_ref()).filter(|service| {
         record
             .chat_generation_id

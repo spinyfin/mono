@@ -197,6 +197,9 @@ async fn recreate_and_record(
         json!(context.teardown.existing_process_disposition),
     );
     audit::record_event("coordinator_recreate", &teardown_payload);
+    // Adopt any OAuth refresh written into the retiring generation before the
+    // replacement snapshots the operator source again.
+    codex_backend::adopt_recorded_generation_auth(spawn.tmux, context.old_record, spawn.chat);
     // Recovery retains the recorded runtime/model. Disabling Codex restores
     // Claude on replacement; operator-confirmed changes use the new selection.
     let mut recovery_chat = spawn.chat.cloned().unwrap_or_default();
