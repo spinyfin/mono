@@ -24,6 +24,12 @@ struct WorkMergeRepairReview: Hashable {
     var visibleItems: [Item] { Array(items.prefix(5)) }
     var remainingCount: Int { max(0, items.count - 5) }
 
+    /// Extra body the engine kept after stripping summary, concern, and files.
+    /// The engine owns this wording; the app renders it as received.
+    var additionalDetail: String {
+        detail.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func filesURL(prURL: URL?) -> URL? {
         guard let prURL, let (owner, repo, number) = parseGitHubPRURL(prURL.absoluteString) else { return nil }
         return URL(string: "https://github.com/\(owner)/\(repo)/pull/\(number)/files")
@@ -89,6 +95,7 @@ struct MergeRepairReviewDetail: View {
     let close: () -> Void
 
     var body: some View {
+        let additionalDetail = review.additionalDetail
         VStack(alignment: .leading, spacing: 12) {
             Text("Merge review details").font(.headline)
             ScrollView {
@@ -109,8 +116,8 @@ struct MergeRepairReviewDetail: View {
                             MergeRepairReviewItemView(item: item, prURL: prURL)
                         }
                     }
-                    if !review.detail.isEmpty && review.detail != review.primaryConcern {
-                        StructuredText(markdown: review.detail)
+                    if !additionalDetail.isEmpty {
+                        StructuredText(markdown: additionalDetail)
                             .bossMarkdown()
                             .textual.textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)

@@ -365,21 +365,15 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
 }
 
 fn structured_rejection(summary: &str, primary_concern: &str, items: Vec<MergeRepairReviewItem>) -> Decision {
-    let mut detail_lines = vec![primary_concern.to_owned()];
-    if !items.is_empty() {
-        detail_lines.push(String::new());
-        detail_lines.push("Files:".into());
-        for item in &items {
-            detail_lines.push(format!("- `{}` — {}", item.file, item.description));
-        }
-    }
     let review = MergeRepairReview {
         summary: sanitize_summary(summary),
         primary_concern: Some(primary_concern.replace(['\n', '\r'], " ")),
         items,
-        detail: detail_lines.join("\n"),
+        // The sheet lays out the concern and each file from the structured
+        // fields; a composed body would repeat them.
+        detail: String::new(),
     };
-    Decision::StructuredNeedsReview(review)
+    Decision::StructuredNeedsReview(review.normalized())
 }
 
 pub(crate) fn review_fix_prompt(serialized: &str) -> String {

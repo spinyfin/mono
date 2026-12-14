@@ -140,7 +140,7 @@ impl MergeRepairReview {
         }
         let (reason, files) = extract_trailing_file_list(trimmed);
         if !files.is_empty() && !reason.is_empty() {
-            return hold_from_reason_and_files(reason, files, trimmed);
+            return hold_from_reason_and_files(reason, files);
         }
         if is_generic_review_placeholder(trimmed) {
             return Self::missing_detail();
@@ -214,7 +214,7 @@ impl MergeRepairReview {
             return Some(parsed.normalized());
         }
         if trimmed.starts_with('{') {
-            return Some(recover_from_unvalidated_legacy(trimmed));
+            return Some(recover_from_unvalidated_legacy(trimmed).normalize_extracted());
         }
         Some(Self::fallback(trimmed).normalized())
     }
@@ -230,14 +230,14 @@ impl MergeRepairReview {
                     .filter(|concern| contains_raw_model_marker(concern))
             };
             if let Some(raw_unvalidated) = source {
-                return recover_from_unvalidated_legacy(raw_unvalidated);
+                return recover_from_unvalidated_legacy(raw_unvalidated).normalize_extracted();
             }
             if let Some(parsed) = parse_legacy_formatted_explanation(&self.detail) {
-                return parsed;
+                return parsed.normalize_extracted();
             }
             let (reason, files) = extract_trailing_file_list(self.detail.trim());
             if !files.is_empty() && !reason.is_empty() {
-                return hold_from_reason_and_files(reason, files, self.detail.trim());
+                return hold_from_reason_and_files(reason, files).normalize_extracted();
             }
         }
         self.normalize_extracted()
@@ -265,7 +265,8 @@ impl MergeRepairReview {
                 .as_deref()
                 .is_none_or(is_generic_review_placeholder);
             if detail_is_generic && concern_is_generic && is_generic_review_placeholder(&self.summary) {
-                return Self::missing_detail();
+                // `missing_detail` uses a specific concern, so this does not re-enter.
+                return Self::missing_detail().normalize_extracted();
             }
             if concern_is_generic && !detail_is_generic {
                 let first_line = self
@@ -293,6 +294,12 @@ impl MergeRepairReview {
                 )
             };
         }
+        self.detail = non_redundant_review_detail(
+            &self.detail,
+            &self.summary,
+            self.primary_concern.as_deref(),
+            &self.items,
+        );
         self
     }
 
@@ -395,7 +402,7 @@ fn extract_trailing_file_list(text: &str) -> (&str, Vec<String>) {
     )
 }
 
-fn hold_from_reason_and_files(reason: &str, files: Vec<String>, original_detail: &str) -> MergeRepairReview {
+fn hold_from_reason_and_files(reason: &str, files: Vec<String>) -> MergeRepairReview {
     let clean_reason = reason.trim();
     MergeRepairReview {
         summary: GENERIC_CONFLICT_REVIEW_SUMMARY.into(),
@@ -407,7 +414,11 @@ fn hold_from_reason_and_files(reason: &str, files: Vec<String>, original_detail:
                 description: HOLD_REVIEW_ITEM_DESCRIPTION.into(),
             })
             .collect(),
-        detail: original_detail.trim().to_owned(),
+        // The reason and every file are carried by `primary_concern` and `items`;
+        // the trailing file list would only repeat them. Keep the reason here
+        // for legacy callers that read `detail` directly; `normalized()` strips
+        // it once the structured fields carry it.
+        detail: clean_reason.to_owned(),
     }
 }
 
@@ -539,6 +550,358 @@ fn strip_difference_kind_prefix(text: &str) -> &str {
         }
     }
     text.trim()
+}
+
+const REVIEW_DETAIL_SECTION_HEADINGS: [&str; 3] = ["Differences:", "Primary concern:", "Files:"];
+
+/// `detail` is a legacy full-text rendering of the structured fields. Once the
+/// structured fields are present, the detail sheet lays those fields out
+/// itself, so keep only body content that adds information they do not carry.
+fn non_redundant_review_detail(
+    detail: &str,
+    summary: &str,
+    primary_concern: Option<&str>,
+    items: &[MergeRepairReviewItem],
+) -> String {
+    let trimmed = detail.trim();
+    if body_matches_structured_field(trimmed, summary, primary_concern) {
+        return String::new();
+    }
+    let trimmed = drop_redundant_parenthesized_file_list(trimmed, items);
+    if trimmed.is_empty() || body_matches_structured_field(&trimmed, summary, primary_concern) {
+        return String::new();
+    }
+
+    let mut output: Vec<String> = Vec::new();
+    let mut section: Option<&'static str> = None;
+    let mut buffer: Vec<String> = Vec::new();
+
+    for line in trimmed.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = REVIEW_DETAIL_SECTION_HEADINGS
+            .iter()
+            .copied()
+            .find(|heading| *heading == trimmed)
+        {
+            flush_review_detail_section(&mut output, section, &mut buffer, summary, primary_concern, items);
+            section = Some(heading);
+        } else {
+            buffer.push(line.to_owned());
+        }
+    }
+    flush_review_detail_section(&mut output, section, &mut buffer, summary, primary_concern, items);
+
+    while output.first().is_some_and(|line| line.trim().is_empty()) {
+        output.remove(0);
+    }
+    while output.last().is_some_and(|line| line.trim().is_empty()) {
+        output.pop();
+    }
+    output.join("\n")
+}
+
+fn flush_review_detail_section(
+    output: &mut Vec<String>,
+    section: Option<&str>,
+    buffer: &mut Vec<String>,
+    summary: &str,
+    primary_concern: Option<&str>,
+    items: &[MergeRepairReviewItem],
+) {
+    let lines = std::mem::take(buffer);
+    if lines.iter().all(|line| line.trim().is_empty()) {
+        return;
+    }
+    let kept = match section {
+        None => dedupe_review_preamble(&lines, summary, primary_concern, items),
+        Some("Differences:") => dedupe_review_differences(&lines, items),
+        Some("Primary concern:") => {
+            let text = lines.join("\n");
+            let text = text.trim();
+            let represented = text == summary.trim() || primary_concern.map(str::trim) == Some(text);
+            if represented { Vec::new() } else { lines }
+        }
+        Some("Files:") => {
+            let presented: std::collections::HashSet<&str> = output
+                .iter()
+                .filter_map(|line| parse_review_file_bullet(line).map(|(file, _)| file))
+                .collect();
+            dedupe_review_files(&lines, items, &presented)
+        }
+        _ => lines,
+    };
+    if kept.is_empty() {
+        return;
+    }
+    if !output.is_empty() {
+        output.push(String::new());
+    }
+    if let Some(heading) = section {
+        output.push(heading.to_owned());
+    }
+    output.extend(kept);
+}
+
+fn dedupe_review_preamble(
+    lines: &[String],
+    summary: &str,
+    primary_concern: Option<&str>,
+    items: &[MergeRepairReviewItem],
+) -> Vec<String> {
+    let mut output: Vec<String> = Vec::new();
+    for (index, mut block) in split_review_blocks(lines).into_iter().enumerate() {
+        // The summary and primary concern only lead the body; a later
+        // paragraph that happens to start with the same words is distinct.
+        if index == 0 {
+            strip_review_candidate(&mut block, primary_concern);
+            strip_review_candidate(&mut block, Some(summary));
+            strip_shared_leading_sentences(&mut block, primary_concern);
+        }
+        if index == 0 && !block.is_empty() {
+            let joined = block.join("\n");
+            let stripped = drop_redundant_parenthesized_file_list(&joined, items);
+            block = if stripped.is_empty() {
+                Vec::new()
+            } else {
+                stripped.lines().map(str::to_owned).collect()
+            };
+        }
+        let kept: Vec<String> = block
+            .into_iter()
+            .filter(|line| !line.trim().is_empty() && !is_duplicate_review_item_bullet(line, items))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        if !output.is_empty() {
+            output.push(String::new());
+        }
+        output.extend(kept);
+    }
+    output
+}
+
+fn body_matches_structured_field(detail: &str, summary: &str, primary_concern: Option<&str>) -> bool {
+    let trimmed = detail.trim();
+    !trimmed.is_empty() && (trimmed == summary.trim() || primary_concern.map(str::trim) == Some(trimmed))
+}
+
+fn ends_with_sentence_punctuation(text: &str) -> bool {
+    matches!(text.chars().next_back(), Some('.' | '!' | '?'))
+}
+
+fn strip_review_candidate(block: &mut Vec<String>, candidate: Option<&str>) {
+    let Some(candidate) = candidate.map(str::trim).filter(|candidate| !candidate.is_empty()) else {
+        return;
+    };
+    let Some(first) = block.first().map(|line| line.trim().to_owned()) else {
+        return;
+    };
+    if first == candidate {
+        block.remove(0);
+    } else if ends_with_sentence_punctuation(candidate)
+        && let Some(rest) = first.strip_prefix(candidate)
+        && rest.chars().next().is_some_and(char::is_whitespace)
+    {
+        block[0] = rest.trim().to_owned();
+    }
+}
+
+/// Older automatic-hold rows stored `{reason} {concern}` and `{reason} {instruction}`.
+/// Drop the shared leading sentence so the reason is not shown twice.
+fn strip_shared_leading_sentences(block: &mut Vec<String>, other: Option<&str>) {
+    let Some(other) = other.map(str::trim).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    let Some(first) = block.first().map(|line| line.trim().to_owned()) else {
+        return;
+    };
+    let Some(prefix) = shared_leading_sentence_prefix(&first, other) else {
+        return;
+    };
+    let rest = first[prefix.len()..].trim().to_owned();
+    if rest.is_empty() {
+        block.remove(0);
+    } else {
+        block[0] = rest;
+    }
+}
+
+fn shared_leading_sentence_prefix<'a>(a: &'a str, b: &str) -> Option<&'a str> {
+    let mut end = 0;
+    for ((index, left), right) in a.char_indices().zip(b.chars()) {
+        if left != right {
+            break;
+        }
+        end = index + left.len_utf8();
+    }
+    let common = a.get(..end)?;
+    let last_sentence_end = [". ", "! ", "? "]
+        .iter()
+        .filter_map(|marker| common.rfind(marker).map(|index| index + 1))
+        .max()?;
+    Some(&common[..last_sentence_end])
+}
+
+fn drop_redundant_parenthesized_file_list(text: &str, items: &[MergeRepairReviewItem]) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let known: std::collections::HashSet<&str> = items.iter().map(|item| item.file.as_str()).collect();
+    let leftover_list = |files: Vec<String>| -> String {
+        let leftover: Vec<String> = files
+            .into_iter()
+            .filter(|file| !known.contains(file.as_str()))
+            .collect();
+        leftover.join(", ")
+    };
+    let (reason, files) = extract_trailing_file_list(trimmed);
+    if !files.is_empty() {
+        let leftover = leftover_list(files);
+        if leftover.is_empty() {
+            return reason.to_owned();
+        }
+        if reason.is_empty() {
+            return format!("({leftover})");
+        }
+        return format!("{reason} ({leftover})");
+    }
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|text| text.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(", ").map(str::trim).collect();
+        if !parts.is_empty() && parts.iter().all(|part| is_plausible_repo_path(part)) {
+            let leftover = leftover_list(parts.into_iter().map(str::to_owned).collect());
+            if leftover.is_empty() {
+                return String::new();
+            }
+            return format!("({leftover})");
+        }
+    }
+    text.to_owned()
+}
+
+fn dedupe_review_differences(lines: &[String], items: &[MergeRepairReviewItem]) -> Vec<String> {
+    let mut used = vec![false; items.len()];
+    let mut output = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some((file, rest)) = parse_review_file_bullet(line) {
+            let description = strip_difference_kind_prefix(rest);
+            if let Some(index) = items.iter().enumerate().position(|(index, item)| {
+                !used[index] && item.file == file && (item.description == rest || item.description == description)
+            }) {
+                used[index] = true;
+                continue;
+            }
+        }
+        output.push(line.clone());
+    }
+    output
+}
+
+fn dedupe_review_files(
+    lines: &[String],
+    items: &[MergeRepairReviewItem],
+    already_presented: &std::collections::HashSet<&str>,
+) -> Vec<String> {
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_described: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut output = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some((file, rest)) = parse_review_file_bullet(line) {
+            if rest.is_empty() {
+                if already_presented.contains(file)
+                    || items.iter().any(|item| item.file == file)
+                    || !seen_paths.insert(file.to_owned())
+                {
+                    continue;
+                }
+            } else {
+                let description = strip_difference_kind_prefix(rest);
+                if items
+                    .iter()
+                    .any(|item| item.file == file && (item.description == rest || item.description == description))
+                {
+                    continue;
+                }
+                if !seen_described.insert((file.to_owned(), description.to_owned())) {
+                    continue;
+                }
+                seen_paths.insert(file.to_owned());
+            }
+        }
+        output.push(line.clone());
+    }
+    output
+}
+
+fn is_duplicate_review_item_bullet(line: &str, items: &[MergeRepairReviewItem]) -> bool {
+    let Some((file, rest)) = parse_review_file_bullet(line) else {
+        return false;
+    };
+    let matching: Vec<_> = items.iter().filter(|item| item.file == file).collect();
+    if matching.is_empty() {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    let description = strip_difference_kind_prefix(rest);
+    matching
+        .iter()
+        .any(|item| item.description == rest || item.description == description)
+}
+
+fn split_review_blocks(lines: &[String]) -> Vec<Vec<String>> {
+    let mut blocks = Vec::new();
+    let mut current = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.clone());
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    blocks
+}
+
+/// Parses the file bullets the engine emits in detail bodies:
+/// `- `path` — description`, `- `path``, or the same with bare paths.
+fn parse_review_file_bullet(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("- ")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = rest.strip_prefix('`') {
+        let (file, tail) = after_open.split_once('`')?;
+        return Some((file, strip_review_bullet_separator(tail.trim())));
+    }
+    for separator in [" — ", " - ", ": "] {
+        if let Some((file, tail)) = rest.split_once(separator) {
+            return Some((file.trim(), tail.trim()));
+        }
+    }
+    Some((rest.trim(), ""))
+}
+
+fn strip_review_bullet_separator(text: &str) -> &str {
+    for separator in ["—", "-", ":"] {
+        if let Some(rest) = text.strip_prefix(separator) {
+            return rest.trim();
+        }
+    }
+    text
 }
 
 fn parse_legacy_formatted_explanation(text: &str) -> Option<MergeRepairReview> {
@@ -1022,12 +1385,63 @@ mod tests {
         assert_eq!(from_markdown.items[0].file, "tools/boss/queue.rs");
         assert_eq!(from_markdown.items[0].description, "Skips the retry cooldown");
         assert_eq!(from_markdown.items[1].file, "tools/boss/tests.rs");
+        assert_eq!(from_markdown.detail, "");
 
         let missing = MergeRepairReview::fallback(GENERIC_CONFLICT_REVIEW_SUMMARY);
         assert!(missing.is_valid());
         assert_eq!(missing.summary, MISSING_REVIEW_DETAIL_SUMMARY);
         assert_eq!(missing.primary_concern.as_deref(), Some(MISSING_REVIEW_DETAIL_CONCERN));
         assert!(missing.items.is_empty());
+    }
+
+    #[test]
+    fn normalized_detail_drops_sections_already_carried_by_structured_fields() {
+        let review = MergeRepairReview {
+            summary: "The conflict fix changes enrollment.".into(),
+            primary_concern: Some("The fix admits every driver.".into()),
+            items: vec![MergeRepairReviewItem {
+                file: "src/feature.rs".into(),
+                description: "Enrolls every driver".into(),
+            }],
+            detail: "The conflict fix changes enrollment.\n\nDifferences:\n- `src/feature.rs` — Behavior change: Enrolls every driver\n\nPrimary concern:\nThe fix admits every driver.\n\nFiles:\n- `src/feature.rs`".into(),
+        };
+        let normalized = review.clone().normalized();
+        assert_eq!(normalized.detail, "");
+        assert_eq!(normalized.items, review.items);
+    }
+
+    #[test]
+    fn normalized_detail_keeps_unrepresented_differences_and_files_once() {
+        let review = MergeRepairReview {
+            summary: "The conflict fix changes enrollment.".into(),
+            primary_concern: Some("The fix admits every driver.".into()),
+            items: vec![
+                MergeRepairReviewItem {
+                    file: "src/a.rs".into(),
+                    description: "Allows every driver".into(),
+                },
+                MergeRepairReviewItem {
+                    file: "src/b.rs".into(),
+                    description: "Drops the retry bound".into(),
+                },
+            ],
+            detail: "The conflict fix changes enrollment.\n\nThe conflict fix changes enrollment in a way that also affects retry timing.\n\nDifferences:\n- `src/a.rs` — Behavior change: Allows every driver\n- `src/b.rs` — Behavior change: Drops the retry bound\n- `src/c.rs` — Removed tests: Drops the retry coverage\n\nPrimary concern:\nThe fix admits every driver.\n\nFiles:\n- `src/a.rs`\n- `src/b.rs`\n- `src/c.rs`\n- `src/d.rs`".into(),
+        };
+        let detail = review.normalized().detail;
+        assert!(detail.contains("Drops the retry coverage"), "{detail}");
+        assert!(detail.contains("`src/d.rs`"), "{detail}");
+        assert!(
+            detail.contains("The conflict fix changes enrollment in a way that also affects retry timing."),
+            "{detail}"
+        );
+        assert!(!detail.contains("`src/a.rs`"), "{detail}");
+        assert!(!detail.contains("`src/b.rs`"), "{detail}");
+        assert_eq!(detail.matches("`src/c.rs`").count(), 1, "{detail}");
+        assert!(!detail.contains("The fix admits every driver."), "{detail}");
+        assert!(
+            !detail.starts_with("The conflict fix changes enrollment.\n"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -1080,5 +1494,139 @@ mod tests {
         assert!(review.detail.contains("The repair changed behavior."));
         assert!(review.detail.contains("These files had merge conflicts"));
         assert_eq!(review.items.len(), 1);
+    }
+
+    #[test]
+    fn normalized_detail_drops_a_reason_that_already_leads_the_concern() {
+        let review = MergeRepairReview {
+            summary: "Automatic review could not produce a usable result.".into(),
+            primary_concern: Some(
+                "The approved and repaired patches are too large to compare automatically (1450000 bytes). Merging is paused because the conflict fix has not been verified.".into(),
+            ),
+            items: vec![MergeRepairReviewItem {
+                file: "src/a.rs".into(),
+                description: HOLD_REVIEW_ITEM_DESCRIPTION.into(),
+            }],
+            detail: "The approved and repaired patches are too large to compare automatically (1450000 bytes). Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision.".into(),
+        };
+        let normalized = review.normalized();
+        let concern = normalized.primary_concern.as_deref().unwrap();
+        assert_eq!(concern.matches("too large").count(), 1);
+        assert!(!normalized.detail.contains("too large"), "{}", normalized.detail);
+    }
+
+    #[test]
+    fn normalized_detail_drops_a_parenthesized_file_list_already_in_items() {
+        let review = MergeRepairReview {
+            summary: GENERIC_CONFLICT_REVIEW_SUMMARY.into(),
+            primary_concern: Some(
+                "The approved and repaired patches are too large to compare automatically (1450000 bytes).".into(),
+            ),
+            items: vec![
+                MergeRepairReviewItem {
+                    file: "tools/boss/a.rs".into(),
+                    description: HOLD_REVIEW_ITEM_DESCRIPTION.into(),
+                },
+                MergeRepairReviewItem {
+                    file: "tools/boss/b.rs".into(),
+                    description: HOLD_REVIEW_ITEM_DESCRIPTION.into(),
+                },
+            ],
+            detail: "The approved and repaired patches are too large to compare automatically (1450000 bytes). (tools/boss/a.rs, tools/boss/b.rs)".into(),
+        };
+        let normalized = review.normalized();
+        assert!(normalized.detail.is_empty(), "{}", normalized.detail);
+        assert_eq!(normalized.items.len(), 2);
+    }
+
+    #[test]
+    fn normalized_detail_keeps_a_parenthesized_path_that_is_not_in_items() {
+        let review = MergeRepairReview {
+            summary: GENERIC_CONFLICT_REVIEW_SUMMARY.into(),
+            primary_concern: Some(
+                "The approved and repaired patches are too large to compare automatically (1450000 bytes).".into(),
+            ),
+            items: vec![MergeRepairReviewItem {
+                file: "tools/boss/a.rs".into(),
+                description: HOLD_REVIEW_ITEM_DESCRIPTION.into(),
+            }],
+            detail: "The approved and repaired patches are too large to compare automatically (1450000 bytes). (tools/boss/a.rs, tools/boss/c.rs)".into(),
+        };
+        let detail = review.normalized().detail;
+        assert!(detail.contains("tools/boss/c.rs"), "{detail}");
+        assert!(!detail.contains("tools/boss/a.rs"), "{detail}");
+    }
+
+    #[test]
+    fn inline_prefix_strip_requires_sentence_punctuation() {
+        let review = MergeRepairReview {
+            summary: "Behavior changed".into(),
+            primary_concern: Some("The retry overlap is unsafe.".into()),
+            items: Vec::new(),
+            detail: "Behavior changed in retry logic when backoffs overlap.".into(),
+        };
+        assert_eq!(
+            review.normalized().detail,
+            "Behavior changed in retry logic when backoffs overlap."
+        );
+    }
+
+    #[test]
+    fn a_body_equal_to_the_whole_concern_is_redundant_before_line_splitting() {
+        let body = "Needs review\n- `assets/icon.png`: Binary change (modified, 12 bytes)";
+        let review = MergeRepairReview {
+            summary: GENERIC_CONFLICT_REVIEW_SUMMARY.into(),
+            primary_concern: Some(body.into()),
+            items: Vec::new(),
+            detail: body.into(),
+        };
+        assert!(review.normalized().detail.is_empty());
+    }
+
+    #[test]
+    fn described_file_bullets_dedupe_by_path_and_description() {
+        let review = MergeRepairReview {
+            summary: "The conflict fix changes enrollment.".into(),
+            primary_concern: Some("The fix admits every driver.".into()),
+            items: vec![MergeRepairReviewItem {
+                file: "src/a.rs".into(),
+                description: "Allows every driver".into(),
+            }],
+            detail:
+                "Files:\n- `src/a.rs` — Allows every driver\n- `src/a.rs` — Also drops the retry bound\n- `src/a.rs`"
+                    .into(),
+        };
+        let detail = review.normalized().detail;
+        assert!(detail.contains("Also drops the retry bound"), "{detail}");
+        assert!(!detail.contains("Allows every driver"), "{detail}");
+        assert_eq!(detail.matches("`src/a.rs`").count(), 1, "{detail}");
+    }
+
+    #[test]
+    fn from_persisted_normalizes_brace_prefixed_unvalidated_rows() {
+        let raw = r#"{"decision":"needs_review","files":["tools/boss/a.rs"]}"#;
+        let parsed = MergeRepairReview::from_persisted(raw).unwrap();
+        let concern = parsed.primary_concern.as_deref().unwrap();
+        assert!(!parsed.detail.starts_with(concern), "{}", parsed.detail);
+        assert_eq!(parsed.clone().normalized(), parsed);
+        assert_eq!(parsed.items[0].file, "tools/boss/a.rs");
+    }
+
+    #[test]
+    fn generic_placeholder_rows_normalize_missing_detail_without_repeating_the_concern() {
+        let generic = serde_json::json!({
+            "summary": GENERIC_CONFLICT_REVIEW_SUMMARY,
+            "items": [],
+            "detail": "Review before merging."
+        });
+        let parsed = MergeRepairReview::from_persisted(&generic.to_string()).unwrap();
+        assert_eq!(parsed.summary, MISSING_REVIEW_DETAIL_SUMMARY);
+        assert_eq!(parsed.primary_concern.as_deref(), Some(MISSING_REVIEW_DETAIL_CONCERN));
+        assert!(
+            !parsed.detail.starts_with(MISSING_REVIEW_DETAIL_CONCERN),
+            "{}",
+            parsed.detail
+        );
+        assert_eq!(parsed.clone().normalized(), parsed);
     }
 }

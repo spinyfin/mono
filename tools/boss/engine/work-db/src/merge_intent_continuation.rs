@@ -392,7 +392,8 @@ impl WorkDb {
         review: &boss_protocol::MergeRepairReview,
     ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
-        let detail_json = serde_json::to_string(review)?;
+        let review = review.clone().normalized();
+        let detail_json = serde_json::to_string(&review)?;
         let _ = crate::merge_intent_decision::hold_merge_intent_for_owner_decision_with_attempt(
             self,
             intent_id,
@@ -410,9 +411,10 @@ impl WorkDb {
         review: &boss_protocol::MergeRepairReview,
     ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
+        let review = review.clone().normalized();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let detail = serde_json::to_string(review)?;
+        let detail = serde_json::to_string(&review)?;
         tx.execute(
             "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = ?3
              WHERE intent_id = ?1 AND head_sha = ?2",

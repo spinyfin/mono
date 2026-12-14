@@ -257,4 +257,53 @@ final class MergeRepairReviewTests: XCTestCase {
             XCTAssertFalse(rendered.contains("- `version.rs`"), rendered)
         }
     }
+
+    func testDetailShowsSingleFileFindingOnlyOnce() throws {
+        let review = WorkMergeRepairReview(
+            summary: "The conflict fix changes enrollment.",
+            items: [.init(file: "src/feature.rs", description: "Enrolls every driver")],
+            detail: "",
+            primaryConcern: "The fix admits every driver."
+        )
+        XCTAssertEqual(review.additionalDetail, "")
+
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let window = MergeRepairReviewWindow.makeWindow(review: review)
+            defer { window.close() }
+            let view = try XCTUnwrap(window.contentView)
+            view.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let rendered = accessibilityText(in: view)
+            XCTAssertEqual(occurrences(of: "src/feature.rs", in: rendered), 1, rendered)
+            XCTAssertEqual(occurrences(of: "Enrolls every driver", in: rendered), 1, rendered)
+            XCTAssertEqual(occurrences(of: "The fix admits every driver.", in: rendered), 1, rendered)
+        }
+    }
+
+    func testDetailRendersEngineOwnedAdditionalBodyAsReceived() {
+        let additional = """
+            The conflict fix changes enrollment in a way that also affects retry timing.
+
+            Differences:
+            - `src/c.rs` — Removed tests: Drops the retry coverage
+
+            Files:
+            - `src/d.rs`
+            """
+        let review = WorkMergeRepairReview(
+            summary: "The conflict fix changes enrollment.",
+            items: [
+                .init(file: "src/a.rs", description: "Allows every driver"),
+                .init(file: "src/b.rs", description: "Drops the retry bound"),
+            ],
+            detail: additional,
+            primaryConcern: "The fix admits every driver."
+        )
+        XCTAssertEqual(review.additionalDetail, additional)
+    }
+
+    private func occurrences(of needle: String, in haystack: String) -> Int {
+        guard !needle.isEmpty else { return 0 }
+        return haystack.components(separatedBy: needle).count - 1
+    }
 }

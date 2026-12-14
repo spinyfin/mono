@@ -525,30 +525,33 @@ const HOLD_ITEM_DESCRIPTION: &str = "Changed since approval; compare the conflic
 
 /// A needs-review hold that lists each changed file so the human gets a linked entry per file.
 fn held_for_review_with(kind: ComparisonKind, reason: &str, changed_files: &[String]) -> Decision {
-    let (summary, concern, instruction) = match kind {
+    let (summary, concern) = match kind {
         ComparisonKind::Repair => (
             "Automatic review could not produce a usable result.",
             "Merging is paused because the conflict fix has not been verified.",
-            "Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision.",
         ),
         ComparisonKind::ReviewFix => (
             "Automatic significance review could not classify the review fix.",
             "Merging stopped because the review fix could not be verified as minor.",
-            "Inspect the listed changes against the approved pull request, then request the merge again if they look right.",
         ),
     };
-    Decision::StructuredNeedsReview(MergeRepairReview {
-        summary: summary.into(),
-        primary_concern: Some(format!("{reason} {concern}")),
-        items: changed_files
-            .iter()
-            .map(|file| MergeRepairReviewItem {
-                file: file.clone(),
-                description: kind.item_description().into(),
-            })
-            .collect(),
-        detail: format!("{reason} {instruction}"),
-    })
+    Decision::StructuredNeedsReview(
+        MergeRepairReview {
+            summary: summary.into(),
+            primary_concern: Some(format!("{reason} {concern}")),
+            items: changed_files
+                .iter()
+                .map(|file| MergeRepairReviewItem {
+                    file: file.clone(),
+                    description: kind.item_description().into(),
+                })
+                .collect(),
+            // The card and sheet already show the reason and the action. Putting
+            // the reason in `detail` too made the sheet repeat it.
+            detail: String::new(),
+        }
+        .normalized(),
+    )
 }
 
 /// After the bounded retries, keep whatever model evidence validates (the concern and each
@@ -627,18 +630,6 @@ pub(crate) enum DifferenceKind {
     RevertedDocs,
     BehaviorChange,
     Other,
-}
-
-impl DifferenceKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::RemovedTest => "Removed tests",
-            Self::ChangedTest => "Changed tests",
-            Self::RevertedDocs => "Reverted docs",
-            Self::BehaviorChange => "Behavior change",
-            Self::Other => "Other",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,7 +722,14 @@ pub(crate) fn parse_decision_with_fallback(
     }
     review.summary = summary;
     if !review.is_valid() {
-        review.summary = fallback_summary;
+        let original_verdict = std::mem::replace(&mut review.summary, fallback_summary);
+        if !original_verdict.is_empty() && !review.detail.contains(&original_verdict) {
+            review.detail = if review.detail.is_empty() {
+                original_verdict
+            } else {
+                format!("{original_verdict}\n\n{}", review.detail)
+            };
+        }
     }
     for item in &review.items {
         if !reply.files.contains(&item.file) {
@@ -750,7 +748,7 @@ pub(crate) fn parse_decision_with_fallback(
         } else {
             detail
         }),
-        Verdict::NeedsReview => Decision::StructuredNeedsReview(review),
+        Verdict::NeedsReview => Decision::StructuredNeedsReview(review.normalized()),
     })
 }
 
@@ -759,38 +757,26 @@ fn format_explanation(reply: &Reply, authored_files: &[String]) -> String {
     match reply.decision {
         Verdict::Equivalent => format!("{verdict} ({})", reply.files.join(", ")),
         Verdict::NeedsReview => {
-            let mut lines = vec![verdict.to_owned()];
-            if !reply.differences.is_empty() {
-                lines.push(String::new());
-                lines.push("Differences:".into());
-                for difference in &reply.differences {
-                    lines.push(format!(
-                        "- `{}` — {}: {}",
-                        difference.file,
-                        difference.kind.label(),
-                        difference.detail.trim()
-                    ));
-                }
-            }
-            let concern = reply.primary_concern.trim();
-            if !concern.is_empty() {
-                lines.push(String::new());
-                lines.push("Primary concern:".into());
-                lines.push(concern.to_owned());
-            }
+            // The sheet lays out the verdict, differences and primary concern
+            // from their structured fields, so only list files that have no
+            // per-file difference of their own.
             let files: &[String] = if authored_files.is_empty() {
                 &reply.files
             } else {
                 authored_files
             };
-            if !files.is_empty() {
-                lines.push(String::new());
-                lines.push("Files:".into());
-                for path in files {
-                    lines.push(format!("- `{path}`"));
-                }
+            let mut lines = vec!["Files:".to_owned()];
+            lines.extend(
+                files
+                    .iter()
+                    .filter(|path| !reply.differences.iter().any(|difference| &difference.file == *path))
+                    .map(|path| format!("- `{path}`")),
+            );
+            if lines.len() == 1 {
+                String::new()
+            } else {
+                lines.join("\n")
             }
-            lines.join("\n")
         }
     }
 }
