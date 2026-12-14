@@ -71,7 +71,7 @@ async fn actual_agy_denied_close(run: &str) -> serde_json::Value {
     let input = PermissionInput::builder()
         .worker_kind(WorkerKind::Standard)
         .workspace_path(workspace)
-        .events_socket_path(dir.path().join("events.sock"))
+        .events_socket_path(dir.path().join("boss-data/events.sock"))
         .boss_event_path(forwarder)
         .run_id(run)
         .lease_id("fixture")
