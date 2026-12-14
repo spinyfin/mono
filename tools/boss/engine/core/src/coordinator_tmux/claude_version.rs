@@ -43,6 +43,9 @@ pub(super) async fn seed_claude_version_baseline_if_missing(
     record: &mut CoordinatorTmuxRecord,
     version_probe: &dyn ClaudeVersionProbe,
 ) {
+    if record.driver != crate::work::CoordinatorDriver::Claude {
+        return;
+    }
     let is_missing = match work_db.coordinator_tmux_claude_version_is_missing() {
         Ok(is_missing) => is_missing,
         Err(error) => {
@@ -142,6 +145,9 @@ fn is_strictly_newer(installed: &str, running: &str) -> bool {
 /// the caller (see `probe_installed_claude_version`/[`ClaudeVersionProbe`]),
 /// so this is directly testable without spawning a real process.
 pub fn coordinator_update_available(record: &CoordinatorTmuxRecord, installed: Option<&str>) -> Option<String> {
+    if record.driver != crate::work::CoordinatorDriver::Claude {
+        return None;
+    }
     let running = record.launched_claude_version.as_deref()?;
     let installed = installed?;
     is_strictly_newer(installed, running).then_some(installed.to_owned())

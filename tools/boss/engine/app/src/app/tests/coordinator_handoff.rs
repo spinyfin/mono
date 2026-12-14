@@ -28,6 +28,62 @@ fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
     (state, temp)
 }
 
+#[tokio::test]
+async fn codex_handoff_preserves_root_authorization_and_provider_identity() {
+    let (state, _dir) = server_state();
+    let old = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
+    state
+        .work_db
+        .record_coordinator_tmux_spawn_intent_with_driver(
+            "boss-coordinator",
+            "codex-spawn",
+            ("gpt-5.3-codex", None),
+            (boss_work_db::CoordinatorDriver::Codex, Some("0.177.3")),
+            boss_protocol::CoordinatorBackend::Chat,
+            (Some("codex-generation"), None, None),
+        )
+        .unwrap();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CODEX_FLAG, true)
+        .unwrap();
+    assert_eq!(state.effective_coordinator_model(), "gpt-5.3-codex");
+    let credential = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
+    assert!(matches!(
+        write_as(&state, Some(std::process::id() as libc::pid_t), &credential).await,
+        FrontendEvent::CoordinatorHandoffSet { .. }
+    ));
+    for rejected in ["", "codex-spawn", &old] {
+        assert!(matches!(
+            write_as(&state, Some(std::process::id() as libc::pid_t), rejected).await,
+            FrontendEvent::WorkError { .. }
+        ));
+    }
+    let record = state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    assert_eq!(record.driver, boss_work_db::CoordinatorDriver::Codex);
+    assert_eq!(record.runtime_version.as_deref(), Some("0.177.3"));
+    assert!(record.launched_claude_version.is_none());
+    let pending = crate::app::coordinator_auto_upgrade::PendingCoordinatorUpgrade {
+        claude: Some(("2.1.0".into(), "3.0.0".into())),
+        adapter: Some(("2.14.1-boss.1".into(), "3.0.0".into())),
+    };
+    assert!(
+        !crate::app::coordinator_auto_upgrade::evaluate_idle_auto_upgrade_at(
+            &state,
+            &record,
+            &pending,
+            std::time::Instant::now(),
+            Duration::ZERO
+        )
+        .await
+    );
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CODEX_FLAG, false)
+        .unwrap();
+    assert_eq!(state.effective_coordinator_model(), "opus");
+}
+
 fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
     Dispatch::builder()
         .server_state(state.clone())

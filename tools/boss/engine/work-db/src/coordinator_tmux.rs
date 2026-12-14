@@ -23,6 +23,32 @@ const MODEL_KEY: &str = "coordinator.tmux_model";
 const EFFORT_KEY: &str = "coordinator.tmux_effort";
 const EFFORT_SOURCE_KEY: &str = "coordinator.tmux_effort_source";
 const CLAUDE_VERSION_KEY: &str = "coordinator.tmux_claude_version";
+const DRIVER_KEY: &str = "coordinator.driver";
+const RUNTIME_VERSION_KEY: &str = "coordinator.runtime_version";
+
+/// Runtime identity is independent of the chat/terminal transport.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CoordinatorDriver {
+    #[default]
+    Claude,
+    Codex,
+}
+
+impl CoordinatorDriver {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn instructions_filename(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE.md",
+            Self::Codex => "AGENTS.md",
+        }
+    }
+}
 /// Unix epoch seconds at which the spawn intent for the current record was
 /// committed — i.e. when this coordinator session was started. Read back by
 /// the session-handoff brief (`crate::coordinator_handoff`) so an incoming
@@ -62,6 +88,9 @@ const PENDING_START_REASON_KEY: &str = "coordinator.tmux_pending_start_reason";
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorTmuxRecord {
+    #[builder(default)]
+    pub driver: CoordinatorDriver,
+    pub runtime_version: Option<String>,
     pub session_name: String,
     pub spawn_token: String,
     pub spawn_state: String,
@@ -250,6 +279,12 @@ impl WorkDb {
         // empty string — the update-available check must treat that as
         // "can't tell", never "no update".
         let launched_claude_version = value_for(CLAUDE_VERSION_KEY)?.filter(|v| !v.is_empty());
+        let driver = match value_for(DRIVER_KEY)?.as_deref() {
+            None | Some("" | "claude") => CoordinatorDriver::Claude,
+            Some("codex") => CoordinatorDriver::Codex,
+            Some(raw) => bail!("unknown coordinator driver metadata value: {raw:?}"),
+        };
+        let runtime_version = value_for(RUNTIME_VERSION_KEY)?.filter(|v| !v.is_empty());
         // Same posture again: a record from before this key was written has
         // no start time, and an unparseable value is treated the same way
         // rather than surfacing a bogus epoch.
@@ -272,6 +307,8 @@ impl WorkDb {
         let previous_spawned_at = value_for(PREVIOUS_SPAWNED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
         let pending_start_reason = value_for(PENDING_START_REASON_KEY)?.filter(|v| !v.is_empty());
         Ok(Some(CoordinatorTmuxRecord {
+            driver,
+            runtime_version,
             session_name,
             spawn_token,
             spawn_state,
@@ -368,6 +405,34 @@ impl WorkDb {
         backend: CoordinatorBackend,
         chat: (Option<&str>, Option<&str>, Option<&str>),
     ) -> Result<()> {
+        self.record_coordinator_tmux_spawn_intent_with_driver(
+            session_name,
+            spawn_token,
+            model_and_effort,
+            (CoordinatorDriver::Claude, claude_version),
+            backend,
+            chat,
+        )
+    }
+
+    /// Atomically bind the driver and runtime version to this spawn token.
+    pub fn record_coordinator_tmux_spawn_intent_with_driver(
+        &self,
+        session_name: &str,
+        spawn_token: &str,
+        model_and_effort: (&str, Option<&str>),
+        runtime: (CoordinatorDriver, Option<&str>),
+        backend: CoordinatorBackend,
+        chat: (Option<&str>, Option<&str>, Option<&str>),
+    ) -> Result<()> {
+        let (driver, runtime_version) = runtime;
+        anyhow::ensure!(
+            driver != CoordinatorDriver::Codex || backend == CoordinatorBackend::Chat,
+            "Codex coordinator requires the chat backend"
+        );
+        let claude_version = (driver == CoordinatorDriver::Claude)
+            .then_some(runtime_version)
+            .flatten();
         let (model, effort) = model_and_effort;
         let (chat_generation_id, experiment_arms, pending_start_reason) = chat;
         let effort_value = effort
@@ -429,6 +494,8 @@ impl WorkDb {
             (EFFORT_KEY, effort_value),
             (EFFORT_SOURCE_KEY, effort_source),
             (CLAUDE_VERSION_KEY, claude_version.unwrap_or_default()),
+            (DRIVER_KEY, driver.as_str()),
+            (RUNTIME_VERSION_KEY, runtime_version.unwrap_or_default()),
             (SPAWNED_AT_KEY, spawned_at.as_str()),
             (PANE_ID_KEY, ""),
             (LIVENESS_PASSED_AT_KEY, ""),
@@ -590,6 +657,8 @@ mod tests {
         assert_eq!(
             record,
             CoordinatorTmuxRecord {
+                driver: CoordinatorDriver::Claude,
+                runtime_version: Some("2.1.0".to_owned()),
                 session_name: "boss-coordinator".to_owned(),
                 spawn_token: "token-a".to_owned(),
                 spawn_state: "intended".to_owned(),

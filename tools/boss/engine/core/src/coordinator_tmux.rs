@@ -29,6 +29,7 @@ pub mod version;
 pub use version::coordinator_working_directory;
 
 mod claude_version;
+pub mod codex_backend;
 pub mod codex_policy;
 mod prompt_nudge;
 mod restart_failures;
@@ -162,6 +163,12 @@ async fn recreate_and_record(
     if let Some(live_service) = spawn.chat.and_then(|ctx| ctx.live_service.as_ref()) {
         live_service.shutdown().await;
     }
+    if context.teardown.kill_existing_session
+        && context.old_record.driver == crate::work::CoordinatorDriver::Codex
+        && let Err(error) = codex_backend::close_session(spawn.tmux, context.old_record, spawn.chat).await
+    {
+        tracing::warn!(%error, "Codex session/close failed; retaining verified process teardown");
+    }
     let kill_outcome = if context.teardown.kill_existing_session {
         spawn
             .tmux
@@ -190,7 +197,24 @@ async fn recreate_and_record(
         json!(context.teardown.existing_process_disposition),
     );
     audit::record_event("coordinator_recreate", &teardown_payload);
-    let result = start_new(spawn, reason).await;
+    // Adopt any OAuth refresh written into the retiring generation before the
+    // replacement snapshots the operator source again.
+    codex_backend::adopt_recorded_generation_auth(spawn.tmux, context.old_record, spawn.chat);
+    // Recovery retains the recorded runtime/model. Disabling Codex restores
+    // Claude on replacement; operator-confirmed changes use the new selection.
+    let mut recovery_chat = spawn.chat.cloned().unwrap_or_default();
+    let mut recovery_spawn = *spawn;
+    if context.path.trigger != "operator_confirmation"
+        && context.old_record.driver == crate::work::CoordinatorDriver::Codex
+        && spawn.backend == CoordinatorBackend::Chat
+        && recovery_chat.codex_enabled
+    {
+        recovery_chat.driver = crate::work::CoordinatorDriver::Codex;
+        recovery_spawn.model = &context.old_record.model;
+        recovery_spawn.effort = context.old_record.effort.as_deref();
+        recovery_spawn.chat = Some(&recovery_chat);
+    }
+    let result = start_new(&recovery_spawn, reason).await;
     let mut payload = serde_json::Map::new();
     payload.insert(
         "outcome".to_owned(),

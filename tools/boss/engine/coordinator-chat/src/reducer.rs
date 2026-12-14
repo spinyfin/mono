@@ -12,6 +12,8 @@ mod agents;
 mod api_retry;
 #[cfg(test)]
 mod api_retry_tests;
+mod codex;
+pub use codex::{codex_auth_state, is_codex_agent};
 #[cfg(test)]
 mod usage_tests;
 
@@ -168,6 +170,8 @@ pub(crate) struct TurnOriginTracker {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WireTracker {
     #[serde(default)]
+    codex: codex::CodexState,
+    #[serde(default)]
     pub(crate) pending_client_requests: HashMap<String, PendingClientRequest>,
     #[serde(default)]
     pub(crate) pending_agent_permissions: HashMap<String, String>,
@@ -310,6 +314,7 @@ impl ConversationReducer {
                 client_message_id,
                 images,
             } => {
+                self.acknowledge_codex_wake(*origin, client_message_id.as_deref());
                 self.queue_state.queue.enqueue(QueuedPrompt {
                     intent_id: *intent_id,
                     origin: *origin,
@@ -758,7 +763,11 @@ impl ConversationReducer {
         // Account notifications carry signed-in email/organization/plan fields.
         // Only the coarse authentication state is retained; account content is
         // never read into connection state or chat items.
-        let Some(raw_state) = params.get("state").and_then(Value::as_str) else {
+        let Some(raw_state) = params
+            .get("state")
+            .and_then(Value::as_str)
+            .or_else(|| self.is_codex().then(|| codex_auth_state(params)).flatten())
+        else {
             return;
         };
         let next = match raw_state {
@@ -774,7 +783,12 @@ impl ConversationReducer {
             self.push_notice(
                 record,
                 CoordinatorChatNoticeKind::LoginRequired,
-                "Claude login required".to_owned(),
+                if self.is_codex() {
+                    "Codex login required"
+                } else {
+                    "Claude login required"
+                }
+                .to_owned(),
                 delta,
             );
         }
@@ -940,6 +954,9 @@ impl ConversationReducer {
     }
 
     fn handle_session_update(&mut self, record: &WireRecord, params: &Value, delta: &mut ReduceDelta) {
+        if self.handle_codex_update(record, params, delta) {
+            return;
+        }
         if self.handle_agent_session_update(record, params, delta) {
             return;
         }

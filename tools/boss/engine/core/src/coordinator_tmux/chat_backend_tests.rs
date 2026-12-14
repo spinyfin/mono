@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use boss_engine_coordinator_chat::{
-    Direction, GenerationStore, HostEndpoint, ServiceTuning, WireRecord, read_intent_file_if_exists,
+    ChatService, Direction, GenerationStore, HostEndpoint, ServiceTuning, WireRecord, read_intent_file_if_exists,
 };
 use boss_protocol::{
     CoordinatorBackend, CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorRecreateReason,
@@ -26,7 +26,7 @@ use super::{
     private_initial_prompt_path, reject_claude_temp_session_dir, validate_initialize_result,
     validate_session_new_result,
 };
-use crate::work::WorkDb;
+use crate::work::{CoordinatorDriver, WorkDb};
 
 struct StaticPreflight(Result<ChatPreflightResult, String>);
 
@@ -1310,4 +1310,210 @@ async fn login_required_health_replacement_keeps_unauthenticated() {
         )),
         "replacement must carry Unauthenticated, got {causes:?}"
     );
+}
+
+fn happy_codex_acp_responder(request: &Value, replies: &mut Vec<Value>) {
+    let id = request["id"].clone();
+    match request["method"].as_str() {
+        Some("initialize") => {
+            replies.push(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentInfo": {
+                        "name": "@agentclientprotocol/codex-acp",
+                        "version": "2.14.1-boss.1",
+                    },
+                    "agentCapabilities": {
+                        "sessionCapabilities": {"close": {}},
+                        "promptCapabilities": {"image": true},
+                    },
+                    "_meta": {
+                        "jetbrains": {
+                            "air": {
+                                "version": 1,
+                                "capabilities": ["nativeSubagentSessions", "asyncTasks", "codexHooks"],
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        Some("session/new") => {
+            replies.push(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "sessionId": "sess-codex-1",
+                    "modes": {
+                        "currentModeId": "read-only",
+                        "availableModes": [{"id": "read-only", "name": "Read only"}],
+                    }
+                }
+            }));
+        }
+        Some("session/set_config_option") | Some("session/set_mode") | Some("session/close") => {
+            replies.push(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+        }
+        Some("session/prompt") => {
+            replies.push(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"stopReason": "end_turn"}
+            }));
+        }
+        _ => {}
+    }
+}
+
+struct FlagOffCodexHost {
+    _temp_and_server: (tempfile::TempDir, MockHostServer),
+    session_dir: PathBuf,
+    db: WorkDb,
+    tmux: (Tmux, Arc<ChatFakeTmux>),
+    docs: Arc<boss_engine_design_docs::DesignDocsService>,
+}
+
+async fn live_codex_host_with_flag_off() -> (FlagOffCodexHost, ChatLaunchContext, ChatService) {
+    let temp = tempfile::tempdir().unwrap();
+    let session_dir = temp.path().join("boss-session");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let socket_dir = temp.path().join("sock");
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    let store_root = temp.path().join("store");
+    let generation = super::create_generation(store_root.clone()).unwrap();
+    let server = MockHostServer::start(&socket_dir, Some(generation.wire_path()), happy_codex_acp_responder);
+    let endpoint = HostEndpoint {
+        socket_path: server.socket_path.clone(),
+        peer_pid: i32::try_from(std::process::id()).unwrap(),
+    };
+    super::super::codex_backend::initialize(&endpoint, temp.path(), ("gpt-5.3-codex", None), Duration::from_secs(5))
+        .await
+        .unwrap();
+    std::fs::write(generation.dir().join("setup-complete"), "").unwrap();
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    db.record_coordinator_tmux_spawn_intent_with_driver(
+        COORDINATOR_SESSION_NAME,
+        "codex-token",
+        ("gpt-5.3-codex", None),
+        (CoordinatorDriver::Codex, Some("0.177.3")),
+        CoordinatorBackend::Chat,
+        (Some(generation.id()), None, Some("first_creation")),
+    )
+    .unwrap();
+    db.record_coordinator_tmux_session_created("codex-token").unwrap();
+    let fake_tmux = Arc::new(ChatFakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some("codex-token"),
+        "0",
+    ));
+    let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
+    let docs = design_docs_for_test(temp.path());
+    let ctx = ChatLaunchContext::builder()
+        .host_socket_path_override(server.socket_path.clone())
+        .generation_store_root_override(store_root.clone())
+        .service_tuning(
+            ServiceTuning::builder()
+                .delta_publish_interval(Duration::from_millis(5))
+                .build(),
+        )
+        .setup_timeout(Duration::from_secs(5))
+        .service_live_timeout(Duration::from_secs(5))
+        .build();
+    let record = db.coordinator_tmux_record().unwrap().unwrap();
+    let service = super::adopt_chat_session(&db, &tmux, &record, &session_dir, Some(&ctx))
+        .await
+        .unwrap();
+    (
+        FlagOffCodexHost {
+            _temp_and_server: (temp, server),
+            session_dir,
+            db,
+            tmux: (tmux, fake_tmux),
+            docs,
+        },
+        ctx,
+        service,
+    )
+}
+
+fn spawn_with_chat<'a>(host: &'a FlagOffCodexHost, chat: &'a ChatLaunchContext) -> CoordinatorSpawn<'a> {
+    CoordinatorSpawn::builder()
+        .work_db(&host.db)
+        .tmux(&host.tmux.0)
+        .create_tmux(&host.tmux.0)
+        .model("opus")
+        .working_directory(&host.session_dir)
+        .version_probe(&NoneProbe)
+        .design_docs(&host.docs)
+        .backend(CoordinatorBackend::Chat)
+        .chat(chat)
+        .build()
+}
+
+fn assert_host_not_closed_or_killed(host: &FlagOffCodexHost) {
+    assert!(
+        !host
+            .tmux
+            .1
+            .calls()
+            .iter()
+            .any(|call| call.get(2).map(String::as_str) == Some("if-shell")),
+        "healthy Codex host must not be killed when coordinator_codex is off"
+    );
+    assert!(
+        !host
+            .tmux
+            .1
+            .calls()
+            .iter()
+            .any(|call| call.get(2).map(String::as_str) == Some("new-session")),
+        "healthy Codex host must not be replaced when coordinator_codex is off"
+    );
+    assert!(
+        !host
+            ._temp_and_server
+            .1
+            .client_lines()
+            .iter()
+            .any(|line| line["method"] == "session/close"),
+        "healthy Codex host must not receive session/close when coordinator_codex is off"
+    );
+}
+
+#[tokio::test]
+async fn supervisor_pass_with_codex_flag_off_keeps_healthy_host() {
+    let (host, ctx, service) = live_codex_host_with_flag_off().await;
+    let mut supervisor_ctx = ctx.clone();
+    supervisor_ctx.live_service = Some(service.clone());
+    let outcome = restart_if_dead_with_chat(&spawn_with_chat(&host, &supervisor_ctx), 0)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, CoordinatorSupervisorOutcome::Healthy),
+        "expected Healthy with the flag off, got {outcome:?}"
+    );
+    assert_eq!(inspect_chat_health(&service).await, ChatHealth::Healthy);
+    assert_host_not_closed_or_killed(&host);
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_adoption_with_codex_flag_off_keeps_healthy_host() {
+    let (host, ctx, service) = live_codex_host_with_flag_off().await;
+    service.shutdown().await;
+    let outcome = restart_if_dead_with_chat(&spawn_with_chat(&host, &ctx), 0)
+        .await
+        .unwrap();
+    let adopted = match outcome {
+        CoordinatorSupervisorOutcome::AdoptedChat { chat_service, record } => {
+            assert_eq!(record.driver, CoordinatorDriver::Codex);
+            chat_service
+        }
+        other => panic!("expected AdoptedChat with the flag off, got {other:?}"),
+    };
+    assert_eq!(inspect_chat_health(&adopted).await, ChatHealth::Healthy);
+    assert_host_not_closed_or_killed(&host);
+    adopted.shutdown().await;
 }

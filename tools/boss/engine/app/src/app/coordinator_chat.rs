@@ -169,12 +169,24 @@ impl ServerState {
                 super::coordinator_handoff::is_authorization_pending_for(&pending_auth, id, spawn_token)
             });
         let mut ctx = ChatLaunchContext::builder()
+            .codex_enabled(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG),
+            )
             .maybe_adapter_cmd(self.coordinator.acp_adapter_cmd.clone())
             .maybe_live_service(live_service)
             .replacement_observer(Arc::new(AppChatReplacementObserver(Arc::downgrade(self))))
             .is_authorization_pending(is_authorization_pending)
             .build();
+        if ctx.codex_enabled
+            && self.coordinator_desired_backend() == CoordinatorBackend::Chat
+            && let Ok(Some(record)) = self.work_db.coordinator_tmux_record()
+        {
+            ctx.driver = record.driver;
+        }
         if let Some(overrides) = test_overrides {
+            ctx.driver = overrides.driver;
+            ctx.codex_runtime = overrides.codex_runtime;
             ctx.adapter_cmd = overrides.adapter_cmd.or(ctx.adapter_cmd);
             ctx.host_socket_path_override = overrides.host_socket_path_override;
             ctx.generation_store_root_override = overrides.generation_store_root_override;

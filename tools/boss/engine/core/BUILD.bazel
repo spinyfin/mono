@@ -176,6 +176,7 @@ rust_test(
     aliases = CORE_TEST_ALIASES,
     crate = ":runtime",
     data = [
+        "//tools/boss/agent-host:boss-agent-host",
         "//tools/boss/event-shim:boss-event",
         # Config loading requires an engine-owned cube, just like the engine.
         "//tools/cube",
@@ -185,16 +186,30 @@ rust_test(
         "//tools/boss/engine/driver:codex_test_binary",
         "//tools/repobin",
         "@jj_test_tools//:jj",
-    ],
+    ] + select({
+        "@platforms//os:osx": [
+            "//tools/boss/codex-agent-acp:signed_adapter",
+            "//tools/boss/codex-agent-acp:signed_cli",
+            "//tools/boss/codex-agent-acp:signed_code_mode_host",
+        ],
+        "//conditions:default": [],
+    }),
     edition = "2024",
     env = {
+        "BOSS_TEST_AGENT_HOST": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
         "BOSS_TEST_EVENT_SHIM": "$(rootpath //tools/boss/event-shim:boss-event)",
         "BOSS_EVENT_BIN": "/opt/boss/bin/boss-event",
         "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
         "BOSS_TEST_CODEX": "$(rootpath //tools/boss/engine/driver:codex_test_binary)",
         "BOSS_TEST_REPOBIN": "$(rootpath //tools/repobin)",
         "HOME": "/tmp",
-    },
+    } | select({
+        "@platforms//os:osx": {
+            "BOSS_TEST_COORDINATOR_CODEX_ADAPTER": "$(rootpath //tools/boss/codex-agent-acp:signed_adapter)",
+            "BOSS_TEST_COORDINATOR_CODEX_CLI": "$(rootpath //tools/boss/codex-agent-acp:signed_cli)",
+        },
+        "//conditions:default": {},
+    }),
     experimental_enable_sharding = True,
     proc_macro_deps = all_crate_deps(
         package_name = "tools/boss/engine/core/runtime",

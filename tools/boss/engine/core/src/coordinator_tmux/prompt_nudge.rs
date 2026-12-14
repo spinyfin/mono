@@ -38,7 +38,18 @@ pub(super) const PROMPT_NUDGE_HASH_KEY: &str = "coordinator.prompt_nudge_hash";
 /// registration; coordinator creation already depends on that same
 /// ordering.
 pub(super) fn hash_rendered_prompt(working_directory: &Path) -> Result<String> {
-    let path = working_directory.join(RENDERED_PROMPT_FILENAME);
+    hash_prompt(working_directory, RENDERED_PROMPT_FILENAME)
+}
+
+fn hash_driver_prompt(working_directory: &Path, driver: crate::work::CoordinatorDriver) -> Result<String> {
+    match driver {
+        crate::work::CoordinatorDriver::Claude => hash_rendered_prompt(working_directory),
+        crate::work::CoordinatorDriver::Codex => hash_prompt(working_directory, driver.instructions_filename()),
+    }
+}
+
+fn hash_prompt(working_directory: &Path, filename: &str) -> Result<String> {
+    let path = working_directory.join(filename);
     let contents =
         std::fs::read(&path).with_context(|| format!("reading rendered coordinator prompt at {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -53,7 +64,13 @@ pub(super) fn hash_rendered_prompt(working_directory: &Path) -> Result<String> {
 /// failure here costs one avoidable nudge later, never a wrong or lost
 /// one, so it must never fail session creation.
 pub(super) fn seed_prompt_nudge_baseline(work_db: &WorkDb, working_directory: &Path) {
-    match hash_rendered_prompt(working_directory) {
+    let driver = work_db
+        .coordinator_tmux_record()
+        .ok()
+        .flatten()
+        .map(|r| r.driver)
+        .unwrap_or_default();
+    match hash_driver_prompt(working_directory, driver) {
         Ok(hash) => {
             if let Err(error) = work_db.set_metadata(PROMPT_NUDGE_HASH_KEY, &hash) {
                 tracing::warn!(
@@ -85,7 +102,7 @@ pub(super) async fn maybe_nudge_prompt_change_with_chat(
     working_directory: &Path,
     service: Option<&ChatService>,
 ) {
-    let current_hash = match hash_rendered_prompt(working_directory) {
+    let current_hash = match hash_driver_prompt(working_directory, record.driver) {
         Ok(hash) => hash,
         Err(error) => {
             let error = format!("{error:#}");
@@ -120,7 +137,7 @@ pub(super) async fn maybe_nudge_prompt_change_with_chat(
         return;
     }
 
-    let prompt_path = working_directory.join(RENDERED_PROMPT_FILENAME);
+    let prompt_path = working_directory.join(record.driver.instructions_filename());
     let message = format!(
         "Your coordinator instructions changed since this session started. Re-read {} now and follow the updated instructions.",
         prompt_path.display()
