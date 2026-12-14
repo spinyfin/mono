@@ -129,11 +129,20 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
     func testRendersExperimentVerdictScenarios() throws {
         let destinations = try outputDirectory()
         for scenario in ["clear", "early", "incomplete", "expanded", "inapplicable"] {
-            let rep = try render(snapshot: ExperimentComparisonBuilder.previewSnapshotForVerdict(scenario),
+            let snapshot = ExperimentComparisonBuilder.previewSnapshotForVerdict(scenario)
+            let rep = try render(snapshot: snapshot,
                 appearance: .aqua, healthExpanded: scenario == "expanded" || scenario == "inapplicable")
             XCTAssertFalse(isUniformlyBlank(rep), "Expected the experiment view for \(scenario)")
             let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
             try data.write(to: destinations.appendingPathComponent("experiment-\(scenario).png"))
+            if ["clear", "early", "incomplete"].contains(scenario) {
+                var before = snapshot
+                before.health?.overall.verdict?.explanation = nil
+                let beforeRep = try render(snapshot: before, appearance: .aqua, healthExpanded: false)
+                XCTAssertFalse(isUniformlyBlank(beforeRep), "Expected the before experiment view for \(scenario)")
+                let beforeData = try XCTUnwrap(beforeRep.representation(using: .png, properties: [:]))
+                try beforeData.write(to: destinations.appendingPathComponent("experiment-\(scenario)-before.png"))
+            }
         }
     }
 

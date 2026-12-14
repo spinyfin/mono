@@ -4,7 +4,7 @@ use super::{
     UNKNOWN_DRIVER, enrolment,
 };
 use boss_protocol::{
-    ExperimentArmHealth, ExperimentCohortHealth, ExperimentExcludedFamilies, ExperimentGateProjection,
+    ArmOutcomes, ExperimentArmHealth, ExperimentCohortHealth, ExperimentExcludedFamilies, ExperimentGateProjection,
     ExperimentHealth, ExperimentSampleRatio,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,19 +60,25 @@ pub(super) fn sample_ratio(treatment: u64, control: u64, p: f64) -> ExperimentSa
     }
 }
 
-fn expected_treatment_share(options: &ExperimentOutcomesOptions<'_>) -> f64 {
+pub(super) fn expected_treatment_share(options: &ExperimentOutcomesOptions<'_>) -> f64 {
     options
         .expected_treatment_share
         .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0)
 }
 
-pub(super) fn ratio_warning(treatment: u64, control: u64, options: &ExperimentOutcomesOptions<'_>) -> bool {
-    sample_ratio(treatment, control, expected_treatment_share(options)).warning
+fn review_batches_check(treatment: Option<f64>, control: Option<f64>) -> Option<super::verdict::ReviewBatchesCheck> {
+    let (treatment_per_pr, control_per_pr) = treatment.zip(control)?;
+    (treatment_per_pr > 0.0 || control_per_pr > 0.0).then_some(super::verdict::ReviewBatchesCheck {
+        treatment_per_pr,
+        control_per_pr,
+    })
 }
+
 pub(super) fn build(
     families: &[FamilyOutcomeRecord],
     options: &ExperimentOutcomesOptions<'_>,
     scope: Option<StageScope<'_>>,
+    arms: &[ArmOutcomes],
 ) -> ExperimentHealth {
     let all: Vec<_> = families.iter().collect();
     let end = match (options.until_epoch_s, options.observed_at_epoch_s) {
@@ -104,6 +110,13 @@ pub(super) fn build(
             .flatten()
             .map(|event| event.run.driver.as_deref().unwrap_or(UNKNOWN_DRIVER)),
     );
+    let overall_review_batches = match arms {
+        [treatment, control, ..] => review_batches_check(
+            treatment.outcomes.review_batches_per_pr,
+            control.outcomes.review_batches_per_pr,
+        ),
+        _ => None,
+    };
     let by_driver: Vec<_> = drivers
         .into_iter()
         .map(|driver| {
@@ -112,7 +125,22 @@ pub(super) fn build(
                 .copied()
                 .filter(|f| f.first_driver.as_deref().unwrap_or(UNKNOWN_DRIVER) == driver)
                 .collect();
-            cohort(&rows, Some(driver), options, scope, days, end)
+            let driver_review_batches = match arms {
+                [treatment, control, ..] => review_batches_check(
+                    treatment
+                        .by_driver
+                        .iter()
+                        .find(|d| d.driver == driver)
+                        .and_then(|d| d.outcomes.review_batches_per_pr),
+                    control
+                        .by_driver
+                        .iter()
+                        .find(|d| d.driver == driver)
+                        .and_then(|d| d.outcomes.review_batches_per_pr),
+                ),
+                _ => None,
+            };
+            cohort(&rows, Some(driver), options, scope, days, end, driver_review_batches)
         })
         .collect();
     let by_first_driver = by_driver
@@ -129,7 +157,7 @@ pub(super) fn build(
             by_first_driver,
             by_product: super::balance::build_products(families, options),
         }),
-        overall: cohort(&all, None, options, scope, days, end),
+        overall: cohort(&all, None, options, scope, days, end, overall_review_batches),
         by_driver,
     }
 }
@@ -141,6 +169,7 @@ fn cohort(
     scope: Option<StageScope<'_>>,
     days: Option<f64>,
     end: Option<i64>,
+    review_batches: Option<super::verdict::ReviewBatchesCheck>,
 ) -> ExperimentCohortHealth {
     let mut arms = Vec::new();
     let mut counts = Vec::new();
@@ -414,6 +443,7 @@ fn cohort(
             warning_p_value: SAMPLE_RATIO_WARNING_P_VALUE,
         }),
         guardrail: guardrail_check,
+        review_batches,
     };
     ExperimentCohortHealth {
         verdict: Some(super::verdict::build(families, options, scope, &verdict_context)),

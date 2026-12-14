@@ -48,6 +48,20 @@ pub(super) struct RunCostFold {
     pub unpriced: u64,
 }
 
+/// Pricing fold over one family's runs (either all runs or one stage's runs).
+#[derive(Debug, Default)]
+pub(super) struct FamilyCostFold {
+    pub priced_runs: u64,
+    pub unpriced_runs: u64,
+    /// Total USD when every considered run priced (`None` when any considered
+    /// run was unpriced or unmeasured, or when the family had no runs at all).
+    pub total_usd: Option<f64>,
+    pub by_stage: BTreeMap<&'static str, f64>,
+    /// True when the family was excluded from `total_usd` and at least one
+    /// considered run was unpriced.
+    pub excluded_unpriced: bool,
+}
+
 pub(super) fn price_run(run: &CostRunRecord) -> RunPrice {
     match crate::price_cost_run(run) {
         UsdOutcome::Estimate { usd, .. } => RunPrice::Priced(usd),
@@ -56,42 +70,59 @@ pub(super) fn price_run(run: &CostRunRecord) -> RunPrice {
     }
 }
 
-pub(super) fn fold_arm_cost(cohort: &[&FamilyOutcomeRecord], merged: &[&FamilyOutcomeRecord]) -> ArmCostFold {
-    let mut fold = ArmCostFold::default();
-    for family in cohort {
-        for run in &family.runs {
-            match price_run(run) {
-                RunPrice::Priced(_) => fold.priced_runs += 1,
-                RunPrice::Unpriced => fold.unpriced_runs += 1,
-                RunPrice::Unmeasured => {}
+/// Fold the pricing of one family's contributing runs. Pass `has_runs =
+/// !family.runs.is_empty()` so an empty family is never priced as `$0.00`,
+/// while a non-empty family with zero runs in a filtered stage is `$0.00`.
+pub(super) fn fold_family_cost<'a>(
+    has_runs: bool,
+    runs: impl IntoIterator<Item = &'a CostRunRecord>,
+) -> FamilyCostFold {
+    if !has_runs {
+        return FamilyCostFold::default();
+    }
+    let mut priced_runs = 0u64;
+    let mut unpriced_runs = 0u64;
+    let mut usd = 0.0;
+    let mut by_stage: BTreeMap<&'static str, f64> = BTreeMap::new();
+    let mut all_priced = true;
+    let mut saw_unpriced = false;
+    for run in runs {
+        match price_run(run) {
+            RunPrice::Priced(value) => {
+                priced_runs += 1;
+                usd += value;
+                *by_stage.entry(run_stage(run)).or_default() += value;
+            }
+            RunPrice::Unpriced => {
+                unpriced_runs += 1;
+                all_priced = false;
+                saw_unpriced = true;
+            }
+            RunPrice::Unmeasured => {
+                all_priced = false;
             }
         }
     }
+    FamilyCostFold {
+        priced_runs,
+        unpriced_runs,
+        total_usd: all_priced.then_some(usd),
+        by_stage,
+        excluded_unpriced: !all_priced && saw_unpriced,
+    }
+}
+
+pub(super) fn fold_arm_cost(cohort: &[&FamilyOutcomeRecord], merged: &[&FamilyOutcomeRecord]) -> ArmCostFold {
+    let mut fold = ArmCostFold::default();
+    let cohort_runs = fold_run_costs(cohort.iter().flat_map(|family| family.runs.iter()));
+    fold.priced_runs = cohort_runs.priced.len() as u64;
+    fold.unpriced_runs = cohort_runs.unpriced;
     for family in merged {
-        let mut usd = 0.0;
-        let mut by_stage: BTreeMap<&'static str, f64> = BTreeMap::new();
-        let mut priced = true;
-        let mut saw_unpriced = false;
-        if family.runs.is_empty() {
-            priced = false;
-        }
-        for run in &family.runs {
-            match price_run(run) {
-                RunPrice::Priced(value) => {
-                    usd += value;
-                    *by_stage.entry(run_stage(run)).or_default() += value;
-                }
-                RunPrice::Unpriced => {
-                    priced = false;
-                    saw_unpriced = true;
-                }
-                RunPrice::Unmeasured => priced = false,
-            }
-        }
-        if priced {
+        let family_cost = fold_family_cost(!family.runs.is_empty(), &family.runs);
+        if let Some(usd) = family_cost.total_usd {
             fold.family_usd.push(usd);
-            fold.family_stage_usd.push(by_stage);
-        } else if saw_unpriced {
+            fold.family_stage_usd.push(family_cost.by_stage);
+        } else if family_cost.excluded_unpriced {
             fold.merged_families_cost_unpriced += 1;
         }
     }
@@ -139,35 +170,88 @@ pub(super) fn unpriced_share(priced: u64, unpriced: u64) -> Option<f64> {
     (denom > 0).then(|| unpriced as f64 / denom as f64)
 }
 
-fn arm_cost_shortfall(arm: &str, metrics: &FamilyOutcomeMetrics) -> Option<String> {
-    let cap = (MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0).round() as u64;
-    let run_share = unpriced_share(metrics.priced_runs, metrics.unpriced_runs);
-    match run_share {
-        None => return Some(format!("{arm} has no priced runs")),
+/// Reason an arm's estimated USD figure fails the comparability gate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ArmCostShortfall {
+    NoPricedRuns,
+    UnpricedRunsShare { unpriced: u64, total: u64, share: f64 },
+    UnpricedFamiliesShare { unpriced: u64, merged: u64, share: f64 },
+    NoPricedEstimate,
+}
+
+fn check_arm_cost_comparability(
+    priced_runs: u64,
+    unpriced_runs: u64,
+    merged_families: Option<(u64, u64)>,
+    has_priced_estimate: bool,
+) -> Option<ArmCostShortfall> {
+    match unpriced_share(priced_runs, unpriced_runs) {
+        None => return Some(ArmCostShortfall::NoPricedRuns),
         Some(share) if share > MAX_UNPRICED_SHARE_FOR_COST_DELTA => {
-            let pct = (share * 100.0).round() as u64;
-            return Some(format!(
-                "{arm} has {}/{} unpriced runs ({pct}%); need at most {cap}% unpriced per arm",
-                metrics.unpriced_runs,
-                metrics.priced_runs.saturating_add(metrics.unpriced_runs),
-            ));
+            return Some(ArmCostShortfall::UnpricedRunsShare {
+                unpriced: unpriced_runs,
+                total: priced_runs.saturating_add(unpriced_runs),
+                share,
+            });
         }
         Some(_) => {}
     }
-    if metrics.merged_families > 0 {
-        let family_share = metrics.merged_families_cost_unpriced as f64 / metrics.merged_families as f64;
+    if let Some((merged, merged_unpriced)) = merged_families
+        && merged > 0
+    {
+        let family_share = merged_unpriced as f64 / merged as f64;
         if family_share > MAX_UNPRICED_SHARE_FOR_COST_DELTA {
-            let pct = (family_share * 100.0).round() as u64;
-            return Some(format!(
-                "{arm} has {}/{} merged families excluded from cost ({pct}%); need at most {cap}% unpriced per arm",
-                metrics.merged_families_cost_unpriced, metrics.merged_families,
-            ));
+            return Some(ArmCostShortfall::UnpricedFamiliesShare {
+                unpriced: merged_unpriced,
+                merged,
+                share: family_share,
+            });
         }
     }
-    if metrics.estimated_usd_per_merged_family.is_none() {
-        return Some(format!("{arm} has no fully priced merged family"));
+    if !has_priced_estimate {
+        return Some(ArmCostShortfall::NoPricedEstimate);
     }
     None
+}
+
+/// Whether an arm's estimated USD figure passes the unpriced-share and
+/// coverage gates for delta comparison.
+pub(super) fn cost_comparable(
+    priced_runs: u64,
+    unpriced_runs: u64,
+    merged_families: Option<(u64, u64)>,
+    has_priced_estimate: bool,
+) -> bool {
+    check_arm_cost_comparability(priced_runs, unpriced_runs, merged_families, has_priced_estimate).is_none()
+}
+
+fn arm_cost_shortfall(arm: &str, metrics: &FamilyOutcomeMetrics) -> Option<String> {
+    let cap = (MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0).round() as u64;
+    match check_arm_cost_comparability(
+        metrics.priced_runs,
+        metrics.unpriced_runs,
+        Some((metrics.merged_families, metrics.merged_families_cost_unpriced)),
+        metrics.estimated_usd_per_merged_family.is_some(),
+    )? {
+        ArmCostShortfall::NoPricedRuns => Some(format!("{arm} has no priced runs")),
+        ArmCostShortfall::UnpricedRunsShare { unpriced, total, share } => {
+            let pct = (share * 100.0).round() as u64;
+            Some(format!(
+                "{arm} has {unpriced}/{total} unpriced runs ({pct}%); need at most {cap}% unpriced per arm",
+            ))
+        }
+        ArmCostShortfall::UnpricedFamiliesShare {
+            unpriced,
+            merged,
+            share,
+        } => {
+            let pct = (share * 100.0).round() as u64;
+            Some(format!(
+                "{arm} has {unpriced}/{merged} merged families excluded from cost ({pct}%); need at most {cap}% unpriced per arm",
+            ))
+        }
+        ArmCostShortfall::NoPricedEstimate => Some(format!("{arm} has no fully priced merged family")),
+    }
 }
 
 /// Why the whole-family estimated-cost delta cannot be compared, if it cannot.
@@ -185,20 +269,22 @@ pub(super) fn cost_delta_shortfall(treatment: &FamilyOutcomeMetrics, control: &F
 
 fn arm_stage_cost_shortfall(arm: &str, stats: &AffectedStageRunStats) -> Option<String> {
     let cap = (MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0).round() as u64;
-    match unpriced_share(stats.runs_priced, stats.runs_unpriced) {
-        None => Some(format!("{arm} has no priced affected-stage runs")),
-        Some(share) if share > MAX_UNPRICED_SHARE_FOR_COST_DELTA => {
+    match check_arm_cost_comparability(
+        stats.runs_priced,
+        stats.runs_unpriced,
+        None,
+        stats.mean_estimated_usd_per_run.is_some(),
+    )? {
+        ArmCostShortfall::NoPricedRuns | ArmCostShortfall::NoPricedEstimate => {
+            Some(format!("{arm} has no priced affected-stage runs"))
+        }
+        ArmCostShortfall::UnpricedRunsShare { unpriced, total, share } => {
             let pct = (share * 100.0).round() as u64;
             Some(format!(
-                "{arm} has {}/{} unpriced affected-stage runs ({pct}%); need at most {cap}% unpriced per arm",
-                stats.runs_unpriced,
-                stats.runs_priced.saturating_add(stats.runs_unpriced),
+                "{arm} has {unpriced}/{total} unpriced affected-stage runs ({pct}%); need at most {cap}% unpriced per arm",
             ))
         }
-        Some(_) => stats
-            .mean_estimated_usd_per_run
-            .is_none()
-            .then(|| format!("{arm} has no priced affected-stage runs")),
+        ArmCostShortfall::UnpricedFamiliesShare { .. } => unreachable!("stage cost check omits merged families"),
     }
 }
 

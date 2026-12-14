@@ -4,7 +4,7 @@
 //! are the independent units, including when a family has many runs.
 use std::collections::BTreeSet;
 
-use super::cost::{MAX_UNPRICED_SHARE_FOR_COST_DELTA, RunPrice, price_run, unpriced_share};
+use super::cost::{cost_comparable, fold_family_cost, fold_run_costs};
 use super::measurement::{family_has_settled_execution, measure_run, run_is_settled};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope,
@@ -34,11 +34,18 @@ pub(super) struct SampleRatioCheck {
     pub warning_p_value: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ReviewBatchesCheck {
+    pub treatment_per_pr: f64,
+    pub control_per_pr: f64,
+}
+
 #[derive(Default)]
 pub(super) struct VerdictContext {
     pub ratio_warning: bool,
     pub sample_ratio: Option<SampleRatioCheck>,
     pub guardrail: Option<GuardrailCheck>,
+    pub review_batches: Option<ReviewBatchesCheck>,
 }
 
 #[derive(Clone, Copy)]
@@ -113,8 +120,6 @@ struct Sample {
     unpriced_families: u64,
     #[builder(default)]
     merged_families: u64,
-    #[builder(default)]
-    review_batches: u64,
 }
 
 impl Sample {
@@ -160,24 +165,12 @@ impl Sample {
     }
 
     fn usd_mean(&self, per_run: bool) -> Option<f64> {
-        if self.priced_runs == 0 {
-            return None;
-        }
-        if unpriced_share(self.priced_runs, self.unpriced_runs)? > MAX_UNPRICED_SHARE_FOR_COST_DELTA {
-            return None;
-        }
-        if !per_run
-            && (self.merged_families == 0
-                || (self.unpriced_families as f64 / self.merged_families as f64) > MAX_UNPRICED_SHARE_FOR_COST_DELTA)
-        {
-            return None;
-        }
         let weight: f64 = self.priced_usd.iter().map(|v| v.1).sum();
-        (weight > 0.0).then(|| self.priced_usd.iter().map(|v| v.0).sum::<f64>() / weight)
-    }
-
-    fn review_batches_per_pr(&self) -> Option<f64> {
-        (self.comparison_families > 0).then(|| self.review_batches as f64 / self.comparison_families as f64)
+        let merged = (!per_run).then_some((self.merged_families, self.unpriced_families));
+        if !cost_comparable(self.priced_runs, self.unpriced_runs, merged, weight > 0.0) {
+            return None;
+        }
+        Some(self.priced_usd.iter().map(|v| v.0).sum::<f64>() / weight)
     }
 
     fn coverage_counts(&self) -> String {
@@ -216,14 +209,12 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
     }
     let mut tokens = 0i64;
     let mut unmeasured = 0u64;
-    let mut usd = 0.0;
-    let mut family_priced = true;
-    let mut saw_unpriced = false;
-    for run in family
+    let stage_runs: Vec<_> = family
         .runs
         .iter()
         .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage))
-    {
+        .collect();
+    for run in &stage_runs {
         match measure_run(run) {
             Some(measured) => {
                 tokens += measured.tokens;
@@ -231,30 +222,19 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
             }
             None => unmeasured += 1,
         }
-        match price_run(run) {
-            RunPrice::Priced(value) => {
-                sample.priced_runs += 1;
-                usd += value;
-            }
-            RunPrice::Unpriced => {
-                sample.unpriced_runs += 1;
-                family_priced = false;
-                saw_unpriced = true;
-            }
-            RunPrice::Unmeasured => {
-                family_priced = false;
-            }
-        }
     }
+    let family_cost = fold_family_cost(!family.runs.is_empty(), stage_runs.iter().copied());
+    sample.priced_runs += family_cost.priced_runs;
+    sample.unpriced_runs += family_cost.unpriced_runs;
     sample.unmeasured_runs += unmeasured;
     if unmeasured > 0 {
         sample.unmeasured_families += 1;
     } else {
         sample.families.push((tokens as f64, 1.0));
     }
-    if family_priced {
+    if let Some(usd) = family_cost.total_usd {
         sample.priced_usd.push((usd, 1.0));
-    } else if saw_unpriced {
+    } else if family_cost.excluded_unpriced {
         sample.unpriced_families += 1;
     }
 }
@@ -296,7 +276,6 @@ fn sample(
             }
         }
         sample.comparison_families += 1;
-        sample.review_batches += family.review_batches;
         match metric {
             HeadlineMetric::TokensPerMergedFamily => {
                 if family.merged {
@@ -311,11 +290,11 @@ fn sample(
             HeadlineMetric::StagePerRun(stage) => {
                 debug_assert_eq!(run_scope.unwrap().primary_stage, stage);
                 let (mut tokens, mut runs) = (0i64, 0u64);
-                let (mut usd, mut priced_runs) = (0.0, 0.0);
-                for run in contributing
+                let settled_runs: Vec<_> = contributing
                     .into_iter()
                     .filter(|run| options.legacy_live_verdict || settled(run))
-                {
+                    .collect();
+                for run in &settled_runs {
                     match measure_run(run) {
                         Some(measured) => {
                             tokens += measured.tokens;
@@ -324,21 +303,17 @@ fn sample(
                         }
                         None => sample.unmeasured_runs += 1,
                     }
-                    match price_run(run) {
-                        RunPrice::Priced(value) => {
-                            sample.priced_runs += 1;
-                            usd += value;
-                            priced_runs += 1.0;
-                        }
-                        RunPrice::Unpriced => sample.unpriced_runs += 1,
-                        RunPrice::Unmeasured => {}
-                    }
                 }
+                let run_costs = fold_run_costs(settled_runs.iter().copied());
+                sample.priced_runs += run_costs.priced.len() as u64;
+                sample.unpriced_runs += run_costs.unpriced;
                 if runs > 0 {
                     sample.families.push((tokens as f64, runs as f64));
                 }
-                if priced_runs > 0.0 {
-                    sample.priced_usd.push((usd, priced_runs));
+                if !run_costs.priced.is_empty() {
+                    sample
+                        .priced_usd
+                        .push((run_costs.priced.iter().sum(), run_costs.priced.len() as f64));
                 }
             }
         }
@@ -404,12 +379,10 @@ pub(super) fn build(
         let ratio = super::health::sample_ratio(
             treatment_families,
             control_families,
-            options
-                .expected_treatment_share
-                .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0),
+            super::health::expected_treatment_share(options),
         );
         settled_context = VerdictContext {
-            ratio_warning: super::health::ratio_warning(treatment_families, control_families, options),
+            ratio_warning: ratio.warning,
             sample_ratio: Some(SampleRatioCheck {
                 treatment_families,
                 control_families,
@@ -417,6 +390,7 @@ pub(super) fn build(
                 warning_p_value: super::health::SAMPLE_RATIO_WARNING_P_VALUE,
             }),
             guardrail: context.guardrail.clone(),
+            review_batches: context.review_batches,
         };
         &settled_context
     };
@@ -523,42 +497,37 @@ fn coverage_summary(t: &Sample, c: &Sample, incomparable: bool) -> String {
     }
 }
 
-fn format_guardrail_clause(t: &Sample, c: &Sample, context: &VerdictContext) -> String {
-    let review_suffix = if t.review_batches > 0 || c.review_batches > 0 {
-        match (t.review_batches_per_pr(), c.review_batches_per_pr()) {
-            (Some(trb), Some(crb)) => {
-                let diff = trb - crb;
-                if diff <= 0.005 {
-                    Some("no increase in review cycles".to_owned())
-                } else {
-                    Some(format!("+{diff:.2} review cycles/PR"))
-                }
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+fn format_guardrail_clause(context: &VerdictContext) -> String {
+    let review_clause = context.review_batches.map(|r| {
+        let diff = r.treatment_per_pr - r.control_per_pr;
+        let rounded = (diff * 100.0).round() / 100.0;
+        let delta = if rounded == 0.0 {
+            "0.00".to_owned()
+        } else {
+            format!("{rounded:+.2}")
+        };
+        format!(
+            "review batches/PR {delta} (treatment {:.2} vs control {:.2})",
+            r.treatment_per_pr, r.control_per_pr
+        )
+    });
 
-    match &context.guardrail {
-        Some(g) => {
-            let min_obs = g.treatment_observed.min(g.control_observed);
-            let gate_part = if g.observed_unknown {
-                format!("guardrail sample unknown/{} {} not reached", g.required_per_arm, g.unit)
-            } else if min_obs < g.required_per_arm {
-                format!("guardrail sample {min_obs}/{} not reached", g.required_per_arm)
-            } else {
-                format!("guardrails reached ({min_obs}/{} {})", g.required_per_arm, g.unit)
-            };
-            match review_suffix {
-                Some(rev) => format!("; {gate_part} with {rev}"),
-                None => format!("; {gate_part}"),
-            }
+    let gate_clause = context.guardrail.as_ref().map(|g| {
+        let min_obs = g.treatment_observed.min(g.control_observed);
+        if g.observed_unknown {
+            format!("guardrail sample unknown/{} {} not reached", g.required_per_arm, g.unit)
+        } else if min_obs < g.required_per_arm {
+            format!("guardrail sample {min_obs}/{} not reached", g.required_per_arm)
+        } else {
+            format!("guardrails reached ({min_obs}/{} {})", g.required_per_arm, g.unit)
         }
-        None => match review_suffix {
-            Some(rev) => format!("; {rev}"),
-            None => String::new(),
-        },
+    });
+
+    match (gate_clause, review_clause) {
+        (Some(gate), Some(rev)) => format!("; {gate}; {rev}"),
+        (Some(gate), None) => format!("; {gate}"),
+        (None, Some(rev)) => format!("; {rev}"),
+        (None, None) => String::new(),
     }
 }
 
@@ -629,7 +598,7 @@ fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &Verdi
         } else {
             ""
         };
-        let guardrail_clause = format_guardrail_clause(t, c, context);
+        let guardrail_clause = format_guardrail_clause(context);
         format!(
             "Need at least {minimum} comparison and {minimum} measured families per arm for tokens {metric_phrase} ({counts}){incomplete_note}{guardrail_clause}."
         )
@@ -691,7 +660,7 @@ fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &Verdi
         .usd_mean(metric.is_per_run())
         .zip(c.usd_mean(metric.is_per_run()))
         .map(|(tm, cm)| tm - cm);
-    let guardrail_clause = format_guardrail_clause(t, c, context);
+    let guardrail_clause = format_guardrail_clause(context);
     let effect = format_effect_clause(metric, delta, low, high, usd_delta);
     result.explanation = Some(if ratio_warning {
         let srm_detail = format_srm_detail(context);
@@ -1381,12 +1350,10 @@ mod tests {
     #[test]
     fn explanation_states_promising_effect_usd_interval_guardrail_and_review_cycles() {
         let mut t = observations(100_000.0, 40);
-        t.review_batches = 40;
         t.priced_usd = vec![(0.30, 1.0); 40];
         t.priced_runs = 40;
         t.merged_families = 40;
         let mut c = observations(300_000.0, 40);
-        c.review_batches = 48;
         c.priced_usd = vec![(0.90, 1.0); 40];
         c.priced_runs = 40;
         c.merged_families = 40;
@@ -1397,6 +1364,10 @@ mod tests {
                 treatment_observed: 40,
                 control_observed: 40,
                 observed_unknown: false,
+            }),
+            review_batches: Some(ReviewBatchesCheck {
+                treatment_per_pr: 1.0,
+                control_per_pr: 1.2,
             }),
             ..Default::default()
         };
@@ -1410,11 +1381,9 @@ mod tests {
         assert!(explanation.contains("≈$0.60/run less"), "{explanation}");
         assert!(explanation.contains("95% interval"), "{explanation}");
         assert!(
-            explanation.contains("guardrails reached (40/40 qualifying events)"),
-            "{explanation}"
-        );
-        assert!(
-            explanation.contains("with no increase in review cycles"),
+            explanation.contains(
+                "guardrails reached (40/40 qualifying events); review batches/PR -0.20 (treatment 1.00 vs control 1.20)"
+            ),
             "{explanation}"
         );
     }
@@ -1468,7 +1437,7 @@ mod tests {
                 two_sided_p_value: Some(0.002),
                 warning_p_value: 0.01,
             }),
-            guardrail: None,
+            ..Default::default()
         };
         let srm = summarize(&t_zero, &c_zero, HeadlineMetric::TokensPerMergedFamily, &ctx_srm);
         assert_eq!(srm.state, ExperimentVerdictState::NoClearDifference);
@@ -1631,6 +1600,7 @@ mod tests {
                 warning_p_value: 0.01,
             }),
             guardrail: shortfall.guardrail.clone(),
+            ..Default::default()
         };
         let srm = summarize(
             &priced(observations(10_000.0, 30), 0.30),
@@ -1655,7 +1625,7 @@ mod tests {
                 two_sided_p_value: Some(4e-4),
                 warning_p_value: 0.01,
             }),
-            guardrail: None,
+            ..Default::default()
         };
         let tiny = summarize(
             &observations(10.0, 30),
@@ -1734,19 +1704,24 @@ mod tests {
             "{unknown}"
         );
 
-        let mut t_rev = observations(10_000.0, 30);
-        t_rev.review_batches = 60;
-        let mut c_rev = observations(100_000.0, 30);
-        c_rev.review_batches = 30;
         let review = summarize(
-            &t_rev,
-            &c_rev,
+            &observations(10_000.0, 30),
+            &observations(100_000.0, 30),
             HeadlineMetric::TokensPerMergedFamily,
-            &VerdictContext::default(),
+            &VerdictContext {
+                review_batches: Some(ReviewBatchesCheck {
+                    treatment_per_pr: 2.0,
+                    control_per_pr: 1.0,
+                }),
+                ..Default::default()
+            },
         )
         .explanation
         .expect("review cycles");
-        assert!(review.contains("+1.00 review cycles/PR"), "{review}");
+        assert!(
+            review.contains("review batches/PR +1.00 (treatment 2.00 vs control 1.00)"),
+            "{review}"
+        );
     }
 
     #[test]
@@ -2054,6 +2029,68 @@ mod tests {
             .unwrap()
             .explanation
             .expect("review cycles pipeline");
-        assert!(review_exp.contains("+1.00 review cycles/PR"), "{review_exp}");
+        assert!(
+            review_exp.contains("review batches/PR +1.00 (treatment 2.00 vs control 1.00)"),
+            "{review_exp}"
+        );
+    }
+
+    #[test]
+    fn explanation_review_batches_matches_cohort_outcome_row_when_unmerged_families_differ() {
+        // Merged families alone have treatment 1.00 vs control 1.50 (-0.50),
+        // while unmerged treatment families carry extra review batches so the
+        // displayed cohort outcome row is treatment 2.00 vs control 1.50 (+0.50).
+        let mut families = pipeline_families(
+            16,
+            16,
+            10_000,
+            100_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        for family in &mut families {
+            family.review_batches = if family.family_root.starts_with(TREATMENT) {
+                1
+            } else {
+                // 16 control families with alternating 1 and 2 => mean 1.50.
+                let idx: usize = family.family_root.rsplit('-').next().unwrap().parse().unwrap();
+                if idx.is_multiple_of(2) { 1 } else { 2 }
+            };
+        }
+        // Add 4 unmerged treatment families with 6 review batches each:
+        // treatment cohort = (16 * 1 + 4 * 6) / 20 = 40 / 20 = 2.00 (delta +0.50 vs control 1.50).
+        for i in 16..20 {
+            let mut unmerged = pipeline_family(TREATMENT, i, "filed_work", 10_000, "claude-sonnet-5-5", 6);
+            unmerged.merged = false;
+            families.push(unmerged);
+        }
+        let report = super::super::build_experiment_outcomes_with_options(
+            &families,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        let t_row = report.arms[0].outcomes.review_batches_per_pr.unwrap();
+        let c_row = report.arms[1].outcomes.review_batches_per_pr.unwrap();
+        assert!((t_row - 2.0).abs() < 1e-9, "t_row={t_row}");
+        assert!((c_row - 1.5).abs() < 1e-9, "c_row={c_row}");
+        let exp = report
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+            .explanation
+            .expect("explanation");
+        assert!(
+            exp.contains("review batches/PR +0.50 (treatment 2.00 vs control 1.50)"),
+            "explanation must match the cohort outcome row rather than merged-only sample: {exp}"
+        );
+        assert!(!exp.contains("no increase in review cycles"), "{exp}");
     }
 }

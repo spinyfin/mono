@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -71,19 +73,24 @@ final class TokenUsageExperimentTests: XCTestCase {
         }
     }
 
-    func testVerdictCaptureFixtureMatchesEngineWording() {
-        XCTAssertEqual(
-            ExperimentComparisonBuilder.previewSnapshotForVerdict("early").health?.overall.verdict?.explanation,
-            "Need at least 15 comparison and 15 measured families per arm for tokens per filed work finished family (currently 8/15 treatment, 6/15 control); guardrail sample 6/40 not reached."
-        )
-        XCTAssertEqual(
-            ExperimentComparisonBuilder.previewSnapshotForVerdict("incomplete").health?.overall.verdict?.explanation,
-            "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 0 families unmeasured merged, 1 run partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured) prevents establishing a clear signal: Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached."
-        )
-        XCTAssertEqual(
-            ExperimentComparisonBuilder.previewSnapshotForVerdict("clear").health?.overall.verdict?.explanation,
-            "Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached."
-        )
+    @MainActor
+    func testVerdictViewRendersNonEmptyExplanationAndHidesNilOrEmpty() throws {
+        let base = try XCTUnwrap(ExperimentComparisonBuilder.previewSnapshotForVerdict("clear").health?.overall.verdict)
+
+        func fittedHeight(for explanation: String?) -> CGFloat {
+            var verdict = base
+            verdict.explanation = explanation
+            let host = NSHostingView(rootView: TokenUsageExperimentVerdictView(verdict: verdict).frame(width: 600))
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.height
+        }
+
+        let nilHeight = fittedHeight(for: nil)
+        let emptyHeight = fittedHeight(for: "")
+        let presentHeight = fittedHeight(for: "Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer).")
+
+        XCTAssertEqual(emptyHeight, nilHeight, accuracy: 0.5, "Empty explanation must not render extra height")
+        XCTAssertGreaterThan(presentHeight, nilHeight + 5, "Non-empty explanation must render below the verdict title")
     }
 
     func testVerdictWireValuesAndUncertaintySurviveSnapshot() throws {
