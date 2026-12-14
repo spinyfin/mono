@@ -710,3 +710,65 @@ async fn held_worker_past_the_auto_reap_threshold_is_not_reaped() {
     );
     assert!(reaper.reaped().is_empty());
 }
+
+#[tokio::test]
+async fn genuinely_stuck_default_thresholds_escalate_instead_of_skipping() {
+    let (_dir, db) = open_db();
+    let product_id = create_product(&db);
+    let work_item_id = create_active_chore(&db, &product_id, "test chore");
+    let db = Arc::new(db);
+    let execution_id = create_old_execution(&db, &work_item_id);
+    let live_states = Arc::new(LiveWorkerStateRegistry::new());
+    register_slot(&live_states, 1, &execution_id, &work_item_id);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    live_states.seed_semantic_progress(
+        1,
+        &SemanticProgressCheckpoint {
+            tool_condition: SemanticToolCondition::Idle,
+            turn_condition: crate::semantic_progress::SemanticTurnCondition::InTurn,
+            progress_at: iso8601_utc(now - DEFAULT_STALE_THRESHOLD_SECS - 60),
+        },
+    );
+    live_states.set_activity_for_test(1, WorkerActivity::Working);
+
+    let coordinator = make_coordinator(db.clone(), 1);
+    coordinator.worker_pool().claim_worker(&execution_id, None).await;
+    let reaper = Arc::new(ReleasingReaper {
+        coordinator: coordinator.clone(),
+        live_states: live_states.clone(),
+        slot_id: 1,
+        reaped: StdMutex::new(Vec::new()),
+    });
+    let sink = Arc::new(RecordingDispatchEventSink::new());
+    let inspector = StaticTerminalInspector(live_terminal(0));
+    let hold_registry = HoldRegistry::new();
+    let outcome = run_one_pass_with_terminal(
+        db.as_ref(),
+        &live_states,
+        Some(&inspector),
+        coordinator.clone(),
+        sink.as_ref(),
+        StaleWorkerSweepControls {
+            reaper: reaper.as_ref(),
+            hold_registry: &hold_registry,
+            cube_client: &NoopCube,
+        },
+        StaleWorkerThresholds {
+            stale_threshold_secs: DEFAULT_STALE_THRESHOLD_SECS,
+            auto_reap_threshold_secs: DEFAULT_AUTO_REAP_THRESHOLD_SECS,
+        },
+    )
+    .await;
+
+    assert_eq!(outcome.reaped, 1, "genuinely_stuck must escalate, not skip");
+    assert_eq!(outcome.genuinely_stuck, 0);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Orphaned
+    );
+    let events = sink.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].stage, "stale_worker_reconcile");
+    assert_eq!(events[0].outcome, "ok");
+    assert_eq!(events[0].details["auto_reap"], true);
+}

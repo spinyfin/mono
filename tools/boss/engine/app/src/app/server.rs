@@ -1942,6 +1942,7 @@ async fn serve_scoped(
             broadcaster: server_state.clone(),
             hold_registry: server_state.hold_registry.clone(),
             cube_client: server_state.cube_client.clone(),
+            feature_flags: Some(server_state.feature_flags.clone()),
         },
         Duration::from_secs(60),
         boss_engine_runtime::stale_worker_sweep::DEFAULT_STALE_THRESHOLD_SECS,

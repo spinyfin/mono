@@ -522,17 +522,16 @@ pub use boss_engine_storage_values::pool_policy::DEFAULT_STALE_THRESHOLD_SECS;
 /// spinning up and has not yet emitted its first hook.
 pub const STALE_GRACE_SECS: i64 = 60;
 
-/// Second, longer threshold. A confirmed-live (tmux-verified), `Rich`,
-/// `Working` slot whose tool condition is durably idle and whose
-/// semantic-progress checkpoint ALSO predates this — not just
-/// `stale_threshold_secs` — is not only flagged, it is destructively
-/// reaped, after one more just-in-time recheck (see the module doc's
-/// "two-hour token-verified auto-reap" section and [`attempt_auto_reap`]).
-/// Two hours is deliberately far past [`DEFAULT_STALE_THRESHOLD_SECS`]: the
-/// shorter threshold exists so a human notices; this one exists for the
-/// case nobody does, so a wedge does not hold a workspace, cube lease, and
-/// worker slot hostage indefinitely.
-pub const DEFAULT_AUTO_REAP_THRESHOLD_SECS: i64 = 7_200;
+/// Legacy two-hour auto-reap bar, restored when the
+/// `hung_wait_probe_retry_escalate` kill switch is turned off.
+pub const LEGACY_AUTO_REAP_THRESHOLD_SECS: i64 = 7_200;
+
+/// Destructive auto-reap bar for a confirmed-live (tmux-verified), `Rich`,
+/// `Working` slot whose tool condition is durably idle (`genuinely_stuck`).
+/// Matches [`DEFAULT_STALE_THRESHOLD_SECS`] so a `genuinely_stuck` verdict
+/// leads to token-verified recheck-and-reap (stop and re-dispatch) instead of
+/// skipping minute after minute.
+pub const DEFAULT_AUTO_REAP_THRESHOLD_SECS: i64 = DEFAULT_STALE_THRESHOLD_SECS;
 
 /// Outcome of physical teardown after a stale-reap transition.
 ///
@@ -693,6 +692,7 @@ pub struct StaleWorkerSweepDeps {
     /// tmux-confirmed dead pane can force-release its cube lease.
     pub cube_client: Arc<dyn CubeClient>,
     pub broadcaster: Arc<dyn crate::live_status_loop::LiveStatusBroadcaster>,
+    pub feature_flags: Option<Arc<crate::feature_flags::FeatureFlagsStore>>,
 }
 
 /// Borrowed control collaborators for a single pass. Keeping teardown
@@ -746,6 +746,7 @@ pub fn spawn_loop(
         hold_registry,
         cube_client,
         broadcaster,
+        feature_flags,
     } = deps;
     crate::sweep_loop::spawn_sweep_loop(interval, move || {
         let work_db = Arc::clone(&work_db);
@@ -757,7 +758,16 @@ pub fn spawn_loop(
         let hold_registry = Arc::clone(&hold_registry);
         let cube_client = Arc::clone(&cube_client);
         let broadcaster = Arc::clone(&broadcaster);
+        let feature_flags = feature_flags.clone();
         async move {
+            let effective_auto_reap_threshold_secs = if feature_flags
+                .as_ref()
+                .is_none_or(|flags| flags.is_enabled("hung_wait_probe_retry_escalate"))
+            {
+                auto_reap_threshold_secs
+            } else {
+                LEGACY_AUTO_REAP_THRESHOLD_SECS
+            };
             let before = live_states.snapshot();
             let outcome = run_one_pass_with_terminal(
                 work_db.as_ref(),
@@ -772,7 +782,7 @@ pub fn spawn_loop(
                 },
                 StaleWorkerThresholds {
                     stale_threshold_secs,
-                    auto_reap_threshold_secs,
+                    auto_reap_threshold_secs: effective_auto_reap_threshold_secs,
                 },
             )
             .await;
@@ -1498,13 +1508,150 @@ async fn attempt_auto_reap(
     }
 }
 
+/// Collaborators for [`recover_wedged_worker`], shared between
+/// `stale_worker_sweep`'s auto-reap and `hung_wait_probe`'s failed-delivery
+/// escalation.
+#[derive(bon::Builder)]
+pub struct WedgedWorkerRecoveryDeps<'a> {
+    pub work_db: &'a WorkDb,
+    pub live_states: &'a LiveWorkerStateRegistry,
+    pub coordinator: Arc<ExecutionCoordinator>,
+    pub reaper: &'a dyn StaleWorkerReaper,
+    pub cube_client: &'a dyn CubeClient,
+}
+
+/// Reason strings and optional guardrail metadata for [`recover_wedged_worker`].
+pub struct WedgedWorkerRecoveryReport<'a> {
+    pub reason: &'a str,
+    pub audit_message: &'a str,
+    pub lease_release_reason: &'a str,
+    pub reap_guardrail: Option<crate::work::StaleReapGuardrailInput>,
+    pub cleanup_path: crate::work::StaleReapPath,
+}
+
+/// Stop and re-dispatch an unrecoverable/wedged worker: mark execution
+/// orphaned (recording any guardrail event), resolve stale-worker attention,
+/// append the `[engine-reconcile]` audit line, capture final run cost, tear
+/// down driver-owned state, reap the worker pane/process tree, release the
+/// live slot and pool claim (kicking the coordinator for redispatch), and
+/// force-release any cube lease.
+pub async fn recover_wedged_worker(
+    deps: WedgedWorkerRecoveryDeps<'_>,
+    state: &boss_protocol::LiveWorkerState,
+    execution: &boss_protocol::WorkExecution,
+    now_epoch_secs: i64,
+    report: WedgedWorkerRecoveryReport<'_>,
+) -> bool {
+    let WedgedWorkerRecoveryDeps {
+        work_db,
+        live_states,
+        coordinator,
+        reaper,
+        cube_client,
+    } = deps;
+    let execution_id = &state.run_id;
+
+    let orphan_result = match report.reap_guardrail {
+        Some(reap_guardrail) => {
+            work_db.mark_execution_orphaned_with_stale_reap(execution_id, report.reason, reap_guardrail)
+        }
+        None => work_db.mark_execution_orphaned(execution_id, report.reason),
+    };
+    if let Err(err) = orphan_result {
+        tracing::warn!(
+            execution_id,
+            ?err,
+            "wedged worker recovery: failed to mark execution orphaned; aborting",
+        );
+        return false;
+    }
+    resolve_stale_worker_attention_for_execution(work_db, execution);
+    if let Some(work_item_id) = state.work_item_id.as_deref().map(|id| work_db.owning_work_item_id(id))
+        && let Err(err) =
+            crate::reconcile_audit::append_reconcile_audit(work_db, &work_item_id, now_epoch_secs, report.audit_message)
+    {
+        tracing::warn!(
+            work_item_id,
+            ?err,
+            "wedged worker recovery: failed to append audit line to ledger (non-fatal)",
+        );
+    }
+
+    // Final cost capture & driver teardown.
+    crate::run_cost::capture_final_run_cost_for_execution(
+        work_db,
+        execution_id,
+        crate::run_cost::process_run_cost_capture(),
+    )
+    .await;
+    crate::driver_teardown::teardown_driver_workspace(
+        work_db,
+        execution_id,
+        execution.workspace_path.as_deref().map(std::path::Path::new),
+        crate::driver_teardown::TeardownReason::StaleWorkerReconcile,
+    )
+    .await;
+
+    // Token-verified / process-tree reap.
+    if let StaleReapCleanupOutcome::Failed { detail } = reaper.reap_worker_with_outcome(execution_id).await {
+        record_stale_reap_cleanup_failure(
+            work_db,
+            execution_id,
+            report.cleanup_path,
+            crate::work::StaleReapCleanupStage::PaneTeardown,
+            now_epoch_secs,
+            detail,
+        );
+    }
+
+    // Release engine bookkeeping immediately after pane teardown (also rescans
+    // active work and kicks the coordinator for redispatch).
+    crate::dead_pid_sweep::release_reaped_execution(live_states, &coordinator, state).await;
+
+    // Lease release comes last: it is a remote RPC and must not leave an
+    // await between the pane reaper's release and this guarded cleanup.
+    if let Some(lease_id) = execution.cube_lease_id.as_deref() {
+        let lease_outcome = crate::workspace_lease_release::release_lease_after_inferred_death(
+            work_db,
+            execution,
+            crate::workspace_lease_release::PaneStatus::Gone,
+            None,
+            Some(cube_client),
+            cube_client.force_release_lease(lease_id, Some(report.lease_release_reason)),
+        )
+        .await;
+        match lease_outcome {
+            crate::workspace_lease_release::LeaseReleaseOutcome::Released
+            | crate::workspace_lease_release::LeaseReleaseOutcome::NoLease => {}
+            crate::workspace_lease_release::LeaseReleaseOutcome::Kept { reason } => {
+                record_stale_reap_cleanup_failure(
+                    work_db,
+                    execution_id,
+                    report.cleanup_path,
+                    crate::work::StaleReapCleanupStage::LeaseRelease,
+                    now_epoch_secs,
+                    format!("lease kept: {}", reason.label()),
+                );
+            }
+            crate::workspace_lease_release::LeaseReleaseOutcome::CubeFailed { error } => {
+                record_stale_reap_cleanup_failure(
+                    work_db,
+                    execution_id,
+                    report.cleanup_path,
+                    crate::work::StaleReapCleanupStage::LeaseRelease,
+                    now_epoch_secs,
+                    format!("cube release failed: {error}"),
+                );
+            }
+        }
+    }
+
+    true
+}
+
 /// Run once [`attempt_auto_reap`]'s recheck has reconfirmed a live,
-/// `Stale` candidate: recovery backup, orphan the execution and append the
-/// `[engine-reconcile]` audit line, tear down driver-owned state, the
-/// token-verified tmux reap ([`StaleWorkerReaper::reap_worker`] — the
-/// exact teardown `bossctl agents stop` performs), release the cube lease
-/// and worker slot, and kick the coordinator so the chore is redispatched
-/// — in that order.
+/// `Stale` candidate: delegates to [`recover_wedged_worker`] and emits the
+/// `StaleWorkerReconcile` dispatch event.
 async fn execute_auto_reap(
     ctx: AutoReapContext<'_>,
     state: &boss_protocol::LiveWorkerState,
@@ -1533,14 +1680,18 @@ async fn execute_auto_reap(
         session_name,
         progress_at,
         auto_reap_threshold_secs,
-        "stale-worker sweep: two-hour token-verified auto-reap firing",
+        "stale-worker sweep: token-verified auto-reap firing",
     );
 
-    // 1. Orphan + stale-reap guardrail event (atomic) + audit.
     let reason = format!(
         "stale-worker-auto-reap: tmux session {session_name} confirmed live and idle for more than \
          {auto_reap_threshold_secs}s (last driver event: {progress_at}); worker force-reaped after a \
          token-verified recheck"
+    );
+    let audit_message = format!(
+        "stale worker (exec {execution_id}) auto-reaped — tmux session {session_name} was confirmed \
+         live but idle for more than {auto_reap_threshold_secs}s (last driver event: {progress_at}); \
+         chore reset to todo for redispatch"
     );
     let reap_guardrail = crate::work::StaleReapGuardrailInput::builder()
         .reap_path(crate::work::StaleReapPath::TmuxAutoReap)
@@ -1552,105 +1703,29 @@ async fn execute_auto_reap(
         .slot_id(state.slot_id)
         .detail(&reason)
         .build();
-    if let Err(err) = work_db.mark_execution_orphaned_with_stale_reap(execution_id, &reason, reap_guardrail) {
-        tracing::warn!(
-            execution_id,
-            ?err,
-            "stale-worker sweep: auto-reap failed to mark execution orphaned; aborting the reap",
-        );
-        return false;
-    }
-    resolve_stale_worker_attention_for_execution(work_db, execution);
-    if let Some(work_item_id) = state.work_item_id.as_deref().map(|id| work_db.owning_work_item_id(id))
-        && let Err(err) = crate::reconcile_audit::append_reconcile_audit(
-            work_db,
-            &work_item_id,
-            now_epoch_secs,
-            &format!(
-                "stale worker (exec {execution_id}) auto-reaped — tmux session {session_name} was confirmed \
-                 live but idle for more than {auto_reap_threshold_secs}s (last driver event: {progress_at}); \
-                 chore reset to todo for redispatch"
-            ),
-        )
+
+    if !recover_wedged_worker(
+        WedgedWorkerRecoveryDeps::builder()
+            .work_db(work_db)
+            .live_states(live_states)
+            .coordinator(coordinator)
+            .reaper(reaper)
+            .cube_client(cube_client)
+            .build(),
+        state,
+        execution,
+        now_epoch_secs,
+        WedgedWorkerRecoveryReport {
+            reason: &reason,
+            audit_message: &audit_message,
+            lease_release_reason: "stale-worker auto-reap: idle tmux worker",
+            reap_guardrail: Some(reap_guardrail),
+            cleanup_path: crate::work::StaleReapPath::TmuxAutoReap,
+        },
+    )
+    .await
     {
-        tracing::warn!(
-            work_item_id,
-            ?err,
-            "stale-worker sweep: auto-reap failed to append audit line to ledger (non-fatal)",
-        );
-    }
-
-    // 3. Final cost capture & driver teardown.
-    crate::run_cost::capture_final_run_cost_for_execution(
-        work_db,
-        execution_id,
-        crate::run_cost::process_run_cost_capture(),
-    )
-    .await;
-    crate::driver_teardown::teardown_driver_workspace(
-        work_db,
-        execution_id,
-        execution.workspace_path.as_deref().map(std::path::Path::new),
-        crate::driver_teardown::TeardownReason::StaleWorkerReconcile,
-    )
-    .await;
-
-    // 4. Token-verified tmux reap. `attempt_auto_reap` already re-verified
-    //    live identity — including the spawn token, checked as part of the
-    //    tmux probe's own dead/alive classification — immediately before
-    //    this call.
-    if let StaleReapCleanupOutcome::Failed { detail } = reaper.reap_worker_with_outcome(execution_id).await {
-        record_stale_reap_cleanup_failure(
-            work_db,
-            execution_id,
-            crate::work::StaleReapPath::TmuxAutoReap,
-            crate::work::StaleReapCleanupStage::PaneTeardown,
-            now_epoch_secs,
-            detail,
-        );
-    }
-
-    // 5. Release engine bookkeeping immediately after pane teardown. The
-    // reaper normally does this itself; this guarded shared cleanup covers
-    // test and fallback reapers without releasing a newly re-claimed slot.
-    crate::dead_pid_sweep::release_reaped_execution(live_states, &coordinator, state).await;
-
-    // 6. Lease release comes last: it is a remote RPC and must not leave an
-    // await between the pane reaper's release and this guarded cleanup.
-    if let Some(lease_id) = execution.cube_lease_id.as_deref() {
-        let lease_outcome = crate::workspace_lease_release::release_lease_after_inferred_death(
-            work_db,
-            execution,
-            crate::workspace_lease_release::PaneStatus::Gone,
-            None,
-            Some(cube_client),
-            cube_client.force_release_lease(lease_id, Some("stale-worker auto-reap: two-hour idle tmux worker")),
-        )
-        .await;
-        match lease_outcome {
-            crate::workspace_lease_release::LeaseReleaseOutcome::Released
-            | crate::workspace_lease_release::LeaseReleaseOutcome::NoLease => {}
-            crate::workspace_lease_release::LeaseReleaseOutcome::Kept { reason } => {
-                record_stale_reap_cleanup_failure(
-                    work_db,
-                    execution_id,
-                    crate::work::StaleReapPath::TmuxAutoReap,
-                    crate::work::StaleReapCleanupStage::LeaseRelease,
-                    now_epoch_secs,
-                    format!("lease kept: {}", reason.label()),
-                );
-            }
-            crate::workspace_lease_release::LeaseReleaseOutcome::CubeFailed { error } => {
-                record_stale_reap_cleanup_failure(
-                    work_db,
-                    execution_id,
-                    crate::work::StaleReapPath::TmuxAutoReap,
-                    crate::work::StaleReapCleanupStage::LeaseRelease,
-                    now_epoch_secs,
-                    format!("cube release failed: {error}"),
-                );
-            }
-        }
+        return false;
     }
 
     dispatch_events
