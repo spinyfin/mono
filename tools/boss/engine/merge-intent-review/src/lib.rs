@@ -234,7 +234,10 @@ impl LiveRepairReview {
         context: &RepairReviewContext,
     ) -> Result<Decision, TransientFailure> {
         let rename_comparison_enabled = (self.rename_comparison_enabled)();
-        match self.repair_comparison_with_options(fetcher, pr_url, approved, repaired, rename_comparison_enabled).await {
+        match self
+            .repair_comparison_with_options(fetcher, pr_url, approved, repaired, rename_comparison_enabled)
+            .await
+        {
             Ok(comparison) => {
                 assess_comparison_with_context(
                     &comparison,
@@ -300,7 +303,6 @@ impl LiveRepairReview {
                 review_fix::assess_review_fix_comparison_with_options(
                     &comparison,
                     context,
-                    rename_comparison_enabled,
                     &ModelReviewer(boss_engine_utility_model::provider()),
                     rename_comparison_enabled,
                 )
@@ -456,7 +458,13 @@ async fn assess_comparison_with_context(
     context: &RepairReviewContext,
     rename_comparison_enabled: bool,
 ) -> Result<Decision, TransientFailure> {
-    let decision = assess_comparison_inner(comparison, reviewer, &context.owner_decisions, rename_comparison_enabled).await?;
+    let decision = assess_comparison_inner(
+        comparison,
+        reviewer,
+        &context.owner_decisions,
+        rename_comparison_enabled,
+    )
+    .await?;
     let decision = binary::record_changes(decision, comparison);
     Ok(maybe_escalate_out_of_scope(decision, comparison))
 }
@@ -561,7 +569,6 @@ async fn assess_comparison_inner(
     reviewer: &dyn SemanticReviewer,
     owner_decisions: &[String],
     rename_comparison_enabled: bool,
-
 ) -> Result<Decision, TransientFailure> {
     if !rename_comparison_enabled && has_patchless_text_blob(comparison) {
         return Ok(Decision::NeedsReview(
@@ -592,7 +599,6 @@ async fn assess_comparison_inner(
     }
     let changed_files = authored_file_changes_with(comparison, rename_comparison_enabled);
     run_comparison_with_owner_decisions(
-
         comparison,
         reviewer,
         if comparison.current_main.is_some() {
@@ -602,9 +608,7 @@ async fn assess_comparison_inner(
         },
         &changed_files,
         ComparisonKind::Repair,
-        owner_decisions,
-        rename_comparison_enabled,
-
+        (owner_decisions, rename_comparison_enabled),
     )
     .await
 }
@@ -649,7 +653,15 @@ pub(crate) async fn run_comparison_with_options(
     kind: ComparisonKind,
     rename_comparison_enabled: bool,
 ) -> Result<Decision, TransientFailure> {
-    run_comparison_with_owner_decisions(comparison, reviewer, serialized, changed_files, kind, &[], rename_comparison_enabled).await
+    run_comparison_with_owner_decisions(
+        comparison,
+        reviewer,
+        serialized,
+        changed_files,
+        kind,
+        (&[], rename_comparison_enabled),
+    )
+    .await
 }
 
 async fn run_comparison_with_owner_decisions(
@@ -658,9 +670,9 @@ async fn run_comparison_with_owner_decisions(
     serialized: Result<String, serde_json::Error>,
     changed_files: &[String],
     kind: ComparisonKind,
-    owner_decisions: &[String],
-    rename_comparison_enabled: bool,
+    options: (&[String], bool),
 ) -> Result<Decision, TransientFailure> {
+    let (owner_decisions, rename_comparison_enabled) = options;
     let serialized = match serialized {
         Ok(json) => json,
         Err(err) => {

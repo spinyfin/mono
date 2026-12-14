@@ -232,7 +232,9 @@ async fn reversed_owner_decision_escalates_to_owner_judgement() {
     let ctx = RepairReviewContext {
         owner_decisions: vec!["Question: Keep exponential backoff? -> Owner answered: Yes".into()],
     };
-    let decision = assess_comparison_with_context(&comparison, &model, &ctx, true).await.unwrap();
+    let decision = assess_comparison_with_context(&comparison, &model, &ctx, true)
+        .await
+        .unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
         panic!("expected owner judgement escalation, got {decision:?}");
     };
