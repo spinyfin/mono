@@ -89,6 +89,7 @@ pub fn init_all(registry: &Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_metrics::DeclaredMetric;
     use std::collections::BTreeSet;
 
     fn snapshot_names(registry: &Registry) -> (Vec<String>, Vec<String>) {
@@ -99,7 +100,36 @@ mod tests {
     }
 
     #[test]
-    fn init_all_registers_unique_well_formed_metrics() {
+    fn init_all_registers_all_declared_metrics() {
+        let mut expected_counters = BTreeSet::new();
+        let mut expected_gauges = BTreeSet::new();
+        for metric in boss_metrics::declared_metrics() {
+            match metric {
+                DeclaredMetric::Counter(handle) => {
+                    assert!(
+                        expected_counters.insert(handle.name().to_owned()),
+                        "duplicate declared counter {}",
+                        handle.name()
+                    );
+                }
+                DeclaredMetric::Gauge(handle) => {
+                    assert!(
+                        expected_gauges.insert(handle.name().to_owned()),
+                        "duplicate declared gauge {}",
+                        handle.name()
+                    );
+                }
+            }
+        }
+        assert!(
+            !expected_counters.is_empty(),
+            "link-time metric collection found no declared counters"
+        );
+        assert!(
+            !expected_gauges.is_empty(),
+            "link-time metric collection found no declared gauges"
+        );
+
         let registry = Registry::new();
         init_all(&registry);
         // Dynamically registered counters (answer-agent error kinds,
@@ -107,6 +137,7 @@ mod tests {
         // frontend request verbs and push kind/outcomes) are not registered by
         // `init_all` and stay out of this set.
         let mut names = BTreeSet::new();
+        let mut registered_counters = BTreeSet::new();
         for snap in registry.counter_snapshots() {
             boss_metrics::validate_name(&snap.name);
             assert!(
@@ -116,7 +147,9 @@ mod tests {
             );
             assert!(!snap.stale, "init_all registered counter {} as stale", snap.name);
             assert!(names.insert(snap.name.clone()), "duplicate metric name {}", snap.name);
+            registered_counters.insert(snap.name);
         }
+        let mut registered_gauges = BTreeSet::new();
         for snap in registry.gauge_snapshots() {
             boss_metrics::validate_name(&snap.name);
             assert!(!snap.description.is_empty(), "gauge {} needs a description", snap.name);
@@ -126,7 +159,23 @@ mod tests {
                 "gauge {} reuses a counter name",
                 snap.name
             );
+            registered_gauges.insert(snap.name);
         }
+
+        let missing_counters: Vec<_> = expected_counters.difference(&registered_counters).collect();
+        let extra_counters: Vec<_> = registered_counters.difference(&expected_counters).collect();
+        assert!(
+            missing_counters.is_empty() && extra_counters.is_empty(),
+            "counter mismatch between declared handles and init_all: missing={missing_counters:?}, extra={extra_counters:?}"
+        );
+
+        let missing_gauges: Vec<_> = expected_gauges.difference(&registered_gauges).collect();
+        let extra_gauges: Vec<_> = registered_gauges.difference(&expected_gauges).collect();
+        assert!(
+            missing_gauges.is_empty() && extra_gauges.is_empty(),
+            "gauge mismatch between declared handles and init_all: missing={missing_gauges:?}, extra={extra_gauges:?}"
+        );
+
         let again = Registry::new();
         init_all(&again);
         assert_eq!(snapshot_names(&registry), snapshot_names(&again));

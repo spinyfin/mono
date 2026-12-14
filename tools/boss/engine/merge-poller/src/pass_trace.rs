@@ -91,7 +91,7 @@ impl PassPhase {
     }
 
     fn gauge(self) -> &'static GaugeHandle {
-        &PHASE_GAUGES[PassPhase::ALL
+        PHASE_GAUGES[PassPhase::ALL
             .iter()
             .position(|phase| *phase == self)
             .expect("every phase is listed in PassPhase::ALL")]
@@ -100,22 +100,81 @@ impl PassPhase {
 
 const PHASE_GAUGE_HELP: &str = "Wall-clock milliseconds the most recent full detection pass spent in this phase.";
 
+crate::register_gauge!(
+    PHASE_LIST_CANDIDATES_MS,
+    "merge_poller.phase_ms.list_candidates",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_MERGE_DISARM_MS,
+    "merge_poller.phase_ms.merge_disarm",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(PHASE_PROBE_MS, "merge_poller.phase_ms.probe", PHASE_GAUGE_HELP);
+crate::register_gauge!(
+    PHASE_TERMINAL_WALK_MS,
+    "merge_poller.phase_ms.terminal_walk",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(PHASE_OPEN_WALK_MS, "merge_poller.phase_ms.open_walk", PHASE_GAUGE_HELP);
+crate::register_gauge!(
+    PHASE_STRANDED_CI_MS,
+    "merge_poller.phase_ms.stranded_ci",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_STRANDED_BLOCKED_MS,
+    "merge_poller.phase_ms.stranded_blocked",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_QUEUE_REBOUNCE_MS,
+    "merge_poller.phase_ms.queue_rebounce",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_STALLED_REVIEWER_MS,
+    "merge_poller.phase_ms.stalled_reviewer",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_REVIEW_ADMISSION_MS,
+    "merge_poller.phase_ms.review_admission",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_REVIEW_BATCH_UPKEEP_MS,
+    "merge_poller.phase_ms.review_batch_upkeep",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_PR_RECHECK_MS,
+    "merge_poller.phase_ms.pr_recheck",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_BACKGROUND_NUDGES_MS,
+    "merge_poller.phase_ms.background_nudges",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(PHASE_LATE_PR_MS, "merge_poller.phase_ms.late_pr", PHASE_GAUGE_HELP);
+
 /// One gauge per phase, indexed like [`PassPhase::ALL`].
-static PHASE_GAUGES: [GaugeHandle; 14] = [
-    GaugeHandle::new("merge_poller.phase_ms.list_candidates", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.merge_disarm", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.probe", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.terminal_walk", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.open_walk", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.stranded_ci", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.stranded_blocked", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.queue_rebounce", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.stalled_reviewer", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.review_admission", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.review_batch_upkeep", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.pr_recheck", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.background_nudges", PHASE_GAUGE_HELP),
-    GaugeHandle::new("merge_poller.phase_ms.late_pr", PHASE_GAUGE_HELP),
+static PHASE_GAUGES: [&GaugeHandle; 14] = [
+    &PHASE_LIST_CANDIDATES_MS,
+    &PHASE_MERGE_DISARM_MS,
+    &PHASE_PROBE_MS,
+    &PHASE_TERMINAL_WALK_MS,
+    &PHASE_OPEN_WALK_MS,
+    &PHASE_STRANDED_CI_MS,
+    &PHASE_STRANDED_BLOCKED_MS,
+    &PHASE_QUEUE_REBOUNCE_MS,
+    &PHASE_STALLED_REVIEWER_MS,
+    &PHASE_REVIEW_ADMISSION_MS,
+    &PHASE_REVIEW_BATCH_UPKEEP_MS,
+    &PHASE_PR_RECHECK_MS,
+    &PHASE_BACKGROUND_NUDGES_MS,
+    &PHASE_LATE_PR_MS,
 ];
 
 crate::register_gauge!(
@@ -145,7 +204,7 @@ pub(crate) fn register_pass_metrics(registry: &Registry) {
     registry.register_gauge(&PASS_ITEMS);
     registry.register_gauge(&PASS_ITEMS_UNFINISHED);
     registry.register_counter(&PASSES);
-    for gauge in &PHASE_GAUGES {
+    for gauge in PHASE_GAUGES {
         registry.register_gauge(gauge);
     }
 }
