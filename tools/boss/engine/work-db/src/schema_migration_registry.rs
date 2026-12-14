@@ -756,6 +756,21 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261214_0311_gatekeeper_scoped_notes_sources".into(),
+            legacy_version: None,
+            apply: |conn| {
+                // Remove any attribution map left behind when the legacy shared note
+                // was cleared, without disturbing maps written for new `--session` notes.
+                conn.execute(
+                    "DELETE FROM metadata
+                     WHERE key = 'bg_coordinator.notes_event_ids'
+                       AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'bg_coordinator.notes')",
+                    [],
+                )?;
+                Ok(())
+            },
+        },
+        Migration {
             id: crate::github_dequeue_identity::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::github_dequeue_identity::migrate,

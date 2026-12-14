@@ -1411,6 +1411,7 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
             "Background coordinator activity (background-authored; {} recent{requeue_note}):",
             digest.events.len()
         ));
+        let mut note_budget = boss_engine_utils::notes_fence::EventNoteRenderBudget::default();
         for detail in &digest.events {
             let event = &detail.event;
             let ts = format_stored_epoch(event.activity_timestamp());
@@ -1431,15 +1432,25 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
                 headline.push_str(&format!(": {}", summary.replace('\n', "\n    ")));
             }
             lines.push(headline);
-            for action in &detail.actions {
+            let latest_note_idx = detail
+                .actions
+                .iter()
+                .rposition(|action| action.event_note_body().is_some());
+            for (idx, action) in detail.actions.iter().enumerate() {
                 let mut action_line = format!("    - {} on {}", action.action_kind, action.target_id);
                 if let Some(note) = action.detail_summary().filter(|note| Some(note.trim()) != summary) {
                     action_line.push_str(&format!(" — {}", note.replace('\n', "\n      ")));
                 }
                 lines.push(action_line);
                 if let Some(body) = action.event_note_body() {
-                    for line in boss_engine_utils::notes_fence::render_bg_coordinator_notes_fence(&body).lines() {
-                        lines.push(format!("      {line}"));
+                    match note_budget.reserve(&event.id, body.len(), latest_note_idx == Some(idx)) {
+                        Ok(()) => {
+                            for line in boss_engine_utils::notes_fence::render_bg_coordinator_notes_fence(&body).lines()
+                            {
+                                lines.push(format!("      {line}"));
+                            }
+                        }
+                        Err(notice) => lines.push(format!("      {notice}")),
                     }
                 }
             }
@@ -2441,5 +2452,61 @@ mod project_list_filter_tests {
             }))
             .is_some()
         );
+    }
+
+    #[test]
+    fn format_background_activity_bounds_event_notes_to_latest_and_aggregate_budget() {
+        let latest_body = format!("CLI_LATEST_{}", "x".repeat(5_000));
+        let older_body = format!("CLI_OLDER_{}", "y".repeat(5_000));
+        let make_event = |id: &str, ts: &str| {
+            boss_protocol::GatekeeperEvent::builder()
+                .id(id)
+                .work_item_id("task_9")
+                .product_id("prod_1")
+                .execution_id("exec_9")
+                .created_at(ts)
+                .original_payload_json("{}")
+                .state(boss_protocol::GatekeeperEventState::Resolved)
+                .task_description_sha256("sha")
+                .task_snapshot_updated_at(ts)
+                .trigger_kind(boss_protocol::GatekeeperTriggerKind::DeclaredBlocked)
+                .disposition(boss_protocol::GatekeeperDisposition::ReBriefed)
+                .resolved_at(ts)
+                .build()
+        };
+        let make_note = |id: &str, event_id: &str, body: &str, ts: &str| {
+            boss_protocol::GatekeeperAction::builder()
+                .id(id)
+                .gatekeeper_event_id(event_id)
+                .action_kind(boss_protocol::GatekeeperActionKind::WriteNotes)
+                .target_id("task_9")
+                .detail_json(serde_json::json!({"body": body, "scope": "event"}).to_string())
+                .created_at(ts)
+                .build()
+        };
+        let digest = boss_protocol::GatekeeperDigest {
+            evaluation_requeues: 0,
+            owner_pending_count: 0,
+            notes: String::new(),
+            events: vec![
+                boss_protocol::GatekeeperEventDetail {
+                    event: make_event("gk_cli_new", "1756800100"),
+                    actions: vec![
+                        make_note("gka_a", "gk_cli_new", "earlier superseded note", "1756800098"),
+                        make_note("gka_b", "gk_cli_new", &latest_body, "1756800099"),
+                    ],
+                },
+                boss_protocol::GatekeeperEventDetail {
+                    event: make_event("gk_cli_old", "1756800010"),
+                    actions: vec![make_note("gka_c", "gk_cli_old", &older_body, "1756800009")],
+                },
+            ],
+        };
+        let rendered = format_background_activity_lines(&digest).join("\n");
+        assert!(!rendered.contains("earlier superseded note"), "{rendered}");
+        assert!(rendered.contains("boss gatekeeper show gk_cli_new"), "{rendered}");
+        assert!(rendered.contains(&latest_body), "{rendered}");
+        assert!(!rendered.contains(&older_body), "{rendered}");
+        assert!(rendered.contains("boss gatekeeper show gk_cli_old"), "{rendered}");
     }
 }
