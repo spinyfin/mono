@@ -418,11 +418,15 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         )
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
-    let settings_json = render_remote_settings_json_with_options(
-        &settings_input,
-        driver.as_ref(),
-        &crate::driver::LaunchOptions::default(),
-    );
+    let remote_launch_options = crate::driver::LaunchOptions {
+        disable_ci_polling_guard: opts
+            .feature_flags
+            .as_deref()
+            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CI_POLLING_GUARD_FLAG)),
+        ..crate::driver::LaunchOptions::default()
+    };
+    let settings_json =
+        render_remote_settings_json_with_options(&settings_input, driver.as_ref(), &remote_launch_options);
 
     let structured_output_kind = embedded_output_path
         .and_then(|_| crate::runner::designated_output_kind(execution, item))

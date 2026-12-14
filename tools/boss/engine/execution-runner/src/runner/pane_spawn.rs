@@ -1464,7 +1464,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         // checkleft push guard for every driver and non-treated runs
         // explicitly unset the opt-out env var.
         let RunLaunchWiring {
-            launch_options,
+            mut launch_options,
             checkleft_guard_script,
             checkleft_gate_env,
         } = resolve_run_launch_wiring(
@@ -1474,6 +1474,9 @@ impl ExecutionRunner for PaneSpawnRunner {
             &applications,
             checkleft_guard_script,
         );
+        launch_options.disable_ci_polling_guard = !self
+            .feature_flags
+            .is_enabled(crate::feature_flags::CI_POLLING_GUARD_FLAG);
 
         // Permission artifacts (Codex: hooks + trust attest into CODEX_HOME;
         // Claude: empty — settings still come from worker_setup).
