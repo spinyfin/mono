@@ -366,7 +366,19 @@ fn execution_wait_migration_preserves_ages_and_removes_ledger_coupling() {
     // Remove observers of the table this fixture intentionally deletes, including
     // merge-intent observers reached by execution lifecycle guards.
     crate::merge_intent_audit::drop_lifecycle_triggers(&conn).unwrap();
-    conn.execute_batch("DROP TRIGGER task_status_audit_abandon_execution; DROP TABLE task_status_audit;")
+    let audit_observers: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%task_status_audit%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for name in audit_observers {
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}")).unwrap();
+    }
+    // Indirect: ending a merge request updates task dequeue columns, which
+    // would otherwise fire the property observers dropped above.
+    conn.execute_batch("DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end; DROP TABLE task_status_audit;")
         .unwrap();
     drop(conn);
     db.set_execution_awaiting_human(&execution, false).unwrap();

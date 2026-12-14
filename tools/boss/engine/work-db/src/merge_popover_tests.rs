@@ -45,7 +45,7 @@ fn queue_conflict_waits_for_durable_reconciliation_before_showing_review_wait() 
     let result = resolve(&task, None);
     assert_eq!(result.next_actor.as_deref(), Some("human"));
     assert!(
-        result.detail.to_lowercase().contains("resolve the merge conflict"),
+        result.detail.to_lowercase().contains("resolve the conflict"),
         "{}",
         result.detail
     );
