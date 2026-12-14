@@ -149,6 +149,65 @@ final class TokenUsageDurationTests: XCTestCase {
         XCTAssertNil(old.outcomes.executionDurations)
     }
 
+    func testExperimentDurationAvailabilityUsesLoadingFailureAndOlderEngineCorrectly() throws {
+        let oldReport = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [ExperimentListEntry(key: "alpha", state: "split")],
+            outcomes: ExperimentOutcomes(experiment: "alpha")
+        )
+        let old = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: oldReport, estimateUsd: false
+        )
+        XCTAssertEqual(old.executionDurationsState, .olderEngine)
+        XCTAssertNil(old.executionDurations)
+
+        let loading = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false,
+            outcomesLoading: true, outcomesError: nil
+        )
+        XCTAssertEqual(loading.executionDurationsState, .loading)
+
+        let failed = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false,
+            outcomesLoading: false, outcomesError: "engine unavailable"
+        )
+        XCTAssertEqual(failed.executionDurationsState, .failed("engine unavailable"))
+
+        let outcomes = TokenUsageDurationFixtures.experimentOutcomes()
+        let currentReport = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [ExperimentListEntry(key: "alpha", state: "split")],
+            outcomes: ExperimentOutcomes(experiment: "alpha", executionDurations: outcomes)
+        )
+        let current = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: currentReport, estimateUsd: false
+        )
+        XCTAssertEqual(current.executionDurationsState, .reported(outcomes))
+        XCTAssertEqual(current.executionDurations, outcomes)
+
+        // Loading or failing must not turn a different experiment's reply into
+        // this experiment's older-engine state.
+        let otherReport = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [ExperimentListEntry(key: "beta", state: "split")],
+            outcomes: ExperimentOutcomes(experiment: "beta")
+        )
+        let other = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: otherReport, estimateUsd: false
+        )
+        XCTAssertEqual(other.executionDurationsState, .pending)
+    }
+
+    func testCollapsedSummaryPairsEachMedianWithItsOwnCoverage() {
+        let summary = TokenUsageDurationDetailView.summary(
+            for: TokenUsageDurationFixtures.mixedDriversReport()
+        )
+        XCTAssertEqual(
+            summary,
+            "Wall median 1d 1h (8/10) · Active median 21m (6/10)"
+        )
+    }
+
     func testSnapshotPassesEngineDurationFieldsWithoutRewritingQuantiles() throws {
         let outcomes = TokenUsageDurationFixtures.experimentOutcomes()
         let report = ExperimentOutcomesReport(
@@ -266,6 +325,43 @@ final class TokenUsageDurationTests: XCTestCase {
         )
     }
 
+    func testSharedActiveTimingAndDiagnosticFormattingMatchesCLI() {
+        let summary = ActiveTimingSummary(
+            executionsSleepClean: 3,
+            executionsSleepOverlapConfirmed: 1,
+            executionsSleepOverlapUnknown: 2,
+            turnsAbsentBounds: 4,
+            turnsPartialSleepBracket: 1
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.activeTimingSummary(summary),
+            "Active timing: 3 sleep-clean, 1 sleep-overlap confirmed (excluded from sleep-clean), 2 sleep-overlap unknown (turns: 4 absent bounds, 1 partial sleep bracket)"
+        )
+
+        let timing = ExecutionActiveTiming(
+            complete: true,
+            sleepClean: true,
+            sleepOverlap: .clean,
+            turnsMeasured: 2,
+            turnsSleepClean: 2,
+            rawActiveMs: 5_000
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.executionActiveTiming(timing),
+            "raw 5000 ms; complete; sleep_overlap clean; turns: 2 measured (2 clean, 0 sleep, 0 unknown)"
+        )
+
+        XCTAssertEqual(
+            TokenUsageFormatter.durationTimingBounds(nil, 5_000),
+            "unknown"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.durationTimingBounds(0, 5_000),
+            "[0, 5000]"
+        )
+        XCTAssertTrue(TokenUsageFormatter.utcTimestampString(epochS: 1_800_000_000).contains(":"))
+    }
+
     func testCoverageStringMatchesCLIAndNamesSleepOverlapExclusions() {
         let coverage = DurationCoverage(
             censored: 1, eligible: 10, excluded: 2, invalid: 0,
@@ -339,6 +435,14 @@ final class TokenUsageDurationTests: XCTestCase {
             TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments-duration-unavailable"]),
             .experimentsDurationUnavailable
         )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments-duration-loading"]),
+            .experimentsDurationLoading
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments-duration-failed"]),
+            .experimentsDurationFailed
+        )
         XCTAssertTrue(TokenUsageCaptureScene.duration.isDurationFixture)
         XCTAssertTrue(TokenUsageCaptureScene.durationUnavailable.isDurationFixture)
         XCTAssertTrue(TokenUsageCaptureScene.experimentsDuration.isExperiments)
@@ -378,11 +482,21 @@ final class TokenUsageDurationTests: XCTestCase {
     @MainActor
     func testExperimentDurationFixtureRendersGuardrailsAndUnavailable() throws {
         var populated = ExperimentComparisonBuilder.previewSnapshotForDeltaColors()
-        populated.executionDurations = TokenUsageDurationFixtures.experimentOutcomes()
+        populated.executionDurationsState = .reported(TokenUsageDurationFixtures.experimentOutcomes())
+        var loading = populated
+        loading.executionDurationsState = .loading
+        var failed = populated
+        failed.executionDurationsState = .failed("engine unavailable")
         var omitted = populated
-        omitted.executionDurations = nil
+        omitted.executionDurationsState = .olderEngine
         let destinations = try outputDirectory()
-        for (name, snapshot) in [("populated", populated), ("unavailable", omitted)] {
+        let cases = [
+            ("populated", populated),
+            ("loading", loading),
+            ("failed", failed),
+            ("unavailable", omitted),
+        ]
+        for (name, snapshot) in cases {
             let root = TokenUsageExperimentsView(
                 snapshot: snapshot,
                 loading: false,

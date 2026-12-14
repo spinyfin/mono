@@ -9,7 +9,8 @@ import SwiftUI
 /// over-time-agy-3p|
 /// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|
 /// duration|duration-partial|duration-unavailable|duration-empty|
-/// experiments-duration|experiments-duration-unavailable|
+/// experiments-duration|experiments-duration-unavailable|experiments-duration-loading|
+/// experiments-duration-failed|
 /// top-runs|credit-row|work-item-cost`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
@@ -75,7 +76,9 @@ enum TokenUsageCapture {
             scheduleDurationFixture(to: path, after: delay, scene: captureScene)
             return
         }
-        if captureScene == .experimentsDuration || captureScene == .experimentsDurationUnavailable {
+        if captureScene == .experimentsDuration || captureScene == .experimentsDurationUnavailable
+            || captureScene == .experimentsDurationLoading || captureScene == .experimentsDurationFailed
+        {
             scheduleExperimentDurationFixture(to: path, after: delay, scene: captureScene)
             return
         }
@@ -368,12 +371,21 @@ enum TokenUsageCapture {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             let appearance = parseAppearance(from: CommandLine.arguments)
             NSApp.appearance = appearance
-            let outcomes: ExperimentExecutionOutcomes? =
-                scene == .experimentsDuration ? TokenUsageDurationFixtures.experimentOutcomes() : nil
+            let availability: ExperimentDurationAvailability
+            switch scene {
+            case .experimentsDuration:
+                availability = .reported(TokenUsageDurationFixtures.experimentOutcomes())
+            case .experimentsDurationLoading:
+                availability = .loading
+            case .experimentsDurationFailed:
+                availability = .failed("engine unavailable")
+            default:
+                availability = .olderEngine
+            }
             // Host the duration card itself. The full Experiments tab puts this
             // below usage and outcomes, so a window-sized grab would miss
             // driver/arm rows and guardrails. Omitted-report is a short card.
-            let height: CGFloat = outcomes == nil ? 260 : 1400
+            let height: CGFloat = availability.outcomes == nil ? 260 : 1400
             let captureWindow = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 1180, height: height),
                 styleMask: [.titled, .closable, .resizable],
@@ -383,7 +395,7 @@ enum TokenUsageCapture {
             captureWindow.title = "Token Usage experiment duration [agent capture]"
             captureWindow.appearance = appearance
             captureWindow.contentView = NSHostingView(
-                rootView: TokenUsageExperimentDurationView(outcomes: outcomes)
+                rootView: TokenUsageExperimentDurationView(availability: availability)
                     .padding(14)
                     .frame(width: 1180, height: height, alignment: .top)
                     .background(Color(nsColor: .windowBackgroundColor))

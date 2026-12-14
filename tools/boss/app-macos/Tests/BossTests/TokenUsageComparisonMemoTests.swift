@@ -78,7 +78,8 @@ final class TokenUsageComparisonMemoTests: XCTestCase {
                 masterSwitchOn: true,
                 estimateUsd: estimateUsd,
                 driverFilter: driverFilter,
-                outcomesLoading: false
+                outcomesLoading: false,
+                outcomesError: nil
             )
         }
 

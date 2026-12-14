@@ -68,13 +68,82 @@ extension TokenUsageFormatter {
 
     static func durationCorrection(_ correction: DurationCorrection) -> String {
         let point = correction.pointMs.map { "\($0)" } ?? "unknown"
-        let bounds: String
-        if let lower = correction.lowerBoundMs, let upper = correction.upperBoundMs {
-            bounds = "[\(lower), \(upper)]"
-        } else {
-            bounds = "unknown"
+        return "\(correction.quality.rawValue); point \(point) ms; bounds \(durationTimingBounds(correction.lowerBoundMs, correction.upperBoundMs)) ms"
+    }
+
+    /// Engine-reported bounds, printed as a range only when both ends exist.
+    /// Missing evidence stays unknown rather than becoming `[0, 0]`.
+    static func durationTimingBounds(_ lower: UInt64?, _ upper: UInt64?) -> String {
+        if let lower, let upper {
+            return "[\(lower), \(upper)]"
         }
-        return "\(correction.quality.rawValue); point \(point) ms; bounds \(bounds) ms"
+        return "unknown"
+    }
+
+    /// One execution's active-timing evidence, matching the CLI's
+    /// `active timing:` diagnostic. No quantities are derived here.
+    static func executionActiveTiming(_ timing: ExecutionActiveTiming) -> String {
+        let raw = timing.rawActiveMs.map { "\($0) ms" } ?? "unknown"
+        let completeness: String
+        if timing.complete {
+            completeness = "complete"
+        } else if timing.turnsIncomplete > 0 {
+            completeness = "incomplete (\(timing.turnsIncomplete) incomplete turn(s))"
+        } else {
+            completeness = "incomplete"
+        }
+        var parts = [
+            "raw \(raw)",
+            completeness,
+            "sleep_overlap \(timing.sleepOverlap.rawValue)",
+        ]
+        if timing.subagentsIncomplete {
+            parts.append("subagents incomplete")
+        }
+        var turns = [
+            "\(timing.turnsMeasured) measured (\(timing.turnsSleepClean) clean, \(timing.turnsSleepOverlapConfirmed) sleep, \(timing.turnsSleepOverlapUnknown) unknown)",
+        ]
+        if timing.turnsNested > 0 {
+            turns.append("\(timing.turnsNested) nested")
+        }
+        if timing.turnsAbsentBounds > 0 {
+            turns.append("\(timing.turnsAbsentBounds) absent bounds")
+        }
+        if timing.turnsPartialSleepBracket > 0 {
+            turns.append("\(timing.turnsPartialSleepBracket) partial sleep bracket")
+        }
+        parts.append("turns: \(turns.joined(separator: ", "))")
+        if !timing.unknownReasons.isEmpty {
+            parts.append("reasons: \(timing.unknownReasons.map(\.rawValue).joined(separator: ", "))")
+        }
+        return parts.joined(separator: "; ")
+    }
+
+    /// Per-group / report-level active-timing uncertainty, shared by the
+    /// Breakdown and Experiments duration surfaces.
+    static func activeTimingSummary(_ summary: ActiveTimingSummary) -> String {
+        var parts = [
+            "\(summary.executionsSleepClean) sleep-clean",
+            "\(summary.executionsSleepOverlapConfirmed) sleep-overlap confirmed (excluded from sleep-clean)",
+            "\(summary.executionsSleepOverlapUnknown) sleep-overlap unknown",
+        ]
+        if summary.executionsIncompleteTurns > 0 {
+            parts.append("\(summary.executionsIncompleteTurns) incomplete turns (\(summary.turnsIncomplete) turn(s))")
+        }
+        var turns: [String] = []
+        if summary.turnsAbsentBounds > 0 {
+            turns.append("\(summary.turnsAbsentBounds) absent bounds")
+        }
+        if summary.turnsPartialSleepBracket > 0 {
+            turns.append("\(summary.turnsPartialSleepBracket) partial sleep bracket")
+        }
+        if summary.turnsNested > 0 {
+            turns.append("\(summary.turnsNested) nested")
+        }
+        if turns.isEmpty {
+            return "Active timing: \(parts.joined(separator: ", "))"
+        }
+        return "Active timing: \(parts.joined(separator: ", ")) (turns: \(turns.joined(separator: ", ")))"
     }
 
     static func durationWindowBasisLabel(_ basis: DurationWindowBasis) -> String {
@@ -98,6 +167,11 @@ struct TokenUsageDurationDetailView: View {
     var initiallyExpanded: Bool = false
 
     @State private var expanded: Bool
+
+    /// Upper bound for the expanded duration body. The body is detailed
+    /// enough to push the Breakdown table and footer off a minimum-height
+    /// window, so it scrolls inside this bound instead of growing the window.
+    static let expandedDetailMaxHeight: CGFloat = 320
 
     init(report: ExecutionDurationReport?, initiallyExpanded: Bool = false) {
         self.report = report
@@ -126,6 +200,10 @@ struct TokenUsageDurationDetailView: View {
     }
 
     private var summary: String {
+        Self.summary(for: report)
+    }
+
+    static func summary(for report: ExecutionDurationReport?) -> String {
         guard let report else { return "not reported" }
         if let reason = report.unavailableReason, !reason.isEmpty {
             return reason
@@ -134,13 +212,19 @@ struct TokenUsageDurationDetailView: View {
         let active = TokenUsageFormatter.durationMs(report.completeActive.medianMs)
         let wallText = wall.isUnknown ? wall.display : wall.text
         let activeText = active.isUnknown ? active.display : active.text
-        return "Wall median \(wallText) · Active median \(activeText) (\(report.wall.coverage.measured)/\(report.wall.coverage.eligible))"
+        let wallCoverage = "\(report.wall.coverage.measured)/\(report.wall.coverage.eligible)"
+        let activeCoverage = "\(report.completeActive.coverage.measured)/\(report.completeActive.coverage.eligible)"
+        return "Wall median \(wallText) (\(wallCoverage)) · Active median \(activeText) (\(activeCoverage))"
     }
 
     @ViewBuilder
     private var detail: some View {
         if let report {
-            TokenUsageDurationReportBody(report: report)
+            ScrollView {
+                TokenUsageDurationReportBody(report: report)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: Self.expandedDetailMaxHeight)
         } else {
             Text("Duration not reported by this engine. Older engines omit this object; figures stay unknown rather than zero.")
                 .font(.callout)
@@ -172,7 +256,7 @@ struct TokenUsageDurationReportBody: View {
                     missing: "not reported (no turn-timing evidence)"
                 )
                 if let summary = report.activeTiming {
-                    Text(activeTimingLine(summary))
+                    Text(TokenUsageFormatter.activeTimingSummary(summary))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -194,7 +278,7 @@ struct TokenUsageDurationReportBody: View {
                     missing: "not reported (no host-timing evidence)"
                 )
                 if let since = report.hostTimingSinceEpochS {
-                    Text("Host-timing coverage starts \(TokenUsageFormatter.utcDateString(epochS: since)); earlier history is unknown.")
+                    Text("Host-timing coverage starts \(TokenUsageFormatter.utcTimestampString(epochS: since)); earlier history is unknown.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -208,8 +292,13 @@ struct TokenUsageDurationReportBody: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ForEach(report.outcomes, id: \.endReason) { outcome in
-                        Text("\(outcome.endReasonLabel) (\(outcome.endReason)): \(outcome.executions) exec(s); wall \(TokenUsageFormatter.durationDistribution(outcome.wall).display)")
-                            .font(.caption.monospacedDigit())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(outcome.endReasonLabel) (\(outcome.endReason)): \(outcome.executions) exec(s); wall \(TokenUsageFormatter.durationDistribution(outcome.wall).display)")
+                                .font(.caption.monospacedDigit())
+                            Text(TokenUsageFormatter.durationCoverage(outcome.wall.coverage))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if !report.groups.isEmpty {
@@ -240,9 +329,9 @@ struct TokenUsageDurationReportBody: View {
             Text("Correction diagnostics (bounds in ms; second-granularity execution timestamps)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            ForEach(report.timing.prefix(6), id: \.executionId) { row in
+            ForEach(report.timing.prefix(10), id: \.executionId) { row in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(row.executionId) / host \(row.timing.hostId): raw \(row.executionWallMs) ms; covered \(row.timing.coveredMs) ms, uncovered \(row.timing.uncoveredMs) ms")
+                    Text("\(row.executionId) / host \(row.timing.hostId): raw \(row.executionWallMs) ms; covered \(row.timing.coveredMs) ms, uncovered \(row.timing.uncoveredMs) ms; resolution \(row.timing.resolutionMs) ms")
                         .font(.caption.monospacedDigit())
                     Text("sleep-excluded: \(TokenUsageFormatter.durationCorrection(row.timing.wallExclSleep))")
                         .font(.caption)
@@ -250,10 +339,18 @@ struct TokenUsageDurationReportBody: View {
                     Text("sleep-and-engine-down-excluded: \(TokenUsageFormatter.durationCorrection(row.timing.wallExclSleepAndEngineDown))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text("engine unavailable: \(TokenUsageFormatter.durationTimingBounds(row.timing.engineUnavailableMinMs, row.timing.engineUnavailableMaxMs)) ms (before overlap union; diagnostic, not worker inactivity)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let activeTiming = row.activeTiming {
+                        Text("active timing: \(TokenUsageFormatter.executionActiveTiming(activeTiming))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
-            if report.timing.count > 6 {
-                Text("… \(report.timing.count - 6) more execution(s) omitted")
+            if report.timing.count > 10 {
+                Text("… \(report.timing.count - 10) more execution(s) omitted")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -304,43 +401,33 @@ struct TokenUsageDurationReportBody: View {
                     .foregroundStyle(.secondary)
             }
             if let summary = group.activeTiming {
-                Text(activeTimingLine(summary))
+                Text(TokenUsageFormatter.activeTimingSummary(summary))
                     .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(group.outcomes, id: \.endReason) { outcome in
+                Text("outcome \(outcome.endReason): \(outcome.executions) exec(s); wall \(TokenUsageFormatter.durationDistribution(outcome.wall).display) (\(TokenUsageFormatter.durationCoverage(outcome.wall.coverage)))")
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
         }
         .padding(.leading, 8)
     }
-
-    private func activeTimingLine(_ summary: ActiveTimingSummary) -> String {
-        var parts = [
-            "\(summary.executionsSleepClean) sleep-clean",
-            "\(summary.executionsSleepOverlapConfirmed) sleep-overlap confirmed (excluded from sleep-clean)",
-            "\(summary.executionsSleepOverlapUnknown) sleep-overlap unknown",
-        ]
-        if summary.executionsIncompleteTurns > 0 {
-            parts.append("\(summary.executionsIncompleteTurns) incomplete turns (\(summary.turnsIncomplete) turn(s))")
-        }
-        var turns: [String] = []
-        if summary.turnsAbsentBounds > 0 {
-            turns.append("\(summary.turnsAbsentBounds) absent bounds")
-        }
-        if summary.turnsPartialSleepBracket > 0 {
-            turns.append("\(summary.turnsPartialSleepBracket) partial sleep bracket")
-        }
-        if summary.turnsNested > 0 {
-            turns.append("\(summary.turnsNested) nested")
-        }
-        if turns.isEmpty {
-            return "Active timing: \(parts.joined(separator: ", "))"
-        }
-        return "Active timing: \(parts.joined(separator: ", ")) (turns: \(turns.joined(separator: ", ")))"
-    }
 }
 
 /// Experiments-tab card for actual-driver duration and operational guardrails.
 struct TokenUsageExperimentDurationView: View {
-    let outcomes: ExperimentExecutionOutcomes?
+    let availability: ExperimentDurationAvailability
+
+    init(availability: ExperimentDurationAvailability) {
+        self.availability = availability
+    }
+
+    /// Fixture / capture convenience: a nil object means the engine reply
+    /// simply omitted it.
+    init(outcomes: ExperimentExecutionOutcomes?) {
+        self.availability = outcomes.map(ExperimentDurationAvailability.reported) ?? .olderEngine
+    }
 
     var body: some View {
         ExperimentSectionCard {
@@ -352,10 +439,26 @@ struct TokenUsageExperimentDurationView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if let outcomes {
+                switch availability {
+                case .reported(let outcomes):
                     populated(outcomes)
-                } else {
+                case .loading:
+                    Text("Loading execution duration from the engine…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .failed(let message):
+                    Text("Execution duration could not be loaded: \(message)")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .olderEngine:
                     Text("Duration not reported by this engine. Older engines omit this object; figures stay unknown rather than zero.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .pending:
+                    Text("Execution duration is waiting for the experiment outcomes reply.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -367,12 +470,20 @@ struct TokenUsageExperimentDurationView: View {
 
     @ViewBuilder
     private func populated(_ outcomes: ExperimentExecutionOutcomes) -> some View {
-        Text("\(outcomes.basis) v\(outcomes.version) (as of \(TokenUsageFormatter.utcDateString(epochS: outcomes.report.asOfEpochS)))")
+        Text("\(outcomes.basis) v\(outcomes.version) (as of \(TokenUsageFormatter.utcTimestampString(epochS: outcomes.report.asOfEpochS)))")
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
-        Text("Window: \(TokenUsageFormatter.durationWindowBasisLabel(outcomes.report.windowBasis)). Guardrail instrumentation since: \(outcomes.guardrailsSinceEpochS.map { TokenUsageFormatter.utcDateString(epochS: $0) } ?? "unknown").")
+        Text("Window: \(TokenUsageFormatter.durationWindowBasisLabel(outcomes.report.windowBasis)). Guardrail instrumentation since: \(outcomes.guardrailsSinceEpochS.map { TokenUsageFormatter.utcTimestampString(epochS: $0) } ?? "unknown").")
             .font(.caption)
             .foregroundStyle(.secondary)
+        Text("Host-timing coverage starts \(outcomes.report.hostTimingSinceEpochS.map { TokenUsageFormatter.utcTimestampString(epochS: $0) } ?? "unknown"); earlier history is unknown.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        ForEach(outcomes.report.caveats, id: \.code) { caveat in
+            Text("Caveat \(caveat.code): \(caveat.executions) execution(s)")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
         Text("Deltas require \(outcomes.minMeasuredFamilies) distinct measured families per arm and at least \(String(format: "%.0f", 100.0 * (1.0 - outcomes.maxUnmeasuredShare)))% measured / started executions, including ongoing executions in the coverage denominator.")
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -415,6 +526,11 @@ struct TokenUsageExperimentDurationView: View {
                 Text("\(TokenUsageFormatter.durationMetricLabel(stat.metric)): \(TokenUsageFormatter.durationDistribution(stat).display) · \(families) measured families")
                     .font(.caption.monospacedDigit())
                 Text(TokenUsageFormatter.durationCoverage(stat.coverage))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let summary = d.activeTiming {
+                Text(TokenUsageFormatter.activeTimingSummary(summary))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

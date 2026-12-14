@@ -155,6 +155,7 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertTrue(loading.outcomeRows.allSatisfy { $0.treatment.isUnknown && $0.treatment.annotation == "loading" })
         XCTAssertTrue(loading.outcomeRows.allSatisfy { $0.control.isUnknown && $0.control.annotation == "loading" })
         XCTAssertFalse(loading.outcomeRows.contains { $0.treatment.annotation == "no merged families" })
+        XCTAssertEqual(loading.executionDurationsState, .loading)
 
         let unavailable = ExperimentComparisonBuilder.buildExperiment(
             key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false, outcomesLoading: false
@@ -164,6 +165,13 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertTrue(unavailable.outcomeRows.allSatisfy { $0.treatment.isUnknown && $0.treatment.annotation == "unavailable" })
         XCTAssertTrue(unavailable.outcomeRows.allSatisfy { $0.control.isUnknown && $0.control.annotation == "unavailable" })
         XCTAssertFalse(unavailable.outcomeRows.contains { $0.treatment.annotation == "no merged families" })
+        XCTAssertEqual(unavailable.executionDurationsState, .pending)
+
+        let failed = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false,
+            outcomesLoading: false, outcomesError: "socket lost"
+        )
+        XCTAssertEqual(failed.executionDurationsState, .failed("socket lost"))
 
         let sol = ExperimentComparisonBuilder.buildSolComparison(report: SolComparisonReport(arms: [], notes: []))
         XCTAssertNil(sol.treatmentFamilies)

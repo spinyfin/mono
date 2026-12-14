@@ -104,6 +104,10 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case durationEmpty = "duration-empty"
     /// Experiments tab with actual-driver duration, guardrails and deltas.
     case experimentsDuration = "experiments-duration"
+    /// Experiments duration card while outcomes are still loading.
+    case experimentsDurationLoading = "experiments-duration-loading"
+    /// Experiments duration card after the outcomes request failed.
+    case experimentsDurationFailed = "experiments-duration-failed"
     /// Experiments tab when an older engine omitted execution durations.
     case experimentsDurationUnavailable = "experiments-duration-unavailable"
 
@@ -123,7 +127,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 
     var isExperiments: Bool {
         switch self {
-        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors, .experimentsRegistry, .experimentsLoading, .experimentsDuration, .experimentsDurationUnavailable: return true
+        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors, .experimentsRegistry, .experimentsLoading, .experimentsDuration, .experimentsDurationLoading, .experimentsDurationFailed, .experimentsDurationUnavailable: return true
         default: return false
         }
     }
@@ -447,8 +451,7 @@ struct TokenUsageWindow: View {
         }
         if chatModel.tokenUsage.report != nil {
             TokenUsageDurationDetailView(
-                report: chatModel.tokenUsage.report?.duration,
-                initiallyExpanded: captureScene?.isDurationFixture == true
+                report: chatModel.tokenUsage.report?.duration
             )
         }
         if toolColumns != .tokens {
@@ -1348,7 +1351,8 @@ struct TokenUsageWindow: View {
                 masterSwitchOn: chatModel.experimentRegistry.masterSwitchOn,
                 estimateUsd: estimateUsd,
                 driverFilter: selectedExperimentDriver,
-                outcomesLoading: chatModel.experimentOutcomes.loading
+                outcomesLoading: chatModel.experimentOutcomes.loading,
+                outcomesError: chatModel.experimentOutcomes.error
             )
         }
     }

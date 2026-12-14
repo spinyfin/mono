@@ -424,6 +424,31 @@ swift_library(
 )
 
 macos_unit_test(
+    name = "TokenUsageDurationIntegrationTests",
+    size = "medium",
+    data = [
+        "//tools/boss/cli:boss",
+        "//tools/boss/engine/core:engine_fixture_test",
+    ],
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":token_usage_duration_integration_tests_lib"],
+)
+
+swift_library(
+    name = "token_usage_duration_integration_tests_lib",
+    testonly = True,
+    srcs = [
+        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
+        "Tests/EngineIntegration/NavigatorEngineFixture.swift",
+        "Tests/EngineIntegration/TokenUsageDurationIntegrationTests.swift",
+    ],
+    module_name = "TokenUsageDurationIntegrationTests",
+    deps = [":boss_mac_app_lib"],
+)
+
+macos_unit_test(
     name = "BossTestsCommentsTranscript",
     size = "small",
     env = XCODE_TEST_ENV,
