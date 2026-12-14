@@ -95,6 +95,12 @@ async fn rotation_fixture(enrolled_arms: Option<&str>, initial_context: Option<i
             .build(),
     )
     .unwrap();
+    // Size rotation and auto-compact apply to the terminal coordinator; pin
+    // the native chat flag off so recreate stays on tmux instead of Chat preflight.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG, false)
+        .unwrap();
     state
         .work_db
         .record_coordinator_tmux_spawn_intent_with_experiment_arms(

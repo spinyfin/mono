@@ -755,7 +755,7 @@ mod effort_tests {
         let guard_marker = boss_engine_driver::github_repo_admin_guard::GUARD_MARKER;
 
         for effort in [None, Some("default"), Some("high")] {
-            let cmd = coordinator_launch_command("claude", "opus", effort);
+            let cmd = coordinator_launch_command("claude", "opus", effort, None);
             assert!(
                 !cmd.contains("PreToolUse"),
                 "coordinator terminal launch must not install PreToolUse hooks: {cmd}"
