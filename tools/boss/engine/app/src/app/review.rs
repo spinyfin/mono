@@ -863,6 +863,8 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 AUTO_PR_MAINTENANCE_DISABLED_FOR_CONFLICT.to_owned()
             } else if is_conflict {
                 MERGE_REQUEST_SAVE_FAILED.to_owned()
+            } else if let Some(unanswered) = err.downcast_ref::<merge_when_ready::MergeNotAnswered>() {
+                unanswered.card_message()
             } else {
                 err.downcast_ref::<merge_when_ready::MergeFailure>()
                     .map(ToString::to_string)

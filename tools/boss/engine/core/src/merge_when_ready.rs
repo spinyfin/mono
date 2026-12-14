@@ -95,12 +95,13 @@ pub struct DirectMergeSuccess {
 /// was said about the PR, so a caller that must not give up on a person's
 /// request can try again, unlike a refusal (a head that moved, a PR that is
 /// not mergeable), which is GitHub's answer.
+///
+/// GitHub's retry deadline, when known, is annotated into the diagnostic
+/// as `x-ratelimit-reset:` / `retry-after:` lines for [`merge_retry_not_before`].
 #[derive(Debug)]
 pub struct MergeNotAnswered {
     message: String,
     pub head_sha: Option<String>,
-    /// Epoch seconds GitHub said not to retry before, when a reset was obtained.
-    pub not_before: Option<i64>,
 }
 
 impl std::fmt::Display for MergeNotAnswered {
@@ -116,7 +117,6 @@ impl MergeNotAnswered {
         Self {
             message: message.into(),
             head_sha: None,
-            not_before: None,
         }
     }
 }
@@ -149,16 +149,7 @@ pub async fn gh_merge_when_ready_matching_head(
     pr_url: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<DirectMergeSuccess> {
-    orchestrate(&GithubMergeClient, pr_url, expected_head_sha)
-        .await
-        .map_err(|err| match err.downcast_ref::<MergeFailure>() {
-            Some(MergeFailure::NotAnswered(message)) => anyhow::Error::new(MergeNotAnswered {
-                message: message.clone(),
-                head_sha: expected_head_sha.filter(|head| !head.is_empty()).map(str::to_owned),
-                not_before: None,
-            }),
-            _ => err,
-        })
+    orchestrate(&GithubMergeClient, pr_url, expected_head_sha).await
 }
 
 #[path = "merge_orchestration.rs"]
@@ -748,6 +739,28 @@ struct MergeProbe {
     review_decision: Option<String>,
 }
 
+fn error_from_probe_spawn(err: impl std::fmt::Display) -> anyhow::Error {
+    if merge_transient_retry_enabled() {
+        MergeNotAnswered::new(format!("Could not read PR before merge: {err}")).into()
+    } else {
+        MergeFailure::ProbeUnavailable.into()
+    }
+}
+
+async fn error_from_unsuccessful_probe(diagnostic: String) -> anyhow::Error {
+    if merge_transient_retry_enabled() && is_transient_gh_failure(&diagnostic) {
+        return MergeNotAnswered::new(retry::annotate_rate_limit_deadline(diagnostic).await).into();
+    }
+    let failure = MergeFailure::classify(&diagnostic);
+    if matches!(
+        failure,
+        MergeFailure::Permission | MergeFailure::Closed | MergeFailure::HeadChanged | MergeFailure::Conflict
+    ) {
+        return failure.into();
+    }
+    MergeFailure::ProbeAccessDenied.into()
+}
+
 async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
     let output = gh_scope(
         callers::MERGE_WHEN_READY,
@@ -762,24 +775,12 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
     .await
     .map_err(|err| {
         tracing::warn!(?err, "could not read PR before merge");
-        MergeNotAnswered::new(format!("Could not read PR before merge: {err}"))
+        error_from_probe_spawn(err)
     })?;
     if !output.status.success() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         tracing::warn!(stderr = %diagnostic, "could not read PR before merge");
-        if is_transient_gh_failure(&diagnostic) {
-            return Err(
-                MergeNotAnswered::new(retry::annotate_rate_limit_deadline(diagnostic.into_owned()).await).into(),
-            );
-        }
-        let failure = MergeFailure::classify(&diagnostic);
-        if matches!(
-            failure,
-            MergeFailure::Permission | MergeFailure::Closed | MergeFailure::HeadChanged | MergeFailure::Conflict
-        ) {
-            return Err(failure.into());
-        }
-        return Err(MergeFailure::ProbeAccessDenied.into());
+        return Err(error_from_unsuccessful_probe(diagnostic.into_owned()).await);
     }
     let probe: MergeProbe = serde_json::from_slice(&output.stdout).map_err(|_| MergeFailure::IncompletePr)?;
     if probe.head_ref_oid.is_empty() {

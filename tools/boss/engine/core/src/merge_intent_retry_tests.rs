@@ -37,27 +37,39 @@ async fn a_merge_github_never_answered_is_asked_for_again_on_the_next_settle() {
 }
 
 #[tokio::test]
-async fn remerge_unanswered_ends_immediately_when_transient_retry_kill_switch_is_off() {
+async fn remerge_unanswered_uses_five_try_allowance_when_transient_retry_kill_switch_is_off() {
     let f = fixture(APPROVED);
     let requested = f.request_accepted(APPROVED);
     f.attempt_ended();
     let repair = conflict_attempt(&f, APPROVED, "base");
     f.db.mark_conflict_resolution_succeeded(&repair, Some(APPROVED))
         .unwrap();
-    *f.github.unanswered.lock().unwrap() = 1;
-    crate::merge_when_ready::with_merge_transient_retry_enabled(false, f.settle()).await;
-    assert!(
-        f.standing().is_none(),
-        "kill switch off ends the request without retrying"
-    );
-    assert!(
-        f.db.merge_retry_due(&requested.id, boss_engine_utils::epoch_time::now_epoch_secs())
-            .unwrap(),
-        "no retry row should be scheduled when kill switch is off"
-    );
+    *f.github.unanswered.lock().unwrap() = u32::MAX;
+    crate::merge_when_ready::with_merge_transient_retry_enabled(false, async {
+        f.settle().await;
+        assert_eq!(
+            f.standing().unwrap().id,
+            requested.id,
+            "an outage does not cancel the click on the first unanswered attempt"
+        );
+        assert!(
+            f.db.merge_retry_due(&requested.id, boss_engine_utils::epoch_time::now_epoch_secs())
+                .unwrap(),
+            "no retry row should be scheduled when kill switch is off"
+        );
+        for _ in 1..MAX_UNANSWERED_REMERGES {
+            assert!(f.standing().is_some());
+            f.settle().await;
+        }
+    })
+    .await;
+    assert!(f.standing().is_none());
     let shown = f.on_card().unwrap();
     assert_eq!(shown.status, MERGE_INTENT_LAPSED);
-    assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_REMERGE_REFUSED));
+    assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_REMERGE_UNANSWERED));
+    let sentence = shown.detail.unwrap();
+    assert!(sentence.contains("did not answer 5 automatic requests"), "{sentence}");
+    assert!(!sentence.contains("refused"), "{sentence}");
 }
 
 #[tokio::test]

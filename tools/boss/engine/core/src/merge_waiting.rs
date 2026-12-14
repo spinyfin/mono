@@ -45,6 +45,20 @@ fn github_merge_state_ready(status: &str) -> bool {
     matches!(status.to_ascii_uppercase().as_str(), "CLEAN" | "UNSTABLE" | "HAS_HOOKS")
 }
 
+/// Once the scheduled retry time has passed, a card still waiting for CI or
+/// mergeability must not keep showing a time in the past.
+fn resume_after_stale_retry(db: &WorkDb, intent_id: &str) -> Result<ResumeOutcome> {
+    Ok(
+        if super::merge_transient_retry_enabled()
+            && db.clear_due_merge_retry_detail(intent_id, boss_engine_utils::epoch_time::now_epoch_secs())?
+        {
+            ResumeOutcome::Progressed
+        } else {
+            ResumeOutcome::Unchanged
+        },
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResumeOutcome {
     Unchanged,
@@ -190,7 +204,7 @@ async fn resume(
         );
     }
     if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
-        return Ok(ResumeOutcome::Unchanged);
+        return resume_after_stale_retry(db, &intent.id);
     }
     // Definite refusals pause now with a plain-language reason.
     let state = probe.raw_merge_state_status.to_ascii_uppercase();
@@ -221,7 +235,7 @@ async fn resume(
             s.unsettled
         });
         if unsettled <= UNSETTLED_SWEEP_LIMIT {
-            return Ok(ResumeOutcome::Unchanged);
+            return resume_after_stale_retry(db, &intent.id);
         }
     }
     // Recheck the durable approval immediately before the external side effect.
@@ -312,7 +326,7 @@ async fn resume(
                 unsettled,
                 "mergeability still UNKNOWN after refusal; keeping waiting request active",
             );
-            Ok(ResumeOutcome::Unchanged)
+            resume_after_stale_retry(db, &intent.id)
         }
         // GitHub refused for a conflict the probe had not yet shown, or for failed checks.
         Err(err)

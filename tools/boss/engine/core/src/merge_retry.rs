@@ -46,10 +46,10 @@ pub fn schedule_merge_retry(db: &WorkDb, intent_id: &str, error: &MergeNotAnswer
     db.schedule_github_merge_retry(intent_id, now, merge_retry_not_before(error, now), error.retry_reason())
 }
 
-/// Earliest time this error may be retried, using deadlines from its response.
+/// Earliest time this error may be retried, using deadlines annotated into
+/// the diagnostic (`retry-after:` / `x-ratelimit-reset:`).
 pub fn merge_retry_not_before(error: &MergeNotAnswered, now: i64) -> i64 {
-    let text = error.to_string().to_ascii_lowercase();
-    server_deadline(&text, now).max(error.not_before.unwrap_or(0))
+    server_deadline(&error.to_string().to_ascii_lowercase(), now)
 }
 
 fn is_secondary_limit(message: &str) -> bool {
@@ -63,6 +63,15 @@ impl MergeNotAnswered {
             "GitHub rate limit"
         } else {
             "GitHub temporarily unavailable"
+        }
+    }
+
+    /// Plain-language card/toast sentence when a retry is not being scheduled.
+    pub fn card_message(&self) -> String {
+        if boss_github::availability::is_rate_limit_failure(&self.to_string()) {
+            "GitHub is rate-limiting this merge; try again shortly.".to_owned()
+        } else {
+            "GitHub is temporarily unavailable; try merging again shortly.".to_owned()
         }
     }
 }
@@ -180,6 +189,18 @@ mod tests {
             Some(1798761600)
         );
         assert_eq!(parse_github_rate_limit_reset(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn unanswered_card_message_names_the_cause() {
+        assert_eq!(
+            MergeNotAnswered::new("GraphQL: API rate limit already exceeded").card_message(),
+            "GitHub is rate-limiting this merge; try again shortly."
+        );
+        assert_eq!(
+            MergeNotAnswered::new("HTTP 502: Bad Gateway").card_message(),
+            "GitHub is temporarily unavailable; try merging again shortly."
+        );
     }
 
     #[tokio::test]
