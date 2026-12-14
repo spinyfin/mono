@@ -1239,7 +1239,7 @@ fn deferred_scope_and_design_insert_responses_match_later_reads() {
     assert_creation_matches_reads(&db, &design);
     let conn = db.connect().unwrap();
     let execution_id = next_id("exec");
-    conn.execute("INSERT INTO work_executions(id, work_item_id, kind, status, priority, created_at) VALUES (?1, ?2, 'task_implementation', 'completed', 0, ?3)", params![execution_id, design.id, now_string()]).unwrap();
+    conn.execute("INSERT INTO work_executions(id, work_item_id, repo_remote_url, kind, status, priority, created_at) VALUES (?1, ?2, ?4, 'task_implementation', 'completed', 0, ?3)", params![execution_id, design.id, now_string(), "git@github.com:acme/widget.git"]).unwrap();
     let line = crate::deferred_scope::marker_line("Improve source handling", "A separate capability");
     let followup =
         crate::deferred_scope::create_followup_in_tx(&conn, None, &execution_id, "source-provenance", &line).unwrap();
