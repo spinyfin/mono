@@ -14,6 +14,9 @@ pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum combined size of `Spawn.prompt_utf8` and `Spawn.settings_json`.
 pub const MAX_SPAWN_BYTES: usize = 512 * 1024;
 
+/// Maximum size of a host-scoped `FeatureFlags.toml` replica payload.
+pub const MAX_FEATURE_FLAGS_TOML_BYTES: usize = 64 * 1024;
+
 /// Maximum size of one hook or proposal payload (tool input/response JSON,
 /// canonical proposal JSON, worker-API reply JSON).
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;

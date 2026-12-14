@@ -368,13 +368,40 @@ fn state_path_for(path: &Path) -> Option<PathBuf> {
 }
 
 /// Mutable runtime state of [`FeatureFlagsStore`], kept under a single mutex
-/// so override values, state-since records, and change generations always
-/// update atomically with no lock-ordering hazards.
-#[derive(Debug, Default)]
+/// so override values, state-since records, change generations, and replica
+/// snapshot generations always update atomically with no lock-ordering hazards.
+#[derive(Debug)]
 struct StoreState {
     overrides: HashMap<String, bool>,
     state_since: HashMap<String, FlagStateRecord>,
     generations: HashMap<String, u64>,
+    /// Monotonic snapshot counter seeded from the wall clock in microseconds
+    /// and advanced on every persisted write (and `load`), so remote spokes
+    /// reject stale snapshots that arrive out of order — including pre-restart
+    /// commands replayed after a hub restart.
+    snapshot_generation: u64,
+}
+
+impl Default for StoreState {
+    fn default() -> Self {
+        Self {
+            overrides: HashMap::new(),
+            state_since: HashMap::new(),
+            generations: HashMap::new(),
+            snapshot_generation: wall_clock_snapshot_generation(),
+        }
+    }
+}
+
+fn wall_clock_snapshot_generation() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX))
+        .max(1)
+}
+
+fn bump_snapshot_generation(current: &mut u64) {
+    *current = current.saturating_add(1).max(wall_clock_snapshot_generation());
 }
 
 /// Thread-safe store. Holds an in-memory map of overrides keyed by
@@ -459,6 +486,28 @@ impl FeatureFlagsStore {
         (self.clock.0)()
     }
 
+    /// Current on-disk override map as TOML bytes. A missing file is empty
+    /// (every flag at its registry default). Used to ship a replica to remote
+    /// workers so PreToolUse hooks honour live kill-switch toggles.
+    pub fn toml_bytes(&self) -> Result<Vec<u8>> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err).with_context(|| format!("read feature flags file: {}", self.path.display())),
+        }
+    }
+
+    /// Atomically snapshot the current override file bytes together with a
+    /// monotonic generation number. Holding `self.inner` ensures the returned
+    /// generation matches the bytes on disk across concurrent `set`/`unset`
+    /// calls.
+    pub fn snapshot_toml(&self) -> Result<(u64, Vec<u8>)> {
+        let guard = self.inner.lock().expect("feature-flags lock poisoned");
+        let generation = guard.snapshot_generation;
+        let bytes = self.toml_bytes()?;
+        Ok((generation, bytes))
+    }
+
     /// Re-read the file into memory. Missing file = empty overrides
     /// (every flag is at its registry default). A parse error returns
     /// `Err` without touching the in-memory map — callers should log
@@ -524,6 +573,7 @@ impl FeatureFlagsStore {
             let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
             inner.overrides = loaded_overrides;
             inner.state_since = reconciled.clone();
+            bump_snapshot_generation(&mut inner.snapshot_generation);
         }
 
         if changed
@@ -676,6 +726,7 @@ impl FeatureFlagsStore {
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
+        bump_snapshot_generation(&mut inner.snapshot_generation);
         Ok(())
     }
 
@@ -721,6 +772,7 @@ impl FeatureFlagsStore {
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
+        bump_snapshot_generation(&mut inner.snapshot_generation);
         Ok(true)
     }
 

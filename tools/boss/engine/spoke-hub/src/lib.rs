@@ -11,18 +11,20 @@
 //! the receipt, and [`projection::Projector`] applies them to work state on its
 //! own cursor. See that module for what makes an effect happen once.
 
+mod feature_flags;
 mod network_probe;
 pub use network_probe::NetworkProbeOutcome;
 pub mod projection;
 mod serve;
 mod store;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, atomic::AtomicU64};
 
 use boss_host_enrollment::HostCredentials;
 use boss_spoke_stream::{Config, StreamManager};
 use boss_work_db::WorkDb;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 pub use serve::{HubListener, server_tls};
 pub use store::{WorkDbOutbox, WorkDbSink};
@@ -35,6 +37,12 @@ pub struct HubStream {
     credentials: Arc<HostCredentials>,
     /// Notified after each committed record; the projector's prompt to apply it.
     projection_wake: Arc<Notify>,
+    /// Per-host serialization locks for feature-flag replica pushes so two
+    /// concurrent mutations cannot append snapshots in reverse order.
+    feature_flags_host_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Monotonic suffix for feature-flags command IDs so rapid pushes within
+    /// the same nanosecond never collide.
+    feature_flags_seq: Arc<AtomicU64>,
 }
 
 impl HubStream {
@@ -50,6 +58,8 @@ impl HubStream {
             manager,
             credentials,
             projection_wake,
+            feature_flags_host_locks: Arc::new(Mutex::new(HashMap::new())),
+            feature_flags_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 

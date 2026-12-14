@@ -42,6 +42,42 @@ const SESSION_SCHEMA_ENV: &str = "BOSS_SESSION_SCHEMA";
 const RUN_ID_ENV: &str = "BOSS_RUN_ID";
 const SPAWN_TOKEN_OPTION: &str = "@boss_spawn_token";
 pub const EVENT_SPOOL_ENV: &str = "BOSS_EVENT_SPOOL";
+/// Write the hub-supplied feature-flag replica next to the spoke's own events
+/// socket and drop the TOML/generation payload from the worker environment.
+/// Any wire `BOSS_FEATURE_FLAGS_PATH` is ignored so the spoke exclusively owns
+/// the path; `BOSS_FEATURE_FLAGS_PATH` is then set to the spoke's replica path
+/// so Codex and other process-env readers honour live toggles.
+pub(crate) fn materialise_feature_flags_replica(
+    environment: &mut BTreeMap<String, String>,
+    events_socket: Option<&Path>,
+    last_generation: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<()> {
+    let toml = environment.remove(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV);
+    let generation = environment
+        .remove(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    environment.remove(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV);
+    let Some(events_socket) = events_socket else {
+        return Ok(());
+    };
+    let path = boss_engine_driver::github_repo_admin_guard::replica_path(events_socket);
+    if let Some(toml) = toml {
+        boss_engine_driver::github_repo_admin_guard::apply_replica_if_fresh(
+            &path,
+            toml.as_bytes(),
+            generation,
+            last_generation,
+        )
+        .with_context(|| format!("write feature-flags replica {}", path.display()))?;
+    }
+    environment.insert(
+        boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.to_owned(),
+        path.display().to_string(),
+    );
+    Ok(())
+}
+
 pub const HOST_ENV_DENY: &[&str] = &[
     "BOSS_CODEX_HOMES_DIR",
     "BOSS_GROK_HOMES_DIR",
@@ -52,6 +88,7 @@ pub const HOST_ENV_DENY: &[&str] = &[
     "BOSS_SOCKET_PATH",
     "BOSS_BIN",
     "BOSS_EVENTS_SOCKET",
+    boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV,
     EVENT_SPOOL_ENV,
 ];
 
@@ -155,6 +192,12 @@ pub trait ExecutionStore: Send + Sync {
     }
     fn prune_observation_sources(&self, _record: &ExecutionRecord) -> Result<()> {
         Ok(())
+    }
+    /// Shared monotonic generation of the last feature-flags replica written on
+    /// this host, so an older `Spawn` payload cannot overwrite a newer live
+    /// `FeatureFlags` push.
+    fn feature_flags_generation(&self) -> Option<&std::sync::atomic::AtomicU64> {
+        None
     }
 }
 
@@ -484,6 +527,10 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
                     &config.forwarder_binary,
                 )
                 .map_err(anyhow::Error::msg)?;
+                boss_engine_driver::github_repo_admin_guard::with_remote_flags_path_in_settings(
+                    &mut settings,
+                    &config.events_socket_path,
+                );
                 spawn.settings_json = serde_json::to_vec(&settings)?;
                 None
             }
@@ -552,6 +599,11 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
             environment.insert("BOSS_BIN".into(), binary.display().to_string());
         }
         insert_color_environment(&mut environment);
+        materialise_feature_flags_replica(
+            &mut environment,
+            self.store.observation_paths().as_ref().map(|(s, _)| s.as_path()),
+            self.store.feature_flags_generation(),
+        )?;
         environment.insert(TMUX_SPAWN_TOKEN_ENV.to_owned(), record.spawn_token.clone());
         environment.insert(SESSION_SCHEMA_ENV.to_owned(), SESSION_SCHEMA.to_owned());
         environment.insert(RUN_ID_ENV.to_owned(), record.execution_id.clone());

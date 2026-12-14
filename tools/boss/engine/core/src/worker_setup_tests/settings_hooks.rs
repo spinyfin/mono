@@ -494,31 +494,29 @@ fn github_repo_admin_guard_denials_avoid_internal_vocabulary() {
 }
 
 #[test]
-fn github_repo_admin_guard_kill_switch_omits_hook_in_local_and_remote_settings() {
+fn github_repo_admin_guard_is_always_wired_and_remote_points_at_the_replica() {
     let input = sample_input();
-    let has_guard = |rendered: &str| -> bool {
+    let guard_command = |rendered: &str| -> String {
         let parsed: serde_json::Value = serde_json::from_str(rendered).unwrap();
-        parsed["hooks"]["PreToolUse"].as_array().unwrap().iter().any(|e| {
-            e["hooks"][0]["command"]
-                .as_str()
-                .is_some_and(|c| c.contains(boss_engine_driver::github_repo_admin_guard::GUARD_MARKER))
-        })
+        parsed["hooks"]["PreToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["hooks"][0]["command"].as_str())
+            .find(|c| c.contains(boss_engine_driver::github_repo_admin_guard::GUARD_MARKER))
+            .expect("github_repo_admin_guard must stay armed")
+            .to_owned()
     };
-    assert!(has_guard(&render_settings_json(&input, &ClaudeDriver)));
-    assert!(has_guard(&render_remote_settings_json(&input, &ClaudeDriver)));
-
-    let disabled = crate::driver::LaunchOptions {
-        disable_github_repo_admin_guard: true,
-        ..crate::driver::LaunchOptions::default()
-    };
-    assert!(!has_guard(&render_settings_json_with_options(
-        &input,
-        &ClaudeDriver,
-        &disabled
-    )));
-    assert!(!has_guard(&render_remote_settings_json_with_options(
-        &input,
-        &ClaudeDriver,
-        &disabled
-    )));
+    let local = guard_command(&render_settings_json(&input, &ClaudeDriver));
+    assert!(
+        local.contains("BOSS_FEATURE_FLAGS_PATH=") && local.contains("feature-flags.toml"),
+        "{local}"
+    );
+    let remote = guard_command(&render_remote_settings_json(&input, &ClaudeDriver));
+    // Remote settings leave BOSS_FEATURE_FLAGS_PATH unset so the spoke owns the
+    // replica path (derived from its own events.sock) and SSH stays fail-closed.
+    assert!(
+        !remote.contains("BOSS_FEATURE_FLAGS_PATH="),
+        "remote settings must not bake a hub-configured replica path: {remote}"
+    );
 }

@@ -691,3 +691,42 @@ async fn network_probe_requires_its_optional_contract_before_submission() {
         }
     }
 }
+
+#[tokio::test]
+async fn feature_flags_requires_its_optional_contract_before_submission() {
+    for supported in [false, true] {
+        let fx = Fixture::new().await;
+        let mut hello = hello();
+        hello.features.retain(|f| f.name != "feature-flags");
+        if supported {
+            hello.features.push(boss_protocol_spoke::v1::Feature {
+                name: "feature-flags".into(),
+                revision: 1,
+            });
+        }
+        let mut peer = fx.connect(hello).await.unwrap();
+        peer.welcome().await;
+        let mut flags = command("flags");
+        flags.run = None;
+        flags.body = Some(command::Body::FeatureFlags(boss_protocol_spoke::v1::FeatureFlags {
+            toml: b"github_repo_admin_guard = false\n".to_vec(),
+            generation: 1,
+        }));
+        if supported {
+            let manager = fx.manager.clone();
+            let waiting =
+                tokio::spawn(async move { manager.command("host", CommandAdmission::Recovery, flags, STEP).await });
+            peer.next().await.expect("feature-flags delivered");
+            waiting.abort();
+            assert_eq!(fx.store.outbox.lock().unwrap().commands.len(), 1);
+        } else {
+            assert_eq!(
+                fx.manager
+                    .command("host", CommandAdmission::Recovery, flags, STEP)
+                    .await,
+                Err(CommandOutcome::Invalid)
+            );
+            assert!(fx.store.outbox.lock().unwrap().commands.is_empty());
+        }
+    }
+}

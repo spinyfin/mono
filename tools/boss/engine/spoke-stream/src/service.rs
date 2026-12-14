@@ -252,6 +252,7 @@ impl StreamManager {
         drop(gate);
         tx.try_send(Ok(frame(session.generation, hub_frame::Body::Welcome(welcome))))
             .expect("empty channel");
+        let connected_host = session.host_id.clone();
         let driver = Driver::builder()
             .manager(self.clone())
             .host(host)
@@ -268,6 +269,7 @@ impl StreamManager {
             .command_through(journal.received)
             .build();
         tokio::spawn(driver.run(identity, events, permit));
+        let _ = self.0.connected.send(connected_host);
         Ok(Response::new(Output { rx, active, terminal }))
     }
 }

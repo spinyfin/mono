@@ -370,6 +370,13 @@ fn set_persists_only_to_target_path() {
     assert!(on_disk.contains("false"));
     // Temp file must have been cleaned up by the rename.
     assert!(!tmp.path().join("feature-flags.toml.tmp").exists());
+    assert_eq!(store.toml_bytes().unwrap(), on_disk.into_bytes());
+}
+
+#[test]
+fn toml_bytes_is_empty_when_the_file_is_missing() {
+    let (_tmp, store) = local_plain_store();
+    assert!(store.toml_bytes().unwrap().is_empty());
 }
 
 #[test]
@@ -534,6 +541,39 @@ fn experiment_control_failed_persistence_changes_neither_flag() {
             format!("{name} is not an experiment.")
         );
     }
+}
+#[test]
+fn snapshot_toml_advances_generation_monotonically_on_each_write() {
+    let (_tmp, store) = local_plain_store();
+    let (g0, b0) = store.snapshot_toml().unwrap();
+    assert!(g0 >= 1);
+    assert!(b0.is_empty());
+
+    store.set(LOCAL_FLAG, false).unwrap();
+    let (g1, b1) = store.snapshot_toml().unwrap();
+    assert!(g1 > g0);
+    assert!(String::from_utf8_lossy(&b1).contains(&format!("{LOCAL_FLAG} = false")));
+
+    store.unset(LOCAL_FLAG).unwrap();
+    let (g2, b2) = store.snapshot_toml().unwrap();
+    assert!(g2 > g1);
+    assert!(!String::from_utf8_lossy(&b2).contains(LOCAL_FLAG));
+}
+
+#[test]
+fn snapshot_generation_advances_across_store_restart() {
+    let (_tmp, store1) = local_plain_store();
+    for _ in 0..40 {
+        store1.set(LOCAL_FLAG, false).unwrap();
+    }
+    let (pre_restart, _) = store1.snapshot_toml().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let store2 = reopened(&store1);
+    let (post_restart, _) = store2.snapshot_toml().unwrap();
+    assert!(
+        post_restart > pre_restart,
+        "restarted store generation ({post_restart}) must exceed pre-restart generation ({pre_restart})"
+    );
 }
 
 fn clocked_store(

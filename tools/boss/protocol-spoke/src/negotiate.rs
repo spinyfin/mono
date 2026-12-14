@@ -41,6 +41,7 @@ pub mod feature {
     pub const ARTIFACT: &str = "artifact";
     pub const PANE_CAPTURE: &str = "pane-capture";
     pub const NETWORK_PROBE: &str = "network-probe";
+    pub const FEATURE_FLAGS: &str = "feature-flags";
     pub const UPGRADE: &str = "upgrade";
     pub const WORKSPACE_RESET_RELEASE: &str = "workspace-reset-release";
     /// `Spawn.effort`, `structured_output_kind` and `pr_url_output`. A peer
@@ -113,6 +114,10 @@ pub fn management_contracts() -> Contracts {
         name: feature::NETWORK_PROBE.into(),
         revision: 1,
     });
+    contracts.features.push(Feature {
+        name: feature::FEATURE_FLAGS.into(),
+        revision: 1,
+    });
     contracts
 }
 
@@ -137,8 +142,9 @@ pub fn executor_contracts() -> Contracts {
 
 /// Negotiated per connection when both sides offer them; a mixed-version
 /// connection keeps execution without them.
-pub const OPTIONAL_FEATURES: [&str; 6] = [
+pub const OPTIONAL_FEATURES: [&str; 7] = [
     feature::NETWORK_PROBE,
+    feature::FEATURE_FLAGS,
     feature::PANE_CAPTURE,
     feature::UPGRADE,
     feature::WORKSPACE_RESET_RELEASE,

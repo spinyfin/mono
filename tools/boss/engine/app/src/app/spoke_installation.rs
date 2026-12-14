@@ -28,6 +28,7 @@ struct HostPaths {
 struct Composer {
     db: WorkDb,
     hosts: BTreeMap<String, HostPaths>,
+    feature_flags: Option<Arc<boss_feature_flags::FeatureFlagsStore>>,
 }
 
 #[async_trait]
@@ -62,6 +63,7 @@ impl SpawnComposer for Composer {
                         .bazel_workspace(paths.bazel_workspace)
                         .build(),
                 )
+                .maybe_replica_feature_flags(self.feature_flags.as_deref())
                 .build(),
         )
         .await?;
@@ -141,6 +143,7 @@ impl Prepared {
         self,
         inner: Arc<dyn HostAdapterProvider>,
         signals: Arc<dyn boss_execution_contracts::DriverSignals>,
+        feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
     ) -> Arc<dyn HostAdapterProvider> {
         let Self { db, bound, hosts } = self;
         let custody_db = db.clone();
@@ -148,7 +151,11 @@ impl Prepared {
             inner,
             bound.stream.manager().clone(),
             Arc::new(db.clone()),
-            Arc::new(Composer { db, hosts }),
+            Arc::new(Composer {
+                db,
+                hosts,
+                feature_flags: Some(Arc::clone(&feature_flags)),
+            }),
             SpokeAdapterConfig::builder().build(),
             signals,
         ));
@@ -159,6 +166,18 @@ impl Prepared {
                 custody_db, root,
             )));
         }
+        let sync_stream = bound.stream.clone();
+        boss_task_scope::spawn(async move {
+            sync_stream
+                .sync_feature_flags_on_connect(move || match feature_flags.snapshot_toml() {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(err) => {
+                        tracing::warn!(?err, "feature-flags: could not snapshot overrides for connected spoke");
+                        None
+                    }
+                })
+                .await;
+        });
         boss_task_scope::spawn(async move {
             if let Err(error) = bound.serve().await {
                 tracing::error!(error = %error, "spoke listener stopped");
@@ -288,6 +307,7 @@ mod tests {
         let missing = Composer {
             db: db.clone(),
             hosts: BTreeMap::new(),
+            feature_flags: None,
         }
         .compose(
             SpawnInput::builder()
@@ -314,18 +334,22 @@ mod tests {
                 bazel_workspace: true,
             },
         );
-        let composed = Composer { db, hosts }
-            .compose(
-                SpawnInput::builder()
-                    .worker_id("worker")
-                    .execution(&execution)
-                    .work_item(&item)
-                    .assignment(&assignment)
-                    .workspace(workspace.path())
-                    .build(),
-            )
-            .await
-            .expect("production composer should compose when host paths are present");
+        let composed = Composer {
+            db,
+            hosts,
+            feature_flags: None,
+        }
+        .compose(
+            SpawnInput::builder()
+                .worker_id("worker")
+                .execution(&execution)
+                .work_item(&item)
+                .assignment(&assignment)
+                .workspace(workspace.path())
+                .build(),
+        )
+        .await
+        .expect("production composer should compose when host paths are present");
         assert!(!composed.spawn.prompt_utf8.is_empty());
         assert_eq!(composed.outcome.wait_state, RunWaitState::WorkerPaneAlive);
         let spawn_config = composed
@@ -336,5 +360,88 @@ mod tests {
         assert_eq!(spawn_config.experiment_arms.as_deref(), Some("{}"));
         assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
         assert_eq!(spawn_config.investigation_routing_qualifies, Some(false));
+    }
+
+    #[tokio::test]
+    async fn production_composer_does_not_enrol_spoke_workers_in_running_experiments() {
+        let workspace = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(workspace.path().join("work.db")).unwrap();
+        let product = boss_work_db::test_support::create_test_product(&db);
+        let mut task = boss_work_db::test_support::create_test_chore(&db, &product.id, "Experiment isolation");
+        task.driver = Some("claude".into());
+        task.effort_level = Some(boss_protocol::EffortLevel::Small);
+        task.description = "Verify spoke launches are never enrolled in experiments.".into();
+        let mut execution = boss_work_db::test_support::create_ready_chore_execution(&db, &task.id);
+        execution.status = boss_protocol::ExecutionStatus::Running;
+        execution.repo_remote_url = "git@github.com:org/repo.git".into();
+        execution.workspace_path = Some(workspace.path().to_string_lossy().into_owned());
+        let item = boss_protocol::WorkItem::Chore(task);
+        let assignment = boss_work_db::SpokeAssignment {
+            execution_id: execution.id.clone(),
+            assignment_generation: 1,
+            run_id: "exec_exp_iso-g1".into(),
+            spawn_token: "token".into(),
+            host_id: "spoke".into(),
+            repo_id: Some("repo".into()),
+            workspace_id: Some("ws".into()),
+            lease_id: Some("lease".into()),
+            display_path: Some("/remote/ws".into()),
+            pane_pid: None,
+            resolved: false,
+        };
+        let feature_flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+            workspace.path().join("feature-flags.toml"),
+        ));
+        feature_flags.set("token_experiments", true).unwrap();
+        feature_flags.set("slim_worker_brief", true).unwrap();
+        feature_flags.set("slim_worker_brief_ab_split", false).unwrap();
+        feature_flags
+            .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
+            .unwrap();
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "spoke".into(),
+            HostPaths {
+                events_socket: std::path::PathBuf::from("/spoke/events.sock"),
+                bazel_workspace: true,
+            },
+        );
+        let composed = Composer {
+            db,
+            hosts,
+            feature_flags: Some(feature_flags),
+        }
+        .compose(
+            SpawnInput::builder()
+                .worker_id("worker")
+                .execution(&execution)
+                .work_item(&item)
+                .assignment(&assignment)
+                .workspace(workspace.path())
+                .build(),
+        )
+        .await
+        .expect("production composer should compose with a feature-flags store");
+        let spawn_config = composed
+            .outcome
+            .spawn_config
+            .expect("spoke composer must return SpawnConfig");
+        assert_eq!(
+            spawn_config.experiment_arms.as_deref(),
+            Some("{}"),
+            "spoke workers must not enrol in running experiments"
+        );
+        assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
+        let replica_toml = composed
+            .spawn
+            .env
+            .iter()
+            .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV)
+            .map(|env| env.value.as_str())
+            .expect("replica TOML must still be shipped to the spoke");
+        assert!(
+            replica_toml.contains("github_repo_admin_guard = false"),
+            "persisted guard override must still propagate: {replica_toml:?}"
+        );
     }
 }

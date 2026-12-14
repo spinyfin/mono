@@ -9,17 +9,20 @@
 //! issue, check, and release workflows remain allowed.
 //!
 //! Runtime kill switch: controlled by the `github_repo_admin_guard` feature
-//! flag (default ON). For local workers on every driver (Claude, Codex, Agy,
-//! Grok, Kiro), the hook command receives `BOSS_FEATURE_FLAGS_PATH` pointing
-//! at the resolved feature-flags file, so flipping the flag off via
-//! `bossctl flags set github_repo_admin_guard false` disables enforcement at
-//! runtime with no code change, DB edit, or worker restart. Remote workers
-//! honor the same flag at spawn time via
-//! `LaunchOptions::disable_github_repo_admin_guard` (toggling the flag does
-//! not reach already-running remote workers; they pick up the new value on
-//! respawn).
+//! flag (default ON). The hook is always installed. It reads
+//! `BOSS_FEATURE_FLAGS_PATH` on every PreToolUse, so flipping the flag via
+//! `bossctl flags set github_repo_admin_guard false` (or unsetting it) takes
+//! effect at the next tool call with no code change, DB edit, or worker
+//! restart. Local workers point at the resolved feature-flags file. Spoke
+//! remote workers point at a replica next to the events socket
+//! ([`replica_path`]); the spoke writes that replica from the `Spawn` payload
+//! and updates it when the hub pushes the host-scoped `FeatureFlags` command
+//! on flag changes. SSH remote workers receive no `BOSS_FEATURE_FLAGS_PATH`
+//! and no replica, so their hook fails closed and keeps the guard enabled
+//! regardless of the flag. Spoke workers spawned before this replica existed
+//! still need a respawn.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use boss_ssh_transport::shell_quote;
@@ -27,6 +30,17 @@ use boss_ssh_transport::shell_quote;
 /// Environment variable naming the engine's `feature-flags.toml` file so the
 /// guard honors runtime toggles of [`GITHUB_REPO_ADMIN_GUARD_FLAG`].
 pub const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
+
+/// Spawn.env payload carrying the current override TOML so a remote host can
+/// materialise [`replica_path`] before the worker's first PreToolUse. Stripped
+/// from the worker process environment after the file is written.
+pub const FEATURE_FLAGS_TOML_ENV: &str = "BOSS_FEATURE_FLAGS_TOML";
+
+/// Spawn.env payload carrying the monotonic snapshot generation for
+/// [`FEATURE_FLAGS_TOML_ENV`], so an older `Spawn` payload cannot overwrite a
+/// newer live `FeatureFlags` push on the spoke. Stripped from the worker
+/// process environment after the replica is materialised.
+pub const FEATURE_FLAGS_GENERATION_ENV: &str = "BOSS_FEATURE_FLAGS_GENERATION";
 
 /// Feature-flag key checked in `feature-flags.toml`. Matches
 /// `boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`.
@@ -50,9 +64,102 @@ pub fn script() -> &'static str {
     &RENDERED_SCRIPT
 }
 
+/// Replica of `feature-flags.toml` living beside a remote events socket, so
+/// PreToolUse hooks on that host read the same override map the engine store
+/// persists. `/path/events.sock` → `/path/events.feature-flags.toml`.
+pub fn replica_path(events_socket: &Path) -> PathBuf {
+    events_socket.with_extension("feature-flags.toml")
+}
+
+/// Prefix a remote hook command with `BOSS_FEATURE_FLAGS_PATH` pointing at
+/// [`replica_path`]. Commands that already assign the env var, or that are
+/// not this guard, are returned unchanged. The guard script body mentions
+/// the env var name, so the skip looks for the assignment form (`NAME=`).
+pub fn with_remote_flags_path(command: &str, events_socket: &Path) -> String {
+    if !command.contains(GUARD_MARKER) || command.contains(&format!("{FEATURE_FLAGS_PATH_ENV}=")) {
+        return command.to_owned();
+    }
+    format!(
+        "{FEATURE_FLAGS_PATH_ENV}={} {command}",
+        shell_quote(&replica_path(events_socket).display().to_string()),
+    )
+}
+
+/// Prefix every `PreToolUse` guard hook in `settings` with the spoke's own
+/// `BOSS_FEATURE_FLAGS_PATH` derived from `events_socket`. Called on the spoke
+/// so the spoke owns the replica path and live `FeatureFlags` pushes write to
+/// the exact file every hook reads.
+pub fn with_remote_flags_path_in_settings(settings: &mut serde_json::Value, events_socket: &Path) {
+    let Some(entries) = settings
+        .get_mut("hooks")
+        .and_then(|hooks| hooks.get_mut("PreToolUse"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in entries {
+        let Some(commands) = entry.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else {
+            continue;
+        };
+        for hook in commands {
+            if let Some(command) = hook.get("command").and_then(serde_json::Value::as_str) {
+                let updated = with_remote_flags_path(command, events_socket);
+                if updated != command {
+                    hook["command"] = updated.into();
+                }
+            }
+        }
+    }
+}
+
+/// Atomically write a feature-flag replica. Rejects payloads larger than 64KiB.
+pub fn write_replica(path: &Path, toml: &[u8]) -> std::io::Result<()> {
+    const MAX: usize = 64 * 1024;
+    if toml.len() > MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "feature flags replica exceeds 64KiB",
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, toml)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Write a feature-flag replica unless `last_generation` has already observed a
+/// strictly newer snapshot. Returns `Ok(true)` when the file was written and
+/// `Ok(false)` when the snapshot was stale and ignored.
+pub fn apply_replica_if_fresh(
+    path: &Path,
+    toml: &[u8],
+    generation: u64,
+    last_generation: Option<&std::sync::atomic::AtomicU64>,
+) -> std::io::Result<bool> {
+    if let Some(tracker) = last_generation {
+        let current = tracker.load(std::sync::atomic::Ordering::Acquire);
+        if generation < current {
+            return Ok(false);
+        }
+    }
+    write_replica(path, toml)?;
+    if let Some(tracker) = last_generation {
+        tracker.fetch_max(generation, std::sync::atomic::Ordering::AcqRel);
+    }
+    Ok(true)
+}
+
 /// Shell command installed as a `PreToolUse` hook for Claude, Agy, Grok, and
 /// Kiro. Passes the resolved feature-flags path through `BOSS_FEATURE_FLAGS_PATH`
-/// when available (local workers).
+/// when available (local workers). Remote settings pass `None` here; spoke
+/// workers then call [`with_remote_flags_path_in_settings`] to point the same
+/// env var at the replica, while SSH remote workers leave it unset and keep the
+/// guard enabled regardless of the flag.
 pub fn hook_command(feature_flags_path: Option<&Path>) -> String {
     let py = shell_quote(script());
     match feature_flags_path {
@@ -790,5 +897,70 @@ pub(crate) mod tests {
         std::fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
         let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
         assert_eq!(decision, "approve", "{reason}");
+    }
+
+    #[test]
+    fn replica_path_replaces_the_events_socket_extension() {
+        let socket = Path::new("/spoke/run/events.sock");
+        assert_eq!(
+            replica_path(socket),
+            PathBuf::from("/spoke/run/events.feature-flags.toml")
+        );
+        let prefixed = with_remote_flags_path("python3 -c 'github_repo_admin_guard'", socket);
+        assert!(prefixed.starts_with("BOSS_FEATURE_FLAGS_PATH="), "{prefixed}");
+        assert!(prefixed.contains("/spoke/run/events.feature-flags.toml"), "{prefixed}");
+        // The inline script names the env var; that must not look like an
+        // already-prefixed assignment.
+        let mentions_name = format!("python3 -c '{GUARD_MARKER}; {FEATURE_FLAGS_PATH_ENV}'");
+        let prefixed_mention = with_remote_flags_path(&mentions_name, socket);
+        assert!(
+            prefixed_mention.starts_with("BOSS_FEATURE_FLAGS_PATH="),
+            "{prefixed_mention}"
+        );
+        let already = format!("{FEATURE_FLAGS_PATH_ENV}=/already python3 -c '{GUARD_MARKER}'");
+        assert_eq!(with_remote_flags_path(&already, socket), already);
+        assert_eq!(
+            with_remote_flags_path("python3 -c 'other_guard'", socket),
+            "python3 -c 'other_guard'"
+        );
+    }
+
+    #[test]
+    fn write_replica_is_atomic_and_rejects_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("events.feature-flags.toml");
+        write_replica(&path, b"github_repo_admin_guard = false\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "github_repo_admin_guard = false\n"
+        );
+        assert!(!path.with_extension("toml.tmp").exists());
+        let err = write_replica(&path, &vec![b'x'; 64 * 1024 + 1]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn apply_replica_if_fresh_ignores_older_generations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("events.feature-flags.toml");
+        let tracker = std::sync::atomic::AtomicU64::new(0);
+
+        assert!(apply_replica_if_fresh(&path, b"github_repo_admin_guard = false\n", 2, Some(&tracker)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "github_repo_admin_guard = false\n"
+        );
+        // Older snapshot (e.g. a Spawn composed before the toggle) must not revert it.
+        assert!(!apply_replica_if_fresh(&path, b"", 1, Some(&tracker)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "github_repo_admin_guard = false\n"
+        );
+        // Newer snapshot overwrites it.
+        assert!(apply_replica_if_fresh(&path, b"github_repo_admin_guard = true\n", 3, Some(&tracker)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "github_repo_admin_guard = true\n"
+        );
     }
 }

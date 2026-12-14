@@ -375,6 +375,90 @@ async fn actual_daemon_applies_an_upgrade_offer_and_reports_the_running_release(
     drop(daemon);
 }
 
+#[tokio::test]
+async fn actual_daemon_writes_a_feature_flags_replica_next_to_the_events_socket() {
+    let mut hub = Fixture::new().await;
+    let daemon = hub.start();
+    let mut connection = hub.connection().await;
+    connection.welcome(0).await;
+    let command = v1::Command {
+        sequence: 1,
+        command_id: "flags-one".into(),
+        not_after_unix_ms: i64::MAX,
+        body: Some(command::Body::FeatureFlags(v1::FeatureFlags {
+            toml: b"github_repo_admin_guard = false\n".to_vec(),
+            generation: 2,
+        })),
+        ..Default::default()
+    };
+    connection.send(hub_frame::Body::Command(command)).await;
+    let mut accepted = false;
+    for _ in 0..8 {
+        match connection.next().await {
+            spoke_frame::Body::CommandReceipt(cursor) => assert_eq!(cursor.through, 1),
+            spoke_frame::Body::Record(record) => {
+                if let Some(record::Body::Result(result)) = &record.body {
+                    assert_eq!(result.command_id, "flags-one");
+                    assert_eq!(result.code, v1::ResultCode::Ok as i32, "{}", result.reason);
+                    accepted = true;
+                }
+                connection.receipt(record.sequence).await;
+            }
+            _ => {}
+        }
+        if accepted {
+            break;
+        }
+    }
+    assert!(
+        accepted,
+        "the daemon must accept FeatureFlags on the management contract"
+    );
+    let replica = hub.root().join("events.feature-flags.toml");
+    assert_eq!(
+        std::fs::read_to_string(&replica).unwrap(),
+        "github_repo_admin_guard = false\n"
+    );
+
+    // An older generation must not overwrite the newer replica.
+    let stale = v1::Command {
+        sequence: 2,
+        command_id: "flags-stale".into(),
+        not_after_unix_ms: i64::MAX,
+        body: Some(command::Body::FeatureFlags(v1::FeatureFlags {
+            toml: Vec::new(),
+            generation: 1,
+        })),
+        ..Default::default()
+    };
+    connection.send(hub_frame::Body::Command(stale)).await;
+    let mut stale_done = false;
+    for _ in 0..8 {
+        match connection.next().await {
+            spoke_frame::Body::CommandReceipt(cursor) => assert_eq!(cursor.through, 2),
+            spoke_frame::Body::Record(record) => {
+                if let Some(record::Body::Result(result)) = &record.body {
+                    assert_eq!(result.command_id, "flags-stale");
+                    assert_eq!(result.code, v1::ResultCode::Ok as i32, "{}", result.reason);
+                    stale_done = true;
+                }
+                connection.receipt(record.sequence).await;
+            }
+            _ => {}
+        }
+        if stale_done {
+            break;
+        }
+    }
+    assert!(stale_done);
+    assert_eq!(
+        std::fs::read_to_string(&replica).unwrap(),
+        "github_repo_admin_guard = false\n",
+        "stale FeatureFlags generation must not revert the replica"
+    );
+    drop(daemon);
+}
+
 fn management_features() -> Vec<v1::Feature> {
     boss_spoke_outbound::contracts().features
 }

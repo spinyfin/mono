@@ -44,9 +44,4 @@ pub struct LaunchOptions {
     /// The engine arms the CI-watch gate (see [`crate::experiment_guards`]).
     #[builder(default)]
     pub ci_watch_guard: bool,
-    /// Omit the GitHub repository settings/administration write guard when the
-    /// `github_repo_admin_guard` kill-switch feature flag is explicitly off.
-    /// `false` (the default) keeps the guard armed.
-    #[builder(default)]
-    pub disable_github_repo_admin_guard: bool,
 }

@@ -169,7 +169,18 @@ message Command {
     Upgrade upgrade = 19;
     WorkerReply worker_reply = 20;
     NetworkProbe network_probe = 21;
+    FeatureFlags feature_flags = 22;
   }
+}
+// Engine feature-flag override file (TOML), written next to the spoke events
+// socket so already-running remote PreToolUse hooks honour runtime kill-switch
+// toggles. Missing keys keep registry defaults. toml is at most 64KiB; an empty
+// payload clears the replica (every flag at its default). generation is a
+// monotonic per-hub snapshot counter so an older snapshot cannot overwrite a
+// newer one; zero means unversioned.
+message FeatureFlags {
+  bytes toml = 1;
+  uint64 generation = 2;
 }
 // Bounded read-only probe performed on the authenticated spoke. Results use
 // the network-verification EndpointProbe JSON schema, revision 1.
