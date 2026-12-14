@@ -117,6 +117,7 @@ extension PlannerRun {
         case "rejected_too_many": return "Rejected: too many proposed tasks"
         case "rejected_cycle": return "Rejected: proposed a cyclic dependency graph"
         case "rejected_invalid_breakdown": return "Rejected: design breakdown failed validation"
+        case "rejected_stale_plan": return "Rejected: stored plan was submitted for a different design PR"
         case "fetch_failed": return "Failed to fetch the design doc"
         case "doc_missing": return "Design doc not found at the recorded path"
         case "planner_failed": return "Planner call failed"

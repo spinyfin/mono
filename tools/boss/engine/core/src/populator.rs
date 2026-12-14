@@ -141,6 +141,12 @@ pub trait PopulatorSteps: Send + Sync {
     fn background_coordinator_enabled(&self) -> bool {
         false
     }
+
+    /// Whether `stored_plan_merge_validation` is enabled for this populate
+    /// pass. Defaults to `true`, matching the flag's default state.
+    fn stored_plan_merge_validation_enabled(&self) -> bool {
+        true
+    }
 }
 
 /// Production [`PopulatorSteps`]: real `gh api` fetch + real utility-model call.
@@ -152,6 +158,8 @@ pub struct LivePopulatorSteps {
     pub utility: Arc<dyn UtilityModel>,
     /// Live value of the `background_coordinator` feature flag.
     pub background_coordinator_enabled: bool,
+    /// Live value of the `stored_plan_merge_validation` feature flag.
+    pub stored_plan_merge_validation_enabled: bool,
 }
 
 #[async_trait]
@@ -178,6 +186,10 @@ impl PopulatorSteps for LivePopulatorSteps {
 
     fn background_coordinator_enabled(&self) -> bool {
         self.background_coordinator_enabled
+    }
+
+    fn stored_plan_merge_validation_enabled(&self) -> bool {
+        self.stored_plan_merge_validation_enabled
     }
 }
 
@@ -663,7 +675,13 @@ impl Populator {
                 edges = record.plan.edges.len(),
                 "populator: consuming stored project plan deterministically",
             );
-            return Self::attempt_stored_project_plan(db, &params, &record, steps.background_coordinator_enabled());
+            return Self::attempt_stored_project_plan(
+                db,
+                &params,
+                &record,
+                steps.background_coordinator_enabled(),
+                steps.stored_plan_merge_validation_enabled(),
+            );
         }
 
         tracing::warn!(
@@ -906,6 +924,7 @@ impl Populator {
         params: &AttemptPlanParams<'_>,
         stored: &boss_protocol::ProjectPlanRecord,
         background_coordinator_enabled: bool,
+        stored_plan_merge_validation_enabled: bool,
     ) -> anyhow::Result<PlanAttempt> {
         use boss_protocol::ProjectPlanReviewStatus;
         if db.project_plan_requires_editorial_approval(stored, background_coordinator_enabled)? {
@@ -964,6 +983,7 @@ impl Populator {
             params.run_id,
             params.max_tasks,
             params.force,
+            stored_plan_merge_validation_enabled,
         )
     }
 
@@ -1371,6 +1391,9 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
     let steps = LivePopulatorSteps {
         utility: config.utility.clone(),
         background_coordinator_enabled: config.feature_flags.is_enabled("background_coordinator"),
+        stored_plan_merge_validation_enabled: config
+            .feature_flags
+            .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
     };
     let max_tasks = config.max_tasks;
     let publisher = config.publisher.clone();
@@ -2565,6 +2588,19 @@ mod tests {
         assert_eq!(impl_names, vec!["Storage slice", "CLI slice"]);
         let runs = db.list_planner_runs_for_project(&project_id).unwrap();
         assert_eq!(runs[0].model.as_deref(), Some(PLANNER_MODEL_PROJECT_PLAN));
+        let summary = runs[0].input_summary.as_deref().unwrap_or_default();
+        assert!(
+            summary.contains(&format!("design_task={design_id}")),
+            "input_summary should record design_task: {summary}"
+        );
+        assert!(
+            summary.contains("review_round=2"),
+            "input_summary should record review_round: {summary}"
+        );
+        assert!(
+            summary.contains("reviewed_by=bg_coordinator"),
+            "input_summary should record reviewed_by: {summary}"
+        );
     }
 
     #[tokio::test]

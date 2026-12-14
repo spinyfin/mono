@@ -10,10 +10,11 @@
 //! silently falling back to LLM document parsing. Changes published to the
 //! same PR after submission are not detectable from the URL binding alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use boss_engine_planner_validation::{
-    ProjectPlanValidationOptions, footprint::parse_task_footprint, validate_project_plan_with_options,
+    ProjectPlanValidationOptions, ValidationResult, footprint::parse_task_footprint,
+    validate_project_plan_with_options, validate_with_existing_handles,
 };
 use boss_protocol::{
     Confidence, PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_REJECTED_CYCLE,
@@ -42,6 +43,7 @@ pub(super) fn attempt_stored_project_plan(
     run_id: Option<&str>,
     max_tasks: usize,
     force: bool,
+    merge_validation_enabled: bool,
 ) -> anyhow::Result<PlanAttempt> {
     let project = db.get_project(project_id)?;
     let product = db.get_product(product_id)?;
@@ -49,12 +51,15 @@ pub(super) fn attempt_stored_project_plan(
 
     let doc_ref_summary = build_doc_ref_summary(&project, product.as_ref(), record);
     let input_summary = format!(
-        "stored project plan: entries={}, edges={}, hints={}, execution={}, pr_head_sha={}, max_tasks={}",
+        "stored project plan: design_task={}, entries={}, edges={}, hints={}, execution={}, pr_head_sha={}, review_round={}, reviewed_by={}, max_tasks={}",
+        record.design_task_id,
         plan.entries.len(),
         plan.edges.len(),
         plan.merge_order_hints.len(),
         record.submitted_execution_id,
         record.pr_head_sha.as_deref().unwrap_or("none"),
+        record.review.round,
+        record.review.reviewed_by.as_deref().unwrap_or("none"),
         max_tasks,
     );
 
@@ -70,10 +75,15 @@ pub(super) fn attempt_stored_project_plan(
     }
 
     let (current_pr_url, current_pr_head_sha) = db.project_plan_design_task_pr_binding(&record.design_task_id)?;
-    if let Some(record_pr_url) = record.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty())
+    if merge_validation_enabled
+        && let Some(record_pr_url) = record.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty())
         && current_pr_url.as_deref() != Some(record_pr_url)
     {
-        return Ok(stale_project_plan_attempt(record_pr_url, current_pr_url.as_deref()));
+        return Ok(stale_project_plan_attempt(
+            &record.design_task_id,
+            record_pr_url,
+            current_pr_url.as_deref(),
+        ));
     }
 
     if plan.entries.is_empty() {
@@ -84,10 +94,13 @@ pub(super) fn attempt_stored_project_plan(
                 .result_summary("stored project plan contains no entries")
                 .build(),
             title: "Auto-populate: empty stored project plan",
-            body: "The stored project plan for this design contains no implementation entries. \
-                   No tasks were created. Submit a revised plan with `boss propose project-plan`, \
-                   then re-run `boss project plan <project>`."
-                .to_owned(),
+            body: format!(
+                "The stored project plan for this design contains no implementation entries. \
+                 No tasks were created. Inspect the stored plan with \
+                 `bossctl work project-plan {}` and create the implementation tasks manually \
+                 from the merged design.",
+                record.design_task_id
+            ),
         });
     }
 
@@ -104,43 +117,47 @@ pub(super) fn attempt_stored_project_plan(
                 "The stored project plan has {count} tasks, over the cap of {max_tasks}. The whole \
                  proposal was rejected (nothing is silently truncated) and no tasks were \
                  created. Re-run `boss project plan <project> --cap {count}` (or higher), or \
-                 submit a revised plan with `boss propose project-plan`."
+                 inspect the stored plan with `bossctl work project-plan {}` and create the \
+                 implementation tasks manually.",
+                record.design_task_id
             ),
         });
     }
 
     let all_existing_tasks = db.project_plan_existing_tasks(project_id)?;
-    let validation_context = ProjectPlanValidationContext {
-        design_task_id: record.design_task_id.clone(),
-        pr_url: current_pr_url,
-        pr_head_sha: current_pr_head_sha,
-        existing_tasks: all_existing_tasks.clone(),
-    };
+    if merge_validation_enabled {
+        let validation_context = ProjectPlanValidationContext {
+            design_task_id: record.design_task_id.clone(),
+            pr_url: current_pr_url,
+            pr_head_sha: current_pr_head_sha,
+            existing_tasks: all_existing_tasks.clone(),
+        };
 
-    let violations = validate_project_plan_with_options(
-        plan,
-        &validation_context,
-        max_tasks,
-        ProjectPlanValidationOptions {
-            force_dedup_existing_titles: force,
-        },
-    );
-    if !violations.is_empty() {
-        let reason = violations
-            .iter()
-            .map(|err| format!("- {}: {}", err.field, err.message))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let is_graph_error = violations.iter().any(|err| {
-            err.field.starts_with("edges")
-                || err.field.starts_with("merge_order_hints")
-                || err.message.contains("edge reference")
-                || err.message.contains("dependency cycle")
-        });
-        if is_graph_error {
-            return Ok(stored_plan_bad_graph_attempt(reason));
+        let violations = validate_project_plan_with_options(
+            plan,
+            &validation_context,
+            max_tasks,
+            ProjectPlanValidationOptions {
+                force_dedup_existing_titles: force,
+            },
+        );
+        if !violations.is_empty() {
+            let reason = violations
+                .iter()
+                .map(|err| format!("- {}: {}", err.field, err.message))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let is_graph_error = violations.iter().any(|err| {
+                err.field.starts_with("edges")
+                    || err.field.starts_with("merge_order_hints")
+                    || err.message.contains("edge reference")
+                    || err.message.contains("dependency cycle")
+            });
+            if is_graph_error {
+                return Ok(stored_plan_bad_graph_attempt(&record.design_task_id, reason));
+            }
+            return Ok(stored_plan_bad_breakdown_attempt(&record.design_task_id, reason));
         }
-        return Ok(stored_plan_bad_breakdown_attempt(reason));
     }
 
     let output = project_plan_to_planner_output(plan, &all_existing_tasks);
@@ -155,6 +172,72 @@ pub(super) fn attempt_stored_project_plan(
                 .effort_audit(output.effort_audit.join("\n"))
                 .build(),
         );
+    }
+
+    if !merge_validation_enabled {
+        let existing_ids: HashSet<&str> = all_existing_tasks
+            .iter()
+            .map(|task| task.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        match validate_with_existing_handles(&output, &existing_ids, max_tasks) {
+            ValidationResult::Valid { low_confidence } => {
+                return Ok(PlanAttempt::Valid { low_confidence, output });
+            }
+            ValidationResult::RejectedDuplicateHandle { handle } => {
+                return Ok(stored_plan_bad_graph_attempt(
+                    &record.design_task_id,
+                    format!("duplicate task handle `{handle}`"),
+                ));
+            }
+            ValidationResult::RejectedUnknownHandle { handle } => {
+                return Ok(stored_plan_bad_graph_attempt(
+                    &record.design_task_id,
+                    format!("edge or hint references unknown handle `{handle}`"),
+                ));
+            }
+            ValidationResult::RejectedCycle { cycle } => {
+                return Ok(stored_plan_bad_graph_attempt(
+                    &record.design_task_id,
+                    format!("dependency cycle: {}", cycle.join(" -> ")),
+                ));
+            }
+            ValidationResult::NoBreakdown | ValidationResult::EmptyBreakdown => {
+                return Ok(PlanAttempt::Terminal {
+                    outcome: PopulateOutcome::EmptyBreakdown,
+                    patch: PlannerRunPatch::builder()
+                        .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
+                        .result_summary("stored project plan contains no entries")
+                        .build(),
+                    title: "Auto-populate: empty stored project plan",
+                    body: format!(
+                        "The stored project plan for this design contains no implementation entries. \
+                         No tasks were created. Inspect the stored plan with \
+                         `bossctl work project-plan {}` and create the implementation tasks manually \
+                         from the merged design.",
+                        record.design_task_id
+                    ),
+                });
+            }
+            ValidationResult::RejectedTooMany { count, max } => {
+                return Ok(PlanAttempt::Terminal {
+                    outcome: PopulateOutcome::RejectedTooMany { count, max },
+                    patch: PlannerRunPatch::builder()
+                        .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
+                        .result_summary(format!("rejected: stored plan has {count} tasks, cap is {max}"))
+                        .build(),
+                    title: "Auto-populate rejected: too many tasks",
+                    body: format!(
+                        "The stored project plan has {count} tasks, over the cap of {max}. The whole \
+                         proposal was rejected (nothing is silently truncated) and no tasks were \
+                         created. Re-run `boss project plan <project> --cap {count}` (or higher), or \
+                         inspect the stored plan with `bossctl work project-plan {}` and create the \
+                         implementation tasks manually.",
+                        record.design_task_id
+                    ),
+                });
+            }
+        }
     }
 
     Ok(PlanAttempt::Valid {
@@ -183,7 +266,11 @@ fn build_doc_ref_summary(
         .unwrap_or_else(|| format!("project_plan:{}", record.design_task_id))
 }
 
-fn stale_project_plan_attempt(recorded_pr_url: &str, current_pr_url: Option<&str>) -> PlanAttempt {
+fn stale_project_plan_attempt(
+    design_task_id: &str,
+    recorded_pr_url: &str,
+    current_pr_url: Option<&str>,
+) -> PlanAttempt {
     let current = current_pr_url.unwrap_or("no pull request");
     tracing::warn!(
         recorded_pr_url,
@@ -201,14 +288,15 @@ fn stale_project_plan_attempt(recorded_pr_url: &str, current_pr_url: Option<&str
         title: "Auto-populate rejected: stale stored project plan",
         body: format!(
             "The stored project plan was submitted for design PR {recorded_pr_url}, but the design \
-             task is now bound to {current}. No tasks were created. Submit a revised plan with \
-             `boss propose project-plan` from the current design revision, then re-run \
-             `boss project plan <project>`."
+             task is now bound to {current}. No tasks were created. Inspect the stored plan with \
+             `bossctl work project-plan {design_task_id}` and create the implementation tasks \
+             manually from the merged design (or disable the `stored_plan_merge_validation` feature \
+             flag and re-run `boss project plan <project>` if the stored plan is still accurate)."
         ),
     }
 }
 
-fn stored_plan_bad_breakdown_attempt(reason: String) -> PlanAttempt {
+fn stored_plan_bad_breakdown_attempt(design_task_id: &str, reason: String) -> PlanAttempt {
     tracing::warn!(reason, "populator: rejected invalid stored project plan");
     PlanAttempt::Terminal {
         outcome: PopulateOutcome::RejectedInvalidBreakdown,
@@ -219,14 +307,15 @@ fn stored_plan_bad_breakdown_attempt(reason: String) -> PlanAttempt {
         title: "Auto-populate rejected: invalid stored project plan",
         body: format!(
             "The stored project plan failed validation and no tasks were created:\n{reason}\n\n\
-             Submit a revised plan with `boss propose project-plan`, then re-run \
-             `boss project plan <project>`. Re-running without submitting a replacement will \
-             re-read the same stored plan."
+             Inspect the stored plan with `bossctl work project-plan {design_task_id}` and create \
+             the implementation tasks manually from the merged design (re-running `boss project plan \
+             <project>` will re-read the same stored plan unless the `stored_plan_merge_validation` \
+             feature flag is disabled)."
         ),
     }
 }
 
-fn stored_plan_bad_graph_attempt(reason: String) -> PlanAttempt {
+fn stored_plan_bad_graph_attempt(design_task_id: &str, reason: String) -> PlanAttempt {
     tracing::warn!(reason, "populator: rejected malformed stored project plan graph");
     PlanAttempt::Terminal {
         outcome: PopulateOutcome::RejectedBadGraph,
@@ -237,9 +326,9 @@ fn stored_plan_bad_graph_attempt(reason: String) -> PlanAttempt {
         title: "Auto-populate rejected: malformed stored plan graph",
         body: format!(
             "The stored project plan's task graph was rejected as malformed ({reason}). No tasks \
-             were created. Submit a revised plan with `boss propose project-plan`, then re-run \
-             `boss project plan <project>`. Re-running without submitting a replacement will \
-             re-read the same stored plan."
+             were created. Inspect the stored plan with `bossctl work project-plan {design_task_id}` \
+             and create the implementation tasks manually from the merged design (re-running \
+             `boss project plan <project>` will re-read the same stored plan)."
         ),
     }
 }

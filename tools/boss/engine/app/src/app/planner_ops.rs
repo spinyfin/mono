@@ -75,6 +75,9 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
     let steps = LivePopulatorSteps {
         utility: server_state.utility_model.clone(),
         background_coordinator_enabled: server_state.feature_flags.is_enabled("background_coordinator"),
+        stored_plan_merge_validation_enabled: server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
     };
 
     if dry_run {
@@ -454,7 +457,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
         ),
         PopulateOutcome::RejectedStalePlan => (
             outcome.tag().to_owned(),
-            "The stored project plan was submitted for a different design PR. No tasks were created; submit a revised plan with `boss propose project-plan`."
+            "The stored project plan was submitted for a different design PR. No tasks were created; inspect the stored plan with `bossctl work project-plan <design-task>` and create the implementation tasks manually (or disable `stored_plan_merge_validation` and re-run `boss project plan <project>` if the stored plan is still accurate)."
                 .to_owned(),
         ),
         PopulateOutcome::DocMissing => (

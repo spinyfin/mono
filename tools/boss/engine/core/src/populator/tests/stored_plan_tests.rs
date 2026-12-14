@@ -489,7 +489,14 @@ async fn stored_project_plan_force_preview_and_apply_reject_cycle_through_dedupe
                 message.contains("dependency cycle"),
                 "unexpected preview message: {message}"
             );
-            assert!(message.contains("boss propose project-plan"));
+            assert!(
+                message.contains(&format!("bossctl work project-plan {design_id}")),
+                "preview cycle rejection should direct the operator to inspect the stored plan: {message}"
+            );
+            assert!(
+                !message.contains("boss propose project-plan"),
+                "preview cycle rejection must not ask for an impossible post-merge proposal submission: {message}"
+            );
         }
         other => panic!("expected preview cycle rejection, got {other:?}"),
     }
@@ -509,12 +516,14 @@ async fn stored_project_plan_force_preview_and_apply_reject_cycle_through_dedupe
     let runs = db.list_planner_runs_for_project(&project_id).unwrap();
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
     let attention = populate_attention_member(&db, &product_id, &design_id);
+    let body = attention.proposed_description.as_deref().unwrap_or_default();
     assert!(
-        attention
-            .proposed_description
-            .as_deref()
-            .unwrap_or_default()
-            .contains("boss propose project-plan")
+        body.contains(&format!("bossctl work project-plan {design_id}")),
+        "cycle rejection should direct the operator to inspect the stored plan: {body}"
+    );
+    assert!(
+        !body.contains("boss propose project-plan"),
+        "cycle rejection must not ask for an impossible post-merge proposal submission: {body}"
     );
 }
 
@@ -608,7 +617,14 @@ async fn stored_project_plan_for_a_different_design_pr_is_rejected_without_llm_f
     let body = attention.proposed_description.as_deref().unwrap_or_default();
     assert!(body.contains("pull/1"), "attention should name submitted PR: {body}");
     assert!(body.contains("pull/2"), "attention should name current PR: {body}");
-    assert!(body.contains("boss propose project-plan"));
+    assert!(
+        body.contains(&format!("bossctl work project-plan {design_id}")),
+        "stale-plan rejection should tell the operator how to inspect the stored plan: {body}"
+    );
+    assert!(
+        !body.contains("boss propose project-plan"),
+        "stale-plan rejection must not ask for an impossible post-merge proposal submission: {body}"
+    );
 }
 
 #[tokio::test]
@@ -768,13 +784,14 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
     let runs = db.list_planner_runs_for_project(&project_id).unwrap();
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
     let attention = populate_attention_member(&db, &product_id, &design_id);
+    let graph_body = attention.proposed_description.as_deref().unwrap_or_default();
     assert!(
-        attention
-            .proposed_description
-            .as_deref()
-            .unwrap_or_default()
-            .contains("boss propose project-plan"),
-        "stored-plan graph rejection should direct the operator to the proposal verb"
+        graph_body.contains(&format!("bossctl work project-plan {design_id}")),
+        "stored-plan graph rejection should direct the operator to inspect the stored plan: {graph_body}"
+    );
+    assert!(
+        !graph_body.contains("boss propose project-plan"),
+        "stored-plan graph rejection must not ask for an impossible post-merge proposal submission: {graph_body}"
     );
 
     // Now corrupt with an oversized footprint (over 25 files).
@@ -818,7 +835,184 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
         .and_then(|attention| attention.proposed_description.as_deref())
         .unwrap_or_default();
     assert!(
-        body.contains("boss propose project-plan"),
-        "stored-plan breakdown rejection should direct the operator to the proposal verb"
+        body.contains(&format!("bossctl work project-plan {design_id}")),
+        "stored-plan breakdown rejection should direct the operator to inspect the stored plan: {body}"
     );
+    assert!(
+        !body.contains("boss propose project-plan"),
+        "stored-plan breakdown rejection must not ask for an impossible post-merge proposal submission: {body}"
+    );
+}
+
+/// A `PopulatorSteps` double with `stored_plan_merge_validation` disabled.
+struct MergeValidationOffSteps;
+
+#[async_trait]
+impl PopulatorSteps for MergeValidationOffSteps {
+    async fn fetch_doc(&self, _repo: &str, _path: &str, _git_ref: &str) -> DocFetchOutcome {
+        panic!("stored project plan must not fetch the design doc from GitHub");
+    }
+
+    async fn plan(&self, _input: &PlannerInput) -> PlannerOutcome {
+        panic!("stored project plan must not invoke the LLM Planner");
+    }
+
+    fn stored_plan_merge_validation_enabled(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn stored_plan_merge_validation_kill_switch_skips_stale_pr_and_revalidation() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+
+    // Seed a valid plan, then both rebind the design task to a different PR
+    // and exceed the footprint limit to prove both new merge-time refusals
+    // are bypassed when `stored_plan_merge_validation` is off.
+    store_project_plan(
+        &db,
+        &design_id,
+        ProjectPlan {
+            entries: vec![plan_entry("Task A")],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "Initial.".to_owned(),
+        },
+    );
+    let mut oversized = plan_entry("Oversized task");
+    oversized.estimated_changed_files = 30;
+    let plan = ProjectPlan {
+        entries: vec![oversized],
+        edges: vec![],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "Oversized footprint.".to_owned(),
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET plan_json = ?1 WHERE design_task_id = ?2",
+            rusqlite::params![serde_json::to_string(&plan).unwrap(), design_id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/owner/repo/pull/99' WHERE id = ?1",
+            [&design_id],
+        )
+        .unwrap();
+
+    let outcome = Populator::run(
+        &db,
+        &MergeValidationOffSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        PopulateOutcome::Staged {
+            created: 1,
+            edges: 0,
+            skipped: 0,
+            low_confidence: false,
+        }
+    );
+    assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
+}
+
+#[tokio::test]
+async fn stored_plan_merge_validation_kill_switch_still_enforces_cap_handles_and_cycles() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+
+    store_project_plan(
+        &db,
+        &design_id,
+        ProjectPlan {
+            entries: vec![plan_entry("Task A"), plan_entry("Task B")],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "Initial.".to_owned(),
+        },
+    );
+
+    // 1. Entry cap still enforced.
+    let over_cap = Populator::run(
+        &db,
+        &MergeValidationOffSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        1,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert_eq!(over_cap, PopulateOutcome::RejectedTooMany { count: 2, max: 1 });
+
+    // 2. Unknown handle still rejected.
+    let unknown_handle_plan = ProjectPlan {
+        entries: vec![plan_entry("Task A")],
+        edges: vec![ProposedEdge {
+            dependent: "Task A".to_owned(),
+            prerequisite: "does-not-exist".to_owned(),
+        }],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "Unknown handle.".to_owned(),
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET plan_json = ?1 WHERE design_task_id = ?2",
+            rusqlite::params![serde_json::to_string(&unknown_handle_plan).unwrap(), design_id],
+        )
+        .unwrap();
+    let unknown = Populator::run(
+        &db,
+        &MergeValidationOffSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert_eq!(unknown, PopulateOutcome::RejectedBadGraph);
+
+    // 3. Cycle still rejected.
+    let cyclic_plan = ProjectPlan {
+        entries: vec![plan_entry("Task A"), plan_entry("Task B")],
+        edges: vec![
+            ProposedEdge {
+                dependent: "Task A".to_owned(),
+                prerequisite: "Task B".to_owned(),
+            },
+            ProposedEdge {
+                dependent: "Task B".to_owned(),
+                prerequisite: "Task A".to_owned(),
+            },
+        ],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "Cyclic.".to_owned(),
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET plan_json = ?1 WHERE design_task_id = ?2",
+            rusqlite::params![serde_json::to_string(&cyclic_plan).unwrap(), design_id],
+        )
+        .unwrap();
+    let cyclic = Populator::run(
+        &db,
+        &MergeValidationOffSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert_eq!(cyclic, PopulateOutcome::RejectedBadGraph);
+    assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
 }
