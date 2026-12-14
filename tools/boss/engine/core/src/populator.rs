@@ -645,50 +645,41 @@ impl Populator {
         steps: &dyn PopulatorSteps,
         params: AttemptPlanParams<'_>,
     ) -> anyhow::Result<PlanAttempt> {
-        let AttemptPlanParams {
-            project_id,
-            product_id,
-            design_task_id,
-            project_tasks,
-            run_id,
-            max_tasks,
-            force,
-        } = params;
         // 3. Stored structured project plan (deterministic source of truth).
         //    When a design task has submitted a project plan, materialisation
         //    uses ONLY that stored plan once editorial review has approved it —
         //    never an unapproved plan, and never an LLM fallback that bypasses
         //    editorial review. Invalid stored plans fail loudly and never fall
         //    back to LLM document parsing.
-        let stored_plan = match design_task_id {
+        let stored_plan = match params.design_task_id {
             Some(id) => db.project_plan_for_design_task(id)?,
-            None => db.project_plan_for_project(project_id)?,
+            None => db.project_plan_for_project(params.project_id)?,
         };
         if let Some(record) = stored_plan {
             tracing::info!(
-                project_id,
+                project_id = params.project_id,
                 design_task_id = %record.design_task_id,
                 entries = record.plan.entries.len(),
                 edges = record.plan.edges.len(),
                 "populator: consuming stored project plan deterministically",
             );
-            return Self::attempt_stored_project_plan(
-                db,
-                project_id,
-                product_id,
-                &record,
-                run_id,
-                max_tasks,
-                force,
-                steps.background_coordinator_enabled(),
-            );
+            return Self::attempt_stored_project_plan(db, &params, &record, steps.background_coordinator_enabled());
         }
 
         tracing::warn!(
-            project_id,
-            design_task_id = design_task_id.unwrap_or("<none>"),
+            project_id = params.project_id,
+            design_task_id = params.design_task_id.unwrap_or("<none>"),
             "populator: no stored project plan found; falling back to legacy LLM document parsing",
         );
+
+        let AttemptPlanParams {
+            project_id,
+            product_id,
+            project_tasks,
+            run_id,
+            max_tasks,
+            ..
+        } = params;
 
         // 3b. Gather context for legacy design docs without a stored plan. The
         //     design-doc pointer was written by `on_design_pr_merged` before
@@ -912,12 +903,8 @@ impl Populator {
     /// designs to materialise deterministically.
     fn attempt_stored_project_plan(
         db: &WorkDb,
-        project_id: &str,
-        product_id: &str,
+        params: &AttemptPlanParams<'_>,
         stored: &boss_protocol::ProjectPlanRecord,
-        run_id: Option<&str>,
-        max_tasks: usize,
-        force: bool,
         background_coordinator_enabled: bool,
     ) -> anyhow::Result<PlanAttempt> {
         use boss_protocol::ProjectPlanReviewStatus;
@@ -950,7 +937,11 @@ impl Populator {
                 ),
                 ProjectPlanReviewStatus::Approved => unreachable!(),
             };
-            tracing::warn!(project_id, %reason, "populator: refusing to materialize unapproved stored project plan");
+            tracing::warn!(
+                project_id = params.project_id,
+                %reason,
+                "populator: refusing to materialize unapproved stored project plan"
+            );
             return Ok(PlanAttempt::Terminal {
                 outcome: PopulateOutcome::RejectedInvalidBreakdown,
                 patch: PlannerRunPatch::builder()
@@ -965,7 +956,15 @@ impl Populator {
             });
         }
 
-        stored_plan::attempt_stored_project_plan(db, project_id, product_id, stored, run_id, max_tasks, force)
+        stored_plan::attempt_stored_project_plan(
+            db,
+            params.project_id,
+            params.product_id,
+            stored,
+            params.run_id,
+            params.max_tasks,
+            params.force,
+        )
     }
 
     fn validate_plan_output(output: PlannerOutput, max_tasks: usize) -> PlanAttempt {
