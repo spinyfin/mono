@@ -342,3 +342,48 @@ fn unreadable_frames_are_quarantined_never_applied() {
     );
     assert!(matches!(reduce("h", "j", &bad), Reduction::Quarantine(_)));
 }
+
+#[test]
+fn overlapping_main_and_child_calls_keep_their_identity_through_projection() {
+    let hooks = [
+        ("PreToolUse", None),
+        ("PreToolUse", Some("child-a")),
+        ("PreToolUse", Some("child-b")),
+        ("PostToolUse", Some("child-a")),
+        ("PostToolUse", None),
+        ("PostToolUse", Some("child-b")),
+    ];
+    for (sequence, (hook, agent)) in hooks.into_iter().enumerate() {
+        let raw = json!({
+            "hook_event_name": hook, "session_id": "shared-session",
+            "tool_name": "Bash", "tool_use_id": "same-call-id",
+            "agent_id": agent, "tool_input": {"command": "pwd"},
+        });
+        let normalized = boss_protocol::normalize_hook_event(&raw).unwrap();
+        let mut wire = worker_event::to_wire(&normalized);
+        wire.agent_id = boss_protocol::hook_agent_id(&raw);
+        wire.tool_call_id = boss_protocol::hook_tool_call_id(&raw);
+        wire.from_subagent = agent.is_some();
+        let found = observations(reduce(
+            "host",
+            "journal",
+            &row(sequence as u64 + 1, Some(run()), record::Body::Event(wire)),
+        ));
+        let [Observation::Event(event)] = found.as_slice() else {
+            panic!("one event expected: {found:?}")
+        };
+        assert_eq!(event.agent_id.as_deref(), agent);
+        assert_eq!(event.tool_call_id.as_deref(), Some("same-call-id"));
+        assert_eq!(event.from_subagent, agent.is_some());
+        assert_eq!(event.event, normalized);
+        let input = match &event.event {
+            WorkerEvent::PreToolUse { tool_input, .. } | WorkerEvent::PostToolUse { tool_input, .. } => tool_input,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert_eq!(input["command"], "pwd");
+        assert_eq!(
+            input.get("_boss_hook_agent_id").and_then(serde_json::Value::as_str),
+            agent
+        );
+    }
+}

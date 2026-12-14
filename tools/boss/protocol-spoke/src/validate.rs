@@ -689,6 +689,7 @@ mod tests {
             run: Some(run()),
             body: Some(record::Body::Event(v1::WorkerEvent {
                 tool_call_id: None,
+                agent_id: None,
                 from_subagent: false,
                 session_id: "s".into(),
                 event: Some(worker_event::Event::Notification("hi".into())),

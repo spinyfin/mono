@@ -47,6 +47,7 @@ pub struct EventObservation {
     pub origin: Origin,
     pub event: WorkerEvent,
     pub tool_call_id: Option<String>,
+    pub agent_id: Option<String>,
     /// The event fired inside a subagent, not in the run's main session.
     pub from_subagent: bool,
     /// The transcript watermark a turn-ending event was recorded with: the
@@ -259,6 +260,7 @@ pub fn reduce(host_id: &str, journal_id: &str, row: &SpokeIngressRow) -> Reducti
                         .event(decoded.event)
                         .from_subagent(decoded.from_subagent)
                         .maybe_tool_call_id(decoded.tool_call_id)
+                        .maybe_agent_id(decoded.agent_id)
                         .maybe_mark(mark)
                         .build(),
                 )]),
