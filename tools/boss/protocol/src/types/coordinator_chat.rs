@@ -131,13 +131,109 @@ pub struct CoordinatorChatItem {
     pub kind: CoordinatorChatItemKind,
 }
 
-/// Discriminated payload for a [`CoordinatorChatItem`].
-///
-/// Unrecognized item types deserialize to [`Self::Unknown`] so an older app
-/// renders a future item kind as a collapsed generic row without failing decode.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum CoordinatorChatItemKind {
+/// Declares [`CoordinatorChatItemKind`] and a payload-free
+/// [`CoordinatorChatItemKindTag`] `ALL` list from one variant list, so a new
+/// item kind cannot be left out of iteration used by redaction tests.
+macro_rules! coordinator_chat_item_kind {
+    (@emit
+        [$($kind_vars:tt)*]
+        [$($tag_vars:tt)*]
+        [$($all:tt)*]
+        [$($match_arms:tt)*]
+    ) => {
+        /// Discriminated payload for a [`CoordinatorChatItem`].
+        ///
+        /// Unrecognized item types deserialize to [`Self::Unknown`] so an older
+        /// app renders a future item kind as a collapsed generic row without
+        /// failing decode.
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum CoordinatorChatItemKind {
+            $($kind_vars)*
+        }
+
+        /// Payload-free discriminator for [`CoordinatorChatItemKind`].
+        ///
+        /// `ALL` is generated from the same variant list as the payload enum,
+        /// so adding a chat item kind is a compile error until every consumer
+        /// that iterates kinds (credential redaction in particular) covers it.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum CoordinatorChatItemKindTag {
+            $($tag_vars)*
+        }
+
+        impl CoordinatorChatItemKindTag {
+            /// Every item kind, generated from the enum definition.
+            pub const ALL: &'static [Self] = &[$($all)*];
+        }
+
+        impl CoordinatorChatItemKind {
+            /// Payload-free discriminator for this item.
+            pub fn tag(&self) -> CoordinatorChatItemKindTag {
+                match self {
+                    $($match_arms)*
+                }
+            }
+        }
+    };
+
+    (@parse
+        [$($kind_vars:tt)*]
+        [$($tag_vars:tt)*]
+        [$($all:tt)*]
+        [$($match_arms:tt)*]
+        $(#[$vm:meta])* $variant:ident ( $payload:ty ), $($rest:tt)*
+    ) => {
+        coordinator_chat_item_kind! {
+            @parse
+            [$($kind_vars)* $(#[$vm])* $variant($payload),]
+            [$($tag_vars)* $variant,]
+            [$($all)* Self::$variant,]
+            [$($match_arms)* Self::$variant(_) => CoordinatorChatItemKindTag::$variant,]
+            $($rest)*
+        }
+    };
+
+    (@parse
+        [$($kind_vars:tt)*]
+        [$($tag_vars:tt)*]
+        [$($all:tt)*]
+        [$($match_arms:tt)*]
+        $(#[$vm:meta])* $variant:ident, $($rest:tt)*
+    ) => {
+        coordinator_chat_item_kind! {
+            @parse
+            [$($kind_vars)* $(#[$vm])* $variant,]
+            [$($tag_vars)* $variant,]
+            [$($all)* Self::$variant,]
+            [$($match_arms)* Self::$variant => CoordinatorChatItemKindTag::$variant,]
+            $($rest)*
+        }
+    };
+
+    (@parse
+        [$($kind_vars:tt)*]
+        [$($tag_vars:tt)*]
+        [$($all:tt)*]
+        [$($match_arms:tt)*]
+    ) => {
+        coordinator_chat_item_kind! {
+            @emit
+            [$($kind_vars)*]
+            [$($tag_vars)*]
+            [$($all)*]
+            [$($match_arms)*]
+        }
+    };
+
+    ( $($input:tt)* ) => {
+        coordinator_chat_item_kind! {
+            @parse [] [] [] [] $($input)*
+        }
+    };
+}
+
+coordinator_chat_item_kind! {
     Message(CoordinatorChatMessageItem),
     Thought(CoordinatorChatThoughtItem),
     ToolCall(CoordinatorChatToolCallItem),
@@ -589,6 +685,7 @@ mod tests {
         assert_eq!(item.id, "future-99");
         assert_eq!(item.seq, 99);
         assert_eq!(item.kind, CoordinatorChatItemKind::Unknown);
+        assert_eq!(item.kind.tag(), CoordinatorChatItemKindTag::Unknown);
     }
 
     #[test]

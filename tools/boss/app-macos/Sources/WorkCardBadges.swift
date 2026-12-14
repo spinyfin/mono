@@ -1262,22 +1262,28 @@ struct WorkTagChip: View {
 /// task carries a non-nil effort_level — unset rows must not masquerade
 /// as medium.
 
-struct EffortChip: View {
-    let effortLevel: String
-
-    var body: some View {
-        Text(letter)
-            .font(.caption.weight(.bold))
-            .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(backgroundColor)
-            .clipShape(Capsule())
-            .help("Effort: \(label)")
-            .accessibilityLabel("Effort \(label)")
+/// Mapping and presence rules for [`EffortChip`]. Kept as a free-standing
+/// type so tests, parse, and chip-presence code can call it without a View
+/// (and without inheriting the chip's MainActor isolation).
+enum EffortChipMapping {
+    /// Blank or whitespace-only `effort_level` is treated as unset so the
+    /// card does not render an empty gray pill.
+    static func shouldRender(_ effortLevel: String?) -> Bool {
+        normalized(effortLevel) != nil
     }
 
-    private var letter: String {
+    /// Wire `effort_level` with surrounding whitespace stripped of meaning
+    /// for presence: empty-after-trim becomes `nil`, anything else is kept
+    /// as supplied (so parse and the chip presence rule cannot drift).
+    static func normalized(_ effortLevel: String?) -> String? {
+        guard let effortLevel,
+              !effortLevel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return effortLevel
+    }
+
+    static func letter(for effortLevel: String) -> String {
         switch effortLevel {
         case "trivial": return "XS"
         case "small": return "S"
@@ -1288,7 +1294,7 @@ struct EffortChip: View {
         }
     }
 
-    private var label: String {
+    static func label(for effortLevel: String) -> String {
         switch effortLevel {
         case "trivial": return "Trivial"
         case "small": return "Small"
@@ -1297,6 +1303,22 @@ struct EffortChip: View {
         case "max": return "Max"
         default: return effortLevel.capitalized
         }
+    }
+}
+
+struct EffortChip: View {
+    let effortLevel: String
+
+    var body: some View {
+        Text(EffortChipMapping.letter(for: effortLevel))
+            .font(.caption.weight(.bold))
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(backgroundColor)
+            .clipShape(Capsule())
+            .help("Effort: \(EffortChipMapping.label(for: effortLevel))")
+            .accessibilityLabel("Effort \(EffortChipMapping.label(for: effortLevel))")
     }
 
     private var backgroundColor: Color {
