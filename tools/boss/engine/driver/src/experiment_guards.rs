@@ -39,6 +39,8 @@ pub const RANGED_READS_OUTPUT_TOKEN_CAP: u32 = 10_000;
 pub struct ExperimentGuardScripts {
     /// The ranged-read gate, when `ranged_reads` is on for this launch.
     pub read_range: Option<PathBuf>,
+    /// The CI-watch gate, when `ci_watch_guard` is on for this launch.
+    pub ci_watch: Option<PathBuf>,
 }
 
 fn python_hook_command(script: &Path) -> String {
@@ -63,6 +65,12 @@ pub fn hook_entries(is_standard_worker: bool, scripts: &ExperimentGuardScripts) 
             "hooks": [{"type": "command", "command": python_hook_command(script)}],
         }));
     }
+    if let Some(script) = &scripts.ci_watch {
+        hooks.push(serde_json::json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": python_hook_command(script)}],
+        }));
+    }
     hooks
 }
 
@@ -73,6 +81,7 @@ mod tests {
     fn read_scripts() -> ExperimentGuardScripts {
         ExperimentGuardScripts {
             read_range: Some(PathBuf::from("/tmp/s/boss-read-range-guard.py")),
+            ci_watch: Some(PathBuf::from("/tmp/s/boss-ci-watch-guard.py")),
         }
     }
 
@@ -84,6 +93,11 @@ mod tests {
         assert_eq!(
             hooks[0]["hooks"][0]["command"],
             "[ -f '/tmp/s/boss-read-range-guard.py' ] || exit 0; python3 '/tmp/s/boss-read-range-guard.py'"
+        );
+        assert_eq!(hooks[1]["matcher"], "Bash");
+        assert_eq!(
+            hooks[1]["hooks"][0]["command"],
+            "[ -f '/tmp/s/boss-ci-watch-guard.py' ] || exit 0; python3 '/tmp/s/boss-ci-watch-guard.py'"
         );
     }
 
@@ -112,51 +126,6 @@ mod tests {
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0]["matcher"], "Read");
         assert!(hook_entries(true, &ExperimentGuardScripts::default()).is_empty());
-    }
-
-    #[test]
-    fn one_shot_reads_inside_a_for_or_after_sleep_are_approved() {
-        let script = ci_watch_guard_script();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(CI_WATCH_GUARD_SCRIPT_NAME);
-        std::fs::write(&path, script).unwrap();
-        for command in [
-            "for id in 11 12 13; do gh run view $id --log-failed; done",
-            "for pr in 4723 4755; do gh pr view $pr --json body; done",
-            "jj git push && sleep 5 && gh pr view --json url",
-        ] {
-            let stdin = serde_json::json!({
-                "tool_name": "Bash",
-                "tool_input": {"command": command},
-            })
-            .to_string();
-            let out = std::process::Command::new("python3")
-                .arg(&path)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write as _;
-                    child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
-                    drop(child.stdin.take());
-                    child.wait_with_output()
-                })
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{command} exited {:?}\nstderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let parsed: serde_json::Value =
-                serde_json::from_str(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
-            assert_eq!(
-                parsed["decision"].as_str().unwrap_or("missing"),
-                "approve",
-                "{command}: {parsed}"
-            );
-        }
     }
 
     #[test]

@@ -2295,7 +2295,7 @@ fn compose_ci_remediation_fragment_with_evidence(
         out.push_str("### If CI is already green (nothing to fix)\n\n");
         out.push_str(&format!(
             "Before assuming there is work to do, check the **current** state of the PR's required \
-             checks for {pr} (`\"$BOSS_BIN\" pr checks --wait --timeout 2h`). If they are **already passing** — the \
+             checks (`gh pr checks {pr}` / `gh pr view {pr}`). If they are **already passing** — the \
              failure cleared on its own (a flaky check settled, `main` moved, or a stale failure was \
              re-detected) — you do NOT have to invent a fix. Declare it; the engine VALIDATES your \
              claim against live CI before retiring the attempt:\n\n\
@@ -2493,7 +2493,7 @@ fn compose_ci_remediation_prompt(
     if attempt.failure_kind.as_deref() != Some("trunk_queue_eviction") {
         prompt.push_str("### If CI is already green (nothing to fix)\n\n");
         prompt.push_str(&format!(
-            "Check the **current** required checks first for {pr} (`\"$BOSS_BIN\" pr checks --wait --timeout 2h`). If they are already \
+            "Check the **current** required checks first (`gh pr checks {pr}`). If they are already \
              passing, declare it instead of retriggering — the engine validates the claim against live \
              CI before retiring the attempt:\n\n\
              ```\n\

@@ -18,7 +18,7 @@ use boss_protocol::{ExecutionKind, ReviewBatchMemberRole, WorkItemBinding};
 
 use super::prompt::structured_output_env_vars;
 use super::spawn_confirmation::PromptSubmitPolicy;
-use super::work_item::{work_item_id, work_item_name, work_item_task_kind};
+use super::work_item::{work_item_created_via, work_item_id, work_item_name, work_item_task_kind};
 use super::worker_spawn::{ComposedWorkerSpawn, WorkerSpawnOpts};
 use sol_spawn::prepare_worker_spawn;
 
@@ -604,6 +604,7 @@ pub fn resolve_tool_guard_experiments(
     driver: &str,
     arms: &crate::feature_flags::ExperimentArmSet,
     is_standard_worker: bool,
+    skip_ci_watch_guard: bool,
 ) -> crate::driver::LaunchOptions {
     options.ranged_reads =
         driver == "claude" && is_standard_worker && arms.is_treated(crate::feature_flags::RANGED_READS_EXPERIMENT);
@@ -615,6 +616,7 @@ fn record_tool_guard_application(
     applications: &mut crate::work::TreatmentApplications,
     driver: &str,
     is_standard_worker: bool,
+    ci_wait_brief: bool,
     options: &crate::driver::LaunchOptions,
 ) {
     let skip_reason = if driver == "claude" && !is_standard_worker {
@@ -1220,7 +1222,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         let ComposedWorkerSpawn {
             prompt_text,
             mut applications,
-            ci_build: _,
+            ci_build,
             evidence_arms,
             spawn_config,
             embedded_output_path: _,
@@ -1554,11 +1556,14 @@ impl ExecutionRunner for PaneSpawnRunner {
             .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
             .unwrap_or_default();
         let is_standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
+        let ci_wait_brief = ci_build || runs_ci_remediation_brief(&execution.kind, work_item_created_via(work_item));
         let mut launch_options = resolve_tool_guard_experiments(
             launch_options,
             &spawn_config.driver,
             &experiment_arms,
             is_standard_worker,
+            ci_wait_brief,
+            &applications,
         );
         super::worker_spawn::application::decision(
             &mut applications,
@@ -1571,6 +1576,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             &mut applications,
             &spawn_config.driver,
             is_standard_worker,
+            ci_wait_brief,
             &launch_options,
         );
         if spawn_config.driver != "claude" {
