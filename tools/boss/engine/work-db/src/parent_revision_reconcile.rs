@@ -228,6 +228,10 @@ fn withdraw_moot_parent_questions_in_tx(conn: &Connection, work_item_id: &str, n
     Ok(())
 }
 
+/// True when a descendant revision is actually in flight: a pending or live
+/// `revision_implementation` execution, or a human-driven revision that is
+/// itself `active`. Task status `active` alone is not enough — failing a
+/// pane execution leaves an engine-spawned revision `active` with no worker.
 fn has_dispatched_or_running_descendant_revision(conn: &Connection, root_id: &str) -> Result<bool> {
     let has_active_writer: bool = conn.query_row(
         "WITH RECURSIVE descendants(id, depth) AS (
@@ -253,7 +257,7 @@ fn has_dispatched_or_running_descendant_revision(conn: &Connection, root_id: &st
                 AND r.parked_at IS NULL
                 AND r.status NOT IN ('done', 'archived')
                 AND (
-                    r.status = 'active'
+                    (r.status = 'active' AND r.human_driven = 1)
                     OR EXISTS (
                         SELECT 1 FROM work_executions e
                          WHERE e.work_item_id = r.id

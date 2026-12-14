@@ -3,6 +3,7 @@
 
 use super::*;
 use boss_engine_board_gesture::BoardRow;
+use boss_event_bus::{Event, EventKind, TopicFilter};
 use boss_protocol::{
     BoardColumn, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionStatus, ReviewSection,
 };
@@ -283,7 +284,7 @@ fn dismissing_parent_question_while_revision_runs_moves_parent_to_in_review_not_
 
     // Fail the first attempt, then simulate the exact state observed in production:
     // the revision was restarted and is actively running while an open question sits
-    // on the `blocked` (`autostart = false`) parent, and the operator dismisses the question.
+    // on the `blocked` (`autostart = false`) parent, and the question is dismissed.
     fx.db
         .record_worker_failure(&first_execution_id, "first attempt failed")
         .unwrap();
@@ -606,7 +607,7 @@ fn passive_run_start_preserves_watcher_ci_failure_until_explicit_start() {
     assert_eq!(after_passive.status, TaskStatus::Blocked);
     assert_eq!(after_passive.blocked_reason.as_deref(), Some("ci_failure"));
 
-    // Once that attempt fails and the operator explicitly restarts the revision,
+    // Once that attempt fails and the revision is explicitly restarted,
     // the parent leaves `blocked` and enters `in_review`.
     db.record_worker_failure(&passive_exec.id, "first queue-eviction fix failed")
         .unwrap();
@@ -622,4 +623,132 @@ fn passive_run_start_preserves_watcher_ci_failure_until_explicit_start() {
     let after_explicit = task_row(&db, &parent_id);
     assert_eq!(after_explicit.status, TaskStatus::InReview);
     assert_eq!(after_explicit.blocked_reason, None);
+}
+
+#[test]
+fn start_execution_run_publishes_parent_board_change_when_it_reconciles_blocked_parent() {
+    let (fx, first_execution_id) = setup_running_ci_fix_revision("run-start-publishes-parent");
+    fx.db
+        .fail_pane_parked_execution(&first_execution_id, "driver reported fatal error")
+        .unwrap()
+        .expect("pane-parked execution failed");
+    fx.db
+        .mark_ci_remediation_failed(&fx.attempt_id, "driver_error")
+        .unwrap();
+    fx.db
+        .mark_chore_blocked_ci_failure_exhausted(&fx.parent_id, PR_URL)
+        .unwrap()
+        .expect("parent marked blocked: ci_failure_exhausted");
+
+    // Keep the parent blocked through dispatch so run start is the reconcile.
+    fx.db.set_reconcile_parent_on_active_revision(false).unwrap();
+    let restarted = fx
+        .db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&fx.revision_id)
+                .explicit_start(true)
+                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
+    fx.db.set_reconcile_parent_on_active_revision(true).unwrap();
+
+    let mut sub = fx
+        .db
+        .event_bus()
+        .subscribe_unbounded(TopicFilter::kind(EventKind::WorkItemChanged));
+    fx.db
+        .start_execution_run(&restarted.id, "worker-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+
+    let parent = projected_parent(&fx.db, &fx.product_id, &fx.parent_id);
+    assert_eq!(parent.status, TaskStatus::InReview);
+    assert_eq!(parent.blocked_reason, None);
+    assert_eq!(board_column(&parent), BoardColumn::Review);
+    assert_eq!(parent.review_section, Some(ReviewSection::InRevision));
+
+    let mut saw_parent = false;
+    while let Ok(event) = sub.try_recv() {
+        if let Event::WorkItemChanged { task_id, product_id } = event
+            && task_id == fx.parent_id
+        {
+            assert_eq!(product_id, fx.product_id);
+            saw_parent = true;
+            break;
+        }
+    }
+    assert!(
+        saw_parent,
+        "start_execution_run must publish WorkItemChanged for the parent it moved out of blocked"
+    );
+}
+
+#[test]
+fn failed_revision_execution_does_not_lift_parent_hold_on_dismiss_or_item_reconcile() {
+    let (fx, first_execution_id) = setup_running_ci_fix_revision("dead-revision-does-not-lift-parent");
+    fx.db
+        .fail_pane_parked_execution(&first_execution_id, "driver reported fatal error")
+        .unwrap()
+        .expect("pane-parked execution failed");
+    fx.db
+        .mark_ci_remediation_failed(&fx.attempt_id, "driver_error")
+        .unwrap();
+    fx.db
+        .mark_chore_blocked_ci_failure_exhausted(&fx.parent_id, PR_URL)
+        .unwrap()
+        .expect("parent marked blocked: ci_failure_exhausted");
+
+    let revision = task_row(&fx.db, &fx.revision_id);
+    assert_eq!(revision.status, TaskStatus::Active);
+    let failed_exec = fx.db.get_execution(&first_execution_id).unwrap();
+    assert_eq!(failed_exec.status, ExecutionStatus::Failed);
+    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
+    assert!(
+        fx.db
+            .active_blocked_signals(&fx.parent_id)
+            .unwrap()
+            .iter()
+            .any(|s| s.reason == "ci_failure_exhausted"),
+        "ci_failure_exhausted must be armed before dismiss/reconcile"
+    );
+
+    fx.db.reconcile_item_execution(&fx.parent_id).unwrap();
+    let after_item_reconcile = task_row(&fx.db, &fx.parent_id);
+    assert_eq!(after_item_reconcile.status, TaskStatus::Blocked);
+    assert_eq!(
+        after_item_reconcile.blocked_reason.as_deref(),
+        Some("ci_failure_exhausted")
+    );
+    assert!(
+        fx.db
+            .active_blocked_signals(&fx.parent_id)
+            .unwrap()
+            .iter()
+            .any(|s| s.reason == "ci_failure_exhausted"),
+        "item reconcile must not clear ci_failure_exhausted without a live revision execution"
+    );
+
+    let question_id = park_parent_with_ci_fix_owner_question(&fx);
+    fx.db
+        .dismiss_operator_question_from(
+            &fx.parent_id,
+            Some(&question_id),
+            Some("No live revision"),
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:dismiss_question"),
+        )
+        .unwrap();
+    let after_dismiss = task_row(&fx.db, &fx.parent_id);
+    assert_eq!(after_dismiss.status, TaskStatus::Blocked);
+    assert_eq!(after_dismiss.blocked_reason.as_deref(), Some("question_dismissed"));
+    assert!(
+        fx.db
+            .active_blocked_signals(&fx.parent_id)
+            .unwrap()
+            .iter()
+            .any(|s| s.reason == "ci_failure_exhausted"),
+        "dismissing a parent question must not clear ci_failure_exhausted without a live revision execution"
+    );
 }
