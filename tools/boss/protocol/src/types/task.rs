@@ -1355,6 +1355,14 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_skip_reason: Option<String>,
 
+    /// Human-readable reason automatic review-guide generation was deliberately
+    /// skipped for this root card's bound PR (for example `"No guide: doc-only PR"`
+    /// on design and investigation work items when no readable version exists).
+    /// `None` when the card is eligible, has no bound PR, is a revision row, or
+    /// already has a readable guide version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_guide_skip_reason: Option<String>,
+
     /// Reviewer names for the review indicator tooltip. JSON-encoded list of
     /// login strings. For `"approved"`: the approving reviewers. For
     /// `"changes_requested"`: the requesting reviewers. `None` otherwise.

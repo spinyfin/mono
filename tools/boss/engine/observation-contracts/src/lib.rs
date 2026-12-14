@@ -912,11 +912,18 @@ pub trait CompletionRequests: Send + Sync {
         observation_sequence: i64,
     );
     /// The poller observed `pr_url` open at `head_sha` with green required
-    /// checks, no conflict, and nothing in flight on it: the PR is ready for a
-    /// person. Gives the completion service the moment the PR's guide is
-    /// generated. The default does nothing, so hosts that do not generate
-    /// guides need not implement it.
+    /// checks and nothing in flight on it (either clean mergeability, or a
+    /// conflict waiting on a person rather than an automated resolver): the PR
+    /// is ready for a person. Gives the completion service the moment the PR's
+    /// guide is generated. The default does nothing, so hosts that do not
+    /// generate guides need not implement it.
     fn review_guide_ready_from_probe(&self, _root_task_id: &str, _pr_url: &str, _head_sha: &str) {}
+    /// Whether ready-triggered review-guide generation is enabled for
+    /// conflicting PRs whose conflict resolution waits on a human
+    /// (`review_guide_conflicting_ready` kill switch).
+    fn review_guide_conflicting_ready_enabled(&self) -> bool {
+        true
+    }
     /// Reconcile missed review admission after persisting an open PR's head.
     async fn reconcile_observed_head_review(&self, _root: &str, _pr_url: &str, _head: &str) {}
     fn speculative_conflict_prediction_enabled(&self) -> bool;
@@ -1107,6 +1114,10 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
 
     fn review_guide_ready_from_probe(&self, root_task_id: &str, pr_url: &str, head_sha: &str) {
         T::review_guide_ready_from_probe(self.as_ref(), root_task_id, pr_url, head_sha);
+    }
+
+    fn review_guide_conflicting_ready_enabled(&self) -> bool {
+        T::review_guide_conflicting_ready_enabled(self.as_ref())
     }
 
     async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {

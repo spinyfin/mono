@@ -1638,3 +1638,51 @@ fn the_ready_trigger_waits_for_a_live_revision_review_batch_or_review() {
     assert!(f.ready(&root, "head"), "quiet at last: the guide starts");
     assert_eq!(f.attempts(&capture.series_id), 1);
 }
+
+#[test]
+fn the_ready_trigger_enqueues_on_deferred_conflict_and_ignores_terminal_batch_orphan_executions() {
+    let f = ReadyFixture::new();
+    let (root, capture) = f.root_with_capture("head");
+
+    // Seed an open `deferred` conflict row plus an orphaned `waiting_dependency`
+    // leaf execution belonging to an older terminal `failed` review batch.
+    f.sql(
+        "INSERT INTO conflict_resolutions (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, status, created_at)
+         VALUES ('crz-def', ?1, ?2, ?3, 9, 'feat', 'main', 'deferred', '1')",
+        rusqlite::params![f.product, root, READY_PR_URL],
+    );
+    f.sql(
+        "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, generation, phase, pr_number, pr_url, status, target_sha, updated_at)
+         VALUES ('batch-old', ?1, 'base', '{}', '1', 1, 'pre_merge', 9, ?2, 'failed', 'old-head', '1')",
+        rusqlite::params![root, READY_PR_URL],
+    );
+    f.sql(
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+         VALUES ('orphan-leaf', ?1, 'pr_review', 'waiting_dependency', 'https://github.com/acme/widget.git', '1')",
+        [&root],
+    );
+    f.sql(
+        "INSERT INTO pr_review_batch_members (id, batch_id, attempt, created_at, provider_effort, requested_driver, resolved_model, role, status, updated_at, execution_id)
+         VALUES ('member-orphan', 'batch-old', 1, '1', 'medium', 'codex', 'gpt-6', 'codex_reviewer', 'failed', '1', 'orphan-leaf')",
+        [],
+    );
+
+    // While an active (`pending`) conflict resolution exists instead, hold off.
+    f.sql(
+        "UPDATE conflict_resolutions SET status = 'pending' WHERE id = 'crz-def'",
+        [],
+    );
+    assert!(
+        !f.ready(&root, "head"),
+        "an active conflict resolution must hold the guide"
+    );
+    assert_eq!(f.attempts(&capture.series_id), 0);
+
+    // Once deferred, the guide enqueues immediately despite the orphaned batch-member execution.
+    f.sql(
+        "UPDATE conflict_resolutions SET status = 'deferred' WHERE id = 'crz-def'",
+        [],
+    );
+    assert!(f.ready(&root, "head"), "deferred conflict is ready for human review");
+    assert_eq!(f.attempts(&capture.series_id), 1);
+}

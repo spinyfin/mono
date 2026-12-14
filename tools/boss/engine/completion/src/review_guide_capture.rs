@@ -702,6 +702,32 @@ pub fn enqueue_review_guide_when_ready(
             return false;
         }
     }
+    match work_db.has_active_rebase_attempt_for_pr(pr_url) {
+        Ok(false) => {}
+        Ok(true) => return false,
+        Err(error) => {
+            tracing::warn!(
+                root_task_id,
+                pr_url,
+                ?error,
+                "review-guide ready trigger: could not read active rebase state"
+            );
+            return false;
+        }
+    }
+    match work_db.has_live_conflict_revision_for_pr(pr_url) {
+        Ok(false) => {}
+        Ok(true) => return false,
+        Err(error) => {
+            tracing::warn!(
+                root_task_id,
+                pr_url,
+                ?error,
+                "review-guide ready trigger: could not read live conflict-revision state"
+            );
+            return false;
+        }
+    }
     tracing::info!(
         root_task_id,
         pr_url,

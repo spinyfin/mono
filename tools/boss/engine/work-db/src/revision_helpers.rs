@@ -1553,8 +1553,12 @@ impl BoardChains {
 pub(crate) fn attach_review_guide_eligibility(tasks: &mut [Task], chores: &mut [Task]) {
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         task.review_guide_eligible = Some(super::review_guide_sources::review_guide_card_eligible(&task.kind));
-        task.review_guide_skip_reason = super::review_guide_sources::review_guide_kind_is_doc_only(&task.kind)
-            .then(|| "Automatic guides are skipped for design and investigation documents.".to_owned());
+        let has_pr = task.pr_url.as_deref().is_some_and(|url| !url.trim().is_empty());
+        task.review_guide_skip_reason = if has_pr && task.review_guide_readable_version_id.is_none() {
+            super::review_guide_sources::review_guide_skip_reason(&task.kind).map(str::to_owned)
+        } else {
+            None
+        };
     }
 }
 
@@ -1581,6 +1585,9 @@ pub(crate) fn attach_review_guide_state(conn: &Connection, tasks: &mut [Task], c
             task.review_guide_selected_comparison_id = state.selected_comparison_id.clone();
             task.review_guide_stale_source = state.stale_source;
             task.review_guide_error = state.error.clone();
+            if task.review_guide_readable_version_id.is_some() {
+                task.review_guide_skip_reason = None;
+            }
             if let Some(pr) = &task.pr_url {
                 task.review_guide_update_status = super::review_guide_jobs::guide_updates::status(conn, &task.id, pr)?;
             }

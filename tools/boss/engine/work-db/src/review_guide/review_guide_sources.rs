@@ -85,6 +85,17 @@ pub fn review_guide_kind_is_doc_only(kind: &TaskKind) -> bool {
     matches!(kind, TaskKind::Design | TaskKind::Investigation)
 }
 
+/// Visible card notice when a deliberate rule skips automatic review-guide
+/// generation for a root work item's PR. Revisions are excluded because their
+/// series belongs to the chain root rather than being skipped on their own.
+pub fn review_guide_skip_reason(kind: &TaskKind) -> Option<&'static str> {
+    if review_guide_kind_is_doc_only(kind) {
+        Some("No guide: doc-only PR")
+    } else {
+        None
+    }
+}
+
 /// Whether a work item's own card may offer review-guide generation.
 ///
 /// This composes the automatic rule above with the existing root-only card

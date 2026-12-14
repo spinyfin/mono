@@ -558,6 +558,15 @@ struct WorkCardPopoverView: View {
                         .help(presentation.tooltip)
                 }
             }
+        } else if task.reviewGuideReadableVersionId == nil, let skipReason = task.reviewGuideSkipReason {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Review guide")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(skipReason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

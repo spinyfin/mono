@@ -256,6 +256,8 @@ struct WorkNavigatorReview: View {
             VStack(spacing: 10) {
                 if ["queued", "generating"].contains(root.reviewGuideLifecycle ?? "") {
                     ProgressView("Generating review guide…")
+                } else if let skipReason = root.reviewGuideSkipReason {
+                    Text(skipReason).foregroundStyle(.secondary)
                 } else if root.reviewGuideLifecycle != "failed" {
                     Text("No review guide has been generated.").foregroundStyle(.secondary)
                 }
