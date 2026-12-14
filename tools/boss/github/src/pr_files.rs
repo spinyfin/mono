@@ -98,20 +98,31 @@ pub async fn fetch_pr_changed_files(pr_url: &str) -> Result<Vec<String>> {
 pub enum PrFetchError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("GitHub request failed: {0}")]
-    Stderr(String),
+    #[error("`gh api {endpoint}` failed (exit {exit}): {stderr}", exit = code.map_or_else(|| "signal".to_owned(), |code| code.to_string()))]
+    Stderr {
+        endpoint: String,
+        code: Option<i32>,
+        stderr: String,
+    },
     #[error("invalid GitHub response: {0}")]
     InvalidResponse(String),
 }
 
-async fn fetch_pr_api_json(args: &[&str]) -> std::result::Result<Value, PrFetchError> {
+async fn fetch_pr_api_json(endpoint: &str, args: &[&str]) -> std::result::Result<Value, PrFetchError> {
     let output = gh_output(args).await?;
+    parse_pr_api_output(endpoint, output)
+}
+
+fn parse_pr_api_output(endpoint: &str, output: std::process::Output) -> std::result::Result<Value, PrFetchError> {
     if !output.status.success() {
-        return Err(PrFetchError::Stderr(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
+        return Err(PrFetchError::Stderr {
+            endpoint: endpoint.to_owned(),
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
     }
-    serde_json::from_slice(&output.stdout).map_err(|err| PrFetchError::InvalidResponse(err.to_string()))
+    serde_json::from_slice(&output.stdout)
+        .map_err(|err| PrFetchError::InvalidResponse(format!("failed to parse `gh api {endpoint}` JSON: {err}")))
 }
 
 /// Fetch current PR metadata, requesting revalidation rather than cached metadata.
@@ -119,7 +130,7 @@ pub async fn fetch_pr_metadata_json(pr_url: &str) -> std::result::Result<Value, 
     let (owner, repo, number) = parse_pr_url_parts(pr_url)
         .ok_or_else(|| PrFetchError::InvalidResponse(format!("invalid PR URL `{pr_url}`")))?;
     let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
-    fetch_pr_api_json(&["api", "-H", "Cache-Control: no-cache", &endpoint]).await
+    fetch_pr_api_json(&endpoint, &["api", "-H", "Cache-Control: no-cache", &endpoint]).await
 }
 
 /// Fetch every page without checking coverage; callers choose when to validate
@@ -134,7 +145,7 @@ pub async fn fetch_pr_files_json(repository: &str, number: u64) -> std::result::
         )));
     }
     let endpoint = format!("repos/{repository}/pulls/{number}/files?per_page=100");
-    fetch_pr_api_json(&["api", "--paginate", "--slurp", &endpoint]).await
+    fetch_pr_api_json(&endpoint, &["api", "--paginate", "--slurp", &endpoint]).await
 }
 
 /// Comparison fields needed even when a historical source fork was deleted.
@@ -513,5 +524,30 @@ mod tests {
             assert!(files_err.downcast_ref::<std::io::Error>().is_some());
         })
         .await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod transport_diagnostics_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn failures_preserve_endpoint_exit_status_and_cause() {
+        let endpoint = "repos/o/r/pulls/1/files?per_page=100";
+        let output = |status, stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        let err = parse_pr_api_output(endpoint, output(256, b"", b"quota exhausted")).unwrap_err();
+        assert!(matches!(&err, PrFetchError::Stderr { code: Some(1), stderr, .. } if stderr == "quota exhausted"));
+        assert!(err.to_string().contains(endpoint));
+        assert!(err.to_string().contains("quota exhausted"));
+        assert!(err.to_string().contains("exit 1"));
+        let err = parse_pr_api_output(endpoint, output(0, b"not JSON", b"")).unwrap_err();
+        assert!(matches!(&err, PrFetchError::InvalidResponse(_)));
+        assert!(err.to_string().contains(endpoint));
+        assert!(err.to_string().contains("expected ident"));
     }
 }

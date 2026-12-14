@@ -14,7 +14,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          request diffs on demand from GitHub. DEFAULT ON. Kill switch: set off \
          (`bossctl flags set pr_diff_rpc off`) to immediately reject PR diff fetches without \
          issuing GitHub requests.",
-    category: "completion",
+    category: "github",
     default_enabled: true,
     capability_id: None,
 };

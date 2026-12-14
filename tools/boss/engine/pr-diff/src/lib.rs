@@ -225,7 +225,10 @@ impl PrDiffSource for GhPrDiffSource {
 fn classify_fetch_error(err: PrFetchError) -> PrDiffApiError {
     match err {
         PrFetchError::Io(err) => classify_io_error(err),
-        PrFetchError::Stderr(stderr) => classify_stderr(&stderr),
+        PrFetchError::Stderr { ref stderr, .. } => {
+            let kind = classify_stderr(stderr).kind;
+            PrDiffApiError::new(kind, err.to_string())
+        }
         PrFetchError::InvalidResponse(message) => PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, message),
     }
 }
@@ -269,6 +272,10 @@ enum FlightOutcome {
 
 type FlightMap = Mutex<HashMap<FlightKey, watch::Receiver<FlightOutcome>>>;
 
+/// Async fetches are owned by the requesting future, so cancellation must wake
+/// waiters and let one become leader. `boss_single_flight::SingleFlight` instead
+/// blocks on a Condvar and requires an owned blocking job that survives waiter
+/// cancellation; there is no such blocking job in this async GitHub transport.
 struct FlightGuard<'a> {
     in_flight: &'a FlightMap,
     key: FlightKey,
@@ -425,11 +432,6 @@ impl PrDiffService {
                 if let Some(diff) = cached {
                     return Ok(diff);
                 }
-            } else {
-                self.cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .invalidate_pr(&pr.canonical_url);
             }
 
             if current_meta.changed_files == 0 {
@@ -472,6 +474,10 @@ impl PrDiffService {
                     .invalidate_pr(&pr.canonical_url);
                 if attempt + 1 < MAX_CONSISTENCY_ATTEMPTS {
                     current_meta = after_meta;
+                    let delay = jitter(backoff_delay(&self.retry, attempt as u32 + 1));
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 }
                 return Err(PrDiffError::ConcurrentChange {

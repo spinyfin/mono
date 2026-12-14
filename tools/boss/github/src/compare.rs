@@ -66,6 +66,13 @@ pub fn gh_compare_jq_blocking(repo_slug: &str, base: &str, head: &str, jq: &str)
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// A comparison response that cannot identify its merge base.
+#[derive(Debug, thiserror::Error)]
+#[error("`gh api {endpoint}` returned no merge_base_commit.sha")]
+pub struct MissingMergeBase {
+    pub endpoint: String,
+}
+
 /// Fetch GitHub's merge-base commit for two immutable commit identities. The
 /// comparison response's file list is deliberately ignored because that API
 /// can cap it; complete file inventory comes from
@@ -76,9 +83,11 @@ pub async fn fetch_merge_base(repository: &str, base_sha: &str, head_sha: &str) 
         .filter(|(owner, repo)| !owner.is_empty() && !repo.is_empty())
         .with_context(|| format!("invalid comparison repository identity `{repository}`"))?;
     let stdout = gh_compare_jq(&format!("{owner}/{repo}"), base_sha, head_sha, ".merge_base_commit.sha").await?;
-    parse_merge_base_sha(&stdout).with_context(|| {
-        format!("`gh api compare {owner}/{repo} {base_sha}...{head_sha}` returned no merge_base_commit.sha")
-    })
+    parse_merge_base_response(&stdout, gh_compare_endpoint(repository, base_sha, head_sha))
+}
+
+fn parse_merge_base_response(stdout: &str, endpoint: String) -> Result<String> {
+    parse_merge_base_sha(stdout).ok_or_else(|| MissingMergeBase { endpoint }.into())
 }
 
 fn parse_merge_base_sha(stdout: &str) -> Option<String> {
@@ -105,6 +114,14 @@ mod tests {
                 ".merge_base_commit.sha",
             ],
         );
+    }
+
+    #[test]
+    fn missing_merge_base_is_a_typed_error() {
+        let endpoint = gh_compare_endpoint("o/r", "base", "head");
+        let err = parse_merge_base_response("null", endpoint.clone()).unwrap_err();
+        assert_eq!(err.downcast_ref::<MissingMergeBase>().unwrap().endpoint, endpoint);
+        assert_eq!(parse_merge_base_response("abc", endpoint).unwrap(), "abc");
     }
 
     #[test]
