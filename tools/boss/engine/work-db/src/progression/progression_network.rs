@@ -424,6 +424,30 @@ fn with_retry_note(description: &str, note: &str) -> String {
     format!("{kept}\n\n{RETRY_NOTE_HEADING}\n\n{}\n", note.trim())
 }
 
+/// Every current progression candidate with its latest failure evidence;
+/// see [`WorkDb::progression_network_candidates`].
+pub(crate) fn network_candidates_sql() -> String {
+    let error = crate::progression_candidates::execution_error_sql("x");
+    format!(
+        "SELECT c.work_item_id, c.stuck_kind, COALESCE(t.blocked_detail, ''),
+                COALESCE(t.dispatch_failed_error, ''), x.id, {error},
+                COALESCE((SELECT r.host_id FROM work_runs r WHERE r.execution_id = x.id
+                          ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'local'),
+                CAST(COALESCE(x.finished_at, x.created_at, '0') AS INTEGER),
+                CAST(COALESCE(NULLIF(t.dispatch_failed_at, ''), '0') AS INTEGER),
+                NULLIF(x.workspace_path, ''),
+                CASE WHEN x.model IS NOT NULL AND x.model != '' THEN NULLIF(x.driver, '') END
+         FROM progression_candidates c
+         JOIN tasks t ON t.id = c.work_item_id
+         LEFT JOIN work_executions x ON x.id = (
+             SELECT e.id FROM work_executions e
+             WHERE e.work_item_id = c.work_item_id AND e.kind <> 'progression'
+               AND e.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+             ORDER BY CAST(e.created_at AS INTEGER) DESC, e.rowid DESC LIMIT 1)
+         ORDER BY c.stuck_since ASC, c.work_item_id ASC"
+    )
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Every current progression candidate, with the recorded text of its
@@ -434,26 +458,11 @@ impl WorkDb {
     /// candidate that appears only after this read waits for the next pass
     /// rather than reaching an agent unexamined.
     pub fn progression_network_candidates(&self) -> Result<Vec<NetworkCandidate>> {
-        let conn = self.connect()?;
-        let error = crate::progression_candidates::execution_error_sql("x");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT c.work_item_id, c.stuck_kind, COALESCE(t.blocked_detail, ''),
-                    COALESCE(t.dispatch_failed_error, ''), x.id, {error},
-                    COALESCE((SELECT r.host_id FROM work_runs r WHERE r.execution_id = x.id
-                              ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'local'),
-                    CAST(COALESCE(x.finished_at, x.created_at, '0') AS INTEGER),
-                    CAST(COALESCE(NULLIF(t.dispatch_failed_at, ''), '0') AS INTEGER),
-                    NULLIF(x.workspace_path, ''),
-                    CASE WHEN x.model IS NOT NULL AND x.model != '' THEN NULLIF(x.driver, '') END
-             FROM progression_candidates c
-             JOIN tasks t ON t.id = c.work_item_id
-             LEFT JOIN work_executions x ON x.id = (
-                 SELECT e.id FROM work_executions e
-                 WHERE e.work_item_id = c.work_item_id AND e.kind <> 'progression'
-                   AND e.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
-                 ORDER BY CAST(e.created_at AS INTEGER) DESC, e.rowid DESC LIMIT 1)
-             ORDER BY c.stuck_since ASC, c.work_item_id ASC"
-        ))?;
+        // Evaluates the candidate predicate over every open task: read on an
+        // independent connection so the shared one stays free for writers.
+        let reader = self.reader()?;
+        let conn = reader.connect()?;
+        let mut stmt = conn.prepare(&network_candidates_sql())?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((

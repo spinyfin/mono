@@ -1017,6 +1017,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: progression_candidates::migrate_views_noop,
         },
         Migration {
+            id: progression_events::COOLDOWN_EVENT_INDEXES_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: progression_events::migrate_cooldown_event_indexes,
+        },
+        Migration {
             id: progression_events::RESET_CALIBRATED_COOLDOWN_MIGRATION_ID.into(),
             legacy_version: None,
             apply: progression_events::migrate_reset_calibrated_cooldown,

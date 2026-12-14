@@ -96,6 +96,7 @@ use boss_engine_storage_values::progression::{
 };
 use boss_protocol::EngineHealthIssue;
 
+use crate::feature_flags::PROGRESSION_SWEEP_SPLIT_TRANSACTION_FLAG;
 use crate::progression_network_gate::NetworkGate;
 use crate::work::{NetworkSignal, ProgressionLaunchBackoff, WorkDb};
 
@@ -321,7 +322,8 @@ pub fn spawn_loop_with_gate<P: Prober + 'static>(
                 }
                 let outcome =
                     if initialized.load(Ordering::Relaxed) && feature_flags.is_enabled(PROGRESSION_AGENTS_FLAG) {
-                        run_gated_pass(work_db.clone(), &gate).await
+                        let split_transaction = feature_flags.is_enabled(PROGRESSION_SWEEP_SPLIT_TRANSACTION_FLAG);
+                        run_gated_pass(work_db.clone(), &gate, split_transaction).await
                     } else {
                         // Nothing is verified or retried while progression is
                         // off, so nothing may stay held or raised either, and
@@ -423,7 +425,7 @@ fn publish_launch_backoff(signal: &LaunchBackoffSignal, outcome: &ProgressionSwe
 /// view is a join over the task graph), so it runs off the async runtime's
 /// threads. The loop runs [`run_gated_pass`]; this is the mint on its own.
 pub async fn run_one_pass(work_db: Arc<WorkDb>) -> ProgressionSweepOutcome {
-    match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, None)).await {
+    match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, None, true)).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(?error, "progression sweep: pass task failed");
@@ -435,10 +437,14 @@ pub async fn run_one_pass(work_db: Arc<WorkDb>) -> ProgressionSweepOutcome {
 /// Run one pass behind the network gate: the gate first, then the mint,
 /// restricted to the candidates the gate cleared. A gate that cannot read the
 /// candidates ends the pass with nothing minted: an unexamined candidate must
-/// not reach an agent, and the next pass tries again.
+/// not reach an agent, and the next pass tries again. `split_transaction` is
+/// the `progression_sweep_split_transaction` kill switch: on, the candidates
+/// are read outside the minting transaction and re-checked inside it; off, the
+/// whole pass runs in a single `IMMEDIATE` write transaction.
 pub async fn run_gated_pass<P: Prober + 'static>(
     work_db: Arc<WorkDb>,
     gate: &NetworkGate<P>,
+    split_transaction: bool,
 ) -> ProgressionSweepOutcome {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let gated = match gate.run(&work_db, now).await {
@@ -452,13 +458,16 @@ pub async fn run_gated_pass<P: Prober + 'static>(
         }
     };
     let cleared = gated.cleared;
-    let mut outcome = match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, Some(&cleared))).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            tracing::warn!(?error, "progression sweep: pass task failed");
-            ProgressionSweepOutcome::default()
-        }
-    };
+    let mut outcome =
+        match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, Some(&cleared), split_transaction))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(?error, "progression sweep: pass task failed");
+                ProgressionSweepOutcome::default()
+            }
+        };
     outcome.attentions.extend(gated.attentions);
     outcome.network_retried = gated.retried;
     outcome.network_held = gated.held;
@@ -471,9 +480,15 @@ pub async fn run_gated_pass<P: Prober + 'static>(
 fn run_one_pass_blocking(
     work_db: &WorkDb,
     cleared: Option<&std::collections::HashSet<String>>,
+    split_transaction: bool,
 ) -> ProgressionSweepOutcome {
     let mut outcome = ProgressionSweepOutcome::default();
-    let mint = match work_db.mint_cleared_progression_executions(cleared) {
+    let mint = if split_transaction {
+        work_db.mint_cleared_progression_executions(cleared)
+    } else {
+        work_db.mint_cleared_progression_executions_in_one_transaction(cleared)
+    };
+    let mint = match mint {
         Ok(mint) => mint,
         Err(error) => {
             tracing::warn!(

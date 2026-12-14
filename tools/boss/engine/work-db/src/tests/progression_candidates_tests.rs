@@ -1605,14 +1605,12 @@ fn the_migrations_are_idempotent_and_repair_a_database_that_lacks_them() {
              UPDATE task_status_audit SET changed_at = changed_at - 36000 WHERE work_item_id = '{id}';
              DROP VIEW progression_candidates;
              DROP VIEW progression_candidate_clauses;
-             DROP VIEW progression_dependency_waiting;
              DROP VIEW progression_candidate_base;
              DROP VIEW progression_run_state;
              DROP VIEW progression_ladder_families;
              DROP VIEW progression_live_families;
              DROP VIEW progression_family_keys;
              DROP VIEW progression_chain_roots;
-             DROP VIEW progression_prereq_task_edges;
              ALTER TABLE tasks DROP COLUMN progression_grace_waived_at;
              ALTER TABLE work_executions DROP COLUMN created_via;
              DELETE FROM schema_migrations WHERE id IN (
@@ -1648,14 +1646,12 @@ fn dropping_the_views_without_rolling_back_the_migration_is_repaired_on_open() {
              UPDATE task_status_audit SET changed_at = changed_at - 36000 WHERE work_item_id = '{id}';
              DROP VIEW progression_candidates;
              DROP VIEW progression_candidate_clauses;
-             DROP VIEW progression_dependency_waiting;
              DROP VIEW progression_candidate_base;
              DROP VIEW progression_run_state;
              DROP VIEW progression_ladder_families;
              DROP VIEW progression_live_families;
              DROP VIEW progression_family_keys;
-             DROP VIEW progression_chain_roots;
-             DROP VIEW progression_prereq_task_edges;"
+             DROP VIEW progression_chain_roots;"
         ))
         .unwrap();
     drop(db);
