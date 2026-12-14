@@ -41,14 +41,7 @@ fn todo_roots_requiring_a_person_do_not_claim_boss_progress() {
             hop.state_label,
             boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(reason)
         );
-        assert_eq!(
-            hop.next_actor.as_deref(),
-            if reason == "unclassified" {
-                None
-            } else {
-                Some(NEXT_ACTOR_HUMAN)
-            }
-        );
+        assert_eq!(hop.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     }
 }
 

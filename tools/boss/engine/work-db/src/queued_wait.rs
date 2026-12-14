@@ -19,8 +19,8 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_INTERACTIVE_CAP,
     DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_PROJECT_ORDER,
     DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, DISPATCH_WAIT_REASON_UNCLASSIFIED,
-    DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait, dispatch_wait_phrase,
-    failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
+    DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait, actor_for_wait_reason,
+    dispatch_wait_phrase, failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
 };
 use boss_protocol::{DispatchFailureAttempt, DispatchWaitBlocker, WaitBlockerRef};
 
@@ -690,14 +690,14 @@ pub(super) fn annotate_unscheduled_many<'a>(
                     tooltip_times: Vec::new(),
                 });
             }
-            runtime.next_actor = wait
-                .reason
-                .as_deref()
-                .map(|reason| boss_engine_storage_values::dispatch_wait::actor_for_wait_reason(reason).to_owned());
+            runtime.next_actor = wait.next_actor.or_else(|| {
+                wait.reason
+                    .as_deref()
+                    .map(|reason| actor_for_wait_reason(reason).to_owned())
+            });
             runtime.dispatch_wait_reason = wait.reason;
             runtime.dispatch_wait_label = wait.label;
             runtime.dispatch_wait_blocker = wait.blocker.map(Box::new);
-            runtime.next_actor = wait.next_actor;
             runtime.wait_chain = wait.wait_chain;
         }
     }

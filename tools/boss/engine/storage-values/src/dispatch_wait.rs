@@ -363,6 +363,9 @@ pub fn review_reservation_wait_label(pool_full: bool) -> String {
 
 /// Shared next-actor projection for card and merge waits. Unknown reasons
 /// remain owned by Boss until the engine can classify them more precisely.
+/// An unclassified or empty reason is an anomaly a person has to look at;
+/// an open-PR wait names a person because the work is ready for their review
+/// and merge decision rather than another automatic dispatch.
 pub fn actor_for_wait_reason(reason: &str) -> &'static str {
     use boss_protocol::{NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN};
     match reason {
@@ -375,15 +378,19 @@ pub fn actor_for_wait_reason(reason: &str) -> &'static str {
         | DISPATCH_WAIT_REASON_PARKED
         | DISPATCH_WAIT_REASON_REPO_UNRESOLVED
         | DISPATCH_WAIT_REASON_RUN_ENDED
+        | DISPATCH_WAIT_REASON_PR_OPEN
         | DISPATCH_WAIT_REASON_HUMAN_REVIEW
         | DISPATCH_WAIT_REASON_DELIBERATE_PARK
         | DISPATCH_WAIT_REASON_DISPATCH_FAILED
         | DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED
-        | DISPATCH_WAIT_REASON_RECOVERY_ATTENTION => NEXT_ACTOR_HUMAN,
+        | DISPATCH_WAIT_REASON_RECOVERY_ATTENTION
+        | DISPATCH_WAIT_REASON_UNCLASSIFIED
+        | "" => NEXT_ACTOR_HUMAN,
         DISPATCH_WAIT_REASON_NOT_BEFORE
         | DISPATCH_WAIT_REASON_HOST_LEASE_PARK
         | DISPATCH_WAIT_REASON_DRIVER_QUOTA
-        | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT => NEXT_ACTOR_EXTERNAL,
+        | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
+        | DISPATCH_WAIT_REASON_KIRO_CONCURRENCY => NEXT_ACTOR_EXTERNAL,
         _ => NEXT_ACTOR_BOSS,
     }
 }
@@ -541,6 +548,17 @@ impl UnexplainedWait {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_actor_for_unclassified_empty_and_pr_open() {
+        use boss_protocol::NEXT_ACTOR_HUMAN;
+        assert_eq!(actor_for_wait_reason(DISPATCH_WAIT_REASON_PR_OPEN), NEXT_ACTOR_HUMAN);
+        assert_eq!(
+            actor_for_wait_reason(DISPATCH_WAIT_REASON_UNCLASSIFIED),
+            NEXT_ACTOR_HUMAN
+        );
+        assert_eq!(actor_for_wait_reason(""), NEXT_ACTOR_HUMAN);
+    }
 
     #[test]
     fn capacity_recognizes_persisted_text_and_not_event_codes() {

@@ -1,12 +1,11 @@
 //! A stacked PR rebased onto a new base, carrying one source file large
 //! enough that GitHub's JSON compare leaves its `patch` out.
 //!
-//! The fixture is modelled on a real comparison: 23 changed files on the
-//! approved head, one of them a `modified` source file with 181 additions and
-//! 183 deletions across 36 hunks whose JSON entry has no `patch` key, while
-//! every other file carried its patch inline and the unified diff media type
-//! returns the whole section. The gate recovers the omitted source patch
-//! from that section instead of reporting "no complete text patch".
+//! One modified source file is large enough that its JSON entry has no
+//! `patch` key, while the other files carry their patches inline and the
+//! unified diff media type returns the whole section. The gate recovers the
+//! omitted source patch from that section so the comparison can still reach
+//! a verdict.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

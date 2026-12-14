@@ -167,6 +167,14 @@ enum BossRevealCapture {
             BossBadgeWidthCapture.startAutomationProvenance(path: path)
             return
         }
+        if state == "merge-review-wording" {
+            BossMergeReviewWordingCapture.start(path: path)
+            return
+        }
+        if state == "merge-focus-review-popover" {
+            BossCardStatusCapture.startAIReviewCycleLimitPopover(path: path, focusMode: true)
+            return
+        }
         if state == "ai-review-cycle-limit-popover" {
             BossCardStatusCapture.startAIReviewCycleLimitPopover(path: path)
             return

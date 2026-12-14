@@ -424,7 +424,18 @@ impl WorkDb {
         review: &boss_protocol::MergeRepairReview,
     ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
-        let review = review.clone().normalized();
+        let mut review = review.clone();
+        if review.items.is_empty() && review.primary_concern.as_deref().map(str::trim) == Some(review.detail.trim()) {
+            // A fallback review stores the raw comparison failure in both
+            // fields. Restate the concern before normalizing so the raw
+            // detail survives for the details window instead of being
+            // discarded as a duplicate of the headline.
+            review.primary_concern = review
+                .primary_concern
+                .as_deref()
+                .map(crate::merge_popover::sanitize_cause);
+        }
+        let review = review.normalized();
         let detail_json = serde_json::to_string(&review)?;
         let _ = crate::merge_intent_decision::hold_merge_intent_for_owner_decision_with_attempt(
             self,

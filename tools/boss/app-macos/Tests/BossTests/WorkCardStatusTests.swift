@@ -153,7 +153,13 @@ final class WorkCardStatusTests: XCTestCase {
             let offered = WorkCardMergeNextStep.offeredButton(status: merge, handlers: handlers)
             XCTAssertEqual(offered?.title.isEmpty, false, action.rawValue)
             offered?.handler()
-            XCTAssertEqual(order, ["dismiss", action.rawValue])
+            if action == .startReview {
+                // Same wrapping as WorkBoardCardStatusButton: Start AI review
+                // must not dismiss, or the pending and error states vanish.
+                XCTAssertEqual(order, [action.rawValue])
+            } else {
+                XCTAssertEqual(order, ["dismiss", action.rawValue])
+            }
         }
 
         // A step this build does not know is ignored, and the status still reads.

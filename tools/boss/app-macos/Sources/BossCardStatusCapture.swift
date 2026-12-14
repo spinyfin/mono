@@ -1126,7 +1126,7 @@ enum BossCardStatusCapture {
 
     /// Quiet, isolated fixture for `--capture-reveal-state=ai-review-cycle-limit-popover --capture-to`.
     /// Shows the Start review button, in-flight disabled state, plain-language error, and queued state.
-    static func startAIReviewCycleLimitPopover(path: String) {
+    static func startAIReviewCycleLimitPopover(path: String, focusMode: Bool = false) {
         func cycleLimitTask(id: String, name: String) -> WorkTask {
             var task = WorkTask(
                 id: id, productID: "fixture", projectID: "project", kind: "task",
@@ -1135,6 +1135,15 @@ enum BossCardStatusCapture {
                 prURL: "https://github.com/spinyfin/mono/pull/4483",
                 deletedAt: nil, createdAt: "2026-12-09T12:00:00Z", updatedAt: "2026-12-09T12:00:00Z"
             )
+            if focusMode {
+                task.mergePopoverStatus = WorkMergePopoverStatus.parse([
+                    "summary": "Merge: waiting for AI review",
+                    "detail": "Start AI review explicitly to review this pull request outside the focus set.",
+                    "tone": "attention", "next_actor": "human",
+                    "next_step": "Waiting on you.", "action": "start_review",
+                ])
+                return task
+            }
             task.shortID = 4483
             task.ciRequiredState = "success"
             task.prMergeableState = "mergeable"
@@ -1176,7 +1185,7 @@ enum BossCardStatusCapture {
         )
 
         func popoverBox(_ status: WorkCardStatus) -> some View {
-            WorkCardStatusPopoverContent(status: status)
+            WorkCardStatusPopoverContent(status: status, mergeActions: WorkMergeActionHandlers(startReview: {}))
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color(nsColor: .controlBackgroundColor))
@@ -1194,13 +1203,13 @@ enum BossCardStatusCapture {
             ("4. Queued — Start review replaced by queued state", queued),
         ]
         let view = VStack(alignment: .leading, spacing: 18) {
-            Text("AI review cycle-limit popover — Start review action").font(.title2.bold())
-            ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
+            Text(focusMode ? "Focus-mode merge popover — Start AI review" : "AI review cycle-limit popover — Start review action").font(.title2.bold())
+            ForEach(Array((focusMode ? Array(items.prefix(3)) : items).enumerated()), id: \.offset) { index, pair in
                 let (heading, snap) = pair
-                let reviewStatus = snap.statuses.first { $0.id == .aiReview }!
+                let reviewStatus = snap.statuses.first { $0.id == (focusMode ? .merge : .aiReview) }!
                 HStack(alignment: .top, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text(focusMode ? ["Ready", "Request pending", "Request failed"][index] : heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         WorkBoardCardView(snapshot: snap, onOpenTerminal: {})
                             .frame(width: 310)
                     }

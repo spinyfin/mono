@@ -36,36 +36,73 @@ pub const MERGE_INTENT_LAPSED: &str = "lapsed";
 pub const MERGE_INTENT_SUPERSEDED: &str = "superseded";
 
 /// `reason` codes. Each names the ending category; `detail` carries the specific cause.
-pub const MERGE_INTENT_REASON_MERGED: &str = "merged";
-pub const MERGE_INTENT_REASON_TASK_FINISHED: &str = "task_finished";
-pub const MERGE_INTENT_REASON_TASK_DELETED: &str = "task_deleted";
-pub const MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW: &str = "moved_out_of_review";
-pub const MERGE_INTENT_REASON_PR_REBOUND: &str = "pr_rebound";
-pub const MERGE_INTENT_REASON_NEW_REQUEST: &str = "new_request";
-pub const MERGE_INTENT_REASON_CHANGES_REQUESTED: &str = "changes_requested";
-pub const MERGE_INTENT_REASON_NON_REMEDIATION_REVISION: &str = "non_remediation_revision";
-pub const MERGE_INTENT_REASON_PARKED: &str = "parked";
-pub const MERGE_INTENT_REASON_BLOCKED: &str = "blocked";
-pub const MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE: &str = "removed_from_merge_queue";
+/// Declaring a reason here also lists it in [`MERGE_INTENT_REASONS`].
+macro_rules! merge_intent_reasons {
+    ($(
+        $(#[$meta:meta])*
+        $name:ident = $value:literal
+    ),+ $(,)?) => {
+        $(
+            $(#[$meta])*
+            pub const $name: &str = $value;
+        )+
+        /// Every `reason` code an intent can end with, so code that has to
+        /// answer for each of them (what the card says, who acts next) can
+        /// walk the whole set.
+        pub const MERGE_INTENT_REASONS: &[&str] = &[$($name),+];
+    };
+}
+
+merge_intent_reasons! {
+    MERGE_INTENT_REASON_MERGED = "merged",
+    MERGE_INTENT_REASON_TASK_FINISHED = "task_finished",
+    MERGE_INTENT_REASON_TASK_DELETED = "task_deleted",
+    MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW = "moved_out_of_review",
+    MERGE_INTENT_REASON_PR_REBOUND = "pr_rebound",
+    MERGE_INTENT_REASON_NEW_REQUEST = "new_request",
+    MERGE_INTENT_REASON_CHANGES_REQUESTED = "changes_requested",
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION = "non_remediation_revision",
+    MERGE_INTENT_REASON_PARKED = "parked",
+    MERGE_INTENT_REASON_BLOCKED = "blocked",
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE = "removed_from_merge_queue",
 /// Active-intent hold reason while an owner decision chore is open for `decided_head_sha`.
-pub const MERGE_INTENT_REASON_AWAITING_OWNER_DECISION: &str = "awaiting_owner_decision";
-/// Active-intent hold reason while the normal AI reviewer pair reviews the delta
-/// introduced by an automatic repair (or while its findings revision runs).
-pub const MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW: &str = "awaiting_delta_review";
+    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION = "awaiting_owner_decision",
+    /// Active-intent hold reason while the normal AI reviewer pair reviews the delta
+    /// introduced by an automatic repair (or while its findings revision runs).
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW = "awaiting_delta_review",
 /// The repo owner declined or dismissed a merge-review decision and left the PR in review.
-pub const MERGE_INTENT_REASON_OWNER_DECLINED: &str = "owner_declined";
+MERGE_INTENT_REASON_OWNER_DECLINED = "owner_declined",
 /// Conflict resolution was stopped manually while a standing merge request was active.
-pub const MERGE_INTENT_REASON_RESOLUTION_STOPPED: &str = "resolution_stopped";
+MERGE_INTENT_REASON_RESOLUTION_STOPPED = "resolution_stopped",
 /// A merge-queue failed-checks departure will not run an automatic CI fix
 /// (maintenance disabled, budget spent, suppressed, or episode already handled).
-pub const MERGE_INTENT_REASON_CI_FIX_DECLINED: &str = "ci_fix_declined";
+MERGE_INTENT_REASON_CI_FIX_DECLINED = "ci_fix_declined",
 /// Legacy ending code retained only for decoding historical rows; new endings
 /// either raise an owner question or record a specific reason above.
-pub const MERGE_INTENT_REASON_NO_DECISION: &str = "no_decision";
-/// Automatic CI repairs exhausted their attempt budget and required checks fail.
-pub const MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED: &str = "ci_failure_exhausted";
-/// A merge-queue failed-checks departure declined to mint a CI fix because the budget is spent.
-pub const MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED: &str = "queue_ci_budget_exhausted";
+    MERGE_INTENT_REASON_NO_DECISION = "no_decision",
+    /// Automatic CI repairs exhausted their attempt budget and required checks fail.
+    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED = "ci_failure_exhausted",
+    /// A merge-queue failed-checks departure declined to mint a CI fix because the budget is spent.
+    MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED = "queue_ci_budget_exhausted",
+    /// The PR head moved with no automatic fix to account for it.
+    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION = "changed_outside_remediation",
+    /// Active-intent reason while a human's merge request is held for an automatic
+    /// PR review-finding revision pending post-fix significance review.
+    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX = "waiting_for_review_fix",
+    /// The attempt ended, the PR is as approved, and nothing is being fixed.
+    MERGE_INTENT_REASON_ATTEMPT_ENDED = "attempt_ended",
+    /// The engine has re-requested the merge as often as it will for one
+    /// request, and it still has not completed.
+    MERGE_INTENT_REASON_REMERGE_LIMIT = "remerge_limit",
+    /// GitHub remained rate-limited or unavailable through the bounded retry window.
+    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED = "github_retry_exhausted",
+    /// GitHub refused the merge the engine re-requested.
+    MERGE_INTENT_REASON_REMERGE_REFUSED = "remerge_refused",
+    /// GitHub could not be reached to re-request the merge, repeatedly. Unlike
+    /// a refusal, nothing was said about the PR.
+    MERGE_INTENT_REASON_REMERGE_UNANSWERED = "remerge_unanswered",
+}
+
 /// Card sentence when PR-head required checks fail with the CI-fix budget spent.
 ///
 /// The exact text of each `MERGE_INTENT_DETAIL_*` constant identifies
@@ -79,26 +116,9 @@ pub const MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED: &str =
     "Merge paused: automatic CI repairs have reached their attempt limit. Fix the PR, then merge again.";
 /// Card sentence when a failed-checks merge-queue dequeue declines to mint a CI fix because the budget is spent.
 pub const MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED: &str = "Review before merging again: the CI-fix budget is spent, so the merge that failed checks will not be retried automatically.";
-/// The PR head moved with no automatic fix to account for it.
-pub const MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION: &str = "changed_outside_remediation";
-/// Active-intent reason while a human's merge request is held for an automatic
-/// PR review-finding revision pending post-fix significance review.
-pub const MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX: &str = "waiting_for_review_fix";
 /// Card detail prefix recorded when a held human merge request continues
 /// automatically after a minor review-finding fix.
 pub const MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX: &str = "Merge continued: the review fix was minor — ";
-/// The attempt ended, the PR is as approved, and nothing is being fixed.
-pub const MERGE_INTENT_REASON_ATTEMPT_ENDED: &str = "attempt_ended";
-/// The engine has re-requested the merge as often as it will for one
-/// request, and it still has not completed.
-pub const MERGE_INTENT_REASON_REMERGE_LIMIT: &str = "remerge_limit";
-/// GitHub remained rate-limited or unavailable through the bounded retry window.
-pub const MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED: &str = "github_retry_exhausted";
-/// GitHub refused the merge the engine re-requested.
-pub const MERGE_INTENT_REASON_REMERGE_REFUSED: &str = "remerge_refused";
-/// GitHub could not be reached to re-request the merge, repeatedly. Unlike
-/// a refusal, nothing was said about the PR.
-pub const MERGE_INTENT_REASON_REMERGE_UNANSWERED: &str = "remerge_unanswered";
 
 /// Validated compact explanation of a repair review; full text is detail-view only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1062,39 +1082,6 @@ fn compact_review_text(text: &str, limit: usize) -> bool {
             .any(|s| lower.contains(s))
 }
 
-/// Every `reason` code an intent can end with, so code that has to answer for
-/// each of them (what the card says, who acts next) can walk the whole set.
-/// A new `MERGE_INTENT_REASON_*` constant belongs here too; a test below
-/// reads this file and fails until it is listed.
-pub const MERGE_INTENT_REASONS: &[&str] = &[
-    MERGE_INTENT_REASON_MERGED,
-    MERGE_INTENT_REASON_TASK_FINISHED,
-    MERGE_INTENT_REASON_TASK_DELETED,
-    MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW,
-    MERGE_INTENT_REASON_PR_REBOUND,
-    MERGE_INTENT_REASON_NEW_REQUEST,
-    MERGE_INTENT_REASON_CHANGES_REQUESTED,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MERGE_INTENT_REASON_PARKED,
-    MERGE_INTENT_REASON_BLOCKED,
-    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
-    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
-    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
-    MERGE_INTENT_REASON_OWNER_DECLINED,
-    MERGE_INTENT_REASON_RESOLUTION_STOPPED,
-    MERGE_INTENT_REASON_CI_FIX_DECLINED,
-    MERGE_INTENT_REASON_NO_DECISION,
-    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED,
-    MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
-    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
-    MERGE_INTENT_REASON_ATTEMPT_ENDED,
-    MERGE_INTENT_REASON_REMERGE_LIMIT,
-    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
-    MERGE_INTENT_REASON_REMERGE_REFUSED,
-    MERGE_INTENT_REASON_REMERGE_UNANSWERED,
-];
-
 /// The standing merge request on a work item, as shown on its card.
 ///
 /// `Task::merge_intent` carries the item's most recent intent while it still
@@ -1239,33 +1226,6 @@ mod tests {
         assert!(
             !current_wire.contains("stale_head_sha"),
             "unset stale_head_sha stays off the wire: {current_wire}"
-        );
-    }
-
-    /// `MERGE_INTENT_REASONS` is what "every reason" means to the code that
-    /// walks it, so a reason declared here and left out of it would go
-    /// unchecked without anything failing.
-    #[test]
-    fn every_declared_reason_code_is_listed() {
-        let declared: Vec<&str> = include_str!("merge_intent.rs")
-            .lines()
-            .filter_map(|line| line.strip_prefix("pub const MERGE_INTENT_REASON_"))
-            .filter_map(|rest| rest.split(':').next())
-            .collect();
-        assert!(
-            declared.len() >= 19,
-            "this file no longer declares its reasons one per line: {declared:?}"
-        );
-        let listed: std::collections::BTreeSet<&str> = MERGE_INTENT_REASONS.iter().copied().collect();
-        assert_eq!(
-            listed.len(),
-            MERGE_INTENT_REASONS.len(),
-            "MERGE_INTENT_REASONS lists a reason twice"
-        );
-        assert_eq!(
-            MERGE_INTENT_REASONS.len(),
-            declared.len(),
-            "MERGE_INTENT_REASONS must list each of the declared reasons: {declared:?}"
         );
     }
 

@@ -15,8 +15,9 @@ use boss_engine_storage_values::attention_kinds::WORKSPACE_POSITIONING_REFUSED;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FAILURE_BACKOFF,
-    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
-    DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WAITING_DEPENDENCY,
+    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_REVIEW, DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
+    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, actor_for_wait_reason, dispatch_wait_phrase,
 };
 use boss_github::pr_url::repo_pr_label;
 use boss_metrics::population_timing::{PopulationTrace, elapsed_ms, segment};
@@ -29,7 +30,6 @@ use boss_protocol::{
 use super::wait_root::{WaitRoot, resolve_among};
 
 use super::*;
-use boss_engine_storage_values::dispatch_wait::{DISPATCH_WAIT_REASON_HUMAN_REVIEW, dispatch_wait_phrase};
 use boss_protocol::{NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN};
 
 /// How long one unknown-block-reason anomaly stays suppressed in logs so
@@ -843,7 +843,7 @@ fn summarize_open_revisions(
                 return StatusReasonSummary::builder()
                     .tone("pending")
                     .summary("waiting — reason unknown")
-                    .next_actor(boss_protocol::NEXT_ACTOR_HUMAN)
+                    .next_actor(actor_for_wait_reason(reason).to_owned())
                     .dispatch_wait_reason(reason)
                     .maybe_detail(rt.dispatch_wait_label.clone())
                     .reason_unknown(true)
@@ -881,9 +881,11 @@ fn summarize_open_revisions(
             return StatusReasonSummary::builder()
                 .tone(tone)
                 .summary(label)
-                .next_actor(rt.next_actor.clone().unwrap_or_else(|| {
-                    boss_engine_storage_values::dispatch_wait::actor_for_wait_reason(reason).to_owned()
-                }))
+                .next_actor(
+                    rt.next_actor
+                        .clone()
+                        .unwrap_or_else(|| actor_for_wait_reason(reason).to_owned()),
+                )
                 .dispatch_wait_reason(reason)
                 .maybe_detail(detail)
                 .blockers(blockers)

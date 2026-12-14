@@ -784,7 +784,7 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
     assert_eq!(
         payload["detail"],
         format!(
-            "{}\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+            "{REPAIR_UNCONFIRMED}\n{}\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
             review.primary_concern.as_deref().unwrap()
         )
     );
@@ -1369,6 +1369,63 @@ fn review_guidance_uses_stored_kind_even_when_summary_mentions_another_kind() {
     let review = boss_protocol::MergeRepairReview::fallback("The updated changes need attention.");
     let finding = review_status_for_kind(&card(), review, true);
     assert!(finding.detail.contains("Compare the updated commits"));
+    assert!(!finding.detail.contains(REPAIR_UNCONFIRMED));
+}
+
+#[test]
+fn attach_does_not_show_a_raw_comparison_failure_from_a_persisted_fallback_review() {
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    let product = crate::test_support::create_test_product(&db);
+    let chore = crate::test_support::create_test_chore(&db, &product.id, "Uncomparable fix");
+    let pr = "https://github.com/example/repo/pull/42";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = 'repaired999',
+             last_reviewed_sha = 'approved000',
+             ci_required_state = 'success', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            rusqlite::params![&chore.id, pr],
+        )
+        .unwrap();
+    let request = db.record_merge_intent(&chore.id, pr, Some("approved000")).unwrap();
+    db.claim_merge_repair_review(&request.id, "repaired999").unwrap();
+    let raw = "no complete text patch for packages/contracts/src/lesson-plan.ts";
+    let review = boss_protocol::MergeRepairReview::fallback(raw);
+    db.hold_merge_intent_after_structured_review(&request.id, "repaired999", &review)
+        .unwrap();
+
+    let card = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap();
+    let status = card.merge_popover_status.unwrap();
+    assert_eq!(status.summary, "Merge: review needed");
+    assert!(
+        !status.detail.contains("no complete text patch"),
+        "popover detail leaked the comparison failure: {}",
+        status.detail
+    );
+    assert!(
+        status.detail.contains(REPAIR_UNCONFIRMED),
+        "popover should lead with the unconfirmed-fix sentence: {}",
+        status.detail
+    );
+    let persisted = status.repair_review.as_ref().unwrap();
+    assert!(
+        !persisted
+            .primary_concern
+            .as_deref()
+            .unwrap()
+            .contains("no complete text patch")
+    );
+    assert!(
+        persisted.detail.contains("no complete text patch"),
+        "the persisted review keeps the comparison failure: {}",
+        persisted.detail
+    );
 }
 
 #[test]

@@ -33,10 +33,10 @@ const ENDED_STATUSES: &[&str] = &[
     MERGE_INTENT_MERGED,
 ];
 
-/// Every reason a merge request can end with (the protocol's own list, which
-/// a protocol test keeps complete), no reason at all, and one that does not
-/// exist yet: a reason added later must still land on a status that names
-/// who acts.
+/// Every reason a merge request can end with (the protocol's own list,
+/// generated with the reason constants), no reason at all, and one that
+/// does not exist yet: a reason added later must still land on a status
+/// that names who acts.
 fn reasons() -> Vec<Option<&'static str>> {
     let mut reasons = vec![None, Some("a_reason_added_later")];
     reasons.extend(MERGE_INTENT_REASONS.iter().copied().map(Some));
@@ -786,8 +786,8 @@ fn no_card_state_leaves_a_blocked_merge_with_nobody_to_act() {
     }
 }
 
-/// The reported dead end: the automatic fix could not be compared, no AI
-/// review is scheduled on the current commit, and the card is in review.
+/// An uncomparable fix with no review scheduled waits on a person and
+/// offers the merge request.
 #[test]
 fn an_uncomparable_fix_waits_on_the_person_and_offers_the_merge_request() {
     let mut task = card();
