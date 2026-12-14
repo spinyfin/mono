@@ -1082,7 +1082,6 @@ fn compact_review_text(text: &str, limit: usize) -> bool {
             .any(|s| lower.contains(s))
 }
 
-
 /// The standing merge request on a work item, as shown on its card.
 ///
 /// `Task::merge_intent` carries the item's most recent intent while it still
