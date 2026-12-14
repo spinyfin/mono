@@ -39,9 +39,9 @@ struct TokenUsageReviewView: View {
                         productPicker
                         ReviewRejectionsView(state: rejections, products: products, reveal: reveal)
                     } else if let report = state.report {
-                        Text("Reviews created \(epoch(report.sinceEpochS)) – \(epoch(report.untilEpochS)); outcomes as of \(epoch(report.generatedAtEpochS)).")
+                        Text(Self.dateLine(report))
                             .font(.caption).foregroundStyle(.secondary)
-                            .help("Reviews created \(absoluteEpoch(report.sinceEpochS)) – \(absoluteEpoch(report.untilEpochS)); outcomes as of \(absoluteEpoch(report.generatedAtEpochS)).")
+                            .help(Self.dateLine(report, exact: true))
                         if section == .scope {
                             productPicker
                             ReviewScopeView(report: report.scopeDecisions, product: product, reveal: reveal)
@@ -138,12 +138,12 @@ struct TokenUsageReviewView: View {
         }
     }
 
-    private func epoch(_ value: Int64) -> String {
-        FriendlyDate.format(Date(timeIntervalSince1970: TimeInterval(value)))
-    }
-
-    private func absoluteEpoch(_ value: Int64) -> String {
-        FriendlyDate.absolute(Date(timeIntervalSince1970: TimeInterval(value)))
+    static func dateLine(_ report: ReviewYieldReport, exact: Bool = false, now: Date = Date(), calendar: Calendar = .current) -> String {
+        func label(_ epoch: Int64) -> String {
+            let date = Date(timeIntervalSince1970: TimeInterval(epoch))
+            return exact ? FriendlyDate.absolute(date, calendar: calendar) : FriendlyDate.format(date, now: now, calendar: calendar)
+        }
+        return "Reviews created \(label(report.sinceEpochS)) – \(label(report.untilEpochS)); outcomes as of \(label(report.generatedAtEpochS))."
     }
 }
 

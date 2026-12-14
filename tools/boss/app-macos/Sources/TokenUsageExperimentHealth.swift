@@ -108,11 +108,17 @@ struct ExperimentGateProjection: Codable, Equatable, Hashable, Sendable {
         summary()
     }
 
-    func summary(now: Date = Date(), calendar: Calendar = .current) -> String {
+    func summary(now: Date = Date(), calendar: Calendar = .current, recordedSince: String? = nil) -> String {
         let observedText = (observedUnknown == true) ? "unknown" : "\(observed)"
         let progress = "\(observedText)/\(requiredPerArm) \(unit)"
         guard let days = daysRemaining else {
-            return "\(progress) · not projected: \(notProjectedReason ?? "rate unknown")"
+            let reason: String
+            if notProjectedReason?.hasPrefix("qualification not recorded before ") == true, let recordedSince {
+                reason = "qualification not recorded before \(FriendlyDate.display(recordedSince, now: now, calendar: calendar)); select a window after measurement began"
+            } else {
+                reason = notProjectedReason ?? "rate unknown"
+            }
+            return "\(progress) · not projected: \(reason)"
         }
         if days == 0 { return "\(progress) · reached" }
         let date = projectedEpochS.map {
@@ -220,13 +226,13 @@ struct TokenUsageExperimentHealthView: View {
                 Text(arm.eventSummary)
                     .font(.callout.weight(.medium))
                     .help(FriendlyDate.absolute(arm.qualificationRecordedSince) ?? "")
-                Text("Comparison: \(arm.comparisonProjection.summary)")
+                Text("Comparison: \(arm.comparisonProjection.summary(recordedSince: arm.qualificationRecordedSince))")
                     .font(.caption)
-                    .help(FriendlyDate.absolute(epochSeconds: arm.comparisonProjection.projectedEpochS) ?? "")
+                    .help(FriendlyDate.absolute(epochSeconds: arm.comparisonProjection.projectedEpochS) ?? FriendlyDate.absolute(arm.qualificationRecordedSince) ?? "")
                 if let gate = arm.guardrailProjection {
-                    Text("Guardrail: \(gate.summary)")
+                    Text("Guardrail: \(gate.summary(recordedSince: arm.qualificationRecordedSince))")
                         .font(.caption)
-                        .help(FriendlyDate.absolute(epochSeconds: gate.projectedEpochS) ?? "")
+                        .help(FriendlyDate.absolute(epochSeconds: gate.projectedEpochS) ?? FriendlyDate.absolute(arm.qualificationRecordedSince) ?? "")
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)

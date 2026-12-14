@@ -56,6 +56,7 @@ struct ExperimentComparisonRow: Identifiable, Equatable, Sendable {
     var id: String
     var metric: String
     var detail: String?
+    var detailEpochS: Int64? = nil
     var treatment: TokenUsageFormatter.Figure
     var control: TokenUsageFormatter.Figure
     var delta: TokenUsageFormatter.Figure?
@@ -127,6 +128,7 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var usageSubtitle: String
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
+    var captureStartEpochS: Int64? = nil
     var affectedStageRunTitle: String = "Affected stage per-run figures"
     var affectedStageRunSubtitle: String? = nil
     var affectedStageRunCostNotComparableReason: String? = nil
@@ -146,6 +148,16 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var driverBreakdowns: [ExperimentDriverComparison]
     var supportsOverTimeTrend: Bool
     var notes: [String]
+    var qualificationCutoffs: [String] {
+        Array(Set((health?.overall.arms ?? []).compactMap(\.qualificationRecordedSince))).sorted()
+    }
+
+    /// Substitute only cutoffs supplied by the structured health payload.
+    func displayNote(_ note: String, now: Date = Date(), calendar: Calendar = .current) -> String {
+        qualificationCutoffs.reduce(note) { text, cutoff in
+            text.replacingOccurrences(of: cutoff, with: FriendlyDate.display(cutoff, now: now, calendar: calendar))
+        }
+    }
     /// Engine-computed actual-driver duration and guardrail cohort.
     var executionDurationsState: ExperimentDurationAvailability = .pending
     var executionDurations: ExperimentExecutionOutcomes? {
@@ -715,6 +727,7 @@ enum ExperimentComparisonBuilder {
             } ?? "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
+            captureStartEpochS: usageReport?.spansCaptureBoundary == true ? usageReport?.captureStartEpochS : nil,
             affectedStageRunTitle: affectedStageRuns.title,
             affectedStageRunSubtitle: affectedStageRuns.subtitle,
             affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
@@ -1463,6 +1476,7 @@ enum ExperimentComparisonBuilder {
                 id: id,
                 metric: title,
                 detail: quotaShareDetail(treatmentLine ?? controlLine),
+                detailEpochS: (treatmentLine ?? controlLine)?.fittedAtEpochS,
                 treatment: TokenUsageFormatter.quotaShareFigure(treatmentLine),
                 control: TokenUsageFormatter.quotaShareFigure(controlLine),
                 delta: TokenUsageFormatter.quotaShareDeltaFigure(delta),

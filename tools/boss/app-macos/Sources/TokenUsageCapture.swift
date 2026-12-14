@@ -210,6 +210,10 @@ enum TokenUsageCapture {
             captureWindow.title = "Token Usage [agent capture]"
             captureWindow.appearance = appearance
             var report = quotaFixtureReport()
+            if CommandLine.arguments.contains("--capture-bucket-hover") {
+                report.spansCaptureBoundary = true
+                report.captureStartEpochS = report.sinceEpochS + 12 * 3600
+            }
             if CommandLine.arguments.contains("--capture-quota-local-days") {
                 report = quotaLocalDayFixture(report)
             } else if CommandLine.arguments.contains("--capture-local-days") {
@@ -232,7 +236,7 @@ enum TokenUsageCapture {
                     initial: TokenUsageOverTimeInitial(
                         workMetric: CommandLine.arguments.contains("--capture-local-days") ? .distinctPrs : nil,
                         tokensByClass: false,
-                        hover: TokenUsageHover(bucketIndex: 0, card: CommandLine.arguments.contains("--capture-local-days") ? .work : .usd),
+                        hover: TokenUsageHover(bucketIndex: 0, card: CommandLine.arguments.contains("--capture-local-days") ? .work : (CommandLine.arguments.contains("--capture-bucket-hover") ? .tokens : .usd)),
                         quotaDriver: quotaState == "codex" ? "codex" : nil
                     )
                 )
@@ -458,6 +462,16 @@ enum TokenUsageCapture {
         return report
     }
 
+    private static func qualificationCaptureSnapshot() -> ExperimentComparisonSnapshot {
+        var snapshot = ExperimentComparisonBuilder.previewSnapshotForHealth()
+        let cutoff = "2026-12-03T17:50:39Z"
+        snapshot.health?.overall.arms[0].guardrailProjection = ExperimentGateProjection(
+            requiredPerArm: 40, unit: "qualifying events", observed: 0, observedUnknown: true,
+            notProjectedReason: "qualification not recorded before \(cutoff); select a window after measurement began with --since"
+        )
+        snapshot.notes = ["Launch-time eligibility in sample health is recorded per run since \(cutoff) (qualification not recorded before \(cutoff))."]
+        return snapshot
+    }
     /// Host the PR Family Outcomes table with a fixture snapshot so delta
     /// colouring can be captured in light or dark without a live engine.
     private static func scheduleDeltaColorFixture(to path: String, after delay: TimeInterval) {
@@ -475,11 +489,12 @@ enum TokenUsageCapture {
             captureWindow.contentView = NSHostingView(
                 rootView: TokenUsageExperimentsView(
                     snapshot: CommandLine.arguments.contains("--capture-experiment-health")
-                        ? ExperimentComparisonBuilder.previewSnapshotForHealth()
+                        ? qualificationCaptureSnapshot()
                         : ExperimentComparisonBuilder.previewSnapshotForDeltaColors(),
                     loading: false,
                     connected: true,
                     initialSplitByDriver: true,
+                    initialHealthExpanded: CommandLine.arguments.contains("--capture-experiment-health"),
                     onDrillDown: { _, _ in },
                     onJumpToOverTime: { _ in }
                 )

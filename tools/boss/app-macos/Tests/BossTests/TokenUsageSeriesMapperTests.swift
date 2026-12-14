@@ -6,6 +6,35 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
     private let day0: Int64 = 1_793_577_600
     private let day: Int64 = 86_400
 
+    func testBoundaryBucketTitlesAndTicksShareChartCalendar() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = try XCTUnwrap(FriendlyDate.parse("2026-12-14T18:00:00Z"))
+        for (width, raw, zone, title, tick) in [
+            (UsageBucketWidth.hour, "2026-11-02T00:00:00Z", nil, "Nov 1, 6 PM", "Nov 1, 6 PM"),
+            (.week, "2026-11-02T00:00:00Z", nil, "Week of Nov 2", "Nov 2"),
+            (.month, "2026-11-01T00:00:00Z", nil, "November", "Nov"),
+            (.day, "2026-11-02T00:00:00Z", nil, "Nov 2", "Nov 2"),
+            (.day, "2026-11-02T06:00:00Z", "America/Chicago", "Nov 2", "Nov 2"),
+        ] as [(UsageBucketWidth, String, String?, String, String)] {
+            let epoch = Int64(try XCTUnwrap(FriendlyDate.parse(raw)).timeIntervalSince1970)
+            var data = report(buckets: [(epoch, [cell()])], width: width, until: epoch + day,
+                              spansCapture: true, captureStart: epoch + 3600)
+            data.timeZone = zone
+            let mapper = UsageSeriesMapper(report: data, plotCalendar: calendar)
+            XCTAssertEqual(mapper.title(forBucket: 0, now: now), title)
+            XCTAssertEqual(UsageSeriesGeometry.axisTickLabel(mapper.plotSpans[0].start, width: width, now: now, calendar: calendar), tick)
+            let shade = try XCTUnwrap(mapper.shades(includeCompletedTask: false).first)
+            XCTAssertEqual(shade.label, "No token data before \(FriendlyDate.dateOnly(shade.to, calendar: calendar))")
+            XCTAssertEqual(shade.boundary.timeIntervalSince1970, Double(epoch + 3600))
+        }
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let mapper = UsageSeriesMapper(report: report(buckets: [(day0, [cell()])], width: .hour), plotCalendar: calendar)
+        XCTAssertEqual(mapper.plotSpans[0].start, Date(timeIntervalSince1970: Double(day0)))
+        XCTAssertEqual(calendar.component(.minute, from: mapper.plotSpans[0].start), 30)
+        XCTAssertEqual(mapper.plotSpans[0].end.timeIntervalSince(mapper.plotSpans[0].start), 3600)
+    }
+
     // MARK: - Fixtures
 
     private var utcCalendar: Calendar {

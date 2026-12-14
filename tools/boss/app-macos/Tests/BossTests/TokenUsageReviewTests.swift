@@ -84,6 +84,23 @@ final class TokenUsageReviewTests: XCTestCase {
         XCTAssertNotNil(model.findingRejections.error)
     }
 
+    func testReviewDateLineAndExactHoverUseLocalTime() throws {
+        var report = try fixture()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = try XCTUnwrap(FriendlyDate.parse("2026-12-14T18:00:00Z"))
+        report.sinceEpochS = Int64(try XCTUnwrap(FriendlyDate.parse("2026-12-03T01:00:00Z")).timeIntervalSince1970)
+        report.untilEpochS = Int64(now.timeIntervalSince1970)
+        report.generatedAtEpochS = report.untilEpochS
+        let line = TokenUsageReviewView.dateLine(report, now: now, calendar: calendar)
+        XCTAssertEqual(line, "Reviews created Dec 2, 7 PM – 12:00 PM; outcomes as of 12:00 PM.")
+        XCTAssertFalse(line.contains("2026"))
+        XCTAssertFalse(line.contains("UTC"))
+        XCTAssertFalse(line.contains("2026-12"))
+        XCTAssertEqual(TokenUsageReviewView.dateLine(report, exact: true, now: now, calendar: calendar),
+                       "Reviews created Dec 2, 2026 at 7:00:00 PM GMT-06:00 – Dec 14, 2026 at 12:00:00 PM GMT-06:00; outcomes as of Dec 14, 2026 at 12:00:00 PM GMT-06:00.")
+    }
+
     func testRenderReviewStates() throws {
         let report = try fixture()
         let rejectionReport = try rejections()

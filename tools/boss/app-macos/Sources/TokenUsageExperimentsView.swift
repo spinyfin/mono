@@ -54,7 +54,7 @@ struct TokenUsageExperimentsView: View {
                         TokenUsageExperimentDurationView(availability: snapshot.executionDurationsState)
                     }
                     if !snapshot.notes.isEmpty {
-                        notesBlock(snapshot.notes)
+                        notesBlock(snapshot)
                     }
                 }
                 .padding(14)
@@ -245,6 +245,7 @@ struct TokenUsageExperimentsView: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                         Text(warning)
+                            .help(FriendlyDate.absolute(epochSeconds: snapshot.captureStartEpochS) ?? "")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -522,6 +523,7 @@ struct TokenUsageExperimentsView: View {
                             .font(.callout)
                         if let detail = row.detail {
                             Text(detail)
+                                .help(FriendlyDate.absolute(epochSeconds: row.detailEpochS) ?? "")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -639,10 +641,11 @@ struct TokenUsageExperimentsView: View {
 
     // MARK: - Notes
 
-    private func notesBlock(_ notes: [String]) -> some View {
+    private func notesBlock(_ snapshot: ExperimentComparisonSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(notes.enumerated()), id: \.offset) { _, note in
-                Text(note)
+            ForEach(Array(snapshot.notes.enumerated()), id: \.offset) { _, note in
+                Text(snapshot.displayNote(note))
+                    .help(snapshot.qualificationCutoffs.compactMap { FriendlyDate.absolute($0) }.joined(separator: "\n"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

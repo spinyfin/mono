@@ -165,8 +165,7 @@ struct UsageBucketSpan: Equatable, Identifiable, Sendable {
 
 /// One drawn bar. `seriesKey` is the unique engine group key (or class/metric
 /// identifier) used for identity and styling; `series` is the display label.
-/// `x` is the bucket start, which the chart snaps to a calendar unit
-/// (`UsageSeriesGeometry.chartCalendar`).
+/// `x` is the bucket start; bars use the mapped span edges without calendar snapping.
 struct UsageBarPoint: Equatable, Identifiable, Sendable {
     var bucketIndex: Int
     var seriesKey: String
@@ -214,6 +213,7 @@ struct UsageShade: Equatable, Identifiable, Sendable {
     var from: Date
     var to: Date
     var label: String
+    var boundary: Date
 
     var id: String { "\(from.timeIntervalSince1970)|\(to.timeIntervalSince1970)|\(label)" }
 }
@@ -410,6 +410,7 @@ struct UsageSeriesMapper {
     }
 
     static func plotDate(_ date: Date, report: TokenUsageSeriesReport, calendar: Calendar) -> Date {
+        if report.bucketWidth == .hour { return date }
         if report.bucketWidth == .day, let name = report.timeZone, let zone = TimeZone(identifier: name) {
             var source = Calendar(identifier: .gregorian)
             source.timeZone = zone
@@ -462,14 +463,14 @@ struct UsageSeriesMapper {
         func add(to epochS: Int64, _ label: String) {
             let to = min(plot(UsageSeriesGeometry.date(epochS)), domain.upperBound)
             if to > domain.lowerBound {
-                shades.append(UsageShade(from: domain.lowerBound, to: to, label: label))
+                shades.append(UsageShade(from: domain.lowerBound, to: to, label: label, boundary: UsageSeriesGeometry.date(epochS)))
             }
         }
         let notes = report.coverage.notes
         let captureEpoch = notes.first { $0.code == "capture_started" }?.epochS
             ?? (report.spansCaptureBoundary ? report.captureStartEpochS : nil)
         if let captureEpoch {
-            let date = TokenUsageFormatter.localDateString(epochS: captureEpoch, calendar: plotCalendar)
+            let date = FriendlyDate.dateOnly(plot(UsageSeriesGeometry.date(captureEpoch)), calendar: plotCalendar)
             add(to: captureEpoch, "No token data before \(date)")
         }
         // Two `dimension_started` notes can exist: the grouping dimension's
@@ -481,13 +482,13 @@ struct UsageSeriesMapper {
                 && $0.epochS == report.coverage.dimensionFromEpochS
         }
         if let dimensionIndex, let epoch = notes[dimensionIndex].epochS, let dimension = report.groupBy {
-            add(to: epoch, "\(dimension.pickerLabel) not recorded before \(TokenUsageFormatter.localDateString(epochS: epoch, calendar: plotCalendar))")
+            add(to: epoch, "\(dimension.pickerLabel) not recorded before \(FriendlyDate.dateOnly(plot(UsageSeriesGeometry.date(epoch)), calendar: plotCalendar))")
         }
         if includeCompletedTask {
             for (index, note) in notes.enumerated()
             where note.code == "dimension_started" && index != dimensionIndex {
                 if let epoch = note.epochS {
-                    add(to: epoch, "Completed-task times backfilled before \(TokenUsageFormatter.localDateString(epochS: epoch, calendar: plotCalendar))")
+                    add(to: epoch, "Completed-task times backfilled before \(FriendlyDate.dateOnly(plot(UsageSeriesGeometry.date(epoch)), calendar: plotCalendar))")
                 }
             }
         }
@@ -740,15 +741,11 @@ struct UsageSeriesMapper {
     }
 
     func title(forBucket index: Int, now: Date = Date()) -> String {
-        var labelCalendar = plotCalendar
-        if report.bucketWidth == .day, let zone = report.timeZone.flatMap(TimeZone.init(identifier:)) {
-            labelCalendar.timeZone = zone
-        }
-        return UsageSeriesGeometry.bucketLabel(
-            spans[index].start,
+        UsageSeriesGeometry.bucketLabel(
+            plotSpans[index].start,
             width: report.bucketWidth,
             now: now,
-            calendar: labelCalendar
+            calendar: plotCalendar
         )
     }
 

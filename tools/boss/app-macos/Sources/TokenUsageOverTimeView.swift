@@ -366,7 +366,8 @@ struct TokenUsageOverTimeView: View {
                 shadeMarks(shades)
                 ForEach(bars) { bar in
                     BarMark(
-                        x: .value("Bucket", bar.x, unit: UsageSeriesGeometry.unit(mapper.report.bucketWidth)),
+                        xStart: .value("Start", mapper.plotSpans[bar.bucketIndex].start),
+                        xEnd: .value("End", mapper.plotSpans[bar.bucketIndex].end),
                         y: .value("Value", bar.value)
                     )
                     .foregroundStyle(by: .value("Series", bar.seriesKey))
@@ -418,7 +419,7 @@ struct TokenUsageOverTimeView: View {
                     overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
                 ) {
                     if hover.card == card {
-                        UsageReadoutView(readout: readout(hover.bucketIndex), groupKeys: mapper.report.groups)
+                        UsageReadoutView(readout: readout(hover.bucketIndex), groupKeys: mapper.report.groups, bucketStart: mapper.spans[hover.bucketIndex].start)
                     }
                 }
         }
@@ -462,6 +463,7 @@ struct TokenUsageOverTimeView: View {
                     .overlay(Rectangle().stroke(Color.secondary.opacity(0.4), lineWidth: 0.5))
                     .frame(width: 14, height: 9)
                 Text(shades.map(\.label).joined(separator: " · "))
+                    .help(shades.map { FriendlyDate.absolute($0.boundary) }.joined(separator: "\n"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -600,11 +602,13 @@ private struct UsageChartLegendView: View {
 private struct UsageReadoutView: View {
     let readout: UsageHoverReadout
     let groupKeys: [String]
+    let bucketStart: Date
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(readout.title)
                 .font(.caption.weight(.semibold))
+            Text(FriendlyDate.absolute(bucketStart)).font(.caption2).foregroundStyle(.secondary)
             ForEach(Array(readout.rows.enumerated()), id: \.offset) { _, row in
                 HStack(spacing: 6) {
                     if let seriesKey = row.seriesKey {

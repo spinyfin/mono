@@ -303,13 +303,19 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertFalse(arm.eventSummary(now: now, calendar: calendar).contains("2026-12-03"))
         XCTAssertFalse(arm.eventSummary(now: now, calendar: calendar).contains("UTC"))
         XCTAssertFalse(arm.eventSummary.contains("0 known qualifying events"))
+        var snapshot = ExperimentComparisonBuilder.previewSnapshotForDeltaColors()
+        snapshot.health = health
+        let note = "Qualification not recorded before 2026-12-03T17:50:39Z."
+        XCTAssertEqual(snapshot.displayNote(note, now: now, calendar: calendar), "Qualification not recorded before Dec 3, 11:50 AM.")
+        XCTAssertEqual(snapshot.qualificationCutoffs, ["2026-12-03T17:50:39Z"])
+
         XCTAssertEqual(
             arm.comparisonProjection.summary(now: now, calendar: calendar),
             "10/15 families · ~1.0 days at current rate (Dec 4)"
         )
         XCTAssertEqual(
-            arm.guardrailProjection?.summary,
-            "unknown/40 qualifying events · not projected: qualification not recorded before 2026-12-03T17:50:39Z; select a window after measurement began with --since"
+            arm.guardrailProjection?.summary(now: now, calendar: calendar, recordedSince: arm.qualificationRecordedSince),
+            "unknown/40 qualifying events · not projected: qualification not recorded before Dec 3, 11:50 AM; select a window after measurement began"
         )
     }
 
@@ -1430,6 +1436,7 @@ final class TokenUsageExperimentTests: XCTestCase {
     func testQuotaShareRowsShowSeparateAllowancesGapsAndKiro() {
         let snapshot = ExperimentComparisonBuilder.previewSnapshotForDeltaColors()
         let rows = snapshot.quotaShareRows
+        XCTAssertEqual(rows[0].detailEpochS, 1_800_000_000)
         XCTAssertEqual(rows.map(\.id), [
             "quota-claude-weekly:all",
             "quota-claude-weekly:sonnet",

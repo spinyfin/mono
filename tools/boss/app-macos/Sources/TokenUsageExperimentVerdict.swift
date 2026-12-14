@@ -85,8 +85,8 @@ struct TokenUsageExperimentProgressView: View {
             ForEach(cohort.arms, id: \.arm) { arm in
                 HStack(spacing: 8) {
                     Text(arm.arm.capitalized).font(.caption.weight(.semibold)).frame(width: 65, alignment: .leading)
-                    chip("comparison", gate: arm.comparisonProjection)
-                    if let gate = arm.guardrailProjection { chip("guardrail", gate: gate) }
+                    chip("comparison", gate: arm.comparisonProjection, recordedSince: arm.qualificationRecordedSince)
+                    if let gate = arm.guardrailProjection { chip("guardrail", gate: gate, recordedSince: arm.qualificationRecordedSince) }
                 }
             }
             if cohort.sampleRatio.warning {
@@ -96,12 +96,14 @@ struct TokenUsageExperimentProgressView: View {
         }
     }
 
-    private func chip(_ label: String, gate: ExperimentGateProjection) -> some View {
+    private func chip(_ label: String, gate: ExperimentGateProjection, recordedSince: String?) -> some View {
         Text(gate.compactSummary(label))
             .font(.caption.monospacedDigit())
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(Color.secondary.opacity(0.1), in: Capsule())
-            .help(gate.summary)
+            .help([gate.summary(recordedSince: recordedSince),
+                   FriendlyDate.absolute(epochSeconds: gate.projectedEpochS) ?? FriendlyDate.absolute(recordedSince)]
+                .compactMap { $0 }.joined(separator: "\n"))
     }
 }
 
