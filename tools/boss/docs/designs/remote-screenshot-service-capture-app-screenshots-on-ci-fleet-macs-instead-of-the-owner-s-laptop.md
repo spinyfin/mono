@@ -63,20 +63,21 @@ No inspected source establishes that every fleet Mac has a usable unlocked displ
 
 ### Boundaries and ownership
 
-```text
-worker workspace: boss capture
-        | existing authenticated Boss worker connection; bounded source/result chunks
-        v
-Boss engine: worker authorization + capture router library
-        | independent capture.v1 gRPC, mutual TLS
-        v
-one selected fleet Mac: capture service + independent watchdog LaunchAgents
-        | dedicated Cube pool; Bazel build; tracked job runner
-        v
-real app + optional signed GUI helper -> validated PNGs + logs + manifest
-        | verified cleanup, then result download through engine
-        v
-worker workspace: .boss-captures/<request>/ -> boss attach
+```mermaid
+flowchart TD
+    worker["Worker workspace: boss capture"]
+    engine["Boss engine: worker authorization and capture router"]
+    fleet["Selected fleet Mac: service and independent watchdog LaunchAgents"]
+    app["Real app and optional signed GUI helper"]
+    artifacts["Validated PNGs, logs and manifest"]
+    output["Worker workspace: .boss-captures/&lt;request&gt;/"]
+    attach["boss attach"]
+    worker -->|Authenticated worker connection; bounded source/result chunks| engine
+    engine -->|Independent capture.v1 gRPC; mutual TLS| fleet
+    fleet -->|Dedicated Cube pool; cached Bazel build; tracked runner| app
+    app --> artifacts
+    artifacts -->|Verified cleanup, then download through engine| output
+    output --> attach
 ```
 
 Use `tools/capture-service/` for the service and job spool, with a lower-level `protocol/` crate for generated bindings/plan types, a distinct `runner/` crate for process/workspace lifecycle and `macos/` for the small Swift helper. The service depends on protocol and runner; runner depends only on protocol and general utilities, never on the service. Use `tools/boss/capture-client/` for the engine-independent gRPC client/router. The engine is its consumer; the library must not import engine state, worker types, or spoke protocols. Configure endpoints and client identity from the engine at startup and reload them on configuration/credential change.
@@ -243,7 +244,7 @@ These are validation and implementation responsibilities under the chosen design
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 12 entries (12 in-scope, 0 deferred) — Twelve entries, one per reviewable capability: a gated fleet probe, the feasibility investigation that runs it, service transport, owned execution and cleanup, generic window capture, durable jobs, fleet deployment, routing, the engine request family, the worker CLI, real fleet acceptance, and the guidance migration. Workers cannot reach the fleet Macs, so every fleet-facing entry (probe, feasibility, release, acceptance) runs through a Buildkite job the repo owner approves. Each of those entries names its owner-run host actions (approvals, reboots, privacy grants) explicitly. The engine request family and the CLI are split at the protocol-and-handler versus consumer seam, sized with BOSS_COORDINATOR.md's per-verb costs. Every entry stays at or under 25 files and 1,500 changed lines including tests and build plumbing; the engine request entry is the largest at 23 files. Paths under tools/capture-service/ and tools/boss/capture-client/ are proposed; other paths exist today. New crates include their manifests and Cargo.lock updates, with MODULE.bazel.lock changed only if dependency facts change. No entry relies on a check bypass. The feasibility investigation gates all implementation because a failed premise requires a design amendment first. After the runner lands, window capture and durable jobs run in parallel. After durable jobs, fleet release runs in parallel with the router, engine and CLI chain. Fleet release also waits for any other open NativeLink release change, because the repo owner allows one at a time. Acceptance joins deployment and the CLI, and guidance follows acceptance. Confidence is medium because the feasibility study may change host-session or cleanup assumptions that later entries build on.
+Breakdown size: 12 entries (12 in-scope, 0 deferred) — Twelve entries, one per reviewable capability: a gated fleet probe, the feasibility investigation that runs it, service transport, owned execution and cleanup, generic window capture, durable jobs, fleet deployment, routing, the engine request family, the worker CLI, real fleet acceptance, and the guidance migration. Workers cannot reach the fleet Macs, so every fleet-facing entry (probe, feasibility, release, acceptance) runs through a Buildkite job the repo owner approves. Each of those entries names its owner-run host actions (approvals, reboots, privacy grants) explicitly. The engine request family and the CLI are split at the protocol-and-handler versus consumer seam, sized against the current shared request contract with BOSS_COORDINATOR.md's per-verb costs as a conservative reference. Every entry stays at or under 25 files and 1,500 changed lines including tests and build plumbing; the engine request entry is the largest at 23 files. Paths under tools/capture-service/ and tools/boss/capture-client/ are proposed; other paths exist today. New crates include their manifests and Cargo.lock updates, with MODULE.bazel.lock changed only if dependency facts change. No entry relies on a check bypass. The feasibility investigation gates all implementation because a failed premise requires a design amendment first. After the runner lands, window capture and durable jobs run in parallel. After durable jobs, fleet release runs in parallel with the router, engine and CLI chain. Fleet release also waits for any other open NativeLink release change, because the repo owner allows one at a time. Acceptance joins deployment and the CLI, and guidance follows acceptance. Confidence is medium because the feasibility study may change host-session or cleanup assumptions that later entries build on.
 
 ### Add the gated fleet capture feasibility probe
 
@@ -426,7 +427,7 @@ Dependencies: Implement the owned Cube capture runner and watchdog
 
 ### Release and install the capture service across the fleet
 
-Deploy the capture service to every fleet Mac as a second consumer of the existing release and installation tooling, following the 'Deployment and updates' and authentication sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Before starting, check for open PRs that edit tools/remote-execution/nativelink/release/. At planning time the gated hub rollout work (mono#4938) and host-configuration rollout work (mono#4579) were in flight. The repo owner allows one NativeLink change at a time, so wait for them to merge and build on the result. Add a capture product release manifest for tools/release and a thin Buildkite release pipeline that publishes a signed darwin-arm64 bundle (service, runner, watchdog and capture helper) with pinned Cube, jj, Bazel and helper versions, reusing the existing signing and verification scripts and keeping one verified rollback version. Read Darwin hosts from tools/remote-execution/nativelink/release/hosts.json through its existing validation; a separate capture config supplies port, repository allowlist, render requirements, capacity and retention. Extract only the narrow service-installation seam NativeLink's controller.py and install.py need to share (tools/remote-execution/nativelink/release/service_install.py), leaving NativeLink's drain, scheduler and health adapters unchanged and its regression tests passing. Install `com.brianduff.capture-service` and `com.brianduff.capture-watchdog` GUI LaunchAgents with their own labels, install root and transaction state; roll out to a canary then one host at a time (stage, verify, drain, install, restart, reconcile, smoke capture, roll back on failure). Provision capture-specific mTLS material through the existing protected deployment channel with overlap rotation, and generate the engine's endpoint manifest and trust bundle from the same inventory. The installer preflights the GUI session and privacy grants and reports each missing one by host. Granting Screen Recording to the installed helper identity is an owner-run prerequisite on each host, as is approving the rollout block step; the installer never automates consent. Write the operator runbook. If the live rollout has not run, state in the PR that the change ships inert and name the repo owner's rollout approval and per-host grants as the actions that make it live.
+Deploy the capture service to every fleet Mac as a second consumer of the existing release and installation tooling, following the 'Deployment and updates' and authentication sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Before starting, check for open PRs that edit tools/remote-execution/nativelink/release/. At planning time the gated hub rollout work (mono#4938) and host-configuration rollout work (mono#4579) were in flight. The repo owner allows one NativeLink change at a time, so wait for them to merge and build on the result. Add a capture product release manifest for tools/release and a thin Buildkite release pipeline that publishes a signed darwin-arm64 bundle (service, runner, watchdog and capture helper) with pinned Cube, jj, Bazel and helper versions, reusing the existing signing and verification scripts and keeping one verified rollback version. Upload .buildkite/pipeline-capture-release.yml from .buildkite/pipeline.yml only for a main build with `CAPTURE_RELEASE=1`, gated by the repo owner's rollout block approval. Exclude `CAPTURE_RELEASE=1` builds from `boss-release-decide` so a capture rollout does not also launch a Boss release. Update .buildkite/steps/tests/mac_app_build_decision_test.py, including test_release_upload_and_verification_gates and trigger-condition coverage, for the new step count, keys and conditions. Read Darwin hosts from tools/remote-execution/nativelink/release/hosts.json through its existing validation; a separate capture config supplies port, repository allowlist, render requirements, capacity and retention. Extract only the narrow service-installation seam NativeLink's controller.py and install.py need to share (tools/remote-execution/nativelink/release/service_install.py), leaving NativeLink's drain, scheduler and health adapters unchanged and its regression tests passing. Install `com.brianduff.capture-service` and `com.brianduff.capture-watchdog` GUI LaunchAgents with their own labels, install root and transaction state; roll out to a canary then one host at a time (stage, verify, drain, install, restart, reconcile, smoke capture, roll back on failure). Provision capture-specific mTLS material through the existing protected deployment channel with overlap rotation, and generate the engine's endpoint manifest and trust bundle from the same inventory. The installer preflights the GUI session and privacy grants and reports each missing one by host. Granting Screen Recording to the installed helper identity is an owner-run prerequisite on each host, as is approving the rollout block step; the installer never automates consent. Write the operator runbook. If the live rollout has not run, state in the PR that the change ships inert and name the repo owner's rollout approval and per-host grants as the actions that make it live.
 
 Task kind: project_task
 
@@ -453,10 +454,11 @@ Major deliverables:
 - `.buildkite/pipeline-capture-release.yml` (new)
 - `.buildkite/steps/capture-release.sh` (new)
 - `.buildkite/pipeline.yml`
+- `.buildkite/steps/tests/mac_app_build_decision_test.py`
 - `tools/boss/docs/runbooks/remote-screenshot-service.md` (new)
-  Estimated size: ~18 files / ~1400 changed lines
+  Estimated size: ~19 files / ~1450 changed lines
 
-Reasoning: This edits live NativeLink deployment code to extract a shared installation seam. A regression there takes down the build fleet, not just screenshots. It also adds signing, credential rotation and rollback for a second service. Large because the blast radius reaches existing CI capacity. It needs both the durable service and the signed helper because the release bundle ships both. Eighteen files. It must also wait for any other open NativeLink release change, because the repo owner allows one NativeLink change at a time.
+Reasoning: This edits live NativeLink deployment code to extract a shared installation seam. A regression there takes down the build fleet, not just screenshots. It also adds signing, credential rotation and rollback for a second service. Large because the blast radius reaches existing CI capacity. It needs both the durable service and the signed helper because the release bundle ships both. Nineteen files, including the pipeline test that pins step count, keys and conditions. It must also wait for any other open NativeLink release change, because the repo owner allows one NativeLink change at a time.
 Scope: in-scope
 Effort: large
 Dependencies: Add generic driven window capture, Connect durable capture jobs and artifact transfer
@@ -495,34 +497,32 @@ Dependencies: Connect durable capture jobs and artifact transfer
 
 ### Add authenticated capture requests to the engine
 
-Add the engine side of `boss capture` described in the 'Worker command' and 'Authentication and trust' sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. This PR has no CLI caller yet; its own engine tests are its evidence. Define the capture request and reply types in tools/boss/protocol/src/capture.rs. Add worker-only request variants for submit, status, watch, cancel, source upload chunk and result download chunk, with bounded chunk sizes. Submit also has a local-fallback authorization mode: it authorizes a local run only after a current remote-unavailable result for a matching source and plan, and never returns fleet secrets. Register each variant in the request contract, replay classification (tools/boss/client/src/replay.rs), dispatch, frontend event kinds, read-admission lanes, worker policy and the tier-matrix tests. Choose replay safety deliberately: submit is ordered and idempotent by request id, chunk reads are retryable, and cancel is idempotent. In tools/boss/engine/app/src/app/capture.rs, derive the worker and workspace identity from the authenticated worker connection. Check repository, source, plan, output-path confinement and job ownership on every operation, and route responses through the worker sanitization policy so host identities and credentials never reach the worker. Construct the tools/boss/capture-client router at engine startup from the installed endpoint manifest and trust bundle. If they are absent, report an explicit not-configured result. Add the `remote_screenshot_capture` engine feature flag, default ON. When it is off, new remote admissions and health probing stop and an explicit disabled result is returned. Status, cancel and cleanup for existing jobs keep working, and it never triggers a local launch. Do not add capture requests to the spoke worker-api/1 allowlist, because hub/spoke changes are a design non-goal; spoke-hosted workers receive the existing explicit method denial. Test authorization, confinement, sanitization, idempotent replay and kill-switch behavior through `bazel test`. Name the flag and its default in the PR body.
+Add the engine side of `boss capture` described in the 'Worker command' and 'Authentication and trust' sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. This PR has no CLI caller yet; its own engine tests are its evidence. Define the capture request and reply types in tools/boss/protocol/src/capture.rs. Add worker-only request variants for submit, status, watch, cancel, source upload chunk and result download chunk, with bounded chunk sizes. Submit also has a local-fallback authorization mode: it authorizes a local run only after a current remote-unavailable result for a matching source and plan, and never returns fleet secrets. Place request variants alphabetically: `Capture*`, `Cancel*` and `Download*` belong in tools/boss/protocol/src/wire/requests.rs before ReadCiJobLog; requests_tail.rs holds only variants from ReadCiJobLog onward. Add reply fixtures and exhaustive arms to tools/boss/protocol/src/wire/frontend_event_wire_tests.rs (every_variant_is_pinned) and preserve the request-ordering test. Register replay, admission and worker-access classifications directly in tools/boss/protocol/src/request_contract.rs and test them in request_contract_tests.rs, then wire dispatch, worker response sanitization and tier-matrix tests. The client replay adapter, frontend_event_kind.rs, read_admission/lane.rs and worker-policy/policy.rs already delegate to request_contract or FrontendEvent::variant_label(); they need no per-variant registration. Choose replay safety deliberately: submit is ordered and idempotent by request id, chunk reads are retryable, and cancel is idempotent. In tools/boss/engine/app/src/app/capture.rs, derive the worker and workspace identity from the authenticated worker connection. Check repository, source, plan, output-path confinement and job ownership on every operation, and route responses through the worker sanitization policy so host identities and credentials never reach the worker. Construct the tools/boss/capture-client router at engine startup from the installed endpoint manifest and trust bundle. If they are absent, report an explicit not-configured result. Add the `remote_screenshot_capture` engine feature flag, default ON. When it is off, new remote admissions and health probing stop and an explicit disabled result is returned. Status, cancel and cleanup for existing jobs keep working, and it never triggers a local launch. Do not add capture requests to the spoke worker-api/1 allowlist, because hub/spoke changes are a design non-goal; spoke-hosted workers receive the existing explicit method denial. Test authorization, confinement, sanitization, idempotent replay and kill-switch behavior through `bazel test`. Name the flag and its default in the PR body.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Capture protocol types and a worker-only engine request family (submit, including the local-fallback authorization mode; status; watch; cancel; source upload chunk; result download chunk) registered in every exhaustive request and event match, with replay and read-admission lanes chosen per request.
+1. Capture protocol types and a worker-only engine request family (submit, including the local-fallback authorization mode; status; watch; cancel; source upload chunk; result download chunk), with alphabetically placed request variants, pinned reply wire tests, and replay, admission and worker-access classification in the shared request contract.
 2. Engine handlers that derive worker and workspace identity, enforce repository, source, plan, output and job-ownership confinement, sanitize responses, delegate routing to the capture client crate, and honor the default-on `remote_screenshot_capture` kill switch, proven by engine behavior tests.
    Likely changed files:
 
 - `tools/boss/protocol/src/capture.rs` (new)
 - `tools/boss/protocol/src/lib.rs`
+- `tools/boss/protocol/src/wire/requests.rs`
 - `tools/boss/protocol/src/wire/requests_tail.rs`
 - `tools/boss/protocol/src/wire/events.rs`
+- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/request_contract_tests.rs`
-- `tools/boss/client/src/replay.rs`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/capture.rs` (new)
 - `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/frontend_event_kind.rs`
-- `tools/boss/engine/app/src/app/read_admission/lane.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/tests/capture.rs` (new)
 - `tools/boss/engine/app/src/metrics_init.rs`
 - `tools/boss/engine/app/Cargo.toml`
 - `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/worker-policy/src/policy.rs`
 - `tools/boss/engine/worker-policy/src/sanitize.rs`
 - `tools/boss/engine/worker-policy/src/tier_matrix_tests.rs`
 - `tools/boss/engine/feature-flags/src/flags/remote_screenshot_capture.rs` (new)
@@ -530,7 +530,7 @@ Major deliverables:
 - `Cargo.lock`
   Estimated size: ~23 files / ~1150 changed lines
 
-Reasoning: BOSS_COORDINATOR.md costs one new verb at about 12-15 files, eight of them one-line edits to exhaustive matches and allowlists. Those match files are shared by all six variants, so they are counted once, not six times. That gives about 15 shared protocol, match and policy files, plus the handler module, its tests, startup wiring, metrics, the flag, the client visibility line and Cargo.lock: 23. Large because this is the security boundary between workers and fleet credentials. This is the protocol-and-handler half of the repo's prescribed split; the CLI consumer is its own row.
+Reasoning: The current request contract centralizes replay, admission and worker-access classification; client/src/replay.rs, app/frontend_event_kind.rs, app/read_admission/lane.rs and worker-policy/src/policy.rs no longer need per-variant edits despite BOSS_COORDINATOR.md's older sizing examples. The 21 named protocol, handler, policy, test, startup, flag, visibility and lockfile paths include both request halves and the exhaustive frontend-event wire test. Keep the conservative 23-file estimate to allow two integration files, still below 25. Large because this is the security boundary between workers and fleet credentials. This is the protocol-and-handler half of the repo's prescribed split; the CLI consumer is its own row.
 Scope: in-scope
 Effort: large
 Dependencies: Implement the portable capture client and router
@@ -592,14 +592,14 @@ Dependencies: Add the boss capture worker command, Release and install the captu
 
 ### Make remote capture the worker guidance default
 
-Switch repository worker and coordinator guidance from local-first app capture to `boss capture`, after the fleet acceptance report records a passing verdict, following the 'Worker command' section of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. In BOSS.md, replace the isolated `bazel run //tools/boss/app-macos:Boss -- --capture-to` recipe with `boss capture` examples for a pushed branch, a pinned before commit and the unpublished working copy (`--source workspace`), how to read `.boss-captures/<request>/` and `manifest.json`, how to act on each exit code, and `boss attach`. Keep local capture only as the explicit `--local --after-unavailable` fallback, with its warning. State that spoke-hosted workers cannot use `boss capture` yet and keep the local recipe for them. Update BOSS_COORDINATOR.md so briefs point at the BOSS.md recipe. It currently cites a `.claude/CLAUDE.md` that does not exist. Reconcile AGENTS.md's 'Running Boss itself' section and the 'Agent capture' section of tools/boss/app-macos/README.md so neither presents the local launch as the routine path. Update the usage comment in tools/boss/app-macos/Sources/BossCapture.swift and the service runbook's worker section. Verify that rendered worker guidance includes the canonical BOSS.md recipe and that no remaining instruction triggers a routine laptop app launch.
+Switch repository worker and coordinator guidance from local-first app capture to `boss capture`, after the fleet acceptance report records a passing verdict, following the 'Worker command' section of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. In BOSS.md, replace the isolated `bazel run //tools/boss/app-macos:Boss -- --capture-to` recipe with `boss capture` examples for a pushed branch, a pinned before commit and the unpublished working copy (`--source workspace`), how to read `.boss-captures/<request>/` and `manifest.json`, how to act on each exit code, and `boss attach`. Keep local capture only as the explicit `--local --after-unavailable` fallback, with its warning, and for spoke-hosted workers that cannot use `boss capture` yet. Update BOSS_COORDINATOR.md so briefs point at the BOSS.md recipe. It currently cites a `.claude/CLAUDE.md` that does not exist. Reconcile AGENTS.md's 'Running Boss itself' section and the 'Agent capture' section of tools/boss/app-macos/README.md so neither presents the local launch as the routine path. Update the usage comment in tools/boss/app-macos/Sources/BossCapture.swift and the service runbook's worker section. Change the worker-facing launch-guard reason in tools/boss/engine/driver/src/claude.rs and the AgentLaunchRefusal display message in tools/boss/engine/app/src/app/agent_launch_guard.rs to prescribe `boss capture` as the routine screenshot path. Keep the isolated local recipe only in the explicit unavailable-service fallback and spoke-hosted worker guidance. Update tools/boss/engine/core/src/conformance/goldens/settings_standard.json.golden, the launch_guard_reason_names_the_isolated_alternative assertions in tools/boss/engine/core/src/worker_setup_tests/launch_guard.rs, and refusal_message_is_actionable in agent_launch_guard.rs: replace assertions requiring `--capture-to` in the routine messages with assertions for `boss capture`, while preserving engine-isolation checks and coverage for the two supported local cases. Verify that rendered worker guidance includes the canonical BOSS.md recipe and that no remaining instruction triggers a routine laptop app launch.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Remote-first worker guidance in BOSS.md with `boss capture` before/after examples for pushed and unpublished source, output inspection, `boss attach` and actionable failures, with local capture retained only as the explicitly authorized unavailable-service fallback.
-2. Reconciled coordinator, repository and app capture notes so no older recipe silently overrides the new default, with rendered worker guidance verified to include the canonical BOSS.md recipe.
+1. Remote-first worker guidance in BOSS.md with `boss capture` before/after examples for pushed and unpublished source, output inspection, `boss attach` and actionable failures, with local capture retained only for the explicitly authorized unavailable-service fallback and spoke-hosted workers.
+2. Reconciled coordinator, repository and app capture notes plus engine launch-guard messages that direct workers to `boss capture`, with golden and assertion updates proving the remote default while retaining the explicit unavailable-service fallback and spoke-hosted local recipe.
    Likely changed files:
 
 - `BOSS.md`
@@ -608,9 +608,13 @@ Major deliverables:
 - `tools/boss/app-macos/README.md`
 - `tools/boss/app-macos/Sources/BossCapture.swift` (usage comment only)
 - `tools/boss/docs/runbooks/remote-screenshot-service.md`
-  Estimated size: ~6 files / ~230 changed lines
+- `tools/boss/engine/driver/src/claude.rs`
+- `tools/boss/engine/app/src/app/agent_launch_guard.rs`
+- `tools/boss/engine/core/src/conformance/goldens/settings_standard.json.golden`
+- `tools/boss/engine/core/src/worker_setup_tests/launch_guard.rs`
+  Estimated size: ~10 files / ~350 changed lines
 
-Reasoning: Documentation and one usage comment, consistent across six files. Small because the behavior already exists and was accepted on the fleet. It must land last so that guidance never points workers at an unverified path. This is a dedicated guidance PR rather than a footnote on the engine change.
+Reasoning: Ten targeted guidance, engine-message, golden and assertion edits, with no change to launch authorization. Small because the capture behavior already exists and was accepted on the fleet. The launch-guard messages and their pinned text must move with the documentation so a blocked worker is not redirected to routine local capture. It must land last, after fleet acceptance. This is a dedicated guidance PR rather than a footnote on the engine change.
 Scope: in-scope
 Effort: small
 Dependencies: Verify the real worker-to-fleet capture path
