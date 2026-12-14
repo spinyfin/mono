@@ -47,11 +47,8 @@ impl ServerState {
                     self.probe_hung_worker(&run, &item, &since).await;
                 }
                 let mut escalated_any = false;
-                for (run, item, failed_attempts, failure_reasons) in plan.to_escalate {
-                    if self
-                        .escalate_hung_probe_failures(&run, &item, failed_attempts, &failure_reasons, now_epoch_secs)
-                        .await
-                    {
+                for escalation in plan.to_escalate {
+                    if self.escalate_hung_probe_failures(&escalation, now_epoch_secs).await {
                         escalated_any = true;
                     }
                 }

@@ -772,3 +772,64 @@ async fn genuinely_stuck_default_thresholds_escalate_instead_of_skipping() {
     assert_eq!(events[0].outcome, "ok");
     assert_eq!(events[0].details["auto_reap"], true);
 }
+
+#[tokio::test]
+async fn kill_switch_off_restores_legacy_two_hour_auto_reap_threshold() {
+    let (dir, db) = open_db();
+    let flags = crate::feature_flags::FeatureFlagsStore::new(dir.path().join("flags.json"));
+    flags.set("hung_wait_probe_retry_escalate", false).unwrap();
+
+    let resolved = effective_auto_reap_threshold_secs(DEFAULT_AUTO_REAP_THRESHOLD_SECS, Some(&flags));
+    assert_eq!(resolved, LEGACY_AUTO_REAP_THRESHOLD_SECS);
+
+    let product_id = create_product(&db);
+    let work_item_id = create_active_chore(&db, &product_id, "legacy threshold chore");
+    let db = Arc::new(db);
+    let execution_id = create_old_execution(&db, &work_item_id);
+    let live_states = Arc::new(LiveWorkerStateRegistry::new());
+    register_slot(&live_states, 1, &execution_id, &work_item_id);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    live_states.seed_semantic_progress(
+        1,
+        &SemanticProgressCheckpoint {
+            tool_condition: SemanticToolCondition::Idle,
+            turn_condition: crate::semantic_progress::SemanticTurnCondition::InTurn,
+            progress_at: iso8601_utc(now - DEFAULT_STALE_THRESHOLD_SECS - 60),
+        },
+    );
+    live_states.set_activity_for_test(1, WorkerActivity::Working);
+
+    let coordinator = make_coordinator(db.clone(), 1);
+    coordinator.worker_pool().claim_worker(&execution_id, None).await;
+    let reaper = Arc::new(ReleasingReaper {
+        coordinator: coordinator.clone(),
+        live_states: live_states.clone(),
+        slot_id: 1,
+        reaped: StdMutex::new(Vec::new()),
+    });
+    let sink = Arc::new(RecordingDispatchEventSink::new());
+    let inspector = StaticTerminalInspector(live_terminal(0));
+    let hold_registry = HoldRegistry::new();
+    let outcome = run_one_pass_with_terminal(
+        db.as_ref(),
+        &live_states,
+        Some(&inspector),
+        coordinator.clone(),
+        sink.as_ref(),
+        StaleWorkerSweepControls {
+            reaper: reaper.as_ref(),
+            hold_registry: &hold_registry,
+            cube_client: &NoopCube,
+        },
+        StaleWorkerThresholds {
+            stale_threshold_secs: DEFAULT_STALE_THRESHOLD_SECS,
+            auto_reap_threshold_secs: resolved,
+        },
+    )
+    .await;
+
+    assert_eq!(outcome.reaped, 0, "legacy 2h threshold must not reap at 31m");
+    assert_eq!(outcome.genuinely_stuck, 1);
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Ready);
+    assert!(reaper.reaped.lock().unwrap().is_empty());
+}

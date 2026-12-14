@@ -82,18 +82,20 @@
 //! - Tool condition `idle` and the checkpoint predates `stale_threshold_secs`,
 //!   on a `Rich` driver ⇒ genuinely stale. Raises (or updates) the
 //!   `stale_worker` attention with the session's attach command. If the same
-//!   checkpoint ALSO predates the longer [`DEFAULT_AUTO_REAP_THRESHOLD_SECS`]
-//!   (two hours), the sweep does not stop at the attention — see the next
-//!   section.
+//!   checkpoint ALSO predates [`DEFAULT_AUTO_REAP_THRESHOLD_SECS`] (matching
+//!   `DEFAULT_STALE_THRESHOLD_SECS`, or [`LEGACY_AUTO_REAP_THRESHOLD_SECS`]
+//!   (two hours) when the `hung_wait_probe_retry_escalate` kill switch is off),
+//!   the sweep does not stop at the attention — see the next section.
 //!
-//! ## The two-hour token-verified auto-reap
+//! ## Token-verified auto-reap
 //!
 //! A `Working`, unheld, `Rich`, tmux-confirmed-live slot that reads
 //! `SemanticStaleness::Stale` against `stale_threshold_secs` is re-classified
-//! against the longer [`DEFAULT_AUTO_REAP_THRESHOLD_SECS`]. If it clears that
-//! bar too, [`attempt_auto_reap`] re-verifies the candidate ONE more time,
-//! right before acting, rather than trusting the classification this pass
-//! already made — possibly several `.await`s earlier:
+//! against `auto_reap_threshold_secs` (default [`DEFAULT_AUTO_REAP_THRESHOLD_SECS`],
+//! or [`LEGACY_AUTO_REAP_THRESHOLD_SECS`] when `hung_wait_probe_retry_escalate`
+//! is disabled). If it clears that bar too, [`attempt_auto_reap`] re-verifies
+//! the candidate ONE more time, right before acting, rather than trusting the
+//! classification this pass already made — possibly several `.await`s earlier:
 //!
 //! 1. A fresh [`WorkerTerminalInspector::inspect`] call. tmux's own
 //!    dead/alive classification embeds the spawn-token check
@@ -727,6 +729,20 @@ pub struct StaleWorkerSweepTiming {
     pub startup_grace_secs: i64,
 }
 
+/// Resolve the effective auto-reap threshold for a sweep pass, falling back to
+/// [`LEGACY_AUTO_REAP_THRESHOLD_SECS`] when `hung_wait_probe_retry_escalate` is
+/// disabled.
+pub(crate) fn effective_auto_reap_threshold_secs(
+    auto_reap_threshold_secs: i64,
+    feature_flags: Option<&crate::feature_flags::FeatureFlagsStore>,
+) -> i64 {
+    if feature_flags.is_none_or(|flags| flags.is_enabled("hung_wait_probe_retry_escalate")) {
+        auto_reap_threshold_secs
+    } else {
+        LEGACY_AUTO_REAP_THRESHOLD_SECS
+    }
+}
+
 /// Spawn a tokio task that runs [`run_one_pass`] forever at `interval`.
 /// Fires immediately on spawn so a worker that wedged before the engine
 /// restarted is recovered at boot without waiting for the first interval.
@@ -760,14 +776,8 @@ pub fn spawn_loop(
         let broadcaster = Arc::clone(&broadcaster);
         let feature_flags = feature_flags.clone();
         async move {
-            let effective_auto_reap_threshold_secs = if feature_flags
-                .as_ref()
-                .is_none_or(|flags| flags.is_enabled("hung_wait_probe_retry_escalate"))
-            {
-                auto_reap_threshold_secs
-            } else {
-                LEGACY_AUTO_REAP_THRESHOLD_SECS
-            };
+            let effective_auto_reap_threshold_secs =
+                effective_auto_reap_threshold_secs(auto_reap_threshold_secs, feature_flags.as_deref());
             let before = live_states.snapshot();
             let outcome = run_one_pass_with_terminal(
                 work_db.as_ref(),
