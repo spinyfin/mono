@@ -33,6 +33,16 @@ final class MermaidTests: XCTestCase {
     }
 
     private func assertDiagramFits(_ web: WKWebView) async throws {
+        // SVG insertion can precede the ResizeObserver callback after the host narrows.
+        // Wait for that layout update before measuring overflow.
+        try await wait {
+            try await web.evaluateJavaScript("""
+                (() => {
+                    const v = document.getElementById('viewport');
+                    return v.scrollWidth <= v.clientWidth + 1;
+                })()
+                """) as? Bool == true
+        }
         let metrics = try await web.evaluateJavaScript("""
             (() => {
                 const s = document.querySelector('#diagram svg');
