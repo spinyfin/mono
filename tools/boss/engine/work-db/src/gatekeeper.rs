@@ -2328,12 +2328,10 @@ impl WorkDb {
         )
     }
 
-    /// Promote ordinary follow-up `candidate_review` events when
+    /// Fail-open ordinary follow-up `candidate_review` events when
     /// `candidate_tasks` is off, leaving `deferred-scope:` origin reviews
     /// queued for `background_coordinator`.
-    pub fn promote_active_ordinary_candidate_review_events_unavailable(
-        &self,
-    ) -> Result<Vec<GatekeeperPromotionSummary>> {
+    pub fn fail_open_ordinary_candidate_review_events(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);

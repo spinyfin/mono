@@ -292,9 +292,7 @@ impl GatekeeperTimeoutSweep {
             self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
         }
         if self.is_deferral_candidate_review_active() && !self.is_ordinary_candidate_review_active() {
-            if let Ok(candidate_promoted) = self
-                .work_db
-                .promote_active_ordinary_candidate_review_events_unavailable()
+            if let Ok(candidate_promoted) = self.work_db.fail_open_ordinary_candidate_review_events()
                 && !candidate_promoted.is_empty()
             {
                 let promoted_ids: std::collections::HashSet<&str> =
@@ -409,10 +407,7 @@ impl GatekeeperTimeoutSweep {
                 self.enqueue_followup_backlog(now_epoch, &promoted);
             }
             if self.is_deferral_candidate_review_active() && !self.is_ordinary_candidate_review_active() {
-                match self
-                    .work_db
-                    .promote_active_ordinary_candidate_review_events_unavailable()
-                {
+                match self.work_db.fail_open_ordinary_candidate_review_events() {
                     Ok(candidate_promoted) => promoted.extend(candidate_promoted),
                     Err(err) => {
                         tracing::error!(
