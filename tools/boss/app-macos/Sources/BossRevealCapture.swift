@@ -144,6 +144,10 @@ enum BossRevealCapture {
             return
         }
         if state == "merge-popover" {
+            if let fixture = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-card-json=") }) {
+                BossEngineCardCapture.start(path: path, fixture: String(fixture.dropFirst("--capture-card-json=".count)))
+                return
+            }
             BossCardStatusCapture.startMergePopover(path: path)
             return
         }

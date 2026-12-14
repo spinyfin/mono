@@ -25,21 +25,60 @@ struct WorkCardRevisionRollup: Equatable, Identifiable {
     let name: String
     let revisionParentPrUrl: String?
     let blockedReason: String?
+    let isLive: Bool
 
-    init(id: String, revisionSeq: Int?, name: String, revisionParentPrUrl: String?, blockedReason: String? = nil) {
+    init(
+        id: String,
+        revisionSeq: Int?,
+        name: String,
+        revisionParentPrUrl: String?,
+        blockedReason: String? = nil,
+        isLive: Bool = false
+    ) {
         self.id = id
         self.revisionSeq = revisionSeq
         self.name = name
         self.blockedReason = blockedReason
         self.revisionParentPrUrl = revisionParentPrUrl
+        self.isLive = isLive
     }
 
-    init(revision: WorkTask) {
+    init(
+        revision: WorkTask,
+        runtime: WorkTaskRuntime? = nil,
+        liveState: WorkerLiveState? = nil
+    ) {
         self.blockedReason = revision.status == "blocked" ? revision.blockedReason : nil
         self.id = revision.id
         self.revisionSeq = revision.revisionSeq
         self.name = revision.name
         self.revisionParentPrUrl = revision.revisionParentPrUrl
+        self.isLive = Self.isExecutionLiveOrQueued(
+            revision: revision,
+            runtime: runtime,
+            liveState: liveState
+        )
+    }
+
+    /// True only when the revision has a live or queued execution according to
+    /// the engine's current runtime/worker state. Completed `in_review` and
+    /// `done` revisions without an active or queued execution render settled.
+    static func isExecutionLiveOrQueued(
+        revision: WorkTask,
+        runtime: WorkTaskRuntime?,
+        liveState: WorkerLiveState?
+    ) -> Bool {
+        if let executionStatus = runtime?.executionStatus {
+            if ["running", "waiting_human"].contains(executionStatus)
+                || WorkCardLiveStatus.isPendingExecution(runtime) {
+                return true
+            }
+            return false
+        }
+        if liveState != nil {
+            return true
+        }
+        return revision.status == "active" || (revision.status == "todo" && revision.autostart)
     }
 }
 

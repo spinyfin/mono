@@ -114,6 +114,9 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 /// root's NEWEST pre-merge batch leaves the PR head needing a fresh review
 /// that nothing else will schedule:
 ///
+/// - a standing merge request with pre-merge review history has an observed
+///   head with no batch or verdict, including a merge-flow push after an older
+///   review completed successfully; or
 /// - it `failed` without a consolidated verdict and is under
 ///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
 ///   [`failed_batch_is_remintable_in`]), so `enqueue` will
@@ -130,8 +133,13 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 /// current PR head suppresses automatic readmission while skip settlement
 /// is enabled, except when retrying an explicitly requested batch.
 pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> String {
+    // First review admission remains owned by the normal completion/request
+    // paths. Readmission continues an existing cycle, including legacy verdicts.
+    // Check the newest batch first so rows that already need readmission
+    // short-circuit; CASE skips materializing the active-intent set when no
+    // merge requests are active.
     format!(
-        "EXISTS (
+        "(EXISTS (
             SELECT 1 FROM pr_review_batches newest
             WHERE newest.id = (
                 SELECT latest.id FROM pr_review_batches latest
@@ -169,7 +177,24 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                     )
                 )
             )
-        )",
+        ) OR (CASE WHEN EXISTS (SELECT 1 FROM merge_intents WHERE status = 'active')
+          THEN {cycle_root_expr} IN (
+            SELECT intent.work_item_id FROM merge_intents intent
+            CROSS JOIN tasks requested ON requested.id = intent.work_item_id
+            WHERE intent.status = 'active' AND +requested.pr_url = intent.pr_url
+              AND NULLIF(TRIM(requested.pr_head_sha), '') IS NOT NULL
+              AND (EXISTS (SELECT 1 FROM pr_review_batches prior
+                      WHERE prior.cycle_root_id = requested.id AND prior.phase = 'pre_merge'
+                        AND prior.pr_url = requested.pr_url)
+                   OR EXISTS (SELECT 1 FROM pr_review_verdicts prior
+                      WHERE prior.work_item_id = requested.id))
+              AND NOT EXISTS (SELECT 1 FROM pr_review_batches current
+                  WHERE current.cycle_root_id = requested.id AND current.phase = 'pre_merge'
+                    AND current.pr_url = requested.pr_url AND current.target_sha = requested.pr_head_sha)
+              AND NOT EXISTS (SELECT 1 FROM pr_review_verdicts current
+                  WHERE current.work_item_id = requested.id AND current.head_sha = requested.pr_head_sha
+                    AND current.gate_outcome != '{stale_head}')
+        ) ELSE 0 END))",
         cap = MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
         stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
         skips = crate::review_verdicts::skipped_gate_outcomes_sql(),

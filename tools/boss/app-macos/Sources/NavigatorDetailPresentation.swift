@@ -13,7 +13,7 @@ struct NavigatorDetailValue: Equatable {
     let actionCount: Int
     let familyIDs: [String]
     var statuses: [WorkCardStatus]
-    let revisions: [WorkCardRevisionRollup]
+    var revisions: [WorkCardRevisionRollup]
     let isRequestingMerge: Bool
 
     /// The header renders the shared status row / revisions list iff these hold.
@@ -32,19 +32,32 @@ struct NavigatorDetailValue: Equatable {
         tab = model.navigator.tab
         actionCount = root.map { WorkNavigatorAttention.entries(model: model, root: $0).count } ?? 0
         statuses = root.map { model.workCardStatuses(for: $0) } ?? []
-        revisions = root.map { selected in
-            family
-                .filter { $0.id != selected.id && $0.kind == "revision" }
-                .sorted { lhs, rhs in
-                    let lSeq = lhs.revisionSeq ?? Int.max
-                    let rSeq = rhs.revisionSeq ?? Int.max
-                    if lSeq != rSeq { return lSeq < rSeq }
-                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-                    return lhs.id < rhs.id
-                }
-                .map(WorkCardRevisionRollup.init(revision:))
-        } ?? []
+        revisions = Self.buildRevisions(root: root, family: family, model: model)
         isRequestingMerge = root.map { model.mergingWhenReadyIDs.contains($0.id) } ?? false
+    }
+
+    @MainActor static func buildRevisions(
+        root: WorkTask?,
+        family: [WorkTask],
+        model: ChatViewModel
+    ) -> [WorkCardRevisionRollup] {
+        guard let selected = root else { return [] }
+        return family
+            .filter { $0.id != selected.id && $0.kind == "revision" }
+            .sorted { lhs, rhs in
+                let lSeq = lhs.revisionSeq ?? Int.max
+                let rSeq = rhs.revisionSeq ?? Int.max
+                if lSeq != rSeq { return lSeq < rSeq }
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+            .map { revision in
+                WorkCardRevisionRollup(
+                    revision: revision,
+                    runtime: model.taskRuntime(for: revision.id),
+                    liveState: model.workerLiveState(forTaskID: revision.id)
+                )
+            }
     }
 }
 
@@ -74,6 +87,12 @@ final class NavigatorDetailState: ObservableObject {
             guard let root = value.root else { return }
             let statuses = model.workCardStatuses(for: root)
             if statuses != value.statuses { value.statuses = statuses }
+            let revisions = NavigatorDetailValue.buildRevisions(
+                root: root,
+                family: model.navigatorFamily(of: root),
+                model: model
+            )
+            if revisions != value.revisions { value.revisions = revisions }
         }
         model.presentationUpdates.chrome.sink { refresh() }.store(in: &subscriptions)
         model.presentationUpdates.cards.sink { mode in

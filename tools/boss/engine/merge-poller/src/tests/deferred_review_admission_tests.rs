@@ -125,6 +125,87 @@ fn batches_for(db: &WorkDb, root_id: &str) -> Vec<(i64, String, String)> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn standing_merge_request_without_review_history_does_not_create_review_obligation() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let root = in_review_root(&db);
+    db.record_merge_intent(&root, PR_URL, Some("original")).unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'replacement' WHERE id = ?1", [&root])
+        .unwrap();
+    let publisher = RecordingPublisher::default();
+    assert_eq!(
+        sweep(&db, &publisher, "replacement").await.review_admission_recovered,
+        0
+    );
+    assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+    assert!(db.review_batches_for_cycle_root(&root).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn standing_merge_request_admits_a_head_published_after_a_successful_review() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let root = in_review_root(&db);
+    let (batch, executions) = settled_batch(&db, &root, "original");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE pr_review_batches SET status = 'completed' WHERE id = ?1",
+        [&batch.id],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO pr_review_verdicts
+        (id, execution_id, work_item_id, head_sha, findings_count, revision_warranted, gate_outcome, created_at, batch_id)
+        VALUES ('original-verdict', ?1, ?2, 'original', 0, 0, ?3, '1', ?4)",
+        rusqlite::params![executions[0].id, root, crate::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, batch.id]).unwrap();
+    conn.execute("UPDATE tasks SET pr_head_sha = 'replacement' WHERE id = ?1", [&root])
+        .unwrap();
+    drop(conn);
+    let publisher = RecordingPublisher::default();
+    assert_eq!(
+        sweep(&db, &publisher, "replacement").await.review_admission_recovered,
+        0
+    );
+
+    db.record_merge_intent(&root, PR_URL, Some("original")).unwrap();
+    // The merge flow can publish a head without a completing revision worker.
+    // A guide is a separate execution and cannot satisfy pre-merge review.
+    let guide = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&root)
+                .kind(boss_protocol::ExecutionKind::PrReviewGuide)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        db.get_execution(&guide.id).unwrap().status,
+        boss_protocol::ExecutionStatus::Completed
+    );
+    let outcome = sweep(&db, &publisher, "replacement").await;
+    assert_eq!(outcome.review_admission_recovered, 1);
+    let replacement = db
+        .review_batches_for_cycle_root(&root)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.target_sha == "replacement")
+        .expect("new head has a real pre-merge batch");
+    assert!(
+        db.review_batch_members(&replacement.id)
+            .unwrap()
+            .iter()
+            .any(|member| member.execution_id.is_some())
+    );
+    assert!(db.active_merge_intent(&root, PR_URL).unwrap().is_some());
+    assert_eq!(
+        sweep(&db, &publisher, "replacement").await.review_admission_recovered,
+        0
+    );
+}
+
 async fn sweep(db: &WorkDb, publisher: &RecordingPublisher, head: &'static str) -> SweepOutcome {
     let mut outcome = SweepOutcome::default();
     super::super::deferred_review_admission::sweep_deferred_review_admission_with(

@@ -1972,6 +1972,60 @@ final class WorkCardSnapshotTests: XCTestCase {
         XCTAssertTrue(with.hasInReviewRevisions)
         XCTAssertFalse(without.hasInReviewRevisions)
         XCTAssertNotEqual(with, without)
+
+        let liveRollup = WorkCardRevisionRollup(
+            id: "rev_1",
+            revisionSeq: 1,
+            name: "Fix nits",
+            revisionParentPrUrl: "https://github.com/x/y/pull/1",
+            isLive: true
+        )
+        let withLive = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(column: .review, inReviewRevisions: [liveRollup])
+        )
+        XCTAssertNotEqual(with, withLive)
+    }
+
+    func testCompletedInReviewRevisionWithNothingLiveRendersSettled() {
+        var revision = Self.makeTask(
+            id: "rev_settled",
+            kind: "revision",
+            name: "Address review findings",
+            status: "in_review"
+        )
+        revision.revisionSeq = 1
+        revision.revisionParentPrUrl = "https://github.com/x/y/pull/4756"
+
+        let completedRuntime = WorkTaskRuntime(
+            workItemID: revision.id,
+            executionStatus: "completed",
+            runStatus: "completed",
+            executionID: "exec_1",
+            dispatchWaitReason: nil,
+            dispatchWaitSince: nil
+        )
+        let settled = WorkCardRevisionRollup(revision: revision, runtime: completedRuntime, liveState: nil)
+        XCTAssertFalse(settled.isLive)
+        XCTAssertEqual(RevisionRollupLine.seqLabel(for: settled), "R1")
+
+        let noRuntime = WorkCardRevisionRollup(revision: revision, runtime: nil, liveState: nil)
+        XCTAssertFalse(noRuntime.isLive)
+        XCTAssertEqual(RevisionRollupLine.seqLabel(for: noRuntime), "R1")
+
+        for liveStatus in ["running", "waiting_human", "queued", "ready", "claimed", "waiting_dependency"] {
+            let liveRuntime = WorkTaskRuntime(
+                workItemID: revision.id,
+                executionStatus: liveStatus,
+                runStatus: liveStatus == "running" ? "running" : nil,
+                executionID: "exec_live",
+                dispatchWaitReason: nil,
+                dispatchWaitSince: nil
+            )
+            let live = WorkCardRevisionRollup(revision: revision, runtime: liveRuntime, liveState: nil)
+            XCTAssertTrue(live.isLive, "expected executionStatus=\(liveStatus) to be live")
+            XCTAssertEqual(RevisionRollupLine.seqLabel(for: live), "⟳ R1")
+        }
     }
 
     // MARK: - Snapshot self-equality / value semantics

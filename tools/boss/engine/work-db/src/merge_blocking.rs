@@ -140,6 +140,58 @@ fn github_dequeue_is(reason: Option<&str>, expected: &str) -> bool {
     reason.is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
 
+/// A clean observation of a replacement head ends the old conflict dequeue.
+/// Keep same-head queue conflicts: they can involve another queued PR even
+/// when this PR merges cleanly with main. Unknown heads need a recorded repair.
+pub(crate) fn reconcile_conflict_dequeue(conn: &Connection, id: &str) -> Result<bool> {
+    let task_changed = conn.execute(
+        "UPDATE tasks SET github_dequeue_reason = NULL, github_dequeue_pr_url = NULL,
+             github_dequeue_at = NULL, github_dequeue_head_sha = NULL
+         WHERE id = ?1 AND github_dequeue_reason = 'merge_conflict'
+           AND github_dequeue_pr_url = pr_url AND NULLIF(TRIM(pr_head_sha), '') IS NOT NULL
+           AND (NULLIF(TRIM(github_dequeue_head_sha), '') IS NOT NULL
+                AND github_dequeue_head_sha != pr_head_sha
+                OR EXISTS (SELECT 1 FROM conflict_resolutions repair
+                    WHERE repair.work_item_id = tasks.id AND repair.pr_url = tasks.pr_url
+                      AND repair.status = 'succeeded' AND repair.head_sha_after = tasks.pr_head_sha
+                      AND CAST(repair.finished_at AS INTEGER) >= tasks.github_dequeue_at))",
+        [id],
+    )? > 0;
+    let intent_changed = if task_changed {
+        conn.execute(
+            "UPDATE merge_intents SET last_dequeue_reason = NULL
+             WHERE work_item_id = ?1 AND status = 'active' AND last_dequeue_reason = 'merge_conflict'
+               AND pr_url = (SELECT pr_url FROM tasks WHERE id = ?1)",
+            [id],
+        )? > 0
+    } else {
+        conn.execute(
+            "UPDATE merge_intents SET last_dequeue_reason = NULL
+             WHERE work_item_id = ?1 AND status = 'active' AND last_dequeue_reason = 'merge_conflict'
+               AND EXISTS (
+                   SELECT 1 FROM tasks t
+                   WHERE t.id = merge_intents.work_item_id
+                     AND t.pr_url = merge_intents.pr_url
+                     AND t.github_dequeue_reason IS NULL
+                     AND NULLIF(TRIM(t.pr_head_sha), '') IS NOT NULL
+                     AND (
+                         (NULLIF(TRIM(merge_intents.approved_head_sha), '') IS NOT NULL
+                          AND merge_intents.approved_head_sha != t.pr_head_sha)
+                         OR EXISTS (
+                             SELECT 1 FROM conflict_resolutions repair
+                             WHERE repair.work_item_id = t.id AND repair.pr_url = t.pr_url
+                               AND repair.status = 'succeeded' AND repair.head_sha_after = t.pr_head_sha
+                               AND (merge_intents.last_dequeue_at IS NULL
+                                    OR CAST(repair.finished_at AS INTEGER) >= merge_intents.last_dequeue_at)
+                         )
+                     )
+               )",
+            [id],
+        )? > 0
+    };
+    Ok(task_changed || intent_changed)
+}
+
 /// Item-scoped board_changes for Trunk intents, conflict-resolution rows, and
 /// CI remediation rows that board derivations read. Named `board_changes_*` so
 /// `board_projection_schema::refine_triggers` recreates them.
@@ -266,6 +318,61 @@ pub(crate) struct MergeBlockingSignals {
     #[builder(default)]
     pub active_revisions: Vec<ActiveRevisionSummary>,
     pub ending_revision: Option<String>,
+    #[builder(default)]
+    pub review_admission_pending: bool,
+}
+
+/// Shared predicate for whether a card currently has a requested merge (either
+/// an active Boss standing merge request or a live GitHub queue / auto-merge
+/// submission). Shared by `merge_blocking::attach`, `merge_popover::attach`,
+/// and `merge_popover::resolve_with_admission`.
+pub(crate) fn has_requested_merge(task: &Task) -> bool {
+    task.merge_intent.as_ref().is_some_and(|intent| intent.is_active())
+        || matches!(task.merge_queue_state.as_deref(), Some("queued" | "auto_merge_enabled"))
+}
+
+/// Shared precedence between a current PR conflict and an ended merge request,
+/// used by both `merge_blocking::resolve` and `merge_popover::resolve_with_admission`
+/// so the card subtitle and merge popover never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConflictResolutionState {
+    /// PR is conflicting and conflict resolution is deferred until a merge is requested.
+    Deferred,
+    /// PR is conflicting and needs attention (not deferred).
+    NeedsAttention,
+}
+
+/// Returns whether a current PR conflict outranks an ended merge request.
+///
+/// Only a pending owner decision (`needs_review` without an in-flight revision
+/// or re-review) outranks a live pull-request conflict. A lapsed or invalidated
+/// request does not hide a current conflict (whether deferred or immediate),
+/// unless a revision is actively in flight for it.
+pub(crate) fn current_conflict_over_ended_intent(
+    task: &Task,
+    has_active_trunk_intent: bool,
+    ended_intent: Option<&MergeIntent>,
+    revision_in_flight: bool,
+    rereview_pending: bool,
+) -> Option<ConflictResolutionState> {
+    let is_pr_conflicting = task.pr_mergeable_state.as_deref() == Some("conflicting");
+    let is_conflict_blocked = task.blocked_reason.as_deref() == Some("merge_conflict");
+    let clean = task.pr_mergeable_state.as_deref() == Some("mergeable");
+    if !(is_pr_conflicting || (!clean && is_conflict_blocked)) {
+        return None;
+    }
+    if revision_in_flight && ended_intent.is_some() {
+        return None;
+    }
+    if !rereview_pending && ended_intent.is_some_and(|intent| intent.status == MERGE_INTENT_NEEDS_REVIEW) {
+        return None;
+    }
+    let merge_requested = task.merge_intent.as_ref().is_some_and(|i| i.is_active()) || has_active_trunk_intent;
+    if is_pr_conflicting && task.conflict_resolution_deferred && !merge_requested && !is_conflict_blocked {
+        Some(ConflictResolutionState::Deferred)
+    } else {
+        Some(ConflictResolutionState::NeedsAttention)
+    }
 }
 
 /// Attach `merge_blocking_state` to every non-revision, non-terminal PR-bearing
@@ -289,6 +396,114 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
             return;
         }
     };
+
+    let requested: Vec<_> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|task| {
+            !task.status.is_terminal()
+                && task.pr_url.is_some()
+                && has_requested_merge(task)
+                && signals
+                    .get(&task.id)
+                    .is_some_and(|s| s.has_finished_conflict_resolution)
+        })
+        .map(|task| task.id.as_str())
+        .collect();
+    if !requested.is_empty() {
+        match crate::WorkDb::pre_merge_review_admission_candidates_in(conn, Some(&requested)) {
+            Ok(admissions) => {
+                for candidate in admissions {
+                    signals.entry(candidate.task_id).or_default().review_admission_pending = true;
+                }
+            }
+            Err(error) => tracing::warn!(?error, "{caller}: failed to load pending merge review admissions"),
+        }
+    }
+
+    let active_intent_ids: Vec<&str> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|task| {
+            task.kind != TaskKind::Revision
+                && !task.status.is_terminal()
+                && task.pr_url.is_some()
+                && task.merge_intent.as_ref().is_some_and(|intent| intent.is_active())
+        })
+        .map(|task| task.id.as_str())
+        .collect();
+    if !active_intent_ids.is_empty() {
+        let placeholders = sql_placeholders(active_intent_ids.len());
+        let gh_eviction_sql = format!(
+            "SELECT work_item_id, last_dequeue_reason, fix_owed_since
+             FROM merge_intents
+             WHERE work_item_id IN ({placeholders})
+               AND status = '{MERGE_INTENT_ACTIVE}'
+               AND (last_dequeue_reason = 'merge_conflict' OR EXISTS (
+                   SELECT 1 FROM tasks t WHERE t.id = merge_intents.work_item_id
+                     AND (t.github_dequeue_head_sha IS NULL OR t.pr_head_sha IS NULL
+                          OR t.github_dequeue_head_sha = t.pr_head_sha)))"
+        );
+        if let Ok(mut stmt) = conn.prepare(&gh_eviction_sql)
+            && let Ok(mapped) = stmt.query_map(params_from_iter(active_intent_ids.iter().copied()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            && let Ok(gh_rows) = collect_rows(mapped)
+        {
+            for (id, last_dequeue_reason, fix_owed_since) in gh_rows {
+                apply_github_dequeue_reason(
+                    signals.entry(id).or_default(),
+                    last_dequeue_reason.as_deref(),
+                    fix_owed_since,
+                );
+            }
+        }
+    }
+
+    let ending_ids: Vec<&str> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|task| {
+            task.kind != TaskKind::Revision
+                && !task.status.is_terminal()
+                && task.pr_url.is_some()
+                && task.merge_intent.as_ref().is_some_and(|intent| {
+                    intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+                        && intent
+                            .detail
+                            .as_deref()
+                            .is_some_and(|d| !d.contains("The revision that ended this request was"))
+                })
+        })
+        .map(|task| task.id.as_str())
+        .collect();
+    if !ending_ids.is_empty() {
+        let placeholders = sql_placeholders(ending_ids.len());
+        let ending_sql = format!(
+            "SELECT mi.work_item_id, t.name FROM merge_intents mi
+             JOIN tasks t ON t.parent_task_id = mi.work_item_id
+             WHERE mi.work_item_id IN ({placeholders}) AND mi.reason = 'non_remediation_revision'
+               AND mi.on_card = 1 AND mi.detail NOT LIKE '%The revision that ended this request was%'
+               AND t.kind = 'revision' AND t.created_via NOT LIKE 'ci-fix:%'
+               AND t.created_via NOT LIKE 'merge-conflict:%'
+               AND CAST(t.created_at AS INTEGER) = CAST(mi.ended_at AS INTEGER)
+             ORDER BY t.rowid ASC"
+        );
+        if let Ok(mut stmt) = conn.prepare(&ending_sql)
+            && let Ok(mapped) = stmt.query_map(params_from_iter(ending_ids.iter().copied()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            && let Ok(rows) = collect_rows(mapped)
+        {
+            for (id, name) in rows {
+                signals.entry(id).or_default().ending_revision.get_or_insert(name);
+            }
+        }
+    }
 
     attach_active_revisions(tasks, chores, &mut signals);
 
@@ -407,22 +622,6 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     let placeholders = sql_placeholders(ids.len());
 
     let mut result: HashMap<String, MergeBlockingSignals> = HashMap::new();
-
-    // 0. Current PR head SHA per work_item_id, used to scope head-specific
-    //    review holds / blocks (`decided_head_sha`) so an older head's review
-    //    block never survives to gate later commits.
-    let head_sql = format!(
-        "SELECT id, NULLIF(pr_head_sha, '')
-         FROM tasks
-         WHERE id IN ({placeholders}) AND NULLIF(pr_head_sha, '') IS NOT NULL"
-    );
-    let mut stmt = conn.prepare(&head_sql)?;
-    let head_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })?)?;
-    for (id, head_sha) in head_rows {
-        result.entry(id).or_default().pr_head_sha = head_sha;
-    }
 
     // 1. Latest Trunk merge intent per work_item_id matching the current PR.
     //    Active rows take precedence over terminal ones; among terminal ones,
@@ -670,9 +869,19 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     //    last_dequeue_reason).
     // Keep this head source identical to merge_popover::load_current_heads:
     // tasks.pr_head_sha, trimmed with blank values treated as absent.
-    let has_pr_head = table_has_column(conn, "tasks", "pr_head_sha")?;
-    let has_dequeue_reason = table_has_column(conn, "tasks", "github_dequeue_reason")?;
-    let has_dequeue_head = table_has_column(conn, "tasks", "github_dequeue_head_sha")?;
+    let (mut has_pr_head, mut has_dequeue_reason, mut has_dequeue_head) = (false, false, false);
+    {
+        let mut pragma = conn.prepare("PRAGMA table_info(tasks)")?;
+        let cols = pragma.query_map([], |row| row.get::<_, String>(1))?;
+        for col in cols {
+            match col?.as_str() {
+                "pr_head_sha" => has_pr_head = true,
+                "github_dequeue_reason" => has_dequeue_reason = true,
+                "github_dequeue_head_sha" => has_dequeue_head = true,
+                _ => {}
+            }
+        }
+    }
     if has_pr_head || has_dequeue_reason {
         let pr_head_expr = if has_pr_head {
             "NULLIF(TRIM(pr_head_sha), '')"
@@ -711,31 +920,6 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                 apply_github_dequeue_reason(entry, Some(reason), None);
             }
         }
-    }
-    let gh_eviction_sql = format!(
-        "SELECT work_item_id, last_dequeue_reason, fix_owed_since
-         FROM merge_intents
-         WHERE work_item_id IN ({placeholders})
-           AND status = '{MERGE_INTENT_ACTIVE}'
-           AND (last_dequeue_reason = 'merge_conflict' OR EXISTS (
-               SELECT 1 FROM tasks t WHERE t.id = merge_intents.work_item_id
-                 AND (t.github_dequeue_head_sha IS NULL OR t.pr_head_sha IS NULL
-                      OR t.github_dequeue_head_sha = t.pr_head_sha)))"
-    );
-    let mut stmt = conn.prepare(&gh_eviction_sql)?;
-    let gh_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    })?)?;
-    for (id, last_dequeue_reason, fix_owed_since) in gh_rows {
-        apply_github_dequeue_reason(
-            result.entry(id).or_default(),
-            last_dequeue_reason.as_deref(),
-            fix_owed_since,
-        );
     }
     if table_exists(conn, "ci_remediations")? {
         let rebounce_sql = format!(
@@ -800,24 +984,6 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     for (root_id, name, status, id) in rev_rows {
         let label = if status == "active" { "running" } else { "queued" };
         record_active_revision(result.entry(root_id).or_default(), &id, &name, label);
-    }
-
-    let ending_sql = format!(
-        "SELECT mi.work_item_id, t.name FROM merge_intents mi
-         JOIN tasks t ON t.parent_task_id = mi.work_item_id
-         WHERE mi.work_item_id IN ({placeholders}) AND mi.reason = 'non_remediation_revision'
-           AND mi.on_card = 1 AND mi.detail NOT LIKE '%The revision that ended this request was%'
-           AND t.kind = 'revision' AND t.created_via NOT LIKE 'ci-fix:%'
-           AND t.created_via NOT LIKE 'merge-conflict:%'
-           AND CAST(t.created_at AS INTEGER) = CAST(mi.ended_at AS INTEGER)
-         ORDER BY t.rowid ASC"
-    );
-    let mut stmt = conn.prepare(&ending_sql)?;
-    let rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?)?;
-    for (id, name) in rows {
-        result.entry(id).or_default().ending_revision.get_or_insert(name);
     }
 
     Ok(result)
@@ -935,7 +1101,10 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             && !is_conflict_blocked
             && task.merge_queue_state.as_deref() != Some(RESOLVING_MERGE_CONFLICT)
         {
-            return Some(waiting_after_conflict(task));
+            return Some(waiting_after_conflict(
+                task,
+                signals.is_some_and(|s| s.review_admission_pending),
+            ));
         }
         let standing_request = has_active_trunk_intent
             || task
@@ -1098,11 +1267,25 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 _ => None,
             };
             if !suppress_stale_intent {
-                let mut state = resolve_ended_merge_intent(
+                let active_revisions = signals.map(|s| s.active_revisions.as_slice()).unwrap_or_default();
+                let has_active_revision =
+                    (task.has_in_progress_revision && !task.in_revision_blocked_only) || !active_revisions.is_empty();
+                let is_rereview_pending = task.ai_reviewing
+                    || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
+                    || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
+                if let Some(conflict_state) = current_conflict_over_ended_intent(
                     task,
-                    intent,
-                    signals.map(|s| s.active_revisions.as_slice()).unwrap_or_default(),
-                );
+                    has_active_trunk_intent,
+                    Some(intent),
+                    has_active_revision,
+                    is_rereview_pending,
+                ) {
+                    return Some(match conflict_state {
+                        ConflictResolutionState::Deferred => deferred_conflict(),
+                        ConflictResolutionState::NeedsAttention => conflict(),
+                    });
+                }
+                let mut state = resolve_ended_merge_intent(task, intent, active_revisions);
                 if let Some((decided, current)) = older_head {
                     state.status_line = annotate_older_head_detail(&state.status_line, decided, current);
                     state.tooltip = match state.next_step.as_deref() {
@@ -1479,11 +1662,11 @@ fn annotate_older_head_detail(detail: &str, decided: &str, current: &str) -> Str
     format!("For older head {decided_short} (current head {current_short}): {detail}")
 }
 
-fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
+fn waiting_after_conflict(task: &Task, admission_pending: bool) -> MergeBlockingState {
     let revision_in_flight = task.has_in_progress_revision && !task.in_revision_blocked_only;
     let review_in_flight =
         task.ai_reviewing || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"));
-    let repair_in_flight = revision_in_flight || review_in_flight;
+    let repair_in_flight = revision_in_flight || review_in_flight || admission_pending;
     let human_gate = if task.ci_required_state.as_deref() == Some("fail") && !revision_in_flight {
         Some((
             "required checks failed",
@@ -1526,7 +1709,7 @@ fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
             active_revision_id: None,
         };
     }
-    let status = if repair_in_flight {
+    let status = if revision_in_flight || review_in_flight {
         "Merge requested: waiting for repair review"
     } else if matches!(task.ci_required_state.as_deref(), None | Some("in_progress")) {
         "Merge requested: waiting for required checks"

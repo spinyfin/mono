@@ -2312,6 +2312,8 @@ impl WorkDb {
             reconcile_ci_budget_on_pr_poll(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
         let mut pending = PendingEvents::new();
         let _ = reconcile_head_move_in_tx(&tx, Some(&mut pending), work_item_id, input.pr_head_sha)?;
+        let conflict_dequeue_cleared = input.pr_mergeable_state == "mergeable"
+            && crate::merge_blocking::reconcile_conflict_dequeue(&tx, work_item_id)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
@@ -2339,7 +2341,7 @@ impl WorkDb {
             (true, false) => input.merge_queue_state.map(str::to_owned),
         };
         Ok(PrPollStateOutcome {
-            changed: changed > 0 || intent_changed,
+            changed: changed > 0 || intent_changed || conflict_dequeue_cleared,
             prior_ci_state,
             prior_merge_queue_state,
             merge_queue_state,

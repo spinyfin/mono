@@ -1214,6 +1214,10 @@ mod floor_tests {
                 Box::new(|c| merge_intent::migrate_review_fix_hold(c).unwrap()),
             ),
             (
+                merge_intent::CLEAR_DEQUEUE_ON_END_MIGRATION_ID,
+                Box::new(|c| merge_intent::migrate_clear_dequeue_on_end(c).unwrap()),
+            ),
+            (
                 "20261209_0251_merge_intent_revision_cause",
                 Box::new(|c| merge_intent::migrate_revision_cause(c).unwrap()),
             ),
