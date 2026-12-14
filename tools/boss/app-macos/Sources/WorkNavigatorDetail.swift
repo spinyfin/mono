@@ -137,6 +137,9 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                     hasMetadata: hasMetadata
                 )
             }
+            WorkItemMergeAction(model: model, task: root, surface: "navigator_header", showsFeedback: true)
+                .id(root.id)
+                .accessibilityIdentifier("navigator-header-merge")
             if value.showsRevisions {
                 WorkCardRevisionsList(
                     revisions: value.revisions,

@@ -5,6 +5,51 @@ import XCTest
 
 @MainActor
 final class NavigatorReviewTests: XCTestCase {
+    func testHeaderMergeAvailabilityDoesNotDependOnGuide() {
+        var task = NavigatorTestFixture.task(section: "ready")
+        for lifecycle in [nil, "ready", "generating", "failed"] as [String?] {
+            task.reviewGuideLifecycle = lifecycle
+            task.reviewGuideReadableVersionId = lifecycle == "ready" ? "guide" : nil
+            XCTAssertNil(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason)
+            XCTAssertEqual(WorkItemMergeAction.Value(task: task, connected: false, requesting: false).disabledReason,
+                           "Reconnect to Boss to request a merge")
+            XCTAssertEqual(WorkItemMergeAction.Value(task: task, connected: true, requesting: true).disabledReason,
+                           "Requesting merge…")
+        }
+        task.mergeQueueState = "queued"
+        XCTAssertEqual(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason,
+                       "Merge already requested")
+        task.mergeQueueState = nil
+        task.status = "done"
+        XCTAssertNotNil(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason)
+        task.status = "blocked"
+        task.blockedReason = "review_feedback"
+        XCTAssertNotNil(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason)
+        task.blockedReason = "ci_failure"
+        XCTAssertNil(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason)
+    }
+
+    func testHeaderOffersMergeWithoutGuideOnActivityTab() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let task = NavigatorTestFixture.task(section: "ready")
+            let model = NavigatorTestFixture.model([task])
+            model.isConnected = true
+            model.selectWorkCard(task.id)
+            model.navigator.tab = .activity
+            let host = NSHostingView(rootView: WorkNavigatorDetail(model: model))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = host
+            host.frame = window.contentView!.bounds
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            host.layoutSubtreeIfNeeded()
+            let button = try XCTUnwrap(AccessibilityTestHelpers.findButton(labeled: "Merge When Ready", in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(button))
+            XCTAssertTrue(model.mergingWhenReadyIDs.isEmpty, "confirmation must precede the shared merge action")
+        }
+    }
+
     private func root(_ id: String = "root", version: String = "version") -> WorkTask {
         var task = NavigatorTestFixture.task(id)
         task.reviewGuideReadableVersionId = version
@@ -475,7 +520,7 @@ final class NavigatorReviewTests: XCTestCase {
     func testLandedEvidenceHidesMergeAndExplainsRetainedGuide() throws {
         var task = root()
         task.status = "in_review"
-        XCTAssertTrue(ReviewGuideViewerHeader.showsMergeControl(task))
+        XCTAssertNil(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason)
         task.navigator = NavigatorProjection.parse([
             "version": 1, "root_task_id": task.id,
             "root": ["section": "landed", "sort_key": "0", "default_detail": "review",
@@ -483,7 +528,7 @@ final class NavigatorReviewTests: XCTestCase {
                      "revisions": ["open": 0, "total": 0],
                      "merge_evidence": ["pr_url": task.prURL!, "observed_at": "now"]]])
         XCTAssertNotNil(task.navigator?.root?.mergeEvidence)
-        XCTAssertFalse(ReviewGuideViewerHeader.showsMergeControl(task))
+        XCTAssertEqual(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason, "PR is merged")
         XCTAssertEqual(WorkNavigatorReview.gateExplanation(task),
                        "Merged — review guide and evidence are retained for this completed attempt.")
     }

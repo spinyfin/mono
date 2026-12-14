@@ -41,7 +41,7 @@ enum BossNavigatorReviewCapture {
                 webURL: "https://github.com/spinyfin/mono/blob/boss/exec_capture/docs/investigations/intelligent-merge-queue.md",
                 rawContentURL: "https://raw.githubusercontent.com/spinyfin/mono/docs/investigations/intelligent-merge-queue.md?ref=boss%2Fexec_capture"
             )
-        } else {
+        } else if kind != "no-guide" {
             root.reviewGuideLifecycle = kind == "compact" ? "generating" : "ready"
             root.reviewGuideReadableVersionId = "guide-current"
             root.reviewGuideSelectedComparisonId = "comparison-current"
@@ -101,7 +101,7 @@ enum BossNavigatorReviewCapture {
                 """)
             )
         }
-        if !isInvestigationDoc {
+        if !isInvestigationDoc && kind != "no-guide" {
             let stale = kind == "working" || kind == "compact"
             let version = ReviewGuideVersionContent(
                 id: stale ? "guide-earlier" : "guide-current", seriesId: "series", comparisonId: stale ? "comparison-earlier" : "comparison-current",

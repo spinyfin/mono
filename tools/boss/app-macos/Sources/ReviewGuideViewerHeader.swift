@@ -7,13 +7,8 @@ import Textual
 /// currentness banner always reflect the PR's current state — design:
 /// "It derives availability from the live root task and the same board
 /// eligibility projection, not a snapshot captured when the guide opened."
-/// That projection is `WorkTask.isMergeWhenReadyEligible` (Models.swift),
-/// the same one `ChatViewModel+BoardHelpers.swift` uses to gate the card's
-/// control — a task merely routed into the Review column while `blocked`
-/// on a non-CI review-phase reason (`merge_conflict`, `review_feedback`)
-/// must not show the button here either. CI-blocked Review cards
-/// (`ci_failure` / `ci_failure_exhausted`) are eligible: Merge rebases a
-/// behind-base branch.
+/// Merge controls share the task eligibility used by kanban and the navigator
+/// header, with disabled explanations provided by `WorkItemMergeAction`.
 ///
 /// Deliberately quiet: a guide is "a generated explanation", never an
 /// approval. No checkmark, no green success wording, no merge gate tied to
@@ -56,10 +51,6 @@ struct ReviewGuideViewerHeader: View {
 
     var actionsDisabled: Bool { isReadOnly || !chatModel.isConnected }
 
-    static func showsMergeControl(_ task: WorkTask) -> Bool {
-        task.isMergeWhenReadyEligible && task.navigator?.root?.mergeEvidence == nil
-    }
-
     static func sourceLabels(comparisonID: String, selectedID: String?) -> [String] {
         var labels = ["Source comparison: \(comparisonID)"]
         if let selectedID, selectedID != comparisonID {
@@ -94,19 +85,13 @@ struct ReviewGuideViewerHeader: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
-                    if Self.showsMergeControl(task) {
-                        MergeWhenReadyControl(
-                            isRequesting: chatModel.mergingWhenReadyIDs.contains(task.id),
-                            style: .regular,
-                            workItemID: task.id,
-                            surface: inlineGuide == nil ? "review_guide_viewer" : "board_inline_guide",
-                            onPresentConfirmation: { chatModel.presentInitialMergeConfirmation(for: task.id) },
-                            onConfirm: {
-                                chatModel.mergeWhenReady(for: task, origin: inlineGuide == nil ? .reviewGuideViewer : .board)
-                            }
-                        )
-                        .disabled(actionsDisabled)
-                    }
+                    WorkItemMergeAction(
+                        model: chatModel, task: task,
+                        surface: inlineGuide == nil ? "review_guide_viewer" : "board_inline_guide",
+                        origin: inlineGuide == nil ? .reviewGuideViewer : .board,
+                        isReadOnly: isReadOnly
+                    )
+                    .id(task.id)
                 }
                 if inlineGuide != nil {
                     DisclosureGroup {
