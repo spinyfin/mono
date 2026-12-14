@@ -13,7 +13,10 @@ pub mod breakdown;
 pub mod footprint;
 pub mod project_plan;
 
-pub use project_plan::validate_project_plan;
+pub use project_plan::{
+    ProjectPlanValidationOptions, validate_project_plan, validate_project_plan_with_max_tasks,
+    validate_project_plan_with_options,
+};
 
 /// Default hard cap on the number of implementation entries in one project
 /// plan. Shared by the planner (LLM path) and the worker-submitted project
@@ -95,6 +98,17 @@ pub enum ValidationResult {
 ///
 /// This function performs no I/O and has no side effects.
 pub fn validate(output: &PlannerOutput, max_tasks: usize) -> ValidationResult {
+    validate_with_existing_handles(output, &HashSet::new(), max_tasks)
+}
+
+/// Same as [`validate`], but also accepts `existing_handles` (e.g. existing
+/// project task IDs) as valid edge and merge-order-hint endpoints without
+/// counting them toward `max_tasks`.
+pub fn validate_with_existing_handles(
+    output: &PlannerOutput,
+    existing_handles: &HashSet<&str>,
+    max_tasks: usize,
+) -> ValidationResult {
     // 1. No breakdown section in the doc at all.
     if !output.breakdown_found {
         return ValidationResult::NoBreakdown;
@@ -123,14 +137,18 @@ pub fn validate(output: &PlannerOutput, max_tasks: usize) -> ValidationResult {
         }
     }
 
+    let mut valid_endpoints: HashSet<&str> = HashSet::with_capacity(known.len() + existing_handles.len());
+    valid_endpoints.extend(known.iter().copied());
+    valid_endpoints.extend(existing_handles.iter().copied());
+
     // 5. Handle integrity — every edge endpoint must name a known handle.
     for edge in &output.edges {
-        if !known.contains(edge.dependent.as_str()) {
+        if !valid_endpoints.contains(edge.dependent.as_str()) {
             return ValidationResult::RejectedUnknownHandle {
                 handle: edge.dependent.clone(),
             };
         }
-        if !known.contains(edge.prerequisite.as_str()) {
+        if !valid_endpoints.contains(edge.prerequisite.as_str()) {
             return ValidationResult::RejectedUnknownHandle {
                 handle: edge.prerequisite.clone(),
             };
@@ -138,7 +156,7 @@ pub fn validate(output: &PlannerOutput, max_tasks: usize) -> ValidationResult {
     }
 
     // 6. Acyclicity — the edge set must form a DAG.
-    if let Some(cycle) = detect_cycle(&known, &output.edges) {
+    if let Some(cycle) = detect_cycle(&valid_endpoints, &output.edges) {
         return ValidationResult::RejectedCycle { cycle };
     }
 
@@ -146,12 +164,12 @@ pub fn validate(output: &PlannerOutput, max_tasks: usize) -> ValidationResult {
     // dispatch (they are not edges), so they are not subject to the cycle
     // check — only the same handle-existence check edges get.
     for hint in &output.merge_order_hints {
-        if !known.contains(hint.task_a.as_str()) {
+        if !valid_endpoints.contains(hint.task_a.as_str()) {
             return ValidationResult::RejectedUnknownHandle {
                 handle: hint.task_a.clone(),
             };
         }
-        if !known.contains(hint.task_b.as_str()) {
+        if !valid_endpoints.contains(hint.task_b.as_str()) {
             return ValidationResult::RejectedUnknownHandle {
                 handle: hint.task_b.clone(),
             };

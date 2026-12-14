@@ -93,6 +93,15 @@ final class PlannerFailureRenderingTests: XCTestCase {
         XCTAssertFalse(PlannerResultSummaryLayout.needsDisclosure(for: "created 5 tasks, 3 edges"))
     }
 
+    func testOutcomeLabelFormatsRejectedStalePlan() {
+        XCTAssertEqual(
+            PlannerRun.outcomeLabel(for: "rejected_stale_plan"),
+            "Rejected: stored plan was submitted for a different design PR"
+        )
+        let run = makeRun(outcome: "rejected_stale_plan", resultSummary: nil)
+        XCTAssertEqual(run.outcomeLabel, "Rejected: stored plan was submitted for a different design PR")
+    }
+
     // MARK: - Helpers
 
     private func makeRun(outcome: String, resultSummary: String?) -> PlannerRun {

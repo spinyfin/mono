@@ -66,7 +66,10 @@ use boss_design_doc_fetcher::{DocFetchOutcome, fetch_design_doc};
 use boss_engine_planner_validation::{ValidationResult, validate};
 use boss_execution_contracts::ExecutionPublisher;
 
+mod stored_plan;
+
 pub use boss_engine_planner_validation::DEFAULT_MAX_TASKS;
+pub use stored_plan::PLANNER_MODEL_PROJECT_PLAN;
 
 /// `caller` value stamped on `planner_runs` rows this module claims.
 /// Distinguishes trigger-initiated populates from operator / replan callers
@@ -138,6 +141,12 @@ pub trait PopulatorSteps: Send + Sync {
     fn background_coordinator_enabled(&self) -> bool {
         false
     }
+
+    /// Whether `stored_plan_merge_validation` is enabled for this populate
+    /// pass. Defaults to `true`, matching the flag's default state.
+    fn stored_plan_merge_validation_enabled(&self) -> bool {
+        true
+    }
 }
 
 /// Production [`PopulatorSteps`]: real `gh api` fetch + real utility-model call.
@@ -149,6 +158,8 @@ pub struct LivePopulatorSteps {
     pub utility: Arc<dyn UtilityModel>,
     /// Live value of the `background_coordinator` feature flag.
     pub background_coordinator_enabled: bool,
+    /// Live value of the `stored_plan_merge_validation` feature flag.
+    pub stored_plan_merge_validation_enabled: bool,
 }
 
 #[async_trait]
@@ -175,6 +186,10 @@ impl PopulatorSteps for LivePopulatorSteps {
 
     fn background_coordinator_enabled(&self) -> bool {
         self.background_coordinator_enabled
+    }
+
+    fn stored_plan_merge_validation_enabled(&self) -> bool {
+        self.stored_plan_merge_validation_enabled
     }
 }
 
@@ -207,6 +222,9 @@ pub enum PopulateOutcome {
     /// The design doc's author-declared breakdown failed footprint
     /// validation, or the planner output did not match those entries.
     RejectedInvalidBreakdown,
+    /// The stored project plan was submitted for a different design PR than
+    /// the one currently bound to the design task.
+    RejectedStalePlan,
     /// The design doc pointer is unset or the file 404'd at the merged ref.
     DocMissing,
     /// The doc fetch exhausted its retries (transient GitHub / transport).
@@ -243,6 +261,7 @@ impl PopulateOutcome {
             PopulateOutcome::RejectedTooMany { .. } => "rejected_too_many",
             PopulateOutcome::RejectedBadGraph => "rejected_cycle",
             PopulateOutcome::RejectedInvalidBreakdown => "rejected_invalid_breakdown",
+            PopulateOutcome::RejectedStalePlan => "rejected_stale_plan",
             PopulateOutcome::DocMissing => "doc_missing",
             PopulateOutcome::FetchFailed => "fetch_failed",
             PopulateOutcome::Deferred => "deferred",
@@ -303,6 +322,18 @@ pub enum PreviewOutcome {
 // ---------------------------------------------------------------------------
 // The orchestrator
 // ---------------------------------------------------------------------------
+
+/// Parameters for [`Populator::attempt_plan`].
+#[derive(bon::Builder)]
+struct AttemptPlanParams<'a> {
+    project_id: &'a str,
+    product_id: &'a str,
+    design_task_id: Option<&'a str>,
+    project_tasks: &'a [(String, String, String)],
+    run_id: Option<&'a str>,
+    max_tasks: usize,
+    force: bool,
+}
 
 /// The Populator. A zero-sized entry point; the pass holds no state.
 pub struct Populator;
@@ -482,7 +513,19 @@ impl Populator {
             });
         }
 
-        match Self::attempt_plan(db, steps, project_id, &product_id, &project_tasks, None, max_tasks).await? {
+        match Self::attempt_plan(
+            db,
+            steps,
+            AttemptPlanParams::builder()
+                .project_id(project_id)
+                .product_id(&product_id)
+                .project_tasks(&project_tasks)
+                .max_tasks(max_tasks)
+                .force(force)
+                .build(),
+        )
+        .await?
+        {
             PlanAttempt::Terminal { outcome, body, .. } => Ok(PreviewOutcome::Terminal { outcome, message: body }),
             PlanAttempt::Deferred { message } => Ok(PreviewOutcome::Terminal {
                 outcome: PopulateOutcome::Deferred,
@@ -549,16 +592,21 @@ impl Populator {
             return Ok(PopulateOutcome::SkippedPreSeeded { existing: n });
         }
 
-        // 3-6. Gather context, fetch the doc, plan, and validate — shared with
-        // the operator's dry-run preview ([`Self::preview`]).
+        // 3-6. Gather context, consume stored project plan (or fall back to
+        // doc fetch + LLM planner), and validate — shared with the operator's
+        // dry-run preview ([`Self::preview`]).
         match Self::attempt_plan(
             db,
             steps,
-            &ctx.project_id,
-            &ctx.product_id,
-            &project_tasks,
-            Some(run_id),
-            max_tasks,
+            AttemptPlanParams::builder()
+                .project_id(&ctx.project_id)
+                .product_id(&ctx.product_id)
+                .design_task_id(&ctx.design_task_id)
+                .project_tasks(&project_tasks)
+                .run_id(run_id)
+                .max_tasks(max_tasks)
+                .force(force)
+                .build(),
         )
         .await?
         {
@@ -607,28 +655,49 @@ impl Populator {
     async fn attempt_plan(
         db: &WorkDb,
         steps: &dyn PopulatorSteps,
-        project_id: &str,
-        product_id: &str,
-        project_tasks: &[(String, String, String)],
-        run_id: Option<&str>,
-        max_tasks: usize,
+        params: AttemptPlanParams<'_>,
     ) -> anyhow::Result<PlanAttempt> {
         // 3. Stored structured project plan (deterministic source of truth).
         //    When a design task has submitted a project plan, materialisation
         //    uses ONLY that stored plan once editorial review has approved it —
         //    never an unapproved plan, and never an LLM fallback that bypasses
-        //    editorial review.
-        if let Some(stored) = db.project_plan_for_project(project_id)? {
+        //    editorial review. Invalid stored plans fail loudly and never fall
+        //    back to LLM document parsing.
+        let stored_plan = match params.design_task_id {
+            Some(id) => db.project_plan_for_design_task(id)?,
+            None => db.project_plan_for_project(params.project_id)?,
+        };
+        if let Some(record) = stored_plan {
+            tracing::info!(
+                project_id = params.project_id,
+                design_task_id = %record.design_task_id,
+                entries = record.plan.entries.len(),
+                edges = record.plan.edges.len(),
+                "populator: consuming stored project plan deterministically",
+            );
             return Self::attempt_stored_project_plan(
                 db,
-                project_id,
-                project_tasks,
-                run_id,
-                max_tasks,
-                stored,
+                &params,
+                &record,
                 steps.background_coordinator_enabled(),
+                steps.stored_plan_merge_validation_enabled(),
             );
         }
+
+        tracing::warn!(
+            project_id = params.project_id,
+            design_task_id = params.design_task_id.unwrap_or("<none>"),
+            "populator: no stored project plan found; falling back to legacy LLM document parsing",
+        );
+
+        let AttemptPlanParams {
+            project_id,
+            product_id,
+            project_tasks,
+            run_id,
+            max_tasks,
+            ..
+        } = params;
 
         // 3b. Gather context for legacy design docs without a stored plan. The
         //     design-doc pointer was written by `on_design_pr_merged` before
@@ -852,15 +921,13 @@ impl Populator {
     /// designs to materialise deterministically.
     fn attempt_stored_project_plan(
         db: &WorkDb,
-        project_id: &str,
-        project_tasks: &[(String, String, String)],
-        run_id: Option<&str>,
-        max_tasks: usize,
-        stored: boss_protocol::ProjectPlanRecord,
+        params: &AttemptPlanParams<'_>,
+        stored: &boss_protocol::ProjectPlanRecord,
         background_coordinator_enabled: bool,
+        stored_plan_merge_validation_enabled: bool,
     ) -> anyhow::Result<PlanAttempt> {
         use boss_protocol::ProjectPlanReviewStatus;
-        if db.project_plan_requires_editorial_approval(&stored, background_coordinator_enabled)? {
+        if db.project_plan_requires_editorial_approval(stored, background_coordinator_enabled)? {
             let round = stored.review.round.max(1);
             let reason = match stored.review.status {
                 ProjectPlanReviewStatus::Pending => format!(
@@ -889,12 +956,16 @@ impl Populator {
                 ),
                 ProjectPlanReviewStatus::Approved => unreachable!(),
             };
-            tracing::warn!(project_id, %reason, "populator: refusing to materialize unapproved stored project plan");
+            tracing::warn!(
+                project_id = params.project_id,
+                %reason,
+                "populator: refusing to materialize unapproved stored project plan"
+            );
             return Ok(PlanAttempt::Terminal {
                 outcome: PopulateOutcome::RejectedInvalidBreakdown,
                 patch: PlannerRunPatch::builder()
                     .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
-                    .model("stored_project_plan")
+                    .model(PLANNER_MODEL_PROJECT_PLAN)
                     .result_summary(format!("refused: {reason}"))
                     .build(),
                 title: "Auto-populate refused: project plan awaiting editorial approval",
@@ -904,70 +975,7 @@ impl Populator {
             });
         }
 
-        let real_entry_count = stored.plan.entries.len();
-        if real_entry_count > max_tasks {
-            return Ok(PlanAttempt::Terminal {
-                outcome: PopulateOutcome::RejectedTooMany {
-                    count: real_entry_count,
-                    max: max_tasks,
-                },
-                patch: PlannerRunPatch::builder()
-                    .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
-                    .model("stored_project_plan")
-                    .result_summary(format!(
-                        "rejected: proposed {real_entry_count} tasks, cap is {max_tasks}"
-                    ))
-                    .build(),
-                title: "Auto-populate rejected: too many tasks",
-                body: format!(
-                    "The planner proposed {real_entry_count} tasks, over the cap of {max_tasks}. The whole \
-                     proposal was rejected (nothing is silently truncated) and no tasks were \
-                     created. Split the project, or re-run `boss project plan <project> --cap \
-                     {real_entry_count}` (or higher)."
-                ),
-            });
-        }
-
-        // Use the same existing-task set as submission-time validation
-        // (`validation_context_for_execution`, all non-deleted project tasks)
-        // so any edge accepted at submission time (including one referencing
-        // the design task) resolves via dedup anchor at materialisation time.
-        let existing_tasks: Vec<TaskBrief> = project_tasks
-            .iter()
-            .map(|(id, name, _)| TaskBrief {
-                id: id.clone(),
-                name: name.clone(),
-            })
-            .collect();
-        let output = stored.plan.to_planner_output(&existing_tasks);
-        let dedup_anchors = output.tasks.len().saturating_sub(real_entry_count);
-        if let Some(run_id) = run_id {
-            let raw_output = serde_json::to_string(&output).unwrap_or_else(|e| format!("<unserializable: {e}>"));
-            let input_summary = format!(
-                "stored_project_plan design_task={}, entries={}, edges={}, review_round={}, reviewed_by={}",
-                stored.design_task_id,
-                stored.plan.entries.len(),
-                stored.plan.edges.len(),
-                stored.review.round,
-                stored.review.reviewed_by.as_deref().unwrap_or("unknown"),
-            );
-            let _ = db.update_planner_run(
-                run_id,
-                PlannerRunPatch::builder()
-                    .model("stored_project_plan")
-                    .input_summary(input_summary)
-                    .raw_output(raw_output)
-                    .notes(output.notes.clone())
-                    .effort_audit(output.effort_audit.join("\n"))
-                    .build(),
-            );
-        }
-        // Apply `max_tasks` to real plan entries only; dedup anchors appended
-        // for referenced existing tasks do not create new tasks.
-        Ok(Self::validate_plan_output(
-            output,
-            max_tasks.saturating_add(dedup_anchors),
-        ))
+        stored_plan::attempt_stored_project_plan(db, params, stored, stored_plan_merge_validation_enabled)
     }
 
     fn validate_plan_output(output: PlannerOutput, max_tasks: usize) -> PlanAttempt {
@@ -1374,6 +1382,9 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
     let steps = LivePopulatorSteps {
         utility: config.utility.clone(),
         background_coordinator_enabled: config.feature_flags.is_enabled("background_coordinator"),
+        stored_plan_merge_validation_enabled: config
+            .feature_flags
+            .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
     };
     let max_tasks = config.max_tasks;
     let publisher = config.publisher.clone();
@@ -1577,6 +1588,7 @@ mod tests {
     }
 
     mod footprint_tests;
+    mod stored_plan_tests;
 
     // ---- happy path: stage tasks ------------------------------------------
 
@@ -2566,7 +2578,20 @@ mod tests {
             .collect();
         assert_eq!(impl_names, vec!["Storage slice", "CLI slice"]);
         let runs = db.list_planner_runs_for_project(&project_id).unwrap();
-        assert_eq!(runs[0].model.as_deref(), Some("stored_project_plan"));
+        assert_eq!(runs[0].model.as_deref(), Some(PLANNER_MODEL_PROJECT_PLAN));
+        let summary = runs[0].input_summary.as_deref().unwrap_or_default();
+        assert!(
+            summary.contains(&format!("design_task={design_id}")),
+            "input_summary should record design_task: {summary}"
+        );
+        assert!(
+            summary.contains("review_round=2"),
+            "input_summary should record review_round: {summary}"
+        );
+        assert!(
+            summary.contains("reviewed_by=bg_coordinator"),
+            "input_summary should record reviewed_by: {summary}"
+        );
     }
 
     #[tokio::test]
@@ -2723,8 +2748,8 @@ mod tests {
             .proposal;
         assert_eq!(proposal.state, boss_protocol::ProposalState::Applied);
 
-        // max_tasks = 2 equals entries.len(); the dedup anchor for `existing`
-        // must not push validation over the cap.
+        // max_tasks = 2 equals entries.len(); edges that name existing tasks
+        // resolve as aliases and must not push validation over the cap.
         let steps = PanicIfLlmCalledSteps {
             bg_coordinator_enabled: false,
         };
@@ -2736,7 +2761,7 @@ mod tests {
             PopulateOutcome::Staged {
                 created: 2,
                 edges: 2,
-                skipped: 2,
+                skipped: 0,
                 low_confidence: false,
             }
         );

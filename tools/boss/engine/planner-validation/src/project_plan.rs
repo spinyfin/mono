@@ -19,6 +19,38 @@ use super::{DEFAULT_MAX_TASKS, detect_cycle, footprint::validate_task_footprint}
 /// layer before this function is called; by the time a typed `ProjectPlan`
 /// reaches here, all required fields and enum values are present.
 pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidationContext) -> Vec<ProposalFieldError> {
+    validate_project_plan_with_max_tasks(plan, context, DEFAULT_MAX_TASKS)
+}
+
+/// Validate a [`ProjectPlan`] against an explicit `max_tasks` cap (e.g. from
+/// `boss project plan --cap`).
+pub fn validate_project_plan_with_max_tasks(
+    plan: &ProjectPlan,
+    context: &ProjectPlanValidationContext,
+    max_tasks: usize,
+) -> Vec<ProposalFieldError> {
+    validate_project_plan_with_options(plan, context, max_tasks, ProjectPlanValidationOptions::default())
+}
+
+/// Opt-in semantics for re-validating an already-stored plan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProjectPlanValidationOptions {
+    /// `--force` semantics: a plan entry whose title matches a non-design
+    /// existing task will be deduplicated onto that row by the Materializer.
+    /// Keep the existing task and all of its edges in the validation graph,
+    /// treat it as the same node as the entry, and suppress only the expected
+    /// duplicate-title and alias errors for that pairing. Design-task title
+    /// collisions are never deduplicated.
+    pub force_dedup_existing_titles: bool,
+}
+
+/// Validate with explicit options for a stored-plan force re-populate.
+pub fn validate_project_plan_with_options(
+    plan: &ProjectPlan,
+    context: &ProjectPlanValidationContext,
+    max_tasks: usize,
+    options: ProjectPlanValidationOptions,
+) -> Vec<ProposalFieldError> {
     let mut errors = Vec::new();
 
     if plan.notes.trim().is_empty() {
@@ -33,11 +65,11 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
             "project plan must contain at least one implementation entry",
         ));
     }
-    if plan.entries.len() > DEFAULT_MAX_TASKS {
+    if plan.entries.len() > max_tasks {
         errors.push(ProposalFieldError::new(
             "entries",
             format!(
-                "project plan has {} entries; the planner maximum is {DEFAULT_MAX_TASKS}",
+                "project plan has {} entries; the planner maximum is {max_tasks}",
                 plan.entries.len()
             ),
         ));
@@ -53,6 +85,35 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
         .iter()
         .map(|task| (task.name.trim(), task.id.as_str()))
         .collect();
+
+    // Under `--force`, the Materializer deduplicates an entry onto an
+    // existing task with the same trimmed title. Build that pairing before
+    // validation so the entry and row share one graph node, while every
+    // existing row and edge remains visible to cycle detection. A title
+    // collision with the design task is never dedupable.
+    let mut dedup_entry_to_existing: HashMap<usize, usize> = HashMap::new();
+    let mut dedup_existing_to_entry: HashMap<usize, usize> = HashMap::new();
+    if options.force_dedup_existing_titles {
+        for (entry_index, entry) in plan.entries.iter().enumerate() {
+            let title = entry.title.trim();
+            let matches: Vec<usize> = context
+                .existing_tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| task.name.trim() == title)
+                .map(|(index, _)| index)
+                .collect();
+            if !matches.is_empty()
+                && matches
+                    .iter()
+                    .all(|index| context.existing_tasks[*index].id.trim() != context.design_task_id.trim())
+            {
+                let existing_index = matches[0];
+                dedup_entry_to_existing.insert(entry_index, existing_index);
+                dedup_existing_to_entry.insert(existing_index, entry_index);
+            }
+        }
+    }
 
     for (index, entry) in plan.entries.iter().enumerate() {
         let title = entry.title.trim();
@@ -70,7 +131,9 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
                     ),
                 ));
             }
-            if let Some(existing_id) = existing_names.get(title) {
+            if let Some(existing_id) = existing_names.get(title)
+                && !dedup_entry_to_existing.contains_key(&index)
+            {
                 errors.push(ProposalFieldError::new(
                     format!("entries[{index}].title"),
                     format!("title `{title}` duplicates existing task `{existing_id}` in this project"),
@@ -146,7 +209,9 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
             if alias.is_empty() {
                 continue;
             }
-            if let Some(entry_index) = entry_aliases.get(alias) {
+            if let Some(entry_index) = entry_aliases.get(alias)
+                && dedup_existing_to_entry.get(&index) != Some(entry_index)
+            {
                 errors.push(ProposalFieldError::new(
                     format!("entries[{entry_index}]"),
                     format!(
@@ -166,6 +231,10 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
             return Some((format!("entry:{index}"), entry.title.trim().to_owned()));
         }
         if let Some(index) = existing_aliases.get(endpoint) {
+            if let Some(entry_index) = dedup_existing_to_entry.get(index) {
+                let entry = &plan.entries[*entry_index];
+                return Some((format!("entry:{entry_index}"), entry.title.trim().to_owned()));
+            }
             let task = &context.existing_tasks[*index];
             return Some((format!("existing:{}", task.id), task.name.clone()));
         }
@@ -235,18 +304,35 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
         display_by_canonical.insert(canonical.clone(), entry.title.trim().to_owned());
         canonical_nodes.push(canonical);
     }
-    for task in &context.existing_tasks {
+    for (index, task) in context.existing_tasks.iter().enumerate() {
+        if dedup_existing_to_entry.contains_key(&index) {
+            continue;
+        }
         let canonical = format!("existing:{}", task.id);
         display_by_canonical.insert(canonical.clone(), task.name.clone());
         canonical_nodes.push(canonical);
     }
     let known: HashSet<&str> = canonical_nodes.iter().map(String::as_str).collect();
-    for task in &context.existing_tasks {
+    let existing_index_by_id: HashMap<&str, usize> = context
+        .existing_tasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| (task.id.as_str(), index))
+        .collect();
+    for (index, task) in context.existing_tasks.iter().enumerate() {
+        let dependent = dedup_existing_to_entry
+            .get(&index)
+            .map(|entry_index| format!("entry:{entry_index}"))
+            .unwrap_or_else(|| format!("existing:{}", task.id));
         for prerequisite in &task.prerequisite_task_ids {
-            let prerequisite = format!("existing:{prerequisite}");
+            let prerequisite = existing_index_by_id
+                .get(prerequisite.as_str())
+                .and_then(|existing_index| dedup_existing_to_entry.get(existing_index))
+                .map(|entry_index| format!("entry:{entry_index}"))
+                .unwrap_or_else(|| format!("existing:{prerequisite}"));
             if known.contains(prerequisite.as_str()) {
                 canonical_edges.push(ProposedEdge {
-                    dependent: format!("existing:{}", task.id),
+                    dependent: dependent.clone(),
                     prerequisite,
                 });
             }
@@ -337,6 +423,82 @@ mod tests {
             prerequisite: "task_existing".to_owned(),
         });
         assert!(validate_project_plan(&plan, &context(&[("task_existing", "Existing task")])).is_empty());
+    }
+
+    #[test]
+    fn force_dedups_non_design_existing_titles_and_resolves_edges_by_existing_id() {
+        let plan = ProjectPlan {
+            entries: vec![entry("Existing task"), entry("Next")],
+            edges: vec![ProposedEdge {
+                dependent: "Next".to_owned(),
+                prerequisite: "task_existing".to_owned(),
+            }],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One bounded unit per entry.".to_owned(),
+        };
+        let context = context(&[("task_existing", "Existing task")]);
+
+        let unforced = validate_project_plan(&plan, &context);
+        assert!(message(&unforced, "entries[0].title").contains("duplicates existing task"));
+        assert!(unforced.iter().any(|error| error.message.contains("ambiguous")));
+
+        let forced = validate_project_plan_with_options(
+            &plan,
+            &context,
+            DEFAULT_MAX_TASKS,
+            ProjectPlanValidationOptions {
+                force_dedup_existing_titles: true,
+            },
+        );
+        assert!(forced.is_empty(), "unexpected force-validation errors: {forced:?}");
+    }
+
+    #[test]
+    fn force_never_dedups_a_collision_with_the_design_task() {
+        let plan = ProjectPlan {
+            entries: vec![entry("Design task")],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One bounded unit per entry.".to_owned(),
+        };
+        let context = context(&[("task_design", "Design task")]);
+        let errors = validate_project_plan_with_options(
+            &plan,
+            &context,
+            DEFAULT_MAX_TASKS,
+            ProjectPlanValidationOptions {
+                force_dedup_existing_titles: true,
+            },
+        );
+        assert!(message(&errors, "entries[0].title").contains("duplicates existing task"));
+    }
+
+    #[test]
+    fn force_dedup_keeps_existing_prerequisites_in_cycle_detection() {
+        let plan = ProjectPlan {
+            entries: vec![entry("Foundation")],
+            edges: vec![ProposedEdge {
+                dependent: "task_p".to_owned(),
+                prerequisite: "Foundation".to_owned(),
+            }],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One bounded unit per entry.".to_owned(),
+        };
+        let mut context = context(&[("task_p", "Prerequisite"), ("task_f", "Foundation")]);
+        context.existing_tasks[1].prerequisite_task_ids = vec!["task_p".to_owned()];
+        let errors = validate_project_plan_with_options(
+            &plan,
+            &context,
+            DEFAULT_MAX_TASKS,
+            ProjectPlanValidationOptions {
+                force_dedup_existing_titles: true,
+            },
+        );
+        assert!(message(&errors, "edges").contains("dependency cycle detected"));
+        assert!(!errors.iter().any(|error| error.message.contains("unknown entry")));
     }
 
     #[test]
