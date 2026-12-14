@@ -43,6 +43,12 @@ fn claimed_worker_pool_driver(claimed_worker_id: Option<&str>, unpin_automation:
         .map(|policy| policy.driver.to_owned())
 }
 
+fn is_automation_pool_worker(claimed_worker_id: Option<&str>) -> bool {
+    claimed_worker_id.is_some_and(|worker_id| {
+        worker_id.starts_with(boss_engine_storage_values::pool_policy::AUTOMATION_WORKER_ID_PREFIX)
+    })
+}
+
 fn launched_driver_from_columns(driver: Option<&str>, model: Option<&str>) -> Option<String> {
     let driver = driver.filter(|value| !value.is_empty())?;
     model.filter(|value| !value.is_empty())?;
@@ -171,6 +177,7 @@ fn resolve_taskless_driver(
     kind: ExecutionKind,
     work_item_id: String,
     launched_driver: Option<String>,
+    is_launched: bool,
     unpin_automation: bool,
 ) -> ResolvedDriverSlug {
     match kind {
@@ -181,12 +188,24 @@ fn resolve_taskless_driver(
         // dispatch at all — see `resolve_review_guide_spawn_config`.
         ExecutionKind::PrReviewGuide => ResolvedDriverSlug::Slug(Some(REVIEW_GUIDE_DRIVER.to_owned())),
         // A triage execution has no task row to supply a pin/allocation
-        // ladder. Its frozen launch configuration (stamped from traffic
-        // allocation at insert, then from spawn) is the only truthful
-        // driver source, whether it ran on `auto-worker-N` or spilled into
-        // an ordinary worker. Returning `None` would drop every hook event
-        // the triage worker sends.
-        ExecutionKind::AutomationTriage => ResolvedDriverSlug::Slug(launched_driver),
+        // ladder. Once launched, its frozen launch driver always wins across
+        // kill-switch toggles. Before launch, an unclaimed triage row honours
+        // the restored Claude pin when the kill switch is off; otherwise it
+        // uses the driver stamped from traffic allocation at insert.
+        ExecutionKind::AutomationTriage => {
+            if !is_launched
+                && claimed_worker_id.is_none()
+                && let Some(pool_driver) =
+                    boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(
+                        &kind,
+                        unpin_automation,
+                    )
+            {
+                ResolvedDriverSlug::Slug(Some(pool_driver.to_owned()))
+            } else {
+                ResolvedDriverSlug::Slug(launched_driver)
+            }
+        }
         // Unclaimed review-pool kinds still resolve to the home pool's
         // fixed driver so hook events before a slot exists use the same
         // dialect spawn will. Claimed slots already took the pool-policy
@@ -230,11 +249,13 @@ impl WorkDb {
     ///    after the review was delivered. The member row is written in the
     ///    same transaction as the leaf's execution row, so it is present
     ///    before any hook can arrive.
-    /// 2. A launched execution (non-empty `work_executions.model`) resolves
-    ///    to the frozen launch driver. That stamp wins over a live pin, a
-    ///    recorded allocation, a claimed auto-worker slot, and the
+    /// 2. A launched execution (non-empty `work_executions.model`) on an
+    ///    `auto-worker-N` slot resolves to its frozen launch driver. That
+    ///    stamp wins over a live pin, a recorded allocation, and the
     ///    `unpin_automation_triage` kill switch, so in-flight and historical
-    ///    runs keep the driver they actually started with.
+    ///    auto-pool runs keep the driver they actually started with across
+    ///    upgrades and flag toggles while `review-N` and `worker-N` slots
+    ///    preserve their live-policy resolution contract.
     /// 3. A claimed review-pool worker slot resolves to that pool's
     ///    fixed driver via [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id_with`].
     ///    A claimed ordinary `worker-N` slot has no pool policy. A claimed
@@ -276,21 +297,22 @@ impl WorkDb {
                 return Ok(Some(requested_driver));
             }
 
-            let launched: Option<(Option<String>, Option<String>)> = conn
-                .query_row(
-                    "SELECT driver, model FROM work_executions WHERE id = ?1",
-                    [execution_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((driver, model)) = launched.as_ref()
-                && let Some(slug) = launched_driver_from_columns(driver.as_deref(), model.as_deref())
-            {
-                return Ok(Some(slug));
-            }
-
             let claimed_worker_id = crate::run_rows::latest_run_agent_id_for_execution_in(&conn, execution_id)?;
             let unpin_automation = crate::driver_allocation::unpin_automation_triage_enabled(&conn)?;
+            if is_automation_pool_worker(claimed_worker_id.as_deref()) {
+                let launched: Option<(Option<String>, Option<String>)> = conn
+                    .query_row(
+                        "SELECT driver, model FROM work_executions WHERE id = ?1",
+                        [execution_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((driver, model)) = launched.as_ref()
+                    && let Some(slug) = launched_driver_from_columns(driver.as_deref(), model.as_deref())
+                {
+                    return Ok(Some(slug));
+                }
+            }
             if let Some(pool_driver) = claimed_worker_pool_driver(claimed_worker_id.as_deref(), unpin_automation) {
                 return Ok(Some(pool_driver));
             }
@@ -331,11 +353,13 @@ impl WorkDb {
 
             // No `tasks` row. Either the execution does not exist at all, or it
             // is one of the kinds that binds to something other than a task.
-            let binding = query_execution(&conn, execution_id)?
-                .map(|execution| (execution.kind, execution.work_item_id, execution.driver));
+            let binding = query_execution(&conn, execution_id)?.map(|execution| {
+                let is_launched = execution.model.as_deref().is_some_and(|model| !model.is_empty());
+                (execution.kind, execution.work_item_id, execution.driver, is_launched)
+            });
             (claimed_worker_id, binding, unpin_automation)
         };
-        let Some((kind, work_item_id, launched_driver)) = binding else {
+        let Some((kind, work_item_id, launched_driver, is_launched)) = binding else {
             return Ok(None);
         };
         match resolve_taskless_driver(
@@ -343,6 +367,7 @@ impl WorkDb {
             kind,
             work_item_id,
             launched_driver,
+            is_launched,
             unpin_automation,
         ) {
             ResolvedDriverSlug::Slug(slug) => Ok(slug),
@@ -495,11 +520,13 @@ impl WorkDb {
                 out.insert(id.to_owned(), Some(driver.clone()));
                 continue;
             }
-            if let Some(driver) = launched_drivers.get(id) {
+            let claimed = claimed_agents.get(id).and_then(|v| v.as_deref());
+            if is_automation_pool_worker(claimed)
+                && let Some(driver) = launched_drivers.get(id)
+            {
                 out.insert(id.to_owned(), Some(driver.clone()));
                 continue;
             }
-            let claimed = claimed_agents.get(id).and_then(|v| v.as_deref());
             if let Some(pool_driver) = claimed_worker_pool_driver(claimed, unpin_automation) {
                 out.insert(id.to_owned(), Some(pool_driver));
                 continue;
@@ -538,7 +565,15 @@ impl WorkDb {
                     continue;
                 }
             };
-            match resolve_taskless_driver(claimed, kind, work_item_id, launched_driver, unpin_automation) {
+            let is_launched = launched_drivers.contains_key(id);
+            match resolve_taskless_driver(
+                claimed,
+                kind,
+                work_item_id,
+                launched_driver,
+                is_launched,
+                unpin_automation,
+            ) {
                 ResolvedDriverSlug::Slug(slug) => {
                     out.insert(id.to_owned(), slug);
                 }
