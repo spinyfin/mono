@@ -26,8 +26,8 @@ use crate::driver::{DriverRegistry, EnvDirective};
 use crate::runner::compose_worker_spawn;
 use crate::work::{WorkDb, WorkExecution, WorkItem};
 use crate::worker_setup::{
-    WorkerSetupInput, render_remote_settings_json, with_compact_instructions_for_driver, worker_boss_invocation,
-    worker_kind_for_execution,
+    WorkerSetupInput, render_remote_settings_json_with_options, with_compact_instructions_for_driver,
+    worker_boss_invocation, worker_kind_for_execution,
 };
 
 /// Shim binary name resolved on the remote PATH by both the SSH and spoke
@@ -392,7 +392,15 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         )
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
-    let settings_json = render_remote_settings_json(&settings_input, driver.as_ref());
+    let remote_launch_options = crate::driver::LaunchOptions {
+        disable_github_repo_admin_guard: opts
+            .feature_flags
+            .as_deref()
+            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG)),
+        ..crate::driver::LaunchOptions::default()
+    };
+    let settings_json =
+        render_remote_settings_json_with_options(&settings_input, driver.as_ref(), &remote_launch_options);
 
     let structured_output_kind = embedded_output_path
         .and_then(|_| crate::runner::designated_output_kind(execution, item))

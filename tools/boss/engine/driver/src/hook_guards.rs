@@ -81,6 +81,16 @@ pub(crate) fn guard_commands_with_path_env(
         run_once: false,
     });
 
+    // 2b. GitHub repository settings & administration write guard. Armed for
+    //     all workers; controlled at runtime by `github_repo_admin_guard` via
+    //     `BOSS_FEATURE_FLAGS_PATH` pointing at `<data_dir>/feature-flags.toml`.
+    out.push(Guard {
+        command: crate::github_repo_admin_guard::hook_command(config.data_dir.as_deref()),
+        matcher: "Bash",
+        timeout_sec: None,
+        run_once: false,
+    });
+
     // 3. PR-redirect guard. Standard workers only (local + remote).
     if config.is_standard_worker {
         out.push(Guard {

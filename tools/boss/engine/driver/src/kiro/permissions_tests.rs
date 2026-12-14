@@ -858,6 +858,9 @@ mod standard_worker {
             "jj describe -m 'Update module `foo` and keep $(bar) literal'",
             "/bin/mv src/a.rs src/b.rs",
             "rg '$pattern' AGENTS.md",
+            "gh api repos/spinyfin/mono/branches/main/protection",
+            "gh repo view spinyfin/mono",
+            "gh ruleset list",
             shared_git_log.as_str(),
         ] {
             cases.push((
@@ -873,6 +876,9 @@ mod standard_worker {
             "jj git push",
             "git push origin main",
             "open -a Boss",
+            "gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true",
+            "gh repo edit spinyfin/mono --allow-update-branch",
+            "gh secret set TOKEN --body secret",
             "echo $(whoami)",
             "eval 'ls'",
             "printf '{}' > .kiro/hooks/evil.json",

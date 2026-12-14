@@ -260,12 +260,17 @@ fn apply_lean_permission_acknowledgements(value: &mut serde_json::Value) {
 /// `/tmp/boss-events-<run>.sock`) and `boss_event_path` with the remote
 /// shim (typically the bare `boss-event` resolved on the remote PATH).
 pub fn render_remote_settings_json(input: &WorkerSetupInput, driver: &dyn AgentDriver) -> String {
-    let value = settings_value(
-        input,
-        EngineDataDirSandbox::Disabled,
-        driver,
-        &crate::driver::LaunchOptions::default(),
-    );
+    render_remote_settings_json_with_options(input, driver, &crate::driver::LaunchOptions::default())
+}
+
+/// [`render_remote_settings_json`] with explicit launch options (such as the
+/// `github_repo_admin_guard` kill switch resolved from engine feature flags).
+pub fn render_remote_settings_json_with_options(
+    input: &WorkerSetupInput,
+    driver: &dyn AgentDriver,
+    options: &crate::driver::LaunchOptions,
+) -> String {
+    let value = settings_value(input, EngineDataDirSandbox::Disabled, driver, options);
     serde_json::to_string_pretty(&value).expect("settings JSON value is always serializable")
 }
 
@@ -385,6 +390,17 @@ fn settings_value(
             forwarder_binary: input.boss_event_path.clone(),
         };
         for mut entry in interception_wiring.pre_tool_use_hooks {
+            if options.disable_github_repo_admin_guard
+                && entry["hooks"].as_array().is_some_and(|hooks| {
+                    hooks.iter().any(|h| {
+                        h["command"]
+                            .as_str()
+                            .is_some_and(|c| c.contains(boss_engine_driver::github_repo_admin_guard::GUARD_MARKER))
+                    })
+                })
+            {
+                continue;
+            }
             if let Some(commands) = entry["hooks"].as_array_mut() {
                 for hook in commands {
                     if let Some(command) = hook["command"].as_str() {

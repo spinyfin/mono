@@ -509,9 +509,15 @@ mod tests {
     fn guard_commands_always_includes_boss_launch_guard() {
         let config = interception_config(|c| c.is_standard_worker = false);
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 1, "only the boss-launch guard should fire: {config:?}");
+        assert_eq!(
+            guards.len(),
+            2,
+            "boss-launch + github-repo-admin guards should fire: {config:?}"
+        );
         assert_eq!(guards[0].command, BOSS_LAUNCH_GUARD_COMMAND);
         assert_eq!(guards[0].matcher, "Bash");
+        assert!(guards[1].command.contains(crate::github_repo_admin_guard::GUARD_MARKER));
+        assert_eq!(guards[1].matcher, "Bash");
     }
 
     #[test]
@@ -522,20 +528,25 @@ mod tests {
             c.checkleft_guard_script = Some(PathBuf::from("/tmp/settings/boss-checkleft-push-guard.py"));
         });
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 4, "path + launch + pr-redirect + checkleft: {config:?}");
+        assert_eq!(
+            guards.len(),
+            5,
+            "path + launch + github-repo-admin + pr-redirect + checkleft: {config:?}"
+        );
         assert!(guards[0].command.contains("BOSS_DATA_DIR="));
         assert!(guards[0].command.contains("boss-path-guard.py"));
         assert_eq!(guards[0].matcher, "*");
         assert_eq!(guards[1].command, BOSS_LAUNCH_GUARD_COMMAND);
-        assert_eq!(guards[2].command, PR_REDIRECT_GUARD_COMMAND);
-        assert!(guards[3].command.contains("boss-checkleft-push-guard.py"));
+        assert!(guards[2].command.contains(crate::github_repo_admin_guard::GUARD_MARKER));
+        assert_eq!(guards[3].command, PR_REDIRECT_GUARD_COMMAND);
+        assert!(guards[4].command.contains("boss-checkleft-push-guard.py"));
         assert_eq!(
-            guards[3].timeout_sec,
+            guards[4].timeout_sec,
             Some(crate::CHECKLEFT_GUARD_HOOK_TIMEOUT_SECS),
             "checkleft hook must outlive a contended Bazel compile"
         );
         assert!(
-            guards.iter().take(3).all(|g| g.timeout_sec.is_none()),
+            guards.iter().take(4).all(|g| g.timeout_sec.is_none()),
             "ordinary guards retain the CLI default timeout"
         );
     }
@@ -548,7 +559,11 @@ mod tests {
             c.git_store_guard_script = Some(PathBuf::from("/tmp/settings/boss-git-store-guard.py"));
         });
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 4, "path + git store + launch + pr-redirect: {config:?}");
+        assert_eq!(
+            guards.len(),
+            5,
+            "path + git store + launch + github-repo-admin + pr-redirect: {config:?}"
+        );
         assert!(
             guards[1].command.contains("BOSS_WORKSPACE='/tmp/ws'"),
             "{}",
@@ -632,11 +647,15 @@ mod tests {
     fn guard_commands_revision_appends_revision_guard() {
         let config = interception_config(|c| c.is_revision = true);
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 3, "launch + pr-redirect + revision: {config:?}");
+        assert_eq!(
+            guards.len(),
+            4,
+            "launch + github-repo-admin + pr-redirect + revision: {config:?}"
+        );
         assert!(
-            guards[1].command.starts_with(&format!("{PR_REDIRECT_REVISION_ENV}=1 ")),
+            guards[2].command.starts_with(&format!("{PR_REDIRECT_REVISION_ENV}=1 ")),
             "revision PR-redirect must set {PR_REDIRECT_REVISION_ENV}: {}",
-            guards[1].command
+            guards[2].command
         );
         assert_eq!(guards.last().unwrap().command, REVISION_PR_GUARD_COMMAND);
     }
@@ -648,13 +667,13 @@ mod tests {
             c.is_review_guide = true;
         });
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 2, "launch + review-guide: {config:?}");
+        assert_eq!(guards.len(), 3, "launch + github-repo-admin + review-guide: {config:?}");
         assert_eq!(guards[0].command, BOSS_LAUNCH_GUARD_COMMAND);
-        assert_eq!(guards[1].matcher, ".*");
+        assert_eq!(guards[2].matcher, ".*");
         assert!(
-            guards[1].command.contains("def allowed(payload)"),
+            guards[2].command.contains("def allowed(payload)"),
             "review-guide guard must be the exact-command allowlist: {}",
-            guards[1].command
+            guards[2].command
         );
 
         if !python3_available() {
@@ -672,7 +691,7 @@ mod tests {
                 "toolName": "run_terminal_command",
                 "toolInput": {"command": command},
             });
-            let (code, stdout, _stderr) = run_adapter(&adapter_path, &guards[1].command, &approve, true);
+            let (code, stdout, _stderr) = run_adapter(&adapter_path, &guards[2].command, &approve, true);
             assert_eq!(code, 0);
             let decision: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
             assert_eq!(
@@ -686,7 +705,7 @@ mod tests {
             "toolName": "run_terminal_command",
             "toolInput": {"command": "jj log"},
         });
-        let (code, stdout, _stderr) = run_adapter(&adapter_path, &guards[1].command, &blocked, true);
+        let (code, stdout, _stderr) = run_adapter(&adapter_path, &guards[2].command, &blocked, true);
         assert_eq!(code, 0);
         let decision: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
         assert_eq!(decision["decision"], "deny", "non-submission must be blocked: {stdout}");
@@ -699,9 +718,62 @@ mod tests {
             c.is_reviewer = true;
         });
         let guards = guard_commands(&config);
-        assert_eq!(guards.len(), 2, "launch + reviewer guard: {config:?}");
-        assert_eq!(guards[1].command, REVIEWER_STATIC_ANALYSIS_GUARD_COMMAND);
-        assert_eq!(guards[1].matcher, "Bash");
+        assert_eq!(
+            guards.len(),
+            3,
+            "launch + github-repo-admin + reviewer guard: {config:?}"
+        );
+        assert_eq!(guards[2].command, REVIEWER_STATIC_ANALYSIS_GUARD_COMMAND);
+        assert_eq!(guards[2].matcher, "Bash");
+    }
+
+    #[test]
+    fn github_repo_admin_guard_refuses_writes_and_honors_kill_switch_via_grok_payload() {
+        if !python3_available() {
+            eprintln!("python3 not available; skipping adapter acceptance test");
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = interception_config(|c| {
+            c.data_dir = Some(tmp.path().to_path_buf());
+            c.is_standard_worker = false;
+        });
+        let guards = guard_commands(&config);
+        let guard = guards
+            .iter()
+            .find(|g| g.command.contains(crate::github_repo_admin_guard::GUARD_MARKER))
+            .expect("github_repo_admin_guard must be armed");
+        let adapter_path = write_adapter_script(tmp.path());
+        let decide = |command: &str| -> (String, String) {
+            let payload = json!({
+                "hookEventName": "pre_tool_use",
+                "sessionId": "s-gh-admin",
+                "cwd": tmp.path().display().to_string(),
+                "toolName": "run_terminal_command",
+                "toolInput": {"command": command},
+            });
+            let (code, stdout, stderr) = run_adapter(&adapter_path, &guard.command, &payload, true);
+            assert_eq!(code, 0, "stderr={stderr}");
+            let decision: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+            (
+                decision["decision"].as_str().unwrap_or_default().to_owned(),
+                decision["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        };
+        let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
+        assert_eq!(decision, "deny", "{reason}");
+        assert!(reason.contains("repo owner"), "{reason}");
+
+        let (decision, reason) = decide("gh api repos/spinyfin/mono/branches/main/protection");
+        assert_eq!(decision, "allow", "{reason}");
+
+        std::fs::write(
+            tmp.path().join("feature-flags.toml"),
+            "github_repo_admin_guard = false\n",
+        )
+        .unwrap();
+        let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
+        assert_eq!(decision, "allow", "{reason}");
     }
 
     #[test]
@@ -765,8 +837,8 @@ mod tests {
         let hooks_path = hooks_file_path(&grok_home);
         let hooks_doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
         let pre_tool_use = hooks_doc["hooks"]["PreToolUse"].as_array().unwrap();
-        // forwarder + path guard + boss-launch guard.
-        assert_eq!(pre_tool_use.len(), 3, "{pre_tool_use:#?}");
+        // forwarder + path guard + boss-launch guard + github-repo-admin guard.
+        assert_eq!(pre_tool_use.len(), 4, "{pre_tool_use:#?}");
         let forwarder_command = pre_tool_use[0]["hooks"][0]["command"].as_str().unwrap();
         assert!(forwarder_command.contains("/tmp/boss-event"));
         assert_eq!(

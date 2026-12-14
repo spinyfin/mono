@@ -129,7 +129,11 @@ fn expected_guards(kind: WorkerKind, remote: bool, revision: bool) -> Vec<&'stat
     if !remote {
         names.push("path_guard");
     }
-    names.extend(["boss_launch_guard", "codex_tool_surface_guard"]);
+    names.extend([
+        "boss_launch_guard",
+        "github_repo_admin_guard",
+        "codex_tool_surface_guard",
+    ]);
     // Exhaustive so a new worker kind requires an explicit contract decision.
     match kind {
         WorkerKind::Standard => {
