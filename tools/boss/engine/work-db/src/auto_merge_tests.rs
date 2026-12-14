@@ -292,7 +292,16 @@ fn delta_review_holds_keep_only_human_findings_revisions() {
                         rusqlite::params![reason, f.task],
                     )
                     .unwrap();
-                f.insert_revision(source);
+                f.db.create_review_finding_revision(
+                    CreateRevisionInput::builder()
+                        .parent_task_id(&f.task)
+                        .description("Review fix")
+                        .created_via(source)
+                        .build(),
+                    &FakePrStateChecker::always(PrOpenState::Open),
+                    true,
+                )
+                .unwrap();
                 assert_eq!(
                     f.active_intent().is_some(),
                     !automatic && source == "pr_review:findings",
