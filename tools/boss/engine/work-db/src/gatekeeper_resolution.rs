@@ -11,6 +11,9 @@ use boss_protocol::{
 /// Metadata key mirroring the `bg_coordinator_resume_answers` feature flag.
 const RESUME_ANSWERS_METADATA_KEY: &str = "bg_coordinator_resume_answers";
 
+/// Metadata key mirroring the `gatekeeper_closed_item_card_guard` feature flag.
+const CLOSED_ITEM_CARD_GUARD_METADATA_KEY: &str = "gatekeeper_closed_item_card_guard";
+
 fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
@@ -20,6 +23,18 @@ fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
         )
         .optional()?;
     Ok(value.as_deref() == Some("true"))
+}
+
+fn closed_item_card_guard_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [CLOSED_ITEM_CARD_GUARD_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Matches the flag's default-on value when no override has been mirrored yet.
+    Ok(value.as_deref() != Some("false"))
 }
 
 /// Whether a background-coordinator `--answer` on this card is still
@@ -289,15 +304,15 @@ fn drops_untracked_work(answer_type: &OperatorAnswerType, answer: &OperatorAnswe
 }
 
 pub(crate) fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<()> {
-    crate::task_status_audit::execute(
-        conn,
-        "gatekeeper_card",
-        ACTOR,
+    let sql = if closed_item_card_guard_enabled(conn)? {
         "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
          updated_at = ?3, last_status_actor = ?4
-         WHERE id = ?1 AND status NOT IN ('done', 'archived')",
-        params![item, text, now, ACTOR],
-    )?;
+         WHERE id = ?1 AND status NOT IN ('done', 'archived')"
+    } else {
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
+         updated_at = ?3, last_status_actor = ?4 WHERE id = ?1"
+    };
+    crate::task_status_audit::execute(conn, "gatekeeper_card", ACTOR, sql, params![item, text, now, ACTOR])?;
     Ok(())
 }
 
@@ -455,6 +470,18 @@ impl WorkDb {
             "INSERT INTO metadata(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![RESUME_ANSWERS_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Mirror `gatekeeper_closed_item_card_guard` into the transactional read
+    /// model. Missing metadata keeps the flag on (default-on kill switch).
+    pub fn set_gatekeeper_closed_item_card_guard(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![CLOSED_ITEM_CARD_GUARD_METADATA_KEY, enabled.to_string()],
         )?;
         Ok(())
     }
@@ -1037,7 +1064,7 @@ impl WorkDb {
                         }
                     }
                     let question = OperatorQuestion { text, explanation, answer_type };
-                    if item_is_closed_for_worker_card(tx, &event.work_item_id)? {
+                    if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &event.work_item_id)? {
                         withdraw_card_for_closed_item(tx, &record.question.id)?;
                         (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, event.work_item_id.clone())
                     } else {
@@ -1056,7 +1083,7 @@ impl WorkDb {
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }) {
                         return Err(refuse(Refusal::InvalidResolution, "A new card must ask a yes/no or multiple-choice decision."));
                     }
-                    if item_is_closed_for_worker_card(tx, &id)? {
+                    if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &id)? {
                         if let Some(pending_id) = event.operator_question_id.as_deref() {
                             withdraw_card_for_closed_item(tx, pending_id)?;
                         }

@@ -1492,6 +1492,9 @@ impl ServerState {
         work_db.set_bg_coordinator_resume_answers(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),
         )?;
+        work_db.set_gatekeeper_closed_item_card_guard(
+            feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CLOSED_ITEM_CARD_GUARD_FLAG),
+        )?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

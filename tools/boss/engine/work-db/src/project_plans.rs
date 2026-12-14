@@ -417,7 +417,11 @@ fn raise_plan_owner_card_in_tx(
     }
     boss_protocol::validate_gatekeeper_card(card).map_err(anyhow::Error::msg)?;
     let question_id = insert_plan_escalation_question_in_tx(tx, target_work_item_id, card, now)?;
-    crate::gatekeeper_resolution::publish_card(tx, target_work_item_id, &card.text, now)?;
+    let target_is_closed = query_task(tx, target_work_item_id)?
+        .is_some_and(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Archived));
+    if !target_is_closed {
+        crate::gatekeeper_resolution::publish_card(tx, target_work_item_id, &card.text, now)?;
+    }
     stage_task_board_change(pending, tx, target_work_item_id)?;
     Ok(Some(question_id))
 }
@@ -494,7 +498,7 @@ fn build_recovered_escalation_question(design_name: &str) -> OperatorQuestion {
     }
 }
 
-fn build_stalled_review_question(design_name: &str, attempts: i64) -> OperatorQuestion {
+fn build_stalled_review_question(design_name: &str, attempts: i64, design_is_closed: bool) -> OperatorQuestion {
     let clean_name = sanitize_card_text(design_name);
     let clean_name = if clean_name.is_empty() {
         "this design".to_owned()
@@ -506,13 +510,18 @@ fn build_stalled_review_question(design_name: &str, attempts: i64) -> OperatorQu
     if text.chars().count() > 500 {
         text = "Approve the submitted implementation plan after repeated editorial review timeouts?".to_owned();
     }
+    let no_outcome = if design_is_closed {
+        "Leave the merged design complete with the plan unapproved; no implementation tasks will be materialised from it."
+    } else {
+        "Return the stored plan for revision. A design worker is re-dispatched when one is not already running."
+    };
     let explanation = format!(
         "Context:\n\
          The background coordinator could not finish editorial review of the implementation plan for {clean_name} after {attempts} attempts. Automatic retries have stopped.\n\
          Yes:\n\
          Approve the stored plan as-is so the design can finish and materialise those tasks deterministically.\n\
          No:\n\
-         Return the stored plan for revision. A design worker is re-dispatched when one is not already running.\n\
+         {no_outcome}\n\
          Recommendation:\n\
          I recommend No unless the stored plan is acceptable as written."
     );
@@ -524,12 +533,14 @@ fn build_stalled_review_question(design_name: &str, attempts: i64) -> OperatorQu
 }
 
 /// Append a review-history entry and mark the stored plan escalated to the
-/// supplied owner question. Used by both the merge-driven route-forward and
-/// the retry-cap escalation.
+/// supplied owner question (or `None` when another worker card currently owns
+/// the target and the sweep will raise the card once that card closes). Used
+/// by the merge-driven route-forward, the retry-cap escalation, and sweep
+/// recovery.
 fn mark_plan_escalated_in_tx(
     tx: &Connection,
     stored: &ProjectPlanRecord,
-    question_id: &str,
+    question_id: Option<&str>,
     summary: &str,
     now: &str,
 ) -> Result<()> {
@@ -603,8 +614,11 @@ fn escalated_plan_has_live_owner_card(tx: &Connection, stored: &ProjectPlanRecor
 
 /// Re-raise an owner card for an escalated plan whose previous card was
 /// withdrawn (status edit, delete, or parent-close archival) without an
-/// answer. Called from the editorial-review catch-up sweep so a stranded
-/// plan is not stuck forever as `escalated` with no open card.
+/// answer, or whose card was queued behind another open worker card. Also
+/// recovers `changes_requested` plans on already-closed (`done`/`archived`)
+/// designs unless the owner explicitly answered No on the merged-design card.
+/// Called from the editorial-review catch-up sweep so no plan is stranded
+/// without a worker or an open owner decision.
 fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut PendingEvents, now: &str) -> Result<()> {
     let design_task_ids: Vec<String> = {
         let mut stmt = tx.prepare(
@@ -612,12 +626,24 @@ fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut Pending
              FROM project_plan_proposals p
              JOIN tasks t ON t.id = p.design_task_id
              LEFT JOIN operator_questions q ON q.id = p.escalation_question_id
-             WHERE p.review_status = 'escalated'
-               AND t.deleted_at IS NULL
+             WHERE t.deleted_at IS NULL
                AND (
-                   p.escalation_question_id IS NULL
-                   OR q.id IS NULL
-                   OR q.status NOT IN ('open', 'answered')
+                   (p.review_status = 'escalated'
+                    AND (
+                        p.escalation_question_id IS NULL
+                        OR q.id IS NULL
+                        OR q.status NOT IN ('open', 'answered')
+                    ))
+                   OR (p.review_status = 'changes_requested'
+                       AND t.status IN ('done', 'archived')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM operator_questions aq
+                           WHERE aq.work_item_id = p.design_task_id
+                             AND aq.status = 'answered'
+                             AND aq.answered_at IS NOT NULL
+                             AND p.reviewed_at IS NOT NULL
+                             AND CAST(aq.answered_at AS INTEGER) >= CAST(p.reviewed_at AS INTEGER)
+                       ))
                )
              ORDER BY p.updated_at, p.design_task_id",
         )?;
@@ -628,17 +654,25 @@ fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut Pending
         let Some(stored) = load_project_plan_in_tx(tx, &design_task_id)? else {
             continue;
         };
-        if stored.review.status != ProjectPlanReviewStatus::Escalated {
-            continue;
-        }
-        if escalated_plan_has_live_owner_card(tx, &stored)? {
-            continue;
-        }
         let Some(design) = query_task(tx, &design_task_id)?.filter(|task| task.deleted_at.is_none()) else {
             continue;
         };
-        let target = plan_escalation_target_in_tx(tx, &stored)?;
-        let card = if matches!(design.status, TaskStatus::Done | TaskStatus::Archived) {
+        let design_is_closed = matches!(design.status, TaskStatus::Done | TaskStatus::Archived);
+        match stored.review.status {
+            ProjectPlanReviewStatus::Escalated => {
+                if escalated_plan_has_live_owner_card(tx, &stored)? {
+                    continue;
+                }
+            }
+            ProjectPlanReviewStatus::ChangesRequested if design_is_closed => {}
+            _ => continue,
+        }
+        let target = if design_is_closed {
+            design_task_id.clone()
+        } else {
+            plan_escalation_target_in_tx(tx, &stored)?
+        };
+        let card = if design_is_closed {
             build_merged_design_plan_question(&design.name)
         } else {
             build_recovered_escalation_question(&design.name)
@@ -646,7 +680,12 @@ fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut Pending
         let Some(question_id) = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)? else {
             continue;
         };
-        reattach_plan_escalation_question_in_tx(tx, &design_task_id, &question_id, now)?;
+        if stored.review.status == ProjectPlanReviewStatus::Escalated {
+            reattach_plan_escalation_question_in_tx(tx, &design_task_id, &question_id, now)?;
+        } else {
+            let summary = "Design PR is closed with an unapproved stored plan; escalated for an owner decision.";
+            mark_plan_escalated_in_tx(tx, &stored, Some(&question_id), summary, now)?;
+        }
         if target != design_task_id {
             stage_task_board_change(pending, tx, &design_task_id)?;
         }
@@ -664,6 +703,10 @@ fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut Pending
 /// An already-escalated plan whose card was withdrawn by that parent-close
 /// archival (or by the design itself moving to `done`) is treated as having
 /// no card: the stale `escalation_question_id` is not enough to skip.
+/// When another worker card is already open on the design, active reviews are
+/// still superseded and the plan is marked `escalated` with no card so the
+/// catch-up sweep raises the merged-design card as soon as the blocking card
+/// closes.
 pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
@@ -686,27 +729,28 @@ pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     if stored.review.status == ProjectPlanReviewStatus::Escalated && escalated_plan_has_live_owner_card(tx, &stored)? {
         return Ok(());
     }
-    let card = build_merged_design_plan_question(&task.name);
-    let Some(question_id) = raise_plan_owner_card_in_tx(tx, pending, design_task_id, &card, now)? else {
-        return Ok(());
-    };
-    // The coordinator must not resolve a review against a plan that is now
-    // owned by the owner decision card.
+    // The coordinator must not resolve a review against a merged design's
+    // unapproved plan; route forward through the owner decision card instead.
     supersede_active_plan_reviews_after_merge_in_tx(tx, design_task_id, now)?;
+    let card = build_merged_design_plan_question(&task.name);
+    let question_id = raise_plan_owner_card_in_tx(tx, pending, design_task_id, &card, now)?;
     if stored.review.status == ProjectPlanReviewStatus::Escalated {
-        reattach_plan_escalation_question_in_tx(tx, design_task_id, &question_id, now)?;
+        if let Some(question_id) = question_id.as_deref() {
+            reattach_plan_escalation_question_in_tx(tx, design_task_id, question_id, now)?;
+        }
     } else {
         let summary = "Design PR merged while the stored plan was still awaiting editorial approval.";
-        mark_plan_escalated_in_tx(tx, &stored, &question_id, summary, now)?;
+        mark_plan_escalated_in_tx(tx, &stored, question_id.as_deref(), summary, now)?;
     }
     stage_task_board_change(pending, tx, design_task_id)?;
     Ok(())
 }
 
 /// Retry-cap escalation for a plan whose coordinator reviews keep timing
-/// out. Returns `Ok(true)` when a card was raised; `Ok(false)` leaves the
-/// plan pending without creating another event (for example because another
-/// worker card is already open on the target).
+/// out. Always transitions the plan out of `pending` to `escalated` so
+/// coordinator turns stop looping; when another worker card is already open
+/// on the target, `escalation_question_id` stays `None` and the catch-up
+/// sweep raises the card once the blocking card closes.
 fn escalate_stalled_project_plan_review_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
@@ -720,21 +764,25 @@ fn escalate_stalled_project_plan_review_in_tx(
     if stored.review.status != ProjectPlanReviewStatus::Pending {
         return Ok(false);
     }
-    let target = plan_escalation_target_in_tx(tx, &stored)?;
-    let design_name = query_task(tx, design_task_id)?
-        .map(|task| task.name)
-        .unwrap_or_else(|| "this design".to_owned());
-    let card = build_stalled_review_question(&design_name, attempts);
-    let Some(question_id) = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)? else {
-        return Ok(false);
+    let design = query_task(tx, design_task_id)?;
+    let design_is_closed = design
+        .as_ref()
+        .is_some_and(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Archived));
+    let design_name = design.map(|task| task.name).unwrap_or_else(|| "this design".to_owned());
+    let target = if design_is_closed {
+        design_task_id.to_owned()
+    } else {
+        plan_escalation_target_in_tx(tx, &stored)?
     };
+    let card = build_stalled_review_question(&design_name, attempts, design_is_closed);
+    let question_id = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)?;
     let summary =
         format!("Background coordinator editorial review failed {attempts} times; automatic retries stopped.");
-    mark_plan_escalated_in_tx(tx, &stored, &question_id, &summary, now)?;
+    mark_plan_escalated_in_tx(tx, &stored, question_id.as_deref(), &summary, now)?;
     if target != design_task_id {
         stage_task_board_change(pending, tx, design_task_id)?;
     }
-    Ok(true)
+    Ok(question_id.is_some())
 }
 
 fn last_project_plan_review_resolved_at(tx: &Connection, design_task_id: &str) -> Result<Option<i64>> {
@@ -903,27 +951,32 @@ fn has_active_review_event_in_tx(tx: &Connection, design_task_id: &str) -> Resul
 
 /// Shared rollout policy for editorial approval across submission, completion,
 /// and materialisation:
+/// - When `background_coordinator_enabled` is `false`, editorial approval is
+///   never required (`false`) for any status so turning the kill switch off
+///   immediately restores completion and deterministic materialisation with no
+///   database edit.
 /// - `Approved`: already satisfied (`false`).
 /// - `ChangesRequested` / `Escalated`: editorial review already produced
 ///   findings or an open owner decision (`true`).
 /// - `Pending`: requires approval when an active (`queued`/`evaluating`)
-///   review event exists, OR when `background_coordinator_enabled` is true
-///   except for pre-existing/flag-off rows on already-completed designs
-///   (`done`/`archived` with `round == 0`, no event, no verdict, no history).
+///   review event exists, OR for any non-completed design, OR for a completed
+///   design that already entered editorial review; pre-existing/flag-off rows
+///   on already-completed designs (`done`/`archived` with `round == 0`, no
+///   event, no verdict, no history) do not require approval.
 pub(crate) fn project_plan_requires_editorial_approval_in_tx(
     tx: &Connection,
     stored: &ProjectPlanRecord,
     background_coordinator_enabled: bool,
 ) -> Result<bool> {
+    if !background_coordinator_enabled {
+        return Ok(false);
+    }
     match stored.review.status {
         ProjectPlanReviewStatus::Approved => Ok(false),
         ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Escalated => Ok(true),
         ProjectPlanReviewStatus::Pending => {
             if has_active_review_event_in_tx(tx, &stored.design_task_id)? {
                 return Ok(true);
-            }
-            if !background_coordinator_enabled {
-                return Ok(false);
             }
             let design_completed: bool = tx
                 .query_row(
@@ -1045,24 +1098,34 @@ impl WorkDb {
             "UPDATE tasks SET description = description || ?2, updated_at = ?3 WHERE id = ?1",
             params![work_item_id, note, now],
         )?;
-        crate::task_status_audit::execute(
-            &tx,
-            "project_plan_review_findings_requeue",
-            ACTOR,
-            "UPDATE tasks
-             SET status = 'todo',
-                 blocked_reason = NULL,
-                 blocked_detail = NULL,
-                 autostart = 1,
-                 updated_at = ?2,
-                 last_status_actor = ?3
-             WHERE id = ?1 AND status NOT IN ('done', 'archived')",
-            params![work_item_id, now, ACTOR],
-        )?;
+        let blocked_by_other = task.status == TaskStatus::Blocked
+            || task.blocked_reason.is_some()
+            || crate::gatekeeper::has_open_worker_card(&tx, work_item_id)?
+            || !deps::gating_prereqs_for(&tx, work_item_id)?.is_empty();
+        let requeued = if blocked_by_other {
+            false
+        } else {
+            crate::task_status_audit::execute(
+                &tx,
+                "project_plan_review_findings_requeue",
+                ACTOR,
+                "UPDATE tasks
+                 SET status = 'todo',
+                     blocked_reason = NULL,
+                     blocked_detail = NULL,
+                     autostart = 1,
+                     updated_at = ?2,
+                     last_status_actor = ?3
+                 WHERE id = ?1
+                   AND status NOT IN ('done', 'archived', 'blocked')
+                   AND blocked_reason IS NULL",
+                params![work_item_id, now, ACTOR],
+            )? > 0
+        };
         let mut pending = PendingEvents::new();
         stage_task_board_change(&mut pending, &tx, work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(true)
+        Ok(requeued)
     }
 
     /// Fallback when an escalation answer left the owning work item `active`
@@ -1282,7 +1345,8 @@ pub(super) fn apply_project_plan(
     }
 
     let previous = load_project_plan_in_tx(tx, &context.design_task_id)?;
-    if let Some(ref prev) = previous
+    if background_coordinator_enabled
+        && let Some(ref prev) = previous
         && prev.review.status == ProjectPlanReviewStatus::Escalated
     {
         return Ok(proposal_apply::ApplyDecision::Rejected(
@@ -1566,9 +1630,17 @@ pub(crate) fn resolve_project_plan_review_in_tx(
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
+    let design_task = query_task(tx, &event.work_item_id)?;
+    let design_is_closed = design_task
+        .as_ref()
+        .is_some_and(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Archived));
+    let design_name = design_task
+        .map(|task| task.name)
+        .unwrap_or_else(|| "this design".to_owned());
     let review_round = stored.review.round.max(1);
     let cap_hit = *verdict == ProjectPlanReviewVerdict::RequestChanges && review_round >= max_rounds;
-    let escalate = *verdict == ProjectPlanReviewVerdict::Escalate || cap_hit;
+    let closed_design_changes = *verdict == ProjectPlanReviewVerdict::RequestChanges && design_is_closed;
+    let escalate = *verdict == ProjectPlanReviewVerdict::Escalate || cap_hit || closed_design_changes;
 
     let now = now_string();
     let mut history = stored.review.history.clone();
@@ -1588,31 +1660,42 @@ pub(crate) fn resolve_project_plan_review_in_tx(
     let history_json = serde_json::to_string(&history)?;
     let findings_json = serde_json::to_string(&findings)?;
 
-    let target_work_item_id = submitting_work_item_id_in_tx(tx, &stored)?;
+    let target_work_item_id = if design_is_closed {
+        event.work_item_id.clone()
+    } else {
+        submitting_work_item_id_in_tx(tx, &stored)?
+    };
     let (new_status, disposition, action_kind, question_id) = if escalate {
         if crate::gatekeeper::has_open_worker_card(tx, &target_work_item_id)? {
-            return Err(refuse(
-                GatekeeperRefusal::HumanOnly,
-                "This design task already has an open decision card.",
-            ));
+            // Another worker card already owns the target. Record the plan as
+            // escalated with no card so coordinator turns stop looping; the
+            // catch-up sweep raises the owner card once that card closes.
+            (
+                ProjectPlanReviewStatus::Escalated,
+                "answered",
+                GatekeeperActionKind::ResolveEvent,
+                None,
+            )
+        } else {
+            let card = match question.as_deref() {
+                Some(q) => q.clone(),
+                None if design_is_closed => build_merged_design_plan_question(&design_name),
+                None => build_round_cap_escalation_question(&design_name, review_round, max_rounds, &findings, summary),
+            };
+            boss_protocol::validate_gatekeeper_card(&card)
+                .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            let qid =
+                insert_open_yes_no_question(tx, &target_work_item_id, &card, &now, &event.id, QUESTION_KIND_WORKER)?;
+            if !design_is_closed {
+                crate::gatekeeper_resolution::publish_card(tx, &target_work_item_id, &card.text, &now)?;
+            }
+            (
+                ProjectPlanReviewStatus::Escalated,
+                "raised_card",
+                GatekeeperActionKind::RaiseCard,
+                Some(qid),
+            )
         }
-        let design_name = query_task(tx, &event.work_item_id)?
-            .map(|task| task.name)
-            .unwrap_or_else(|| "this design".to_owned());
-        let card = match question.as_deref() {
-            Some(q) => q.clone(),
-            None => build_round_cap_escalation_question(&design_name, review_round, max_rounds, &findings, summary),
-        };
-        boss_protocol::validate_gatekeeper_card(&card)
-            .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
-        let qid = insert_open_yes_no_question(tx, &target_work_item_id, &card, &now, &event.id, QUESTION_KIND_WORKER)?;
-        crate::gatekeeper_resolution::publish_card(tx, &target_work_item_id, &card.text, &now)?;
-        (
-            ProjectPlanReviewStatus::Escalated,
-            "raised_card",
-            GatekeeperActionKind::RaiseCard,
-            Some(qid),
-        )
     } else if *verdict == ProjectPlanReviewVerdict::Approve {
         (
             ProjectPlanReviewStatus::Approved,
@@ -1954,967 +2037,4 @@ pub(crate) fn dismiss_escalation_in_tx(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use boss_protocol::{
-        CreateProjectInput, EffortLevel, ExecutionKind, ExecutionStatus, ProjectPlan, ProjectPlanEntry, ProposalKind,
-        ProposalState, ProposedEdge, TaskKind,
-    };
-
-    fn plan(title: &str) -> ProjectPlan {
-        ProjectPlan {
-            entries: vec![ProjectPlanEntry {
-                handle: None,
-                title: title.to_owned(),
-                kind: TaskKind::ProjectTask,
-                deliverables: vec!["Ship it".to_owned()],
-                likely_changed_files: vec!["src/lib.rs".to_owned()],
-                estimated_changed_files: 1,
-                estimated_changed_lines: 100,
-                generated_deletions: None,
-                effort: EffortLevel::Small,
-                reasoning: "One reviewable unit.".to_owned(),
-                description: "Implement it.".to_owned(),
-                ordinal: None,
-                deferred: false,
-            }],
-            edges: vec![],
-            merge_order_hints: vec![],
-            confidence: Default::default(),
-            notes: "One bounded unit per entry.".to_owned(),
-        }
-    }
-
-    fn fixture() -> (tempfile::TempDir, WorkDb, String, String) {
-        let (dir, db) = crate::test_support::open_db();
-        let product = crate::test_support::create_test_product(&db);
-        let project = db
-            .create_project(CreateProjectInput {
-                product_id: product.id.clone(),
-                name: "Project plan".to_owned(),
-                description: None,
-                goal: None,
-                autostart: true,
-                no_design_task: false,
-                design_reasoning_effort_xhigh: false,
-            })
-            .unwrap();
-        let design_task = db
-            .list_tasks(&product.id, Some(&project.id), None, false)
-            .unwrap()
-            .into_iter()
-            .find(|task| task.kind == TaskKind::Design)
-            .unwrap();
-        let execution = db
-            .create_execution(
-                crate::CreateExecutionInput::builder()
-                    .work_item_id(design_task.id.clone())
-                    .kind(ExecutionKind::ProjectDesign)
-                    .status(ExecutionStatus::Running)
-                    .build(),
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET pr_url = 'https://github.com/o/r/pull/7', pr_head_sha = 'head-1' WHERE id = ?1",
-                [&design_task.id],
-            )
-            .unwrap();
-        (dir, db, design_task.id, execution.id)
-    }
-
-    fn task(db: &WorkDb, id: &str) -> boss_protocol::Task {
-        match db.get_work_item(id).unwrap() {
-            boss_protocol::WorkItem::Task(task) => task,
-            other => panic!("expected task, got {other:?}"),
-        }
-    }
-
-    fn submit(
-        db: &WorkDb,
-        design_task_id: &str,
-        execution_id: &str,
-        plan: &ProjectPlan,
-        key: &str,
-    ) -> boss_protocol::WorkerProposal {
-        let payload = ProjectPlanProposalPayload {
-            design_task_id: design_task_id.to_owned(),
-            submitted_execution_id: execution_id.to_owned(),
-            pr_url: Some("https://github.com/o/r/pull/7".to_owned()),
-            pr_head_sha: Some("head-1".to_owned()),
-            plan: plan.clone(),
-        };
-        db.submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id,
-            work_item_id: &db.get_execution(execution_id).unwrap().work_item_id,
-            kind: ProposalKind::ProjectPlan,
-            payload_json: &serde_json::to_string(&payload).unwrap(),
-            idempotency_key: key,
-        })
-        .unwrap()
-        .unwrap()
-        .proposal
-    }
-
-    #[test]
-    fn migration_creates_current_plan_projection() {
-        let (_dir, db) = crate::test_support::open_db();
-        let count: i64 = db
-            .connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'project_plan_proposals'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn latest_valid_plan_replaces_the_prior_plan_and_binds_pr_head() {
-        let (_dir, db, design_task_id, execution_id) = fixture();
-        let first = submit(&db, &design_task_id, &execution_id, &plan("First"), "plan-1");
-        assert_eq!(first.state, ProposalState::Applied);
-        let stored = db.project_plan_for_design_task(&design_task_id).unwrap().unwrap();
-        assert_eq!(stored.plan, plan("First"));
-        assert_eq!(stored.plan.entries[0].title, "First");
-        assert_eq!(stored.pr_head_sha.as_deref(), Some("head-1"));
-        assert_eq!(stored.pr_url.as_deref(), Some("https://github.com/o/r/pull/7"));
-
-        let second = submit(&db, &design_task_id, &execution_id, &plan("Second"), "plan-2");
-        assert_eq!(second.state, ProposalState::Applied);
-        let stored = db.project_plan_for_design_task(&design_task_id).unwrap().unwrap();
-        assert_eq!(stored.plan, plan("Second"));
-        assert_eq!(stored.plan.entries[0].title, "Second");
-        let first_after = db.find_worker_proposal(&first.id).unwrap().unwrap();
-        assert_eq!(first_after.state, ProposalState::Superseded);
-    }
-
-    #[test]
-    fn invalid_replacement_is_rejected_and_leaves_latest_valid_plan_untouched() {
-        let (_dir, db, design_task_id, execution_id) = fixture();
-        submit(&db, &design_task_id, &execution_id, &plan("Valid"), "plan-1");
-        let mut invalid = plan("Invalid");
-        invalid.entries[0].deliverables = vec!["a".into(), "b".into(), "c".into(), "d".into()];
-        let rejected = submit(&db, &design_task_id, &execution_id, &invalid, "plan-2");
-        assert_eq!(rejected.state, ProposalState::Rejected);
-        assert!(
-            rejected
-                .decision_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("major deliverables exceeds limit of 3"))
-        );
-        let stored = db.project_plan_for_design_task(&design_task_id).unwrap().unwrap();
-        assert_eq!(stored.plan.entries[0].title, "Valid");
-    }
-
-    #[test]
-    fn project_lookup_returns_the_current_design_plan() {
-        let (_dir, db, design_task_id, execution_id) = fixture();
-        let project_id = task(&db, &design_task_id).project_id.unwrap();
-        submit(&db, &design_task_id, &execution_id, &plan("Lookup"), "plan-1");
-        let stored = db.project_plan_for_project(&project_id).unwrap().unwrap();
-        assert_eq!(stored.plan.entries[0].title, "Lookup");
-    }
-
-    #[test]
-    fn entry_title_may_not_duplicate_the_design_task() {
-        let (_dir, db, design_task_id, execution_id) = fixture();
-        let design_name = task(&db, &design_task_id).name;
-        let rejected = submit(&db, &design_task_id, &execution_id, &plan(&design_name), "plan-1");
-        assert_eq!(rejected.state, ProposalState::Rejected);
-        assert!(
-            rejected
-                .decision_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("duplicates existing task")),
-            "{:?}",
-            rejected.decision_reason
-        );
-    }
-
-    #[test]
-    fn edge_to_existing_task_is_accepted_by_storage_validation() {
-        let (_dir, db, design_task_id, execution_id) = fixture();
-        let project_id = task(&db, &design_task_id).project_id.unwrap();
-        let existing = db
-            .create_task(
-                boss_protocol::CreateTaskInput::builder()
-                    .product_id(task(&db, &design_task_id).product_id)
-                    .project_id(project_id)
-                    .name("Existing task")
-                    .build(),
-            )
-            .unwrap();
-        let mut with_edge = plan("Depends on existing");
-        with_edge.edges.push(ProposedEdge {
-            dependent: "Depends on existing".to_owned(),
-            prerequisite: existing.id,
-        });
-        let proposal = submit(&db, &design_task_id, &execution_id, &with_edge, "plan-1");
-        assert_eq!(proposal.state, ProposalState::Applied);
-    }
-    #[test]
-    fn repeated_replacements_can_restore_an_earlier_plan_without_spending_the_cap() {
-        let (_dir, db, design, execution) = fixture();
-        for index in 0..12 {
-            let title = if index % 2 == 0 { "A" } else { "B" };
-            let proposal = submit(&db, &design, &execution, &plan(title), &format!("plan-{index}"));
-            assert_eq!(proposal.state, ProposalState::Applied);
-            assert_eq!(
-                db.project_plan_for_design_task(&design).unwrap().unwrap().plan,
-                plan(title)
-            );
-        }
-    }
-
-    #[test]
-    fn design_revision_uses_the_design_identity_and_supersedes_its_plan() {
-        let (_dir, db, design, execution) = fixture();
-        let first = submit(&db, &design, &execution, &plan("Original"), "original");
-        let revision = db
-            .create_task(
-                boss_protocol::CreateTaskInput::builder()
-                    .product_id(task(&db, &design).product_id)
-                    .project_id(task(&db, &design).project_id.unwrap())
-                    .name("Revise design")
-                    .build(),
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
-                params![revision.id, design],
-            )
-            .unwrap();
-        let revision_execution = db
-            .create_execution(
-                crate::CreateExecutionInput::builder()
-                    .work_item_id(revision.id)
-                    .kind(ExecutionKind::RevisionImplementation)
-                    .status(ExecutionStatus::Running)
-                    .build(),
-            )
-            .unwrap();
-        let context = db.project_plan_validation_context(&revision_execution.id).unwrap();
-        assert_eq!(context.design_task_id, design);
-        assert_eq!(context.pr_head_sha.as_deref(), Some("head-1"));
-        let updated = submit(&db, &design, &revision_execution.id, &plan("Updated"), "updated");
-        assert_eq!(updated.state, ProposalState::Applied);
-        assert_eq!(
-            db.find_worker_proposal(&first.id).unwrap().unwrap().state,
-            ProposalState::Superseded
-        );
-    }
-
-    #[test]
-    fn cycle_through_another_project_is_rejected_at_submission() {
-        let (_dir, db, design, execution) = fixture();
-        let owner = task(&db, &design);
-        let other = db
-            .create_project(CreateProjectInput {
-                product_id: owner.product_id.clone(),
-                name: "Other".into(),
-                description: None,
-                goal: None,
-                autostart: false,
-                no_design_task: true,
-                design_reasoning_effort_xhigh: false,
-            })
-            .unwrap();
-        let make_task = |name: &str, project: String| {
-            db.create_task(
-                boss_protocol::CreateTaskInput::builder()
-                    .product_id(owner.product_id.clone())
-                    .project_id(project)
-                    .name(name)
-                    .build(),
-            )
-            .unwrap()
-        };
-        let e = make_task("E", owner.project_id.clone().unwrap());
-        let f = make_task("F", owner.project_id.unwrap());
-        let x = make_task("X", other.id);
-        for (dependent, prerequisite) in [(&e.id, &x.id), (&x.id, &f.id)] {
-            db.add_dependency(boss_protocol::AddDependencyInput {
-                dependent: dependent.clone(),
-                prerequisite: prerequisite.clone(),
-                relation: None,
-            })
-            .unwrap();
-        }
-        let mut cyclic = plan("N");
-        cyclic.edges = vec![
-            ProposedEdge {
-                dependent: "N".into(),
-                prerequisite: e.id,
-            },
-            ProposedEdge {
-                dependent: f.id,
-                prerequisite: "N".into(),
-            },
-        ];
-        let rejected = submit(&db, &design, &execution, &cyclic, "cycle");
-        assert_eq!(rejected.state, ProposalState::Rejected);
-        assert!(rejected.decision_reason.unwrap().contains("dependency cycle"));
-        assert!(db.project_plan_for_design_task(&design).unwrap().is_none());
-    }
-
-    fn submit_with_bg(
-        db: &WorkDb,
-        design_task_id: &str,
-        execution_id: &str,
-        plan: &ProjectPlan,
-        key: &str,
-    ) -> boss_protocol::WorkerProposal {
-        let payload = ProjectPlanProposalPayload {
-            design_task_id: design_task_id.to_owned(),
-            submitted_execution_id: execution_id.to_owned(),
-            pr_url: Some("https://github.com/o/r/pull/7".to_owned()),
-            pr_head_sha: Some("head-1".to_owned()),
-            plan: plan.clone(),
-        };
-        db.submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id,
-                work_item_id: &db.get_execution(execution_id).unwrap().work_item_id,
-                kind: ProposalKind::ProjectPlan,
-                payload_json: &serde_json::to_string(&payload).unwrap(),
-                idempotency_key: key,
-            },
-            ProposalApplyFlags::default().with_background_coordinator(true),
-        )
-        .unwrap()
-        .unwrap()
-        .proposal
-    }
-
-    fn submit_run_done_delivered(db: &WorkDb, execution_id: &str, key: &str) -> boss_protocol::WorkerProposal {
-        let payload = serde_json::json!({
-            "outcome": "delivered",
-            "summary": "Design ready",
-        });
-        db.submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id,
-                work_item_id: &db.get_execution(execution_id).unwrap().work_item_id,
-                kind: ProposalKind::RunDone,
-                payload_json: &payload.to_string(),
-                idempotency_key: key,
-            },
-            ProposalApplyFlags::default().with_background_coordinator(true),
-        )
-        .unwrap()
-        .unwrap()
-        .proposal
-    }
-
-    fn claim_review_event(db: &WorkDb, design_task_id: &str) -> crate::gatekeeper_guard::GatekeeperBinding {
-        let event = db
-            .get_active_gatekeeper_event_for_item(design_task_id)
-            .unwrap()
-            .expect("expected active project_plan_review event");
-        assert_eq!(event.trigger_kind, GatekeeperTriggerKind::ProjectPlanReview);
-        db.mark_gatekeeper_event_evaluating(&event.id, Some("tok-bg"))
-            .unwrap()
-            .expect("expected claim");
-        crate::gatekeeper_guard::GatekeeperBinding {
-            event_id: event.id,
-            spawn_token: "tok-bg".to_owned(),
-        }
-    }
-
-    fn review_outcome(decision: &str) -> boss_protocol::GatekeeperOutcome {
-        boss_protocol::GatekeeperOutcome {
-            situation: "Design worker submitted a validated project plan.".into(),
-            decision: decision.into(),
-            reason: "Checked capability boundaries, sizes, and repo leaseability.".into(),
-            actions: vec!["Recorded editorial review verdict on stored plan.".into()],
-        }
-    }
-
-    #[test]
-    fn editorial_review_approve_path_records_verdict_and_allows_design_delivery() {
-        let (_dir, db, design, execution) = fixture();
-        let proposal = submit_with_bg(&db, &design, &execution, &plan("Capability A"), "plan-1");
-        assert_eq!(proposal.state, ProposalState::Applied);
-
-        let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
-        assert_eq!(stored.review.round, 1);
-        assert!(stored.review.review_event_id.is_some());
-
-        // Design worker cannot declare delivery while editorial review is pending.
-        let blocked_done = submit_run_done_delivered(&db, &execution, "done-while-pending");
-        assert_eq!(blocked_done.state, ProposalState::Rejected);
-        assert!(
-            blocked_done
-                .decision_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("awaiting background coordinator editorial review")),
-            "{:?}",
-            blocked_done.decision_reason
-        );
-
-        let binding = claim_review_event(&db, &design);
-        let detail = db
-            .resolve_structured_gatekeeper_event(
-                &binding,
-                &review_outcome("Approve the plan."),
-                GatekeeperResolution::ProjectPlanReview {
-                    verdict: ProjectPlanReviewVerdict::Approve,
-                    findings: vec![],
-                    question: None,
-                },
-            )
-            .unwrap();
-        assert_eq!(detail.event.state, GatekeeperEventState::Resolved);
-        assert_eq!(
-            detail.event.disposition,
-            Some(boss_protocol::GatekeeperDisposition::Answered)
-        );
-
-        let approved = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(approved.review.status, ProjectPlanReviewStatus::Approved);
-        assert_eq!(approved.review.verdict, Some(ProjectPlanReviewVerdict::Approve));
-        assert_eq!(approved.review.reviewed_by.as_deref(), Some("bg_coordinator"));
-        assert_eq!(approved.review.history.len(), 1);
-        assert!(approved.review.findings.is_empty());
-
-        let allowed_done = submit_run_done_delivered(&db, &execution, "done-after-approve");
-        assert_eq!(allowed_done.state, ProposalState::Applied);
-    }
-
-    #[test]
-    fn editorial_review_findings_returned_and_resubmission_re_reviewed() {
-        let (_dir, db, design, execution) = fixture();
-        submit_with_bg(&db, &design, &execution, &plan("Layer-only row"), "plan-r1");
-        let binding_r1 = claim_review_event(&db, &design);
-        let detail_r1 = db
-            .resolve_structured_gatekeeper_event(
-                &binding_r1,
-                &review_outcome("Return findings for revision."),
-                GatekeeperResolution::ProjectPlanReview {
-                    verdict: ProjectPlanReviewVerdict::RequestChanges,
-                    findings: vec![
-                        "Split along capability boundaries instead of file layers.".into(),
-                        "Remove speculative deferred entry not requested by the design.".into(),
-                    ],
-                    question: None,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            detail_r1.event.disposition,
-            Some(boss_protocol::GatekeeperDisposition::PushedBack)
-        );
-
-        let after_r1 = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(after_r1.review.status, ProjectPlanReviewStatus::ChangesRequested);
-        assert_eq!(after_r1.review.round, 1);
-        assert_eq!(after_r1.review.findings.len(), 2);
-
-        // Delivery stays blocked while findings are unresolved.
-        let blocked_done = submit_run_done_delivered(&db, &execution, "done-with-findings");
-        assert_eq!(blocked_done.state, ProposalState::Rejected);
-        assert!(
-            blocked_done
-                .decision_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("Split along capability boundaries")),
-            "{:?}",
-            blocked_done.decision_reason
-        );
-
-        // Resubmit revised plan -> round 2 queued with round 1 history preserved.
-        let resub = submit_with_bg(&db, &design, &execution, &plan("Capability slice"), "plan-r2");
-        assert_eq!(resub.state, ProposalState::Applied);
-        let pending_r2 = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(pending_r2.review.status, ProjectPlanReviewStatus::Pending);
-        assert_eq!(pending_r2.review.round, 2);
-        assert_eq!(pending_r2.review.history.len(), 1);
-        assert!(pending_r2.review.findings.is_empty());
-
-        let event_r2 = db.get_active_gatekeeper_event_for_item(&design).unwrap().unwrap();
-        let payload_r2: serde_json::Value = serde_json::from_str(&event_r2.original_payload_json).unwrap();
-        assert_eq!(payload_r2["review_round"], 2);
-        assert_eq!(payload_r2["prior_rounds"].as_array().unwrap().len(), 1);
-
-        let binding_r2 = claim_review_event(&db, &design);
-        db.resolve_structured_gatekeeper_event(
-            &binding_r2,
-            &review_outcome("Approve revised plan."),
-            GatekeeperResolution::ProjectPlanReview {
-                verdict: ProjectPlanReviewVerdict::Approve,
-                findings: vec![],
-                question: None,
-            },
-        )
-        .unwrap();
-        let approved = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(approved.review.status, ProjectPlanReviewStatus::Approved);
-        assert_eq!(approved.review.round, 2);
-        assert_eq!(approved.review.history.len(), 2);
-    }
-
-    #[test]
-    fn editorial_review_round_cap_escalates_to_owner_and_answers_resolve_it() {
-        let (_dir, db, design, execution) = fixture();
-        for round in 1..=DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
-            submit_with_bg(
-                &db,
-                &design,
-                &execution,
-                &plan(&format!("Attempt {round}")),
-                &format!("plan-{round}"),
-            );
-            let binding = claim_review_event(&db, &design);
-            let detail = db
-                .resolve_structured_gatekeeper_event(
-                    &binding,
-                    &review_outcome(&format!("Findings on round {round}.")),
-                    GatekeeperResolution::ProjectPlanReview {
-                        verdict: ProjectPlanReviewVerdict::RequestChanges,
-                        findings: vec![format!("Round {round} still bundles two subsystems.")],
-                        question: None,
-                    },
-                )
-                .unwrap();
-            let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
-            if round < DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
-                assert_eq!(stored.review.status, ProjectPlanReviewStatus::ChangesRequested);
-                assert!(stored.review.escalation_question_id.is_none());
-            } else {
-                assert_eq!(stored.review.status, ProjectPlanReviewStatus::Escalated);
-                assert_eq!(
-                    detail.event.disposition,
-                    Some(boss_protocol::GatekeeperDisposition::RaisedCard)
-                );
-                let qid = stored
-                    .review
-                    .escalation_question_id
-                    .as_deref()
-                    .expect("cap hit must raise owner decision card");
-                let questions = db.list_operator_questions(&design).unwrap();
-                let open_q = questions.iter().find(|q| q.question.id == qid).unwrap();
-                assert_eq!(open_q.status, boss_protocol::OperatorQuestionStatus::Open);
-                boss_protocol::validate_gatekeeper_card(&boss_protocol::OperatorQuestion {
-                    text: open_q.question.text.clone(),
-                    explanation: open_q.question.explanation.clone(),
-                    answer_type: open_q.question.answer_type.clone(),
-                })
-                .expect("synthesized escalation card must satisfy card contract");
-            }
-        }
-
-        // Delivery is refused while escalated.
-        let blocked_done = submit_run_done_delivered(&db, &execution, "done-while-escalated");
-        assert_eq!(blocked_done.state, ProposalState::Rejected);
-
-        // Owner approves as-is -> plan becomes Approved by human.
-        let qid = db
-            .project_plan_for_design_task(&design)
-            .unwrap()
-            .unwrap()
-            .review
-            .escalation_question_id
-            .unwrap();
-        db.answer_operator_question_from(
-            &qid,
-            boss_protocol::OperatorAnswer::YesNo { value: true },
-            db.pr_state_checker.as_ref(),
-            "human",
-            None,
-            false,
-        )
-        .unwrap();
-        let after_yes = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(after_yes.review.status, ProjectPlanReviewStatus::Approved);
-        assert_eq!(after_yes.review.reviewed_by.as_deref(), Some("human"));
-        assert!(after_yes.review.escalation_question_id.is_none());
-        let allowed_done = submit_run_done_delivered(&db, &execution, "done-after-owner-yes");
-        assert_eq!(allowed_done.state, ProposalState::Applied);
-    }
-
-    #[test]
-    fn editorial_review_owner_no_resets_round_cap_and_returns_findings() {
-        let (_dir, db, design, execution) = fixture();
-        for round in 1..=DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
-            submit_with_bg(
-                &db,
-                &design,
-                &execution,
-                &plan(&format!("Try {round}")),
-                &format!("p-{round}"),
-            );
-            let binding = claim_review_event(&db, &design);
-            db.resolve_structured_gatekeeper_event(
-                &binding,
-                &review_outcome("Still bundled."),
-                GatekeeperResolution::ProjectPlanReview {
-                    verdict: ProjectPlanReviewVerdict::RequestChanges,
-                    findings: vec!["Separate API protocol row from storage row.".into()],
-                    question: None,
-                },
-            )
-            .unwrap();
-        }
-        let qid = db
-            .project_plan_for_design_task(&design)
-            .unwrap()
-            .unwrap()
-            .review
-            .escalation_question_id
-            .unwrap();
-        db.answer_operator_question_from(
-            &qid,
-            boss_protocol::OperatorAnswer::YesNo { value: false },
-            db.pr_state_checker.as_ref(),
-            "human",
-            None,
-            false,
-        )
-        .unwrap();
-        let after_no = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(after_no.review.status, ProjectPlanReviewStatus::ChangesRequested);
-        assert_eq!(after_no.review.round, 0);
-        assert!(
-            task(&db, &design)
-                .description
-                .contains("Separate API protocol row from storage row.")
-        );
-        // Fresh resubmission starts a new round 1.
-        submit_with_bg(&db, &design, &execution, &plan("Split cleanly"), "p-fresh");
-        let fresh = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(fresh.review.status, ProjectPlanReviewStatus::Pending);
-        assert_eq!(fresh.review.round, 1);
-    }
-
-    #[test]
-    fn editorial_review_forbids_creating_tasks_or_mutating_design_item() {
-        let (_dir, db, design, execution) = fixture();
-        submit_with_bg(&db, &design, &execution, &plan("Unit A"), "plan-1");
-        let binding = claim_review_event(&db, &design);
-        let owner = task(&db, &design);
-        let create_err = db
-            .apply_gatekeeper_mutation(
-                &binding,
-                boss_protocol::FrontendRequest::CreateTask {
-                    input: boss_protocol::CreateTaskInput::builder()
-                        .product_id(owner.product_id)
-                        .project_id(owner.project_id.unwrap())
-                        .name("Model-generated task")
-                        .build(),
-                },
-                |_| false,
-            )
-            .err()
-            .expect("project_plan_review must refuse creating tasks");
-        assert!(
-            create_err
-                .downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
-                .is_some(),
-            "expected GatekeeperError, got {create_err:#}"
-        );
-        let patch_err = db
-            .apply_gatekeeper_mutation(
-                &binding,
-                boss_protocol::FrontendRequest::UpdateWorkItem {
-                    id: design.clone(),
-                    patch: Box::new(boss_protocol::WorkItemPatch::builder().description("Rewritten").build()),
-                },
-                |_| false,
-            )
-            .err()
-            .expect("project_plan_review must refuse mutating the design item");
-        assert!(
-            patch_err
-                .downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
-                .is_some(),
-            "expected GatekeeperError, got {patch_err:#}"
-        );
-    }
-
-    #[test]
-    fn resubmit_while_escalated_is_rejected_and_preserves_open_card() {
-        let (_dir, db, design, execution) = fixture();
-        submit_with_bg(&db, &design, &execution, &plan("Initial"), "plan-1");
-        let binding = claim_review_event(&db, &design);
-        db.resolve_structured_gatekeeper_event(
-            &binding,
-            &review_outcome("Need owner call on scope."),
-            GatekeeperResolution::ProjectPlanReview {
-                verdict: ProjectPlanReviewVerdict::Escalate,
-                findings: vec!["Scope trade-off needs owner approval.".into()],
-                question: Some(Box::new(OperatorQuestion {
-                    text: "Accept the wider scope?".into(),
-                    explanation: "Context:\nThe plan includes an extra migration.\nYes:\nApprove the plan as-is.\nNo:\nReturn it to the design worker for a smaller split.\nRecommendation:\nI recommend No because the smaller split is safer.".into(),
-                    answer_type: OperatorAnswerType::YesNo,
-                })),
-            },
-        )
-        .unwrap();
-
-        let escalated = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(escalated.review.status, ProjectPlanReviewStatus::Escalated);
-        let qid = escalated.review.escalation_question_id.clone().unwrap();
-
-        let rejected = submit_with_bg(&db, &design, &execution, &plan("Sneaky replacement"), "plan-2");
-        assert_eq!(rejected.state, ProposalState::Rejected);
-        assert!(
-            rejected
-                .decision_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("escalated"),
-            "unexpected reason: {:?}",
-            rejected.decision_reason
-        );
-
-        let still_escalated = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(still_escalated.review.status, ProjectPlanReviewStatus::Escalated);
-        assert_eq!(
-            still_escalated.review.escalation_question_id.as_deref(),
-            Some(qid.as_str())
-        );
-        assert_eq!(still_escalated.plan, plan("Initial"));
-    }
-
-    #[test]
-    fn passthrough_clears_review_event_id_and_unblocks_delivery_when_flag_turned_off() {
-        let (_dir, db, design, execution) = fixture();
-        submit_with_bg(&db, &design, &execution, &plan("Unit A"), "plan-1");
-        let event = db.get_active_gatekeeper_event_for_item(&design).unwrap().unwrap();
-        let stored_before = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(stored_before.review.review_event_id.as_deref(), Some(event.id.as_str()));
-
-        // Kill switch turns flag off -> event promoted to passthrough.
-        db.promote_gatekeeper_event_passthrough(
-            &event.id,
-            boss_protocol::GatekeeperDisposition::PassthroughUnavailable,
-        )
-        .unwrap();
-        let stored_after = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert!(
-            stored_after.review.review_event_id.is_none(),
-            "passthrough must clear review_event_id"
-        );
-
-        // Delivery with background_coordinator OFF must now succeed.
-        let payload = serde_json::json!({
-            "outcome": "delivered",
-            "summary": "Design PR ready",
-        });
-        let proposal = db
-            .submit_worker_proposal_with_apply_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution,
-                    work_item_id: &design,
-                    kind: ProposalKind::RunDone,
-                    payload_json: &payload.to_string(),
-                    idempotency_key: "done-after-kill-switch",
-                },
-                ProposalApplyFlags::default().with_background_coordinator(false),
-            )
-            .unwrap()
-            .unwrap()
-            .proposal;
-        assert_eq!(proposal.state, ProposalState::Applied);
-    }
-
-    #[test]
-    fn finding_less_escalate_no_preserves_summary_and_dismissal_clears_escalated_state() {
-        let (_dir, db, design, execution) = fixture();
-        // Mark execution terminal so owner No transitions task to todo.
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
-                [&execution],
-            )
-            .unwrap();
-
-        submit_with_bg(&db, &design, &execution, &plan("Try 1"), "plan-1");
-        let binding = claim_review_event(&db, &design);
-        db.resolve_structured_gatekeeper_event(
-            &binding,
-            &review_outcome("Need owner judgement on bundling auth and billing."),
-            GatekeeperResolution::ProjectPlanReview {
-                verdict: ProjectPlanReviewVerdict::Escalate,
-                findings: vec![],
-                question: Some(Box::new(OperatorQuestion {
-                    text: "Keep auth and billing bundled?".into(),
-                    explanation: "Context:\nAuth and billing are in one row.\nYes:\nApprove as-is.\nNo:\nAsk worker to split them.\nRecommendation:\nI recommend No because separate PRs are easier to review.".into(),
-                    answer_type: OperatorAnswerType::YesNo,
-                })),
-            },
-        )
-        .unwrap();
-
-        let qid = db
-            .project_plan_for_design_task(&design)
-            .unwrap()
-            .unwrap()
-            .review
-            .escalation_question_id
-            .unwrap();
-        db.answer_operator_question_from(
-            &qid,
-            boss_protocol::OperatorAnswer::YesNo { value: false },
-            db.pr_state_checker.as_ref(),
-            "human",
-            None,
-            false,
-        )
-        .unwrap();
-        let after_no = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(after_no.review.status, ProjectPlanReviewStatus::ChangesRequested);
-        assert!(
-            after_no
-                .review
-                .summary
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Need owner judgement on bundling auth and billing."),
-            "prior summary must be preserved: {:?}",
-            after_no.review.summary
-        );
-        assert!(
-            task(&db, &design)
-                .description
-                .contains("Need owner judgement on bundling auth and billing."),
-            "prior summary must be appended to owning task description"
-        );
-
-        // Now escalate again and dismiss the card -> plan must leave escalated state cleanly.
-        submit_with_bg(&db, &design, &execution, &plan("Try 2"), "plan-2");
-        let binding2 = claim_review_event(&db, &design);
-        db.resolve_structured_gatekeeper_event(
-            &binding2,
-            &review_outcome("Second escalation summary."),
-            GatekeeperResolution::ProjectPlanReview {
-                verdict: ProjectPlanReviewVerdict::Escalate,
-                findings: vec![],
-                question: Some(Box::new(OperatorQuestion {
-                    text: "Approve second try?".into(),
-                    explanation:
-                        "Context:\nSecond try.\nYes:\nApprove.\nNo:\nRevise.\nRecommendation:\nI recommend No.".into(),
-                    answer_type: OperatorAnswerType::YesNo,
-                })),
-            },
-        )
-        .unwrap();
-        let qid2 = db
-            .project_plan_for_design_task(&design)
-            .unwrap()
-            .unwrap()
-            .review
-            .escalation_question_id
-            .unwrap();
-        db.dismiss_operator_question_from(&design, Some(&qid2), Some("defer for now"), "human", None)
-            .unwrap();
-        let after_dismiss = db.project_plan_for_design_task(&design).unwrap().unwrap();
-        assert_eq!(after_dismiss.review.status, ProjectPlanReviewStatus::ChangesRequested);
-        assert!(after_dismiss.review.escalation_question_id.is_none());
-        assert!(
-            after_dismiss
-                .review
-                .summary
-                .as_deref()
-                .unwrap_or_default()
-                .contains("defer for now")
-        );
-    }
-
-    #[test]
-    fn design_revision_escalation_holds_revision_not_parent_and_keeps_live_worker_active() {
-        let (_dir, db, design, _execution) = fixture();
-        // Parent design is already in_review.
-        db.connect()
-            .unwrap()
-            .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
-            .unwrap();
-        let revision = db
-            .create_task(
-                boss_protocol::CreateTaskInput::builder()
-                    .product_id(task(&db, &design).product_id)
-                    .project_id(task(&db, &design).project_id.unwrap())
-                    .name("Revise design plan")
-                    .build(),
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'active' WHERE id = ?1",
-                params![revision.id, design],
-            )
-            .unwrap();
-        let rev_exec = db
-            .create_execution(
-                crate::CreateExecutionInput::builder()
-                    .work_item_id(revision.id.clone())
-                    .kind(ExecutionKind::RevisionImplementation)
-                    .status(ExecutionStatus::Running)
-                    .build(),
-            )
-            .unwrap();
-
-        let ctx = db.project_plan_validation_context(&rev_exec.id).unwrap();
-        assert_eq!(ctx.design_task_id, design);
-
-        submit_with_bg(&db, &design, &rev_exec.id, &plan("Rev plan"), "rev-plan-1");
-        let binding = claim_review_event(&db, &design);
-        db.resolve_structured_gatekeeper_event(
-            &binding,
-            &review_outcome("Revision plan needs owner call."),
-            GatekeeperResolution::ProjectPlanReview {
-                verdict: ProjectPlanReviewVerdict::Escalate,
-                findings: vec!["Split transport from CLI.".into()],
-                question: Some(Box::new(OperatorQuestion {
-                    text: "Approve revision plan?".into(),
-                    explanation: "Context:\nRevision bundled transport and CLI.\nYes:\nApprove.\nNo:\nReturn to revision worker.\nRecommendation:\nI recommend No.".into(),
-                    answer_type: OperatorAnswerType::YesNo,
-                })),
-            },
-        )
-        .unwrap();
-
-        // Parent design stays in_review; revision is blocked on the card.
-        assert_eq!(task(&db, &design).status, TaskStatus::InReview);
-        assert_eq!(task(&db, &revision.id).status, TaskStatus::Blocked);
-        let qid = db
-            .project_plan_for_design_task(&design)
-            .unwrap()
-            .unwrap()
-            .review
-            .escalation_question_id
-            .unwrap();
-
-        // Owner answers No while revision execution is still running ->
-        // revision returns to `active` (for live probing) and receives findings,
-        // while parent design description and status remain untouched.
-        db.answer_operator_question_from(
-            &qid,
-            boss_protocol::OperatorAnswer::YesNo { value: false },
-            db.pr_state_checker.as_ref(),
-            "human",
-            None,
-            false,
-        )
-        .unwrap();
-        assert_eq!(task(&db, &design).status, TaskStatus::InReview);
-        assert!(!task(&db, &design).description.contains("Split transport from CLI."));
-        assert_eq!(task(&db, &revision.id).status, TaskStatus::Active);
-        assert!(
-            task(&db, &revision.id)
-                .description
-                .contains("Split transport from CLI.")
-        );
-    }
-
-    mod review_lifecycle_tests;
-}
+mod tests;
