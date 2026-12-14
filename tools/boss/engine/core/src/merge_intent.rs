@@ -469,6 +469,39 @@ async fn settle_with_options(
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
     };
+    if db.merge_intent_origin(&intent.id)?.as_deref() == Some(crate::work::MERGE_INTENT_ORIGIN_AUTOMATIC) {
+        // Automatic-origin intents never enter human repair, review-fix, or
+        // human remerge continuation. If the PR already has an active backend
+        // submission on the exact authorized head, leave it to finish;
+        // otherwise invalidate so a fresh qualification pass must decide.
+        let current_head = db
+            .get_pr_status_snapshot(&candidate.work_item_id)?
+            .and_then(|snapshot| snapshot.head_sha)
+            .filter(|sha| !sha.is_empty());
+        let has_live_submission = db
+            .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+            .is_some()
+            || db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some()
+            || db.has_unresolved_auto_merge_submission(&candidate.work_item_id, &candidate.pr_url)?;
+        if has_live_submission && intent.approved_head_sha.as_deref() == current_head.as_deref() {
+            return Ok(None);
+        }
+        let _ = db.invalidate_auto_merge_for_pr(
+            &candidate.pr_url,
+            "automatic_continuation_disallowed",
+            Some("Automatic merge ended: automatic requests never re-enter repair or remerge continuation."),
+        )?;
+        let end = MergeIntentEnd {
+            status: MERGE_INTENT_INVALIDATED,
+            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            detail: Some(
+                "Automatic merge ended: automatic requests never re-enter repair or remerge continuation.".into(),
+            ),
+            decided_head_sha: current_head,
+        };
+        let ended = db.end_merge_intent(&intent.id, &end)?;
+        return Ok(ended.then_some(Settled::Ended(end)));
+    }
     // The waiting continuation owns this request until it submits or pauses it.
     if intent.reason.as_deref() == Some("waiting_for_checks") {
         return Ok(None);

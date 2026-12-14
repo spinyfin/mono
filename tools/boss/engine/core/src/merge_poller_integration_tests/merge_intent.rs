@@ -489,3 +489,213 @@ async fn conflict_cleared_automatically_and_head_advances_leaves_resolving_confl
         Some("waiting for a review reservation")
     );
 }
+
+#[tokio::test]
+async fn automatic_origin_intent_never_continues_through_repair_waiting_or_requeue() {
+    use crate::work::{AcceptAutoMergeInput, RecordAutoMergeDecisionInput};
+
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let pr = "https://github.com/foo/bar/pull/4201";
+    let head1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (product_id, id) = make_chore_in_review(&db, "Automatic origin stays single-head", pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, pr_head_observation_generation = 1 WHERE id = ?1",
+            rusqlite::params![id, head1],
+        )
+        .unwrap();
+    reviewed(&db, &id, head1);
+    let gen1 = db.pr_head_observation_generation(&id).unwrap();
+
+    let decision = db
+        .record_auto_merge_decision(
+            RecordAutoMergeDecisionInput::builder()
+                .work_item_id(&id)
+                .pr_url(pr)
+                .head_sha(head1)
+                .policy_version("2026-12-11-v1")
+                .policy_digest("sha256:test")
+                .policy_bytes("{}")
+                .criterion_results_json("[]")
+                .verdict(crate::work::AUTO_MERGE_VERDICT_PROPOSE)
+                .mode("enforce")
+                .evidence_generation(gen1)
+                .build(),
+        )
+        .unwrap();
+    let controls = db.auto_merge_controls_for_pr(pr).unwrap();
+    let accepted = db
+        .accept_auto_merge_decision(
+            AcceptAutoMergeInput::builder()
+                .decision_id(&decision.id)
+                .expected_head_sha(head1)
+                .expected_policy_digest("sha256:test")
+                .expected_evidence_generation(gen1)
+                .expected_veto_generation(controls.veto_generation)
+                .expected_hold_generation(controls.hold_generation)
+                .expected_control_epoch(controls.control_epoch)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+
+    // If an automatic-origin intent somehow reaches waiting-for-checks, the
+    // waiting continuation must end/invalidate it and never call `execute`.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET reason = 'waiting_for_checks' WHERE id = ?1",
+            [&accepted.intent.id],
+        )
+        .unwrap();
+    let queue = Arc::new(Queue::default());
+    let review = Arc::new(RepairReview::default());
+    let host = core_host()
+        .with_merge_executor(queue.clone())
+        .with_merge_review(review.clone());
+    let publisher = RecordingPublisher::default();
+    let probe = StubProbe::new();
+    probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-1", head1);
+    let _ = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+
+    assert!(
+        queue.submitted.lock().unwrap().is_empty(),
+        "automatic intent must never be submitted via human waiting/requeue path"
+    );
+    assert!(
+        review.heads.lock().unwrap().is_empty(),
+        "automatic intent must never enter repair-review continuation"
+    );
+    assert!(
+        db.active_merge_intent(&id, pr).unwrap().is_none(),
+        "automatic waiting intent should be invalidated/ended"
+    );
+
+    // Second scenario: an automatic-origin intent without an active submission
+    // observed on a new head must be invalidated rather than entering conflict/remerge continuation.
+    let gen2 = db.pr_head_observation_generation(&id).unwrap();
+    let decision2 = db
+        .record_auto_merge_decision(
+            RecordAutoMergeDecisionInput::builder()
+                .work_item_id(&id)
+                .pr_url(pr)
+                .head_sha(head1)
+                .policy_version("2026-12-11-v1")
+                .policy_digest("sha256:test-2")
+                .policy_bytes("{}")
+                .criterion_results_json("[]")
+                .verdict(crate::work::AUTO_MERGE_VERDICT_PROPOSE)
+                .mode("enforce")
+                .evidence_generation(gen2)
+                .build(),
+        )
+        .unwrap();
+    let controls2 = db.auto_merge_controls_for_pr(pr).unwrap();
+    let _accepted2 = db
+        .accept_auto_merge_decision(
+            AcceptAutoMergeInput::builder()
+                .decision_id(&decision2.id)
+                .expected_head_sha(head1)
+                .expected_policy_digest("sha256:test-2")
+                .expected_evidence_generation(gen2)
+                .expected_veto_generation(controls2.veto_generation)
+                .expected_hold_generation(controls2.hold_generation)
+                .expected_control_epoch(controls2.control_epoch)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    reviewed(&db, &id, head2);
+    probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-2", head2);
+    let _ = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+    assert!(queue.submitted.lock().unwrap().is_empty());
+    assert!(review.heads.lock().unwrap().is_empty());
+    assert!(db.active_merge_intent(&id, pr).unwrap().is_none());
+    let _ = product_id;
+}
+
+#[tokio::test]
+async fn armed_automatic_merge_intent_survives_poller_sweep_without_revocation() {
+    use crate::work::{AcceptAutoMergeInput, RecordAutoMergeDecisionInput};
+
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let pr = "https://github.com/org/repo/pull/888";
+    let head1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let (product_id, id) = make_chore_in_review(&db, "Armed automatic survives sweep", pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, pr_head_observation_generation = 1 WHERE id = ?1",
+            rusqlite::params![&id, head1],
+        )
+        .unwrap();
+    let gen1 = db.pr_head_observation_generation(&id).unwrap();
+    let decision = db
+        .record_auto_merge_decision(
+            RecordAutoMergeDecisionInput::builder()
+                .work_item_id(&id)
+                .pr_url(pr)
+                .head_sha(head1)
+                .policy_version("2026-12-11-v1")
+                .policy_digest("sha256:armed-sweep")
+                .policy_bytes("{}")
+                .criterion_results_json("[]")
+                .verdict(crate::work::AUTO_MERGE_VERDICT_PROPOSE)
+                .mode("enforce")
+                .evidence_generation(gen1)
+                .build(),
+        )
+        .unwrap();
+    let controls = db.auto_merge_controls_for_pr(pr).unwrap();
+    let accepted = db
+        .accept_auto_merge_decision(
+            AcceptAutoMergeInput::builder()
+                .decision_id(&decision.id)
+                .expected_head_sha(head1)
+                .expected_policy_digest("sha256:armed-sweep")
+                .expected_evidence_generation(gen1)
+                .expected_veto_generation(controls.veto_generation)
+                .expected_hold_generation(controls.hold_generation)
+                .expected_control_epoch(controls.control_epoch)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.record_github_auto_merge_armed(
+            &decision.id,
+            &accepted.intent.id,
+            &id,
+            pr,
+            head1,
+            "enqueuePullRequest:MQE_1@aaaaaaa",
+            "{}",
+            false,
+        )
+        .unwrap()
+    );
+
+    let queue = Arc::new(Queue::default());
+    let review = Arc::new(RepairReview::default());
+    let host = core_host()
+        .with_merge_executor(queue.clone())
+        .with_merge_review(review.clone());
+    let publisher = RecordingPublisher::default();
+    let probe = StubProbe::new();
+    probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-1", head1);
+    let _ = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+
+    assert_eq!(
+        db.active_merge_intent(&id, pr).unwrap().map(|i| i.id),
+        Some(accepted.intent.id),
+        "armed automatic intent must stay active across normal poller sweeps"
+    );
+    assert_eq!(
+        db.current_auto_merge(pr).unwrap().unwrap().status,
+        crate::work::AUTO_MERGE_STATUS_ARMED
+    );
+    assert!(!db.merge_disarm_pending(&id, pr).unwrap());
+    let _ = product_id;
+}

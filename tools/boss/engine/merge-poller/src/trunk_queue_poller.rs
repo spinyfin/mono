@@ -727,6 +727,50 @@ impl TrunkQueueProbe {
             }
             let observed = match by_pr_number.get(&(member.intent.pr_number as u64)) {
                 Some((position, entry)) if !is_terminal_trunk_state(&entry.state) => {
+                    if ctx
+                        .work_db
+                        .is_automatic_trunk_merge(&member.intent.work_item_id, &member.intent.pr_url)
+                        .unwrap_or(false)
+                    {
+                        let authorized_head = ctx
+                            .work_db
+                            .active_automatic_merge_head(&member.intent.work_item_id, &member.intent.pr_url)
+                            .ok()
+                            .flatten();
+                        let observed_sha = entry.pr_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        let head_matches =
+                            authorized_head.as_deref().is_some() && observed_sha == authorized_head.as_deref();
+                        if !head_matches {
+                            let detail = format!(
+                                "Automatic merge ended: Trunk queue head {:?} did not match authorized head {:?}.",
+                                observed_sha, authorized_head
+                            );
+                            let _ = ctx.work_db.invalidate_auto_merge_for_pr(
+                                &member.intent.pr_url,
+                                "trunk_head_mismatch",
+                                Some(&detail),
+                            );
+                            let _ = ctx.work_db.mark_automatic_trunk_intent_withdraw(
+                                &member.intent.work_item_id,
+                                &member.intent.pr_url,
+                                "trunk_head_mismatch",
+                            );
+                            if cancel_intent(
+                                ctx,
+                                member,
+                                &repo_ref,
+                                &key.target_branch,
+                                "automatic head mismatch",
+                                outcome,
+                            )
+                            .await
+                            .is_gone()
+                            {
+                                retire_withdrawn_intent(ctx, member, outcome);
+                            }
+                            continue;
+                        }
+                    }
                     write_live_entry(ctx, member, entry, *position, &queue.state, outcome).await;
                     Some(entry.state.clone())
                 }
@@ -1390,6 +1434,24 @@ async fn resubmit_intent(
     target_branch: &str,
     outcome: &mut TrunkSweepOutcome,
 ) {
+    if ctx
+        .work_db
+        .is_automatic_trunk_merge(&member.intent.work_item_id, &member.intent.pr_url)
+        .unwrap_or(false)
+    {
+        tracing::info!(
+            work_item_id = %member.intent.work_item_id,
+            pr_url = %member.intent.pr_url,
+            "trunk queue poller: refusing auto-resubmit for automatic-origin Trunk intent; retiring"
+        );
+        let _ = ctx.work_db.invalidate_auto_merge_for_pr(
+            &member.intent.pr_url,
+            "automatic_trunk_resubmit_disallowed",
+            Some("Automatic merge ended: automatic Trunk requests never auto-resubmit."),
+        );
+        retire_withdrawn_intent(ctx, member, outcome);
+        return;
+    }
     let request = SubmitPullRequestRequest::builder()
         .repo(repo.clone())
         .pr(TrunkPrRef::new(member.intent.pr_number as u64))
@@ -1542,6 +1604,11 @@ fn retire_withdrawn_intent(
     match ctx.work_db.retire_trunk_merge_intent(&member.intent.id, "cancelled") {
         Ok(true) => {
             outcome.intents_retired += 1;
+            let _ = ctx.work_db.record_auto_merge_disarm_confirmed(
+                &member.intent.work_item_id,
+                &member.intent.pr_url,
+                "disarmed",
+            );
         }
         Ok(false) => {}
         Err(err) => {
@@ -1610,7 +1677,23 @@ async fn apply_resolved_state(
         // A human ran `/trunk cancel`, the queue was drained, or Boss
         // cancelled the entry. Cancellation is a decision, not a failure:
         // no revision is spawned, the card just returns to Review.
-        TrunkPrState::Cancelled => retire_intent(ctx, member, "cancelled", true, outcome).await,
+        // For automatic-origin Trunk submissions, an external cancellation
+        // (we already returned early above for Boss-initiated withdrawals)
+        // records a durable PR veto so automatic merge does not re-queue it.
+        TrunkPrState::Cancelled => {
+            if ctx
+                .work_db
+                .is_automatic_trunk_merge(&member.intent.work_item_id, &member.intent.pr_url)
+                .unwrap_or(false)
+            {
+                let _ = ctx.work_db.set_auto_merge_pr_veto(
+                    &member.intent.pr_url,
+                    "trunk_cancel",
+                    Some("manual_trunk_cancel"),
+                );
+            }
+            retire_intent(ctx, member, "cancelled", true, outcome).await;
+        }
         // Eviction. Which remediation it needs depends on WHY Trunk gave
         // up — a failed construction build and a failed *construction* are
         // both reported as `failed` — so the routing decision belongs to
@@ -1619,6 +1702,19 @@ async fn apply_resolved_state(
         // failure" unconditionally, which is exactly the wrong conclusion
         // for the merge-side half of the traffic.
         TrunkPrState::Failed | TrunkPrState::PendingFailure => {
+            if ctx
+                .work_db
+                .is_automatic_trunk_merge(&member.intent.work_item_id, &member.intent.pr_url)
+                .unwrap_or(false)
+            {
+                let _ = ctx.work_db.invalidate_auto_merge_for_pr(
+                    &member.intent.pr_url,
+                    "trunk_evicted",
+                    Some("Automatic merge ended: the PR was evicted from Trunk's merge queue. It must qualify again."),
+                );
+                retire_intent(ctx, member, "cancelled", false, outcome).await;
+                return;
+            }
             if already_handled_this_episode {
                 tracing::debug!(
                     work_item_id = %member.intent.work_item_id,

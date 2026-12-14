@@ -82,6 +82,13 @@ declare_attention_kinds! {
         "Host-level spawn capability, not per-item state. One item starting elsewhere is not \
          evidence the unhealthy host recovered.";
 
+    /// Filed when automatic-merge startup/reconciliation cannot publish or
+    /// repair the per-head authorization gate status check on GitHub.
+    AUTO_MERGE_AUTH_GATE_FAILED_ATTENTION_KIND = "auto_merge_auth_gate_failed",
+        ClearedBy::HumanDecision,
+        "The per-head authorization status check could not be published on GitHub. A later run \
+         start does not prove the status check is healthy; human review or reconciliation clears it.";
+
     /// Filed on a candidate's origin once automatic background review has
     /// failed `MAX_REVIEW_ATTEMPTS` times in a row and retries have stopped.
     CANDIDATE_REVIEW_STALLED_ATTENTION_KIND = "candidate_review_stalled",

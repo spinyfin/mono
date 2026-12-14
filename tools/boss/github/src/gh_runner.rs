@@ -266,6 +266,22 @@ pub async fn pr_merge_queue_entry(pr_url: &str) -> Option<MergeQueueEntry> {
 pub const MERGE_QUEUE_PR_FIELDS: &str =
     "id state headRefOid mergeQueueEntry { id state position enqueuedAt } autoMergeRequest { enabledAt }";
 
+/// Extended GraphQL selection used by merge withdrawal to confirm both
+/// `mergeQueueEntry: null` and a fresh `RemovedFromMergeQueueEvent`.
+pub const MERGE_QUEUE_DISARM_PR_FIELDS: &str = "id state headRefOid mergeQueueEntry { id state position enqueuedAt } autoMergeRequest { enabledAt } timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 5) { nodes { ... on RemovedFromMergeQueueEvent { id reason createdAt } } }";
+
+/// Commit status context used by the Boss-owned per-head automatic-merge
+/// authorization gate (contingency check for Trunk and unverified backends).
+pub const AUTO_MERGE_AUTH_GATE_CONTEXT: &str = "boss/auto-merge-head-authorization";
+
+/// One `RemovedFromMergeQueueEvent` entry from a PR's GraphQL timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedFromMergeQueueRecord {
+    pub id: String,
+    pub reason: String,
+    pub created_at: Option<String>,
+}
+
 /// A PR's state, head, and live merge-queue entry read in one GraphQL call.
 /// `entry` is `None` when the PR is not queued; `pr_state` (GitHub's
 /// `PullRequestState`: `OPEN`, `MERGED`, `CLOSED`) distinguishes "never
@@ -357,6 +373,242 @@ fn parse_merge_queue_entry(body: &Value) -> Option<MergeQueueEntry> {
         position: node["position"].as_i64(),
         enqueued_at: node["enqueuedAt"].as_str().map(str::to_owned),
     })
+}
+
+/// Extract the latest `RemovedFromMergeQueueEvent` node from a GraphQL response
+/// queried with [`MERGE_QUEUE_DISARM_PR_FIELDS`].
+pub fn parse_latest_removed_from_merge_queue_event(body: &Value) -> Option<RemovedFromMergeQueueRecord> {
+    let nodes = body
+        .pointer("/data/repository/pullRequest/timelineItems/nodes")
+        .and_then(Value::as_array)?;
+    nodes.iter().rev().find_map(|node| {
+        let id = node.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        let reason = node.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
+        let created_at = node.get("createdAt").and_then(Value::as_str).map(str::to_owned);
+        Some(RemovedFromMergeQueueRecord {
+            id: id.to_owned(),
+            reason,
+            created_at,
+        })
+    })
+}
+
+/// Publish a GitHub commit status (`success`, `failure`, `pending`, `error`)
+/// on `(owner_repo, sha)` for `context`. Descriptions are capped at GitHub's
+/// 140-character limit.
+pub async fn post_commit_status(
+    runner: &dyn GhRunner,
+    owner_repo: &str,
+    sha: &str,
+    context: &str,
+    state: &str,
+    description: &str,
+) -> Result<()> {
+    let desc: String = description.chars().take(140).collect();
+    let path = format!("repos/{owner_repo}/statuses/{sha}");
+    let body = serde_json::json!({
+        "state": state,
+        "context": context,
+        "description": desc,
+    });
+    runner
+        .rest_post(&path, &body, None)
+        .await
+        .map(|_| ())
+        .map_err(|err| anyhow!("GitHub commit status POST {path} failed: {}", err.message))
+}
+
+/// Read the latest GitHub commit status state for `context` on `(owner_repo, sha)`.
+pub async fn read_commit_status_state(
+    runner: &dyn GhRunner,
+    owner_repo: &str,
+    sha: &str,
+    context: &str,
+) -> Result<Option<String>> {
+    let path = format!("repos/{owner_repo}/commits/{sha}/status");
+    let response = runner
+        .rest_get(&path, None)
+        .await
+        .map_err(|err| anyhow!("GitHub commit status GET {path} failed: {}", err.message))?;
+    Ok(response
+        .body
+        .get("statuses")
+        .and_then(Value::as_array)
+        .and_then(|statuses| {
+            statuses.iter().find(|entry| {
+                entry
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ctx| ctx == context)
+            })
+        })
+        .and_then(|entry| entry.get("state").and_then(Value::as_str))
+        .map(str::to_owned))
+}
+
+/// Check whether `context` is configured as a required status check on
+/// `(owner_repo, branch)` via either classic branch protection or repository
+/// rulesets. Returns `Err` when GitHub cannot be read (fail closed).
+pub async fn branch_requires_status_check(
+    runner: &dyn GhRunner,
+    owner_repo: &str,
+    branch: &str,
+    context: &str,
+) -> Result<bool> {
+    let protection_path = format!("repos/{owner_repo}/branches/{branch}/protection/required_status_checks");
+    match runner.rest_get(&protection_path, None).await {
+        Ok(response) => {
+            if required_checks_json_contains(&response.body, context) {
+                return Ok(true);
+            }
+        }
+        Err(err) if err.http_status == Some(404) => {}
+        Err(err) => {
+            return Err(anyhow!(
+                "GitHub required status checks read {protection_path} failed: {}",
+                err.message
+            ));
+        }
+    }
+
+    let rules_path = format!("repos/{owner_repo}/rules/branches/{branch}");
+    match runner.rest_get(&rules_path, None).await {
+        Ok(response) => Ok(branch_rules_json_requires_check(&response.body, context)),
+        Err(err) if err.http_status == Some(404) => Ok(false),
+        Err(err) => Err(anyhow!("GitHub branch rules read {rules_path} failed: {}", err.message)),
+    }
+}
+
+fn required_checks_json_contains(body: &Value, context: &str) -> bool {
+    let in_contexts = body
+        .get("contexts")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(context)));
+    let in_checks = body.get("checks").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter()
+            .any(|v| v.get("context").and_then(Value::as_str) == Some(context))
+    });
+    in_contexts || in_checks
+}
+
+fn branch_rules_json_requires_check(body: &Value, context: &str) -> bool {
+    body.as_array().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.get("type").and_then(Value::as_str) == Some("required_status_checks")
+                && rule
+                    .pointer("/parameters/required_status_checks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|checks| {
+                        checks
+                            .iter()
+                            .any(|c| c.get("context").and_then(Value::as_str) == Some(context))
+                    })
+        })
+    })
+}
+
+/// PR repository identity and immutable endpoint SHAs fetched from GitHub's
+/// pull request REST resource (`repos/{owner}/{repo}/pulls/{number}`).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrRepositoryIdentity {
+    pub number: u64,
+    pub base_repository: String,
+    pub head_repository: String,
+    pub base_ref_name: String,
+    pub base_default_branch: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub changed_files: u64,
+}
+
+/// Fetch canonical PR repository identity (`base.repo.full_name`,
+/// `head.repo.full_name`, `base.ref`, `base.repo.default_branch`, and SHAs).
+/// Fails closed if any required identity field is missing.
+pub async fn fetch_pr_repository_identity(pr_url: &str) -> Result<PrRepositoryIdentity> {
+    let (owner, repo, number) = crate::pr_url::parse_pr_url_parts(pr_url)
+        .ok_or_else(|| anyhow!("PR identity capture requires a canonical GitHub PR URL, got `{pr_url}`"))?;
+    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
+    let output = gh_output(&["api", "-H", "Cache-Control: no-cache", &endpoint]).await?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "`gh api {endpoint}` failed (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        );
+    }
+    let value: Value =
+        serde_json::from_slice(&output.stdout).with_context(|| format!("failed to parse `gh api {endpoint}` JSON"))?;
+    parse_pr_repository_identity(&value)
+}
+
+pub fn parse_pr_repository_identity(value: &Value) -> Result<PrRepositoryIdentity> {
+    let required = |pointer: &str| -> Result<String> {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("PR metadata is missing required `{pointer}`"))
+    };
+    Ok(PrRepositoryIdentity::builder()
+        .number(
+            value
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("PR metadata is missing required `number`"))?,
+        )
+        .base_repository(required("/base/repo/full_name")?)
+        .head_repository(required("/head/repo/full_name")?)
+        .base_ref_name(required("/base/ref")?)
+        .base_default_branch(required("/base/repo/default_branch")?)
+        .base_sha(required("/base/sha")?)
+        .head_sha(required("/head/sha")?)
+        .changed_files(
+            value
+                .get("changed_files")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("PR metadata is missing required `changed_files`"))?,
+        )
+        .build())
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Fetch raw UTF-8 file content at an exact commit SHA via GitHub's contents API.
+/// Returns `Ok(None)` when the path does not exist at `git_ref` (HTTP 404).
+pub async fn fetch_file_content_at_ref(owner_repo: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
+    let encoded_path: String = path
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let endpoint = format!("repos/{owner_repo}/contents/{encoded_path}?ref={git_ref}");
+    let output = gh_output(&["api", "-H", "Accept: application/vnd.github.raw+json", &endpoint]).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("HTTP 404") || stderr.contains("404 Not Found") {
+            return Ok(None);
+        }
+        anyhow::bail!(
+            "`gh api {endpoint}` failed (exit {:?}): {}",
+            output.status.code(),
+            stderr.trim(),
+        );
+    }
+    let text =
+        String::from_utf8(output.stdout).with_context(|| format!("file `{path}` at `{git_ref}` is not valid UTF-8"))?;
+    Ok(Some(text))
 }
 
 // ── CommandGhRunner (production) ──────────────────────────────────────────────
@@ -768,5 +1020,36 @@ mod tests {
             args,
             ["pr", "comment", "https://github.com/acme/widget/pull/7", "--body", body]
         );
+    }
+
+    #[test]
+    fn parses_latest_removed_from_merge_queue_event_and_required_checks() {
+        let body = serde_json::json!({
+            "data": {"repository": {"pullRequest": {
+                "timelineItems": {"nodes": [
+                    {"id": "RMQE_1", "reason": "FAILED_CHECKS", "createdAt": "2026-12-10T01:00:00Z"},
+                    {"id": "RMQE_2", "reason": "MANUALLY_REMOVED", "createdAt": "2026-12-10T02:00:00Z"}
+                ]}
+            }}}
+        });
+        assert_eq!(
+            parse_latest_removed_from_merge_queue_event(&body),
+            Some(RemovedFromMergeQueueRecord {
+                id: "RMQE_2".to_owned(),
+                reason: "MANUALLY_REMOVED".to_owned(),
+                created_at: Some("2026-12-10T02:00:00Z".to_owned()),
+            })
+        );
+        assert!(required_checks_json_contains(
+            &serde_json::json!({"contexts": [AUTO_MERGE_AUTH_GATE_CONTEXT]}),
+            AUTO_MERGE_AUTH_GATE_CONTEXT
+        ));
+        assert!(branch_rules_json_requires_check(
+            &serde_json::json!([{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": AUTO_MERGE_AUTH_GATE_CONTEXT}]}
+            }]),
+            AUTO_MERGE_AUTH_GATE_CONTEXT
+        ));
     }
 }

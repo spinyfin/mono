@@ -32,6 +32,8 @@ use crate::stacked_pr_structuring::{self, GhPrChangedFiles, StackingSchedule};
 use crate::work::{PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// The sweep host a production merge-poller loop runs against.
+#[derive(bon::Builder)]
+#[builder(builder_type(vis = ""), start_fn(vis = ""))]
 pub struct CoreSweepHost {
     /// Conflict remediation runs HERE — on its own bounded tasks — not on the
     /// detection path. See [`crate::conflict_remediation`] for why: the escalation
@@ -48,6 +50,9 @@ pub struct CoreSweepHost {
     /// detection. `None` (tests, and any host built without flags) resolves
     /// every conflict on detection.
     feature_flags: Option<Arc<FeatureFlagsStore>>,
+    /// Shared automatic-merge observation, reconciliation, and kill-switch
+    /// service. `None` in isolated tests that do not exercise automatic merge.
+    auto_merge: Option<Arc<crate::auto_merge::AutoMergeService>>,
 }
 
 struct MergeServices {
@@ -339,19 +344,17 @@ impl CoreSweepHost {
     /// sweep has a cube client (tests and pre-queue wiring), and a test can pass a
     /// queue over a job double to observe what the detection path hands it.
     pub fn with_remediation(remediation: Option<ConflictRemediationQueue>) -> Self {
-        Self {
-            remediation,
-            host_adapters: None,
-            design: CoreDocDetection,
-            merge: MergeServices {
+        Self::builder()
+            .maybe_remediation(remediation)
+            .design(CoreDocDetection)
+            .merge(MergeServices {
                 executor: Arc::new(crate::merge_when_ready::CommandDirectMergeExecutor),
                 review: Arc::new(boss_engine_merge_intent_review::LiveRepairReview::new()),
                 live: None,
                 lockfile_verifier: None,
                 custom_review: false,
-            },
-            feature_flags: None,
-        }
+            })
+            .build()
     }
 
     /// Use `executor` for the merge continuation and for turning auto-merge
@@ -388,6 +391,13 @@ impl CoreSweepHost {
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
         self.merge.rebuild_live_review(Some(&feature_flags));
         self.feature_flags = Some(feature_flags);
+        self
+    }
+
+    /// Attach the shared automatic-merge service so probe observations drive
+    /// read-only eligibility, head-move revocation, and disarm-gate clearing.
+    pub fn with_auto_merge(mut self, auto_merge: Arc<crate::auto_merge::AutoMergeService>) -> Self {
+        self.auto_merge = Some(auto_merge);
         self
     }
 }
@@ -459,6 +469,9 @@ impl ConflictHandling for CoreSweepHost {
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
     ) -> bool {
+        if let Some(auto_merge) = self.auto_merge.as_ref() {
+            auto_merge.reconcile_observed_pr(candidate, probe).await;
+        }
         crate::merge_when_ready::resume_waiting_merge(
             work_db,
             publisher,
@@ -504,6 +517,18 @@ impl ConflictHandling for CoreSweepHost {
     ) {
         crate::merge_when_ready::disarm_stopped_merge(work_db, publisher, candidate, self.merge.executor.as_ref())
             .await;
+        if let Some(auto_merge) = self.auto_merge.as_ref()
+            && !work_db
+                .merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap_or(true)
+        {
+            let head = work_db
+                .get_pr_status_snapshot(&candidate.work_item_id)
+                .ok()
+                .flatten()
+                .and_then(|snap| snap.head_sha);
+            auto_merge.on_disarm_confirmed(&candidate.pr_url, head.as_deref()).await;
+        }
     }
 
     fn retire_moot_conflict_revisions(
