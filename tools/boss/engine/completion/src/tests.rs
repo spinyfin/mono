@@ -476,6 +476,12 @@ struct RecordingProbeFlags {
     /// strike.
     hold_pending_turn_boundary: std::sync::atomic::AtomicBool,
     pending_turn_boundary: std::sync::atomic::AtomicBool,
+    /// When set, a question asked without a turn boundary is refused, as the
+    /// adapter does while another probe is still queued or in flight.
+    refuse_without_turn_boundary: std::sync::atomic::AtomicBool,
+    /// Questions asked through [`ProbeQueuer::queue_probe_without_turn_boundary`],
+    /// whether or not they were accepted.
+    without_turn_boundary_asks: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -520,6 +526,21 @@ impl ProbeQueuer for RecordingProbeQueuer {
             .flags
             .pending_turn_boundary
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn queue_probe_without_turn_boundary(&self, run_id: &str, text: &str) -> bool {
+        self.flags
+            .without_turn_boundary_asks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .flags
+            .refuse_without_turn_boundary
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.queue_probe(run_id, text);
+        true
     }
 
     fn has_pending_turn_boundary_probe(&self, _run_id: &str) -> bool {
@@ -631,6 +652,18 @@ impl RecordingProbeQueuer {
         self.flags
             .hold_pending_turn_boundary
             .store(hold, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn refuse_without_turn_boundary(&self, refuse: bool) {
+        self.flags
+            .refuse_without_turn_boundary
+            .store(refuse, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn without_turn_boundary_asks(&self) -> usize {
+        self.flags
+            .without_turn_boundary_asks
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn clear_snapshot(&self) -> Vec<String> {
@@ -2303,6 +2336,8 @@ mod revision_review_hold;
 mod run_done_backstop;
 #[cfg(test)]
 mod run_done_close;
+#[cfg(test)]
+mod run_done_stuck;
 #[cfg(test)]
 mod status_ledger;
 #[cfg(test)]

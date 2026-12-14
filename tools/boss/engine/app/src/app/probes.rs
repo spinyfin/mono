@@ -181,6 +181,36 @@ impl ProbeQueuer for ServerStateProbeQueuer {
         true
     }
 
+    fn queue_probe_without_turn_boundary(&self, run_id: &str, text: &str) -> bool {
+        let Some(server) = self.server.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        // One question at a time: never stack this behind a probe that is
+        // still queued or that the worker is still answering.
+        if server.has_pending_probe(run_id) || server.has_in_flight_probe(run_id) {
+            return false;
+        }
+        server.queue_probe_inner(
+            run_id.to_owned(),
+            text.to_owned(),
+            false,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::Requested,
+                interrupt: false,
+                requires_turn_boundary: false,
+            },
+        );
+        let run_id = run_id.to_owned();
+        // Never interrupts. The posture guard writes it into a parked prompt
+        // or a composer the driver buffers mid-turn, and otherwise leaves it
+        // queued for the driver's next tool or Stop boundary.
+        boss_task_scope::spawn(async move {
+            super::worker_events::dispatch_probe_now(&server, &run_id).await;
+        });
+        true
+    }
+
     fn queue_probe(&self, run_id: &str, text: &str) {
         let Some(weak) = self.server.get() else {
             tracing::warn!(run_id, "probe queuer called before server state was bound");

@@ -139,6 +139,27 @@ impl WorkerCompletionHandler {
             },
             now,
         );
+        // The Stop-and-tool hold below has no bound of its own. Once the
+        // driver has been silent past the stuck-run bound, ask without the
+        // boundary rather than hold forever (see `crate::run_done_stuck`).
+        if matches!(
+            decision,
+            crate::run_done_backstop::BackstopDecision::HoldingUntilStop
+                | crate::run_done_backstop::BackstopDecision::HoldingWorkerActive { .. }
+        ) && let Some(activity_at) = last_activity_epoch
+            && let Some(silent_secs) = self.stuck_run_silence_secs(last_activity_epoch, now)
+        {
+            // A boundary-only question still queued cannot be delivered
+            // without the boundary; hand its strike back before re-asking.
+            self.drop_undelivered_declaration_ask(
+                &execution.id,
+                "the driver reported no turn boundary; asking without one instead",
+            );
+            return self
+                .ask_stuck_run_without_boundary(execution, bound_pr_url, silent_secs, activity_at)
+                .await;
+        }
+        self.stuck_asks.forget(&execution.id);
         match decision {
             crate::run_done_backstop::BackstopDecision::HoldingUntilStop => {
                 self.drop_undelivered_declaration_ask(
@@ -242,8 +263,20 @@ impl WorkerCompletionHandler {
                     .await;
                 match outcome {
                     StopOutcome::NudgeBreakerParked { reason } => {
-                        self.record_run_undeclared_park(execution, bound_pr_url, waited_secs, &reason)
-                            .await;
+                        let explanation = format!(
+                            "The engine asked the worker to run `boss propose done` and got no declaration back \
+                             before the auto-nudge breaker tripped ({reason})."
+                        );
+                        self.record_run_undeclared_park(
+                            execution,
+                            UndeclaredPark {
+                                bound_pr_url,
+                                waited_secs,
+                                title: "Run parked without declaring itself done",
+                                explanation: &explanation,
+                            },
+                        )
+                        .await;
                         StopOutcome::RunUndeclaredParked { reason, waited_secs }
                     }
                     other => other,
@@ -305,13 +338,17 @@ impl WorkerCompletionHandler {
     /// unhandled error, but it is logged loudly, because a park whose
     /// provenance was not recorded is exactly the silent ending this
     /// design exists to eliminate.
-    async fn record_run_undeclared_park(
+    pub(super) async fn record_run_undeclared_park(
         &self,
         execution: &crate::work::WorkExecution,
-        bound_pr_url: &str,
-        waited_secs: i64,
-        park_reason: &str,
+        park: UndeclaredPark<'_>,
     ) {
+        let UndeclaredPark {
+            bound_pr_url,
+            waited_secs,
+            title,
+            explanation,
+        } = park;
         RUN_DONE_BACKSTOP_PARKED.inc(&self.metrics);
         if let Err(err) = self.work_db.mark_execution_run_undeclared(&execution.id) {
             tracing::error!(
@@ -339,8 +376,7 @@ impl WorkerCompletionHandler {
              - work item: `{work_item_id}`\n\
              - bound PR: {bound_pr_url}\n\
              - silent for: {waited_secs}s before the engine asked\n\n\
-             The engine asked the worker to run `boss propose done` and got no declaration back \
-             before the auto-nudge breaker tripped ({park_reason}).\n\n\
+             {explanation}\n\n\
              **This is NOT a completion.** The run is parked, not `completed`, precisely because \
              nobody established that it finished: the bound PR's state cannot answer that question \
              for a run dispatched into an already-open PR, and the engine no longer pretends \
@@ -350,12 +386,7 @@ impl WorkerCompletionHandler {
             work_item_id = execution.work_item_id,
         );
         if let Err(err) = self
-            .file_execution_attention(
-                execution,
-                RUN_UNDECLARED_ATTENTION_KIND,
-                "Run parked without declaring itself done",
-                body,
-            )
+            .file_execution_attention(execution, RUN_UNDECLARED_ATTENTION_KIND, title, body)
             .await
         {
             tracing::warn!(
@@ -365,4 +396,15 @@ impl WorkerCompletionHandler {
             );
         }
     }
+}
+
+/// What [`WorkerCompletionHandler::record_run_undeclared_park`] tells the
+/// human: the attention title and the sentence saying how the engine got
+/// here, which differs between unanswered Stop-boundary asks and a driver
+/// that never reported a boundary at all.
+pub(super) struct UndeclaredPark<'a> {
+    pub(super) bound_pr_url: &'a str,
+    pub(super) waited_secs: i64,
+    pub(super) title: &'a str,
+    pub(super) explanation: &'a str,
 }

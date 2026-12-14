@@ -57,7 +57,15 @@ pub(super) fn expire_silence(
     execution_id: &str,
 ) {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    states.set_declaration_activity_at_for_test(1, "2000-01-01T00:00:00Z".into());
+    // Past every kind's declaration window (the revision one is longest),
+    // well inside the stuck-run bound: these tests exercise the ordinary
+    // Stop-boundary ladder.
+    states.set_declaration_activity_at_for_test(
+        1,
+        boss_engine_utils::iso8601::format_epoch_iso8601(
+            now - crate::run_done_backstop::REVISION_DECLARATION_HORIZON_SECS - 1,
+        ),
+    );
     handler.run_done_silence_tracker.forget(execution_id);
     handler
         .run_done_silence_tracker

@@ -360,18 +360,18 @@ async fn a_delivered_nudge_ends_a_run_of_failed_deliveries() {
 
 /// Clock a test moves by hand, for the one bound here that is about time.
 #[derive(Clone)]
-struct HandClock(Arc<std::sync::Mutex<std::time::Instant>>);
+pub(super) struct HandClock(Arc<std::sync::Mutex<std::time::Instant>>);
 
 impl HandClock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Arc::new(std::sync::Mutex::new(std::time::Instant::now())))
     }
 
-    fn advance(&self, by: std::time::Duration) {
+    pub(super) fn advance(&self, by: std::time::Duration) {
         *self.0.lock().expect("HandClock mutex poisoned") += by;
     }
 
-    fn now_fn(&self) -> Arc<dyn Fn() -> std::time::Instant + Send + Sync> {
+    pub(super) fn now_fn(&self) -> Arc<dyn Fn() -> std::time::Instant + Send + Sync> {
         let inner = self.0.clone();
         Arc::new(move || *inner.lock().expect("HandClock mutex poisoned"))
     }

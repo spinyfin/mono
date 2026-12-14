@@ -44,10 +44,13 @@
 //!
 //! 1. **Holds quietly** while hook/driver activity refreshes the silence
 //!    clock, or delegated work is still live. An open turn or tool in flight
-//!    always defers asking until Stop, even when the clock expires. A sweep
+//!    defers asking until Stop, even when the clock expires. A sweep
 //!    may ask a worker already at its Stop boundary; it cannot create that
 //!    boundary by interrupting the worker. No probe or breaker consumption
-//!    happens while the worker is active.
+//!    happens while the worker is active. That deferral is itself bounded:
+//!    once the driver has sent no hook at all for [`STUCK_RUN_HORIZON_SECS`],
+//!    the engine stops waiting for a Stop it may never see and asks anyway,
+//!    without interrupting (`crate::run_done_stuck`).
 //! 2. **Holds quietly** for the whole [`declaration_horizon_secs`] window
 //!    even without those signals. A worker between turns, thinking, or
 //!    reading a large file looks identical to a stalled one at any single
@@ -114,6 +117,45 @@ const _: () = assert!(
 /// reclaims anyway; asking too early costs an interrupted investigation,
 /// which is the failure being fixed.
 pub const REVISION_DECLARATION_HORIZON_SECS: i64 = 40 * 60;
+
+/// How long a driver may send no hook at all before an unobserved turn
+/// boundary, a tool recorded in flight, or live delegated children stop
+/// holding the completion question (`run_done_stuck_run_backstop`).
+///
+/// [`decide`] asks only at a driver-reported Stop with no tool in flight, and
+/// treats an in-flight tool as continuous activity. Both are right for a
+/// worker that is genuinely mid-turn, and both are unbounded on their own: a
+/// driver that never reports the boundary holds the question forever. The
+/// observed case is `agy`, whose parent emits `Stop{fullyIdle:false}` (dropped
+/// as "not a boundary") while a backgrounded command runs, and whose
+/// backgrounded `run_command` leaves its `PreToolUse` unbalanced until the
+/// command exits; `stale_worker_sweep` and the hung diagnostic both read that
+/// in-flight tool as healthy, so nothing else speaks either.
+///
+/// 45 minutes, the same bound the engine already gives a narrated build wait
+/// or a delegated background child before it stops suppressing a nudge
+/// ([`crate::build_wait_tracker::DEFAULT_BUILD_WAIT_HORIZON_SECS`]). Tool
+/// completions, polls, model progress and subagent hooks all refresh the
+/// clock, so only a driver that has gone completely quiet reaches it.
+pub const STUCK_RUN_HORIZON_SECS: i64 = crate::build_wait_tracker::DEFAULT_BUILD_WAIT_HORIZON_SECS;
+
+/// The stuck bound only takes over once every kind's ordinary declaration
+/// window has had its chance to ask at a real boundary.
+const _: () = assert!(
+    STUCK_RUN_HORIZON_SECS > REVISION_DECLARATION_HORIZON_SECS
+        && STUCK_RUN_HORIZON_SECS > DEFAULT_DECLARATION_HORIZON_SECS,
+    "the stuck-run bound must exceed every declaration horizon",
+);
+
+/// Seconds the driver has been silent, when that reaches
+/// [`STUCK_RUN_HORIZON_SECS`]. `last_activity_epoch` is the last
+/// driver-originated hook ingress (Stop and Notification excluded), so an
+/// in-flight tool does not refresh it. `None` when the silence is shorter or
+/// unknown: without a recorded hook time there is no evidence of silence.
+pub fn stuck_silence_secs(last_activity_epoch: Option<i64>, now_epoch_secs: i64) -> Option<i64> {
+    let silent = now_epoch_secs - last_activity_epoch?;
+    (silent >= STUCK_RUN_HORIZON_SECS).then_some(silent)
+}
 
 /// How long the engine waits for `kind` before asking. See the two
 /// constants for the reasoning; every kind other than
@@ -357,6 +399,23 @@ mod tests {
                 horizon_secs: DEFAULT_DECLARATION_HORIZON_SECS,
             },
             "the clock must restart from the end of the background work"
+        );
+    }
+
+    #[test]
+    fn stuck_silence_needs_a_recorded_hook_and_the_full_bound() {
+        assert_eq!(
+            stuck_silence_secs(None, 1_000_000),
+            None,
+            "unknown silence is not silence"
+        );
+        assert_eq!(
+            stuck_silence_secs(Some(1_000), 1_000 + STUCK_RUN_HORIZON_SECS - 1),
+            None
+        );
+        assert_eq!(
+            stuck_silence_secs(Some(1_000), 1_000 + STUCK_RUN_HORIZON_SECS),
+            Some(STUCK_RUN_HORIZON_SECS)
         );
     }
 

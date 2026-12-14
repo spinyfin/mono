@@ -58,6 +58,7 @@ impl WorkerCompletionHandler {
             background_children_tracker: Arc::new(BackgroundNudgeTracker::new(Arc::new(BuildWaitTracker::new()))),
             background_children_horizon_secs: crate::background_children::DEFAULT_BACKGROUND_CHILDREN_HORIZON_SECS,
             run_done_silence_tracker: Arc::new(BuildWaitTracker::new()),
+            stuck_asks: Default::default(),
             hold_registry: Arc::new(crate::hold_registry::HoldRegistry::new()),
             wait_registry,
             teardown_registry: Arc::new(crate::teardown_registry::TeardownRegistry::new()),
