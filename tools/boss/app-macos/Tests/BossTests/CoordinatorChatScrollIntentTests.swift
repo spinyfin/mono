@@ -71,7 +71,10 @@ final class CoordinatorChatScrollIntentTests: XCTestCase {
         try capture(host, name: "background-updated")
 
         // Measure the real card while mounted, including its surrounding padding.
-        let card = try agentFrame(in: host, document: document, window: window)
+        let card = try agentFrame(in: host, document: document, window: window, probe: probe)
+        // Restoring accessibility mode can also queue layout/follow work. Drain
+        // that before the wheel event so it cannot race the reading gesture.
+        settle(host, probe: probe)
         XCTAssertTrue(card.intersects(scroll.documentVisibleRect))
         try CoordinatorChatFollowFixture.scroll(in: host, pixels: 800)
         settle(host, probe: probe)
@@ -79,6 +82,7 @@ final class CoordinatorChatScrollIntentTests: XCTestCase {
         let reading = scroll.documentVisibleRect.minY
         let readingCommands = probe.scrollCommands
         XCTAssertGreaterThan(card.minY, scroll.documentVisibleRect.maxY)
+        print("BACKGROUND_READING card=\(card) visible=\(scroll.documentVisibleRect) document=\(document.frame)")
         try capture(host, name: "background-below-before-updates")
         offsets = [reading]
         for index in updates..<(updates + 20) {
@@ -127,9 +131,14 @@ final class CoordinatorChatScrollIntentTests: XCTestCase {
         try capture(host, name: "background-above-reading")
     }
 
-    private func agentFrame(in host: NSView, document: NSView, window: NSWindow) throws -> NSRect {
+    private func agentFrame(in host: NSView, document: NSView, window: NSWindow,
+                            probe: CoordinatorChatRenderProbe) throws -> NSRect {
         try AccessibilityTestHelpers.withAccessibilityTree {
             let node = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("coordinator-chat-agent-background", in: host))
+            // Realizing the accessibility tree changes lazy row measurements
+            // and can clamp the clip view before its queued follow catches up.
+            // Read the card's frame only after that layout has converged.
+            settle(host, probe: probe)
             let selector = NSSelectorFromString("accessibilityFrame")
             XCTAssertTrue(node.responds(to: selector))
             typealias Frame = @convention(c) (AnyObject, Selector) -> CGRect
