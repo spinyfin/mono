@@ -507,18 +507,12 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
             .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
             .build();
-        let ledger_roots = match work_db.duration_ledger_family_roots() {
-            Ok(roots) => roots,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
-        };
-        let family_roots: Vec<&str> = ledger_roots.iter().map(String::as_str).collect();
         let (duration_records, off_stage_executions) = match work_db.usage_duration_records_for_window(
             duration_query.since_epoch_s,
             duration_query.until_epoch_s,
             run_predicate.is_some(),
             Some(key),
             focus.map(|s| s.primary_stage),
-            &family_roots,
         ) {
             Ok(pair) => pair,
             Err(err) => return send_work_error(&sink, &request_id, &err),

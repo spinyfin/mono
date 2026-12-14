@@ -145,7 +145,7 @@ fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_fr
     assert_eq!(arm(&family_report, "treatment").by_driver[0].driver, "claude");
     assert_eq!(arm(&family_report, "control").outcomes.families, 0);
     let (records, _) = db
-        .usage_duration_records_for_window(100, 101, true, None, None, &[])
+        .usage_duration_records_for_window(100, 101, true, None, None)
         .unwrap();
     assert!(
         records.runs.is_empty(),
@@ -184,7 +184,7 @@ fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_fr
             experiment: "alpha",
             focus: None,
             family_enrolments: &enrolments,
-            off_stage_executions: Some(0),
+            off_stage_executions: 0,
         },
     );
     let codex = report
@@ -254,8 +254,6 @@ fn duration_outcomes_for(
     let (family_records, _) = db
         .experiment_comparison_records(experiment, Some(since), Some(until))
         .unwrap();
-    let ledger_roots = db.duration_ledger_family_roots().unwrap();
-    let family_roots: Vec<&str> = ledger_roots.iter().map(String::as_str).collect();
     let (records, off_stage_executions) = db
         .usage_duration_records_for_window(
             since,
@@ -263,7 +261,6 @@ fn duration_outcomes_for(
             include_matches,
             Some(experiment),
             focus.as_ref().map(|focus| focus.primary_stage),
-            &family_roots,
         )
         .unwrap();
     let ids: Vec<_> = records
@@ -404,7 +401,7 @@ fn execution_durations_select_matching_ci_fix_revisions_and_drop_non_matching_on
         .expect("root chore is outside the affected stage");
     assert_eq!(outside_stage.executions, 1);
     let (records, _) = db
-        .usage_duration_records_for_window(100, 101, true, None, None, &[])
+        .usage_duration_records_for_window(100, 101, true, None, None)
         .unwrap();
     let matching_run = records
         .duration_runs
@@ -684,23 +681,109 @@ fn historical_codex_family_matches_usage_report_after_driver_resolution() {
 }
 
 #[test]
-fn duration_ledgers_report_unknown_counts_and_count_missing_review_members() {
+fn large_duration_ledgers_load_keyless_members_and_count_off_stage_executions() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let f = family(&db, &product, "unassigned review", "claude", TREATED);
     stamp_execution(&db, &f.first, 100, Some(140), "pr_review");
+    // Seed 260 ledger roots so the family ledger is well past the former 256-root cap.
+    {
+        let conn = raw(&db);
+        for n in 0..260 {
+            let root_id = format!("ledger-root-{n}");
+            conn.execute(
+                "INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+                 VALUES (?1, ?2, 'chore', 'ledger filler', 'done', '50', '50')",
+                params![root_id, product],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pr_family_outcomes (work_item_id, opened_at, first_driver)
+                 VALUES (?1, '50', 'claude')",
+                params![root_id],
+            )
+            .unwrap();
+        }
+    }
+    // Add a key-less child execution (NULL arms), a key-less root execution
+    // (non-NULL JSON lacking `alpha`), a key-less review guide (NULL arms via
+    // `owner_task_id`), and an unrelated non-family execution (NULL arms, must
+    // not load).
+    let revision = create_test_chore(&db, &product, "keyless child at large ledger");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET kind='revision', parent_task_id=?2 WHERE id=?1",
+            params![revision.id, f.root.id],
+        )
+        .unwrap();
+    let keyless_child = create_ready_chore_execution(&db, &revision.id);
+    stamp_execution(&db, &keyless_child, 100, Some(160), "chore_implementation");
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET experiment_arms = NULL, driver = 'claude' WHERE id = ?1",
+            params![keyless_child.id],
+        )
+        .unwrap();
+
+    let keyless_other_exp = create_ready_chore_execution(&db, &f.root.id);
+    stamp_execution(&db, &keyless_other_exp, 100, Some(150), "chore_implementation");
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET experiment_arms = '{\"other\":\"treatment\"}', driver = 'claude' WHERE id = ?1",
+            params![keyless_other_exp.id],
+        )
+        .unwrap();
+
+    let keyless_guide = create_ready_chore_execution(&db, &f.root.id);
+    stamp_execution(&db, &keyless_guide, 100, Some(155), "pr_review_guide");
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET work_item_id = 'comparison-large', owner_task_id = ?2, experiment_arms = NULL, driver = 'claude' WHERE id = ?1",
+            params![keyless_guide.id, f.root.id],
+        )
+        .unwrap();
+
+    let non_family = create_test_chore(&db, &product, "non-family noise");
+    let noise_exec = create_ready_chore_execution(&db, &non_family.id);
+    stamp_execution(&db, &noise_exec, 100, Some(170), "chore_implementation");
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET experiment_arms = NULL, driver = 'claude' WHERE id = ?1",
+            params![noise_exec.id],
+        )
+        .unwrap();
+
     // No batch member means pre-merge review, rather than post-merge or supervisor.
-    let roots: Vec<String> = (0..256).map(|n| format!("ledger-root-{n}")).collect();
-    let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    for stage in ["post_merge_review", "review_supervisor", "review_guide"] {
+    for stage in ["post_merge_review", "review_supervisor"] {
         let (records, off_stage) = db
-            .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage), &refs)
+            .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage))
             .unwrap();
         assert!(records.duration_executions.is_empty(), "{stage}");
-        assert_eq!(off_stage, None, "{stage}");
-        let (_, small_count) = db
-            .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage), &[])
-            .unwrap();
-        assert_eq!(small_count, Some(1), "{stage}");
+        assert_eq!(off_stage, 1, "{stage}");
     }
+
+    // For `review_guide`, the key-less guide owned by `f.root` loads via `owner_task_id`.
+    let (guide_records, guide_off_stage) = db
+        .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some("review_guide"))
+        .unwrap();
+    assert_eq!(guide_records.duration_executions.len(), 1);
+    assert_eq!(guide_records.duration_executions[0].execution_id, keyless_guide.id);
+    assert_eq!(guide_off_stage, 1);
+
+    // For `filed_work`, both key-less enrolled-family rows (NULL arms child and
+    // non-NULL other-experiment root) load even with 261 ledger roots, while
+    // the non-family noise execution stays out.
+    let (records, off_stage) = db
+        .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some("filed_work"))
+        .unwrap();
+    let loaded_ids: std::collections::BTreeSet<&str> = records
+        .duration_executions
+        .iter()
+        .map(|execution| execution.execution_id.as_str())
+        .collect();
+    let expected_ids: std::collections::BTreeSet<&str> = [keyless_child.id.as_str(), keyless_other_exp.id.as_str()]
+        .into_iter()
+        .collect();
+    assert_eq!(loaded_ids, expected_ids);
+    assert_eq!(off_stage, 1);
 }

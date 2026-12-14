@@ -203,6 +203,33 @@ pub(super) fn migrate_duration_window_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Migration id for [`EXPERIMENT_DURATION_INDEXES_SQL`].
+pub(super) const EXPERIMENT_DURATION_INDEXES_MIGRATION_ID: &str =
+    "20261214_0125_work_executions_experiment_duration_indexes";
+
+/// Partial indexes that keep experiment duration reads off the unattributed
+/// fleet: recorded-arm executions share a covering `(window, kind,
+/// experiment_arms)` index, while key-less NULL-arm executions are probed by
+/// `work_item_id` / `owner_task_id` from `pr_family_outcomes` without scanning
+/// non-family rows.
+pub(super) const EXPERIMENT_DURATION_INDEXES_SQL: &str = "
+    CREATE INDEX IF NOT EXISTS work_executions_experiment_arms_window_idx
+        ON work_executions(CAST(COALESCE(started_at, created_at) AS INTEGER), kind, experiment_arms)
+        WHERE experiment_arms IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS work_executions_null_arms_work_item_idx
+        ON work_executions(work_item_id, CAST(COALESCE(started_at, created_at) AS INTEGER))
+        WHERE experiment_arms IS NULL;
+    CREATE INDEX IF NOT EXISTS work_executions_null_arms_owner_task_idx
+        ON work_executions(owner_task_id, CAST(COALESCE(started_at, created_at) AS INTEGER))
+        WHERE experiment_arms IS NULL AND owner_task_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS work_runs_duration_covering_idx
+        ON work_runs(execution_id, id, agent_active_ms, host_id, experiment_matches);";
+
+pub(super) fn migrate_experiment_duration_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(EXPERIMENT_DURATION_INDEXES_SQL)?;
+    Ok(())
+}
+
 /// Migration id for [`migrate_execution_owner_task`].
 pub(super) const OWNER_TASK_MIGRATION_ID: &str = "20261127_2130_execution_owner_task";
 
@@ -592,7 +619,7 @@ static DURATION_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| execution
 /// Existing `boss cost` duration window: same columns as series executions,
 /// including the `work_runs.error_text` fallback.
 pub(crate) fn duration_window_sql() -> String {
-    duration_window_select(&USAGE_EXECUTION_COLUMNS, false, false, false, None)
+    duration_window_select(&USAGE_EXECUTION_COLUMNS, false, false, None)
 }
 
 fn implementation_kinds_sql() -> &'static str {
@@ -673,11 +700,6 @@ fn duration_window_from_sql(
     )
 }
 
-/// Family ledgers this large already spend the comparison's remaining VM
-/// budget on the recorded-key duration seek. Key-less member seeks run only
-/// for smaller ledgers; larger ledgers return an unknown off-stage count.
-const DURATION_LEDGER_DETAIL_MAX_FAMILIES: usize = 256;
-
 #[derive(bon::Builder)]
 struct UsageWindowSpec<'a> {
     since_epoch_s: i64,
@@ -686,14 +708,12 @@ struct UsageWindowSpec<'a> {
     include_experiment_matches: bool,
     experiment_key: Option<&'a str>,
     primary_stage: Option<&'a str>,
-    family_roots: &'a [&'a str],
 }
 
 fn duration_window_select(
     execution_columns: &str,
     include_task_columns: bool,
     restrict_experiment_families: bool,
-    include_member_arm: bool,
     primary_stage: Option<&str>,
 ) -> String {
     let stage_predicate = primary_stage.and_then(duration_stage_predicate_sql);
@@ -726,45 +746,103 @@ fn duration_window_select(
     let from = duration_window_from_sql(execution_columns, task_columns, member_join, task_joins);
     let window = "CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) >= ?1
            AND CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) < ?2";
-    let order = "ORDER BY CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) ASC, we.id ASC";
-    if restrict_experiment_families && include_member_arm {
-        // Recorded-key rows stay on `work_executions_duration_window_idx`.
-        // Key-less rows of enrolled members seek `work_executions_work_item_idx`
-        // / `work_executions_owner_task_idx` so the window scan never evaluates
-        // `json_each` per fleet row. The two arms are disjoint on the key.
+    let order = if include_task_columns {
+        ""
+    } else {
+        "ORDER BY CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) ASC, we.id ASC"
+    };
+    if restrict_experiment_families {
+        // Split on `experiment_arms IS NOT NULL` vs `IS NULL` so each branch
+        // uses its own partial index and never scans unattributed non-family
+        // rows:
+        // - Non-null arms scan `work_executions_experiment_arms_window_idx`
+        //   (covering `window`, `kind`, and `experiment_arms`). Recorded-key
+        //   rows short-circuit; non-null arm sets lacking the key probe
+        //   `pr_family_outcomes` by PK.
+        // - NULL arms drive from `pr_family_outcomes` (roots + one generation
+        //   of children, plus `owner_task_id` for review guides) into
+        //   `work_executions_null_arms_work_item_idx` /
+        //   `work_executions_null_arms_owner_task_idx`.
         let include_owner_arm = matches!(primary_stage, None | Some("review_guide"));
-        let owner_arm = if include_owner_arm {
-            format!(
-                " UNION ALL {from}
-             WHERE we.owner_task_id IN (SELECT value FROM json_each(?4))
-               AND (we.work_item_id IS NULL OR we.work_item_id NOT IN (SELECT value FROM json_each(?4)))
+        let non_null_owner_predicate = if include_owner_arm {
+            "OR (we.owner_task_id IS NOT NULL AND (
+                 EXISTS (SELECT 1 FROM pr_family_outcomes o WHERE o.work_item_id = we.owner_task_id)
+                 OR EXISTS (
+                     SELECT 1 FROM tasks ot
+                     JOIN pr_family_outcomes o ON o.work_item_id = ot.parent_task_id
+                     WHERE ot.id = we.owner_task_id AND ot.parent_task_id IS NOT NULL
+                 )
+             ))"
+        } else {
+            ""
+        };
+        let null_root_arm = format!(
+            "UNION ALL
+             SELECT {execution_columns}{task_columns}
+             FROM pr_family_outcomes o
+             CROSS JOIN work_executions we ON we.work_item_id = o.work_item_id
+             {member_join}
+             {task_joins}
+             WHERE we.experiment_arms IS NULL
                AND {window}
-               AND json_extract(we.experiment_arms, ?3) IS NULL
                {stage_filter}"
+        );
+        // Probe `tasks c` via the covering `idx_tasks_parent_kind_id` index and
+        // `work_executions_null_arms_work_item_idx` before fetching `tasks t`
+        // so families with no NULL-arm executions never touch either table.
+        let null_child_arm = format!(
+            "UNION ALL
+             SELECT {execution_columns}{task_columns}
+             FROM pr_family_outcomes o
+             CROSS JOIN tasks c ON c.parent_task_id = o.work_item_id
+             CROSS JOIN work_executions we ON we.work_item_id = c.id
+             {member_join}
+             {task_joins}
+             WHERE we.experiment_arms IS NULL
+               AND {window}
+               {stage_filter}"
+        );
+        let null_owner_arms = if include_owner_arm {
+            format!(
+                "UNION ALL
+                 SELECT {execution_columns}{task_columns}
+                 FROM pr_family_outcomes o
+                 CROSS JOIN work_executions we ON we.owner_task_id = o.work_item_id
+                 {member_join}
+                 {task_joins}
+                 WHERE we.experiment_arms IS NULL
+                   AND we.owner_task_id IS NOT NULL
+                   AND {window}
+                   {stage_filter}
+                 UNION ALL
+                 SELECT {execution_columns}{task_columns}
+                 FROM pr_family_outcomes o
+                 CROSS JOIN tasks ot ON ot.parent_task_id = o.work_item_id
+                 CROSS JOIN work_executions we ON we.owner_task_id = ot.id
+                 {member_join}
+                 {task_joins}
+                 WHERE we.experiment_arms IS NULL
+                   AND we.owner_task_id IS NOT NULL
+                   AND {window}
+                   {stage_filter}"
             )
         } else {
             String::new()
         };
         format!(
             "{from}
-             WHERE {window}
-               AND json_extract(we.experiment_arms, ?3) IS NOT NULL
-               {stage_filter}
-             UNION ALL
-             {from}
-             WHERE we.work_item_id IN (SELECT value FROM json_each(?4))
+             WHERE we.experiment_arms IS NOT NULL
                AND {window}
-               AND json_extract(we.experiment_arms, ?3) IS NULL
                {stage_filter}
-             {owner_arm}"
-        )
-    } else if restrict_experiment_families {
-        format!(
-            "{from}
-             WHERE {window}
-               AND json_extract(we.experiment_arms, ?3) IS NOT NULL
-               {stage_filter}
-             {order}"
+               AND (
+                   json_extract(we.experiment_arms, ?3) IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM pr_family_outcomes o WHERE o.work_item_id = we.work_item_id)
+                   OR (t.parent_task_id IS NOT NULL AND EXISTS (SELECT 1 FROM pr_family_outcomes o WHERE o.work_item_id = t.parent_task_id))
+                   {non_null_owner_predicate}
+               )
+             {null_root_arm}
+             {null_child_arm}
+             {null_owner_arms}"
         )
     } else {
         format!(
@@ -776,30 +854,13 @@ fn duration_window_select(
     }
 }
 
-/// Family report roots plus one generation of children, so a revision (or
-/// other child work item) without the recorded key still matches the
-/// work-item seek arm.
-fn duration_family_member_ids(conn: &Connection, family_roots: &[&str]) -> Result<String> {
-    if family_roots.is_empty() {
-        return Ok("[]".to_owned());
-    }
-    let mut members: Vec<String> = family_roots.iter().map(|id| (*id).to_owned()).collect();
-    let children: Vec<String> = conn
-        .prepare("SELECT id FROM tasks WHERE parent_task_id IN (SELECT value FROM json_each(?1))")?
-        .query_map([query_ensure::id_array(family_roots)], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    members.extend(children);
-    members.sort();
-    members.dedup();
-    Ok(query_ensure::id_array(&members))
-}
-
 // Count all recorded-key rows without task/member joins; subtract the selected
 // recorded-key rows below. Besides saving a second classification pass, this
 // includes rows whose stage predicate evaluated to SQL NULL.
 const DURATION_RECORDED_COUNT_SQL: &str = "SELECT COUNT(*) FROM work_executions we
     WHERE CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) >= ?1
       AND CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) < ?2
+      AND we.experiment_arms IS NOT NULL
       AND json_extract(we.experiment_arms, ?3) IS NOT NULL";
 
 struct DurationTaskContext {
@@ -1077,7 +1138,6 @@ impl WorkDb {
             include_experiment_matches: false,
             experiment_key: None,
             primary_stage: None,
-            family_roots: &[],
         })
         .map(|(records, _)| records)
     }
@@ -1088,10 +1148,10 @@ impl WorkDb {
     /// skip it unless the experiment has a launch-time run predicate.
     ///
     /// When `experiment_key` is set, the window keeps executions that recorded
-    /// that key. For family ledgers smaller than 256 roots, it UNIONs key-less
-    /// executions whose work item (or review-guide owner) is in `family_roots`
-    /// plus one generation of children. `primary_stage` keeps the projection on
-    /// the affected stage; dropped off-stage rows that recorded the key are
+    /// that key as well as key-less executions whose work item (or review-guide
+    /// owner) belongs to a family in `pr_family_outcomes` (roots plus one
+    /// generation of children). `primary_stage` keeps the projection on the
+    /// affected stage; dropped off-stage rows that recorded the key are
     /// returned as `off_stage_executions` so they remain a named exclusion.
     pub fn usage_duration_records_for_window(
         &self,
@@ -1100,8 +1160,7 @@ impl WorkDb {
         include_experiment_matches: bool,
         experiment_key: Option<&str>,
         primary_stage: Option<&str>,
-        family_roots: &[&str],
-    ) -> Result<(UsageWindowRecords, Option<u64>)> {
+    ) -> Result<(UsageWindowRecords, u64)> {
         self.usage_window_records(UsageWindowSpec {
             since_epoch_s,
             until_epoch_s,
@@ -1109,11 +1168,10 @@ impl WorkDb {
             include_experiment_matches,
             experiment_key,
             primary_stage,
-            family_roots,
         })
     }
 
-    fn usage_window_records(&self, spec: UsageWindowSpec<'_>) -> Result<(UsageWindowRecords, Option<u64>)> {
+    fn usage_window_records(&self, spec: UsageWindowSpec<'_>) -> Result<(UsageWindowRecords, u64)> {
         let UsageWindowSpec {
             since_epoch_s,
             until_epoch_s,
@@ -1121,7 +1179,6 @@ impl WorkDb {
             include_experiment_matches,
             experiment_key,
             primary_stage,
-            family_roots,
         } = spec;
         let mut runs;
         let mut duration_executions;
@@ -1157,7 +1214,6 @@ impl WorkDb {
 
             let include_task_columns = !include_tokens;
             let restrict_families = !include_tokens && experiment_key.is_some();
-            let include_member_arm = restrict_families && family_roots.len() < DURATION_LEDGER_DETAIL_MAX_FAMILIES;
             let duration_sql = if include_tokens {
                 duration_window_sql()
             } else {
@@ -1165,19 +1221,12 @@ impl WorkDb {
                     &DURATION_EXECUTION_COLUMNS,
                     include_task_columns,
                     restrict_families,
-                    include_member_arm,
                     primary_stage,
                 )
             };
             let mut duration_bind: Vec<rusqlite::types::Value> = vec![since_epoch_s.into(), until_epoch_s.into()];
-            let mut off_stage_bind: Vec<rusqlite::types::Value> = vec![since_epoch_s.into(), until_epoch_s.into()];
             if let Some(key) = experiment_key.filter(|_| restrict_families) {
-                let path: rusqlite::types::Value = format!("$.{key}").into();
-                duration_bind.push(path.clone());
-                off_stage_bind.push(path);
-                if include_member_arm {
-                    duration_bind.push(duration_family_member_ids(&tx, family_roots)?.into());
-                }
+                duration_bind.push(format!("$.{key}").into());
             }
             let mut task_contexts: Vec<Option<DurationTaskContext>> = Vec::new();
             duration_executions = {
@@ -1192,36 +1241,38 @@ impl WorkDb {
                     Ok((execution, ctx))
                 })?;
                 let mut executions = Vec::new();
+                let mut seen_execution_ids = HashSet::new();
                 for row in rows {
                     let (execution, ctx) = row?;
-                    executions.push(execution);
-                    task_contexts.push(ctx);
+                    if seen_execution_ids.insert(execution.execution_id.clone()) {
+                        executions.push(execution);
+                        task_contexts.push(ctx);
+                    }
                 }
                 executions
             };
-            off_stage_executions = if !include_member_arm && restrict_families {
-                None
-            } else if restrict_families && primary_stage.and_then(duration_stage_predicate_sql).is_some() {
-                let recorded: u64 = tx.query_row(
-                    DURATION_RECORDED_COUNT_SQL,
-                    rusqlite::params_from_iter(off_stage_bind.iter()),
-                    |row| row.get(0),
-                )?;
-                let selected = duration_executions
-                    .iter()
-                    .filter(|execution| {
-                        execution
-                            .experiment_arms
-                            .as_deref()
-                            .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok())
-                            .and_then(|arms| experiment_key.and_then(|key| arms.get(key).cloned()))
-                            .is_some_and(|arm| !arm.is_null())
-                    })
-                    .count() as u64;
-                Some(recorded - selected)
-            } else {
-                Some(0)
-            };
+            off_stage_executions =
+                if restrict_families && primary_stage.and_then(duration_stage_predicate_sql).is_some() {
+                    let recorded: u64 = tx.query_row(
+                        DURATION_RECORDED_COUNT_SQL,
+                        rusqlite::params_from_iter(duration_bind.iter()),
+                        |row| row.get(0),
+                    )?;
+                    let selected = duration_executions
+                        .iter()
+                        .filter(|execution| {
+                            execution
+                                .experiment_arms
+                                .as_deref()
+                                .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok())
+                                .and_then(|arms| experiment_key.and_then(|key| arms.get(key).cloned()))
+                                .is_some_and(|arm| !arm.is_null())
+                        })
+                        .count() as u64;
+                    recorded.saturating_sub(selected)
+                } else {
+                    0
+                };
             timing_since = read_metadata_epoch(&tx, crate::HOST_TIMING_SINCE_METADATA_KEY)?;
             let mut timing_indices = Vec::new();
             let mut timing_windows = Vec::new();
@@ -1253,25 +1304,26 @@ impl WorkDb {
             duration_runs = if duration_ids.is_empty() {
                 Vec::new()
             } else {
-                tx.prepare(if include_experiment_matches {
-                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id, wr.experiment_matches
-                     FROM work_runs wr
-                     WHERE wr.execution_id IN (SELECT value FROM json_each(?1))
-                     ORDER BY wr.id"
-                } else {
-                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id
-                     FROM work_runs wr
-                     WHERE wr.execution_id IN (SELECT value FROM json_each(?1))
-                     ORDER BY wr.id"
-                })?
-                .query_map([query_ensure::id_array(&duration_ids)], |row| {
-                    let run = map_duration_run_record(row, include_experiment_matches)?;
-                    if let Some(host) = row.get::<_, Option<String>>(3)?.filter(|host| !host.is_empty()) {
-                        run_host_by_id.insert(run.run_id.clone(), host);
-                    }
-                    Ok(run)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+                let mut rows = tx
+                    .prepare(if include_experiment_matches {
+                        "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id, wr.experiment_matches
+                         FROM work_runs wr
+                         WHERE wr.execution_id IN (SELECT value FROM json_each(?1))"
+                    } else {
+                        "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id
+                         FROM work_runs wr
+                         WHERE wr.execution_id IN (SELECT value FROM json_each(?1))"
+                    })?
+                    .query_map([query_ensure::id_array(&duration_ids)], |row| {
+                        let run = map_duration_run_record(row, include_experiment_matches)?;
+                        if let Some(host) = row.get::<_, Option<String>>(3)?.filter(|host| !host.is_empty()) {
+                            run_host_by_id.insert(run.run_id.clone(), host);
+                        }
+                        Ok(run)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.sort_unstable_by(|a, b| a.run_id.cmp(&b.run_id));
+                rows
             };
 
             // A run's turns happened on the host that ran it. `work_runs.host_id`
@@ -1503,6 +1555,11 @@ impl WorkDb {
                         effort_level: None,
                     });
                 }
+                duration_executions.sort_unstable_by(|a, b| {
+                    let a_at = a.execution_started_at_epoch_s.unwrap_or(a.execution_created_at_epoch_s);
+                    let b_at = b.execution_started_at_epoch_s.unwrap_or(b.execution_created_at_epoch_s);
+                    a_at.cmp(&b_at).then_with(|| a.execution_id.cmp(&b.execution_id))
+                });
             }
             if include_tokens {
                 fill_execution_peers(&tx, &mut runs)?;
@@ -2276,15 +2333,3 @@ mod run_history_tests;
 #[cfg(test)]
 #[path = "cost_report_db_tests.rs"]
 mod tests;
-
-impl WorkDb {
-    /// Duration membership is independent of the family's opening date: an old
-    /// family can launch a key-less child inside any execution-start window.
-    pub fn duration_ledger_family_roots(&self) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        conn.prepare("SELECT work_item_id FROM pr_family_outcomes ORDER BY work_item_id")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(Into::into)
-    }
-}

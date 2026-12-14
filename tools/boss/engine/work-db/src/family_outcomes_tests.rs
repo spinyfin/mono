@@ -1339,7 +1339,7 @@ fn experiment_family_enrolment_records_include_launches_outside_an_execution_win
     launch(&db, &later, "claude", Some(ALPHA_TREATED));
     set_times(&db, &later.id, 100);
     let (in_window, _) = db
-        .usage_duration_records_for_window(100, 101, true, None, None, &[])
+        .usage_duration_records_for_window(100, 101, true, None, None)
         .unwrap();
     assert_eq!(in_window.duration_executions.len(), 1);
     assert_eq!(in_window.duration_executions[0].execution_id, later.id);
@@ -1383,7 +1383,7 @@ fn duration_records_attach_a_review_guide_to_its_owner_family() {
         [&guide.id, &revision.id],
     );
     let (records, _) = db
-        .usage_duration_records_for_window(100, 101, false, None, None, &[])
+        .usage_duration_records_for_window(100, 101, false, None, None)
         .unwrap();
     let guide_row = records
         .duration_executions
