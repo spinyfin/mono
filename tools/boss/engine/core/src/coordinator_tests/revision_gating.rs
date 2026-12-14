@@ -1931,6 +1931,148 @@ async fn occupancy_refusal_excludes_workspace_on_retry() {
     );
 }
 
+/// Workspace-state `pane_spawn_failed` triage via `GatekeeperResolution::RetryWorkspace`:
+/// withdraws the owner question, files a `workspace_state_defect` attention, excludes the
+/// bad workspace on the retried execution, and dispatches onto a different workspace.
+#[tokio::test]
+async fn workspace_state_spawn_failure_triage_redispatches_to_another_workspace_without_owner_question() {
+    use boss_protocol::{GatekeeperResolution, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus};
+    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Upper comparison job");
+    db.reconcile_product_executions(&product.id).unwrap();
+    let failed_exec = db.list_executions(Some(&chore.id)).unwrap().pop().unwrap();
+    let (_, bad_run) = db
+        .start_execution_run(
+            &failed_exec.id,
+            "worker-0",
+            "isse",
+            "lease-bad",
+            "isse-agent-002",
+            "/workspaces/isse-agent-002",
+        )
+        .unwrap();
+    db.finish_execution_run(
+        crate::work::FinishExecutionRunInput::builder()
+            .execution_id(&failed_exec.id)
+            .run_id(&bad_run.id)
+            .execution_status(ExecutionStatus::Failed)
+            .run_status("failed")
+            .error_text("kiro configuration integrity mismatch (scope=workspace): foreign workspace Kiro directory isse-agent-002/.kiro/agents")
+            .increment_pre_start_failure_count(true)
+            .record_last_error(true)
+            .build(),
+    )
+    .unwrap();
+    assert!(
+        db.claim_execution_workspace_release(&failed_exec.id, "lease-bad")
+            .unwrap()
+    );
+
+    // Progression or worker raises an owner question about moving the leftover folder.
+    let question = OperatorQuestion {
+        text: "Have you moved the leftover Kiro folder out of the isse workspace so the Upper comparison job can start?".to_owned(),
+        explanation: "Context:\nisse-agent-002 has leftover .kiro/agents.\n\nYes:\nRetry.\n\nNo:\nStay blocked.\n\nRecommendation:\nMove it.".to_owned(),
+        answer_type: OperatorAnswerType::YesNo,
+    };
+    let payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: boss_protocol::RunDoneOutcome::Blocked,
+        summary: "Blocked on leftover .kiro/agents in isse-agent-002".to_owned(),
+        question: Some(question),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    db.submit_worker_proposal_with_apply_flags(
+        crate::work::SubmitWorkerProposalInput {
+            execution_id: &failed_exec.id,
+            work_item_id: &chore.id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: &payload,
+            idempotency_key: "ws-defect",
+        },
+        crate::work::ProposalApplyFlags {
+            background_coordinator: true,
+            ..crate::work::ProposalApplyFlags::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("bg-session"))
+        .unwrap()
+        .unwrap();
+
+    // Background coordinator resolves via engine action rather than forwarding an owner card.
+    let outcome = boss_protocol::GatekeeperOutcome {
+        situation: "Worker spawn failed on isse-agent-002 due to leftover .kiro/agents.".to_owned(),
+        decision: "Retry on a different workspace and exclude isse-agent-002.".to_owned(),
+        reason: "Workspace usability is engine/cube responsibility, not an owner chore.".to_owned(),
+        actions: vec!["Excluded isse-agent-002 and re-queued execution.".to_owned()],
+    };
+    db.resolve_structured_gatekeeper_event(
+        &GatekeeperBinding {
+            event_id: event.id.clone(),
+            spawn_token: "bg-session".into(),
+        },
+        &outcome,
+        GatekeeperResolution::RetryWorkspace {
+            exclude_workspace_id: "isse-agent-002".to_owned(),
+            reason: "foreign workspace Kiro directory isse-agent-002/.kiro/agents".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // No owner question remains open.
+    let questions = db.list_operator_questions(&chore.id).unwrap();
+    assert!(
+        questions.iter().all(|q| q.status == OperatorQuestionStatus::Withdrawn),
+        "workspace-state spawn failure must not leave an open owner question: {questions:?}"
+    );
+
+    // Engine-defect attention is visible.
+    let attentions = db.list_attention_items_for_work_item(&chore.id).unwrap();
+    assert!(
+        attentions.iter().any(|a| {
+            a.kind == boss_engine_storage_values::attention_kinds::WORKSPACE_STATE_DEFECT_ATTENTION_KIND
+                && a.status == "open"
+        }),
+        "expected open workspace_state_defect attention: {attentions:#?}"
+    );
+
+    // Retried execution dispatches onto another workspace with --exclude isse-agent-002.
+    let retried_exec = db.latest_execution_for_work_item(&chore.id).unwrap().unwrap();
+    assert_eq!(retried_exec.status, ExecutionStatus::Ready);
+
+    let cube = Arc::new(FakeCubeClient::default().with_next_workspace_id("isse-agent-003"));
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let coordinator = Arc::new(ExecutionCoordinator::new(
+        db.clone(),
+        WorkerPool::new(1),
+        cube.clone(),
+        runner,
+    ));
+    coordinator.kick();
+
+    wait_for_execution_status(db.as_ref(), &retried_exec.id, ExecutionStatus::Running).await;
+
+    let calls = cube.lease_calls.lock().await;
+    assert!(!calls.is_empty(), "expected cube lease call for retried execution");
+    assert!(
+        calls[0].4.iter().any(|id| id == "isse-agent-002"),
+        "retried lease call must pass --exclude isse-agent-002; got {:?}",
+        calls[0].4
+    );
+    let after = db.get_execution(&retried_exec.id).unwrap();
+    assert_eq!(after.cube_workspace_id.as_deref(), Some("isse-agent-003"));
+}
+
 /// Two revision writers on the same PR never run concurrently even when the
 /// worker pool has spare capacity and both executions are `ready`; once the
 /// first writer pushes and reaches `in_review`, the second writer dispatches.

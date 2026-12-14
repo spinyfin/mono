@@ -236,6 +236,14 @@ pub enum GatekeeperResolution {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus: Option<String>,
     },
+    /// Retry a work item on a different workspace after a workspace-content or
+    /// provisioning `pane_spawn_failed` error: withdraw any pending owner card,
+    /// file an engine-defect attention for the bad workspace, exclude that
+    /// workspace for the retried execution, and re-queue the item.
+    RetryWorkspace {
+        exclude_workspace_id: String,
+        reason: String,
+    },
 }
 
 /// Default and maximum follow-up file target, leaving margin below the PR limit.

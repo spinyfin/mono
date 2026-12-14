@@ -1096,6 +1096,16 @@ declare_attention_kinds! {
         ClearedBy::ProducerReconciles,
         "The positioning-refusal recheck sweep probes the live PR state each pass and clears the hold with its attention once cube would accept it; an explicit launch also clears both.";
 
+    /// Filed when a workspace-content or provisioning failure (such as leftover
+    /// `.kiro/agents` config rejected by the driver's integrity check) blocks
+    /// worker spawn on a leased workspace and the engine retries the execution
+    /// on a different workspace while excluding the defective one.
+    WORKSPACE_STATE_DEFECT_ATTENTION_KIND = "workspace_state_defect",
+        ClearedBy::HumanDecision,
+        "Records a workspace-content or provisioning defect on a specific cube workspace so the \
+         defect remains visible for operator or cube cleanup even after the work item proceeds on a \
+         different workspace.";
+
     /// Attention kind filed when a lease is released although processes owned by
     /// no live run were still running in the workspace after the bounded wait.
     UNOWNED_OCCUPANTS_RELEASED_ATTENTION_KIND = "workspace_unowned_occupants_released",

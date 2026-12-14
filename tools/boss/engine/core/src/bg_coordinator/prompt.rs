@@ -339,7 +339,8 @@ pub fn compose_turn_prompt(
     );
 
     let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
-    let instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
+    let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
+    let base_instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
         boss_work_db::candidate_review::GUIDANCE
@@ -369,6 +370,23 @@ pub fn compose_turn_prompt(
          `declared_blocked`, or unbound yes/no CI-fix infrastructure blockers, `bossctl ci retry` requires an \
          explicit `--job <name>` unless the build failed with no failed command, and enforces the 1-retry-per-PR/job-per-hour \
          rate limit rather than a per-head-commit bound."
+    };
+    let instruction = if !workspace_retry_enabled
+        && !matches!(
+            event.trigger_kind,
+            boss_protocol::GatekeeperTriggerKind::DeferredScope
+                | boss_protocol::GatekeeperTriggerKind::CandidateReview
+                | boss_protocol::GatekeeperTriggerKind::ProjectPlanReview
+                | boss_protocol::GatekeeperTriggerKind::FollowupProposals
+        ) {
+        format!(
+            "{base_instruction}\n\
+             OVERRIDE OF SYSTEM_PROMPT WORKSPACE-RETRY GUIDANCE: `bg_coordinator_workspace_retry` is currently OFF. \
+             Do NOT call `boss gatekeeper resolve --outcome retry-workspace` (the engine refuses it as `human_only` \
+             while this kill switch is off); escalate workspace-state spawn failures for operator/cube handling."
+        )
+    } else {
+        base_instruction.to_owned()
     };
     out.push_str(&format!(
         "{instruction}\n\
@@ -721,6 +739,41 @@ mod followup_prompt_tests {
         assert!(
             before_fence.contains("1-retry-per-PR/job-per-hour"),
             "flag-off prompt must describe the reverted hourly limit: {before_fence}"
+        );
+    }
+
+    #[test]
+    fn operator_question_turn_prompt_overrides_workspace_retry_guidance_when_kill_switch_is_off() {
+        let (_dir, db) = open_db();
+        db.set_bg_coordinator_workspace_retry(false).unwrap();
+        let product = create_product(&db);
+        let root = create_active_chore(&db, &product, "Kiro workspace chore");
+        let event = GatekeeperEvent::builder()
+            .id("gk_ws_off")
+            .work_item_id(root)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json(
+                serde_json::json!({
+                    "question": "Have you moved the leftover Kiro folder out of the workspace?",
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            before_fence.contains("OVERRIDE OF SYSTEM_PROMPT WORKSPACE-RETRY GUIDANCE"),
+            "{before_fence}"
+        );
+        assert!(
+            before_fence.contains("bg_coordinator_workspace_retry` is currently OFF"),
+            "{before_fence}"
         );
     }
 }

@@ -2291,16 +2291,24 @@ impl ExecutionCoordinator {
         let fallback_policy = "any_free";
 
         // Look up any workspaces that were refused for this execution by the
-        // occupancy guard on a previous dispatch attempt. Passing them as
-        // `--exclude` to cube breaks the livelock where cube's deterministic
-        // candidate ordering keeps re-offering the same occupied workspace.
-        let refused: Vec<String> = self
+        // occupancy guard on a previous dispatch attempt or excluded by
+        // gatekeeper workspace-state triage. Passing them as `--exclude` to
+        // cube breaks the livelock where cube's deterministic candidate
+        // ordering keeps re-offering the same occupied or defective workspace.
+        let mut refused: Vec<String> = self
             .refused_workspaces
             .lock()
             .await
             .get(&execution.id)
             .cloned()
             .unwrap_or_default();
+        if let Ok(db_excluded) = self.work_db.excluded_workspaces_for_execution(&execution.id) {
+            for ws in db_excluded {
+                if !refused.contains(&ws) {
+                    refused.push(ws);
+                }
+            }
+        }
         let refused_refs: Vec<&str> = refused.iter().map(|s| s.as_str()).collect();
 
         // Build the lease args for attempt 1 so we can attach the

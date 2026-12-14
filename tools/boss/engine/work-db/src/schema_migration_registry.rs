@@ -584,6 +584,21 @@ pub(super) fn all() -> Vec<Migration> {
             apply: progression_candidates::migrate_execution_provenance,
         },
         Migration {
+            id: "20261214_1630_execution_excluded_workspaces".into(),
+            legacy_version: None,
+            apply: |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS execution_excluded_workspaces (
+                        execution_id TEXT NOT NULL REFERENCES work_executions(id) ON DELETE CASCADE,
+                        workspace_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (execution_id, workspace_id)
+                    )",
+                )?;
+                Ok(())
+            },
+        },
+        Migration {
             id: "20261127_2050_execution_experiment_arms".into(),
             legacy_version: None,
             apply: |conn| {

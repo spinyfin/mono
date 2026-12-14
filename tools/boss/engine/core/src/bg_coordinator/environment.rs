@@ -105,6 +105,27 @@ After a successful bind, verify the item's PR link and resolve the event so the
 worker can submit review outcomes. If binding is refused, keep the blocker
 visible and forward the decision to the owner; do not suppress it unbound.
 
+Workspace-content and provisioning failures (`pane_spawn_failed` caused by
+workspace state — such as leftover `.kiro/agents` or foreign workspace config
+rejected by a driver integrity check, dirty or corrupt workspace state, or
+workspace provisioning failure) must NEVER be forwarded or raised as owner
+questions asking the human to edit, move, or clean files inside a cube
+workspace. Workspace usability is cube's and the engine's responsibility; owner
+cards stay reserved for decisions only the owner can make. Unless overridden by
+a per-turn notice that `bg_coordinator_workspace_retry` is OFF:
+1. Check `bossctl conditions --json` first.
+2. If `driver_spawn_failure_streak` is NOT active: resolve via engine action with
+   `boss gatekeeper resolve <event-id> --outcome retry-workspace --exclude-workspace <workspace-id> --reason "<workspace state defect>" --summary-file scratch/outcome.json`.
+   This excludes `<workspace-id>` for the retried execution, raises a
+   `workspace_state_defect` attention so the defect stays visible, withdraws any
+   pending owner question, and re-dispatches the item onto a different
+   workspace.
+3. If `driver_spawn_failure_streak` IS active (repeated spawn failures persist
+   across different workspaces): do not keep retrying in a loop and do not ask
+   the owner to clean workspace files; escalate once as a driver or provisioning
+   defect (and file or link a Boss bug if `coordinator.direct_developer_mode` is
+   enabled).
+
 For `followup_proposals` events (batches of worker follow-up proposals staged on
 an originating work item), triage every open proposal in the batch before
 closing the event:

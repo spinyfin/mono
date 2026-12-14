@@ -1517,6 +1517,9 @@ impl ServerState {
         work_db.set_reconcile_parent_on_active_revision(
             feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),
         )?;
+        work_db.set_bg_coordinator_workspace_retry(
+            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG),
+        )?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

@@ -368,3 +368,75 @@ fn forwarding_or_raising_a_card_on_a_closed_item_withdraws_it() {
     assert_eq!(stored.state, GatekeeperEventState::Resolved);
     assert_eq!(stored.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
 }
+
+#[test]
+fn retry_workspace_withdraws_question_files_defect_attention_and_queues_excluded_execution() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Upper comparison job");
+    let execution = start_chore_execution(&db, &chore.id);
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET preferred_workspace_id = 'isse-agent-002', status = 'failed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'todo', dispatch_failed_reason = 'pane_spawn_failed', dispatch_failed_error = 'foreign .kiro/agents' WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+    }
+    let question = sample_question("Have you moved the leftover Kiro folder out of the isse workspace?");
+    submit_run_done_question(&db, &execution, &chore.id, &question, true, "ws-defect-q");
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    let outcome = boss_protocol::GatekeeperOutcome {
+        situation: "Worker spawn failed on isse-agent-002 due to leftover .kiro/agents.".to_owned(),
+        decision: "Retry on a different workspace and exclude isse-agent-002.".to_owned(),
+        reason: "Workspace usability is engine/cube responsibility, not an owner chore.".to_owned(),
+        actions: vec!["Excluded isse-agent-002 and re-queued execution.".to_owned()],
+    };
+    db.resolve_structured_gatekeeper_event(
+        &GatekeeperBinding {
+            event_id: event.id.clone(),
+            spawn_token: "session".into(),
+        },
+        &outcome,
+        GatekeeperResolution::RetryWorkspace {
+            exclude_workspace_id: "isse-agent-002".to_owned(),
+            reason: "kiro configuration integrity mismatch: foreign .kiro/agents".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // Owner question must be withdrawn, never published as open.
+    let questions = db.list_operator_questions(&chore.id).unwrap();
+    assert!(
+        questions.iter().all(|q| q.status == OperatorQuestionStatus::Withdrawn),
+        "workspace-state triage must withdraw the owner question: {questions:?}"
+    );
+
+    // Engine-defect attention must be open and visible on the work item.
+    let attentions = db.list_attention_items_for_work_item(&chore.id).unwrap();
+    let defect = attentions
+        .iter()
+        .find(|a| a.kind == boss_engine_storage_values::attention_kinds::WORKSPACE_STATE_DEFECT_ATTENTION_KIND)
+        .expect("expected workspace_state_defect attention");
+    assert_eq!(defect.status, "open");
+    assert!(defect.title.contains("isse-agent-002"));
+
+    // Task must be unblocked/ready with dispatch_failed_reason cleared and a new Ready execution
+    // that excludes the bad workspace and does not pin it.
+    let latest = db.latest_execution_for_work_item(&chore.id).unwrap().unwrap();
+    assert_ne!(latest.id, execution);
+    assert_eq!(latest.status, ExecutionStatus::Ready);
+    assert_eq!(latest.preferred_workspace_id, None);
+    assert_eq!(
+        db.excluded_workspaces_for_execution(&latest.id).unwrap(),
+        vec!["isse-agent-002".to_owned()]
+    );
+}
