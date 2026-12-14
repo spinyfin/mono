@@ -1220,7 +1220,9 @@ pub(super) fn all() -> Vec<Migration> {
             id: "20261214_2230_review_guide_doc_only_files".into(),
             legacy_version: None,
             apply: |conn| {
-                conn.execute_batch("ALTER TABLE pr_review_guide_source_comparisons ADD COLUMN doc_only INTEGER")?;
+                if !table_has_column(conn, "pr_review_guide_source_comparisons", "doc_only")? {
+                    conn.execute_batch("ALTER TABLE pr_review_guide_source_comparisons ADD COLUMN doc_only INTEGER")?;
+                }
                 Ok(())
             },
         },
