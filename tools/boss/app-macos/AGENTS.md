@@ -2,6 +2,34 @@
 
 Rules specific to `tools/boss/app-macos`. The repo-root `AGENTS.md` still applies.
 
+## Screenshots: one app launch per build
+
+Every `bazel run //tools/boss/app-macos:Boss -- --capture-…` unzips a fresh
+ad-hoc-signed copy of Boss.app into a new temp directory, so macOS shows a
+"Verifying 'Boss'…" Gatekeeper window on the repo owner's screen. Launching
+once per screenshot variant interrupts their typing once per image.
+
+- Gather every image a change needs — all states, light/dark appearances,
+  window sizes, fixture inputs, and before/after where the binary is the
+  same — into one JSON plan and launch the app **once per build**:
+
+  ```sh
+  BOSS_SOCKET_PATH=/tmp/boss-shot-$(uuidgen).sock BOSS_ENGINE_AUTOSTART=0 \
+    bazel run //tools/boss/app-macos:Boss -- --capture-plan /tmp/captures.json
+  ```
+
+- Single-capture flags (`--capture-to`, `--capture-reveal-state`,
+  `--capture-appearance`, …) remain for a one-off image and run as a
+  one-entry plan. Do not loop them for variants.
+- Never leave a capture run running. Every run has an overall watchdog
+  (300s by default; plan `timeoutSeconds` or `--capture-timeout <seconds>`)
+  and exits non-zero with a message if it hangs.
+
+Plan entries support `output`, `revealState`, `appearance`, `size`,
+`after`, `briefMarkdown`, `cardJson`, `reviewFooter`, `attachmentImage`,
+`mergeStatusFile`, and `arguments` for the long tail of fixture flags. See
+`README.md` for a complete plan example.
+
 ## No modals for non-actionable status or errors
 
 **Never use a modal dialog for a non-actionable status or error message in the Boss macOS app** (one the user can do nothing about: engine busy/locked/retry errors, a reveal that failed, a doc pointer that is broken, a background save that hiccuped). Modals steal keyboard focus mid-typing, block every other control, and re-pop for each repeat of a message that arrives unprompted. Use inline, banner, or notification surfaces that don't steal focus, or just log it.

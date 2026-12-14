@@ -124,6 +124,55 @@ the grab. Optional `--capture-size=WxH` sets the content size so trailing
 toolbar items (Paused pill, notification bell) stay out of the overflow
 chevron at the default 1060-wide capture window.
 
+**Batch variants into one launch.** Every `bazel run … -- --capture-…`
+extracts a fresh ad-hoc-signed app, so macOS shows a "Verifying 'Boss'…"
+Gatekeeper prompt per launch. Gather every state, appearance, size, and
+fixture input into one JSON plan — including before/after pairs whose binary
+is unchanged — and launch once per build:
+
+```json
+{
+  "timeoutSeconds": 180,
+  "captures": [
+    {
+      "output": "/tmp/brief-light.png",
+      "revealState": "revision-brief",
+      "appearance": "light",
+      "briefMarkdown": "/tmp/brief.md"
+    },
+    {
+      "output": "/tmp/brief-dark.png",
+      "revealState": "revision-brief",
+      "appearance": "dark",
+      "briefMarkdown": "/tmp/brief.md"
+    },
+    {
+      "output": "/tmp/review.png",
+      "revealState": "merge-popover",
+      "size": "1400x900",
+      "cardJson": "/tmp/cards.json",
+      "arguments": ["--capture-review-footer=with-revision"]
+    }
+  ]
+}
+```
+
+```bash
+BOSS_SOCKET_PATH=/tmp/boss-shot-$ID.sock BOSS_ENGINE_AUTOSTART=0 \
+  bazel run //tools/boss/app-macos:Boss -- --capture-plan /tmp/captures.json
+```
+
+The app runs each entry sequentially in-process and exits after the last
+one. Entry fields: `output` (required), `revealState`, `appearance`,
+`size`, `after`, `briefMarkdown`, `cardJson`, `reviewFooter`,
+`attachmentImage`, `mergeStatusFile`, and `arguments` for the remaining
+fixture flags. Single-capture flags still work and run as a one-entry
+plan; do not loop them for variants.
+
+Every capture run has an overall watchdog: 300s by default, overridden by
+the plan's `timeoutSeconds` or `--capture-timeout <seconds>`. A hung run
+exits non-zero with a message rather than staying alive for hours.
+
 **Launch-guard contract:** `bazel run` of an `app-macos` target is allowed
 only when both `BOSS_SOCKET_PATH` is non-production and
 `BOSS_ENGINE_AUTOSTART=0`. Direct `/Applications/Boss.app`, `open -a Boss`,

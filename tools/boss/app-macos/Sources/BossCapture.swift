@@ -28,6 +28,13 @@ struct BossCaptureArgs: Equatable, Sendable {
     /// Optional `widthxheight` content size applied before the grab so
     /// trailing toolbar items stay out of the overflow chevron.
     var captureSize: CGSize?
+    /// JSON file containing a `BossCapturePlan`. When set, the app performs
+    /// every entry sequentially in one launch instead of one `--capture-to`
+    /// launch per image.
+    var capturePlan: String?
+    /// Overall capture watchdog in seconds. `nil` uses
+    /// `BossCapturePlan.defaultTimeout`.
+    var captureTimeout: TimeInterval?
     /// Validation errors for present-but-invalid capture flags (e.g. a typo in
     /// `--capture-appearance` or malformed `--capture-size`). Checked at
     /// capture startup so invalid flags fail loudly instead of silently
@@ -36,7 +43,10 @@ struct BossCaptureArgs: Equatable, Sendable {
 
     static let defaultCaptureAfter: TimeInterval = 0.6
 
-    static let shared: BossCaptureArgs = parse(CommandLine.arguments)
+    /// Parsed from the arguments of the capture currently running. A plan
+    /// swaps `CaptureInvocation.arguments` between entries, so per-entry
+    /// appearance, size, brief, and output all resolve through this value.
+    static var shared: BossCaptureArgs { parse(CaptureInvocation.arguments) }
 
     static func parse(_ arguments: [String]) -> BossCaptureArgs {
         var captureTo: String?
@@ -44,6 +54,8 @@ struct BossCaptureArgs: Equatable, Sendable {
         var captureBriefMarkdown: String?
         var captureAppearance: String?
         var captureSize: CGSize?
+        var capturePlan: String?
+        var captureTimeout: TimeInterval?
         var parseErrors: [String] = []
         var i = 1 // skip argv[0]
         while i < arguments.count {
@@ -136,7 +148,53 @@ struct BossCaptureArgs: Equatable, Sendable {
                 i += 1
                 continue
             }
+            if arg == "--capture-plan" {
+                if i + 1 < arguments.count {
+                    capturePlan = arguments[i + 1]
+                    i += 2
+                } else {
+                    parseErrors.append("missing value for --capture-plan: expected a JSON plan file path")
+                    i += 1
+                }
+                continue
+            }
+            if arg.hasPrefix("--capture-plan=") {
+                capturePlan = String(arg.dropFirst("--capture-plan=".count))
+                i += 1
+                continue
+            }
+            if arg == "--capture-timeout" {
+                if i + 1 < arguments.count {
+                    if let parsed = parseTimeout(arguments[i + 1]) {
+                        captureTimeout = parsed
+                    } else {
+                        parseErrors.append(
+                            "invalid --capture-timeout '\(arguments[i + 1])': expected finite seconds > 0"
+                        )
+                    }
+                    i += 2
+                } else {
+                    parseErrors.append("missing value for --capture-timeout: expected finite seconds > 0")
+                    i += 1
+                }
+                continue
+            }
+            if arg.hasPrefix("--capture-timeout=") {
+                let raw = String(arg.dropFirst("--capture-timeout=".count))
+                if let parsed = parseTimeout(raw) {
+                    captureTimeout = parsed
+                } else {
+                    parseErrors.append(
+                        "invalid --capture-timeout '\(raw)': expected finite seconds > 0"
+                    )
+                }
+                i += 1
+                continue
+            }
             i += 1
+        }
+        if capturePlan != nil, captureTo != nil {
+            parseErrors.append("use only one of --capture-plan or --capture-to")
         }
         return BossCaptureArgs(
             captureTo: captureTo,
@@ -144,11 +202,13 @@ struct BossCaptureArgs: Equatable, Sendable {
             captureBriefMarkdown: captureBriefMarkdown,
             captureAppearance: captureAppearance,
             captureSize: captureSize,
+            capturePlan: capturePlan,
+            captureTimeout: captureTimeout,
             parseErrors: parseErrors
         )
     }
 
-    var isCaptureMode: Bool { captureTo != nil }
+    var isCaptureMode: Bool { captureTo != nil || capturePlan != nil }
 
     var nsAppearance: NSAppearance? {
         switch captureAppearance {
@@ -166,7 +226,7 @@ struct BossCaptureArgs: Equatable, Sendable {
         NSApp.appearance = nsAppearance
     }
 
-    private static func normalizedAppearance(_ raw: String) -> String? {
+    static func normalizedAppearance(_ raw: String) -> String? {
         switch raw.lowercased() {
         case "dark": return "dark"
         case "light": return "light"
@@ -174,7 +234,7 @@ struct BossCaptureArgs: Equatable, Sendable {
         }
     }
 
-    private static func parseSize(_ raw: String) -> CGSize? {
+    static func parseSize(_ raw: String) -> CGSize? {
         let parts = raw.lowercased().split(separator: "x", omittingEmptySubsequences: false)
         guard parts.count == 2,
               let width = Double(parts[0]),
@@ -186,6 +246,11 @@ struct BossCaptureArgs: Equatable, Sendable {
         else { return nil }
         return CGSize(width: width, height: height)
     }
+
+    private static func parseTimeout(_ raw: String) -> TimeInterval? {
+        guard let value = TimeInterval(raw), value.isFinite, value > 0 else { return nil }
+        return value
+    }
 }
 
 /// In-process window capture via `cacheDisplay` — no ScreenCaptureKit,
@@ -195,6 +260,13 @@ struct BossCaptureArgs: Equatable, Sendable {
 /// titlebar / toolbar are included. Under SwiftUI `WindowGroup` the two
 /// views share identical bounds, so size cannot distinguish them.
 enum BossWindowCapture {
+    /// Identifier stamped on windows created by a capture entry, so a plan can
+    /// close them between entries without touching the app's own WindowGroup
+    /// window (which default `--capture-to` captures reuse).
+    static let ephemeralWindowIdentifier = NSUserInterfaceItemIdentifier(
+        "dev.spinyfin.bossmacapp.agent-capture.ephemeral"
+    )
+
     enum CaptureError: Error, CustomStringConvertible {
         case noWindow
         case noFrameView
@@ -232,7 +304,7 @@ enum BossWindowCapture {
     /// numerically, not just by eye.
     @MainActor
     static func dumpScrollOffsets(in view: NSView?, label: String) {
-        guard CommandLine.arguments.contains("--capture-dump-scroll"), let view else { return }
+        guard CaptureInvocation.arguments.contains("--capture-dump-scroll"), let view else { return }
         func walk(_ view: NSView) {
             if let scroll = view as? NSScrollView {
                 let r = scroll.documentVisibleRect
@@ -272,12 +344,24 @@ enum BossWindowCapture {
         }
         window.contentView?.layoutSubtreeIfNeeded()
         window.contentView?.superview?.layoutSubtreeIfNeeded()
-        try captureWindow(window, to: path)
+        // This is the app's own WindowGroup window, not a fixture window.
+        // A plan reuses it across entries, so it must not be tagged ephemeral.
+        try captureWindow(window, to: path, ephemeral: false)
     }
 
     /// Fixture captures must use their own window rather than a startup WindowGroup.
+    ///
+    /// `ephemeral` marks windows created for a single capture entry so the
+    /// plan runner can close them before the next entry; the app's own window
+    /// is preserved for default `--capture-to` reuse.
     @MainActor
-    static func captureWindow(_ window: NSWindow, to path: String) throws {
+    static func captureWindow(_ window: NSWindow, to path: String, ephemeral: Bool = true) throws {
+        guard BossEnginePaths.isIsolatedInstance else {
+            throw CaptureError.notIsolated
+        }
+        if ephemeral {
+            window.identifier = ephemeralWindowIdentifier
+        }
         let (_, rep) = try windowBitmap(window)
         try writeCapture(rep, window: window, to: path)
     }
@@ -332,6 +416,17 @@ enum BossWindowCapture {
         captureLog.notice(
             "wrote capture \(path, privacy: .public) \(rep.pixelsWide)x\(rep.pixelsHigh) nonBlank=\(fraction, format: .fixed(precision: 3)) windowVisible=\(window.isVisible)"
         )
+    }
+
+    /// Close fixture windows created by the previous plan entry. The app's
+    /// own WindowGroup window is never tagged ephemeral, so default
+    /// `--capture-to` entries keep reusing it.
+    @MainActor
+    static func closeEphemeralCaptureWindows() {
+        for window in NSApp.windows where window.identifier == ephemeralWindowIdentifier {
+            window.isReleasedWhenClosed = false
+            window.close()
+        }
     }
 
     /// Prefer a titled content window; fall back to any window with a contentView.

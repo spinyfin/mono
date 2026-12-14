@@ -35,7 +35,54 @@ after for each. If a state genuinely cannot be captured, name it and
 explain why in the PR body.
 
 To screenshot the real Boss UI quietly, launch an isolated capture
-instance (both env vars required):
+instance (both env vars required). **Batch every image into one capture
+plan and launch the app once per build — never once per screenshot.**
+Each `bazel run //tools/boss/app-macos:Boss -- --capture-…` unzips a fresh
+ad-hoc-signed copy of the app, which makes macOS show a "Verifying 'Boss'…"
+Gatekeeper window on the repo owner's screen. Three variants used to mean
+three prompts in a minute.
+
+Put all states, appearances, window sizes, fixture inputs, and output paths
+in one JSON plan. Include every before/after pair whose binary is unchanged:
+one launch covers all of them.
+
+```json
+{
+  "timeoutSeconds": 180,
+  "captures": [
+    {
+      "output": "/tmp/brief-light.png",
+      "revealState": "revision-brief",
+      "appearance": "light",
+      "briefMarkdown": "/tmp/brief.md"
+    },
+    {
+      "output": "/tmp/brief-dark.png",
+      "revealState": "revision-brief",
+      "appearance": "dark",
+      "briefMarkdown": "/tmp/brief.md"
+    },
+    {
+      "output": "/tmp/review-popover.png",
+      "revealState": "merge-popover",
+      "cardJson": "/tmp/cards.json"
+    }
+  ]
+}
+```
+
+```sh
+BOSS_SOCKET_PATH=/tmp/boss-shot-$(uuidgen).sock BOSS_ENGINE_AUTOSTART=0 \
+  bazel run //tools/boss/app-macos:Boss -- --capture-plan /tmp/captures.json
+```
+
+The app performs the captures sequentially in-process, writes each PNG,
+and exits. Every capture run is bounded by an overall timeout (300s by
+default; plan `timeoutSeconds`, or `--capture-timeout <seconds>`) and exits
+non-zero with a message if it hangs. Never leave a capture run running.
+
+When only one image is needed, the original single-capture flags still
+work — they run as a one-entry plan:
 
 ```sh
 BOSS_SOCKET_PATH=/tmp/boss-shot-$(uuidgen).sock BOSS_ENGINE_AUTOSTART=0 \
@@ -44,7 +91,7 @@ BOSS_SOCKET_PATH=/tmp/boss-shot-$(uuidgen).sock BOSS_ENGINE_AUTOSTART=0 \
 
 The instance renders itself in-process via `cacheDisplay` and exits;
 it never shows a window, never takes focus, and needs no
-screen-recording permission. Read the PNG back and state in the PR
+screen-recording permission. Read the PNGs back and state in the PR
 what you verified and what you could not.
 
 Deliver screenshots with `"$BOSS_BIN" attach /tmp/shot.png --caption "<what it shows>"`,

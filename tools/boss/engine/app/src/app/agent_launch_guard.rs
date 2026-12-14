@@ -187,7 +187,9 @@ impl std::fmt::Display for AgentLaunchRefusal {
              the real Boss UI quietly, launch an isolated capture instance instead: \
              BOSS_SOCKET_PATH=/tmp/boss-shot-<id>.sock BOSS_ENGINE_AUTOSTART=0 bazel run \
              //tools/boss/app-macos:Boss -- --capture-to <path>.png (never-ordered window, no \
-             focus theft, no screen-recording permission)."
+             focus theft, no screen-recording permission). For multiple variants, put them all \
+             in a --capture-plan <file> and launch once per build so each image does not \
+             trigger its own Gatekeeper prompt."
         )
     }
 }

@@ -602,29 +602,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Agent-capture path: self-render via cacheDisplay and exit.
         // Never ordered front, never takes focus, no screen-recording grant.
-        // Appearance is applied here so SwiftUI's first layout already
-        // matches `--capture-appearance` rather than flipping after delay.
-        if BossCaptureArgs.shared.isCaptureMode, !BossCaptureArgs.shared.parseErrors.isEmpty {
-            BossWindowCapture.failWithInvalidArguments(BossCaptureArgs.shared.parseErrors)
+        // One launch may carry a whole capture plan; the runner applies
+        // appearance per entry before SwiftUI's first layout for that entry.
+        startCaptureIfRequested()
+    }
+
+    /// Build and start the capture plan for this launch. Existing
+    /// `--capture-to` flags are replayed as a one-entry plan; `--capture-plan`
+    /// runs every entry in-process so one `bazel run` produces all variants.
+    private func startCaptureIfRequested() {
+        let launchArgs = BossCaptureArgs.shared
+        guard launchArgs.isCaptureMode else { return }
+        if !launchArgs.parseErrors.isEmpty {
+            BossWindowCapture.failWithInvalidArguments(launchArgs.parseErrors)
         }
-        BossCaptureArgs.shared.applyAppearanceIfRequested()
+
+        var plan: BossCapturePlan
+        if let planPath = launchArgs.capturePlan {
+            do {
+                plan = try BossCapturePlan.load(path: planPath)
+            } catch {
+                fputs("Boss capture: \(error)\n", stderr)
+                exit(1)
+            }
+            if let timeoutOverride = launchArgs.captureTimeout {
+                plan.timeout = timeoutOverride
+            }
+        } else {
+            plan = BossCapturePlan.singleCapture(
+                arguments: CaptureInvocation.processArguments,
+                timeout: launchArgs.captureTimeout
+            )
+        }
+
+        let runner = BossCapturePlanRunner(
+            plan: plan,
+            hooks: BossCapturePlanRunner.Hooks(
+                dispatch: { [weak self] entry in
+                    self?.dispatchCaptureEntry(entry)
+                },
+                cleanup: { [weak self] in
+                    BossWindowCapture.closeEphemeralCaptureWindows()
+                    // SettingsWindowController caches its window; drop it
+                    // so a later --capture-settings entry builds a fresh one
+                    // instead of reusing the fixture window just closed.
+                    self?.settingsController = nil
+                },
+                finish: { code in
+                    if code == 0 {
+                        NSApp.terminate(nil)
+                    } else {
+                        exit(code)
+                    }
+                },
+                timeoutExit: { message in
+                    fputs("Boss capture: \(message)\n", stderr)
+                    exit(1)
+                }
+            )
+        )
+        BossCapturePlanRunner.shared = runner
+        runner.start()
+    }
+
+    /// Dispatch one entry using the same capture-family selection the app used
+    /// for a single `--capture-to` launch. `CaptureInvocation` has already been
+    /// set to this entry's argv by the runner.
+    private func dispatchCaptureEntry(_: BossCapturePlanEntry) {
+        let args = BossCaptureArgs.shared
+        if !args.parseErrors.isEmpty {
+            BossWindowCapture.failWithInvalidArguments(args.parseErrors)
+        }
+        args.applyAppearanceIfRequested()
         if BossRevealCapture.state != nil {
             BossRevealCapture.start(updateModel: updateModel)
-        } else if let path = BossCaptureArgs.shared.captureTo {
+        } else if let path = args.captureTo {
             if BossSettingsCapture.enabled {
-                BossSettingsCapture.schedule(delegate: self, to: path, after: BossCaptureArgs.shared.captureAfter)
+                BossSettingsCapture.schedule(delegate: self, to: path, after: args.captureAfter)
             } else if BossMetricsCapture.enabled {
-                BossMetricsCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
+                BossMetricsCapture.schedule(to: path, after: args.captureAfter)
             } else if TokenUsageCapture.enabled {
-                TokenUsageCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
+                TokenUsageCapture.schedule(to: path, after: args.captureAfter)
             } else if BossGatekeeperDigestCapture.enabled {
-                BossGatekeeperDigestCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
+                BossGatekeeperDigestCapture.schedule(to: path, after: args.captureAfter)
             } else {
-                BossWindowCapture.scheduleCapture(
-                    to: path,
-                    after: BossCaptureArgs.shared.captureAfter
-                )
+                BossWindowCapture.scheduleCapture(to: path, after: args.captureAfter)
             }
+        } else {
+            fputs("Boss capture: entry has no output path\n", stderr)
+            exit(1)
         }
     }
 
@@ -637,6 +703,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Capture code calls NSApp.terminate(nil) after each shot. During a
+        // plan, consume that request so the next entry can run in-process.
+        if BossCapturePlanRunner.shared?.interceptTerminate() == true {
+            UpdateLifecycle.recordStartup("should-terminate", stage: "capture-next")
+            return .terminateCancel
+        }
         isTerminating = true
         UpdateLifecycle.recordStartup("should-terminate", stage: "quit")
         UpdateLifecycle.recordStartup("reply", stage: "quit", detail: ["reply": "terminate-now"])
@@ -670,8 +742,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Keep the app available from the Dock when its last window closes while
     /// workers are active. Explicit quit always terminates the app immediately.
+    /// A capture plan deliberately closes fixture windows between entries;
+    /// that must not auto-terminate the app before the next entry runs.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        (liveWorkerStates?.activeAgentCount ?? 0) == 0
+        if BossCapturePlanRunner.shared?.isActive == true { return false }
+        return (liveWorkerStates?.activeAgentCount ?? 0) == 0
     }
 }
 

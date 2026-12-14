@@ -500,6 +500,8 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     "//tools/boss/app-macos:Boss -- --capture-to <path>.png. The instance renders itself in-process ",
     "via cacheDisplay and exits; it never shows a window, never takes focus, and needs no ",
     "screen-recording permission. Read the PNG back and state in the PR what you verified. ",
+    "For multiple variants, put them all in a --capture-plan <file> and launch once per build ",
+    "so each image does not trigger its own Gatekeeper prompt. ",
     "Building and testing are unaffected (bazel build, bazel test).')\n",
     "    _block(msg)\n",
     // Fail closed on a PATH lookup of `boss`/`cube`, and on any invocation
