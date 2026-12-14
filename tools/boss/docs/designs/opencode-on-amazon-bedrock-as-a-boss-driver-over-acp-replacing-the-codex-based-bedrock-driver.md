@@ -17,6 +17,7 @@ Replace `CodexDriver::new(CodexProvider::Bedrock)` behind the existing `"bedrock
 2. **Subagents stay enabled, protected by a 1-worker default cap and a local Bedrock plugin.** Per the repo owner's 2026-12-14 decision, `opencode` `task` subagents remain enabled (`"task"` is not denied). A Boss-owned local `opencode` plugin (`boss-bedrock-plugin.mjs`) scrubs `AWS_BEARER_TOKEN_BEDROCK` from every tool subshell (`shell.env`), enforces Boss's `PreToolUse` safety guards across both root and subagent tool calls, emits deduplicated 4-class token usage (`usage.jsonl`) and per-attempt HTTP `429` telemetry (`throttle-events.jsonl`), and adds full-jitter transport `429` retries (`auth.loader`) underneath `opencode`'s 5-retry `SessionProcessor` loop.
 3. **Capacity limiting lands in today's `work-db` routing and projects into the in-flight router.** Generalize Kiro's adaptive per-driver concurrency limiter (`tools/boss/engine/work-db/src/kiro_concurrency.rs`, `mono#4735`) so `"bedrock"` defaults to a configurable hard cap of **`1` concurrent worker**, overflowing excess unpinned launches onto remaining eligible drivers (`REASON_ALLOCATION_OVERFLOW`) rather than queueing, and stepping up above `1` (when `max_limit > 1` is configured) **only** after sustained active low-`429` execution—never from idle wall-clock silence.
 4. **Reversible cutover on `"bedrock"`, followed by post-trial retirement of `CodexProvider::Bedrock`.** Reuse the existing `DriverTrafficSplit.bedrock` share (default `0%`), `bedrock_traffic_allocation` kill switch, and `APIKeyStore` bearer-token file (`~/Library/Application Support/Boss/bedrock-bearer-token`). Gate `OpencodeBedrockDriver` on the `"bedrock"` slug behind a default-on `bedrock_opencode_acp` kill switch that restores `CodexDriver(CodexProvider::Bedrock)` immediately at runtime if turned off during rollout, validate on a default-off 5% `RouteTrialSpec` (`bedrock_opencode_trial_5pct`) with explicit quantitative pass criteria, and delete `CodexProvider::Bedrock` in a dedicated post-trial cleanup PR once those criteria pass.
+5. **`opencode` `1.19.6` recommended over Goose `1.63.0` for v1, behind a runtime-agnostic ACP worker spine.** Primary-source inspection of Goose `v1.63.0` (`aaif-goose/goose`, Apache-2.0) confirms a mature Rust ACP v1 server, native `AWS_BEARER_TOKEN_BEDROCK` ConverseStream support, `6`-retry Bedrock `429` exponential backoff, and subagent `PreToolUse` hook inheritance (`## Runtime evaluation: Goose vs opencode`). We still recommend `opencode` `1.19.6` for v1 because it already carries `5,822` measured AWS Bedrock exchanges with zero failures and CloudWatch-exact `97.1%–98.5%` cache-read hit rates, emits both 4-class `usage.jsonl` and `x-amzn-requestid` `throttle-events.jsonl` sidecars in-process (whereas Goose's ACP `UsageUpdate` strips cache tokens and its lean `goose-acp` release artifact compiles out `aws-providers`), and shares `mono`'s pinned Bun ACP packaging path—while `tools/boss/engine/acp-worker`, engine `ControlVerbs`, and the 10-PR implementation breakdown remain valid for either runtime with subagents kept enabled.
 
 ## Goals
 
@@ -90,6 +91,78 @@ Both are rejected:
 
 - **Parallel slug contradicts the owner decision and churns the 7-way split schema.** Adding an eighth field to `DriverTrafficSplit` (`tools/boss/protocol/src/types/driver_split.rs:113-134`) touches protocol wire validation, `work-db`, `bossctl`, and `app-macos` steppers only to delete `"bedrock"` immediately afterward, and violates the 2026-12-14 ruling ("no parallel second Bedrock driver"). Cutting `"bedrock"` over directly preserves the seventh bucket (`0%` default), `bedrock_traffic_allocation`, and `APIKeyStore.bedrockBearerTokenAccount`.
 - **`engine/router` has no live dispatch callers yet and requires a safe fallback path.** At baseline `b52a3b3befc6`, `tools/boss/engine/router/src/lib.rs:4` states _"It has no engine callers"_, and the router design (`router-automatic-driver-model-and-effort-allocation-for-all-work.md:23`) mandates shadow collection before per-scope default-off enforcement flags turn on—with `work-db/src/driver_allocation.rs` remaining the runtime kill-switch fallback. Landing Bedrock's `1`-worker cap only in `engine/router` would leave today's live dispatch (and any future router kill-switch fallback) uncapped, triggering multi-worker `429` saturation. Kiro's adaptive limiter (`mono#4735`) already proved the pattern in `work-db/src/driver_allocation.rs`.
+
+## Runtime evaluation: Goose vs opencode
+
+Before freezing `opencode` `1.19.6` as the worker runtime behind `boss-agent-host`, we audited **Goose**—originally created by Block and contributed to the Linux Foundation's Agentic AI Foundation (`github.com/aaif-goose/goose`, audited at release tag `v1.63.0` published `2026-12-10` and `main` commit `6c4ab23bb976` on `2026-12-14`)—directly against its upstream Rust source, Cargo manifests, documentation, and GitHub release workflows, comparing it dimension by dimension with `opencode` `1.19.6` (`github.com/anomalyco/opencode`).
+
+### Side-by-side comparison across the nine evaluation criteria
+
+| Dimension                                                               | `opencode` `1.19.6` (**recommended v1 runtime**)                                                                                                                                                                                                                                                                                                                                                             | Goose `1.63.0` (`aaif-goose/goose`, evaluated alternative)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. ACP support & maturity**                                           | Built-in `opencode acp` stdio JSON-RPC server (ACP v1) in the main binary. Secondary surface relative to `opencode` TUI/`run`; three wire details (`session/new` title side-request suppression, truncated-output bash exit codes, and `tool.execute.before` subagent coverage over ACP) are unmeasured and gated on Task 1's `boss-acp-probe` contract test.                                                | First-class Rust ACP v1 server (`goose acp --with-builtin developer`, `agent-client-protocol` `2.2.0` / schema `=1.9.1`, `crates/goose/src/acp/`), used as Goose Desktop's own backend since `2026-04`. Supports `initialize`, `session/new` (`_meta.title`), `session/prompt`, `session/cancel`, `session/close`, `session/set_config_option`, and `StopReason::MaxTokens`, and preserves integer `ShellOutput.exit_code` in `ToolCallUpdate.raw_output` even when output is truncated.                                                                                                                                                                                   |
+| **2. Amazon Bedrock provider (`global.amazon.ergo-1.0` & bearer auth)** | Native `amazon-bedrock` (`@ai-sdk/amazon-bedrock` `4.0.166`) over ConverseStream. Authenticates directly from `AWS_BEARER_TOKEN_BEDROCK` without SigV4. Live-qualified across `5,822` real requests on `global.amazon.ergo-1.0` (`us-east-2`) with `97.1%–98.5%` cache-read hit rates (`mono#4857`, `mono#4882`, `mono#4906`). Needs `small_model` pinned and `shell.env` plugin scrubbing.                  | Native Rust `aws_bedrock` (`aws-sdk-bedrockruntime =1.143.0`, `crates/goose/src/providers/bedrock.rs`). Natively supports `AWS_BEARER_TOKEN_BEDROCK` via `HTTP_BEARER_AUTH_SCHEME_ID` (`bedrock.rs:250-311`) and keeps the token out of `std::env` when loaded from `0600` `secrets.yaml` (`bedrock.rs:240-248`). Routes uncatalogued `global.amazon.ergo-1.0` to ConverseStream (`bedrock.rs:178-187`), **but** defaults `GOOSE_CONTEXT_LIMIT` to `128,000` / `GOOSE_AUTO_COMPACT_TOKEN_LIMIT` to `225,000`, omits wire `maxTokens` unless `GOOSE_MAX_TOKENS` is set, and skips `CachePoint` on non-Anthropic models (`bedrock.rs:376-383`, unmeasured live on Ergo 1.0). |
+| **3. Bedrock HTTP `429` throttling retry/backoff (decisive property)**  | **Live-proven:** `SessionProcessor` retries `429` up to `5` times (`2.0–2.5 s` .. `32.0–40.0 s`; `62.0–77.5 s` budget), surviving `19.0%–26.0%` `429` rates with **`0` session failures** (`mono#4857`–`#4906`). `boss-bedrock-plugin.mjs` (`auth.loader`) adds `6` full-jitter transport retries underneath and writes structured `throttle-events.jsonl` (`x-amzn-requestid`, streak, backoff) in-process. | **Source-verified strong backoff, unmeasured live on Ergo 1.0:** Maps `ThrottlingException` to retryable `ProviderError::RateLimitExceeded` (`bedrock.rs:1241-1246`) with Bedrock-specific defaults of **`6` outer retries** (`2 s` base, `2.0×` multiplier, `120 s` cap, `±20%` jitter; **`100.8–151.2 s` budget**), tunable via `BEDROCK_MAX_RETRIES` (`bedrock.rs:189-193, 351-374`). **Two caveats:** (a) inner `aws_config` `RetryConfig::standard()` multiplies attempts `3×` unless `AWS_MAX_ATTEMPTS=1` is set; (b) no transport hook exists to emit `throttle-events.jsonl` or `x-amzn-requestid` without log scraping or a localhost HTTP relay.                 |
+| **4. Subagents (kept enabled either way)**                              | Native `task` subagents (`"permission": { "task": "allow" }`), already exercised on live Ergo 1.0 coding runs (`mono#4882`). No built-in cap on parallel `task` fan-out per turn (mitigated by `1`-worker global cap + `auth.loader` retries/pacing); `PreToolUse` guard coverage relies on `boss-bedrock-plugin.mjs` (`tool.execute.before`).                                                               | Native internal `delegate` subagents and YAML subrecipes (`crates/goose/src/agents/subagent_handler.rs`), enabled automatically in `GOOSE_MODE=auto`. Exposes declarative **`GOOSE_MAX_CONCURRENT_SUBAGENTS`** (default `5`, tunable to `1`) and `GOOSE_SUBAGENT_MAX_TURNS`, and unit-tests parent `PreToolUse` Open Plugins hook inheritance (`"on_failure": "block"`) across subagent `shell` calls (`agent_reply.rs:878-934`).                                                                                                                                                                                                                                          |
+| **5. Headless operation & early-termination risks**                     | Persistent `opencode acp` daemon isolated via `XDG_*`, `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_MODELS_FETCH=1`, and `"question": "deny"`. Zero premature exits across `557+` turns at `32,000` wire `maxTokens`; `acp-worker` adds `stopReason == "max_tokens"` continuation.                                                                                                                     | Persistent `goose acp` daemon (`GOOSE_MODE=auto`, `GOOSE_MAX_TURNS=1000` default). Requires **`GOOSE_DISABLE_KEYRING=1`** (to prevent macOS Keychain unlock dialogs from `system-keyring`), `GOOSE_PATH_ROOT` isolation, `GOOSE_DISABLE_SESSION_NAMING=true`, and `GOOSE_TELEMETRY_OFF=1`. Cleanly flags `StopReason::MaxTokens` and fails truncated tool-call JSON safely (`bedrock.rs:708-724, 911-964`).                                                                                                                                                                                                                                                                |
+| **6. Hermetic Bazel packaging & patch-build cost**                      | Single self-contained `opencode-darwin-{arm64,x64}` binary (SHA-256 already pinned in `mono#4857`), codesigned with `//tools/boss/claude-agent-acp:compile.bzl` Bun JIT entitlements (`mono#4871`). Extends via plain `.mjs` plugin without recompiling; fallback source patches reuse `mono`'s pinned `@acp_bun_*` toolchain.                                                                               | **Packaging trap:** Goose's lean `goose-acp-{aarch64,x86_64}-apple-darwin.tar.gz` archive builds with `--no-default-features` **excluding `aws-providers`** (`.github/workflows/build-acp.yml:86-90`), so it lacks Bedrock support. Boss must bundle the full `goose-*.tar.bz2` CLI (native Mach-O, no JIT entitlements, but includes `llama-cpp-2`/`candle`/`tree-sitter`), and any emergency source patch requires a 17-crate Rust `1.95.0` + C/C++ `*-sys` build graph not present in `mono`.                                                                                                                                                                           |
+| **7. Usage & 4-class Bedrock cost reporting**                           | Exact net `input`, `cache.write`, `cache.read`, and `output` integers verified 1-to-1 against CloudWatch (`mono#4857`), written as an append-only `0600` `<opencode_home>/usage.jsonl` sidecar across root, `task` subagent, and compaction calls (`InputConvention::Net`).                                                                                                                                  | Extracts all 4 token classes (`formats/bedrock.rs:641-653`, converting `input_tokens` to **gross** `uncached + cache_read + cache_write`) into SQLite `usage_ledger` across parent and recursive `parent_session_id` subagents (`session_manager.rs:2784-2845`), **but strips `cache_read` and `cache_write` from ACP `PromptResponse.usage` and `UsageUpdate`** (`acp/server.rs:775-845`). Pricing ACP wire usage directly would overstate Bedrock cost ~14×; `NativeUsage` must query `<goose_home>/data/sessions/sessions.db`.                                                                                                                                          |
+| **8. Licence**                                                          | **MIT** (`anomalyco/opencode`) — permissive; bundle unmodified `LICENSE` in `Boss.app`.                                                                                                                                                                                                                                                                                                                      | **Apache-2.0** (`aaif-goose/goose`, `Cargo.toml:12`, `LICENSE`) — permissive with explicit patent grant; matches `codex-agent-acp` / `claude-agent-acp` Apache-2.0 bundling in `Boss.app`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **9. Project activity**                                                 | Very active (`233.1k` stars, `32.0k` forks, daily commits through `2026-12-14`, active `v1.x`/`v2.5.x` releases plus `cli-rs` preview port). Immutable `1.19.6` pin insulates Boss from upstream `v2.x` churn.                                                                                                                                                                                               | Very active (`57.7k` stars, `6.8k` forks, ~weekly minor releases through `v1.63.0` on `2026-12-10`, daily commits through `2026-12-14`), backed by Block and vendor-neutral Linux Foundation AAIF governance.                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+### Source-verified findings on Goose (`v1.63.0`)
+
+1. **ACP maturity and wire fidelity (`crates/goose/src/acp/`):**
+   - Unlike agents where ACP is an external wrapper, Goose Desktop migrated onto Goose's native Rust ACP server (`agent-client-protocol` `2.2.0`, `agent-client-protocol-schema =1.9.1`). Invoking `goose acp --with-builtin developer` (`crates/goose-cli/src/cli.rs:848-863`) speaks ACP v1 over stdio and implements `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/close` (`CloseSessionRequest`), and `session/set_config_option` (`provider`, `model`, `mode`, `thinking_effort`) (`acp/server/dispatch.rs:30-200, 422`).
+   - Passing a client title in `session/new` `_meta` records `user_set_name = true` (`acp/server/new_session.rs:33-36, 58-61`), and `GOOSE_DISABLE_SESSION_NAMING=true` (`documentation/docs/guides/environment-variables.md:142`) independently suppresses background session-naming model calls. Goose also has per-tool-call and tool-chain LLM label enrichment (`crates/goose/src/tool_call_labels.rs:30-105`), which would otherwise multiply Bedrock request rates on every tool call, **but source inspection confirms it is gated off unless the ACP client explicitly opts in via `_meta`** (`requests_tool_call_label_enrichment()` defaults to `false` in `acp/server.rs:997-1002, 1484, 1514`).
+   - Goose's built-in `ShellTool` (`crates/goose/src/agents/platform_extensions/developer/shell.rs:204-227, 315-380`) serializes `ShellOutput { stdout, stderr, exit_code: Option<i32>, timed_out, output_truncated, ... }` into MCP `structured_content`, which `tool_call_update_fields_from_response` (`acp/server/tool_calls/conversion.rs:296-314`) forwards verbatim into `ToolCallUpdate.raw_output`—proving from source that integer command exit codes survive output truncation (`Capability::CommandOutcomeObservation`).
+2. **Amazon Bedrock provider, bearer-token hygiene, and uncatalogued `global.amazon.ergo-1.0` traps (`crates/goose/src/providers/bedrock.rs`):**
+   - `BedrockProvider::from_env` (`bedrock.rs:250-314`) natively supports `AWS_BEARER_TOKEN_BEDROCK` (requiring `AWS_REGION`, e.g. `us-east-2`) by configuring `aws_sdk_bedrockruntime::Config` with `.bearer_token(Token::new(token, None))` and `.auth_scheme_preference([HTTP_BEARER_AUTH_SCHEME_ID])`, skipping SigV4 credential providers completely (`crates/goose/tests/providers.rs:829-835`). When `GOOSE_DISABLE_KEYRING=1` and `GOOSE_PATH_ROOT=<goose_home>` are set, `AWS_BEARER_TOKEN_BEDROCK` can live exclusively in `<goose_home>/config/secrets.yaml` (`0600`): `BedrockProvider::from_env` (`bedrock.rs:240-248`) **explicitly filters `AWS_BEARER_TOKEN_BEDROCK` out when re-exporting `AWS_*` keys to `std::env`**, keeping the bearer token out of child `shell` tool environments without a shell-env plugin.
+   - `BEDROCK_MODEL_TABLE` (`bedrock.rs:59-144`) lists Anthropic Claude, `openai.gpt-5.*`, and `google.gemma-4-*` entries, not `global.amazon.ergo-1.0`. Because `mantle_model_id("global.amazon.ergo-1.0")` returns `None` (`bedrock.rs:178-187`), Goose routes `global.amazon.ergo-1.0` to `ConverseStream` (`POST /model/global.amazon.ergo-1.0/converse-stream`). However, **three defaults for uncatalogued Bedrock models require explicit overrides**:
+     1. _Premature `~102.4k` auto-compaction:_ Uncatalogued models fall back to `GOOSE_CONTEXT_LIMIT = 128,000` (`environment-variables.md:237`) and `GOOSE_AUTO_COMPACT_TOKEN_LIMIT = 225,000` at `GOOSE_AUTO_COMPACT_THRESHOLD = 0.8` (`environment-variables.md:155-156`), compacting near `102,400` tokens—the exact `~100k` compaction cliff measured in `mono#4882` (`3.6×` higher cost and `34.0%` `429`s). Both `GOOSE_CONTEXT_LIMIT=1048568` and `GOOSE_AUTO_COMPACT_TOKEN_LIMIT=1016568` must be set.
+     2. _Unset wire `maxTokens`:_ `bedrock_inference_config` (`crates/goose/src/providers/formats/bedrock.rs:125-149`) sends `inferenceConfig.maxTokens` only when `GOOSE_MAX_TOKENS` is explicitly configured; `GOOSE_MAX_TOKENS=32000` must be set to match the truncation-free `32,000` wire limit proven in `mono#4882`.
+     3. _No explicit `CachePoint` injection on non-Anthropic models:_ `should_enable_caching` (`bedrock.rs:376-383`) checks `BEDROCK_ENABLE_CACHING && model.model_name.contains("anthropic.claude")`, so Goose never attaches `CachePoint` blocks on `global.amazon.ergo-1.0`. While `opencode` (`@ai-sdk/amazon-bedrock`) likewise sent no `cachePoint` options in `mono#4857` and still achieved `97.1%–98.5%` automatic Mantle prefix-cache reads (`USE2-amazon.ergo-1.0-mantle-cache-read-tokens-global-standard`), Goose's actual cache-read share on `global.amazon.ergo-1.0` has not yet been measured against live Bedrock.
+3. **HTTP `429` throttling survival and telemetry (`bedrock.rs` + `crates/oi-kit-provider-types/src/retry.rs`):**
+   - Goose does **not** share Codex CLI's zero-retry defect. `map_converse_stream_error` (`bedrock.rs:1239-1246`) maps `ConverseStreamError::ThrottlingException` to `ProviderError::RateLimitExceeded { retry_delay: None }`, and `BedrockProvider` overrides Goose's generic 3-retry default with **`BEDROCK_DEFAULT_MAX_RETRIES = 6`** (`7` outer attempts), `2,000 ms` initial delay, `2.0×` exponential multiplier, `120,000 ms` cap, and `0.8..1.2×` uniform jitter (`bedrock.rs:189-193, 351-374`; `retry.rs:71-88`)—giving `1.6–2.4 s`, `3.2–4.8 s`, `6.4–9.6 s`, `12.8–19.2 s`, `25.6–38.4 s`, and `51.2–76.8 s` (**`100.8–151.2 s` total wait budget per turn**, declaratively extensible via `BEDROCK_MAX_RETRIES=8..10`).
+   - **Two source-level caveats affect Boss's throttling architecture:** First, `aws_config::defaults(BehaviorVersion::latest())` (`bedrock.rs:270`) leaves the AWS Rust SDK's inner `RetryConfig::standard()` (`3` attempts) active inside each outer Goose attempt (`7 × 3 = 21` total HTTP attempts, firing rapid `~1 s` inner retries into an exhausted RPM bucket) unless **`AWS_MAX_ATTEMPTS=1`** is set. Second, Goose has no in-process transport hook equivalent to `opencode`'s `auth.loader`: in-flight `429` retries emit only `tracing::warn!("Request failed, retrying ({}/{}): {:?}", ...)` (`retry.rs:238`) with no structured `throttle-events.jsonl` or `x-amzn-requestid` sidecar unless Boss either scrapes Goose's tracing logs or points `AWS_ENDPOINT_URL_BEDROCK_RUNTIME` at a lightweight localhost telemetry forwarder.
+4. **Subagents, `PreToolUse` hooks, headless safety, packaging, and 4-class cost accounting:**
+   - _Subagents & hooks:_ Goose's `delegate` subagents (`crates/goose/src/agents/subagent_handler.rs`) stay enabled in `GOOSE_MODE=auto`, can be concurrency-capped declaratively via `GOOSE_MAX_CONCURRENT_SUBAGENTS=1` (default `5`, `environment-variables.md:139`), and inherit parent Open Plugins `PreToolUse` command hooks (`<GOOSE_PATH_ROOT>/.agents/plugins/<plugin>/hooks/hooks.json` with `exit 2` denial and `"on_failure": "block"` fail-closed semantics, verified by `a_subagent_runs_the_parents_hooks_and_is_released_when_it_finishes` in `crates/goose/src/agents/state_machine/tests/agent_reply.rs:878-934`). Tool names in Goose hook payloads use bare identifiers (`shell`, `write`, `edit`, `tree` in `documentation/docs/guides/context-engineering/hooks.md:232-239`), requiring a thin schema adapter in front of Boss's `PreToolUse` scripts.
+   - _Bazel packaging split:_ `.github/workflows/build-acp.yml:86-90` compiles the lean `goose-acp-{aarch64,x86_64}-apple-darwin.tar.gz` release asset with `--no-default-features --features rustls-tls,system-keyring,online-model-meta,live-voice,zstd/thin`, **omitting `aws-providers`** (`crates/goose/Cargo.toml:48-55`). Packaging Goose for Bedrock therefore requires the full `goose-{aarch64,x86_64}-apple-darwin.tar.bz2` CLI archive (`.github/workflows/bundle-macos.yml:136-180`), and any in-repo source patch would have to build a 17-crate Rust `1.95.0` workspace (`Cargo.toml:10`) with C/C++ `*-sys` dependencies (`llama-cpp-sys-2`, `tree-sitter-*`, `aws-lc-sys`) and a git `[patch.crates-io]` override (`cudaforge`, `Cargo.toml:108-109`).
+   - _4-class token accounting:_ `from_bedrock_usage` (`formats/bedrock.rs:641-653`) folds `cache_read` and `cache_write` into **gross** `input_tokens` while recording all four columns in SQLite `usage_ledger` (`<GOOSE_PATH_ROOT>/data/sessions/sessions.db`, summed recursively across `parent_session_id` subagents in `crates/goose/src/session/session_manager.rs:1237-1251, 2784-2845`). Because Goose's ACP `PromptResponse.usage` and `UsageUpdate` (`acp/server.rs:775-845`) omit `cache_read` and `cache_write`—which would overstate Ergo 1.0 cost ~14× (`$14.96` vs `$1.04` on `mono#4857` `run_b1`) if gross input were billed at `$1.00 / 1M`—a Goose driver must read `usage_ledger` from an immutable copy/read-only view of `sessions.db` rather than relying on ACP wire usage frames.
+
+### Runtime recommendation
+
+**Recommend `opencode` `1.19.6` as the v1 runtime for `DRIVER_SLUG_BEDROCK`, while keeping `tools/boss/engine/acp-worker`, engine `ControlVerbs`, and the 10-PR task breakdown runtime-agnostic so Goose `1.63.0+` remains a clean fallback.**
+
+Three concrete, checkable reasons decide the v1 choice in favor of `opencode` `1.19.6`:
+
+1. **Live empirical proof on `global.amazon.ergo-1.0` already exists for `opencode` (`5,822` exchanges, `0` session failures) and does not yet exist for Goose.** Across `mono#4857`, `mono#4882`, and `mono#4906`, `opencode` `1.19.6` is already proven against real AWS Bedrock front-door throttling (`9.4%–26.0%` `429`s) and CloudWatch-reconciled `97.1%–98.5%` prompt-cache read hit rates. Selecting Goose today would either ship unmeasured cache-hit and nested-SDK-retry assumptions or block Task 1 behind a fourth live AWS qualification spike.
+2. **In-process `usage.jsonl` and `throttle-events.jsonl` sidecars avoid cross-process SQLite reads and extra localhost proxies.** `opencode`'s 45-line `boss-bedrock-plugin.mjs` (`auth.loader` + `step-finish`, already verified in `mono#4857`) produces both 4-class net token records and per-attempt `429` / `x-amzn-requestid` records directly inside the worker process, matching Boss's existing append-only JSONL tail ingesters (`run_cost/native.rs` and `worker_throttle.rs`). Goose strips cache tokens from ACP messages (forcing SQLite `sessions.db` `usage_ledger` reads) and exposes no transport hook for `x-amzn-requestid` `429` telemetry (requiring tracing-log parsing or a localhost `AWS_ENDPOINT_URL_BEDROCK_RUNTIME` relay).
+3. **Lower Bazel packaging and emergency-patch friction in `mono`.** `opencode` `1.19.6` is already SHA-256-pinned from `mono#4857`, adapts behavior via plain `.mjs` files without recompilation, and shares `//tools/boss/claude-agent-acp:source.bzl` + `compile.bzl` (`@acp_bun_*`) if an upstream source patch is ever required—whereas Goose's lean `goose-acp` artifact omits `aws-providers` and patching full `goose` in Bazel would pull in a 17-crate Rust `1.95.0` + C/C++ `llama-cpp-sys-2` build graph.
+
+**When Goose should be picked instead:** Goose is genuinely stronger on native Rust ACP maturity (including guaranteed integer `ShellOutput.exit_code` on truncated output), non-env `secrets.yaml` bearer-token isolation, declarative subagent concurrency limiting (`GOOSE_MAX_CONCURRENT_SUBAGENTS=1`), source-tested Open Plugins `PreToolUse` hook inheritance across subagents, and Linux Foundation AAIF Apache-2.0 governance. If Task 1's hermetic `boss-acp-probe` contract test uncovers a blocker in `opencode acp` (for example, `tool.execute.before` failing to intercept `task` subagent tool calls over ACP, or an unsuppressible Turn 1 side request that plugins cannot block), or if the repo owner prefers a pure-Rust Apache-2.0 runtime before Task 1 lands, Boss should run the 40-minute Goose qualification spike below and swap Task 1 / Task 4 / Task 5 to Goose without altering the rest of the project plan.
+
+### What a short Goose qualification spike on the existing Bedrock harness would measure
+
+Static source and docs settle Goose's licence, binary feature flags, ACP method table, `AWS_BEARER_TOKEN_BEDROCK` auth path, outer retry math, and SQLite `usage_ledger` schema, **but cannot settle three live runtime interactions**. Reusing the exact `mono#4857` / `mono#4882` / `mono#4906` harness (the non-buffering `127.0.0.1` TLS ConverseStream telemetry relay forwarding to `bedrock-runtime.us-east-2.amazonaws.com` with `Authorization` redaction, local-only APFS copy-on-write `mono` scratch clones, and the 7-milestone `brief_a.md` Rust + `bazel test` workload; ~40 minutes wall clock, `~$1.00–$1.50` list-price equivalent, `$0.00` net under account credits), a short Goose spike would measure:
+
+1. **Live Mantle automatic prefix-cache hit rate without `CachePoint` and CloudWatch reconciliation:** Point `goose acp --with-builtin developer` (`goose-aarch64-apple-darwin.tar.bz2` `v1.63.0`, `GOOSE_PROVIDER=aws_bedrock`, `GOOSE_MODEL=global.amazon.ergo-1.0`, `AWS_REGION=us-east-2`, `AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://127.0.0.1:<relay_port>`, `GOOSE_CONTEXT_LIMIT=1048568`, `GOOSE_AUTO_COMPACT_TOKEN_LIMIT=1016568`, `GOOSE_MAX_TOKENS=32000`) at an 11-minute `brief_a.md` run. Verify that ConverseStream responses still achieve `>= 95%` `CacheReadInputTokenCount` share without explicit `CachePoint` blocks and that `<GOOSE_PATH_ROOT>/data/sessions/sessions.db` `usage_ledger` (`input_tokens - cache_read_tokens - cache_write_tokens`, `cache_write_tokens`, `cache_read_tokens`, `output_tokens` summed over `WITH RECURSIVE tree`) reconciles to the single integer against relay frames and AWS CloudWatch.
+2. **Live `429` survival and `AWS_MAX_ATTEMPTS=1` retry pacing with `delegate` subagents enabled:** Verify on the relay that setting `AWS_MAX_ATTEMPTS=1` eliminates inner 3× AWS SDK retry bursts, that Goose's `6`-retry outer backoff (`BEDROCK_MAX_RETRIES=6..8`) absorbs `10%–26%` front-door `429`s with `0` failed turns while subagents remain enabled, and compare `GOOSE_MAX_CONCURRENT_SUBAGENTS=1` vs `2` on a multi-subagent prompt to confirm single-slot subagent serialization prevents `6+`-streak `429` storms.
+3. **ACP wire, `secrets.yaml` child-env isolation, and fail-closed subagent `PreToolUse` guards under `boss-acp-probe`:** Drive `boss-agent-host -- goose acp --with-builtin developer` via `boss-acp-probe` with `GOOSE_PATH_ROOT=<goose_home>`, `GOOSE_DISABLE_KEYRING=1`, `GOOSE_DISABLE_SESSION_NAMING=true`, `GOOSE_TELEMETRY_OFF=1`, `AWS_BEARER_TOKEN_BEDROCK` stored only in `0600` `<goose_home>/config/secrets.yaml`, and Boss's guard wrapper installed at `<goose_home>/.agents/plugins/boss-guards/hooks/hooks.json` (`"on_failure": "block"`). Assert `0` background label-enrichment or session-naming LLM requests, empty `AWS_BEARER_TOKEN_BEDROCK` in root and `delegate` subagent `shell` environments, fail-closed `exit 2` denial across both root and subagent `shell`/`edit`/`write` calls, and clean `acp-journal.jsonl` normalization of subagent tool notifications.
+
+### Runtime-swap invariance: what changes across the 10-PR breakdown if Goose is picked
+
+The 10-entry implementation breakdown in `## Proposed implementation task breakdown` is structured along runtime-neutral ACP, telemetry, `work-db`/`router`, and UI seams so **all 10 PR boundaries, dependency edges, and `<= 18`-file footprints hold unchanged under either runtime, with subagents kept enabled in both**:
+
+- **Byte-for-byte unchanged PRs (6 of 10):**
+  - **Task 2 (`tools/boss/engine/acp-worker`)** and **Task 3 (engine ACP spawn, `ControlVerbs`, restart readoption, `max_tokens` continuation)** speak standard ACP v1 over `boss-agent-host` (`initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/close`, `stopReason == "max_tokens"`), which both `opencode acp` and `goose acp` implement identically.
+  - **Task 6 (`throttle-events.jsonl` -> `LiveWorkerState` & `DriverThrottlingStorm`)**, **Task 7 (`work-db` + `router` adaptive 1-worker concurrency cap & overflow)**, and **Task 8 (`DriverEffectiveRouting` / `bossctl` / Engine Settings exposure)** key strictly off `DRIVER_SLUG_BEDROCK` (`"bedrock"`) and the `<driver_home>/throttle-events.jsonl` schema.
+  - **Task 10 (post-trial `CodexProvider::Bedrock` retirement)** deletes the identical `codex.rs` Bedrock provider code and delegates legacy `CodexRuntimeState` cleanup and Codex rollout transcript fallback from whichever ACP driver owns `"bedrock"`.
+- **Bounded in-place substitutions in the 4 runtime-touching PRs if Goose `1.63.0` is selected (subagents enabled in both):**
+  - **Task 1 (Packaging & wire contract, ~15 files):** Replace `tools/boss/opencode-acp/` with `tools/boss/goose-acp/` fetching `goose-{aarch64,x86_64}-apple-darwin.tar.bz2` (`v1.63.0` full CLI, _not_ `goose-acp-*.tar.gz`), codesigning with standard Mach-O hardened-runtime entitlements (no Bun JIT entitlements), and exposing `resolve_goose_from_process()`. Replace `boss-bedrock-plugin.mjs` with `<goose_home>/.agents/plugins/boss-guards/hooks/hooks.json` (`"on_failure": "block"`, translating Goose's `shell`/`write`/`edit` payloads to Boss's `PreToolUse` guards for parent and `delegate` subagents) plus a tiny localhost ConverseStream forwarder (`AWS_ENDPOINT_URL_BEDROCK_RUNTIME`) emitting the same `0600` `throttle-events.jsonl` records; run the identical `mock_bedrock_converse.py` + `boss-acp-probe` contract test.
+  - **Task 4 (Bedrock ACP driver behind kill switch, ~18 files):** Implement `GooseBedrockDriver` (`HARNESS_GOOSE = "goose"`, `driver/src/goose*`) behind the same default-on runtime kill switch (restoring `CodexProvider::Bedrock` when `false`), provisioning `GOOSE_PATH_ROOT=<goose_home>`, `GOOSE_DISABLE_KEYRING=1`, `0600` `<goose_home>/config/secrets.yaml` (never exporting `AWS_BEARER_TOKEN_BEDROCK` into `std::env`), `GOOSE_PROVIDER=aws_bedrock`, `GOOSE_MODEL=global.amazon.ergo-1.0`, `AWS_REGION=us-east-2`, `AWS_MAX_ATTEMPTS=1`, `BEDROCK_MAX_RETRIES=8`, `GOOSE_MAX_TOKENS=32000`, `GOOSE_CONTEXT_LIMIT=1048568`, `GOOSE_AUTO_COMPACT_TOKEN_LIMIT=1016568`, `GOOSE_MODE=auto`, `GOOSE_DISABLE_SESSION_NAMING=true`, `GOOSE_TELEMETRY_OFF=1`, `OTEL_SDK_DISABLED=true`, and subagents kept enabled with `GOOSE_MAX_CONCURRENT_SUBAGENTS=1`, while declaring `Capability::CommandOutcomeObservation` directly from `ShellOutput.exit_code` in `ToolCallUpdate.raw_output`.
+  - **Task 5 (4-class Bedrock usage & Token Usage UI, ~15 files):** In `engine/core/src/run_cost/native.rs`, read Goose's `<goose_home>/data/sessions/sessions.db` (`?immutable=1` over the copied durable snapshot) querying `usage_ledger` across the root session and recursive `parent_session_id` subagent tree (`uncached_input = input_tokens - cache_read_tokens - cache_write_tokens`, `cache_write_tokens`, `cache_read_tokens`, `output_tokens`); `cost-pricing` (`global.amazon.ergo-1.0` rates) and all macOS **Token Usage** Swift views remain unchanged.
+  - **Task 9 (5% route trial & isolated-engine E2E, ~12 files):** Identical `RouteTrialSpec` and graduation gates; the isolated-engine E2E test spawns `boss-agent-host -- goose acp --with-builtin developer` against `mock_bedrock_converse.py`.
 
 ## Chosen approach
 
@@ -337,16 +410,16 @@ All automated CI and pre-push verification runs hermetically with **zero real AW
 ## Risks / open questions
 
 - **`task` subagent bursts inside a single worker can still reach 6+ consecutive `429`s at today's ~11–14 RPM account cap.** Keeping subagents enabled per the 2026-12-14 owner decision means a single worker fanning out parallel `task` subagents can temporarily demand `20–25+` RPM (`mono#4882` `us_cap100k_solo`). `boss-bedrock-plugin.mjs` mitigates this with `6` full-jitter transport retries underneath `SessionProcessor`'s `5` retries and `1`-worker global concurrency, while `DriverThrottlingStorm` makes any resulting storm visible. If live Phase 1 trial runs show excessive wall-clock stalls from subagent fan-out before AWS raises the account RPM limit, `boss-bedrock-plugin.mjs` can optionally enable the `4,000–4,500 ms` per-worker `auth.loader` inter-request pacer verified in `mono#4857` behind an engine metadata knob without disabling subagents.
-- **Unverified `opencode acp` title-request and exit-code behaviors are gated on Task 1.** Because the three Bedrock spikes used `opencode run --format json` rather than `opencode acp`, Task 1's hermetic `boss-acp-probe` contract test must verify before Task 4 merges: (a) that `session/new` over ACP does not fire an unentitled `claude-haiku-5-5` or `agent=title` startup request, (b) whether `tool.execute.before` in `boss-bedrock-plugin.mjs` intercepts `task` subagent tool calls identically to root calls, and (c) whether completed `bash` `tool_call_update` frames carry untruncated integer exit codes sufficient to declare `Capability::CommandOutcomeObservation`. If (c) is absent on truncated output, `OpencodeBedrockDriver` leaves `CommandOutcomeObservation` undeclared (`Degrade`, never `Synthesize`).
+- **Unverified `opencode acp` title-request and exit-code behaviors are gated on Task 1 (with Goose `1.63.0` as the mapped fallback runtime).** Because the three Bedrock spikes used `opencode run --format json` rather than `opencode acp`, Task 1's hermetic `boss-acp-probe` contract test must verify before Task 4 merges: (a) that `session/new` over ACP does not fire an unentitled `claude-haiku-5-5` or `agent=title` startup request, (b) whether `tool.execute.before` in `boss-bedrock-plugin.mjs` intercepts `task` subagent tool calls identically to root calls, and (c) whether completed `bash` `tool_call_update` frames carry untruncated integer exit codes sufficient to declare `Capability::CommandOutcomeObservation`. If (c) is absent on truncated output, `OpencodeBedrockDriver` leaves `CommandOutcomeObservation` undeclared (`Degrade`, never `Synthesize`); if (a) or (b) fails and cannot be fixed via `opencode.json` / `boss-bedrock-plugin.mjs`, Boss executes the 40-minute Goose `1.63.0` qualification spike (`## Runtime evaluation: Goose vs opencode`) and swaps Tasks 1, 4, 5, and 9 to Goose without reshaping the remaining breakdown.
 - **AWS account credits vs list-price USD estimates.** Cost Explorer currently offsets 100% of Bedrock usage against AWS account credits (`$0.00` net `UnblendedCost` in `mono#4857` and `mono#4906`). `boss cost --usd` and the **Token Usage** window intentionally display `global-standard` list-price spend (`~$0.70–$1.50` per heavy coding run) with `caveat::ESTIMATE_ONLY` so workload heaviness is visible before credits deplete; when the router's budget-share valuation basis (`router-automatic-driver-model-and-effort-allocation-for-all-work.md` §4) lands, the owner can record the account's credit/metered valuation basis separately.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 10 entries (10 in-scope, 0 deferred) — Ten PR-sized entries follow repository crate-first and exposed-field seams: (1) hermetic opencode 1.19.6 Bazel packaging with mock-ConverseStream ACP wire verification, (2) standalone tools/boss/engine/acp-worker crate, (3) engine ACP spawn/ControlVerbs/readoption/max_tokens wiring, (4) OpencodeBedrockDriver behind bedrock_opencode_acp (falling back to CodexProvider::Bedrock until trial graduation), (5) 4-class Bedrock token/cost accounting and Token Usage UI, (6) 429 throttle telemetry ingestion plus live retry status and DriverThrottlingStorm conditions, (7) work-db and router adaptive 1-worker concurrency limiter consuming those throttle signals, (8) protocol/bossctl/Settings concurrency cap and occupancy exposure, (9) 5% route-trial declaration and isolated-engine E2E acceptance suite, and (10) post-trial removal of CodexProvider::Bedrock and legacy state migration.
+Breakdown size: 10 entries (10 in-scope, 0 deferred) — Ten PR-sized entries follow repository crate-first and exposed-field seams and remain valid whether the recommended opencode 1.19.6 runtime or the evaluated Goose 1.63.0 alternative is selected (with subagents kept enabled in both): (1) hermetic ACP runtime Bazel packaging (opencode 1.19.6 default, or full goose 1.63.0 CLI under tools/boss/goose-acp/ if swapped) with mock-ConverseStream ACP wire verification, (2) runtime-agnostic standalone tools/boss/engine/acp-worker crate, (3) runtime-agnostic engine ACP spawn/ControlVerbs/readoption/max_tokens wiring, (4) Bedrock ACP AgentDriver behind bedrock_opencode_acp (falling back to CodexProvider::Bedrock until trial graduation; GooseBedrockDriver if swapped), (5) 4-class Bedrock token/cost accounting and Token Usage UI (usage.jsonl tail for opencode, or immutable sessions.db usage_ledger read for Goose), (6) runtime-agnostic 429 throttle telemetry ingestion plus live retry status and DriverThrottlingStorm conditions, (7) runtime-agnostic work-db and router adaptive 1-worker concurrency limiter consuming those throttle signals, (8) runtime-agnostic protocol/bossctl/Settings concurrency cap and occupancy exposure, (9) 5% route-trial declaration and isolated-engine E2E acceptance suite, and (10) post-trial removal of CodexProvider::Bedrock and legacy state migration.
 
 ### Package pinned opencode 1.19.6 ACP runtime and verify wire contract
 
-Package pinned opencode 1.19.6 as a hermetic, hardened-runtime-signed worker binary resolved via boss_engine_worker_bin without PATH lookup or runtime package downloads, bundle the Boss Bedrock plugin for token scrubbing, transport 429 retry headroom, usage/throttle sidecars, and PreToolUse guard mediation across root and task subagent sessions, and gate downstream driver assumptions with a hermetic boss-acp-probe test against a local mock ConverseStream server.
+Package pinned opencode 1.19.6 as a hermetic, hardened-runtime-signed worker binary resolved via boss_engine_worker_bin without PATH lookup or runtime package downloads, bundle the Boss Bedrock plugin for token scrubbing, transport 429 retry headroom, usage/throttle sidecars, and PreToolUse guard mediation across root and task subagent sessions, and gate downstream driver assumptions with a hermetic boss-acp-probe test against a local mock ConverseStream server. (If Goose 1.63.0 is selected instead, this same entry packages full goose-{aarch64,x86_64}-apple-darwin.tar.bz2 under tools/boss/goose-acp/ with an Open Plugins PreToolUse hook directory and localhost throttle-telemetry relay against the identical mock_bedrock_converse.py contract test.)
 
 Task kind: project_task
 
@@ -355,8 +428,7 @@ Major deliverables:
 1. Fetch and codesign pinned opencode 1.19.6 macOS release archives (darwin_aarch64 and darwin_x64) hermetically in Bazel under tools/boss/opencode-acp/, bundle opencode into Boss.app and the installer, and expose deterministic non-PATH binary resolution in boss_engine_worker_bin.
 2. Ship the Boss-owned opencode local plugin (boss-bedrock-plugin.mjs) implementing shell.env AWS_BEARER_TOKEN_BEDROCK scrubbing, auth.loader full-jitter HTTP 429 retry headroom and throttle-events.jsonl emission, deduplicated root-plus-subagent usage.jsonl token capture, and fail-closed PreToolUse guard execution across root and task subagent tool calls.
 3. Add a hermetic Bazel contract test driving boss-agent-host and opencode acp via boss-acp-probe against a local mock Bedrock ConverseStream server, verifying initialize, session/new title side-request suppression, multi-turn tool execution, task subagents, guard denials, 429 retry telemetry, session/cancel, and session/close with zero AWS network traffic.
-
-Likely changed files:
+   Likely changed files:
 
 - `MODULE.bazel`
 - `MODULE.bazel.lock`
@@ -372,20 +444,16 @@ Likely changed files:
 - `tools/boss/engine/worker-bin/BUILD.bazel`
 - `tools/boss/engine/worker-bin/src/lib.rs`
 - `tools/boss/engine/worker-bin/src/launcher_tests.rs`
+  Estimated size: ~15 files / ~1050 changed lines
 
-Estimated size: ~15 files / ~1050 changed lines
-
-Reasoning: Self-contained Bazel runtime packaging, local plugin, and mock-ConverseStream ACP wire contract test with zero overlap against engine Rust crates; runs in parallel at depth 0 with the standalone acp-worker crate.
-
+Reasoning: Self-contained Bazel runtime packaging, local plugin, and mock-ConverseStream ACP wire contract test with zero overlap against engine Rust crates; runs in parallel at depth 0 with the standalone acp-worker crate (and keeps the same 15-file footprint if swapped to tools/boss/goose-acp/).
 Scope: in-scope
-
 Effort: medium
-
 Dependencies: none
 
 ### Add tools/boss/engine/acp-worker crate for ACP worker session control
 
-Introduce the standalone tools/boss/engine/acp-worker library crate encapsulating ACP v1 worker session initialization, brief delivery, single-flight prompt queueing, cancellation, orderly close, and takeover journal replay over boss-agent-host Unix sockets, verified in isolation against a mock ACP agent process before wiring engine consumers.
+Introduce the standalone, runtime-agnostic tools/boss/engine/acp-worker library crate encapsulating ACP v1 worker session initialization, brief delivery, single-flight prompt queueing, cancellation, orderly close, and takeover journal replay over boss-agent-host Unix sockets, verified in isolation against a mock ACP agent process before wiring engine consumers.
 
 Task kind: project_task
 
@@ -394,8 +462,7 @@ Major deliverables:
 1. Create the standalone tools/boss/engine/acp-worker crate with build plumbing (Cargo.toml, BUILD.bazel, minimal visibility) depending one-way on boss_acp_client, boss_agent_host, and boss_protocol before any engine crate consumes it.
 2. Implement ACP v1 worker session setup (connect with takeover fence, initialize, session/new with explicit title, optional model verification), initial brief delivery via session/prompt, single-flight follow-up prompt queueing, session/cancel, session/close, and replay recovery from boss-agent-host journals.
 3. Cover handshake validation, single-flight prompt ordering, mid-turn cancel, graceful close, and client-restart takeover replay with hermetic unit and boss-agent-host mock-agent tests.
-
-Likely changed files:
+   Likely changed files:
 
 - `Cargo.toml`
 - `Cargo.lock`
@@ -405,20 +472,16 @@ Likely changed files:
 - `tools/boss/engine/acp-worker/src/session.rs`
 - `tools/boss/engine/acp-worker/src/queue.rs`
 - `tools/boss/engine/acp-worker/src/tests.rs`
+  Estimated size: ~8 files / ~750 changed lines
 
-Estimated size: ~8 files / ~750 changed lines
-
-Reasoning: Lands the new crate on its own first with build plumbing, minimal public surface, and hermetic boss-agent-host tests per BOSS_COORDINATOR.md crate-split rules; parallelizable at depth 0 with opencode Bazel packaging.
-
+Reasoning: Lands the new ACP v1 crate on its own first with build plumbing, minimal public surface, and hermetic boss-agent-host tests per BOSS_COORDINATOR.md crate-split rules; 100% invariant between opencode acp and goose acp and parallelizable at depth 0 with runtime packaging.
 Scope: in-scope
-
 Effort: medium
-
 Dependencies: none
 
 ### Wire ACP worker spawn, ControlVerbs, restart readoption, and max_tokens continuation
 
-Connect tools/boss/engine/acp-worker to Boss's worker spawn, readoption, and ControlVerbs dispatch paths so any ACP-backed worker driver gets deterministic brief delivery, single-flight turn-boundary and interrupting probes, session/cancel interruption, max_tokens truncation continuation, and post-restart socket takeover.
+Connect tools/boss/engine/acp-worker to Boss's worker spawn, readoption, and ControlVerbs dispatch paths so any ACP-backed worker driver (opencode acp or goose acp) gets deterministic brief delivery, single-flight turn-boundary and interrupting probes, session/cancel interruption, max_tokens truncation continuation, and post-restart socket takeover.
 
 Task kind: project_task
 
@@ -427,8 +490,7 @@ Major deliverables:
 1. Extend driver ControlVerbs with ProbeDelivery::AcpPrompt, InterruptDelivery::AcpCancel (sending ACP session/cancel with TurnEndEvidence::TurnBoundarySignal), and StopDelivery::AcpClose (sending session/close before process-group reap), updating DriverRegistry interrupt-plan invariants.
 2. Integrate tools/boss/engine/acp-worker into engine/core (spawn_flow.rs and worker_readoption.rs) and engine/app (probes.rs, probe_interrupt.rs, and worker_events.rs) so ACP workers deliver initial briefs, turn-boundary and interrupting probes, cancels, and engine-restart takeover without terminal keystrokes.
 3. Detect stopReason == max_tokens on unfinished ACP worker turns, log a structured truncation event, and automatically queue an in-session continuation prompt, covered by engine integration tests.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/driver/src/lib.rs`
 - `tools/boss/engine/driver/src/registry.rs`
@@ -442,20 +504,16 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/probe_interrupt.rs`
 - `tools/boss/engine/app/src/app/worker_events.rs`
 - `tools/boss/engine/app/src/app/tests/probe_interrupt.rs`
+  Estimated size: ~14 files / ~850 changed lines
 
-Estimated size: ~14 files / ~850 changed lines
-
-Reasoning: Focused engine integration of the already-landed acp-worker crate across driver ControlVerbs, spawn/readoption, probes/interrupts, and max_tokens continuation; runs in parallel with Bedrock cost/UI work.
-
+Reasoning: Focused, runtime-agnostic engine integration of the already-landed acp-worker crate across driver ControlVerbs, spawn/readoption, probes/interrupts, and max_tokens continuation; runs in parallel with Bedrock cost/UI work.
 Scope: in-scope
-
 Effort: medium
-
 Dependencies: Add tools/boss/engine/acp-worker crate for ACP worker session control
 
 ### Implement OpencodeBedrockDriver behind bedrock_opencode_acp flag
 
-Implement OpencodeBedrockDriver over the packaged opencode 1.19.6 ACP runtime and engine ACP worker controller, sharing the Bedrock bearer-token reader (BOSS_BEDROCK_TOKEN_FILE / APIKeyStore contract) and gating selection on the bedrock slug behind the default-on bedrock_opencode_acp flag so turning the flag off restores CodexDriver(CodexProvider::Bedrock) for new launches until post-trial retirement.
+Implement OpencodeBedrockDriver over the packaged opencode 1.19.6 ACP runtime and engine ACP worker controller, sharing the Bedrock bearer-token reader (BOSS_BEDROCK_TOKEN_FILE / APIKeyStore contract) and gating selection on the bedrock slug behind the default-on bedrock_opencode_acp flag so turning the flag off restores CodexDriver(CodexProvider::Bedrock) for new launches until post-trial retirement. (If Goose 1.63.0 is selected instead, this entry implements GooseBedrockDriver under driver/src/goose\* with GOOSE_PATH_ROOT, GOOSE_DISABLE_KEYRING=1, 0600 secrets.yaml, AWS_MAX_ATTEMPTS=1, GOOSE_CONTEXT_LIMIT=1048568, GOOSE_AUTO_COMPACT_TOKEN_LIMIT=1016568, GOOSE_MAX_TOKENS=32000, and subagents enabled at GOOSE_MAX_CONCURRENT_SUBAGENTS=1.)
 
 Task kind: project_task
 
@@ -464,8 +522,7 @@ Major deliverables:
 1. Extract shared Bedrock bearer-token secret-store and credential-recovery probe helpers from driver/src/codex.rs into driver/src/bedrock_credentials.rs so both OpencodeBedrockDriver and CodexDriver(CodexProvider::Bedrock) share one reader.
 2. Implement OpencodeBedrockDriver (HARNESS_OPENCODE) targeting global.amazon.ergo-1.0 in us-east-2 (1,048,568 context, 32,000 effective wire maxTokens, small_model pinned, task subagents enabled, standard-reasoning v1 menu) with isolated per-run XDG/plugin/0600-token provisioning, driver-home-retention cleanup, and acp-journal.jsonl ProgressSessionNormalizer and TranscriptSessionNormalizer.
 3. Add the default-on bedrock_opencode_acp engine feature flag selecting OpencodeBedrockDriver for the bedrock slug when enabled and restoring CodexDriver(CodexProvider::Bedrock) immediately at runtime when turned off (preserving per-run recorded harness identity for in-flight teardown and transcripts, with no parallel second Bedrock driver).
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/feature-flags/src/flags/bedrock_opencode_acp.rs`
 - `tools/boss/engine/driver/BUILD.bazel`
@@ -483,20 +540,16 @@ Likely changed files:
 - `tools/boss/engine/core/src/grok_quota_refresh.rs`
 - `tools/boss/engine/core/src/codex_home_retention_sweep.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
-
-Estimated size: ~18 files / ~1200 changed lines
+  Estimated size: ~18 files / ~1200 changed lines
 
 Reasoning: Coherent AgentDriver implementation and kill-switch wiring on the existing bedrock slug while keeping CodexProvider::Bedrock intact as the live runtime kill-switch fallback until trial graduation.
-
 Scope: in-scope
-
 Effort: large
-
 Dependencies: Package pinned opencode 1.19.6 ACP runtime and verify wire contract, Wire ACP worker spawn, ControlVerbs, restart readoption, and max_tokens continuation
 
 ### Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views
 
-Capture exact 4-class ConverseStream token usage (uncached input, 30m cache write, cache read, output) across primary and task subagent calls, price global.amazon.ergo-1.0 as metered pay-per-token usage rather than a flat subscription proxy, and ensure the Bedrock series and per-run breakdowns render accurately in both boss cost and the macOS Token Usage UI with screenshot evidence.
+Capture exact 4-class ConverseStream token usage (uncached input, 30m cache write, cache read, output) across primary and subagent calls, price global.amazon.ergo-1.0 as metered pay-per-token usage rather than a flat subscription proxy, and ensure the Bedrock series and per-run breakdowns render accurately in both boss cost and the macOS Token Usage UI with screenshot evidence. (If Goose 1.63.0 is selected instead, NativeUsage reads <goose_home>/data/sessions/sessions.db usage_ledger across parent and recursive subagent sessions with uncached input = input_tokens - cache_read_tokens - cache_write_tokens; pricing and all macOS Token Usage views are unchanged.)
 
 Task kind: project_task
 
@@ -505,8 +558,7 @@ Major deliverables:
 1. Ingest deduplicated opencode Bedrock usage.jsonl records (covering root turns, task subagents, and auto-compaction steps) in engine/core/src/run_cost/native.rs, and configure InputConvention::Net with metered non-subscription pricing notes for bedrock in engine/usage-report/src/classify.rs.
 2. Add Amazon Bedrock global.amazon.ergo-1.0 (and regional us.amazon.ergo-1.0) USD list rates ($1.00 input, $1.25 30m cache-write, $0.03 cache-read, $3.00 output per 1M tokens) to engine/cost-pricing/src/table.rs and admit bedrock in ApplicableDrivers::includes once priced.
 3. Verify and wire Bedrock driver series, global.amazon.ergo-1.0 model breakdowns, 30m cache-write/read columns, and metered USD estimates in the macOS app Token Usage window and work-item cost section, attaching before/after screenshots via boss attach.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/cost-pricing/src/table.rs`
 - `tools/boss/engine/cost-pricing/src/tests.rs`
@@ -521,15 +573,11 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/WorkItemCostSection.swift`
 - `tools/boss/app-macos/Tests/BossTests/TokenUsageSeriesMapperTests.swift`
 - `tools/boss/app-macos/Sources/TokenUsageCapture.swift`
+  Estimated size: ~15 files / ~750 changed lines
 
-Estimated size: ~15 files / ~750 changed lines
-
-Reasoning: End-to-end cost accounting slice from native usage ingestion and pricing table through boss cost and the macOS Token Usage window (per BOSS_COORDINATOR.md cost-visibility rules); parallelizable once packaging fixes usage.jsonl.
-
+Reasoning: End-to-end cost accounting slice from native usage ingestion and pricing table through boss cost and the macOS Token Usage window (per BOSS_COORDINATOR.md cost-visibility rules); parallelizable once packaging fixes the usage sidecar contract.
 Scope: in-scope
-
 Effort: medium
-
 Dependencies: Package pinned opencode 1.19.6 ACP runtime and verify wire contract
 
 ### Ingest Bedrock 429 throttle telemetry and surface live retry status and storm conditions
@@ -540,11 +588,10 @@ Task kind: project_task
 
 Major deliverables:
 
-1. Tail per-run opencode throttle-events.jsonl records in engine/core/src/worker_throttle.rs to update LiveWorkerState with active HTTP 429 retry attempt and backoff (attempt >= 2) and maintain rolling per-driver Bedrock 429 rate, active execution duration, and storm episodes.
+1. Tail per-run throttle-events.jsonl records in engine/core/src/worker_throttle.rs to update LiveWorkerState with active HTTP 429 retry attempt and backoff (attempt >= 2) and maintain rolling per-driver Bedrock 429 rate, active execution duration, and storm episodes.
 2. Evaluate rolling Bedrock throttle metrics against measured spike baselines (consecutive 429 streak >= 5 or rolling 120s 429 share >= 50% across >= 12 attempts, auto-clearing after 5 quiet minutes) to emit ConditionKind::DriverThrottlingStorm without touching work-db concurrency state.
 3. Project DriverThrottlingStorm through GetConditions, bossctl conditions, bossctl state, and the macOS Settings Health / Conditions view (never modal dialogs), verified with unit tests and before/after Settings screenshots via boss attach.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/protocol/src/health_wire.rs`
 - `tools/boss/protocol/src/wire/frontend_event_field_tests.rs`
@@ -559,15 +606,11 @@ Likely changed files:
 - `tools/boss/app-macos/Tests/BossTests/EngineHealthBannerTests.swift`
 - `tools/boss/app-macos/Tests/BossTests/SettingsWindowConfiguratorTests.swift`
 - `tools/boss/app-macos/Sources/BossSettingsCapture.swift`
+  Estimated size: ~15 files / ~800 changed lines
 
-Estimated size: ~15 files / ~800 changed lines
-
-Reasoning: Lands throttle-events.jsonl ingestion, rolling 429 metrics, LiveWorkerState retry display, and DriverThrottlingStorm conditions first as the sole producer of Bedrock throttle signals before the work-db concurrency limiter consumes them.
-
+Reasoning: Runtime-agnostic ingestion of throttle-events.jsonl, rolling 429 metrics, LiveWorkerState retry display, and DriverThrottlingStorm conditions landed first as the sole producer of Bedrock throttle signals before the work-db concurrency limiter consumes them.
 Scope: in-scope
-
 Effort: medium
-
 Dependencies: Implement OpencodeBedrockDriver behind bedrock_opencode_acp flag
 
 ### Enforce adaptive 1-worker Bedrock concurrency cap and overflow in work-db and router
@@ -581,8 +624,7 @@ Major deliverables:
 1. Generalize work-db/src/kiro_concurrency.rs for Bedrock with a configurable default hard cap of 1 concurrent worker (min 1, default max_limit 1, activity-gated < 5% 429 step-up over >= 30 active minutes when max_limit > 1, and storm or terminal-429 step-down fed by worker_throttle.rs) while keeping Kiro's unlimited-until-signal behavior byte-identical.
 2. Route unpinned Bedrock overflow to remaining eligible drivers with REASON_ALLOCATION_OVERFLOW in work-db/src/driver_allocation.rs (holding explicit --driver bedrock pins until the active Bedrock slot frees) and project per-driver concurrency caps into engine/router FleetSnapshot.
 3. Gate adaptive concurrency transitions behind the default-on bedrock_adaptive_concurrency engine feature flag, falling back to a static 1-worker Bedrock cap when disabled.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/feature-flags/src/flags/bedrock_adaptive_concurrency.rs`
 - `tools/boss/engine/storage-values/src/dispatch_wait.rs`
@@ -598,15 +640,11 @@ Likely changed files:
 - `tools/boss/engine/core/src/worker_throttle.rs`
 - `tools/boss/engine/core/src/transient_recovery/provider_requeue.rs`
 - `tools/boss/docs/dispatch-wait-reasons.md`
+  Estimated size: ~15 files / ~900 changed lines
 
-Estimated size: ~15 files / ~900 changed lines
-
-Reasoning: Single owner of work-db concurrency state (kiro_concurrency.rs), overflow routing, and engine/router FleetSnapshot projection, consuming the throttle/storm signals landed in the preceding row without bundling protocol/CLI/Settings UI exposure.
-
+Reasoning: Runtime-agnostic single owner of work-db concurrency state (kiro_concurrency.rs), overflow routing, and engine/router FleetSnapshot projection, consuming the throttle/storm signals landed in the preceding row without bundling protocol/CLI/Settings UI exposure.
 Scope: in-scope
-
 Effort: large
-
 Dependencies: Ingest Bedrock 429 throttle telemetry and surface live retry status and storm conditions
 
 ### Expose Bedrock concurrency cap and occupancy in protocol, bossctl, and Engine Settings
@@ -620,8 +658,7 @@ Major deliverables:
 1. Extend DriverEffectiveRouting (and driver-quota/traffic-split snapshots) in boss-protocol and engine/app to carry Bedrock's configured/effective concurrency cap, live occupancy, and last throttle step-down metadata.
 2. Render Bedrock's active concurrency limit and overflow status in bossctl dispatch traffic-split (text and --json) alongside existing Kiro concurrency output.
 3. Display Bedrock's active concurrency cap and live occupancy alongside its Not tracked quota headline in macOS Settings -> Engine -> Driver Traffic and Driver Quota, verified with unit tests and before/after screenshots attached via boss attach.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/protocol/src/types/driver_split.rs`
 - `tools/boss/protocol/src/wire/frontend_event_field_tests.rs`
@@ -636,30 +673,25 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/BossSettingsCapture.swift`
 - `tools/boss/app-macos/Tests/BossTests/DriverTrafficSplitTests.swift`
 - `tools/boss/app-macos/Tests/BossTests/DriverQuotaSectionTests.swift`
+  Estimated size: ~16 files / ~700 changed lines
 
-Estimated size: ~16 files / ~700 changed lines
-
-Reasoning: Dedicated protocol, bossctl, and macOS Settings exposed-field slice (~16 files, matching BOSS_COORDINATOR.md per-field fan-out costs) cleanly separated from the work-db limiter implementation.
-
+Reasoning: Runtime-agnostic protocol, bossctl, and macOS Settings exposed-field slice (~16 files, matching BOSS_COORDINATOR.md per-field fan-out costs) cleanly separated from the work-db limiter implementation.
 Scope: in-scope
-
 Effort: medium
-
 Dependencies: Enforce adaptive 1-worker Bedrock concurrency cap and overflow in work-db and router
 
 ### Declare 5% Bedrock route trial and run isolated-engine end-to-end acceptance suite
 
-Ship the default-off bedrock_opencode_trial_5pct route trial alongside a full isolated-engine end-to-end test suite exercising the real packaged opencode 1.19.6 binary against scripted mock ConverseStream scenarios (zero real AWS quota burned), and document the quantitative graduation criteria required before retiring CodexProvider::Bedrock.
+Ship the default-off bedrock_opencode_trial_5pct route trial alongside a full isolated-engine end-to-end test suite exercising the real packaged ACP worker runtime (opencode 1.19.6 default, or Goose 1.63.0 if swapped) against scripted mock ConverseStream scenarios (zero real AWS quota burned), and document the quantitative graduation criteria required before retiring CodexProvider::Bedrock.
 
 Task kind: project_task
 
 Major deliverables:
 
 1. Declare the default-off bedrock_opencode_trial_5pct RouteTrialSpec (TrialCandidate::Driver("bedrock"), treatment_buckets: 5, Standard-reasoning implementation and revision eligibility, TrialGuardrails::DEFAULT) and wire trial-allocated Bedrock overflow through the 1-worker concurrency limiter.
-2. Add an isolated-engine end-to-end test suite (tools/boss/engine/core/tests/bedrock_opencode_acp_e2e.rs) driving real PaneSpawnRunner, boss-agent-host, and packaged opencode 1.19.6 against the local mock Bedrock ConverseStream server across brief delivery, task subagent guards, token scrubbing, mid-turn cancel/probe, restart takeover, credential holds, max_tokens continuation, 429 storm conditions, 1-worker trial/split overflow, and 4-class token plus USD reporting.
+2. Add an isolated-engine end-to-end test suite (tools/boss/engine/core/tests/bedrock_opencode_acp_e2e.rs) driving real PaneSpawnRunner, boss-agent-host, and packaged opencode 1.19.6 against the local mock Bedrock ConverseStream server across brief delivery, subagent guards, token scrubbing, mid-turn cancel/probe, restart takeover, credential holds, max_tokens continuation, 429 storm conditions, 1-worker trial/split overflow, and 4-class token plus USD reporting.
 3. Document the 5% route-trial procedure, explicit quantitative graduation gates, and bedrock_opencode_acp fallback runbook in tools/boss/docs/driver-traffic-and-api-key-settings.md and tools/boss/docs/operational-docs.md.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/feature-flags/src/flags/bedrock_opencode_trial_5pct.rs`
 - `tools/boss/engine/feature-flags/src/tests.rs`
@@ -672,30 +704,25 @@ Likely changed files:
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
 - `tools/boss/docs/operational-docs.md`
 - `tools/boss/docs/forensic-surfaces.md`
+  Estimated size: ~12 files / ~950 changed lines
 
-Estimated size: ~12 files / ~950 changed lines
-
-Reasoning: Groups the 5% RouteTrialSpec declaration with the genuine isolated-engine end-to-end acceptance gate and trial graduation runbook so the trial ships fully verified and ready for owner enablement.
-
+Reasoning: Groups the 5% RouteTrialSpec declaration with the genuine isolated-engine end-to-end acceptance gate and trial graduation runbook so the trial ships fully verified and ready for owner enablement under whichever ACP runtime is packaged.
 Scope: in-scope
-
 Effort: medium
-
 Dependencies: Expose Bedrock concurrency cap and occupancy in protocol, bossctl, and Engine Settings, Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views
 
 ### Retire CodexProvider::Bedrock and migrate legacy Bedrock state after trial graduation
 
-After OpencodeBedrockDriver passes the 5% route trial graduation criteria, remove the obsolete CodexProvider::Bedrock provider variant from CodexDriver while preserving saved DriverTrafficSplit.bedrock shares, APIKeyStore bearer-token settings, and backward-compatible teardown and transcript reading for historical pre-cutover bedrock executions.
+After the ACP Bedrock driver passes the 5% route trial graduation criteria, remove the obsolete CodexProvider::Bedrock provider variant from CodexDriver while preserving saved DriverTrafficSplit.bedrock shares, APIKeyStore bearer-token settings, and backward-compatible teardown and transcript reading for historical pre-cutover bedrock executions.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Delete CodexProvider::Bedrock, BEDROCK_DESCRIPTOR, [model_providers.bedrock-runtime] TOML rendering, and Codex-Bedrock unit tests from tools/boss/engine/driver/src/codex.rs once OpencodeBedrockDriver graduates from the 5% route trial.
-2. Retire the temporary Codex fallback branch on bedrock_opencode_acp (making OpencodeBedrockDriver the sole implementation of DRIVER_SLUG_BEDROCK while keeping bedrock_traffic_allocation as the runtime allocation off-switch) and preserve legacy CodexRuntimeState home cleanup plus Codex rollout transcript read fallback for pre-cutover execution rows.
-3. Remove the retired Codex Bedrock harness documentation from tools/boss/docs/driver-traffic-and-api-key-settings.md, leaving the single opencode ACP Bedrock driver contract.
-
-Likely changed files:
+1. Delete CodexProvider::Bedrock, BEDROCK_DESCRIPTOR, [model_providers.bedrock-runtime] TOML rendering, and Codex-Bedrock unit tests from tools/boss/engine/driver/src/codex.rs once the ACP Bedrock driver graduates from the 5% route trial.
+2. Retire the temporary Codex fallback branch on bedrock_opencode_acp (making the ACP Bedrock driver the sole implementation of DRIVER_SLUG_BEDROCK while keeping bedrock_traffic_allocation as the runtime allocation off-switch) and preserve legacy CodexRuntimeState home cleanup plus Codex rollout transcript read fallback for pre-cutover execution rows.
+3. Remove the retired Codex Bedrock harness documentation from tools/boss/docs/driver-traffic-and-api-key-settings.md, leaving the single ACP Bedrock driver contract.
+   Likely changed files:
 
 - `tools/boss/engine/driver/src/codex.rs`
 - `tools/boss/engine/driver/src/codex_tests.rs`
@@ -707,15 +734,11 @@ Likely changed files:
 - `tools/boss/engine/feature-flags/src/flags/bedrock_opencode_acp.rs`
 - `tools/boss/engine/feature-flags/src/retired.rs`
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
+  Estimated size: ~11 files / ~600 changed lines
 
-Estimated size: ~11 files / ~600 changed lines
-
-Reasoning: Post-trial cleanup PR ordered strictly after the route trial and isolated-engine acceptance row so CodexProvider::Bedrock remains available as the bedrock_opencode_acp fallback until the new driver is proven live.
-
+Reasoning: Post-trial cleanup PR ordered strictly after the route trial and isolated-engine acceptance row so CodexProvider::Bedrock remains available as the bedrock_opencode_acp fallback until the new ACP driver is proven live.
 Scope: in-scope
-
 Effort: small
-
 Dependencies: Declare 5% Bedrock route trial and run isolated-engine end-to-end acceptance suite
 
 Non-blocking merge-order hints:
