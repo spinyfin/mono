@@ -95,6 +95,12 @@ async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
         )
         .unwrap(),
     );
+    // The Ready policy rejects the unexplained extra file without relying on
+    // a model to report a behavior change in that file.
+    assert!(matches!(
+        ending::outside_scope(&comparison),
+        Some(Decision::NeedsOwnerJudgement(_))
+    ));
     let model = reviewer_with_differences(
         "needs_review",
         "The fix changed behavior and touched an extra file.",
@@ -117,6 +123,19 @@ async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
     };
     assert!(escalation.reason.contains("src/unrelated.rs"));
     assert!(escalation.summary.contains("src/unrelated.rs"));
+    let note = escalation.ending.unwrap();
+    assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::OutsideScope);
+    assert_eq!(note.files, vec!["src/unrelated.rs"]);
+    assert_eq!(note.approved_head, "approved");
+    assert_eq!(note.repaired_head, "repaired");
+    let comparison = note.comparison.unwrap();
+    assert_eq!(comparison.approved_base, "base");
+    assert!(
+        comparison
+            .files
+            .iter()
+            .any(|file| file.file == "src/unrelated.rs" && file.repaired_patch.contains("+y"))
+    );
 }
 
 #[tokio::test]
@@ -146,6 +165,7 @@ async fn rebased_file_touched_by_main_is_not_flagged_out_of_scope() {
         )
         .unwrap(),
     );
+    assert!(ending::outside_scope(&comparison).is_none());
     let model = reviewer_with_differences(
         "needs_review",
         "The fix adjusted feature logic.",
@@ -203,6 +223,11 @@ async fn rebased_repair_without_current_main_flags_unrelated_files() {
         panic!("expected owner judgement escalation when current_main is missing, got {decision:?}");
     };
     assert!(escalation.reason.contains("src/unrelated.rs"));
+    let note = escalation.ending.unwrap();
+    assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
+    let comparison = note.comparison.unwrap();
+    assert_eq!(comparison.approved_base, "base-old");
+    assert_eq!(comparison.repaired_base, "base-new");
 }
 
 #[tokio::test]
@@ -239,6 +264,10 @@ async fn reversed_owner_decision_escalates_to_owner_judgement() {
         panic!("expected owner judgement escalation, got {decision:?}");
     };
     assert!(escalation.reason.contains("exponential backoff"));
+    assert_eq!(
+        escalation.ending.unwrap().reason,
+        boss_protocol::MergeRequestEndReason::ReversedOwnerDecision
+    );
     assert!(
         model.prompts.lock().unwrap()[0].contains("RECORDED OWNER DECISIONS"),
         "prompt must include recorded owner decisions"
@@ -1055,4 +1084,46 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
             })
         );
     }
+}
+
+#[test]
+fn missing_main_ends_rebased_changes_inside_the_original_scope() {
+    let mut comparison = RangeDiff::new(
+        source::parse_diff(
+            &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
+            "approved",
+        )
+        .unwrap(),
+        source::parse_diff(
+            &files_diff("base-new", &[("src/feature.rs", "@@ -12 +12 @@\n-a\n+c")]),
+            "repaired",
+        )
+        .unwrap(),
+    );
+    let Decision::NeedsOwnerJudgement(escalation) = ending::missing_main(&comparison, true).unwrap() else {
+        panic!("missing main must prevent automatic approval");
+    };
+    let note = escalation.ending.unwrap();
+    assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
+    assert_eq!(note.files, vec!["src/feature.rs"]);
+    assert!(
+        note.comparison.unwrap().files[0]
+            .repaired_patch
+            .contains("@@ -12 +12 @@")
+    );
+    comparison.current_main = Some(
+        source::parse_diff(
+            &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+upstream")]),
+            "base-new",
+        )
+        .unwrap(),
+    );
+    assert!(ending::missing_main(&comparison, true).is_none());
+    let note = ending::explanation(
+        boss_protocol::MergeRequestEndReason::OutsideScope,
+        vec![],
+        &comparison,
+        String::new(),
+    );
+    assert!(!note.comparison.unwrap().files[0].repaired_patch.contains("upstream"));
 }

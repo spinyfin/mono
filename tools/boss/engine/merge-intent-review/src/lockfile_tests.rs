@@ -760,6 +760,30 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
     );
     assert_eq!(model.prompts.lock().unwrap().len(), 1);
     assert!(model.prompts.lock().unwrap()[0].contains("verified_lockfiles"));
+    let comparison = live
+        .comparison_with(
+            &fetcher,
+            "https://github.com/spinyfin/mono/pull/3839",
+            "approved",
+            "repaired",
+        )
+        .await
+        .unwrap();
+    let note = ending::explanation(
+        boss_protocol::MergeRequestEndReason::OutsideScope,
+        vec!["src/lib.rs".into()],
+        &comparison,
+        "Review the repair".into(),
+    );
+    let evidence = note.comparison.unwrap();
+    let generated = evidence
+        .files
+        .iter()
+        .find(|file| file.file == "pnpm-lock.yaml")
+        .unwrap();
+    assert!(generated.approved_patch.contains("Content identity:"));
+    assert!(generated.repaired_patch.contains("Content identity:"));
+    assert!(!serde_json::to_string(&comparison).unwrap().contains("verified_patches"));
 
     flag.store(false, Ordering::SeqCst);
     let off_decision = match live

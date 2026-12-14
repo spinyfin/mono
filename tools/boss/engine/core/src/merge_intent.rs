@@ -42,6 +42,8 @@ const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
 /// Runtime options controlling kill-switched merge-intent continuation paths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SettleOptions {
+    /// End scope/decision escalations on the Ready card instead of asking.
+    pub repair_return_to_ready: bool,
     /// Whether `merge_intent_keep_minor_review_fix` is enabled.
     pub keep_minor_review_fix: bool,
     /// Whether `merge_intent_delta_ai_review` is enabled.
@@ -511,6 +513,7 @@ pub async fn settle_after_clean_probe_with_review_fix(
         review,
         None,
         SettleOptions {
+            repair_return_to_ready: false,
             keep_minor_review_fix,
             delta_ai_review: false,
         },
@@ -627,6 +630,7 @@ async fn settle_with_options(
         review,
         None,
         SettleOptions {
+            repair_return_to_ready: false,
             keep_minor_review_fix,
             delta_ai_review: false,
         },
@@ -983,6 +987,7 @@ async fn settle_with_delta_options(
                             &head,
                             review,
                             options.delta_ai_review.then_some(delta_review).flatten(),
+                            options.repair_return_to_ready,
                         )
                         .await?
                     }

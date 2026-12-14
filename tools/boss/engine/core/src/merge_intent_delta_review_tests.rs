@@ -23,6 +23,397 @@ const APPROVED: &str = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
 const FIXED: &str = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222";
 const REVISED: &str = "cccc3333cccc3333cccc3333cccc3333cccc3333";
 
+fn ended_note(reason: boss_protocol::MergeRequestEndReason, count: usize) -> boss_protocol::MergeRequestEnded {
+    let detail = match reason {
+        boss_protocol::MergeRequestEndReason::OutsideScope => {
+            "The automatic fix changed request handling beyond the approved PR. Review the changed files before requesting the merge again."
+        }
+        boss_protocol::MergeRequestEndReason::ReversedOwnerDecision => {
+            "The automatic fix changed the recorded decision to reject unauthorized requests. Review this behavior before requesting the merge again."
+        }
+        boss_protocol::MergeRequestEndReason::MissingMainSnapshot => {
+            "The automatic fix was rebased, but main’s comparison snapshot was unavailable. Review the fix before requesting the merge again."
+        }
+    };
+    let files: Vec<_> = (0..count)
+        .map(|index| format!("src/automatic_fix_{index}.rs"))
+        .collect();
+    boss_protocol::MergeRequestEnded::builder()
+        .reason(reason)
+        .files(files.clone())
+        .approved_head(APPROVED)
+        .repaired_head(FIXED)
+        .detail(detail)
+        .comparison(boss_protocol::MergeRepairComparison {
+            approved_base: "1111111111111111111111111111111111111111".into(),
+            repaired_base: "2222222222222222222222222222222222222222".into(),
+            files: files
+                .into_iter()
+                .map(|file| boss_protocol::MergeRepairFileComparison {
+                    file,
+                    approved_patch: "No PR contribution in this file.".into(),
+                    repaired_patch: "@@ -1 +1 @@\n-deny_request();\n+allow_request();".into(),
+                })
+                .collect(),
+        })
+        .build()
+}
+
+fn ending_review(note: boss_protocol::MergeRequestEnded) -> FixedDecisionReview {
+    FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        summary: "The automatic fix needs review before merging.".into(),
+        reason: note.detail.clone(),
+        detail: note.detail.clone(),
+        review: None,
+        ending: Some(Box::new(note)),
+    }))
+}
+
+fn ending_card(f: &DeltaReviewScene) -> Task {
+    match f.db.get_work_item(&f.candidate.work_item_id).unwrap() {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        _ => panic!("expected card"),
+    }
+}
+
+#[tokio::test]
+async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_current_head() {
+    for (_name, reason, count) in [
+        ("single", boss_protocol::MergeRequestEndReason::OutsideScope, 1),
+        ("multiple", boss_protocol::MergeRequestEndReason::OutsideScope, 4),
+        (
+            "reversed",
+            boss_protocol::MergeRequestEndReason::ReversedOwnerDecision,
+            1,
+        ),
+        (
+            "missing-main",
+            boss_protocol::MergeRequestEndReason::MissingMainSnapshot,
+            0,
+        ),
+    ] {
+        let f = DeltaReviewScene::new(APPROVED, FIXED);
+        let note = ended_note(reason, count);
+        let review = ending_review(note.clone());
+        // Rollback restores the previous owner-question behavior.
+        let before = DeltaReviewScene::new(APPROVED, FIXED);
+        let dispatcher = StubDeltaReviewDispatcher::new("base111");
+        settle_with_delta_options(
+            &before.db,
+            &before.candidate,
+            &before.github,
+            &review,
+            Some(&dispatcher),
+            SettleOptions {
+                repair_return_to_ready: false,
+                delta_ai_review: true,
+                keep_minor_review_fix: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(before.open_decision_chores().len(), 1);
+
+        settle_with_delta_options(
+            &f.db,
+            &f.candidate,
+            &f.github,
+            &review,
+            Some(&dispatcher),
+            SettleOptions {
+                repair_return_to_ready: true,
+                delta_ai_review: true,
+                keep_minor_review_fix: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(f.standing().is_none());
+        assert!(f.github.merges().is_empty());
+        assert!(f.open_decision_chores().is_empty());
+        let card = ending_card(&f);
+        assert_eq!(card.review_section, Some(ReviewSection::Ready));
+        assert!(card.operator_question.is_none());
+        let intent = card.merge_intent.as_ref().unwrap();
+        assert_eq!(intent.status, boss_protocol::MERGE_INTENT_NEEDS_REVIEW);
+        assert_eq!(intent.reason.as_deref(), Some(note.reason.code()));
+        let popover = card.merge_popover_status.unwrap();
+        assert_eq!(popover.summary, note.summary());
+        assert_eq!(popover.ended_request, Some(note));
+        let renewed =
+            f.db.record_merge_intent(&f.candidate.work_item_id, PR, Some(FIXED))
+                .unwrap();
+        assert_eq!(renewed.approved_head_sha.as_deref(), Some(FIXED));
+        assert!(ending_card(&f).merge_popover_status.unwrap().ended_request.is_none());
+    }
+}
+
+#[test]
+fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let intent = f.standing().unwrap();
+    f.db.hold_merge_intent_for_owner_judgement(
+        &intent.id,
+        FIXED,
+        "Automatic fix changed an out-of-scope file",
+        "Changed `src/extra.rs` outside the PR scope",
+        "Out-of-scope files: `src/extra.rs`",
+        None,
+    )
+    .unwrap();
+    let child = f.open_decision_chores().pop().unwrap();
+    let (_, attention) =
+        f.db.create_attention(
+            boss_protocol::CreateAttentionInput::builder()
+                .kind("question")
+                .group_key("merge-repair-question")
+                .source_task_id(&child.id)
+                .association_task_id(&child.id)
+                .source_kind("task_transcript")
+                .question_type("yes_no")
+                .prompt_text("Merge the repaired pull request?")
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(f.db.migrate_merge_repair_questions().unwrap(), 1);
+    assert_eq!(f.db.migrate_merge_repair_questions().unwrap(), 0);
+    assert!(f.open_decision_chores().is_empty());
+    assert!(f.standing().is_none());
+    let card = ending_card(&f);
+    assert_eq!(card.review_section, Some(ReviewSection::Ready));
+    assert_eq!(
+        card.merge_popover_status.unwrap().ended_request.unwrap().files,
+        vec!["src/extra.rs"]
+    );
+    let WorkItem::Chore(retired) = f.db.get_work_item(&child.id).unwrap() else {
+        panic!("decision chore");
+    };
+    assert_eq!(retired.status, TaskStatus::Archived);
+    assert!(retired.operator_question.is_none());
+    let attention_state: String =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM attention_groups WHERE id = ?1",
+                [&attention.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(attention_state, "dismissed");
+    let (claimed, pr, original) =
+        f.db.claim_merge_ending_comparison(&f.candidate.work_item_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(claimed, intent.id);
+    assert_eq!(pr, PR);
+    assert!(
+        f.db.claim_merge_ending_comparison(&f.candidate.work_item_id)
+            .unwrap()
+            .is_none()
+    );
+    let comparison = ended_note(boss_protocol::MergeRequestEndReason::OutsideScope, 1)
+        .comparison
+        .unwrap();
+    f.db.record_merge_ending_comparison(&claimed, &comparison).unwrap();
+    let recovered = ending_card(&f).merge_popover_status.unwrap().ended_request.unwrap();
+    assert_eq!(recovered.detail, original.detail);
+    assert_eq!(recovered.comparison, Some(comparison.clone()));
+    assert!(
+        f.db.claim_merge_ending_comparison(&f.candidate.work_item_id)
+            .unwrap()
+            .is_none()
+    );
+    f.observe(REVISED, "success");
+    f.db.record_merge_ending_comparison(&claimed, &comparison).unwrap();
+    assert!(ending_card(&f).merge_intent.is_none());
+    assert!(ending_card(&f).merge_popover_status.unwrap().ended_request.is_none());
+    assert!(
+        !f.db
+            .end_merge_request_after_repair(
+                &intent.id,
+                &ended_note(boss_protocol::MergeRequestEndReason::OutsideScope, 1)
+            )
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn repair_return_to_ready_does_not_require_delta_ai_review() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let note = ended_note(boss_protocol::MergeRequestEndReason::OutsideScope, 1);
+    settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &ending_review(note.clone()),
+        None,
+        SettleOptions {
+            repair_return_to_ready: true,
+            delta_ai_review: false,
+            keep_minor_review_fix: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(f.standing().is_none());
+    assert!(f.open_decision_chores().is_empty());
+    assert!(f.github.merges().is_empty());
+    assert_eq!(ending_card(&f).merge_popover_status.unwrap().ended_request, Some(note));
+}
+
+#[test]
+fn repair_return_to_ready_legacy_reason_uses_the_explanation_not_path_fragments() {
+    use boss_protocol::MergeRequestEndReason::{MissingMainSnapshot, OutsideScope, ReversedOwnerDecision};
+    let legacy = |detail| boss_work_db::merge_request_ended::legacy_explanation(APPROVED, FIXED, detail);
+    assert_eq!(
+        legacy("Out-of-scope files: `src/domain/snapshot.rs`, `src/reversed_decisions.rs`").reason,
+        OutsideScope
+    );
+    assert_eq!(legacy("An automatic fix appears to reverse an explicit owner decision recorded on this item: keep the retry bounded.").reason, ReversedOwnerDecision);
+    assert_eq!(
+        legacy("The rebased repair has no main snapshot available.").reason,
+        MissingMainSnapshot
+    );
+}
+
+#[test]
+fn repair_return_to_ready_migration_rolls_back_and_leaves_unrelated_questions_alone() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let intent = f.standing().unwrap();
+    f.db.hold_merge_intent_for_owner_judgement(
+        &intent.id,
+        FIXED,
+        "Automatic fix changed another file",
+        "Changed `src/extra.rs` outside the PR scope",
+        "Out-of-scope files: `src/extra.rs`",
+        None,
+    )
+    .unwrap();
+    f.db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_repair_ending BEFORE UPDATE OF status ON merge_intents
+        WHEN NEW.status = 'needs_review' BEGIN SELECT RAISE(ABORT, 'injected ending failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        f.db.migrate_merge_repair_questions()
+            .unwrap_err()
+            .to_string()
+            .contains("injected ending failure")
+    );
+    assert!(f.standing().is_some());
+    assert_eq!(f.open_decision_chores().len(), 1);
+    let stored: i64 =
+        f.db.connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM merge_request_endings", [], |row| row.get(0))
+            .unwrap();
+    assert_eq!(stored, 0);
+    let other = DeltaReviewScene::new(APPROVED, FIXED);
+    other
+        .db
+        .hold_merge_intent_for_owner_decision(
+            &other.standing().unwrap().id,
+            Some(FIXED),
+            "The original approval is unavailable.",
+            false,
+        )
+        .unwrap();
+    assert_eq!(other.db.migrate_merge_repair_questions().unwrap(), 0);
+    assert_eq!(other.open_decision_chores().len(), 1);
+}
+
+#[test]
+fn repair_ending_disarms_submissions_and_rejects_stale_assessments() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let intent = f.standing().unwrap();
+    let note = ended_note(boss_protocol::MergeRequestEndReason::OutsideScope, 1);
+    f.observe(REVISED, "success");
+    assert!(!f.db.end_merge_request_after_repair(&intent.id, &note).unwrap());
+    assert_eq!(f.standing().unwrap().id, intent.id);
+    f.observe(FIXED, "success");
+    f.db.record_github_merge_intent(
+        GithubMergeIntentInsertInput::builder()
+            .work_item_id(&f.candidate.work_item_id)
+            .pr_url(PR)
+            .head_sha(FIXED)
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    f.db.insert_trunk_merge_intent(
+        boss_work_db::TrunkMergeIntentInsertInput::builder()
+            .work_item_id(&f.candidate.work_item_id)
+            .pr_url(PR)
+            .pr_number(4652)
+            .repo("acme/widget")
+            .target_branch("main")
+            .build(),
+    )
+    .unwrap();
+    assert!(f.db.end_merge_request_after_repair(&intent.id, &note).unwrap());
+    let status: String =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM github_merge_intents WHERE work_item_id = ?1 AND head_sha = ?2",
+                rusqlite::params![f.candidate.work_item_id, FIXED],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(status, "disarm_pending");
+    assert_eq!(
+        f.db.get_active_trunk_merge_intent(&f.candidate.work_item_id)
+            .unwrap()
+            .unwrap()
+            .last_trunk_state
+            .as_deref(),
+        Some(boss_work_db::TRUNK_INTENT_WITHDRAW)
+    );
+    assert!(ending_card(&f).merge_queue_state.is_none());
+    let renewed =
+        f.db.record_merge_intent(&f.candidate.work_item_id, PR, Some(FIXED))
+            .unwrap();
+    assert!(!f.db.end_merge_request_after_repair(&intent.id, &note).unwrap());
+    assert_eq!(f.standing().unwrap().id, renewed.id);
+}
+
+#[test]
+fn repair_return_to_ready_live_switch_stops_legacy_question_migration() {
+    use boss_engine_merge_poller::SweepHost;
+    let dir = tempfile::tempdir().unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    f.db.hold_merge_intent_for_owner_judgement(
+        &f.standing().unwrap().id,
+        FIXED,
+        "Automatic fix changed another file",
+        "Review the unrelated change",
+        "Out-of-scope files: `src/extra.rs`",
+        None,
+    )
+    .unwrap();
+    let host = crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).with_feature_flags(flags.clone());
+    flags
+        .set(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG, false)
+        .unwrap();
+    host.emit_merge_intent_audit(&f.db);
+    assert!(f.standing().is_some());
+    assert_eq!(f.open_decision_chores().len(), 1);
+    flags
+        .set(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG, true)
+        .unwrap();
+    host.emit_merge_intent_audit(&f.db);
+    assert!(f.standing().is_none());
+    assert!(f.open_decision_chores().is_empty());
+    flags
+        .set(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG, false)
+        .unwrap();
+    host.emit_merge_intent_audit(&f.db);
+    assert!(f.standing().is_none());
+}
+
 struct RecordingMergeExecutor {
     merges: Mutex<Vec<String>>,
 }
@@ -543,6 +934,7 @@ async fn flagged_automatic_fix_dispatches_normal_pair_delta_review_and_merges_wh
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -624,6 +1016,7 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -706,6 +1099,7 @@ async fn flag_off_restores_todays_owner_confirmation_question() {
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: false,
     };
@@ -731,6 +1125,7 @@ async fn flag_off_restores_todays_owner_confirmation_question() {
 async fn owner_judgement_escalation_asks_concrete_question_and_is_not_recovered() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let escalation = OwnerJudgementEscalation {
+        ending: None,
         summary: "Automatic fix touched out-of-scope file `src/unrelated.rs` outside the approved PR.".into(),
         reason: "An automatic fix modified files outside the pull request's original scope beyond what conflict resolution requires: `src/unrelated.rs`. Confirm whether these out-of-scope edits belong in this pull request.".into(),
         detail: "Out-of-scope files: `src/unrelated.rs`".into(),
@@ -739,6 +1134,7 @@ async fn owner_judgement_escalation_asks_concrete_question_and_is_not_recovered(
     let review = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(escalation));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -793,6 +1189,7 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
         &review,
         Some(&dispatcher),
         SettleOptions {
+            repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
         },
@@ -814,6 +1211,7 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
         &review,
         Some(&dispatcher),
         SettleOptions {
+            repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: true,
         },
@@ -854,6 +1252,7 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
         &parked_review,
         Some(&dispatcher),
         SettleOptions {
+            repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
         },
@@ -862,6 +1261,7 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
     assert_eq!(f.open_decision_chores().len(), 1);
 
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        ending: None,
         summary: "Repair changed src/unrelated.rs".into(),
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
@@ -875,6 +1275,7 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
         &judgement,
         Some(&dispatcher),
         SettleOptions {
+            repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: true,
         },
@@ -939,6 +1340,7 @@ async fn clean_unrelated_push_cannot_approve_or_submit_held_request() {
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -975,6 +1377,7 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -991,6 +1394,7 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, REVISED, false);
     assert_eq!(f.standing().unwrap().approved_head_sha.as_deref(), Some(APPROVED));
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        ending: None,
         summary: "Repair changed src/unrelated.rs".into(),
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
@@ -1036,6 +1440,7 @@ async fn dispatch_errors_back_off_and_exhaust_without_owner_merge_question() {
         defer: false,
     };
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -1107,6 +1512,7 @@ async fn failed_batches_exhaust_as_operational_failure() {
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -1139,6 +1545,7 @@ async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_pa
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -1187,6 +1594,7 @@ async fn same_head_findings_wait_for_remediation_without_merge_question() {
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -1232,6 +1640,7 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
+        repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
     };
@@ -1277,6 +1686,7 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
 async fn owner_judgement_uses_legacy_hold_when_delta_flag_is_off() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        ending: None,
         summary: "Repair changed an unrelated file".into(),
         reason: "The unrelated file needs an owner decision.".into(),
         detail: "Changed src/unrelated.rs".into(),
@@ -1290,6 +1700,7 @@ async fn owner_judgement_uses_legacy_hold_when_delta_flag_is_off() {
         &review,
         Some(&dispatcher),
         SettleOptions {
+            repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
         },

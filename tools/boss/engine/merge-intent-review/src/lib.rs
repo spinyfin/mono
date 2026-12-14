@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 mod binary;
 mod diff_text;
+mod ending;
 pub mod lockfile;
 mod patch;
 mod prompts;
@@ -70,6 +71,7 @@ pub struct RepairReviewContext {
 /// requires, or reverses an explicit owner decision recorded on the item).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerJudgementEscalation {
+    pub ending: Option<Box<boss_protocol::MergeRequestEnded>>,
     /// One-line plain summary for the card and popover.
     pub summary: String,
     /// Concrete plain-language context explaining what changed and why it needs
@@ -104,6 +106,26 @@ impl std::error::Error for TransientFailure {}
 
 #[async_trait]
 pub trait RepairReview: Send + Sync {
+    /// Stricter repair policy while returning unsafe repairs to Ready is enabled.
+    async fn assess_for_ready(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        self.assess_for_merge_intent(pr_url, approved, repaired, context).await
+    }
+    /// Recover pinned evidence for an older decision without rerunning the model.
+    async fn ending_comparison(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<Option<boss_protocol::MergeRepairComparison>, TransientFailure> {
+        let _ = (pr_url, approved, repaired);
+        Ok(None)
+    }
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure>;
 
     /// Like [`Self::assess`], with recorded item-level context so changes that
@@ -321,6 +343,53 @@ impl Default for LiveRepairReview {
 
 #[async_trait]
 impl RepairReview for LiveRepairReview {
+    async fn assess_for_ready(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        let renames = (self.rename_comparison_enabled)();
+        let comparison = match self
+            .repair_comparison_with_options(&source::GithubFetcher, pr_url, approved, repaired, renames)
+            .await
+        {
+            Ok(comparison) => comparison,
+            Err(error) => return from_source_error(error),
+        };
+        if let Some(ending) = ending::missing_main(&comparison, renames) {
+            return Ok(ending);
+        }
+        if let Some(ending) = ending::outside_scope(&comparison) {
+            return Ok(ending);
+        }
+        assess_comparison_with_context(
+            &comparison,
+            &ModelReviewer(boss_engine_utility_model::provider()),
+            context,
+            renames,
+        )
+        .await
+    }
+    async fn ending_comparison(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<Option<boss_protocol::MergeRepairComparison>, TransientFailure> {
+        let comparison = self
+            .comparison_with(&source::GithubFetcher, pr_url, approved, repaired)
+            .await
+            .map_err(|error| TransientFailure(error.to_string()))?;
+        Ok(ending::explanation(
+            boss_protocol::MergeRequestEndReason::OutsideScope,
+            Vec::new(),
+            &comparison,
+            String::new(),
+        )
+        .comparison)
+    }
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
         self.assess_with(&source::GithubFetcher, pr_url, approved, repaired)
             .await
@@ -547,14 +616,36 @@ fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff) -> De
             out_of_scope.len()
         )
     };
+    let end_reason = if comparison.before.merge_base != comparison.after.merge_base && comparison.current_main.is_none()
+    {
+        boss_protocol::MergeRequestEndReason::MissingMainSnapshot
+    } else {
+        boss_protocol::MergeRequestEndReason::OutsideScope
+    };
+    let ending = ending::explanation(
+        end_reason,
+        out_of_scope,
+        comparison,
+        reason
+            .replace(
+                "Confirm whether these out-of-scope edits belong in this pull request.",
+                "Review these files before requesting the merge again.",
+            )
+            .replace(
+                "Confirm whether to accept this change.",
+                "Review the recorded decision before requesting the merge again.",
+            ),
+    );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary,
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{}", review.detail),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary,
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{detail}"),
@@ -710,6 +801,7 @@ async fn run_comparison_with_owner_decisions(
                         decision,
                         &reply,
                         owner_decisions,
+                        comparison,
                     ));
                 }
 
@@ -988,7 +1080,12 @@ pub(crate) enum DifferenceKind {
     Other,
 }
 
-fn maybe_escalate_reversed_owner_decision(decision: Decision, reply: &Reply, owner_decisions: &[String]) -> Decision {
+fn maybe_escalate_reversed_owner_decision(
+    decision: Decision,
+    reply: &Reply,
+    owner_decisions: &[String],
+    comparison: &RangeDiff,
+) -> Decision {
     if owner_decisions.is_empty() {
         return decision;
     }
@@ -1015,14 +1112,30 @@ fn maybe_escalate_reversed_owner_decision(decision: Decision, reply: &Reply, own
             "An automatic fix appears to reverse an explicit owner decision recorded on this item: {concern} ({changes})."
         )
     };
+    let ending = ending::explanation(
+        boss_protocol::MergeRequestEndReason::ReversedOwnerDecision,
+        reversed.iter().map(|diff| diff.file.clone()).collect(),
+        comparison,
+        reason
+            .replace(
+                "Confirm whether these out-of-scope edits belong in this pull request.",
+                "Review these files before requesting the merge again.",
+            )
+            .replace(
+                "Confirm whether to accept this change.",
+                "Review the recorded decision before requesting the merge again.",
+            ),
+    );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary: review.summary.clone(),
             reason,
             detail: review.detail.clone(),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary: reply.verdict.trim().to_owned(),
             reason,
             detail,
