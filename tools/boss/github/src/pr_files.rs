@@ -45,7 +45,7 @@ pub struct PrFileInventoryEntry {
     pub additions: u64,
     pub deletions: u64,
     pub patch: Option<String>,
-    /// Commit ref carried by the Contents URL (base ref for removed files).
+    /// Commit ref carried by the Contents URL (merge-base ref for removed files).
     pub contents_ref: Option<String>,
 }
 
@@ -165,6 +165,13 @@ pub fn parse_pr_comparison_revision(value: &Value) -> Result<PrComparisonRevisio
     })
 }
 
+fn into_anyhow(err: PrFetchError) -> anyhow::Error {
+    match err {
+        PrFetchError::Io(io_err) => anyhow::Error::new(io_err),
+        other => anyhow::Error::new(other),
+    }
+}
+
 /// Fetch canonical comparison metadata for a PR through the same `gh`
 /// transport used elsewhere in Boss. A missing fork head repository or any
 /// missing SHA is an error: source collection must not fall back to the
@@ -174,7 +181,7 @@ pub fn parse_pr_comparison_revision(value: &Value) -> Result<PrComparisonRevisio
 /// Completion capture cross-checks `head.sha` against the delivered revision
 /// head or the live head from the head-ref fetch before pinning a packet.
 pub async fn fetch_pr_comparison_metadata(pr_url: &str) -> Result<PrComparisonMetadata> {
-    let value = fetch_pr_metadata_json(pr_url).await?;
+    let value = fetch_pr_metadata_json(pr_url).await.map_err(into_anyhow)?;
     parse_pr_comparison_metadata(&value)
 }
 
@@ -187,7 +194,7 @@ pub async fn fetch_complete_pr_file_inventory(
     number: u64,
     expected_changed_files: u64,
 ) -> Result<Vec<PrFileInventoryEntry>> {
-    let value = fetch_pr_files_json(repository, number).await?;
+    let value = fetch_pr_files_json(repository, number).await.map_err(into_anyhow)?;
     let entries = parse_paginated_pr_file_inventory(&value)?;
     if entries.len() as u64 != expected_changed_files {
         bail!(
@@ -477,10 +484,34 @@ mod tests {
             {"filename":"live.rs", "status":"modified", "additions":1, "deletions":0,
              "contents_url":"https://api.github.com/repos/acme/repo/contents/live.rs?ref=head"},
             {"filename":"gone.rs", "status":"removed", "additions":0, "deletions":1,
-             "contents_url":"https://api.github.com/repos/acme/repo/contents/gone.rs?ref=base"}
+             "contents_url":"https://api.github.com/repos/acme/repo/contents/gone.rs?ref=merge_base"}
         ]]))
         .unwrap();
         assert_eq!(entries[0].contents_ref.as_deref(), Some("head"));
-        assert_eq!(entries[1].contents_ref.as_deref(), Some("base"));
+        assert_eq!(entries[1].contents_ref.as_deref(), Some("merge_base"));
+    }
+
+    #[tokio::test]
+    async fn anyhow_wrappers_preserve_typed_io_error_when_github_traffic_is_paused() {
+        crate::with_github_traffic_enabled_for_test(false, async {
+            let meta_err = fetch_pr_comparison_metadata("https://github.com/acme/repo/pull/1")
+                .await
+                .expect_err("metadata fetch must fail fast while paused");
+            assert!(
+                crate::is_github_paused(&meta_err),
+                "metadata error must be recognized as paused: {meta_err:#}"
+            );
+            assert!(meta_err.downcast_ref::<std::io::Error>().is_some());
+
+            let files_err = fetch_complete_pr_file_inventory("acme/repo", 1, 1)
+                .await
+                .expect_err("file inventory fetch must fail fast while paused");
+            assert!(
+                crate::is_github_paused(&files_err),
+                "inventory error must be recognized as paused: {files_err:#}"
+            );
+            assert!(files_err.downcast_ref::<std::io::Error>().is_some());
+        })
+        .await;
     }
 }

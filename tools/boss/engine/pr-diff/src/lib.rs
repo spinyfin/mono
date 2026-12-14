@@ -20,9 +20,13 @@
 //!      100 files so complete file coverage is preserved (unlike the compare
 //!      endpoint, which caps `files[]` at 300).
 //!      Contents URL refs bind non-deleted entries to the head. Removed entries
-//!      instead carry a base ref: verify that ref, then walk SHA-pinned head
-//!      directories to prove each path absent (one extra read per distinct
-//!      ancestor directory, shared across deletions in the fetch).
+//!      instead carry the merge-base ref: when any removed entry is present,
+//!      resolve `(base_sha, head_sha)`'s merge base once via
+//!      `repos/{owner}/{repo}/compare/{base_sha}...{head_sha}` (1 extra request
+//!      per fetch with deletions), verify each removed entry's ref against that
+//!      merge base, and walk SHA-pinned head directories to prove each path
+//!      absent (one extra read per distinct ancestor directory, shared across
+//!      deletions in the fetch).
 //!   3. 1 post-fetch metadata verification request (`pulls/{number}`) to verify
 //!      that `head_sha`, `base_sha`, and `changed_files` did not shift while
 //!      reading the PR-number-addressed `/files` endpoint. If a concurrent push

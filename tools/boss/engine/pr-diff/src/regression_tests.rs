@@ -65,3 +65,63 @@ fn shared_transport_errors_preserve_classification() {
         PrDiffApiErrorKind::InvalidResponse
     );
 }
+
+#[tokio::test]
+async fn service_fetches_pr_with_deletion_when_merge_base_differs_from_base_sha() {
+    struct MergeBaseDeletionSource;
+
+    #[async_trait]
+    impl PrDiffSource for MergeBaseDeletionSource {
+        async fn fetch_metadata(&self, _pr: &CanonicalPrId) -> Result<PrComparisonRevision, PrDiffApiError> {
+            Ok(sample_meta("base_moved_ahead", "head1", 2))
+        }
+
+        async fn fetch_files(
+            &self,
+            _pr: &CanonicalPrId,
+            revision: &PrComparisonRevision,
+        ) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError> {
+            let mut files = vec![
+                PrFileInventoryEntry::builder()
+                    .filename("src/deleted.rs")
+                    .status("removed")
+                    .additions(0)
+                    .deletions(1)
+                    .patch("@@ -1,1 +0,0 @@\n-gone")
+                    .contents_ref("merge_base_older_than_base")
+                    .build(),
+                PrFileInventoryEntry::builder()
+                    .filename("src/kept.rs")
+                    .status("modified")
+                    .additions(2)
+                    .deletions(1)
+                    .patch(SAMPLE_PATCH)
+                    .contents_ref("head1")
+                    .build(),
+            ];
+            binding::bind_deletions_with(
+                revision,
+                &mut files,
+                || async { Ok("merge_base_older_than_base".to_owned()) },
+                |_| async {
+                    Ok(boss_github::trees::PinnedTree {
+                        sha: revision.head_sha.clone(),
+                        truncated: false,
+                        entries: vec![],
+                    })
+                },
+            )
+            .await?;
+            Ok(files)
+        }
+    }
+
+    let service = PrDiffService::with_source(Arc::new(MergeBaseDeletionSource));
+    let diff = service.get_pr_diff(PR_URL, false).await.unwrap();
+    assert_eq!(diff.base_sha, "base_moved_ahead");
+    assert_eq!(diff.head_sha, "head1");
+    assert_eq!(diff.files.len(), 2);
+    assert_eq!(diff.files[0].path, "src/deleted.rs");
+    assert_eq!(diff.files[0].status, PrDiffFileStatus::Deleted);
+    assert_eq!(diff.files[1].path, "src/kept.rs");
+}
