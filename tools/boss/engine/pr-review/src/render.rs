@@ -757,9 +757,12 @@ pub fn render_reviewer_initial_prompt(
     // overriding diff-only scoping for whole-PR-state defects a delta view
     // would miss (the motivating incident: a crate extraction left two
     // complete copies of the same module in the PR).
-    let revision_context_block = match ctx.and_then(|c| c.last_reviewed_sha.as_deref()) {
-        Some(last_sha) if !last_sha.is_empty() => format!(
-            "## Reviewing a revision\n\
+    let revision_context_block = if let Some(rem) = ctx.and_then(|c| c.remediation_review.as_ref()) {
+        crate::delta_render::render_batch_remediation_scope_block(rem)
+    } else {
+        match ctx.and_then(|c| c.last_reviewed_sha.as_deref()) {
+            Some(last_sha) if !last_sha.is_empty() => format!(
+                "## Reviewing a revision\n\
              \n\
              This PR was already reviewed up to commit `{last_sha}`. Since then, a \
              revision (CI-fix, conflict-resolution, operator-filed, or a prior \
@@ -779,8 +782,9 @@ pub fn render_reviewer_initial_prompt(
              and the current workspace contents (not just the new commits) for \
              this class of whole-PR-state defect.\n\
              \n"
-        ),
-        _ => String::new(),
+            ),
+            _ => String::new(),
+        }
     };
 
     // Both-parents deletion tripwire, independent of any stated rationale.
@@ -1625,6 +1629,7 @@ mod tests {
             changed_files: vec!["components/PlanEventCard.tsx".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: vec!["**supersedes** — \"...supersedes t16's static badge...\"".to_owned()],
             merged_parent_deletions: vec![
                 "`components/RecommendationBadge.tsx` — added by a merged parent, removed by this resolution"
@@ -1673,6 +1678,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: vec![],
             merged_parent_deletions: vec![],
             boss_construct_refs: Vec::new(),
@@ -1724,6 +1730,7 @@ mod tests {
             changed_files: vec!["src/main.rs".to_owned(), "tests/test.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -1768,6 +1775,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: Some("diff --git a/src/lib.rs b/src/lib.rs\n+fn new() {}".to_owned()),
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -1808,6 +1816,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2113,6 +2122,7 @@ mod tests {
             changed_files: vec!["crates/rec_engine/src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: vec![
@@ -2150,6 +2160,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2239,6 +2250,7 @@ mod tests {
             changed_files: vec!["crates/rec_engine/src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: Some("sha_reviewed_at_1843".to_owned()),
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2286,6 +2298,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),

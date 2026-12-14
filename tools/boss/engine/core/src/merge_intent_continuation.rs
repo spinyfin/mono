@@ -20,6 +20,7 @@ pub(super) async fn assess(
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     repair_return_to_ready: bool,
+    remediation_diff_review: bool,
 ) -> anyhow::Result<Assessment> {
     assess_comparison(
         db,
@@ -27,6 +28,7 @@ pub(super) async fn assess(
         head,
         review,
         delta_review,
+        remediation_diff_review,
         ReviewKind::Repair,
         repair_return_to_ready,
     )
@@ -43,7 +45,7 @@ pub(super) async fn assess_review_fix(
     head: &str,
     review: &dyn RepairReview,
 ) -> anyhow::Result<Assessment> {
-    assess_comparison(db, intent, head, review, None, ReviewKind::ReviewFix, false).await
+    assess_comparison(db, intent, head, review, None, false, ReviewKind::ReviewFix, false).await
 }
 
 /// Hold `intent` in `awaiting_delta_review` and dispatch the normal AI reviewer
@@ -134,12 +136,31 @@ impl ReviewKind {
     }
 }
 
+async fn approve_if_already_remediation_reviewed_or_dispatch_delta(
+    db: &WorkDb,
+    intent: &MergeIntent,
+    head: &str,
+    dispatcher: &dyn DeltaReviewDispatcher,
+    remediation_diff_review: bool,
+) -> anyhow::Result<Assessment> {
+    if remediation_diff_review && db.merge_intent_has_clean_post_request_review_batch(intent, head)? {
+        let recorded = db.record_merge_intent_remediation_batch_approved(&intent.id, head)?;
+        return Ok(if recorded {
+            Assessment::Approved
+        } else {
+            Assessment::Unchanged
+        });
+    }
+    dispatch_delta_review_for_head(db, intent, head, dispatcher).await
+}
+
 async fn assess_comparison(
     db: &WorkDb,
     intent: &MergeIntent,
     head: &str,
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
+    remediation_diff_review: bool,
     kind: ReviewKind,
     repair_return_to_ready: bool,
 ) -> anyhow::Result<Assessment> {
@@ -256,7 +277,14 @@ async fn assess_comparison(
             match kind {
                 ReviewKind::Repair => {
                     if let Some(dispatcher) = delta_review {
-                        return dispatch_delta_review_for_head(db, intent, head, dispatcher).await;
+                        return approve_if_already_remediation_reviewed_or_dispatch_delta(
+                            db,
+                            intent,
+                            head,
+                            dispatcher,
+                            remediation_diff_review,
+                        )
+                        .await;
                     }
                     db.hold_merge_intent_after_structured_review(&intent.id, head, &review)?;
                 }
@@ -268,7 +296,14 @@ async fn assess_comparison(
             match kind {
                 ReviewKind::Repair => {
                     if let Some(dispatcher) = delta_review {
-                        return dispatch_delta_review_for_head(db, intent, head, dispatcher).await;
+                        return approve_if_already_remediation_reviewed_or_dispatch_delta(
+                            db,
+                            intent,
+                            head,
+                            dispatcher,
+                            remediation_diff_review,
+                        )
+                        .await;
                     }
                     db.hold_merge_intent_after_review(&intent.id, head, &detail)?;
                 }
