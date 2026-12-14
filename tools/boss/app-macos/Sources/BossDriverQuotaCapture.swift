@@ -71,6 +71,20 @@ enum BossDriverQuotaCapture {
                     : ["refreshed": ["agy", "agy-3p"], "checked_recently": ["claude", "codex", "grok", "kiro"], "retry_backoff": []],
             ])
         }
+        if CommandLine.arguments.contains("--capture-quota-multiple-weekly") {
+            let windows = [
+                limit("claude-5h", group: "All models", used: 100, minutes: 300, reset: now + 6662),
+                limit("claude-weekly", group: "All models", used: 42, minutes: 10080, reset: now + 604800),
+                limit("claude-sonnet-weekly", group: "Sonnet", used: 63, minutes: 10080, reset: now + 518400),
+                limit("claude-opus-weekly", group: "Opus", used: 18, minutes: 10080, reset: now + 432000),
+            ]
+            return DriverQuotaSnapshot(entries: [
+                DriverQuotaEntry(driver: "claude", observedAtEpochS: now, outcome: .reading(DriverQuotaReading(
+                    usedPercent: 100, window: .other(minutes: 300), resetsAtEpochS: now + 6662,
+                    source: "capture fixture", windows: windows
+                ))),
+            ], generatedAtEpochS: now)
+        }
         let gemini = [
             limit("gemini-weekly", group: "Gemini Models", used: 26.3, minutes: 10080, reset: now + 604800),
             limit("gemini-5h", group: "Gemini Models", used: 100, minutes: 300, reset: now + 6662),
