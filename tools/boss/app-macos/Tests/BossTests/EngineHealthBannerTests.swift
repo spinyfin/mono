@@ -398,6 +398,33 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertTrue(model.engineConditions.isEmpty)
     }
 
+    func testOptionalBoolRejectsNonBoolValues() {
+        XCTAssertNil(EngineClient.optionalBool(from: [:], key: "flag"))
+        XCTAssertNil(EngineClient.optionalBool(from: ["flag": NSNull()], key: "flag"))
+        XCTAssertEqual(EngineClient.optionalBool(from: ["flag": true], key: "flag"), true)
+        XCTAssertEqual(EngineClient.optionalBool(from: ["flag": false], key: "flag"), false)
+        XCTAssertEqual(EngineClient.optionalBool(from: ["flag": NSNumber(value: true)], key: "flag"), true)
+        XCTAssertEqual(EngineClient.optionalBool(from: ["flag": NSNumber(value: false)], key: "flag"), false)
+        XCTAssertNil(EngineClient.optionalBool(from: ["flag": 1], key: "flag"))
+        XCTAssertNil(EngineClient.optionalBool(from: ["flag": 0], key: "flag"))
+        XCTAssertNil(EngineClient.optionalBool(from: ["flag": NSNumber(value: 1)], key: "flag"))
+        XCTAssertNil(EngineClient.optionalBool(from: ["flag": NSNumber(value: 0)], key: "flag"))
+        XCTAssertNil(EngineClient.optionalBool(from: ["flag": "true"], key: "flag"))
+
+        let json = try! JSONSerialization.jsonObject(
+            with: Data(#"{"true":true,"false":false,"one":1,"zero":0}"#.utf8)
+        ) as! [String: Any]
+        XCTAssertEqual(EngineClient.optionalBool(from: json, key: "true"), true)
+        XCTAssertEqual(EngineClient.optionalBool(from: json, key: "false"), false)
+        XCTAssertNil(EngineClient.optionalBool(from: json, key: "one"))
+        XCTAssertNil(EngineClient.optionalBool(from: json, key: "zero"))
+    }
+
+    func testBedrockTokenPresenceStatusLabels() {
+        XCTAssertEqual(BedrockTokenPresence.statusLabel(stored: false), "Not set")
+        XCTAssertEqual(BedrockTokenPresence.statusLabel(stored: true), "Stored")
+    }
+
     private static func streakIssue(title: String, body: String) -> EngineHealthIssue {
         EngineHealthIssue(
             kind: "pre_start_spawn_failure_streak",

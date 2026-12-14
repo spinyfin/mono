@@ -7,6 +7,25 @@ enum BossSettingsCapture {
         BossCaptureArgs.shared.isCaptureMode && CommandLine.arguments.contains("--capture-settings")
     }
 
+    /// `--capture-bedrock-state=stored|empty` seeds the Amazon Bedrock
+    /// Settings section for quiet screenshots. The stored token is a dummy
+    /// file-backend value, never a real credential, and is never shown in
+    /// the UI after save.
+    nonisolated static func parseBedrockState(from arguments: [String]) -> String? {
+        var i = 1
+        while i < arguments.count {
+            let arg = arguments[i]
+            if arg == "--capture-bedrock-state", i + 1 < arguments.count {
+                return arguments[i + 1]
+            }
+            if arg.hasPrefix("--capture-bedrock-state=") {
+                return String(arg.dropFirst("--capture-bedrock-state=".count))
+            }
+            i += 1
+        }
+        return nil
+    }
+
     /// `--capture-settings-tab=engine` (or `Workers`, …) selects the pane.
     /// Default remains Feature Flags so existing captures stay put.
     nonisolated static func parseTab(from arguments: [String]) -> SettingsTab? {
@@ -38,6 +57,7 @@ enum BossSettingsCapture {
             exit(1)
         }
         let model = ChatViewModel(paths: BossEnginePaths.production())
+        seedBedrockCaptureState()
         model.startIfNeeded()
         let controller = delegate.settingsWindow(chatModel: model)
         let tab = parseTab(from: CommandLine.arguments) ?? .flags
@@ -56,6 +76,9 @@ enum BossSettingsCapture {
                 model.driverTrafficSplit = DriverTrafficSplit(
                     grok: 10, claude: 40, codex: 20, agy: 10, agy3p: 20
                 )
+                // Re-apply after refreshEngineHealth so an isolated capture
+                // without a live engine keeps the fixture store state.
+                seedBedrockCaptureState()
             }
             window.contentView?.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -74,6 +97,19 @@ enum BossSettingsCapture {
                     exit(1)
                 }
             }
+        }
+    }
+
+    /// Point the Bedrock file backend at a temp path and optionally write
+    /// a dummy token so the Settings section can render stored vs empty
+    /// without touching the user's real secret store.
+    private static func seedBedrockCaptureState() {
+        guard let state = parseBedrockState(from: CommandLine.arguments) else { return }
+        let path = NSTemporaryDirectory() + "boss-capture-bedrock-token-\(UUID().uuidString)"
+        setenv(APIKeyStore.bedrockFileOverrideEnvVar, path, 1)
+        try? FileManager.default.removeItem(atPath: path)
+        if state == "stored" {
+            try? APIKeyStore.saveBedrockBearerToken("test-token-not-real")
         }
     }
 }

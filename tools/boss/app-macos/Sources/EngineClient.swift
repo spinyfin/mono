@@ -78,6 +78,21 @@ final class EngineClient: @unchecked Sendable {
         guard let kind = payload["type"] as? String else { return false }
         return userMutationKinds.contains(kind)
     }
+
+    /// Decode an optional JSON bool that an older engine may omit.
+    /// Missing, null, or any non-boolean value (including JSON numbers
+    /// such as `1`) yields `nil` ("unknown"). `JSONSerialization` hands
+    /// back booleans as `NSNumber`, so a plain `as? Bool` is not enough:
+    /// it accepts `NSNumber(1)` as `true`. The CFBoolean type check is
+    /// what keeps numbers out.
+    static func optionalBool(from report: [String: Any], key: String) -> Bool? {
+        guard let number = report[key] as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID()
+        else {
+            return nil
+        }
+        return number.boolValue
+    }
     private var buffer = Data()
     /// Connection whose read loop is suspended by decode backpressure.
     private var readPause = ReadLoopPauseGate<NWConnection>()
@@ -1576,7 +1591,12 @@ final class EngineClient: @unchecked Sendable {
             let issues = rawIssues.compactMap(parseEngineHealthIssue)
             let rawConditions = report["conditions"] as? [[String: Any]] ?? []
             let conditions = rawConditions.compactMap(EngineCondition.decode)
-            emit(.engineHealthResult(apiKeyPresent: apiKeyPresent, issues: issues, conditions: conditions, conditionsEnabled: report["conditions_enabled"] as? Bool ?? false))
+            emit(.engineHealthResult(
+                apiKeyPresent: apiKeyPresent,
+                issues: issues,
+                conditions: conditions,
+                conditionsEnabled: Self.optionalBool(from: report, key: "conditions_enabled") ?? false
+            ))
         case "driver_traffic_split_result":
             let raw = payload["split"] as? [String: Any] ?? [:]
             // Require the complete atomic value, including zero shares.

@@ -81,6 +81,11 @@ private struct EngineConfigPane: View {
     /// Transient status line shown after a successful save / clear.
     @State private var apiKeyStatus: String?
 
+    @State private var bedrockTokenDraft: String = ""
+    @State private var hasStoredBedrockToken: Bool = APIKeyStore.readBedrockBearerToken() != nil
+    @State private var bedrockTokenError: String?
+    @State private var bedrockTokenStatus: String?
+
     /// Destination for the Settings HelpLinks: the reference detail that the
     /// one-sentence captions leave out. Points at the doc on main rather than a
     /// bundled copy, so there is one source of truth for it.
@@ -154,6 +159,15 @@ private struct EngineConfigPane: View {
                 Text("Required Configuration")
             }
 
+            AmazonBedrockSettingsSection(
+                tokenDraft: $bedrockTokenDraft,
+                hasStoredToken: hasStoredBedrockToken,
+                error: bedrockTokenError,
+                status: bedrockTokenStatus,
+                onSave: saveBedrockToken,
+                onClear: clearBedrockToken
+            )
+
             Section {
                 DriverTrafficSplitRow()
                 Stepper(value: Binding(
@@ -217,6 +231,7 @@ private struct EngineConfigPane: View {
             // "Stored" indicator reflects edits that happened outside
             // this pane (another session, manual Keychain Access edit).
             hasStoredApiKey = APIKeyStore.readAnthropicApiKey() != nil
+            hasStoredBedrockToken = APIKeyStore.readBedrockBearerToken() != nil
             chatModel.refreshEngineHealth()
         }
     }
@@ -268,6 +283,119 @@ private struct EngineConfigPane: View {
             apiKeyError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
             apiKeyStatus = nil
+        }
+    }
+
+    private func saveBedrockToken() {
+        let trimmed = bedrockTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            bedrockTokenError = "Bedrock token cannot be empty."
+            bedrockTokenStatus = nil
+            return
+        }
+        do {
+            try APIKeyStore.saveBedrockBearerToken(trimmed)
+            bedrockTokenDraft = ""
+            hasStoredBedrockToken = true
+            bedrockTokenError = nil
+            bedrockTokenStatus = "Saved. The next Bedrock worker will use it."
+        } catch {
+            bedrockTokenError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            bedrockTokenStatus = nil
+        }
+    }
+
+    private func clearBedrockToken() {
+        do {
+            try APIKeyStore.clearBedrockBearerToken()
+            hasStoredBedrockToken = false
+            bedrockTokenError = nil
+            bedrockTokenStatus = "Cleared. The next Bedrock worker will have no stored token."
+        } catch {
+            bedrockTokenError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            bedrockTokenStatus = nil
+        }
+    }
+}
+
+/// Presence line for the Amazon Bedrock Settings section. The value is
+/// read from the app's own secret store, so it stays accurate without
+/// asking the engine (which does not receive the token at all).
+enum BedrockTokenPresence {
+    static func statusLabel(stored: Bool) -> String {
+        stored ? "Stored" : "Not set"
+    }
+
+    static func statusSymbol(stored: Bool) -> String {
+        stored ? "checkmark.circle.fill" : "circle"
+    }
+
+    static func statusColor(stored: Bool) -> Color {
+        stored ? .green : .secondary
+    }
+}
+
+/// Amazon Bedrock bearer-token controls in Settings → Engine.
+///
+/// The stored value is never shown after save: the SecureField is a
+/// write-only draft, and the status line is driven by the store's own
+/// presence bit. The engine reads the same store when it launches each
+/// Bedrock worker, so no engine restart is involved.
+struct AmazonBedrockSettingsSection: View {
+    @Binding var tokenDraft: String
+    let hasStoredToken: Bool
+    let error: String?
+    let status: String?
+    let onSave: () -> Void
+    let onClear: () -> Void
+
+    var body: some View {
+        Section {
+            HStack(spacing: 6) {
+                Image(systemName: BedrockTokenPresence.statusSymbol(stored: hasStoredToken))
+                    .foregroundStyle(BedrockTokenPresence.statusColor(stored: hasStoredToken))
+                Text("BOSS_BEDROCK_BEARER_TOKEN")
+                    .font(.body.weight(.medium))
+                Spacer()
+                Text(BedrockTokenPresence.statusLabel(stored: hasStoredToken))
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                SecureField("Bedrock bearer token", text: $tokenDraft)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 8) {
+                    Button("Save") {
+                        onSave()
+                    }
+                    .disabled(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if hasStoredToken {
+                        Button("Clear stored token") {
+                            onClear()
+                        }
+                    }
+                }
+                Text("Used by the Bedrock worker driver. The token is read from the secret store when each Bedrock worker starts, so saving or clearing it needs no engine restart. The token is never shown again after save.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let status {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.top, 4)
+        } header: {
+            Text("Amazon Bedrock")
         }
     }
 }
