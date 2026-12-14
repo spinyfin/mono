@@ -52,10 +52,14 @@ enum BossMergeActionCapture {
             WorkItemMergeAction(model: offline, task: tasks[0], surface: "capture", isReadOnly: true)
             Text("Queued, read-only guide").font(.headline)
             WorkItemMergeAction(model: model, task: tasks[2], surface: "capture", isReadOnly: true)
-        }.padding(20).frame(width: 1400, height: 1350, alignment: .topLeading)
-        let capture = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 1350),
+        }.padding(20).frame(width: 700, alignment: .topLeading)
+        let hosting = NSHostingView(rootView: view)
+        let size = hosting.fittingSize
+        let capture = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                styleMask: [.borderless], backing: .buffered, defer: false)
-        capture.contentView = NSHostingView(rootView: view)
+        capture.contentView = hosting
+        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.layoutSubtreeIfNeeded()
         window = capture
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             capture.contentView?.layoutSubtreeIfNeeded()
