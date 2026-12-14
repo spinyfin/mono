@@ -825,10 +825,14 @@ pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut 
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Current per-driver concurrency pacing status across all four drivers,
-    /// including measured run-history token and request rates.
+    /// Current per-driver concurrency pacing status across [`DRIVER_QUOTA_ORDER`],
+    /// including measured run-history token and request rates. Returns an empty
+    /// list when the `driver_short_window_pacing` kill switch is off.
     pub fn driver_pacing_snapshot(&self, now: i64) -> Result<Vec<DriverPacingStatus>> {
         let conn = self.connect()?;
+        if !short_window_pacing_enabled(&conn)? {
+            return Ok(Vec::new());
+        }
         if load_cached_history(&conn)?.is_none() {
             let history = measure_driver_run_history(&conn, now)?;
             let _ = store_cached_history(&conn, &history);
@@ -886,13 +890,17 @@ impl WorkDb {
         }
         store_pacing_overrides(&tx, &overrides)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        if load_cached_history(&tx)?.is_none() {
-            let history = measure_driver_run_history(&tx, now)?;
-            store_cached_history(&tx, &history)?;
-        }
         let mut pending = PendingEvents::new();
         refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
-        let statuses = driver_pacing_statuses_conn(&tx, now, false)?;
+        let statuses = if short_window_pacing_enabled(&tx)? {
+            if load_cached_history(&tx)?.is_none() {
+                let history = measure_driver_run_history(&tx, now)?;
+                store_cached_history(&tx, &history)?;
+            }
+            driver_pacing_statuses_conn(&tx, now, false)?
+        } else {
+            Vec::new()
+        };
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(statuses)
     }
@@ -1481,6 +1489,23 @@ mod tests {
             parked.dispatch_not_before.as_deref(),
             Some((t0 + 3600).to_string().as_str())
         );
+        assert!(!db.driver_availability().unwrap().pacing.is_empty());
+        assert!(!db.driver_pacing_snapshot(t0 + 1).unwrap().is_empty());
+
+        // Turning the kill switch off skips pacing evaluation altogether, even
+        // when stored windows exist or pacing metadata is corrupt.
+        db.set_driver_short_window_pacing(false).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO metadata(key, value) VALUES (?1, 'not-json') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![super::METADATA_KEY_DRIVER_PACING_WINDOWS],
+            )
+            .unwrap();
+        let avail = db.driver_availability().unwrap();
+        assert!(!avail.all_unavailable);
+        assert!(avail.pacing.is_empty());
+        assert!(db.driver_pacing_snapshot(t0 + 1).unwrap().is_empty());
     }
 
     #[test]

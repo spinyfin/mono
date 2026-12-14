@@ -925,8 +925,8 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         exclusions.push("bedrock excluded: traffic allocation disabled".to_owned());
     }
     super::driver_quota_failures::annotate(conn, &mut exclusions)?;
-    let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
-    if crate::driver_pacing::short_window_pacing_enabled(conn)? {
+    let pacing = if crate::driver_pacing::short_window_pacing_enabled(conn)? {
+        let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
         for status in &pacing {
             let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
             if !already_blocked
@@ -947,7 +947,10 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
                 .and_then(|p| p.cap)
                 .is_none_or(|cap| cap > 0)
         });
-    }
+        pacing
+    } else {
+        Vec::new()
+    };
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),

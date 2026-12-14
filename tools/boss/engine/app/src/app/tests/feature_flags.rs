@@ -382,9 +382,27 @@ async fn short_window_pacing_flag_restores_unpaced_admission() {
         ..Default::default()
     };
     state.work_db.record_quota_snapshot(&snapshot, observed).unwrap();
-    assert!(state.work_db.driver_availability().unwrap().all_unavailable);
+    let before_off = state.work_db.driver_availability().unwrap();
+    assert!(before_off.all_unavailable);
+    assert!(
+        before_off
+            .pacing
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
+    assert!(
+        state
+            .work_db
+            .driver_pacing_snapshot(observed)
+            .unwrap()
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
     set(&state, &sink, "off", name, false, Some("bossctl")).await;
-    assert!(!state.work_db.driver_availability().unwrap().all_unavailable);
+    let while_off = state.work_db.driver_availability().unwrap();
+    assert!(!while_off.all_unavailable);
+    assert!(while_off.pacing.is_empty());
+    assert!(state.work_db.driver_pacing_snapshot(observed).unwrap().is_empty());
     crate::app::engine_meta::handle_unset_feature_flag(
         dispatch(&state, &sink, "unset"),
         FrontendRequest::UnsetFeatureFlag {
@@ -397,7 +415,22 @@ async fn short_window_pacing_flag_restores_unpaced_admission() {
         next_event(&sink, "unset").await,
         FrontendEvent::FeatureFlagSet { enabled: true, .. }
     ));
-    assert!(state.work_db.driver_availability().unwrap().all_unavailable);
+    let after_unset = state.work_db.driver_availability().unwrap();
+    assert!(after_unset.all_unavailable);
+    assert!(
+        after_unset
+            .pacing
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
+    assert!(
+        state
+            .work_db
+            .driver_pacing_snapshot(observed)
+            .unwrap()
+            .iter()
+            .any(|p| p.driver == "claude" && p.cap == Some(0))
+    );
 }
 
 fn cleanup_product(state: &Arc<ServerState>) -> String {
