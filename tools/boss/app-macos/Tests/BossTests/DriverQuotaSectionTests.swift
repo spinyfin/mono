@@ -661,8 +661,8 @@ final class DriverQuotaSectionTests: XCTestCase {
             func findDisclosure(labeled target: String, in root: Any) -> NSObject? {
                 AccessibilityTestHelpers.findFirst(in: root) { node in
                     let role = AccessibilityTestHelpers.role(of: node)
-                    guard role == NSAccessibility.Role.disclosureTriangle.rawValue
-                        || role == NSAccessibility.Role.button.rawValue else { return false }
+                    guard role == NSAccessibility.Role.button.rawValue
+                        || role == NSAccessibility.Role.disclosureTriangle.rawValue else { return false }
                     return AccessibilityTestHelpers.label(of: node) == target
                 }
             }
@@ -673,6 +673,14 @@ final class DriverQuotaSectionTests: XCTestCase {
                 if let number = value as? NSNumber { return number.boolValue }
                 if let text = value as? String { return text == "expanded" }
                 return false
+            }
+
+            @MainActor
+            func containsStaticText(_ needle: String, in root: Any) -> Bool {
+                AccessibilityTestHelpers.findFirst(in: root) { node in
+                    (AccessibilityTestHelpers.value(of: node) as? String)?.contains(needle) == true
+                        || AccessibilityTestHelpers.label(of: node)?.contains(needle) == true
+                } != nil
             }
 
             settle()
@@ -705,9 +713,31 @@ final class DriverQuotaSectionTests: XCTestCase {
             settle()
             let detailsExpanded = try XCTUnwrap(findDisclosure(labeled: "Details", in: host))
             XCTAssertTrue(isExpanded(detailsExpanded))
-            XCTAssertNotNil(
+
+            let calculation = try XCTUnwrap(
                 findDisclosure(labeled: "Calculation", in: host),
                 "Nested Calculation disclosure should appear inside Details"
+            )
+            XCTAssertFalse(isExpanded(calculation))
+            XCTAssertFalse(
+                containsStaticText(agyPacing.reason, in: host),
+                "Calculation details should stay hidden while Calculation is collapsed"
+            )
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(calculation))
+            settle()
+            let calculationExpanded = try XCTUnwrap(findDisclosure(labeled: "Calculation", in: host))
+            XCTAssertTrue(isExpanded(calculationExpanded))
+            XCTAssertTrue(
+                containsStaticText(agyPacing.reason, in: host),
+                "Calculation details should appear after pressing Calculation"
+            )
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(calculationExpanded))
+            settle()
+            let calculationCollapsed = try XCTUnwrap(findDisclosure(labeled: "Calculation", in: host))
+            XCTAssertFalse(isExpanded(calculationCollapsed))
+            XCTAssertFalse(
+                containsStaticText(agyPacing.reason, in: host),
+                "Calculation details should disappear after collapsing Calculation"
             )
 
             XCTAssertTrue(AccessibilityTestHelpers.performPress(detailsExpanded))

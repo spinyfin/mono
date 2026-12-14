@@ -28,6 +28,7 @@ struct FullRowDisclosureGroupStyle: DisclosureGroupStyle {
 
             if configuration.isExpanded {
                 configuration.content
+                    .disclosureGroupStyle(self)
                     .padding(.leading, 16)
             }
         }
