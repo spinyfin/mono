@@ -376,7 +376,7 @@ pub fn build_experiment_outcomes_with_options(
         ));
     }
     ExperimentOutcomes::builder()
-        .maybe_health(experiment.map(|_| health::build(families, options, stage_scope)))
+        .maybe_health(experiment.map(|_| health::build(families, options, stage_scope, &arms)))
         .maybe_experiment(experiment.map(str::to_owned))
         .maybe_primary_stage(primary_stage.map(str::to_owned))
         .maybe_run_predicate_label(stage_scope.and_then(|s| s.predicate_label).map(str::to_owned))
