@@ -309,7 +309,7 @@ diff --git a/nativelink-store/src/grpc_store_wire.rs b/nativelink-store/src/grpc
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/src/grpc_store_wire.rs
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,272 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -402,7 +402,10 @@ new file mode 100644
 +                            | Code::PermissionDenied
 +                    ) =>
 +                {
-+                    tracing::warn!(?err, "Remote CAS compression capability not established; using identity transfers");
++                    tracing::warn!(
++                        ?err,
++                        "Remote CAS compression capability not established; using identity transfers"
++                    );
 +                    self.remote_compression_unavailable
 +                        .store(true, Ordering::Release);
 +                    return Ok(());
@@ -1281,8 +1284,8 @@ diff --git a/nativelink-service/src/cas_server.rs b/nativelink-service/src/cas_s
 diff --git a/nativelink-service/tests/bytestream_server_test.rs b/nativelink-service/tests/bytestream_server_test.rs
 --- a/nativelink-service/tests/bytestream_server_test.rs
 +++ b/nativelink-service/tests/bytestream_server_test.rs
-@@ -3300,3 +3300,143 @@
-         .expect("valid upload B must succeed");
+@@ -3431,3 +3431,143 @@
+     }
      Ok(())
  }
 +
