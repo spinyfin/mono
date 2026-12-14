@@ -801,6 +801,7 @@ mod chain_helpers;
 mod ci_coordinator_judgement;
 mod ci_failure_classifications;
 mod ci_failure_identity;
+mod ci_main_red_wait;
 mod ci_merge_rebase;
 mod ci_remediation_insert;
 mod ci_repair_outcomes;
@@ -1011,6 +1012,7 @@ pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrig
 pub use chain_helpers::*;
 pub use ci_coordinator_judgement::{CiCoordinatorExtraAttempt, CiJudgementLookup, ResolvedAmbiguousClassification};
 pub use ci_failure_classifications::{CiFailureClassificationInsertInput, CiFailureClassificationPatch};
+pub use ci_main_red_wait::{CiMainRedWait, ResolvedMainRedWake};
 pub use ci_merge_rebase::CiMergeRebase;
 pub use ci_repair_outcomes::{
     CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome, CiRepairOutcomeTotals, CiRepairPush,

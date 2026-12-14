@@ -297,6 +297,15 @@ struct WorkCardPopoverView: View {
                 if let detail = summary.detail, !detail.isEmpty, detail != summary.summary {
                     metadataRow("Blocked detail", value: detail)
                 }
+                if let url = summary.parsedLinkURL {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Failing main build")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Link(summary.linkLabel ?? url.absoluteString, destination: url)
+                            .font(.body)
+                    }
+                }
                 ForEach(summary.blockers, id: \.workItemID) { blocker in
                     if let prURL = blocker.prURL, !prURL.isEmpty {
                         metadataBlockerPRRow(blocker: blocker, prURL: prURL)
@@ -363,6 +372,15 @@ struct WorkCardPopoverView: View {
             }
             if let chain = WorkCardWaitingMetadata.chainLine(revStatus.waitChain) {
                 metadataRow("Wait chain", value: chain)
+            }
+            if let url = revStatus.parsedLinkURL {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Failing main build")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Link(revStatus.linkLabel ?? url.absoluteString, destination: url)
+                        .font(.body)
+                }
             }
             ForEach(revStatus.blockers, id: \.workItemID) { blocker in
                 if let prURL = blocker.prURL, !prURL.isEmpty {

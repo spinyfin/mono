@@ -887,6 +887,54 @@ enum BossCardStatusCapture {
         )
         let unkRevStatus = unkSnap.statuses.first { $0.id == .revision }!
 
+        // 4. Waiting for main to pass a failing check (held PR card + CI & Revision popovers).
+        var mainRedTask = WorkTask(
+            id: "wr-4", productID: "fixture", projectID: "project", kind: "chore",
+            name: "Add telemetry for merge retries", description: "", status: "blocked",
+            priority: "medium", ordinal: 4,
+            prURL: "https://github.com/spinyfin/mono/pull/4852",
+            deletedAt: nil, createdAt: "2026-12-14T01:00:00Z", updatedAt: "2026-12-14T01:00:00Z"
+        )
+        mainRedTask.shortID = 4852
+        mainRedTask.blockedReason = "waiting_main_ci"
+        mainRedTask.blockedDetail = "main red: bazel-build-test"
+        mainRedTask.ciRequiredState = "fail"
+        mainRedTask.prMergeableState = "mergeable"
+        mainRedTask.aiReviewState = "reviewed_all_clear"
+        mainRedTask.blockedStatusSummary = StatusReasonSummary(
+            tone: "pending",
+            summary: "waiting for main to pass bazel-build-test",
+            detail: "main red: bazel-build-test on 98d12bff94ab",
+            nextActor: "external",
+            linkURL: "https://buildkite.com/spinyfin/mono/builds/36089",
+            linkLabel: "Failing main build (bazel-build-test)"
+        )
+        let mainRedSnap = WorkCardSnapshot.build(
+            task: mainRedTask,
+            context: WorkCardSnapshotContext(column: .review, projectName: "Boss", showsTerminalButton: true)
+        )
+        let mainRedCiStatus = mainRedSnap.statuses.first { $0.id == .ci }!
+
+        var mainRedParent = WorkTask(
+            id: "wr-5", productID: "fixture", projectID: "project", kind: "chore",
+            name: "Index CI remediation observations", description: "", status: "in_review",
+            priority: "medium", ordinal: 5,
+            prURL: "https://github.com/spinyfin/mono/pull/4849",
+            deletedAt: nil, createdAt: "2026-12-14T01:00:00Z", updatedAt: "2026-12-14T01:00:00Z"
+        )
+        mainRedParent.shortID = 4849
+        mainRedParent.ciRequiredState = "fail"
+        mainRedParent.prMergeableState = "mergeable"
+        mainRedParent.hasInProgressRevision = true
+        mainRedParent.hasInProgressCiFixRevision = true
+        mainRedParent.inRevisionBlockedOnly = true
+        mainRedParent.inProgressRevisionStatus = mainRedTask.blockedStatusSummary
+        let mainRedParentSnap = WorkCardSnapshot.build(
+            task: mainRedParent,
+            context: WorkCardSnapshotContext(column: .review, projectName: "Boss", showsTerminalButton: true)
+        )
+        let mainRedRevStatus = mainRedParentSnap.statuses.first { $0.id == .revision }!
+
         func popoverBox(_ status: WorkCardStatus, onRevealRevision: (() -> Void)? = nil) -> some View {
             WorkCardStatusPopoverContent(status: status, onRevealRevision: onRevealRevision)
                 .background(
@@ -935,13 +983,26 @@ enum BossCardStatusCapture {
                     .padding(.top, 20)
             }
 
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("4. Waiting for main CI (card + CI & Revision popovers)")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    WorkBoardCardView(snapshot: mainRedSnap, onOpenTerminal: {})
+                        .frame(width: 310)
+                }
+                popoverBox(mainRedCiStatus)
+                    .padding(.top, 20)
+                popoverBox(mainRedRevStatus, onRevealRevision: {})
+                    .padding(.top, 20)
+            }
+
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 1060, height: 760, alignment: .topLeading)
+        .frame(width: 1060, height: 960, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1060, height: 760),
+            contentRect: NSRect(x: 0, y: 0, width: 1060, height: 960),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)

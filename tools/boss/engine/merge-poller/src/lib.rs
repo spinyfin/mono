@@ -120,6 +120,7 @@ mod sweep;
 mod walk_order;
 
 pub mod blocking_signal;
+pub mod ci_main_red;
 pub mod ci_watch;
 pub mod host;
 pub mod merge_queue_renumber;

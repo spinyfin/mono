@@ -1437,3 +1437,36 @@ fn spoke_rejection_reports_each_field_error() {
     assert!(error.contains("entries[0]: too many files"));
     assert!(error.contains("entries[1]: missing deliverables"));
 }
+
+#[test]
+fn main_red_flags_require_both_and_serialize_claim() {
+    let base = [
+        "boss",
+        "propose",
+        "done",
+        "--outcome",
+        "blocked",
+        "--summary",
+        "Reproduces on unmodified main",
+    ];
+    // Missing pair partner fails at clap parse time.
+    assert!(Cli::try_parse_from(base.iter().copied().chain(["--main-red-commit", "98d12bff94ab"])).is_err());
+    assert!(Cli::try_parse_from(base.iter().copied().chain(["--main-red-check", "bazel-build-test"])).is_err());
+
+    let (kind, payload, _) = payload_for(command_for(&[
+        "done",
+        "--outcome",
+        "blocked",
+        "--summary",
+        "Reproduces on unmodified main",
+        "--main-red-commit",
+        "98d12bff94ab",
+        "--main-red-check",
+        "bazel-build-test",
+    ]))
+    .unwrap();
+    assert_eq!(kind, ProposalKind::RunDone);
+    assert_eq!(payload["outcome"], "blocked");
+    assert_eq!(payload["main_red"]["main_commit"], "98d12bff94ab");
+    assert_eq!(payload["main_red"]["check_name"], "bazel-build-test");
+}

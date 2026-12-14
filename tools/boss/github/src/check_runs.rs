@@ -114,6 +114,35 @@ pub fn leaf_is_pass(leaf: &serde_json::Value) -> bool {
     matches!(classify_rollup_leaf(leaf), LeafVerdict::Pass)
 }
 
+/// Classify a default-branch CI leaf for main-red wait verification and
+/// release. PR rollup still treats `NEUTRAL` / `SKIPPED` as pass via
+/// [`classify_rollup_leaf`]; those conclusions are not evidence that `main`
+/// itself passed the check, so they stay in-flight here and the walker
+/// continues to an older completed run.
+pub fn classify_main_branch_leaf(leaf: &serde_json::Value) -> LeafVerdict {
+    let typename = leaf.get("__typename").and_then(|v| v.as_str()).unwrap_or("");
+    let has_status_context_shape = typename.eq_ignore_ascii_case("StatusContext")
+        || (leaf.get("state").is_some() && leaf.get("conclusion").is_none());
+    if has_status_context_shape {
+        let state = leaf.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        return classify_status_context_state(state);
+    }
+    let conclusion = leaf
+        .get("conclusion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if conclusion.is_empty() {
+        LeafVerdict::InFlight
+    } else if is_failure_conclusion(&conclusion) {
+        LeafVerdict::Fail { conclusion }
+    } else if conclusion == "SUCCESS" {
+        LeafVerdict::Pass
+    } else {
+        LeafVerdict::InFlight
+    }
+}
+
 /// CI provider inferred from a check's `targetUrl` host. The CI-watch
 /// `CiLogReader` impls (Buildkite + GitHub Actions) dispatch on this;
 /// the `Other` variant captures anything we don't know how to read
@@ -758,5 +787,542 @@ mod tests {
             None,
         );
         assert_eq!(super::parse_provider_job_id(Other, ""), None);
+    }
+
+    #[test]
+    fn parse_main_check_history_classifies_failing_passing_retry_and_unobserved() {
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "defaultBranchRef": {
+                        "name": "main",
+                        "target": {
+                            "history": {
+                                "nodes": [
+                                    {
+                                        "oid": "2222222222222222222222222222222222222222",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "nodes": [
+                                                    {
+                                                        "__typename": "CheckRun",
+                                                        "name": "bazel-build-test",
+                                                        "conclusion": null,
+                                                        "completedAt": null,
+                                                        "detailsUrl": "https://buildkite.com/acme/mono/builds/201"
+                                                    },
+                                                    {
+                                                        "__typename": "CheckRun",
+                                                        "name": "retry-check",
+                                                        "conclusion": "FAILURE",
+                                                        "completedAt": "2026-12-14T01:00:00Z",
+                                                        "detailsUrl": "https://buildkite.com/acme/mono/builds/200"
+                                                    },
+                                                    {
+                                                        "__typename": "CheckRun",
+                                                        "name": "retry-check",
+                                                        "conclusion": "SUCCESS",
+                                                        "completedAt": "2026-12-14T01:10:00Z",
+                                                        "detailsUrl": "https://buildkite.com/acme/mono/builds/202"
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "oid": "1111111111111111111111111111111111111111",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "nodes": [
+                                                    {
+                                                        "__typename": "StatusContext",
+                                                        "context": "bazel-build-test",
+                                                        "state": "FAILURE",
+                                                        "createdAt": "2026-12-14T00:30:00Z",
+                                                        "targetUrl": "https://buildkite.com/acme/mono/builds/199"
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let snapshot = super::parse_main_check_history(&payload).expect("parses");
+        assert_eq!(snapshot.default_branch, "main");
+        // Tip has in-flight bazel-build-test, so status falls back to latest completed (failing on 1111...).
+        assert_eq!(
+            snapshot.status_for_check("bazel-build-test"),
+            super::MainCheckStatus::Failing {
+                commit_sha: "1111111111111111111111111111111111111111".to_owned(),
+                build_url: Some("https://buildkite.com/acme/mono/builds/199".to_owned()),
+                conclusion: Some("FAILURE".to_owned()),
+            }
+        );
+        // Same-commit retry with later SUCCESS timestamp resolves to Passing.
+        assert_eq!(
+            snapshot.status_for_check("retry-check"),
+            super::MainCheckStatus::Passing {
+                commit_sha: "2222222222222222222222222222222222222222".to_owned(),
+                build_url: Some("https://buildkite.com/acme/mono/builds/202".to_owned()),
+            }
+        );
+        assert!(snapshot.check_passed_on_commit("22222222", "retry-check"));
+        assert!(!snapshot.check_passed_on_commit("11111111", "bazel-build-test"));
+        assert_eq!(
+            snapshot.status_for_check("missing-check"),
+            super::MainCheckStatus::Unobserved
+        );
+    }
+
+    fn leaf(name: &str, verdict: LeafVerdict, ts: &str, url: &str) -> MainCommitCheckLeaf {
+        MainCommitCheckLeaf {
+            name: name.to_owned(),
+            verdict,
+            timestamp: Some(ts.to_owned()),
+            url: Some(url.to_owned()),
+        }
+    }
+
+    #[test]
+    fn passing_older_commit_does_not_release_an_in_flight_failing_tip() {
+        let snapshot = MainCheckSnapshot {
+            default_branch: "main".to_owned(),
+            commits: vec![
+                MainCommitChecks {
+                    oid: "m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2".to_owned(),
+                    checks: vec![leaf(
+                        "bazel-build-test",
+                        LeafVerdict::InFlight,
+                        "2026-12-14T02:00:00Z",
+                        "https://buildkite.com/acme/mono/builds/2",
+                    )],
+                    contexts_truncated: false,
+                },
+                MainCommitChecks {
+                    oid: "m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1".to_owned(),
+                    checks: vec![leaf(
+                        "bazel-build-test",
+                        LeafVerdict::Pass,
+                        "2026-12-14T01:00:00Z",
+                        "https://buildkite.com/acme/mono/builds/1",
+                    )],
+                    contexts_truncated: false,
+                },
+            ],
+        };
+        assert_eq!(
+            snapshot.status_for_check_since("bazel-build-test", Some("m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2m2")),
+            MainCheckStatus::Unobserved
+        );
+        assert_eq!(
+            snapshot.status_for_check("bazel-build-test"),
+            MainCheckStatus::Passing {
+                commit_sha: "m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1".to_owned(),
+                build_url: Some("https://buildkite.com/acme/mono/builds/1".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn skipped_and_neutral_are_not_main_branch_passes() {
+        let skipped = serde_json::json!({"__typename": "CheckRun", "name": "a", "conclusion": "SKIPPED"});
+        let neutral = serde_json::json!({"__typename": "CheckRun", "name": "a", "conclusion": "NEUTRAL"});
+        let success = serde_json::json!({"__typename": "CheckRun", "name": "a", "conclusion": "SUCCESS"});
+        assert_eq!(classify_main_branch_leaf(&skipped), LeafVerdict::InFlight);
+        assert_eq!(classify_main_branch_leaf(&neutral), LeafVerdict::InFlight);
+        assert_eq!(classify_main_branch_leaf(&success), LeafVerdict::Pass);
+        assert_eq!(classify_rollup_leaf(&skipped), LeafVerdict::Pass);
+        assert_eq!(classify_rollup_leaf(&neutral), LeafVerdict::Pass);
+
+        let snapshot = parse_main_check_history(&serde_json::json!({
+            "data": {
+                "repository": {
+                    "defaultBranchRef": {
+                        "name": "main",
+                        "target": {
+                            "history": {
+                                "nodes": [
+                                    {
+                                        "oid": "n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": {"hasNextPage": false},
+                                                "nodes": [{
+                                                    "__typename": "CheckRun",
+                                                    "name": "bazel-build-test",
+                                                    "conclusion": "SKIPPED",
+                                                    "completedAt": "2026-12-14T02:00:00Z",
+                                                    "detailsUrl": "https://example.test/skip"
+                                                }]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "oid": "n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": {"hasNextPage": false},
+                                                "nodes": [{
+                                                    "__typename": "CheckRun",
+                                                    "name": "bazel-build-test",
+                                                    "conclusion": "SUCCESS",
+                                                    "completedAt": "2026-12-14T01:00:00Z",
+                                                    "detailsUrl": "https://example.test/pass"
+                                                }]
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .expect("parses");
+        assert_eq!(
+            snapshot.status_for_check_since("bazel-build-test", Some("n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2n2")),
+            MainCheckStatus::Unobserved
+        );
+        assert_eq!(
+            snapshot.status_for_check("bazel-build-test"),
+            MainCheckStatus::Passing {
+                commit_sha: "n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1n1".to_owned(),
+                build_url: Some("https://example.test/pass".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn truncated_context_page_does_not_treat_a_missing_check_as_absent() {
+        let snapshot = parse_main_check_history(&serde_json::json!({
+            "data": {
+                "repository": {
+                    "defaultBranchRef": {
+                        "name": "main",
+                        "target": {
+                            "history": {
+                                "nodes": [
+                                    {
+                                        "oid": "t2t2t2t2t2t2t2t2t2t2t2t2t2t2t2t2t2t2t2t2",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": {"hasNextPage": true},
+                                                "nodes": [{
+                                                    "__typename": "CheckRun",
+                                                    "name": "unrelated-check",
+                                                    "conclusion": "SUCCESS",
+                                                    "completedAt": "2026-12-14T02:00:00Z",
+                                                    "detailsUrl": "https://example.test/other"
+                                                }]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "oid": "t1t1t1t1t1t1t1t1t1t1t1t1t1t1t1t1t1t1t1t1",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": {"hasNextPage": false},
+                                                "nodes": [{
+                                                    "__typename": "CheckRun",
+                                                    "name": "bazel-build-test",
+                                                    "conclusion": "SUCCESS",
+                                                    "completedAt": "2026-12-14T01:00:00Z",
+                                                    "detailsUrl": "https://example.test/pass"
+                                                }]
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .expect("parses");
+        assert!(snapshot.commits[0].contexts_truncated);
+        assert_eq!(
+            snapshot.status_for_check("bazel-build-test"),
+            MainCheckStatus::Unobserved
+        );
+    }
+}
+
+/// Latest completed status for a single check on the repository's default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainCheckStatus {
+    /// Latest completed run for the check on the default branch failed.
+    Failing {
+        commit_sha: String,
+        build_url: Option<String>,
+        conclusion: Option<String>,
+    },
+    /// Latest completed run for the check on the default branch passed.
+    Passing {
+        commit_sha: String,
+        build_url: Option<String>,
+    },
+    /// No completed run for the check was observed in recent default-branch history.
+    Unobserved,
+}
+
+/// Single check-run or commit-status leaf observed on one default-branch commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainCommitCheckLeaf {
+    pub name: String,
+    pub verdict: LeafVerdict,
+    pub timestamp: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Check rollup leaves observed on one default-branch commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainCommitChecks {
+    pub oid: String,
+    pub checks: Vec<MainCommitCheckLeaf>,
+    /// True when GitHub's first-100 context page did not include every
+    /// check on this commit. A waited-on check missing from that page
+    /// must stay unknown rather than being treated as absent.
+    pub contexts_truncated: bool,
+}
+
+/// Recent default-branch check history, ordered newest commit first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainCheckSnapshot {
+    pub default_branch: String,
+    pub commits: Vec<MainCommitChecks>,
+}
+
+impl MainCheckSnapshot {
+    /// Latest completed verdict for `check_name` walking newest commits first.
+    /// In-flight, skipped, and neutral runs on newer commits are skipped in
+    /// favour of the latest completed success or failure; multiple runs on the
+    /// same commit pick the latest timestamp (preferring `Pass` on tie so green
+    /// retries win).
+    pub fn status_for_check(&self, check_name: &str) -> MainCheckStatus {
+        self.status_for_check_since(check_name, None)
+    }
+
+    /// Like [`Self::status_for_check`], but a `Passing` result is only returned
+    /// when the passing commit is newer than, or is a successful rebuild of,
+    /// `failing_main_sha` in `commits` order (newest first).
+    ///
+    /// When `failing_main_sha` is present in the sampled window, older commits
+    /// are ignored so an in-flight rebuild of the failing tip cannot release a
+    /// wait on the strength of an earlier green commit. When the failing SHA
+    /// is not in the window, any completed verdict in the sampled (newer)
+    /// history is used.
+    pub fn status_for_check_since(&self, check_name: &str, failing_main_sha: Option<&str>) -> MainCheckStatus {
+        let needle = check_name.trim();
+        if needle.is_empty() {
+            return MainCheckStatus::Unobserved;
+        }
+        let failing_idx = failing_main_sha
+            .map(str::trim)
+            .filter(|sha| sha.len() >= 7)
+            .and_then(|sha| self.commits.iter().position(|commit| oid_matches(&commit.oid, sha)));
+        for (idx, commit) in self.commits.iter().enumerate() {
+            if failing_idx.is_some_and(|failing| idx > failing) {
+                break;
+            }
+            if let Some(leaf) = latest_terminal_leaf(&commit.checks, needle) {
+                return match &leaf.verdict {
+                    LeafVerdict::Pass => MainCheckStatus::Passing {
+                        commit_sha: commit.oid.clone(),
+                        build_url: leaf.url.clone(),
+                    },
+                    LeafVerdict::Fail { conclusion } => MainCheckStatus::Failing {
+                        commit_sha: commit.oid.clone(),
+                        build_url: leaf.url.clone(),
+                        conclusion: Some(conclusion.clone()),
+                    },
+                    LeafVerdict::InFlight => continue,
+                };
+            }
+            if commit.contexts_truncated {
+                return MainCheckStatus::Unobserved;
+            }
+        }
+        MainCheckStatus::Unobserved
+    }
+
+    /// True if `commit_sha` (full or >= 7 char prefix) appears in the sampled
+    /// default-branch history and its latest terminal verdict for `check_name`
+    /// is `Pass`.
+    pub fn check_passed_on_commit(&self, commit_sha: &str, check_name: &str) -> bool {
+        let claimed = commit_sha.trim().to_ascii_lowercase();
+        let needle = check_name.trim();
+        if claimed.len() < 7 || needle.is_empty() {
+            return false;
+        }
+        self.commits.iter().any(|commit| {
+            oid_matches(&commit.oid, &claimed)
+                && matches!(
+                    latest_terminal_leaf(&commit.checks, needle).map(|leaf| &leaf.verdict),
+                    Some(LeafVerdict::Pass)
+                )
+        })
+    }
+}
+
+fn oid_matches(oid: &str, claimed: &str) -> bool {
+    let oid = oid.trim().to_ascii_lowercase();
+    let claimed = claimed.trim().to_ascii_lowercase();
+    claimed.len() >= 7 && (oid.starts_with(&claimed) || claimed.starts_with(&oid))
+}
+
+fn latest_terminal_leaf<'a>(checks: &'a [MainCommitCheckLeaf], needle: &str) -> Option<&'a MainCommitCheckLeaf> {
+    let mut best: Option<&MainCommitCheckLeaf> = None;
+    for leaf in checks {
+        if leaf.name.trim() != needle || matches!(leaf.verdict, LeafVerdict::InFlight) {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some(prev) => match (leaf.timestamp.as_deref(), prev.timestamp.as_deref()) {
+                (Some(a), Some(b)) if a != b => a > b,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                _ => matches!(leaf.verdict, LeafVerdict::Pass) && !matches!(prev.verdict, LeafVerdict::Pass),
+            },
+        };
+        if replace {
+            best = Some(leaf);
+        }
+    }
+    best
+}
+
+/// Parse the GitHub GraphQL default-branch check-history response into a
+/// [`MainCheckSnapshot`]. Returns an error when the response carries GraphQL
+/// errors or omits `defaultBranchRef`.
+pub fn parse_main_check_history(value: &serde_json::Value) -> anyhow::Result<MainCheckSnapshot> {
+    if let Some(errors) = value.get("errors") {
+        anyhow::bail!("GitHub main check history query returned errors: {errors}");
+    }
+    let default_ref = value
+        .pointer("/data/repository/defaultBranchRef")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| anyhow::anyhow!("GitHub main check history missing defaultBranchRef"))?;
+    let default_branch = default_ref
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main")
+        .to_owned();
+    let nodes = default_ref
+        .pointer("/target/history/nodes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("GitHub main check history missing history nodes"))?;
+    let mut commits = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(oid) = node.get("oid").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let contexts = node.pointer("/statusCheckRollup/contexts");
+        let contexts_truncated = contexts
+            .and_then(|v| v.pointer("/pageInfo/hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let context_nodes = contexts.and_then(|v| v.get("nodes")).and_then(|v| v.as_array());
+        let mut checks = Vec::new();
+        if let Some(context_nodes) = context_nodes {
+            for ctx in context_nodes {
+                let Some(name) = ctx
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| ctx.get("context").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let verdict = classify_main_branch_leaf(ctx);
+                let timestamp = ctx
+                    .get("completedAt")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| ctx.get("createdAt").and_then(|v| v.as_str()))
+                    .map(str::to_owned);
+                let url = ctx
+                    .get("detailsUrl")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| ctx.get("targetUrl").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                checks.push(MainCommitCheckLeaf {
+                    name: name.to_owned(),
+                    verdict,
+                    timestamp,
+                    url,
+                });
+            }
+        }
+        commits.push(MainCommitChecks {
+            oid: oid.to_owned(),
+            checks,
+            contexts_truncated,
+        });
+    }
+    Ok(MainCheckSnapshot {
+        default_branch,
+        commits,
+    })
+}
+
+/// Async probe for reading a repository's default-branch (`main`) CI status.
+/// Mockable in completion and merge-poller tests.
+#[async_trait::async_trait]
+pub trait MainCiProbe: Send + Sync {
+    async fn fetch_main_checks(&self, repo_slug: &str) -> anyhow::Result<MainCheckSnapshot>;
+}
+
+/// Shared GraphQL query for recent default-branch check history. Ten commits
+/// is an explicitly sampled window. `pageInfo.hasNextPage` on each commit's
+/// contexts keeps a truncated first-100 list unknown rather than silently
+/// omitting a check.
+pub const DEFAULT_BRANCH_CHECK_HISTORY_QUERY: &str = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{... on Commit{history(first:10){nodes{oid committedDate statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name conclusion completedAt detailsUrl} ... on StatusContext{context state createdAt targetUrl}}}}}}}}}}}";
+
+/// Fetch the raw GitHub GraphQL default-branch check-history payload used by
+/// both main-red wait verification and the progression brief.
+pub async fn fetch_default_branch_check_history(repo_slug: &str) -> anyhow::Result<serde_json::Value> {
+    let (owner, name) = repo_slug
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("invalid repository slug `{repo_slug}`"))?;
+    let output = crate::gh_runner::run_gh(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={DEFAULT_BRANCH_CHECK_HISTORY_QUERY}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+        ],
+        "default branch CI history",
+    )
+    .await?;
+    let value: serde_json::Value = serde_json::from_str(&output)?;
+    if let Some(errors) = value.get("errors") {
+        anyhow::bail!("GitHub default-branch check history query returned errors: {errors}");
+    }
+    Ok(value)
+}
+
+/// Production [`MainCiProbe`] backed by `gh api graphql` against the
+/// repository's `defaultBranchRef` recent commit history.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CommandMainCiProbe;
+
+#[async_trait::async_trait]
+impl MainCiProbe for CommandMainCiProbe {
+    async fn fetch_main_checks(&self, repo_slug: &str) -> anyhow::Result<MainCheckSnapshot> {
+        parse_main_check_history(&fetch_default_branch_check_history(repo_slug).await?)
     }
 }

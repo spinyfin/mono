@@ -17,6 +17,8 @@ struct WorkBoardCardTitleRowSlice: Equatable {
     let kind: String
     let blockedBy: String?
     let blockedByDetails: String?
+    let blockedByLinkURL: URL?
+    let blockedByLinkLabel: String?
     let hasTagChips: Bool
     let tags: [String]
 
@@ -27,6 +29,8 @@ struct WorkBoardCardTitleRowSlice: Equatable {
         if let reason = snapshot.reviewBlockedReason, !reason.isEmpty {
             self.blockedBy = snapshot.reviewCardSummary ?? "Review needs attention"
             self.blockedByDetails = reason
+            self.blockedByLinkURL = nil
+            self.blockedByLinkLabel = nil
         } else if snapshot.status == "blocked",
            let summary = snapshot.blockedStatusSummary,
            !summary.summary.isEmpty {
@@ -34,12 +38,18 @@ struct WorkBoardCardTitleRowSlice: Equatable {
             // the click; arbitrary prerequisite names can be paragraphs long.
             self.blockedBy = snapshot.reviewCardSummary ?? summary.summary
             self.blockedByDetails = [summary.summary, summary.detail].compactMap { $0 }.joined(separator: "\n\n")
+            self.blockedByLinkURL = summary.parsedLinkURL
+            self.blockedByLinkLabel = summary.linkLabel
         } else if let blockedBy = snapshot.blockedBy, !blockedBy.isEmpty {
             self.blockedBy = "Waiting on prerequisites"
             self.blockedByDetails = blockedBy
+            self.blockedByLinkURL = nil
+            self.blockedByLinkLabel = nil
         } else {
             self.blockedBy = nil
             self.blockedByDetails = nil
+            self.blockedByLinkURL = nil
+            self.blockedByLinkLabel = nil
         }
         self.hasTagChips = snapshot.hasTagChips
         self.tags = snapshot.tags
@@ -91,8 +101,18 @@ struct WorkBoardCardTitleRow: View, @MainActor Equatable {
                         .accessibilityLabel(blockedBy)
                         .accessibilityHint("Show full reason")
                         .popover(isPresented: $showsReason) {
-                            WorkCardReasonDetails(text: slice.blockedByDetails ?? blockedBy)
+                            WorkCardReasonDetails(
+                                text: slice.blockedByDetails ?? blockedBy,
+                                linkURL: slice.blockedByLinkURL,
+                                linkLabel: slice.blockedByLinkLabel
+                            )
                         }
+                    }
+                    if let linkURL = slice.blockedByLinkURL {
+                        Link(slice.blockedByLinkLabel ?? "Failing main build", destination: linkURL)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
                 // Pin the title column to the remaining lane width so the
@@ -125,6 +145,8 @@ struct WorkBoardCardTitleRow: View, @MainActor Equatable {
 /// Complete engine explanation, shared by the subtitle popover and quiet capture.
 struct WorkCardReasonDetails: View {
     let text: String
+    var linkURL: URL? = nil
+    var linkLabel: String? = nil
 
     var body: some View {
         ViewThatFits(in: .vertical) {
@@ -137,10 +159,16 @@ struct WorkCardReasonDetails: View {
     }
 
     private var explanation: some View {
-        Text(text)
-            .font(.body)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text)
+                .font(.body)
+                .textSelection(.enabled)
+            if let linkURL {
+                Link(linkLabel ?? "Failing main build", destination: linkURL)
+                    .font(.body)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
     }
 }

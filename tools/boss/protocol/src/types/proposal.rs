@@ -753,6 +753,31 @@ impl std::str::FromStr for RunDoneOutcome {
 /// acknowledged declaration non-terminal.
 pub const RUN_DONE_FILE_COUNT_ALLOWANCE_KEY: &str = "file_count_allowance";
 
+/// Canonical `run_done` side key carrying a CI-fix worker's structured claim
+/// that the failing check reproduces on unmodified `main`. Rides beside
+/// [`RunDoneProposalPayload`] so existing struct literals remain unaffected.
+pub const RUN_DONE_MAIN_RED_KEY: &str = "main_red";
+
+/// Structured claim submitted by a CI-fix worker when a PR's failing check
+/// reproduces on unmodified `main`. The engine verifies this against `main`'s
+/// own CI status before moving the revision to a waiting state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MainRedClaim {
+    /// Unmodified `main` commit SHA on which the failure reproduced.
+    pub main_commit: String,
+    /// Failing required check name matching GitHub check-run / status context.
+    pub check_name: String,
+}
+
+/// Extract the [`MainRedClaim`] stored on a `run_done` proposal payload, if any.
+pub fn run_done_main_red_claim(payload_json: &str) -> Option<MainRedClaim> {
+    serde_json::from_str::<serde_json::Value>(payload_json)
+        .ok()?
+        .get(RUN_DONE_MAIN_RED_KEY)
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
 /// Payload for [`ProposalKind::RunDone`] — the worker's terminal
 /// declaration that its run is finished.
 ///

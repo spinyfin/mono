@@ -544,7 +544,9 @@ pub(super) fn classification(conn: &Connection, task: &Task, wait: Option<&str>)
         {
             return Ok("S5_merge_conflict".into());
         }
-        if task.ci_required_state.as_deref() == Some("fail") {
+        if task.ci_required_state.as_deref() == Some("fail")
+            && !super::ci_main_red_wait::has_active_wait_for_item_in_tx(conn, &task.id)?
+        {
             return Ok("S6_ci_failure".into());
         }
         if kinds.iter().any(|k| k == "churn_guard_parked") {

@@ -843,6 +843,18 @@ pub(crate) struct RunDoneArgs {
     #[arg(long, requires_all = ["file_count", "file_count_limit"])]
     split_clunky_reason: Option<String>,
 
+    /// Unmodified `main` commit SHA on which a CI-fix failure reproduced.
+    /// Must travel with `--main-red-check` on `--outcome blocked` for a CI-fix
+    /// revision. The engine verifies `main`'s CI status for that check before
+    /// placing the revision into a waiting state.
+    #[arg(long, requires = "main_red_check", conflicts_with = "question")]
+    main_red_commit: Option<String>,
+
+    /// Failing check name that reproduced on unmodified `main`. Must travel
+    /// with `--main-red-commit` on `--outcome blocked` for a CI-fix revision.
+    #[arg(long, requires = "main_red_commit", conflicts_with = "question")]
+    main_red_check: Option<String>,
+
     #[command(flatten)]
     common: IdempotencyArgs,
 }
@@ -1299,6 +1311,18 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
                 object.insert(
                     boss_protocol::ANSWER_ACTIONS_KEY.to_owned(),
                     serde_json::json!(answer_actions),
+                );
+            }
+            if let (Some(main_commit), Some(check_name), Some(object)) =
+                (args.main_red_commit, args.main_red_check, payload.as_object_mut())
+            {
+                let claim = boss_protocol::MainRedClaim {
+                    main_commit,
+                    check_name,
+                };
+                object.insert(
+                    boss_protocol::RUN_DONE_MAIN_RED_KEY.to_owned(),
+                    serde_json::to_value(claim).map_err(CliError::internal)?,
                 );
             }
             (ProposalKind::RunDone, payload, args.common.idempotency_key)
@@ -1911,6 +1935,8 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::Wait, "waiting_on") => Some("--waiting-on"),
         (ProposalKind::RunDone, "criterion") => Some("--criterion"),
         (ProposalKind::RunDone, "answer_actions") => Some("--on-answer"),
+        (ProposalKind::RunDone, "main_red" | "main_red.main_commit") => Some("--main-red-commit"),
+        (ProposalKind::RunDone, "main_red.check_name") => Some("--main-red-check"),
         (ProposalKind::Revise, "brief") => Some("--brief / --brief-file"),
         (ProposalKind::Precursor, "name") => Some("--name"),
         (ProposalKind::Precursor, "brief") => Some("--brief / --brief-file"),

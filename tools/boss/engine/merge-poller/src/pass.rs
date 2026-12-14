@@ -491,6 +491,10 @@ pub async fn run_one_pass_tracked(
     };
     let probe: &dyn MergeProbe = &pass_probe;
     let merge_in_flight = load_merge_in_flight_ids(work_db);
+    // Check waiting main-red items before listing candidates so any PR whose
+    // waited-on check just went green on `main` is woken and re-evaluated on
+    // this pass, and any newly failing PR sees fresh main-red status.
+    crate::ci_main_red::check_main_red_waits(work_db, &boss_github::check_runs::CommandMainCiProbe, publisher).await;
     trace.enter(PassPhase::ListCandidates, 0);
     let in_review = match work_db.list_chores_pending_merge_check() {
         Ok(items) => items,

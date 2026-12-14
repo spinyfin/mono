@@ -817,6 +817,15 @@ impl WorkerCompletionHandler {
     /// A genuine blocker fails the attempt. The failure transaction records the
     /// submitted summary/reason on the task before releasing resources or events.
     async fn finalize_declared_blocked(&self, execution: &crate::work::WorkExecution) -> StopOutcome {
+        self.finalize_declared_blocked_with_main_probe(execution, &boss_github::check_runs::CommandMainCiProbe)
+            .await
+    }
+
+    pub(crate) async fn finalize_declared_blocked_with_main_probe(
+        &self,
+        execution: &crate::work::WorkExecution,
+        main_ci_probe: &dyn boss_github::check_runs::MainCiProbe,
+    ) -> StopOutcome {
         let question = match self.work_db.execution_operator_question(&execution.id) {
             Ok(question) => question,
             Err(err) => {
@@ -824,11 +833,53 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         };
-        let detail = format!(
+
+        let mut main_red_fallback_note: Option<String> = None;
+        if question.is_none()
+            && self
+                .feature_flags
+                .is_enabled(boss_feature_flags::CI_FIX_MAIN_RED_WAIT_FLAG)
+        {
+            match self.work_db.execution_main_red_claim(&execution.id) {
+                Ok(Some((claim, summary))) => {
+                    match self
+                        .verify_and_record_main_red_wait(execution, &claim, &summary, main_ci_probe)
+                        .await
+                    {
+                        MainRedFinalizeOutcome::Waiting => {
+                            return StopOutcome::RunDoneDeclaredWithoutDelivery {
+                                detail: format!("Waiting for main to pass {}", claim.check_name),
+                            };
+                        }
+                        MainRedFinalizeOutcome::DbError => return StopOutcome::DbError,
+                        MainRedFinalizeOutcome::FallBackToFailure(note) => {
+                            main_red_fallback_note = Some(note);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "main-red wait: failed to read declared main_red claim; falling back to normal failure",
+                    );
+                    main_red_fallback_note = Some(format!(
+                        "Could not read main-red claim ({err}); falling back to normal failure."
+                    ));
+                }
+            }
+        }
+
+        let mut detail = format!(
             "Execution `{}` failed: worker declared it could not complete. The submitted \
              explanation is recorded on the task. This attempt will not be retried automatically.",
             execution.id
         );
+        if let Some(note) = main_red_fallback_note {
+            detail.push(' ');
+            detail.push_str(&note);
+        }
         let route_bare_blocked_to_gatekeeper =
             question.is_none() && self.feature_flags.is_enabled("background_coordinator");
         if !self
@@ -845,6 +896,186 @@ impl WorkerCompletionHandler {
         }
         self.spawn_blocked_queue_ci_audit(execution);
         StopOutcome::RunDoneDeclaredWithoutDelivery { detail }
+    }
+
+    async fn verify_and_record_main_red_wait(
+        &self,
+        execution: &crate::work::WorkExecution,
+        claim: &boss_protocol::MainRedClaim,
+        summary: &str,
+        main_ci_probe: &dyn boss_github::check_runs::MainCiProbe,
+    ) -> MainRedFinalizeOutcome {
+        let repo_slug = match self.work_db.repo_slug_for_work_item(&execution.work_item_id) {
+            Ok(Some(slug)) => slug,
+            Ok(None) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    work_item_id = %execution.work_item_id,
+                    check = %claim.check_name,
+                    "main-red wait: cannot resolve repository slug; failing loudly instead of waiting",
+                );
+                return MainRedFinalizeOutcome::FallBackToFailure(format!(
+                    "Could not verify main CI status for `{}` (repository slug unavailable); falling back to normal failure.",
+                    claim.check_name
+                ));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    work_item_id = %execution.work_item_id,
+                    ?err,
+                    "main-red wait: repo slug lookup failed; failing loudly instead of waiting",
+                );
+                return MainRedFinalizeOutcome::FallBackToFailure(format!(
+                    "Could not verify main CI status for `{}` ({err}); falling back to normal failure.",
+                    claim.check_name
+                ));
+            }
+        };
+
+        let snapshot = match tokio::time::timeout(Duration::from_secs(20), main_ci_probe.fetch_main_checks(&repo_slug))
+            .await
+        {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    repo_slug = %repo_slug,
+                    check = %claim.check_name,
+                    ?err,
+                    "main-red wait: failed to read main CI status; failing loudly instead of silent waiting",
+                );
+                return MainRedFinalizeOutcome::FallBackToFailure(format!(
+                    "Could not read main CI status for `{}` in `{repo_slug}` ({err}); falling back to normal failure instead of waiting.",
+                    claim.check_name
+                ));
+            }
+            Err(_) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    repo_slug = %repo_slug,
+                    check = %claim.check_name,
+                    "main-red wait: timed out reading main CI status; failing loudly instead of silent waiting",
+                );
+                return MainRedFinalizeOutcome::FallBackToFailure(format!(
+                    "Timed out reading main CI status for `{}` in `{repo_slug}`; falling back to normal failure instead of waiting.",
+                    claim.check_name
+                ));
+            }
+        };
+
+        if snapshot.check_passed_on_commit(&claim.main_commit, &claim.check_name) {
+            tracing::info!(
+                execution_id = %execution.id,
+                repo_slug = %repo_slug,
+                check = %claim.check_name,
+                claimed_main = %claim.main_commit,
+                "main-red wait: claimed main commit passed this check; treating as normal failure",
+            );
+            return MainRedFinalizeOutcome::FallBackToFailure(format!(
+                "Worker claimed `{}` reproduced on main `{}`, but that main commit passed the check; treating as a normal failure.",
+                claim.check_name, claim.main_commit
+            ));
+        }
+
+        let (failing_main_sha, failing_main_build_url) = match snapshot.status_for_check(&claim.check_name) {
+            boss_github::check_runs::MainCheckStatus::Failing {
+                commit_sha, build_url, ..
+            } => (commit_sha, build_url),
+            boss_github::check_runs::MainCheckStatus::Passing { commit_sha, .. } => {
+                tracing::info!(
+                    execution_id = %execution.id,
+                    repo_slug = %repo_slug,
+                    check = %claim.check_name,
+                    main_sha = %commit_sha,
+                    "main-red wait: main is green for check; treating as normal failure",
+                );
+                return MainRedFinalizeOutcome::FallBackToFailure(format!(
+                    "Worker claimed `{}` reproduces on main `{}`, but main is passing that check at `{}`; treating as a normal failure.",
+                    claim.check_name, claim.main_commit, commit_sha
+                ));
+            }
+            boss_github::check_runs::MainCheckStatus::Unobserved => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    repo_slug = %repo_slug,
+                    check = %claim.check_name,
+                    "main-red wait: check not observed failing on main; treating as normal failure",
+                );
+                return MainRedFinalizeOutcome::FallBackToFailure(format!(
+                    "Worker claimed `{}` reproduces on main `{}`, but no failing run for that check was observed on main; treating as a normal failure.",
+                    claim.check_name, claim.main_commit
+                ));
+            }
+        };
+
+        let workspace_path = execution.workspace_path.clone();
+        let teardown = self.begin_teardown(&execution.id);
+        let completion = match self.work_db.record_main_red_wait(
+            &execution.id,
+            claim,
+            &repo_slug,
+            &failing_main_sha,
+            failing_main_build_url.as_deref(),
+            summary,
+        ) {
+            Ok(Some(completion)) => completion,
+            Ok(None) => return MainRedFinalizeOutcome::Waiting,
+            Err(err) => {
+                tracing::error!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "main-red wait: failed to record waiting state",
+                );
+                return MainRedFinalizeOutcome::DbError;
+            }
+        };
+
+        self.staged_pr_urls.forget(&execution.id);
+        self.nudge_breaker.forget(&execution.id);
+        self.build_wait_tracker.forget(&execution.id);
+        self.background_children_tracker.forget(&execution.id);
+        self.hold_registry.release(&execution.id);
+        self.finish_worker_teardown(
+            &execution.id,
+            &completion.execution.work_item_id,
+            completion.released_lease_id.as_deref(),
+            workspace_path.as_deref().map(std::path::Path::new),
+            "main_red_wait",
+            teardown,
+        )
+        .await;
+        let work_item_id = completion.execution.work_item_id.clone();
+        self.publisher
+            .publish(
+                &completion.execution.id,
+                &work_item_id,
+                completion.execution.status.as_str(),
+                "main_red_wait_finalized",
+            )
+            .await;
+        if let Some(work_item) = completion.work_item.as_ref() {
+            let product_id = work_item.product_id().to_string();
+            self.publisher
+                .publish_work_item_changed(&product_id, &work_item_id, "main_red_wait_finalized")
+                .await;
+            if let Some(parent_id) = self.work_db.get_revision_chain_root_task_id(&work_item_id)
+                && parent_id != work_item_id
+            {
+                self.publisher
+                    .publish_work_item_changed(&product_id, &parent_id, "main_red_wait_finalized")
+                    .await;
+            }
+        }
+        tracing::info!(
+            execution_id = %execution.id,
+            work_item_id = %work_item_id,
+            repo_slug = %repo_slug,
+            check = %claim.check_name,
+            failing_main_sha = %failing_main_sha,
+            "main-red wait finalized: revision waiting for main to go green without consuming CI budget",
+        );
+        MainRedFinalizeOutcome::Waiting
     }
 
     /// Post-hoc audit of a queue-CI `blocked` declaration's evidence (its
@@ -1683,6 +1914,265 @@ mod supersede_reference_tests {
             resolve_superseding_pr_url("https://github.com/other/repo/pull/1", remote, closed)
                 .unwrap_err()
                 .contains("does not match")
+        );
+    }
+}
+
+enum MainRedFinalizeOutcome {
+    Waiting,
+    FallBackToFailure(String),
+    DbError,
+}
+
+#[cfg(test)]
+mod main_red_finalize_tests {
+    use super::*;
+    use boss_github::check_runs::{LeafVerdict, MainCheckSnapshot, MainCiProbe, MainCommitCheckLeaf, MainCommitChecks};
+    use boss_protocol::{
+        BLOCKED_REASON_WAITING_MAIN_CI, CREATED_VIA_CI_FIX_PREFIX, CreateChoreInput, CreateExecutionInput,
+        CreateProductInput, CreateRevisionInput, ExecutionKind, ExecutionStatus, ProposalKind, TaskStatus,
+    };
+
+    struct StubMainCiProbe {
+        result: std::sync::Mutex<Option<anyhow::Result<MainCheckSnapshot>>>,
+    }
+
+    impl StubMainCiProbe {
+        fn ok(snapshot: MainCheckSnapshot) -> Self {
+            Self {
+                result: std::sync::Mutex::new(Some(Ok(snapshot))),
+            }
+        }
+        fn err(msg: &str) -> Self {
+            Self {
+                result: std::sync::Mutex::new(Some(Err(anyhow::anyhow!("{msg}")))),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl MainCiProbe for StubMainCiProbe {
+        async fn fetch_main_checks(&self, _repo_slug: &str) -> anyhow::Result<MainCheckSnapshot> {
+            self.result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(anyhow::anyhow!("stub probe exhausted")))
+        }
+    }
+
+    fn setup_ci_fix_declared_main_red() -> (
+        Arc<WorkDb>,
+        crate::tests::TestHarness,
+        String,
+        String,
+        crate::work::WorkExecution,
+    ) {
+        let db = Arc::new(WorkDb::open_in_memory().unwrap());
+        let product = db
+            .create_product(CreateProductInput {
+                name: "Mono".into(),
+                repo_remote_url: Some("https://github.com/spinyfin/mono.git".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let parent = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Feature PR")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let pr_url = "https://github.com/spinyfin/mono/pull/500";
+        db.update_work_item(
+            &parent.id,
+            boss_protocol::WorkItemPatch {
+                status: Some(TaskStatus::InReview.as_str().to_owned()),
+                pr_url: Some(pr_url.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let attempt = db
+            .insert_ci_remediation(crate::work::CiRemediationInsertInput {
+                product_id: product.id.clone(),
+                work_item_id: parent.id.clone(),
+                pr_url: pr_url.to_owned(),
+                pr_number: 500,
+                head_branch: "boss/feat".to_owned(),
+                head_sha_at_trigger: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111".to_owned(),
+                attempt_kind: "fix".to_owned(),
+                consumes_budget: 1,
+                failed_checks: r#"[{"name":"bazel-build-test","conclusion":"FAILURE"}]"#.to_owned(),
+                failure_kind: "pr_branch_ci".to_owned(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&parent.id)
+                    .description("Fix bazel-build-test")
+                    .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id))
+                    .ci_fix(true)
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
+            .unwrap();
+        let exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .repo_remote_url("https://github.com/spinyfin/mono.git")
+                    .pr_url(pr_url)
+                    .build(),
+            )
+            .unwrap();
+        let payload = serde_json::json!({
+            "outcome": "blocked",
+            "summary": "Unmodified main 98d12bff94ab reproduces board-query cap failure",
+            "main_red": {
+                "main_commit": "98d12bff94ab1234567890abcdef1234567890ab",
+                "check_name": "bazel-build-test"
+            }
+        })
+        .to_string();
+        let submitted = db
+            .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                execution_id: &exec.id,
+                work_item_id: &revision.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &payload,
+                idempotency_key: "main-red-test",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(submitted.proposal.state, ProposalState::Applied);
+        let harness = crate::tests::TestHarness::new(Arc::clone(&db), crate::tests::StubPrDetector::ok(None));
+        (db, harness, parent.id, revision.id, exec)
+    }
+
+    fn task_row(db: &WorkDb, id: &str) -> boss_protocol::Task {
+        match db.get_work_item(id).unwrap() {
+            WorkItem::Task(t) | WorkItem::Chore(t) => t,
+            other => panic!("expected task/chore, got {other:?}"),
+        }
+    }
+
+    fn main_snapshot(verdict: LeafVerdict, sha: &str, url: &str) -> MainCheckSnapshot {
+        MainCheckSnapshot {
+            default_branch: "main".to_owned(),
+            commits: vec![MainCommitChecks {
+                oid: sha.to_owned(),
+                checks: vec![MainCommitCheckLeaf {
+                    name: "bazel-build-test".to_owned(),
+                    verdict,
+                    timestamp: Some("2026-12-14T01:00:00Z".to_owned()),
+                    url: Some(url.to_owned()),
+                }],
+                contexts_truncated: false,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_main_red_moves_revision_to_waiting_and_refunds_budget() {
+        let (db, harness, parent_id, revision_id, exec) = setup_ci_fix_declared_main_red();
+        assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 1);
+        let probe = StubMainCiProbe::ok(main_snapshot(
+            LeafVerdict::Fail {
+                conclusion: "FAILURE".to_owned(),
+            },
+            "98d12bff94ab1234567890abcdef1234567890ab",
+            "https://buildkite.com/spinyfin/mono/builds/36089",
+        ));
+
+        harness
+            .handler
+            .finalize_declared_blocked_with_main_probe(&exec, &probe)
+            .await;
+
+        let rev = task_row(&db, &revision_id);
+        assert_eq!(rev.status, TaskStatus::Blocked);
+        assert_eq!(rev.blocked_reason.as_deref(), Some(BLOCKED_REASON_WAITING_MAIN_CI));
+        assert_eq!(rev.blocked_detail.as_deref(), Some("main red: bazel-build-test"));
+        assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 0);
+        // Failed attempt is preserved, not suppressed.
+        let ended = db.get_execution(&exec.id).unwrap();
+        assert_eq!(ended.status, ExecutionStatus::Failed);
+        assert!(
+            db.active_main_red_for_check("spinyfin/mono", "bazel-build-test")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn unverified_main_green_falls_back_to_normal_failure_and_keeps_budget() {
+        let (db, harness, parent_id, revision_id, exec) = setup_ci_fix_declared_main_red();
+        let probe = StubMainCiProbe::ok(main_snapshot(
+            LeafVerdict::Pass,
+            "1111111111111111111111111111111111111111",
+            "https://buildkite.com/spinyfin/mono/builds/36100",
+        ));
+
+        harness
+            .handler
+            .finalize_declared_blocked_with_main_probe(&exec, &probe)
+            .await;
+
+        let rev = task_row(&db, &revision_id);
+        assert_eq!(rev.status, TaskStatus::Blocked);
+        assert_eq!(rev.blocked_reason.as_deref(), Some("worker_failed"));
+        assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 1);
+        assert!(
+            db.active_main_red_for_check("spinyfin/mono", "bazel-build-test")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_main_ci_fails_loudly_instead_of_silent_waiting() {
+        let (db, harness, parent_id, revision_id, exec) = setup_ci_fix_declared_main_red();
+        let probe = StubMainCiProbe::err("GitHub GraphQL 502 Bad Gateway");
+
+        let outcome = harness
+            .handler
+            .finalize_declared_blocked_with_main_probe(&exec, &probe)
+            .await;
+
+        let rev = task_row(&db, &revision_id);
+        assert_eq!(rev.status, TaskStatus::Blocked);
+        assert_eq!(rev.blocked_reason.as_deref(), Some("worker_failed"));
+        assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 1);
+        assert!(
+            db.active_main_red_for_check("spinyfin/mono", "bazel-build-test")
+                .unwrap()
+                .is_none()
+        );
+        let StopOutcome::RunDoneDeclaredWithoutDelivery { detail } = outcome else {
+            panic!("expected RunDoneDeclaredWithoutDelivery, got {outcome:?}");
+        };
+        assert!(
+            detail.contains("Could not read main CI status"),
+            "expected loud failure diagnostic, got: {detail}"
+        );
+        assert!(
+            rev.blocked_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Could not read main CI status"),
+            "expected loud failure diagnostic on task, got: {:?}",
+            rev.blocked_detail
         );
     }
 }

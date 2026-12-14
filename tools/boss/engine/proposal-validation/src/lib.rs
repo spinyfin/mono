@@ -358,6 +358,47 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                     );
                 }
             }
+            let main_red = reader.raw(boss_protocol::RUN_DONE_MAIN_RED_KEY).and_then(|value| {
+                match serde_json::from_value::<boss_protocol::MainRedClaim>(value.clone()) {
+                    Ok(mut claim) => {
+                        claim.main_commit = claim.main_commit.trim().to_owned();
+                        claim.check_name = claim.check_name.trim().to_owned();
+                        let mut valid = true;
+                        if outcome != Some(RunDoneOutcome::Blocked) {
+                            reader.error("main_red", "main_red claim is only valid with outcome `blocked`");
+                            valid = false;
+                        }
+                        if question.is_some() {
+                            reader.error("main_red", "main_red claim cannot be combined with an owner question");
+                            valid = false;
+                        }
+                        if !(7..=64).contains(&claim.main_commit.len())
+                            || !claim.main_commit.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            reader.error(
+                                "main_red.main_commit",
+                                "main_commit must be a 7-to-64 character hexadecimal commit SHA",
+                            );
+                            valid = false;
+                        }
+                        if claim.check_name.is_empty()
+                            || claim.check_name.chars().count() > MAX_SHORT_FIELD_CHARS
+                            || claim.check_name.contains(['\n', '\r'])
+                        {
+                            reader.error(
+                                "main_red.check_name",
+                                "check_name must be a non-empty single-line check name",
+                            );
+                            valid = false;
+                        }
+                        valid.then_some(claim)
+                    }
+                    Err(err) => {
+                        reader.error("main_red", err.to_string());
+                        None
+                    }
+                }
+            });
             reader.finish()?;
             let canonical = to_json(&RunDoneProposalPayload {
                 outcome: outcome.unwrap_or(RunDoneOutcome::Blocked),
@@ -372,10 +413,15 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                 "criterion",
                 criterion.map(|criterion| Value::String(criterion.as_str().to_owned())),
             );
-            with_side_key(
+            let canonical = with_side_key(
                 canonical,
                 boss_protocol::ANSWER_ACTIONS_KEY,
                 (!answer_actions.is_empty()).then(|| serde_json::json!(answer_actions)),
+            );
+            with_side_key(
+                canonical,
+                boss_protocol::RUN_DONE_MAIN_RED_KEY,
+                main_red.and_then(|c| serde_json::to_value(c).ok()),
             )
         }
         ProposalKind::Wait => {
@@ -1925,5 +1971,55 @@ mod operator_question_tests {
             "explanation":"Context:\nThe four Linux build hosts need the sandbox script.\nYes:\nResumes the build.\nNo:\nStops the build.\nRecommendation:\nYes.\nDetails:\nObserved in exec_123 on task_abc (T42)."
         }});
         assert!(validate_payload(ProposalKind::RunDone, &with_details).is_ok());
+    }
+
+    #[test]
+    fn main_red_claim_validates_shape_and_preserves_canonical_json() {
+        let valid = json!({
+            "outcome": "blocked",
+            "summary": "Reproduces on unmodified main 98d12bff94ab",
+            "main_red": {
+                "main_commit": "  98d12bff94ab1234  ",
+                "check_name": "  bazel-build-test  "
+            }
+        });
+        let canonical = validate_payload(ProposalKind::RunDone, &valid).expect("valid main_red");
+        let claim = boss_protocol::run_done_main_red_claim(&canonical.canonical_json).expect("claim preserved");
+        assert_eq!(claim.main_commit, "98d12bff94ab1234");
+        assert_eq!(claim.check_name, "bazel-build-test");
+
+        // Reject non-blocked outcome, invalid SHA, empty check name, and question combination.
+        for bad in [
+            json!({
+                "outcome": "delivered",
+                "summary": "done",
+                "main_red": {"main_commit": "98d12bff94ab", "check_name": "bazel-build-test"}
+            }),
+            json!({
+                "outcome": "blocked",
+                "summary": "bad sha",
+                "main_red": {"main_commit": "not-a-sha", "check_name": "bazel-build-test"}
+            }),
+            json!({
+                "outcome": "blocked",
+                "summary": "empty check",
+                "main_red": {"main_commit": "98d12bff94ab", "check_name": "   "}
+            }),
+            json!({
+                "outcome": "blocked",
+                "summary": "both main_red and question",
+                "main_red": {"main_commit": "98d12bff94ab", "check_name": "bazel-build-test"},
+                "question": {
+                    "text": "Restart?",
+                    "answer_type": {"kind": "yes_no"},
+                    "explanation": "Context:\nMain is red.\nYes:\nRestart.\nNo:\nStop."
+                }
+            }),
+        ] {
+            assert!(
+                validate_payload(ProposalKind::RunDone, &bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 }
