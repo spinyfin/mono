@@ -444,6 +444,16 @@ fn store_driver_traffic_split_conn(conn: &Connection, split: DriverTrafficSplit)
     Ok(split)
 }
 
+fn reset_zero_share_post_start_streaks_conn(conn: &Connection, split: DriverTrafficSplit) -> Result<usize> {
+    let mut cleared = 0;
+    for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        if split.share_for(driver) == Some(0) {
+            cleared += conn.execute("DELETE FROM post_start_pairs WHERE driver = ?1", [driver])?;
+        }
+    }
+    Ok(cleared)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// [`load_driver_traffic_split_conn`], but opens its own connection.
@@ -484,14 +494,27 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let split = store_driver_traffic_split_conn(&tx, split)?;
         if reset_streaks {
-            for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-                if split.share_for(driver) == Some(0) {
-                    tx.execute("DELETE FROM post_start_pairs WHERE driver = ?1", [driver])?;
-                }
-            }
+            reset_zero_share_post_start_streaks_conn(&tx, split)?;
         }
         tx.commit()?;
         Ok(split)
+    }
+
+    /// End current post-start failure streaks for any driver whose current
+    /// persisted traffic share is zero. Used at engine startup so drivers
+    /// already at 0% before a restart or upgrade do not keep stale streaks.
+    /// Historical failures and their progression classification remain intact.
+    /// `reset_streaks` is the runtime kill switch.
+    pub fn reset_zero_share_post_start_streaks(&self, reset_streaks: bool) -> Result<usize> {
+        if !reset_streaks {
+            return Ok(0);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let split = load_driver_traffic_split_conn(&tx)?;
+        let cleared = reset_zero_share_post_start_streaks_conn(&tx, split)?;
+        tx.commit()?;
+        Ok(cleared)
     }
 
     /// Look up the recorded routing decision for `execution_id`, or `None`

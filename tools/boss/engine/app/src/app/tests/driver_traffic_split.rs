@@ -667,3 +667,118 @@ async fn set_driver_pacing_override_updates_routing_and_publishes_to_subscribers
     };
     assert_eq!(sub_routing.pacing, reply_routing.pacing);
 }
+
+fn seed_zero_share_and_funded_post_start_streaks(db_path: &std::path::Path) -> Vec<String> {
+    use boss_protocol::{CreateExecutionInput, DriverTrafficSplit, ExecutionKind, ExecutionStatus};
+
+    let db = WorkDb::open(db_path.to_path_buf()).unwrap();
+    let product = boss_engine_runtime::test_support::create_test_product(&db).id;
+    let item_a = boss_engine_runtime::test_support::create_test_chore_manual(&db, &product, "Item A").id;
+    let item_b = boss_engine_runtime::test_support::create_test_chore_manual(&db, &product, "Item B").id;
+
+    let mut bedrock_exec_ids = Vec::new();
+    for driver in ["bedrock", "codex"] {
+        for (idx, item) in [&item_a, &item_b, &item_a, &item_b, &item_a].iter().enumerate() {
+            let exec = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(*item)
+                        .kind(ExecutionKind::Progression)
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            db.start_progression_run_on_local_host(
+                &exec.id,
+                &format!("progression-{driver}-{idx}"),
+                "/tmp/scratch",
+                true,
+            )
+            .unwrap();
+            db.record_execution_launch_config(&exec.id, driver, "test-model", None)
+                .unwrap();
+            db.fail_progression_execution(&exec.id, &format!("{driver} failure {idx}"))
+                .unwrap();
+            if driver == "bedrock" {
+                bedrock_exec_ids.push(exec.id);
+            }
+        }
+    }
+    db.set_driver_traffic_split_with_streak_reset(DriverTrafficSplit::new(0, 0, 100, 0), false)
+        .unwrap();
+    assert_eq!(db.active_post_start_failure_streaks().unwrap().len(), 2);
+    bedrock_exec_ids
+}
+
+#[test]
+fn startup_clears_zero_share_post_start_streaks_but_preserves_funded_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let bedrock_exec_ids = seed_zero_share_and_funded_post_start_streaks(&db_path);
+
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(dir.path().to_path_buf())
+            .db_path(db_path)
+            .build(),
+        None,
+    ));
+    let state =
+        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+
+    let active = state.work_db.active_post_start_failure_streaks().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].driver, "codex");
+
+    let report = build_engine_health_report(&state);
+    assert_eq!(report.spawn_failure_streaks.len(), 1);
+    assert_eq!(report.spawn_failure_streaks[0].driver, "codex");
+
+    for id in bedrock_exec_ids {
+        assert_eq!(
+            state.work_db.get_execution(&id).unwrap().status,
+            boss_protocol::ExecutionStatus::Failed
+        );
+    }
+}
+
+#[test]
+fn startup_preserves_zero_share_post_start_streaks_when_kill_switch_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    seed_zero_share_and_funded_post_start_streaks(&db_path);
+
+    let flags_store =
+        boss_feature_flags::FeatureFlagsStore::new(boss_feature_flags::FeatureFlagsStore::default_path(dir.path()));
+    flags_store
+        .set(boss_feature_flags::ZERO_SHARE_FAILURE_STREAK_RESET_FLAG, false)
+        .unwrap();
+
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(dir.path().to_path_buf())
+            .db_path(db_path)
+            .build(),
+        None,
+    ));
+    let state =
+        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+
+    let mut drivers: Vec<String> = state
+        .work_db
+        .active_post_start_failure_streaks()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.driver)
+        .collect();
+    drivers.sort();
+    assert_eq!(drivers, vec!["bedrock", "codex"]);
+
+    let mut report_drivers: Vec<String> = build_engine_health_report(&state)
+        .spawn_failure_streaks
+        .into_iter()
+        .map(|s| s.driver)
+        .collect();
+    report_drivers.sort();
+    assert_eq!(report_drivers, vec!["bedrock", "codex"]);
+}

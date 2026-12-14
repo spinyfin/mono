@@ -1532,6 +1532,23 @@ impl ServerState {
         work_db.set_bg_coordinator_workspace_retry(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG),
         )?;
+        match work_db.reset_zero_share_post_start_streaks(
+            feature_flags.is_enabled(boss_feature_flags::ZERO_SHARE_FAILURE_STREAK_RESET_FLAG),
+        ) {
+            Ok(cleared) if cleared > 0 => {
+                tracing::info!(
+                    cleared,
+                    "startup: cleared post-start failure streaks for zero-share drivers",
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    "startup: failed to clear post-start failure streaks for zero-share drivers",
+                );
+            }
+        }
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();
