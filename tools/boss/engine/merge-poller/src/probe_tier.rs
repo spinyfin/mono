@@ -82,6 +82,11 @@ struct UrlMemory {
     consecutive_failures: u32,
     /// Earliest instant to probe this URL again after repeated or permanent errors.
     backoff_until: Option<Instant>,
+    /// Whether the active backoff came from a permanent/inaccessible error
+    /// rather than a transient error. Transient backoff is bypassed and cleared
+    /// as soon as a merge is in flight or the PR is queued.
+    #[builder(default)]
+    backoff_permanent: bool,
     /// Last terminal lifecycle verdict observed for a row that stayed tracked.
     terminal_state: Option<ObservedTerminal>,
     /// Last `(head_ref_oid, updated_at, checked_at)` covered by a clean dequeue query.
@@ -116,6 +121,7 @@ impl ProbeMemory {
         entry.last_observed = Some(now);
         entry.consecutive_failures = 0;
         entry.backoff_until = None;
+        entry.backoff_permanent = false;
         if let Some(updated_at) = &probe.updated_at {
             entry.updated_at = Some(updated_at.clone());
         }
@@ -147,6 +153,7 @@ impl ProbeMemory {
         entry.last_observed = Some(now);
         entry.consecutive_failures = 0;
         entry.backoff_until = None;
+        entry.backoff_permanent = false;
         if let Some(updated_at) = updated_at {
             entry.updated_at = Some(updated_at.to_owned());
         }
@@ -176,12 +183,20 @@ impl ProbeMemory {
             || err.contains("not a canonical GitHub PR URL");
         if permanent {
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-            let shift = entry.consecutive_failures.saturating_sub(1).min(4);
-            let secs = (PERMANENT_FAILURE_BASE_SECS << shift).min(PERMANENT_FAILURE_MAX_SECS);
-            entry.backoff_until = Some(now + Duration::from_secs(secs));
+            let delay = boss_backoff::exponential_delay(
+                Duration::from_secs(PERMANENT_FAILURE_BASE_SECS),
+                Duration::from_secs(PERMANENT_FAILURE_MAX_SECS),
+                entry.consecutive_failures.saturating_sub(1),
+            );
+            entry.backoff_until = Some(now + delay);
+            entry.backoff_permanent = true;
             return;
         }
         if merge_in_flight {
+            if !entry.backoff_permanent {
+                entry.backoff_until = None;
+                entry.consecutive_failures = 0;
+            }
             return;
         }
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
@@ -190,21 +205,50 @@ impl ProbeMemory {
             ProbeDepth::Shallow => 2,
         };
         if entry.consecutive_failures > grace {
-            let shift = (entry.consecutive_failures - grace - 1).min(4);
             let base = match depth {
-                ProbeDepth::Full => TRANSIENT_FAILURE_BASE_SECS,
-                ProbeDepth::Shallow => SHALLOW_PROBE_INTERVAL.as_secs(),
+                ProbeDepth::Full => Duration::from_secs(TRANSIENT_FAILURE_BASE_SECS),
+                ProbeDepth::Shallow => SHALLOW_PROBE_INTERVAL,
             };
-            let secs = (base << shift).min(TRANSIENT_FAILURE_MAX_SECS);
-            entry.backoff_until = Some(now + Duration::from_secs(secs));
+            let delay = boss_backoff::exponential_delay(
+                base,
+                Duration::from_secs(TRANSIENT_FAILURE_MAX_SECS),
+                entry.consecutive_failures - grace - 1,
+            );
+            entry.backoff_until = Some(now + delay);
+            entry.backoff_permanent = false;
         }
     }
 
-    pub(crate) fn is_backed_off(&self, url: &str, now: Instant) -> bool {
+    /// Ensure `url` has a memory entry so adaptive/shared-CI probes can record
+    /// observations and backoffs even before the next full sweep tracks it.
+    pub(crate) fn ensure_tracked(&mut self, url: &str, now: Instant) {
         self.by_url
-            .get(url)
-            .and_then(|entry| entry.backoff_until)
-            .is_some_and(|until| now < until)
+            .entry(url.to_owned())
+            .or_insert_with(|| UrlMemory::builder().first_seen(now).build());
+    }
+
+    pub(crate) fn is_backed_off(&self, url: &str, now: Instant) -> bool {
+        self.is_backed_off_for(url, false, now)
+    }
+
+    /// Whether `url` is currently backed off. When `merge_in_flight` is true,
+    /// transient backoff earned while idle is bypassed so active merges and
+    /// queued PRs are never delayed.
+    pub(crate) fn is_backed_off_for(&self, url: &str, merge_in_flight: bool, now: Instant) -> bool {
+        self.by_url.get(url).is_some_and(|entry| {
+            entry.backoff_until.is_some_and(|until| now < until) && (!merge_in_flight || entry.backoff_permanent)
+        })
+    }
+
+    /// Clear transient backoff for `url` (e.g. when a merge is requested or the
+    /// PR is queued), leaving permanent/inaccessible backoff intact.
+    pub(crate) fn clear_transient_backoff(&mut self, url: &str) {
+        if let Some(entry) = self.by_url.get_mut(url)
+            && !entry.backoff_permanent
+        {
+            entry.backoff_until = None;
+            entry.consecutive_failures = 0;
+        }
     }
 
     pub(crate) fn terminal_state(&self, url: &str) -> Option<ObservedTerminal> {
@@ -214,7 +258,7 @@ impl ProbeMemory {
     /// Whether an idle `in_review` PR with no merge in flight needs a dequeue
     /// timeline query this pass. Probes without `updatedAt` (test stubs) always
     /// check; unchanged `(head_oid, updated_at)` re-checks at most every
-    /// [`SHALLOW_PROBE_INTERVAL`].
+    /// [`IDLE_UNCHANGED_DEQUEUE_INTERVAL`] (15 minutes).
     pub(crate) fn should_check_dequeue(
         &self,
         url: &str,
@@ -416,6 +460,20 @@ fn in_review_tier(
     TierReason::ActiveProduct
 }
 
+/// PR URLs currently considered merging (merge request in flight, unreadable
+/// merge-in-flight set, or last observed queued / auto-merge armed).
+/// Shared by [`plan_tiers`] and [`probe_by_tier`] so tier planning, backoff
+/// bypass, and error recording agree on which PRs are actively merging.
+pub(crate) fn compute_merging_urls<'a>(inputs: &'a TierInputs<'a>, memory: &ProbeMemory) -> HashSet<&'a str> {
+    let mut merging_urls: HashSet<&'a str> = HashSet::new();
+    for row in inputs.in_review {
+        if inputs.merge_in_flight.is_none_or(|ids| ids.contains(&row.work_item_id)) || memory.is_queued(&row.pr_url) {
+            merging_urls.insert(row.pr_url.as_str());
+        }
+    }
+    merging_urls
+}
+
 /// Choose the tier of every tracked PR. A PR any of whose rows needs the full
 /// probe is probed in full; otherwise it is shallow, and due when it has not
 /// been observed for [`SHALLOW_PROBE_INTERVAL`].
@@ -429,18 +487,14 @@ pub(crate) fn plan_tiers<'a>(
     let mut full_seen: HashSet<&'a str> = HashSet::new();
     let mut backed_off_seen: HashSet<&'a str> = HashSet::new();
     let mut shallow_candidates: Vec<&'a str> = Vec::new();
-    let mut merging_urls: HashSet<&'a str> = HashSet::new();
-    for row in inputs.in_review {
-        if inputs.merge_in_flight.is_none_or(|ids| ids.contains(&row.work_item_id)) || memory.is_queued(&row.pr_url) {
-            merging_urls.insert(row.pr_url.as_str());
-        }
-    }
+    let merging_urls = compute_merging_urls(inputs, memory);
     for url in &inputs.always_full {
         *plan.reasons.entry(TierReason::Blocked.key()).or_default() += 1;
         let url = *url;
-        if memory.terminal_state(url).is_some() && !merging_urls.contains(url) {
+        let merging = merging_urls.contains(url);
+        if memory.terminal_state(url).is_some() && !merging {
             shallow_candidates.push(url);
-        } else if memory.is_backed_off(url, now) {
+        } else if memory.is_backed_off_for(url, merging, now) {
             if backed_off_seen.insert(url) {
                 plan.backed_off.push(url.to_owned());
             }
@@ -452,10 +506,11 @@ pub(crate) fn plan_tiers<'a>(
         let reason = in_review_tier(row, inputs, memory, epoch_now);
         *plan.reasons.entry(reason.key()).or_default() += 1;
         let url = row.pr_url.as_str();
+        let merging = merging_urls.contains(url);
         if reason.is_full() {
-            if memory.terminal_state(url).is_some() && !merging_urls.contains(url) {
+            if memory.terminal_state(url).is_some() && !merging {
                 shallow_candidates.push(url);
-            } else if memory.is_backed_off(url, now) {
+            } else if memory.is_backed_off_for(url, merging, now) {
                 if backed_off_seen.insert(url) {
                     plan.backed_off.push(url.to_owned());
                 }
@@ -578,30 +633,28 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
         inputs,
         all_urls,
     } = request;
-    let merging_urls: HashSet<String> = inputs
-        .in_review
-        .iter()
-        .filter(|row| {
-            inputs
-                .merge_in_flight
-                .is_some_and(|ids| ids.contains(&row.work_item_id))
-        })
-        .map(|row| row.pr_url.clone())
-        .collect();
-    let mut plan = {
+    let (mut plan, merging_urls) = {
         let mut tiering = state.tiering();
         let now = Instant::now();
         tiering
             .memory
             .track(&all_urls.iter().map(String::as_str).collect(), now);
-        plan_tiers(
+        let merging_urls: HashSet<String> = compute_merging_urls(&inputs, &tiering.memory)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for url in &merging_urls {
+            tiering.memory.clear_transient_backoff(url);
+        }
+        let plan = plan_tiers(
             &inputs,
             &tiering.memory,
             now,
             tiering
                 .epoch_now
                 .unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs),
-        )
+        );
+        (plan, merging_urls)
     };
     // Due worker interests need the full rollup even for held, dormant,
     // parked, or not-yet-bound PRs. A non-due interest stays on the
@@ -611,7 +664,8 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
         let tiering = state.tiering();
         let due_interests: HashSet<String> = crate::shared_ci::due_urls(probe).into_iter().collect();
         for url in crate::shared_ci::interested_urls(probe) {
-            if !due_interests.contains(&url) || tiering.memory.is_backed_off(&url, now) {
+            if !due_interests.contains(&url) || tiering.memory.is_backed_off_for(&url, merging_urls.contains(&url), now)
+            {
                 continue;
             }
             plan.shallow.retain(|candidate| candidate != &url);

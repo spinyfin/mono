@@ -976,13 +976,13 @@ pub async fn run_one_pass_tracked(
                         UpkeepPhase::StrandedBlocked => {
                             stranded_blocked_started = true;
                             trace.enter(PassPhase::StrandedBlocked, stranded_blocked.len());
-                            let stranded_walk = state
-                                .rotations()
-                                .upkeep
-                                .stranded_blocked
-                                .order(stranded_blocked.iter().collect(), |candidate| {
-                                    candidate.work_item_id.as_str()
-                                });
+                            let stranded_walk = state.rotations().upkeep.stranded_blocked.order(
+                                stranded_blocked
+                                    .iter()
+                                    .filter(|candidate| !unwalked.contains(&candidate.pr_url))
+                                    .collect(),
+                                |candidate| candidate.work_item_id.as_str(),
+                            );
                             for idx in 0..stranded_walk.len() {
                                 if clock.should_yield(false) {
                                     break;
@@ -1029,8 +1029,9 @@ pub async fn run_one_pass_tracked(
                                 // tier; a PR watched only for merge or close has no
                                 // queue entry this poller is responsible for. Idle
                                 // in-review PRs with no merge in flight and unchanged
-                                // `(head_ref_oid, updated_at)` re-check on the shallow
-                                // interval rather than every 60 s pass.
+                                // `(head_ref_oid, updated_at)` re-check on
+                                // `IDLE_UNCHANGED_DEQUEUE_INTERVAL` (15 min) rather
+                                // than every 60 s pass.
                                 let now = tokio::time::Instant::now();
                                 let rebounce_in_review: Vec<PendingMergeCheck> = {
                                     let tiering = state.tiering();

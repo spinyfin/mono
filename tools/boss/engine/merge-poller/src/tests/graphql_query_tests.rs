@@ -179,6 +179,16 @@ fn the_other_merge_poller_queries_are_valid_against_the_github_schema() {
         .collect();
     let (dequeue, _) = crate::probe::build_batch_query(&urls, &parsed, crate::DEQUEUE_EVENTS_FIELDS);
     assert_valid(&dequeue);
+    let cursors: HashMap<String, String> = urls
+        .iter()
+        .enumerate()
+        .map(|(i, url)| (url.clone(), format!("cursor-{i}")))
+        .collect();
+    let (context_page, _) = crate::probe::build_context_page_query(&urls, &parsed, &cursors);
+    assert_valid(&context_page);
+    assert!(context_page.contains("isRequired(pullRequestNumber: 1)"));
+    assert!(context_page.contains("isRequired(pullRequestNumber: 2)"));
+    assert!(!context_page.contains(crate::probe::PR_NUMBER_PLACEHOLDER));
     assert_valid(crate::queue_capability::MERGE_QUEUE_CAPABILITY_QUERY);
     assert_valid(&crate::poll_metrics::rate_limit_refresh_query());
 }
@@ -242,7 +252,11 @@ async fn a_rejected_query_is_not_retried_in_halves_or_per_pr() {
 
     let results = pass_probe.probe_batch(&all).await;
 
-    assert_eq!(calls.lock().unwrap().len(), 2, "one query per chunk, nothing more");
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "first rejected chunk aborts the remaining chunks in the pass"
+    );
     assert_eq!(results.len(), all.len());
     for url in &all {
         let err = results[url].as_ref().unwrap_err();
@@ -250,7 +264,7 @@ async fn a_rejected_query_is_not_retried_in_halves_or_per_pr() {
         assert!(err.contains("Selections can't be made directly on unions"), "{err}");
     }
     let rejected = state.trace.probe_work("probe_query_rejected");
-    assert_eq!(rejected.attempted, 2);
+    assert_eq!(rejected.attempted, 1);
     assert_eq!(rejected.deferred, all.len());
 }
 

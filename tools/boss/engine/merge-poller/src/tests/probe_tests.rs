@@ -1660,11 +1660,11 @@ fn full_and_paginated_rollup_queries_scope_is_required_to_member_fragments_with_
         !batch_query.contains("__typename isRequired"),
         "union StatusCheckRollupContext cannot select bare isRequired: {batch_query}",
     );
-    assert!(!batch_query.contains("__PR_NUMBER__"));
-    assert!(batch_query.contains("... on CheckRun { name isRequired(pullRequestNumber: 4798)"));
-    assert!(batch_query.contains("... on StatusContext { context isRequired(pullRequestNumber: 4798)"));
-    assert!(batch_query.contains("... on CheckRun { name isRequired(pullRequestNumber: 4799)"));
-    assert!(batch_query.contains("... on StatusContext { context isRequired(pullRequestNumber: 4799)"));
+    assert!(!batch_query.contains(crate::probe::PR_NUMBER_PLACEHOLDER));
+    assert!(batch_query.contains("isRequired(pullRequestNumber: 4798) } ... on StatusContext"));
+    assert!(batch_query.contains("isRequired(pullRequestNumber: 4799) } ... on StatusContext"));
+    boss_github_graphql_schema::validate_query(&batch_query)
+        .unwrap_or_else(|err| panic!("batch query must validate against GitHub schema:\n{err}\nquery: {batch_query}"));
 
     let cursors = HashMap::from([
         (urls[0].clone(), "cur-a".to_owned()),
@@ -1672,9 +1672,11 @@ fn full_and_paginated_rollup_queries_scope_is_required_to_member_fragments_with_
     ]);
     let (page_query, _) = crate::probe::build_context_page_query(&urls, &parsed, &cursors);
     assert!(!page_query.contains("__typename isRequired"));
-    assert!(!page_query.contains("__PR_NUMBER__"));
+    assert!(!page_query.contains(crate::probe::PR_NUMBER_PLACEHOLDER));
     assert!(page_query.contains("isRequired(pullRequestNumber: 4798)"));
     assert!(page_query.contains("isRequired(pullRequestNumber: 4799)"));
+    boss_github_graphql_schema::validate_query(&page_query)
+        .unwrap_or_else(|err| panic!("page query must validate against GitHub schema:\n{err}\nquery: {page_query}"));
 }
 
 #[test]
@@ -1956,4 +1958,64 @@ async fn batched_probe_handles_validation_rate_limit_and_partial_errors_without_
             .is_err_and(|e| crate::probe::is_inaccessible_probe_error(e)),
         "repo-level FORBIDDEN must remain an inaccessible error, not ClosedUnmerged",
     );
+}
+
+#[tokio::test]
+async fn whole_response_forbidden_without_data_skips_bisection_and_cli_fallback() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let cli_c = cli_calls.clone();
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new(move |args| {
+        if args.first().map(String::as_str) == Some("pr") {
+            cli_c.fetch_add(1, Ordering::SeqCst);
+        } else {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: serde_json::json!({
+                    "errors": [{
+                        "type": "FORBIDDEN",
+                        "message": "Resource protected by organization SAML enforcement."
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+                stderr: b"gh: Resource protected by organization SAML enforcement.\n".to_vec(),
+            })
+        })
+    }));
+
+    let urls = vec![
+        "https://github.com/locked-org/repo/pull/1".to_owned(),
+        "https://github.com/locked-org/repo/pull/2".to_owned(),
+        "https://github.com/locked-org/repo/pull/3".to_owned(),
+        "https://github.com/locked-org/repo/pull/4".to_owned(),
+    ];
+    let results = probe.probe_batch_via_graphql(&urls).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "whole-scope FORBIDDEN without data must not bisect"
+    );
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        0,
+        "whole-scope FORBIDDEN without data must not fall back to gh pr view"
+    );
+    for url in &urls {
+        assert!(
+            results[url]
+                .as_ref()
+                .is_err_and(|e| crate::probe::is_inaccessible_probe_error(e)),
+            "expected inaccessible error prefix for {url}, got {:?}",
+            results[url]
+        );
+    }
 }

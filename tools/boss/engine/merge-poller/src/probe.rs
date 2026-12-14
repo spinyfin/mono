@@ -23,7 +23,7 @@ pub struct CommandMergeProbe {
 }
 
 tokio::task_local! { pub(super) static RATE_LIMIT_REJECTED: std::cell::Cell<bool>; }
-tokio::task_local! { pub(super) static NON_RETRYABLE_REJECTED: std::cell::Cell<bool>; }
+tokio::task_local! { pub(super) static NON_RETRYABLE_REJECTED: std::cell::RefCell<Option<String>>; }
 
 pub(crate) const INACCESSIBLE_PROBE_ERROR_PREFIX: &str = "inaccessible GitHub resource:";
 pub(crate) const NON_RETRYABLE_QUERY_ERROR_PREFIX: &str = "non-retryable GitHub GraphQL error:";
@@ -500,7 +500,7 @@ impl CommandMergeProbe {
                 RATE_LIMIT_REJECTED
                     .scope(std::cell::Cell::new(false), async {
                         NON_RETRYABLE_REJECTED
-                            .scope(std::cell::Cell::new(false), async {
+                            .scope(std::cell::RefCell::new(None), async {
                                 let mut out = HashMap::new();
                                 for chunk in chunks {
                                     let deadline = crate::probe_budget::deadline();
@@ -509,10 +509,22 @@ impl CommandMergeProbe {
                                         out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
                                         continue;
                                     }
-                                    if NON_RETRYABLE_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
-                                        let msg = format!(
-                                            "{NON_RETRYABLE_QUERY_ERROR_PREFIX} batched query rejected earlier in pass"
-                                        );
+                                    if let Some(msg) = NON_RETRYABLE_REJECTED
+                                        .try_with(|reason| reason.borrow().clone())
+                                        .ok()
+                                        .flatten()
+                                    {
+                                        if msg.starts_with(crate::query_rejection::QUERY_REJECTED) {
+                                            let _ = crate::probe_budget::CONTEXT.try_with(|context| {
+                                                context.trace.record_probe_work(
+                                                    "probe_query_rejected",
+                                                    Default::default(),
+                                                    0,
+                                                    0,
+                                                    chunk.len(),
+                                                )
+                                            });
+                                        }
                                         out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
                                         continue;
                                     }
@@ -692,27 +704,47 @@ impl CommandMergeProbe {
                 if let Ok(ref v) = parsed_json
                     && let Some(messages) = crate::query_rejection::request_error_messages(v)
                 {
-                    let _ = NON_RETRYABLE_REJECTED.try_with(|flag| flag.set(true));
-                    out.extend(crate::query_rejection::reject("probe", &messages, &order));
+                    let rejected = crate::query_rejection::reject("probe", &messages, &order);
+                    if let Some(Err(msg)) = rejected.values().next() {
+                        let _ = NON_RETRYABLE_REJECTED.try_with(|reason| *reason.borrow_mut() = Some(msg.clone()));
+                    }
+                    out.extend(rejected);
                     return out;
                 }
-                if let Some((detail, abort_pass)) =
+                if let Some(rejection) =
                     classify_whole_batch_non_retryable(&stderr, parsed_json.as_ref().ok(), &alias_map)
                 {
-                    tracing::warn!(
-                        detail = %detail,
-                        abort_pass,
-                        pr_count = order.len(),
-                        "merge poller: batched probe graphql call failed with non-retryable query/auth error; skipping bisection and CLI fallback",
-                    );
-                    if abort_pass {
-                        let _ = NON_RETRYABLE_REJECTED.try_with(|flag| flag.set(true));
+                    match rejection {
+                        WholeBatchRejection::NonRetryable { detail, abort_pass } => {
+                            tracing::warn!(
+                                detail = %detail,
+                                abort_pass,
+                                pr_count = order.len(),
+                                "merge poller: batched probe graphql call failed with non-retryable query/auth error; skipping bisection and CLI fallback",
+                            );
+                            let msg = format!("{NON_RETRYABLE_QUERY_ERROR_PREFIX} {detail}");
+                            if abort_pass {
+                                let _ =
+                                    NON_RETRYABLE_REJECTED.try_with(|reason| *reason.borrow_mut() = Some(msg.clone()));
+                            }
+                            for url in &order {
+                                out.insert(url.clone(), Err(msg.clone()));
+                            }
+                            return out;
+                        }
+                        WholeBatchRejection::Inaccessible { detail } => {
+                            tracing::warn!(
+                                detail = %detail,
+                                pr_count = order.len(),
+                                "merge poller: batched probe graphql call failed with whole-scope permission/access error; skipping bisection and CLI fallback",
+                            );
+                            let msg = format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {detail}");
+                            for url in &order {
+                                out.insert(url.clone(), Err(msg.clone()));
+                            }
+                            return out;
+                        }
                     }
-                    let msg = format!("{NON_RETRYABLE_QUERY_ERROR_PREFIX} {detail}");
-                    for url in &order {
-                        out.insert(url.clone(), Err(msg.clone()));
-                    }
-                    return out;
                 }
                 if o.status.success() {
                     match parsed_json {
@@ -968,6 +1000,14 @@ impl CommandMergeProbe {
                 let _ = RATE_LIMIT_REJECTED.try_with(|flag| flag.set(true));
                 break;
             }
+            if let Some(errors) = body.get("errors").and_then(|e| e.as_array()).filter(|e| !e.is_empty()) {
+                tracing::warn!(
+                    remaining = order.len(),
+                    error_count = errors.len(),
+                    errors = %serde_json::Value::Array(errors.clone()),
+                    "merge poller: rollup context page response carried GraphQL errors"
+                );
+            }
             let page_nodes = walk_batch_response(&body, &alias_map);
             let mut next = HashMap::new();
             for (url, node) in page_nodes {
@@ -1206,18 +1246,43 @@ pub(crate) fn body_has_rate_limit_error(body: &serde_json::Value) -> bool {
     })
 }
 
+enum WholeBatchRejection {
+    NonRetryable { detail: String, abort_pass: bool },
+    Inaccessible { detail: String },
+}
+
+fn format_graphql_error_label(error: &serde_json::Value, fallback: &str) -> String {
+    let ext_code = error
+        .get("extensions")
+        .and_then(|ext| ext.get("code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let error_type = error.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let message = error.get("message").and_then(|v| v.as_str()).unwrap_or(fallback);
+    if !ext_code.is_empty() {
+        format!("{ext_code}: {message}")
+    } else if !error_type.is_empty() {
+        format!("{error_type}: {message}")
+    } else {
+        message.to_owned()
+    }
+}
+
 fn classify_whole_batch_non_retryable(
     stderr: &str,
     body: Option<&serde_json::Value>,
     alias_map: &BatchAliasMap,
-) -> Option<(String, bool)> {
+) -> Option<WholeBatchRejection> {
     let stderr_lower = stderr.to_ascii_lowercase();
     if stderr_lower.contains("http 401")
         || stderr_lower.contains("bad credentials")
         || stderr_lower.contains("authentication token")
         || stderr_lower.contains("gh auth login")
     {
-        return Some((stderr.trim().to_owned(), true));
+        return Some(WholeBatchRejection::NonRetryable {
+            detail: stderr.trim().to_owned(),
+            abort_pass: true,
+        });
     }
     let body = body?;
     let errors = body.get("errors").and_then(|e| e.as_array())?;
@@ -1226,32 +1291,35 @@ fn classify_whole_batch_non_retryable(
     if !whole_scope {
         return None;
     }
+    let mut inaccessible_detail: Option<String> = None;
     for error in errors {
-        if classify_graphql_error_entry(error, alias_map) == GraphqlErrorClass::MalformedOrAuth {
-            let ext_code = error
-                .get("extensions")
-                .and_then(|ext| ext.get("code"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let error_type = error.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let message = error
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("GraphQL query rejected");
-            let abort_pass = !ext_code.is_empty()
-                || matches!(error_type, "BAD_REQUEST" | "INSUFFICIENT_SCOPES")
-                || message.to_ascii_lowercase().contains("bad credentials");
-            let label = if !ext_code.is_empty() {
-                format!("{ext_code}: {message}")
-            } else if !error_type.is_empty() {
-                format!("{error_type}: {message}")
-            } else {
-                message.to_owned()
-            };
-            return Some((label, abort_pass));
+        match classify_graphql_error_entry(error, alias_map) {
+            GraphqlErrorClass::MalformedOrAuth => {
+                let ext_code = error
+                    .get("extensions")
+                    .and_then(|ext| ext.get("code"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let error_type = error.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let message = error
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GraphQL query rejected");
+                let abort_pass = !ext_code.is_empty()
+                    || matches!(error_type, "BAD_REQUEST" | "INSUFFICIENT_SCOPES")
+                    || message.to_ascii_lowercase().contains("bad credentials");
+                return Some(WholeBatchRejection::NonRetryable {
+                    detail: format_graphql_error_label(error, "GraphQL query rejected"),
+                    abort_pass,
+                });
+            }
+            GraphqlErrorClass::Inaccessible if inaccessible_detail.is_none() => {
+                inaccessible_detail = Some(format_graphql_error_label(error, "GraphQL resource inaccessible"));
+            }
+            _ => {}
         }
     }
-    None
+    inaccessible_detail.map(|detail| WholeBatchRejection::Inaccessible { detail })
 }
 
 fn classify_scoped_url_errors(body: &serde_json::Value, alias_map: &BatchAliasMap) -> HashMap<String, ScopedUrlAction> {

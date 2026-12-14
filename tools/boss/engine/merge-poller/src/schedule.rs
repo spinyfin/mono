@@ -942,9 +942,24 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                 last_run_at
             };
 
+            // Wait for the periodic full-sweep interval, an activation
+            // kick, a targeted kick, or the next PR's adaptive poll time —
+            // whichever comes first. Kicks received within the quiesce
+            // window are silently absorbed — the inner loop keeps
+            // listening so the first kick that arrives after the window
+            // has elapsed triggers a pass immediately. The adaptive-timer
+            // and targeted-kick arms never `break 'wait`: reconciling one
+            // PR is not a full sweep, so neither resets `last_run_at` or
+            // the full-sweep quiesce clock — they just reschedule that PR
+            // and keep waiting.
             'wait: loop {
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_run_at);
+                // Stretch the full-sweep cadence alongside the per-PR
+                // adaptive tiers (`PollTier::interval`) once the hourly
+                // GitHub quota is running low — see
+                // `rate_limit_throttle_factor`. A no-op (factor 1.0) once
+                // quota is healthy.
                 let throttle = rate_limit_throttle_factor();
                 let effective_interval = if throttle > 1.0 {
                     interval.mul_f64(throttle)
@@ -956,6 +971,12 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                     .next_due()
                     .map(|at| at.saturating_duration_since(now))
                     .unwrap_or(NO_PR_DUE_WAIT);
+                // The Trunk observer's own cadence: 15s while an entry is
+                // testing, 30s while entries only wait, and a bare
+                // local-DB rescan when nothing is enqueued. Deliberately
+                // NOT folded into `remaining_interval`: it must be able to
+                // tick faster than the 60s full sweep without dragging the
+                // GitHub probe (and its API quota) along with it.
                 let trunk_wait = trunk_probe.next_wake_at(now).saturating_duration_since(now);
                 let arms = loop_arms(sweep_enabled());
                 tokio::select! {
@@ -970,10 +991,18 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             record_adaptive_batch(&metrics, due.len());
                             if let Some((outcome, observations)) = reconcile_batch_within_budget(
                                 &metrics,
-                                gh_scope(callers::MERGE_POLLER_ADAPTIVE, reconcile_batch(
-                                    work_db.as_ref(), probe.as_ref(), publisher.as_ref(),
-                                    Some(cube_client.as_ref()), Some(completion_handler.as_ref()),
-                                    Some(host.as_ref()), &due,
+                                gh_scope(callers::MERGE_POLLER_ADAPTIVE, crate::sweep::reconcile_batch_with_state(
+                                    work_db.as_ref(),
+                                    probe.as_ref(),
+                                    publisher.as_ref(),
+                                    SweepHandlers {
+                                        cube_client: Some(cube_client.as_ref()),
+                                        completion_handler: Some(completion_handler.as_ref()),
+                                        host: Some(host.as_ref()),
+                                        parked_ids: None,
+                                    },
+                                    Some(&pass_state),
+                                    &due,
                                 )),
                                 &due,
                             ).await {
@@ -1044,17 +1073,30 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             continue;
                         }
                         record_adaptive_batch(&metrics, due.len());
+                        // Bounded like the full sweep: this runs inside
+                        // the wait `select!`, so an unbounded reconcile
+                        // stalls the trunk observer, the activation kick,
+                        // and every other PR's adaptive timer with it.
+                        //
+                        // Its own gh scope, kept distinct from the sweep's:
+                        // the two paths have very different per-point
+                        // efficiency, and one blended bucket would confirm
+                        // whichever culprit you already suspected.
                         let Some((outcome, observations)) = reconcile_batch_within_budget(
                             &metrics,
                             gh_scope(
                                 callers::MERGE_POLLER_ADAPTIVE,
-                                reconcile_batch(
+                                crate::sweep::reconcile_batch_with_state(
                                     work_db.as_ref(),
                                     probe.as_ref(),
                                     publisher.as_ref(),
-                                    Some(cube_client.as_ref()),
-                                    Some(completion_handler.as_ref()),
-                                    Some(host.as_ref()),
+                                    SweepHandlers {
+                                        cube_client: Some(cube_client.as_ref()),
+                                        completion_handler: Some(completion_handler.as_ref()),
+                                        host: Some(host.as_ref()),
+                                        parked_ids: None,
+                                    },
+                                    Some(&pass_state),
                                     &due,
                                 ),
                             ),
@@ -1062,6 +1104,9 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                         )
                         .await
                         else {
+                            // Timed out: these PRs hold no adaptive slot for
+                            // now; the next full sweep's observations re-add
+                            // the ones that still warrant one.
                             if drained_shared_ci
                                 && let Some(service) = probe.ci_observations()
                             {

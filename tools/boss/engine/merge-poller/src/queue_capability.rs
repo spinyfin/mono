@@ -140,12 +140,12 @@ impl CommandMergeProbe {
     fn record_capability_failure(&self, key: &(String, String, String)) {
         let mut backoff = self.merge_queue_failure_backoff.lock().unwrap();
         let failures = backoff.get(key).map(|(_, count)| count.saturating_add(1)).unwrap_or(1);
-        let shift = failures.saturating_sub(1).min(4);
-        let delay_secs = (CAPABILITY_FAILURE_BASE_SECS << shift).min(CAPABILITY_FAILURE_MAX_SECS);
-        backoff.insert(
-            key.clone(),
-            (Instant::now() + Duration::from_secs(delay_secs), failures),
+        let delay = boss_backoff::exponential_delay(
+            Duration::from_secs(CAPABILITY_FAILURE_BASE_SECS),
+            Duration::from_secs(CAPABILITY_FAILURE_MAX_SECS),
+            failures.saturating_sub(1),
         );
+        backoff.insert(key.clone(), (Instant::now() + delay, failures));
     }
 }
 
