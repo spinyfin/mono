@@ -7,15 +7,16 @@
 //! side's inventory did not. Ambiguous pairings fail closed with the file and
 //! reason; they never count as preserved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::source::{FilePatch, RangeDiff};
-use crate::{AuthoredFile, reviewable_authored_files};
+use crate::{AuthoredFile, AuthoredIdentity, reviewable_authored_files};
 
 pub(super) fn contributions_match(comparison: &RangeDiff) -> Result<bool, String> {
     let before = reviewable_authored_files(&comparison.before.files);
     let after = reviewable_authored_files(&comparison.after.files);
-    let map = rename_map(comparison.current_main.as_ref().map(|diff| diff.files.as_slice()));
+    let map = applicable_main_renames(comparison);
+    let same_base = comparison.before.merge_base == comparison.after.merge_base;
     let pairs = pair_files(&before, &after, &map)?;
     if pairs.iter().any(|pair| pair.before.is_none() || pair.after.is_none()) {
         return Ok(false);
@@ -23,13 +24,15 @@ pub(super) fn contributions_match(comparison: &RangeDiff) -> Result<bool, String
     for pair in &pairs {
         let before = pair.before.as_ref().expect("paired");
         let after = pair.after.as_ref().expect("paired");
-        if mapped_dest(before, &map) != after.path {
+        if !preserves_identity(before, after, &map) {
             return Ok(false);
         }
-        if before.lines.is_empty()
+        if same_base
+            && !before.identity.is_binary
+            && before.lines.is_empty()
             && after.lines.is_empty()
             && (before.previous_path.is_some() || after.previous_path.is_some())
-            && let (Some(before_blob), Some(after_blob)) = (&before.blob, &after.blob)
+            && let (Some(before_blob), Some(after_blob)) = (&before.identity.blob, &after.identity.blob)
             && before_blob != after_blob
         {
             return Err(format!(
@@ -37,26 +40,38 @@ pub(super) fn contributions_match(comparison: &RangeDiff) -> Result<bool, String
                 after.path
             ));
         }
-        if !same_contribution(before, after) {
+        if !same_contribution(before, after, same_base) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-pub(super) fn changed_paths(
+pub(super) fn changed_paths_for_comparison(comparison: &RangeDiff) -> Vec<String> {
+    let before = reviewable_authored_files(&comparison.before.files);
+    let after = reviewable_authored_files(&comparison.after.files);
+    let map = applicable_main_renames(comparison);
+    let same_base = comparison.before.merge_base == comparison.after.merge_base;
+    changed_paths_with_map(&before, &after, &map, same_base)
+}
+
+pub(super) fn changed_paths(before: &[AuthoredFile], after: &[AuthoredFile], same_base: bool) -> Vec<String> {
+    changed_paths_with_map(before, after, &HashMap::new(), same_base)
+}
+
+fn changed_paths_with_map(
     before: &[AuthoredFile],
     after: &[AuthoredFile],
-    main: Option<&[FilePatch]>,
+    map: &HashMap<String, String>,
+    same_base: bool,
 ) -> Vec<String> {
-    let map = rename_map(main);
-    match pair_files(before, after, &map) {
+    match pair_files(before, after, map) {
         Ok(pairs) => {
-            let mut names = std::collections::BTreeSet::new();
+            let mut names = BTreeSet::new();
             for pair in pairs {
                 match (&pair.before, &pair.after) {
                     (Some(before), Some(after))
-                        if mapped_dest(before, &map) == after.path && same_contribution(before, after) => {}
+                        if preserves_identity(before, after, map) && same_contribution(before, after, same_base) => {}
                     (Some(before), Some(after)) => {
                         names.insert(after.path.clone());
                         if before.path != after.path {
@@ -75,6 +90,13 @@ pub(super) fn changed_paths(
     }
 }
 
+fn preserves_identity(before: &AuthoredFile, after: &AuthoredFile, map: &HashMap<String, String>) -> bool {
+    mapped_dest(before, map) == after.path
+        && mapped_origin(before, map) == origin_of(after)
+        && before.status == after.status
+        && before.identity.is_binary == after.identity.is_binary
+}
+
 struct Pair {
     before: Option<AuthoredFile>,
     after: Option<AuthoredFile>,
@@ -85,10 +107,35 @@ fn pair_files(
     after: &[AuthoredFile],
     map: &HashMap<String, String>,
 ) -> Result<Vec<Pair>, String> {
-    let before = coalesce_add_delete(before.to_vec())?;
-    let after = coalesce_add_delete(after.to_vec())?;
-    let mut after_idx: Vec<Option<AuthoredFile>> = after.into_iter().map(Some).collect();
+    // Match exact unchanged entries first so identical add+delete files present
+    // on both sides do not enter coalescing and trigger false ambiguity.
     let mut pairs = Vec::new();
+    let mut matched_after = vec![false; after.len()];
+    let mut rem_before = Vec::new();
+    for file in before {
+        if let Some(after_idx) = after
+            .iter()
+            .enumerate()
+            .position(|(idx, candidate)| !matched_after[idx] && candidate == file)
+        {
+            matched_after[after_idx] = true;
+            pairs.push(Pair {
+                before: Some(file.clone()),
+                after: Some(after[after_idx].clone()),
+            });
+        } else {
+            rem_before.push(file.clone());
+        }
+    }
+    let rem_after: Vec<AuthoredFile> = after
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, file)| (!matched_after[idx]).then(|| file.clone()))
+        .collect();
+
+    let before = coalesce_add_delete(rem_before)?;
+    let after = coalesce_add_delete(rem_after)?;
+    let mut after_idx: Vec<Option<AuthoredFile>> = after.into_iter().map(Some).collect();
     let mut used_before = vec![false; before.len()];
 
     for (index, file) in before.iter().enumerate() {
@@ -174,6 +221,12 @@ fn unique_index(
     Ok(found)
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Fingerprint {
+    Text(Vec<String>),
+    Binary(String),
+}
+
 fn coalesce_add_delete(files: Vec<AuthoredFile>) -> Result<Vec<AuthoredFile>, String> {
     let mut removed = Vec::new();
     let mut added = Vec::new();
@@ -231,23 +284,35 @@ fn coalesce_add_delete(files: Vec<AuthoredFile>) -> Result<Vec<AuthoredFile>, St
     Ok(rest)
 }
 
-fn group_by_fingerprint(files: &[AuthoredFile]) -> HashMap<Vec<String>, Vec<usize>> {
-    let mut groups = HashMap::<Vec<String>, Vec<usize>>::new();
+fn group_by_fingerprint(files: &[AuthoredFile]) -> BTreeMap<Fingerprint, Vec<usize>> {
+    let mut groups = BTreeMap::<Fingerprint, Vec<usize>>::new();
     for (index, file) in files.iter().enumerate() {
-        groups.entry(content_fingerprint(file)).or_default().push(index);
+        if let Some(fingerprint) = content_fingerprint(file) {
+            groups.entry(fingerprint).or_default().push(index);
+        }
     }
     groups
 }
 
-fn content_fingerprint(file: &AuthoredFile) -> Vec<String> {
-    file.lines
-        .iter()
-        .map(|line| line.get(1..).unwrap_or(line.as_str()).to_owned())
-        .collect()
+fn content_fingerprint(file: &AuthoredFile) -> Option<Fingerprint> {
+    if file.identity.is_binary {
+        return file.identity.blob.clone().map(Fingerprint::Binary);
+    }
+    if file.lines.is_empty() {
+        return None;
+    }
+    Some(Fingerprint::Text(
+        file.lines
+            .iter()
+            .map(|line| line.get(1..).unwrap_or(line.as_str()).to_owned())
+            .collect(),
+    ))
 }
 
 fn coalesced_rename(removed: &AuthoredFile, added: &AuthoredFile) -> AuthoredFile {
-    let pure_move = content_fingerprint(removed) == content_fingerprint(added);
+    let is_binary = removed.identity.is_binary || added.identity.is_binary;
+    let pure_move =
+        content_fingerprint(removed).is_some() && content_fingerprint(removed) == content_fingerprint(added);
     AuthoredFile {
         path: added.path.clone(),
         previous_path: Some(removed.path.clone()),
@@ -257,12 +322,27 @@ fn coalesced_rename(removed: &AuthoredFile, added: &AuthoredFile) -> AuthoredFil
         } else {
             removed.lines.iter().chain(&added.lines).cloned().collect()
         },
-        blob: if pure_move {
-            added.blob.clone().or_else(|| removed.blob.clone())
-        } else {
-            None
+        identity: AuthoredIdentity {
+            blob: if pure_move {
+                added.identity.blob.clone().or_else(|| removed.identity.blob.clone())
+            } else {
+                None
+            },
+            is_binary,
+            pure_rename_verified: pure_move && !is_binary,
         },
     }
+}
+
+fn applicable_main_renames(comparison: &RangeDiff) -> HashMap<String, String> {
+    let Some(main) = &comparison.current_main else {
+        return HashMap::new();
+    };
+    if main.merge_base != comparison.before.merge_base || main.head != comparison.after.merge_base {
+        // Main's latest changes are not necessarily incorporated in this repair.
+        return HashMap::new();
+    }
+    rename_map(Some(&main.files))
 }
 
 fn rename_map(main: Option<&[FilePatch]>) -> HashMap<String, String> {
@@ -305,23 +385,41 @@ fn mapped_dest(file: &AuthoredFile, map: &HashMap<String, String>) -> String {
     apply_map(&file.path, map)
 }
 
-fn same_contribution(before: &AuthoredFile, after: &AuthoredFile) -> bool {
-    before.lines == after.lines && blobs_agree(before, after)
+fn is_pure_text_rename(file: &AuthoredFile) -> bool {
+    !file.identity.is_binary
+        && file.lines.is_empty()
+        && file.previous_path.is_some()
+        && matches!(file.status.as_str(), "renamed" | "copied")
+        && file.identity.pure_rename_verified
 }
 
-/// Blob identity is compared when both sides have it. A GitHub rename
-/// inventory often has a blob SHA and no patch, while the other side may be a
-/// coalesced add+delete whose contents already matched as a pure move.
-fn blobs_agree(before: &AuthoredFile, after: &AuthoredFile) -> bool {
-    match (&before.blob, &after.blob) {
+fn same_contribution(before: &AuthoredFile, after: &AuthoredFile, same_base: bool) -> bool {
+    before.status == after.status
+        && before.identity.is_binary == after.identity.is_binary
+        && before.lines == after.lines
+        && blobs_agree(before, after, same_base)
+}
+
+/// Blob identity is compared unconditionally for binary files and whenever both
+/// sides share a merge base. Across different merge bases, a verified 100% pure
+/// non-binary rename on both sides is unchanged relative to its own baseline
+/// even when main edited the moved file.
+fn blobs_agree(before: &AuthoredFile, after: &AuthoredFile, same_base: bool) -> bool {
+    if before.identity.is_binary || after.identity.is_binary {
+        return before.identity.blob == after.identity.blob;
+    }
+    if !same_base && is_pure_text_rename(before) && is_pure_text_rename(after) {
+        return true;
+    }
+    match (&before.identity.blob, &after.identity.blob) {
         (Some(before_blob), Some(after_blob)) => before_blob == after_blob,
         (None, None) => true,
-        _ => before.previous_path.is_some() && after.previous_path.is_some(),
+        _ => is_pure_text_rename(before) && is_pure_text_rename(after),
     }
 }
 
 fn involved_paths(before: &[AuthoredFile], after: &[AuthoredFile], reason: &str) -> Vec<String> {
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = BTreeSet::new();
     for file in before.iter().chain(after) {
         names.insert(file.path.clone());
         if let Some(previous) = &file.previous_path {

@@ -13,6 +13,7 @@ pub(super) struct ParsedFileDiff {
     pub patch: Option<String>,
     pub mode_changed: bool,
     pub is_binary: bool,
+    pub similarity: Option<u8>,
 }
 
 fn invalid_diff() -> SourceError {
@@ -108,12 +109,18 @@ fn parse_header_path(raw: &str, side_prefix: &str) -> Result<Option<String>, Sou
 }
 
 #[derive(Default)]
+struct EntryMeta {
+    mode_changed: bool,
+    is_binary: bool,
+    similarity: Option<u8>,
+}
+
+#[derive(Default)]
 struct EntryHeader {
     old_path: Option<String>,
     new_path: Option<String>,
     rename_to: Option<String>,
-    mode_changed: bool,
-    is_binary: bool,
+    meta: EntryMeta,
 }
 
 #[derive(Default)]
@@ -151,8 +158,9 @@ impl ActiveEntry {
                 filename,
                 ParsedFileDiff {
                     patch,
-                    mode_changed: self.header.mode_changed,
-                    is_binary: self.header.is_binary,
+                    mode_changed: self.header.meta.mode_changed,
+                    is_binary: self.header.meta.is_binary,
+                    similarity: self.header.meta.similarity,
                 },
             )
             .is_some()
@@ -202,10 +210,17 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
                 return Err(invalid_diff());
             }
             if is_mode_or_type_header(structural) {
-                entry.header.mode_changed = true;
+                entry.header.meta.mode_changed = true;
             } else if structural.starts_with("Binary files ") || structural == "GIT binary patch" {
-                entry.header.is_binary = true;
-            } else if let Some(rest) = structural.strip_prefix("rename to ") {
+                entry.header.meta.is_binary = true;
+            } else if let Some(rest) = structural.strip_prefix("similarity index ") {
+                if let Some(pct) = rest.strip_suffix('%').and_then(|s| s.parse::<u8>().ok()) {
+                    entry.header.meta.similarity = Some(pct);
+                }
+            } else if let Some(rest) = structural
+                .strip_prefix("rename to ")
+                .or_else(|| structural.strip_prefix("copy to "))
+            {
                 let decoded = if rest.starts_with('"') {
                     unquote_c_path(rest)?
                 } else {

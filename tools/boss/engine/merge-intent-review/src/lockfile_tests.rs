@@ -1018,6 +1018,12 @@ async fn rename_into_lockfile_path_is_never_treated_as_generated_lockfile() {
             "sha": "blob-sha"
         }]
     });
+    let rename_diff = "\
+diff --git a/src/sneaky.rs b/MODULE.bazel.lock
+similarity index 100%
+rename from src/sneaky.rs
+rename to MODULE.bazel.lock
+";
     let ws = tempfile::tempdir().unwrap();
     let verifier = Arc::new(WorkspaceBackedVerifier {
         workspace_path: ws.path().to_path_buf(),
@@ -1028,7 +1034,10 @@ async fn rename_into_lockfile_path_is_never_treated_as_generated_lockfile() {
         metadata: pr_metadata(1),
         before: renamed.clone(),
         after: renamed,
-        diffs: HashMap::new(),
+        diffs: HashMap::from([
+            (("new-main".into(), "approved".into()), rename_diff.into()),
+            (("new-main".into(), "repaired".into()), rename_diff.into()),
+        ]),
         diff_requests: Mutex::new(Vec::new()),
     };
     let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
@@ -1038,6 +1047,74 @@ async fn rename_into_lockfile_path_is_never_treated_as_generated_lockfile() {
         matches!(verdict, Decision::Equivalent(_)),
         "a rename into a lockfile path is compared as a rename, not regenerated: {verdict:?}"
     );
+    assert!(verifier.requests.lock().unwrap().is_empty());
+}
+
+/// Security / fail-closed check: a repair that introduces a rename of a source
+/// file onto a lockfile path (`src/sneaky.rs -> MODULE.bazel.lock`) must never
+/// be filtered out of authored comparison as an eligible generated lockfile.
+#[tokio::test]
+async fn repair_only_rename_into_lockfile_path_is_never_filtered_out() {
+    let before = json!({
+        "merge_base_commit": {"sha": "old-main"},
+        "files": [{
+            "filename": "src/lib.rs",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1,
+            "patch": "@@ -1 +1 @@\n-old\n+approved"
+        }]
+    });
+    let after = json!({
+        "merge_base_commit": {"sha": "new-main"},
+        "files": [
+            {
+                "filename": "src/lib.rs",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "patch": "@@ -1 +1 @@\n-old\n+approved"
+            },
+            {
+                "filename": "MODULE.bazel.lock",
+                "previous_filename": "src/sneaky.rs",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+                "sha": "sneaky-blob"
+            }
+        ]
+    });
+    let rename_diff = "\
+diff --git a/src/sneaky.rs b/MODULE.bazel.lock
+similarity index 100%
+rename from src/sneaky.rs
+rename to MODULE.bazel.lock
+";
+    let ws = tempfile::tempdir().unwrap();
+    let verifier = Arc::new(WorkspaceBackedVerifier {
+        workspace_path: ws.path().to_path_buf(),
+        resolvers: Arc::new(|_| ResolverRegistry::empty()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let fetcher = DualFetcher {
+        metadata: pr_metadata(2),
+        before,
+        after,
+        diffs: HashMap::from([(("new-main".into(), "repaired".into()), rename_diff.into())]),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    for lockfile_verification in [false, true] {
+        let model = NoopReviewer::new();
+        let verdict = run_gate(lockfile_verification, &fetcher, Some(verifier.clone()), &model)
+            .await
+            .unwrap();
+        assert!(
+            matches!(verdict, Decision::StructuredNeedsReview(ref review) if review.items.iter().any(|i| i.file == "MODULE.bazel.lock")),
+            "repair-only rename onto MODULE.bazel.lock must not pass as Equivalent (flag={lockfile_verification}): {verdict:?}"
+        );
+        assert!(!model.calls.lock().unwrap().is_empty());
+    }
     assert!(verifier.requests.lock().unwrap().is_empty());
 }
 
