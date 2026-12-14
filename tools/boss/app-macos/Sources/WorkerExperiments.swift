@@ -1,7 +1,7 @@
 import Foundation
 
 /// The token-experiment arms the engine recorded for one run, as the
-/// worker card shows them. Mirrors the engine's `ExecutionExperiments`
+/// worker details show them. Mirrors the engine's `ExecutionExperiments`
 /// (live-state `experiments` field). Everything here was recorded when the
 /// run launched; the app never draws an arm or reads a feature flag.
 struct WorkerExperiments: Hashable {

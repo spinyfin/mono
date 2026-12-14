@@ -270,6 +270,7 @@ private struct AgentsPaneSizeKey: PreferenceKey {
 struct WorkerSlotView: View, @MainActor Equatable {
     let runtime: GhosttyRuntime
     let snapshot: WorkerSlotSnapshot
+    @State private var showsWorkerDetails = false
     /// True only while the Agents screen is showing and this slot's cell is
     /// on the selected page. Stops the terminal surface's renderer without
     /// unmounting the surface, so its output keeps being read and buffered.
@@ -468,19 +469,24 @@ struct WorkerSlotView: View, @MainActor Equatable {
                 if let links = snapshot.headerWorkLinks {
                     slotWorkLinks(links)
                 }
-
-                if let experiments = snapshot.live?.experiments, !snapshot.isPlaceholder {
-                    Text(experiments.caption)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(experiments.tooltip)
-                        .accessibilityLabel(experiments.tooltip)
-                }
             }
 
             Spacer(minLength: 0)
+
+            if let worker = snapshot.live, !snapshot.isPlaceholder {
+                Button {
+                    showsWorkerDetails.toggle()
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Worker details")
+                .accessibilityLabel("Worker details")
+                .popover(isPresented: $showsWorkerDetails) {
+                    WorkerDetailsView(worker: worker)
+                }
+            }
 
             if WorkersWorkspaceModel.overflowSlotRange.contains(snapshot.slotId) {
                 Text("Overflow").font(.caption).foregroundStyle(.orange)

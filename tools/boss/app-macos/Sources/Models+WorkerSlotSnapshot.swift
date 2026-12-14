@@ -134,7 +134,7 @@ struct WorkerSlotLiveSlice: Equatable {
     let productId: String?
     let productName: String?
     let prURL: String?
-    /// Recorded token-experiment arms, shown as a caption under the title.
+    /// Recorded token-experiment arms, available in worker details.
     let experiments: WorkerExperiments
 
     init(_ live: WorkerLiveState) {

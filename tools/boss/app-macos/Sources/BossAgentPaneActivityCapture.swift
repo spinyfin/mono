@@ -43,7 +43,14 @@ enum BossAgentPaneActivityCapture {
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.title = "Boss [agent capture]"
-        captureWindow.contentView = NSHostingView(rootView: view)
+        if ProcessInfo.processInfo.environment["BOSS_CAPTURE_WORKER_DETAILS"] == "1" {
+            captureWindow.contentView = NSHostingView(rootView: HStack(alignment: .top, spacing: 24) {
+                WorkerDetailsView(worker: WorkerSlotLiveSlice(midTurn))
+                WorkerDetailsView(worker: WorkerSlotLiveSlice(turnEnded))
+            }.padding(24))
+        } else {
+            captureWindow.contentView = NSHostingView(rootView: view)
+        }
         window = captureWindow
         DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
             do {
@@ -110,7 +117,13 @@ enum BossAgentPaneActivityCapture {
             workItemName: "Worker pane header: compact row linking the task and its PR",
             workItemShortId: 7224,
             productId: "prod_boss",
-            prURL: "https://github.com/spinyfin/mono/pull/3356"
+            prURL: "https://github.com/spinyfin/mono/pull/3356",
+            experiments: WorkerExperiments(
+                arms: activity == .working
+                    ? ["ci_watch_guard": "not_applicable", "terse_worker_output": "control"]
+                    : ["terse_worker_output": "treatment"],
+                outcomes: [:], hasLaunchRecord: false, family: [:], familyUnlistedStatus: nil
+            )
         )
     }
 }
