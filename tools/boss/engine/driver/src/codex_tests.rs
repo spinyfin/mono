@@ -950,9 +950,7 @@ fn bedrock_post_reclaim_ephemeral_transcript_path_rewrites_to_durable_store() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let token_file = tmp.path().join("bedrock-bearer-token");
     fs::write(&token_file, "test-bedrock-token\n").unwrap();
-    let prev = std::env::var_os(BOSS_BEDROCK_TOKEN_FILE_ENV);
-    // SAFETY: BEDROCK_TOKEN_ENV_TEST_LOCK is held for this test.
-    unsafe { std::env::set_var(BOSS_BEDROCK_TOKEN_FILE_ENV, &token_file) };
+    let _token_env = BedrockTokenFileGuard::set(&token_file);
 
     let run_id = "run-bedrock-reclaim";
     let state = tokio::runtime::Builder::new_current_thread()
@@ -962,11 +960,6 @@ fn bedrock_post_reclaim_ephemeral_transcript_path_rewrites_to_durable_store() {
         .block_on(CodexDriver::new(CodexProvider::Bedrock).provision_workspace(&workspace, "hello prompt", run_id))
         .expect("provision")
         .expect("runtime state");
-
-    match prev {
-        Some(v) => unsafe { std::env::set_var(BOSS_BEDROCK_TOKEN_FILE_ENV, v) },
-        None => unsafe { std::env::remove_var(BOSS_BEDROCK_TOKEN_FILE_ENV) },
-    }
 
     let runtime = CodexRuntimeState::from_driver_runtime_state(&state).unwrap();
     let durable_dir = durable_sessions_dir(&transcript_store_root().unwrap(), crate::HARNESS_CODEX, run_id).unwrap();
@@ -2230,6 +2223,24 @@ fn bedrock_provision_writes_trimmed_token_file_and_skips_chatgpt_auth() {
             let config = fs::read_to_string(runtime.codex_home.join("config.toml")).unwrap();
             assert!(config.contains("[model_providers.bedrock-runtime]"));
             assert!(!config.contains(token), "config.toml must not contain the token");
+            driver
+                .teardown_workspace(Some(&workspace), "run-bedrock-prov", Some(&state))
+                .await
+                .unwrap();
+            assert!(!token_path.exists(), "teardown must remove the bearer token");
+            assert!(
+                runtime.codex_home.join("config.toml").exists(),
+                "retain the rest of the home"
+            );
+            driver
+                .teardown_workspace(Some(&workspace), "run-bedrock-prov", Some(&state))
+                .await
+                .unwrap();
+            driver
+                .provision_workspace(&workspace, "hello again", "run-bedrock-prov")
+                .await
+                .unwrap();
+            assert_eq!(fs::read_to_string(&token_path).unwrap(), token);
         });
 }
 

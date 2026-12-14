@@ -205,7 +205,7 @@ pub struct PermissionArtifacts {
 /// a descriptor field (with `#[builder(default)]`-style ergonomics) if a
 /// second driver ends up needing terminal-scrollback tmux config.
 pub fn tmux_session_config_for(driver_name: &str) -> Option<&'static str> {
-    registry::DriverRegistry::default()
+    registry::DriverRegistry::shared()
         .get_for_guard(driver_name)
         .filter(|driver| driver.descriptor().uses_harness(HARNESS_CODEX))
         .map(|_| codex::CODEX_TMUX_SESSION_CONFIG)

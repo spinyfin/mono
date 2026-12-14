@@ -12,7 +12,6 @@
 //! the pane-launch buffered-tty footgun this spawn line closes.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(test)]
@@ -496,24 +495,7 @@ fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<Pa
             return Err(err).with_context(|| format!("removing existing Bedrock token file {}", path.display()));
         }
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&path)
-        .with_context(|| format!("creating Bedrock token file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting 0600 mode on Bedrock token file {}", path.display()))?;
-    }
-    file.write_all(token.as_bytes())
-        .with_context(|| format!("writing Bedrock token file {}", path.display()))?;
+    crate::initial_prompt::write_private(&path, token.as_bytes())?;
     Ok(path)
 }
 
@@ -1102,20 +1084,22 @@ fn render_config_toml(workspace: &Path, sandbox_workspace_write: String, provide
         CodexProvider::OpenAi => "",
     };
     let shell_exclude = match provider {
-        CodexProvider::Bedrock => "exclude = [\"AWS_BEARER_TOKEN_BEDROCK\"]\n",
-        CodexProvider::OpenAi => "",
+        CodexProvider::Bedrock => format!("exclude = [\"{AWS_BEARER_TOKEN_BEDROCK_ENV}\"]\n"),
+        CodexProvider::OpenAi => String::new(),
     };
     let bedrock_provider_table = match provider {
         CodexProvider::Bedrock => {
-            "\n\
+            format!(
+                "\n\
              [model_providers.bedrock-runtime]\n\
              name = \"Amazon Bedrock\"\n\
-             base_url = \"https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1\"\n\
-             env_key = \"AWS_BEARER_TOKEN_BEDROCK\"\n\
+             base_url = \"{BEDROCK_RUNTIME_BASE_URL}\"\n\
+             env_key = \"{AWS_BEARER_TOKEN_BEDROCK_ENV}\"\n\
              wire_api = \"responses\"\n\
              \n"
+            )
         }
-        CodexProvider::OpenAi => "",
+        CodexProvider::OpenAi => String::new(),
     };
     let config = format!(
         "# Boss-owned per-run Codex config. Do not hand-edit; regenerated every dispatch.\n\
@@ -2429,12 +2413,20 @@ impl AgentDriver for CodexDriver {
         let runtime = CodexRuntimeState::from_driver_runtime_state(state)?;
         let codex_home = &runtime.codex_home;
 
-        // Containment check even though we do not delete here: a tampered
+        // Containment check before removing credentials: a tampered
         // payload must surface loudly rather than quietly becoming a
         // retention candidate outside the Boss homes root.
         assert_codex_home_safe_to_delete(codex_home)?;
 
         if runtime.auth_policy.is_empty() {
+            let token_path = codex_home.join(BEDROCK_TOKEN_FILENAME);
+            match fs::remove_file(&token_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| format!("removing Bedrock token file {}", token_path.display()));
+                }
+            }
             return Ok(());
         }
 
