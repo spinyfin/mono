@@ -20,11 +20,16 @@ pub(crate) const WORK_ITEM_PROVENANCE_METADATA_KEY: &str = "work_item_provenance
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CreationProvenance {
+    /// Optional creator actor override when the ledger's coarse write tier
+    /// differs from the originating actor (e.g. human batch creates that write
+    /// under `"engine"`, or worker peers whose coarse write tier is `"human"`).
+    pub creator_actor: Option<String>,
     /// Optional structured sub-kind (`"file_limit_split"`, `"prerequisite"`,
     /// `"boss_bug"`, `"gatekeeper_followup"`, `"gatekeeper_revision"`,
-    /// `"coordinator_rpc"`, etc.).
+    /// `"coordinator_rpc"`, `"worker"`, etc.).
     pub source_kind: Option<String>,
     pub source_work_item_id: Option<String>,
+    pub source_execution_id: Option<String>,
     pub source_pr_url: Option<String>,
     pub source_pr_number: Option<i64>,
     pub gatekeeper_event_id: Option<String>,
@@ -37,10 +42,18 @@ pub struct CreationProvenance {
     pub reason: Option<String>,
 }
 
+fn sqlite_table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
 /// Whether `work_item_provenance` is currently enabled. Defaults to `true`
 /// when the metadata key is absent (matching the default-on kill switch).
-pub(crate) fn is_enabled(conn: &Connection) -> Result<bool> {
-    if !table_exists(conn, "metadata")? {
+pub(crate) fn is_enabled(conn: &Connection) -> rusqlite::Result<bool> {
+    if !sqlite_table_exists(conn, "metadata")? {
         return Ok(true);
     }
     let raw: Option<String> = conn
@@ -72,7 +85,7 @@ impl WorkDb {
     /// Read the mirrored `work_item_provenance` kill switch state.
     pub fn work_item_provenance_enabled(&self) -> Result<bool> {
         let conn = self.connect()?;
-        is_enabled(&conn)
+        Ok(is_enabled(&conn)?)
     }
 }
 
@@ -84,6 +97,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
              created_via               TEXT NOT NULL,
              source_kind               TEXT,
              source_work_item_id       TEXT,
+             source_execution_id       TEXT,
              source_pr_url             TEXT,
              source_pr_number          INTEGER,
              gatekeeper_event_id       TEXT,
@@ -202,54 +216,39 @@ pub(crate) fn record_creation_provenance_in_tx(
     recorded_at: &str,
     extra: Option<&CreationProvenance>,
 ) -> rusqlite::Result<()> {
-    let has_table: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work_item_creation_provenance')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_table {
+    if !sqlite_table_exists(conn, "work_item_creation_provenance")? {
         return Ok(());
     }
-    let has_metadata: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_metadata {
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                [WORK_ITEM_PROVENANCE_METADATA_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if matches!(raw.as_deref().map(str::trim), Some("false" | "0" | "off")) {
-            return Ok(());
-        }
+    if !is_enabled(conn)? {
+        return Ok(());
     }
+    let effective_creator_actor = extra
+        .and_then(|e| non_empty(e.creator_actor.as_deref()))
+        .unwrap_or(creator_actor);
     let extra_ref = extra;
     conn.execute(
         "INSERT OR REPLACE INTO work_item_creation_provenance (
              work_item_id, creator_actor, created_via, source_kind,
-             source_work_item_id, source_pr_url, source_pr_number,
+             source_work_item_id, source_execution_id, source_pr_url, source_pr_number,
              gatekeeper_event_id, handled_work_item_id,
              coordinator_session_id, coordinator_generation_id,
              coordinator_message_id, coordinator_sent_at, coordinator_transport,
              reason, recorded_at
          ) VALUES (
              ?1, ?2, ?3, ?4,
-             ?5, ?6, ?7,
-             ?8, ?9,
-             ?10, ?11,
-             ?12, ?13, ?14,
-             ?15, ?16
+             ?5, ?6, ?7, ?8,
+             ?9, ?10,
+             ?11, ?12,
+             ?13, ?14, ?15,
+             ?16, ?17
          )",
         params![
             work_item_id,
-            creator_actor,
+            effective_creator_actor,
             created_via,
             extra_ref.and_then(|e| non_empty(e.source_kind.as_deref())),
             extra_ref.and_then(|e| non_empty(e.source_work_item_id.as_deref())),
+            extra_ref.and_then(|e| non_empty(e.source_execution_id.as_deref())),
             extra_ref.and_then(|e| non_empty(e.source_pr_url.as_deref())),
             extra_ref.and_then(|e| e.source_pr_number),
             extra_ref.and_then(|e| non_empty(e.gatekeeper_event_id.as_deref())),

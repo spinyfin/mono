@@ -21,6 +21,8 @@ pub enum WorkProvenanceCreatorKind {
     HumanPrComment,
     /// Interactive coordinator session (native chat or terminal coordinator).
     CoordinatorChat,
+    /// Running Boss worker/agent process via CLI or RPC.
+    Worker,
     /// Unattended background coordinator (bug filing, follow-up triage, or
     /// audited gatekeeper mutation).
     BackgroundCoordinator,
@@ -189,6 +191,12 @@ pub enum WorkProvenanceSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transport: Option<String>,
     },
+    /// A running Boss worker execution that created the work item.
+    WorkerExecution {
+        execution_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+    },
     /// Upstream external issue tracker item.
     ExternalTracker {
         tracker_kind: String,
@@ -246,9 +254,9 @@ pub struct WorkProvenance {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub sources: Vec<WorkProvenanceSource>,
-    /// Immutable creation-time actor (`"human"`, `"boss"`, `"bg_coordinator"`,
-    /// `"engine"`, `"boothby"`, `"progression"`), when known. Never inferred
-    /// from mutable `last_status_actor`.
+    /// Immutable creation-time actor (`"human"`, `"boss"`, `"worker"`,
+    /// `"bg_coordinator"`, `"engine"`, `"boothby"`, `"progression"`), when known.
+    /// Never inferred from mutable `last_status_actor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_actor: Option<String>,
     /// Raw `created_via` stamp on the task, when present.

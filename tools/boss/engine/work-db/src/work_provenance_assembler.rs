@@ -30,6 +30,7 @@ struct StoredCreationRow {
     creator_actor: String,
     source_kind: Option<String>,
     source_work_item_id: Option<String>,
+    source_execution_id: Option<String>,
     source_pr_url: Option<String>,
     source_pr_number: Option<i64>,
     gatekeeper_event_id: Option<String>,
@@ -137,9 +138,9 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
     if table_exists(conn, "work_item_creation_provenance")? {
         let mut stmt = conn.prepare_cached(
             "SELECT work_item_id, creator_actor, source_kind, source_work_item_id,
-                    source_pr_url, source_pr_number, gatekeeper_event_id, handled_work_item_id,
-                    coordinator_session_id, coordinator_generation_id, coordinator_message_id,
-                    coordinator_sent_at, coordinator_transport, reason
+                    source_execution_id, source_pr_url, source_pr_number, gatekeeper_event_id,
+                    handled_work_item_id, coordinator_session_id, coordinator_generation_id,
+                    coordinator_message_id, coordinator_sent_at, coordinator_transport, reason
              FROM work_item_creation_provenance
              WHERE work_item_id IN (SELECT value FROM json_each(?1))",
         )?;
@@ -150,16 +151,17 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
                     creator_actor: row.get(1)?,
                     source_kind: row.get(2)?,
                     source_work_item_id: row.get(3)?,
-                    source_pr_url: row.get(4)?,
-                    source_pr_number: row.get(5)?,
-                    gatekeeper_event_id: row.get(6)?,
-                    handled_work_item_id: row.get(7)?,
-                    coordinator_session_id: row.get(8)?,
-                    coordinator_generation_id: row.get(9)?,
-                    coordinator_message_id: row.get(10)?,
-                    coordinator_sent_at: row.get(11)?,
-                    coordinator_transport: row.get(12)?,
-                    reason: row.get(13)?,
+                    source_execution_id: row.get(4)?,
+                    source_pr_url: row.get(5)?,
+                    source_pr_number: row.get(6)?,
+                    gatekeeper_event_id: row.get(7)?,
+                    handled_work_item_id: row.get(8)?,
+                    coordinator_session_id: row.get(9)?,
+                    coordinator_generation_id: row.get(10)?,
+                    coordinator_message_id: row.get(11)?,
+                    coordinator_sent_at: row.get(12)?,
+                    coordinator_transport: row.get(13)?,
+                    reason: row.get(14)?,
                 },
             ))
         })?;
@@ -1669,7 +1671,56 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         );
     }
 
-    // 15. Human macOS app / CLI / bossctl.
+    // 15. Worker/agent RPC or CLI create (never attributed to a human).
+    if created.and_then(|r| r.source_kind.as_deref()) == Some("worker") || creator_actor.as_deref() == Some("worker") {
+        let prefix = if task.kind == TaskKind::Revision {
+            "Revision created by worker"
+        } else {
+            "Created by worker"
+        };
+        let source_work_item_id = created.and_then(|r| r.source_work_item_id.as_deref());
+        let source_execution_id = created.and_then(|r| r.source_execution_id.as_deref());
+        let summary = if let Some(src_id) = source_work_item_id {
+            let (src, label) = work_item_source(src_id, pf);
+            push_text(&mut parts, &format!("{prefix} on "));
+            push_source(&mut sources, &mut parts, src, label.clone());
+            if let Some(exec_id) = source_execution_id {
+                sources.push(WorkProvenanceSource::WorkerExecution {
+                    execution_id: exec_id.to_owned(),
+                    work_item_id: Some(src_id.to_owned()),
+                });
+            }
+            format!("{prefix} on {label}")
+        } else if let Some(exec_id) = source_execution_id {
+            push_text(&mut parts, &format!("{prefix} "));
+            push_source(
+                &mut sources,
+                &mut parts,
+                WorkProvenanceSource::WorkerExecution {
+                    execution_id: exec_id.to_owned(),
+                    work_item_id: None,
+                },
+                exec_id.to_owned(),
+            );
+            format!("{prefix} {exec_id}")
+        } else {
+            push_text(&mut parts, prefix);
+            prefix.to_owned()
+        };
+        return build_provenance(
+            task,
+            WorkProvenanceCreatorKind::Worker,
+            "Worker",
+            summary,
+            availability,
+            parts,
+            sources,
+            creator_actor.or_else(|| Some("worker".to_owned())),
+            reason,
+        );
+    }
+
+    // 16. Human macOS app / CLI / bossctl.
     if via == CREATED_VIA_MAC_APP {
         let summary = if task.kind == TaskKind::Revision {
             revision_summary_with_parent(

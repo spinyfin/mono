@@ -1316,3 +1316,103 @@ fn linked_summary_matches_parts_for_document_and_coordinator_revisions() {
         }));
     }
 }
+
+#[test]
+fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switch_writes() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Actor override and worker");
+    let origin = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Origin chore")
+                .build(),
+        )
+        .unwrap();
+
+    // Batch write actor "engine" with CreationProvenance::creator_actor("human") -> HumanCli.
+    let human_override = CreationProvenance::builder()
+        .creator_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        .build();
+    let batch_items = db
+        .create_many_chores_with_creation_provenance(
+            boss_protocol::CreateManyChoresInput {
+                items: vec![
+                    CreateChoreInput::builder()
+                        .product_id(&product.id)
+                        .name("Batch human chore")
+                        .created_via(CREATED_VIA_CLI)
+                        .build(),
+                ],
+            },
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            Some(&human_override),
+        )
+        .unwrap();
+    let batch_chore = &batch_items[0];
+    assert_creation_matches_reads(&db, batch_chore);
+    let batch_prov = batch_chore.provenance.as_ref().unwrap();
+    assert_eq!(batch_prov.creator_kind, WorkProvenanceCreatorKind::HumanCli);
+    assert_eq!(
+        batch_prov.creator_actor.as_deref(),
+        Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+    );
+
+    // Worker peer provenance reports Worker instead of HumanCli.
+    let worker_extra = CreationProvenance::builder()
+        .creator_actor("worker")
+        .source_kind("worker")
+        .source_execution_id("exec_worker_42")
+        .source_work_item_id(&origin.id)
+        .build();
+    let worker_chore = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Worker chore")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            None,
+            Some(&worker_extra),
+        )
+        .unwrap();
+    assert_creation_matches_reads(&db, &worker_chore);
+    let worker_prov = worker_chore.provenance.as_ref().unwrap();
+    assert_eq!(worker_prov.creator_kind, WorkProvenanceCreatorKind::Worker);
+    assert_eq!(worker_prov.creator_label, "Worker");
+    assert_eq!(worker_prov.creator_actor.as_deref(), Some("worker"));
+    assert!(worker_prov.sources.iter().any(|s| matches!(
+        s,
+        WorkProvenanceSource::WorkerExecution {
+            execution_id,
+            work_item_id: Some(item_id),
+        } if execution_id == "exec_worker_42" && item_id == &origin.id
+    )));
+
+    // Disabling the kill switch suppresses creation-provenance writes via is_enabled.
+    db.set_work_item_provenance_enabled(false).unwrap();
+    let disabled_chore = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Disabled kill switch chore")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(disabled_chore.provenance.is_none());
+    let conn = db.connect().unwrap();
+    let recorded_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work_item_creation_provenance WHERE work_item_id = ?1",
+            [&disabled_chore.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded_rows, 0);
+}
