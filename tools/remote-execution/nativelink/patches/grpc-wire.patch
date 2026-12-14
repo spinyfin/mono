@@ -1426,7 +1426,7 @@ new file mode 100644
 +        if !early_complete {
 +            for compression in [true, false] {
 +                remote.writes.lock().await.clear();
-+                config.experimental_remote_cache_compression = compression;
++                config.experimental_remote_cache_compression = Some(compression);
 +                let store = GrpcStore::new(&config)?;
 +                store.clone().post_init().await?;
 +                store
