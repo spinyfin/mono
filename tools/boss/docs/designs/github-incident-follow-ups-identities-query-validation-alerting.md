@@ -1,7 +1,7 @@
 # Isolate GitHub principals for CI, the engine, and workers
 
 - **Date:** 2026-12-14
-- **Status:** Proposed; no implementation or credential changes accompany this design.
+- **Status:** Proposed; no GitHub authentication, query-validation, or alerting behavior changes accompany this design.
 - **Project:** GitHub incident follow-ups: identities, query validation, alerting.
 - **Incident:** [Incident 012 — GitHub account rate limit](../postmortems/incident-012-github-account-rate-limit.md).
 - **Repository baseline inspected:** `b306c77a`; includes [#4816](https://github.com/spinyfin/mono/pull/4816), [#4817](https://github.com/spinyfin/mono/pull/4817), and [#4819](https://github.com/spinyfin/mono/pull/4819).
@@ -130,7 +130,7 @@ Issue sync must explicitly report board items whose repositories are outside the
 
 Extend the existing App helpers in `tools/boss/github/`; reuse its JWT implementation, instrumented HTTP, and `GhRunner`, plus the existing `CredentialStore`/Keychain boundary. Avoid a second GitHub client or new generic secrets service. Add an explicit credential descriptor containing host, actor role, App ID, installation ID, repository IDs, granted permissions, and expiry. A token's bytes have a redacted representation and never appear in diagnostics.
 
-Pass a typed target/credential context from the repository operation into the shared transport; do not guess the target by parsing arbitrary GraphQL text or use process-global token environment changes. Repository-independent operations such as quota reads require an explicit installation context. The asynchronous and blocking paths must preserve the same selection and attribution. The shared-read migration and poller/merge migration are separate PRs because both have substantial existing callers; neither claims the whole engine has migrated before the other lands.
+Pass a typed target/credential context from the repository operation into the shared transport; do not guess the target by parsing arbitrary GraphQL text or use process-global token environment changes. Repository-independent operations such as quota reads require an explicit installation context. The asynchronous and blocking paths must preserve the same selection and attribution. Land configuration and the shared credential boundary with one real content-read consumer, then migrate the remaining read callers, then poller/merge operations. These are separate PRs with room for integration fixes; no partial step claims the whole engine has migrated.
 
 The low-level `git_utils` transport accepts an injected credential/observation port; it must not depend upward on the Boss engine or duplicate App token issuance. Its semantic repository helpers already know the target and can preserve their callers' interfaces. Keep intentional unauthenticated connectivity probes unauthenticated and label them as such; they neither spend the owner's user quota nor prove installation permissions. GitHub Actions re-triggering, where enabled, requires a separately justified Actions write capability on the Engine App, while log reads remain read-only.
 
@@ -151,8 +151,8 @@ Moving the engine off the laptop changes the secret-store backend and transport 
 
 1. Register the role Apps and install them on a disposable acceptance repository, then selected production repositories. Keep existing credentials untouched until each actor passes its live acceptance checks. Registration and secret installation require repository/deployment administrators; code landing alone does not provision them.
 2. Move CI first. Audit release upload, tag creation, changelog lookups, status calls, and checkout/fetch credentials. Verify a real canary release with the owner credential absent and Boss stopped before removing the runners' personal login dependency.
-3. Move the engine per installation, including merge/status/review paths; then move issue sync with explicit visibility and permission checks. Partition batches by installation. The UI reports migration and missing capabilities instead of showing a misleading connected-user state.
-4. Move local workers, then eligible remote workers. Verify both API PR authors and the authenticated Git push path. Do not call migration complete while any enabled worker route retains ambient credentials.
+3. Once installation configuration exists, migrate engine reads and merge/status/review paths, issue sync, and worker credentials independently under their actor flags. Issue sync checks visibility and permissions without waiting for poller migration. Partition engine batches by installation. The UI reports migration and missing capabilities instead of showing a misleading connected-user state.
+4. Within the independent worker migration, move local workers before eligible remote workers. Verify both API PR authors and the authenticated Git push path. Do not call migration complete while any enabled worker route retains ambient credentials.
 5. Remove personal credentials from unattended runtime configuration once all required paths are accounted for. Keep the human's own login in their interactive environment.
 
 Runtime switches `github_engine_installation_auth`, `github_tracker_installation_auth`, and `github_worker_installation_auth` default **on**, but apply only to explicitly configured installations during migration. Disabling one restores the previous implementation for that actor using an explicitly recorded rollback credential. Never discover that credential from ambient owner state. Restoring an owner credential requires an intentional administrator rollback, displays degraded isolation, and cannot be triggered by a failed API call. Once legacy credentials are removed, rollback may leave the affected capability unavailable until an administrator supplies a credential; it must not invent a fallback. CI rollback uses its trusted deployment configuration, independent of engine flags.
@@ -186,7 +186,7 @@ Use the existing egress sample sink and stored `github_api_calls` rows. Add an o
 
 For a window, let `N` be observed calls, `E` generic errors, and `L` classified rate-limit refusals. The failure ratio is `(E + L) / N`; `E` and `L` are disjoint in current storage. A GraphQL HTTP 200 containing errors is a failure. Missing point cost is unknown cost, not a free request. Authentication errors remain failures with a distinct diagnostic. Expected application-level absence should be normalized at its caller rather than excluded by a blanket status-code rule. The displayed denominator is observed egress operations, not an inferred wire-request count.
 
-Use one-minute buckets and a cached evaluator fed by the existing sample writer. No GitHub health probes are added. Rehydrate from indexed, bounded local history once at startup; app refreshes read the cached result instead of scanning the database per client. Persisted samples allow recent sustained failures to survive a restart. Bound cardinality by configured installations and caller identities, not tokens, PR numbers, or arbitrary error strings.
+Use one-minute buckets and a cached evaluator fed by the existing sample writer. No GitHub health probes are added. Rehydrate from indexed, bounded local history once at startup; app refreshes read the cached result instead of scanning the database per client. Persisted samples allow recent sustained failures to survive a restart. Bound cardinality by configured installations and caller identities, not tokens, PR numbers, or arbitrary error strings. Conditions can ship immediately after attribution, before installation routing: legacy traffic retains its subsystem dimension and an explicit unknown principal. Shared startup wiring with credential migration is a merge-order concern, not a prerequisite for detection.
 
 Initial calibration candidates, **not measured production defaults**, are:
 
@@ -242,23 +242,21 @@ Each implementation PR supplies Bazel tests for its own behavior and `bin/checkl
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 12 entries (12 in-scope, 0 deferred) — query validation, shared credentials, telemetry, CI, repository-read callers, poller/merge callers, tracker compatibility, local workers, spoke delivery, conditions, reviewer guidance, and a cross-actor acceptance campaign each form a separate reviewable capability.
-
-Each entry is one PR and has at most three major deliverables. Estimates include tests, build/dependency plumbing, and docs; all remain below the planning bound of 25 files and 1,500 changed lines, with the enforced 30-file limit left as margin. New paths are marked `(new)`; migration identifiers use the implementation's unique UTC timestamp. No generated lockfile deletion is planned. No implementation task is created by this design PR.
-
-Parallelism: **Validate all engine GraphQL contracts**, **Add scoped runtime App credentials**, and **Require current live external-contract evidence** can start together; the first two have only incidental module/build declarations to integrate. After credential support, CI can proceed independently of telemetry and engine work. Shared reads land before poller/merge routing; GraphQL coverage precedes both because they materially change the same egress seams. After poller/merge routing, tracker and local-worker work can proceed together. Conditions can proceed alongside those and CI; startup additions are incidental after the engine credential wiring lands. Spoke work follows local-worker delivery. The final acceptance campaign waits for all capabilities. Later changes must forward-port earlier edits preservingly, especially in `github/src/gh_runner.rs`, `engine/app/src/app/server.rs`, and `engine/core/src/github_api_usage.rs`; do not resolve overlap by deleting a prior capability.
+Breakdown size: 13 entries (13 in-scope, 0 deferred) — Thirteen entries separate query validation, shared credentials, telemetry, CI, installation configuration with its first read consumer, remaining read callers, poller/merge callers, tracker compatibility, local workers, spoke delivery, conditions, reviewer guidance, and final acceptance. Each entry is one reviewable PR with at most three major deliverables; estimates include tests, build/dependency plumbing, and docs. Every entry is below 25 files and 1,500 changed lines, leaving margin under the enforced 30-file limit. New paths are marked (new); migration identifiers use a unique UTC timestamp. No generated lockfile deletion is planned and submission creates no implementation tasks. Query validation, scoped runtime credentials, and live-evidence guidance can start together. Attribution needs the credential descriptor, not offline schema validation, and enables conditions immediately. CI follows credentials independently of engine routing. Configuration and one content-read consumer unlock three parallel branches: remaining reads then poller/merge routing, issue sync, and local workers then spokes. Each actor has its own rollout flag; neither worker nor tracker isolation waits for poller migration. Final acceptance explicitly waits for schema coverage, poller/merge routing, and every other capability. Shared-file overlap is handled by non-blocking merge-order hints and preserving both changes, not by artificial prerequisites.
 
 ### Validate all engine GraphQL contracts
 
 Extend the existing offline schema validation to the production request builders listed above, including engine dependencies, actual variables, pagination, and mutations. Keep the schema test-only and document a reproducible refresh with provenance; no new runtime query gate or retry controller.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Tests capture and validate actual emitted operations across all listed paths and structural variants, including the original union regression and missing-variable failures.
 2. Static operations have a production-owned source of truth; dynamic construction and new-call-site review guidance prevent a second handwritten inventory from becoming the coverage claim.
 3. A schema refresh runbook and provenance record identify the maintainer, cadence, source digest, compacting command, and dependent Bazel validation.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/github-graphql-schema/src/lib.rs`
 - `tools/boss/github-graphql-schema/schema/provenance.json` (new)
@@ -277,23 +275,24 @@ Extend the existing offline schema validation to the production request builders
 
 Estimated size: ~21 files / ~1300 changed lines
 
-Effort: large
-
-Dependencies: none
-
+Reasoning: Provide schema coverage independently of credential migration so malformed queries can be rejected without waiting for authentication rollout.
 Scope: in-scope
+Effort: large
+Dependencies: none
 
 ### Add scoped runtime App credentials
 
 Extend the existing App authentication unit with explicit runtime credentials, token expiry and scope, and a trusted local token-issuing command usable by CI. Exercise the command and library together; keep the existing shake behavior compatible and do not expose a new network service.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Reusable runtime JWT/token exchange with repository/permission narrowing, redacted errors, expiry-aware caching, and coalesced refresh; tests cover revocation, scope-key separation, and clock skew.
 2. A Bazel-built token helper consumes a secret-store/file reference at runtime, writes protected token output, and never embeds new role keys or prints them in diagnostics.
 3. Versioned Engine, Workers, and CI registration manifests plus key-storage/rotation instructions define setup and least privilege.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/github/src/lib.rs`
 - `tools/boss/github/src/installation_auth.rs` (new)
@@ -308,23 +307,24 @@ Extend the existing App authentication unit with explicit runtime credentials, t
 
 Estimated size: ~13 files / ~1100 changed lines
 
-Effort: large
-
-Dependencies: none
-
+Reasoning: Keep runtime token issuance and its executable consumer together so CI and engine callers can reuse one tested authentication implementation.
 Scope: in-scope
+Effort: large
+Dependencies: none
 
 ### Attribute GitHub observations to credential principals
 
 Carry a nonsecret credential descriptor from shared egress into existing telemetry and storage, preserving the caller/API dimensions and exposing the identity in `bossctl metrics github`. This independently reviewable observability capability supplies the condition evaluator and migration evidence; it does not yet add alert policy.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Optional principal metadata with explicit unknown values reaches samples, persistence, aggregates, and CLI output without exposing tokens or merging distinct installation quotas.
 2. An additive timestamped migration and bootstrap/upgrade tests preserve old rows; bounded time-bucket reads support startup replay without per-app-refresh scans.
 3. Contract tests distinguish GraphQL errors, rate-limit refusals, and unknown cost and verify the new dimensions through real instrumented transport seams.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/gh_telemetry/src/{sample,sink,classify}.rs` (~3 files)
 - `tools/boss/github/src/{lib,gh_runner,installation_auth}.rs` (~3 files)
@@ -338,23 +338,24 @@ Carry a nonsecret credential descriptor from shared egress into existing telemet
 
 Estimated size: ~15 files / ~1000 changed lines
 
-Effort: large
-
-Dependencies: Validate all engine GraphQL contracts; Add scoped runtime App credentials
-
+Reasoning: Principal attribution is an independently useful observability capability and supplies the evidence needed for migration and sustained-error conditions.
 Scope: in-scope
+Effort: large
+Dependencies: Add scoped runtime App credentials
 
 ### Isolate CI publication from Boss and personal credentials
 
 Wire trusted Buildkite setup and all repository CI GitHub callers to the separate CI principal, using the runtime helper and independent secrets. Include checkout/fetch attribution and long-job renewal, not only the final publish command; retain Buildkite-owned App checkout where verified appropriate.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Trusted credential bootstrap and narrowed per-step tokens cover release/tag operations, metadata/status calls, and checkout without owner fallback or exposing signing keys to PR code.
 2. Bazel shell tests exercise expiry, missing secrets, publication failure, and refusal of fallback; a real canary publication works with Boss stopped and the owner credential absent.
 3. Updated runner/release setup documents secret access policies, installation requirements, independent rotation, and rollout/rollback evidence.
 
-**Likely changed files:**
+Likely changed files:
 
 - `.buildkite/steps/github-installation-auth.sh` (new)
 - `.buildkite/steps/ci-env.sh`
@@ -369,60 +370,89 @@ Wire trusted Buildkite setup and all repository CI GitHub callers to the separat
 
 Estimated size: ~16 files / ~1100 changed lines
 
+Reasoning: Give repair releases an independent credential path before migrating Boss, including checkout and other CI callers that could otherwise retain personal credentials.
+Scope: in-scope
 Effort: large
-
 Dependencies: Add scoped runtime App credentials
 
-Scope: in-scope
+### Configure installation credentials for repository reads
 
-### Route shared repository reads through installation credentials
+Configure runtime App references and a target-aware credential context at the shared gh/HTTP boundary, exercised end to end by the content-read path. Keep the boundary and its first production consumer together; remaining read callers migrate in the next entry and remain explicitly unmigrated until then.
 
-Configure App references and add explicit target-aware credential routing to shared `gh` and HTTP boundaries, migrating their repository-read callers together. These include content/tree/diff reads, CI evidence, host release lookup, and review/PR-state helpers. Poller and mutation routes remain explicitly unmigrated until the next entry; the new boundary is exercised by real engine reads in this PR.
+Task kind: project_task
 
-**Major deliverables:**
+Major deliverables:
 
-1. Explicit per-installation credential context covers asynchronous and blocking reads, direct HTTP, and CLI-owned read operations, with no process-global token mutation.
-2. Runtime `github_engine_installation_auth` defaults on for configured installations, with explicit rollback credentials and no automatic ambient fallback on migrated reads; audit records identify the principal.
-3. Bazel tests and real isolated-engine reads cover two repository owners, revocation, missing permissions, and quota queries against the intended installation.
+1. Runtime configuration resolves App references for each repository and supplies explicit installation context to asynchronous/blocking gh and direct HTTP without process-global token mutation.
+2. The content-read path uses the new boundary under default-on github_engine_installation_auth for configured installations, with explicit rollback credentials, principal attribution, and no automatic ambient fallback on the migrated path.
+3. Bazel tests and a real isolated-engine content read cover two repository owners, revocation, missing permissions, and preservation of the existing traffic-pause gate.
 
-**Likely changed files:**
+Likely changed files:
 
-- `tools/boss/github/src/{gh_runner,lib,installation_auth,check_runs,compare,contents,pr_files,trees}.rs` (~8 files; `installation_auth.rs` from its dependency)
+- `tools/boss/github/src/{gh_runner,lib,installation_auth,contents}.rs` (~4 files)
 - `tools/boss/github/src/installation_routing_tests.rs` (new)
 - `lib/rust/git_utils/src/gh_cli.rs`
 - `tools/boss/engine/app/src/app/server.rs`
 - `tools/boss/engine/app/src/app/github_installations.rs` (new)
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/{Cargo.toml,BUILD.bazel}` (~2 files)
+- `tools/boss/engine/feature-flags/src/flags/github_engine_installation_auth.rs` (new)
+- `tools/boss/engine/feature-flags/src/lib.rs`
+- `tools/boss/docs/runbooks/github-installation-auth.md`
+- `Cargo.lock`
+- `MODULE.bazel.lock` (only if dependency facts change)
+
+Estimated size: ~16 files / ~1100 changed lines
+
+Reasoning: Exercise configuration and the shared credential boundary through one real content-read consumer while leaving margin for tests and integration fixes.
+Scope: in-scope
+Effort: large
+Dependencies: Attribute GitHub observations to credential principals
+
+### Migrate remaining repository-read callers
+
+Migrate the remaining shared repository-read callers onto the exercised credential boundary: check runs, compare/tree/diff reads, CI evidence, host release lookup, review helpers, and PR-state reads. Reuse installation configuration and the existing engine auth flag; poller and mutation routes migrate in the following entry.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Repository targets and installation context reach every remaining read caller and its continuation requests, including CLI-owned reads; migrated callers have no ambient owner fallback.
+2. Bazel transport tests cover installation selection, pagination, unavailable authorization, and caller-specific response behavior using the shared boundary.
+3. Real isolated-engine reads verify the intended principal and permissions across representative content/tree/diff and CI/PR-state paths; the runbook identifies the still-unmigrated poller and mutation paths.
+
+Likely changed files:
+
+- `tools/boss/github/src/{gh_runner,check_runs,compare,pr_files,trees}.rs` (~5 files)
+- `tools/boss/github/src/installation_read_tests.rs` (new)
 - `tools/boss/engine/core/src/{host_registry,review_guide_validation}.rs` (~2 files)
 - `tools/boss/engine/progression-brief/src/evidence.rs`
 - `tools/boss/engine/app/src/app/handler_helpers.rs`
 - `tools/boss/engine/work-db/src/pr_state.rs`
 - `tools/boss/engine/execution-runner/src/runner/worker_spawn.rs`
-- `tools/boss/engine/feature-flags/src/flags/github_engine_installation_auth.rs` (new)
-- `tools/boss/engine/feature-flags/src/lib.rs`
 - `tools/boss/docs/runbooks/github-installation-auth.md`
-- `Cargo.lock`
+- `Cargo.lock` (only if member dependency edges change)
 
-Estimated size: ~25 files / ~1350 changed lines
+Estimated size: ~14 files / ~900 changed lines
 
-Effort: large
-
-Dependencies: Attribute GitHub observations to credential principals
-
+Reasoning: Separating caller migration from credential configuration keeps each PR comfortably below the file limit while preserving an exercised production boundary.
 Scope: in-scope
+Effort: large
+Dependencies: Configure installation credentials for repository reads
 
 ### Route poller and merge operations through installation credentials
 
 Migrate the batched poller, merge queue, PR CI log/re-trigger adapter, reviews/comments, and merge/withdrawal operations onto the exercised credential boundary. Partition batches by installation and audit remaining direct engine egress so the completed engine migration has no ambient owner path; preserve existing mutation guards and merge semantics.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Poller batches, continuations, queue probes, and quota readings carry explicit installation context without mixing owners or losing per-PR errors.
 2. Engine PR lifecycle operations, including the direct CI log/re-trigger adapter, use the Engine role under the same runtime flag; no ambiguous mutation replay or personal-credential fallback is introduced.
 3. Schema/behavior tests and a live isolated-engine disposable-PR run cover actual authorization, revocation, required checks/reviews, queue behavior, and complete egress attribution.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/github/src/gh_runner.rs`
 - `tools/boss/engine/merge-poller/src/{probe,schedule,merge_queue,poll_metrics,trunk_queue_poller,queue_capability}.rs` (~6 files)
@@ -440,23 +470,24 @@ Migrate the batched poller, merge queue, PR CI log/re-trigger adapter, reviews/c
 
 Estimated size: ~23 files / ~1400 changed lines
 
-Effort: large
-
-Dependencies: Route shared repository reads through installation credentials
-
+Reasoning: Keep installation-partitioned polling and the remaining engine PR lifecycle callers together to complete the engine migration without changing merge semantics.
 Scope: in-scope
+Effort: large
+Dependencies: Migrate remaining repository-read callers
 
 ### Migrate issue sync to explicit installation coverage
 
 Replace unattended tracker OAuth/ambient resolution for migrated repositories, while preserving bindings and making incomplete board access visible through the existing authentication/settings flow. Update the prior installation-free premise and its tests in the same PR, without deleting its historical rationale.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Installation-aware issue/Projects operations distinguish accessible, inaccessible, and unsupported resources; partial visibility never becomes deletion or successful complete sync.
 2. Existing auth/settings responses and app rendering show installation identity, missing scope, and compatibility limitations; `github_tracker_installation_auth` provides explicit runtime rollback.
 3. Offline contract tests, live organization-board verification, and registered app screenshots cover ready, missing-installation, partial-board, and unsupported-resource states.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/github_tracker/src/{credentials,github,github_oauth}.rs` (~3 files)
 - `tools/boss/engine/core/src/external_tracker/reconcile/mod.rs`
@@ -472,23 +503,24 @@ Replace unattended tracker OAuth/ambient resolution for migrated repositories, w
 
 Estimated size: ~19 files / ~1200 changed lines
 
-Effort: large
-
-Dependencies: Route poller and merge operations through installation credentials
-
+Reasoning: Issue sync has distinct board-visibility and compatibility behavior, so migrate its authorization and user-facing state together.
 Scope: in-scope
+Effort: large
+Dependencies: Configure installation credentials for repository reads
 
 ### Give local workers renewable repository-scoped credentials
 
 Provision Workers App token files through the existing worker lifecycle and consume them through sealed `gh` and Git/Cube credential paths. Keep the renewal lifecycle and its actual callers together; do not introduce a standalone unused broker or modify worker merge routing.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Per-run token issuance, atomic renewal, expiry handling, and cleanup are tied to active runs; raw tokens never enter prompts, shared config, or launch-script text.
 2. `gh`, Cube PR creation/update, and authenticated HTTPS Git pushes use the Workers identity; inherited owner credentials and SSH fallback are absent. Configure truthful bot authorship for new worker commits.
 3. `github_worker_installation_auth` defaults on for configured repositories; tests and a genuine local-worker PR demonstrate renewal, revocation, read-only review scope, and preserved work on expiry.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn/pty_initial_input_tests.rs`
@@ -510,23 +542,24 @@ Provision Workers App token files through the existing worker lifecycle and cons
 
 Estimated size: ~21 files / ~1450 changed lines
 
-Effort: large
-
-Dependencies: Route poller and merge operations through installation credentials
-
+Reasoning: Token renewal and the local worker consumers must land together to avoid an unused issuer or partially migrated push path.
 Scope: in-scope
+Effort: large
+Dependencies: Configure installation credentials for repository reads
 
 ### Deliver renewable credentials to authenticated spokes
 
 Extend the current hub/spoke transport with a run-bound, non-replayed credential exchange that feeds the same worker credential file lifecycle. This is a separate protocol capability with both ends in one PR, required for existing remote workers to participate in the migration.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Capability-negotiated token delivery and renewal authorize the host, run, and repository, and exclude secrets from durable journals and general command envelopes.
 2. Reconnect, expiry, termination, and old-spoke behavior preserve work and show eligibility failures without ambient fallback; use the worker auth kill switch.
 3. Bazel protocol/transport tests and a real hub/spoke worker exercise renewal and PR publication with the Workers App.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/protocol-spoke/src/{lib,negotiate,validate}.rs` (~3 files)
 - `tools/boss/protocol-spoke/src/github_credentials.rs` (new)
@@ -545,23 +578,24 @@ Extend the current hub/spoke transport with a run-bound, non-replayed credential
 
 Estimated size: ~21 files / ~1400 changed lines
 
-Effort: large
-
-Dependencies: Give local workers renewable repository-scoped credentials
-
+Reasoning: Both ends of the spoke credential exchange must agree on authorization and renewal, while reusing the local-worker lifecycle.
 Scope: in-scope
+Effort: large
+Dependencies: Give local workers renewable repository-scoped credentials
 
 ### Expose calibrated sustained-failure conditions
 
-Use attributed egress samples to evaluate sustained failure and refusal windows, then expose their state through the existing CLI/app conditions feed. Measure ordinary traffic before selecting thresholds; keep this thin producer-to-presentation capability in one PR without a new RPC or attention subsystem.
+Use attributed egress samples to evaluate sustained failure and refusal windows, then expose their state through the existing CLI/app conditions feed. Land after attribution without waiting for installation migration: legacy traffic uses explicit unknown-principal values and existing subsystem dimensions. Measure ordinary traffic before selecting thresholds; keep this thin producer-to-presentation capability in one PR without a new RPC or attention subsystem.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. A measured threshold policy, bounded cached evaluator, startup replay, and deterministic incident/normal-traffic tests cover activation, coalescing, recovery, and stale evidence.
 2. Typed condition kinds/scope and existing CLI/app rendering show principal, subsystem, counts, timing, and actionable guidance, with registered screenshots of all states.
 3. Default-on `github_error_conditions` disables the new behavior without losing metrics; no traffic or merge gating is introduced.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/engine/core/src/github_error_conditions.rs` (new)
 - `tools/boss/engine/core/src/github_error_conditions_tests.rs` (new)
@@ -578,23 +612,24 @@ Use attributed egress samples to evaluate sustained failure and refusal windows,
 
 Estimated size: ~15 files / ~1250 changed lines
 
-Effort: large
-
-Dependencies: Attribute GitHub observations to credential principals; Route poller and merge operations through installation credentials
-
+Reasoning: Keep the measured condition policy and its CLI/app presentation together so activation, recovery, and operator guidance can be verified as one capability.
 Scope: in-scope
+Effort: large
+Dependencies: Attribute GitHub observations to credential principals
 
 ### Require current live external-contract evidence
 
 Add the worker and reviewer rule described above to repository guidance and the shared review instruction surface. Use existing review verdicts to reject stale or missing evidence; do not introduce an automated semantic-change detector or additional merge status.
 
-**Major deliverables:**
+Task kind: project_task
+
+Major deliverables:
 
 1. Worker guidance specifies evidence fields, the revision/rebase invalidation rule, and the genuine isolated-engine path.
 2. Full and delta review instructions compare the verified contract with the submitted head and treat changed external behavior without renewed evidence as a required correction.
 3. A concise example distinguishes a harmless prose revision from a query/variable/auth change and labels historical evidence clearly.
 
-**Likely changed files:**
+Likely changed files:
 
 - `BOSS.md`
 - `tools/boss/engine/pr-review/src/blocks.rs`
@@ -603,23 +638,24 @@ Add the worker and reviewer rule described above to repository guidance and the 
 
 Estimated size: ~4 files / ~300 changed lines
 
-Effort: small
-
-Dependencies: none
-
+Reasoning: Worker and reviewer guidance can close the stale-evidence gap independently using the existing review verdict mechanism.
 Scope: in-scope
+Effort: small
+Dependencies: none
 
 ### Verify actor isolation through the deployed paths
 
 Run the cross-actor acceptance campaign after the implementations land, using installed Apps, a disposable managed repository, the real CI publisher, and real local/spoke workers. Commit a durable acceptance ledger and update rollout status; this is verification of the chosen design, not another implementation or an alternative-selection study.
 
-**Major deliverables:**
+Task kind: investigation
+
+Major deliverables:
 
 1. Record actual principals, permission results, bot author/reviewer/merge behavior, independent canary release publication, rotation, and expiry/reconnect outcomes against exact commits, with the owner credential absent.
 2. Verify schema rejection, visible sustained-error/recovery conditions, and the revision re-verification workflow using the genuine end-to-end paths; retain limitations and registered screenshot captions.
 3. Reconcile the incident action criteria and declare each deployment binding migrated only when its actor paths pass; leave unavailable installations explicitly incomplete rather than claiming code shipment activated them.
 
-**Likely changed files:**
+Likely changed files:
 
 - `tools/boss/docs/designs/github-incident-follow-ups-acceptance.md` (new)
 - `tools/boss/docs/runbooks/github-installation-auth.md`
@@ -627,8 +663,14 @@ Run the cross-actor acceptance campaign after the implementations land, using in
 
 Estimated size: ~3 files / ~450 changed lines
 
-Effort: large
-
-Dependencies: Isolate CI publication from Boss and personal credentials; Migrate issue sync to explicit installation coverage; Deliver renewable credentials to authenticated spokes; Expose calibrated sustained-failure conditions; Require current live external-contract evidence
-
+Reasoning: A cross-actor acceptance campaign must exercise deployed identities and genuine publication paths after the dependent capabilities land.
 Scope: in-scope
+Effort: large
+Dependencies: Deliver renewable credentials to authenticated spokes, Expose calibrated sustained-failure conditions, Isolate CI publication from Boss and personal credentials, Migrate issue sync to explicit installation coverage, Require current live external-contract evidence, Route poller and merge operations through installation credentials, Validate all engine GraphQL contracts
+
+Non-blocking merge-order hints:
+
+- Expose calibrated sustained-failure conditions / Route poller and merge operations through installation credentials: Either may land first. Preserve both registrations when integrating shared startup and telemetry edits in engine/app/src/app/server.rs and engine/core/src/github_api_usage.rs; this overlap is not a capability dependency.
+- Validate all engine GraphQL contracts / Attribute GitHub observations to credential principals: Either may land first. Integrate both sets of edits in tools/boss/github/src/lib.rs and gh_runner.rs; offline schema coverage does not provide the principal descriptor needed by attribution.
+- Give local workers renewable repository-scoped credentials / Route poller and merge operations through installation credentials: Worker credentials depend on installation configuration and token issuance, not engine poller migration. Preserve both changes to server.rs and github_installations.rs when integrating shared wiring.
+- Migrate issue sync to explicit installation coverage / Route poller and merge operations through installation credentials: Tracker authorization can migrate independently once installation configuration exists. Preserve both sets of shared configuration/startup edits; the per-actor flags control deployment.
