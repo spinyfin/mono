@@ -14,6 +14,9 @@ const RESUME_ANSWERS_METADATA_KEY: &str = "bg_coordinator_resume_answers";
 /// Metadata key mirroring the `gatekeeper_closed_item_card_guard` feature flag.
 const CLOSED_ITEM_CARD_GUARD_METADATA_KEY: &str = "gatekeeper_closed_item_card_guard";
 
+/// Metadata key mirroring the `bg_coordinator_infra_ci_rerun` kill switch.
+pub(crate) const INFRA_CI_RERUN_METADATA_KEY: &str = "bg_coordinator_infra_ci_rerun";
+
 fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
@@ -34,6 +37,17 @@ fn closed_item_card_guard_enabled(conn: &Connection) -> Result<bool> {
         )
         .optional()?;
     // Matches the flag's default-on value when no override has been mirrored yet.
+    Ok(value.as_deref() != Some("false"))
+}
+
+pub(crate) fn infra_ci_rerun_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [INFRA_CI_RERUN_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(value.as_deref() != Some("false"))
 }
 
@@ -383,36 +397,171 @@ fn finish_dependency_gate(
     Ok(())
 }
 
+fn has_succeeded_ci_retry_in_tx(conn: &Connection, event_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM gatekeeper_actions a
+              WHERE a.gatekeeper_event_id = ?1
+                AND a.action_kind = 'retry_ci_job'
+                AND json_extract(a.detail_json, '$.status') = 'succeeded'
+         ) AND NOT EXISTS (
+             SELECT 1 FROM gatekeeper_actions a
+              WHERE a.gatekeeper_event_id = ?1
+                AND a.action_kind = 'retry_ci_job'
+                AND COALESCE(json_extract(a.detail_json, '$.status'), 'pending') != 'succeeded'
+                AND NOT EXISTS (
+                    SELECT 1 FROM gatekeeper_actions b
+                     WHERE b.gatekeeper_event_id = a.gatekeeper_event_id
+                       AND b.action_kind = 'retry_ci_job'
+                       AND b.rowid > a.rowid
+                       AND json_extract(b.detail_json, '$.status') = 'succeeded'
+                       AND LOWER(COALESCE(json_extract(b.detail_json, '$.pr_url'), ''))
+                           = LOWER(COALESCE(json_extract(a.detail_json, '$.pr_url'), ''))
+                       AND LOWER(COALESCE(json_extract(b.detail_json, '$.job_key'), ''))
+                           = LOWER(COALESCE(json_extract(a.detail_json, '$.job_key'), ''))
+                )
+         )",
+        [event_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn ci_retry_matches_answer(answer_type: &OperatorAnswerType, answer: &OperatorAnswer, complete_on_yes: bool) -> bool {
+    if complete_on_yes || answer_type.file_count_bypass().is_some() {
+        return false;
+    }
+    match (answer_type, answer) {
+        (OperatorAnswerType::YesNo, OperatorAnswer::YesNo { value: true }) => true,
+        (OperatorAnswerType::MultipleChoice { .. }, OperatorAnswer::MultipleChoice { value }) => answer_type
+            .choice_disposition(value)
+            .is_some_and(|disposition| disposition == ChoiceDisposition::RetryCi),
+        _ => false,
+    }
+}
+
+fn restored_autostart_after_ci_retry(conn: &Connection, task: &Task, execution_id: &str) -> Result<i64> {
+    if !execution_id.is_empty() {
+        if let Some(prior) = conn
+            .query_row(
+                "SELECT json_extract(state_json, '$.autostart')
+                   FROM progression_question_prior_state
+                  WHERE execution_id = ?1",
+                [execution_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+        {
+            return Ok(i64::from(prior != 0));
+        }
+        if query_execution(conn, execution_id)?.is_some_and(|exec| exec.kind == ExecutionKind::Progression)
+            && let Some(prior) = crate::prerequisite_decisions::prior_value(conn, &task.id, "autostart")?
+                .and_then(|v| v.parse::<i64>().ok())
+        {
+            return Ok(i64::from(prior != 0));
+        }
+    }
+    Ok(i64::from(task.autostart))
+}
+
 fn finish_ci_retry_gate(
     tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
     event: &boss_protocol::GatekeeperEvent,
     now: &str,
 ) -> Result<()> {
     let task = query_task(tx, &event.work_item_id)?.context("retry item missing")?;
     let root_id = crate::chain_helpers::chain_root(tx, &task.id)?;
     let root = query_task(tx, &root_id)?.context("retry chain root missing")?;
-    if task.pr_url.as_deref().is_none_or(|url| url.trim().is_empty())
-        && root.pr_url.as_deref().is_none_or(|url| url.trim().is_empty())
-    {
+    let pr_url = task
+        .pr_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .or_else(|| root.pr_url.as_deref().map(str::trim).filter(|url| !url.is_empty()))
+        .map(str::to_owned);
+    let Some(pr_url) = pr_url else {
         return Err(refuse(
             Refusal::InvalidResolution,
             "Resolving after a CI retry requires a PR on the item or its revision parent.",
         ));
+    };
+    let rerun_enabled = infra_ci_rerun_enabled(tx)?;
+    if rerun_enabled {
+        let autostart = restored_autostart_after_ci_retry(tx, &task, &event.execution_id)?;
+        crate::task_status_audit::execute(
+            tx,
+            "gatekeeper_ci_retry",
+            ACTOR,
+            "UPDATE tasks
+                SET status = 'in_review',
+                    blocked_reason = NULL,
+                    blocked_detail = NULL,
+                    autostart = ?4,
+                    updated_at = ?2,
+                    last_status_actor = ?3
+              WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
+            params![event.work_item_id, now, ACTOR, autostart],
+        )?;
+        tx.execute(
+            "UPDATE task_blocked_signals
+                SET cleared_at = ?2
+              WHERE work_item_id = ?1
+                AND reason = 'ci_failure_exhausted'
+                AND cleared_at IS NULL",
+            params![root.id, now],
+        )?;
+        if root.id != event.work_item_id {
+            crate::task_status_audit::execute(
+                tx,
+                "gatekeeper_ci_retry",
+                ACTOR,
+                "UPDATE tasks
+                    SET status = 'in_review',
+                        blocked_reason = NULL,
+                        blocked_detail = NULL,
+                        blocked_attempt_id = NULL,
+                        updated_at = ?2,
+                        last_status_actor = ?3
+                  WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'ci_failure_exhausted'",
+                params![root.id, now, ACTOR],
+            )?;
+            stage_task_board_change(pending, tx, &root.id)?;
+        }
+        stage_task_board_change(pending, tx, &event.work_item_id)?;
+        pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
+    } else {
+        crate::task_status_audit::execute(
+            tx,
+            "gatekeeper_ci_retry",
+            ACTOR,
+            "UPDATE tasks
+                SET status = 'in_review',
+                    blocked_reason = NULL,
+                    blocked_detail = NULL,
+                    updated_at = ?2,
+                    last_status_actor = ?3
+              WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
+            params![event.work_item_id, now, ACTOR],
+        )?;
     }
-    crate::task_status_audit::execute(
-        tx,
-        "gatekeeper_ci_retry",
-        ACTOR,
-        "UPDATE tasks
-            SET status = 'in_review',
-                blocked_reason = NULL,
-                blocked_detail = NULL,
-                updated_at = ?2,
-                last_status_actor = ?3
-          WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
-        params![event.work_item_id, now, ACTOR],
-    )?;
     Ok(())
+}
+
+fn has_bound_proposal_answer_actions(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<bool> {
+    if let Some(id) = event.proposal_id.as_deref()
+        && let Some(payload) = conn
+            .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        && !boss_protocol::run_done_answer_actions(&payload)
+            .map_err(anyhow::Error::msg)?
+            .is_empty()
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
@@ -426,16 +575,7 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
             "A card with bound answers must retain its original decision.",
         ));
     }
-    if let Some(id) = event.proposal_id.as_deref()
-        && let Some(payload) = conn
-            .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?
-        && !boss_protocol::run_done_answer_actions(&payload)
-            .map_err(anyhow::Error::msg)?
-            .is_empty()
-    {
+    if has_bound_proposal_answer_actions(conn, event)? {
         return Err(refuse(
             Refusal::HumanOnly,
             "Bound owner actions must retain their original card.",
@@ -444,6 +584,61 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
     conn.execute(
         "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
         WHERE id = ?1",
+        [&record.question.id],
+    )?;
+    Ok(())
+}
+
+/// Withdraw a pending question when an audited `retry_ci_job` action in this
+/// gatekeeper turn already performed the infrastructure CI re-run. Accepts
+/// unbound Yes/No cards and MultipleChoice cards offering a `retry_ci` option,
+/// while preserving owner-only and non-CI cards (file-count bypass,
+/// complete-on-yes, bound `--on-answer` actions, per-finding review cards,
+/// non-CI resume/product-choice cards, and cards offering only park/archive).
+fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
+    if !infra_ci_rerun_enabled(conn)? {
+        return withdraw_unbound_question(conn, event);
+    }
+    if event.operator_question_id.is_none() {
+        return Ok(());
+    }
+    let record = pending_question(conn, event)?;
+    if record.complete_item_on_yes || record.question.answer_type.file_count_bypass().is_some() {
+        return Err(refuse(
+            Refusal::HumanOnly,
+            "A card with bound answers must retain its original decision.",
+        ));
+    }
+    if has_bound_proposal_answer_actions(conn, event)? {
+        return Err(refuse(
+            Refusal::HumanOnly,
+            "Bound owner actions must retain their original card.",
+        ));
+    }
+    let withdrawable = match &record.question.answer_type {
+        OperatorAnswerType::YesNo => true,
+        OperatorAnswerType::MultipleChoice { options, .. } => options
+            .iter()
+            .any(|option| option.disposition == ChoiceDisposition::RetryCi),
+        _ => false,
+    };
+    if !withdrawable {
+        return Err(refuse(
+            Refusal::HumanOnly,
+            "A card with bound answers must retain its original decision.",
+        ));
+    }
+    conn.execute(
+        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
+        WHERE id = ?1",
+        [&record.question.id],
+    )?;
+    conn.execute(
+        "UPDATE operator_question_links
+            SET status = 'withdrawn',
+                withdrawn_reason = 'gatekeeper_replaced',
+                resolved_at = strftime('%s', 'now')
+          WHERE canonical_question_id = ?1 AND status = 'open'",
         [&record.question.id],
     )?;
     Ok(())
@@ -483,6 +678,93 @@ impl WorkDb {
             params![CLOSED_ITEM_CARD_GUARD_METADATA_KEY, enabled.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Mirror `bg_coordinator_infra_ci_rerun` into the transactional read
+    /// model. Missing metadata defaults to `true` (matching the default-on kill switch).
+    pub fn set_bg_coordinator_infra_ci_rerun(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![INFRA_CI_RERUN_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `bg_coordinator_infra_ci_rerun` kill switch from the
+    /// transactional read model (defaults to `true` when absent).
+    pub fn bg_coordinator_infra_ci_rerun_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        infra_ci_rerun_enabled(&conn)
+    }
+
+    /// Whether resolving `binding` with `resolution` would take the CI-retry
+    /// question-withdrawal path (used by the async handler to verify no
+    /// current required CI check remains failed without a succeeded retry).
+    pub fn is_ci_retry_withdrawal_candidate(
+        &self,
+        binding: &GatekeeperBinding,
+        resolution: &GatekeeperResolution,
+    ) -> Result<bool> {
+        let conn = self.connect()?;
+        if !infra_ci_rerun_enabled(&conn)? {
+            return Ok(false);
+        }
+        let Ok(event) = crate::gatekeeper_guard::load_event(&conn, &binding.event_id) else {
+            return Ok(false);
+        };
+        if event.trigger_kind == GatekeeperTriggerKind::FollowupProposals || event.trigger_kind.is_ci_judgement() {
+            return Ok(false);
+        }
+        let has_any_retry: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+              WHERE gatekeeper_event_id = ?1 AND action_kind = 'retry_ci_job')",
+            [&event.id],
+            |row| row.get(0),
+        )?;
+        if !has_any_retry {
+            return Ok(false);
+        }
+        match resolution {
+            GatekeeperResolution::Answer { answer: None } => {
+                let linked: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM work_item_dependencies d
+                     JOIN tasks t ON t.id = d.prerequisite_id WHERE d.dependent_id = ?1 AND d.relation = 'blocks'
+                     AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'cancelled')
+                     AND EXISTS (SELECT 1 FROM gatekeeper_actions a WHERE a.gatekeeper_event_id = ?2
+                         AND a.action_kind = 'add_dependency' AND a.target_id = ?1))",
+                    params![event.work_item_id, event.id],
+                    |row| row.get(0),
+                )?;
+                Ok(!linked)
+            }
+            GatekeeperResolution::Answer { answer: Some(answer) } => {
+                let Some(id) = event.operator_question_id.as_deref() else {
+                    return Ok(false);
+                };
+                let Some(record) = conn
+                    .query_row(
+                        &format!("{} WHERE id = ?1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
+                        [id],
+                        crate::mappers::map_question,
+                    )
+                    .optional()?
+                else {
+                    return Ok(false);
+                };
+                if record.status != OperatorQuestionStatus::PendingGatekeeper
+                    || record.gatekeeper_event_id.as_deref() != Some(&event.id)
+                {
+                    return Ok(false);
+                }
+                Ok(
+                    ci_retry_matches_answer(&record.question.answer_type, answer, record.complete_item_on_yes)
+                        && !has_bound_proposal_answer_actions(&conn, &event)?,
+                )
+            }
+            _ => Ok(false),
+        }
     }
 
     pub fn gatekeeper_event_detail(&self, event_id: &str) -> Result<GatekeeperEventDetail> {
@@ -1141,50 +1423,61 @@ impl WorkDb {
                         AND EXISTS (SELECT 1 FROM gatekeeper_actions a WHERE a.gatekeeper_event_id = ?2
                             AND a.action_kind = 'add_dependency' AND a.target_id = ?1))",
                         params![event.work_item_id, event.id], |row| row.get(0))?;
-                    let retried_ci: bool = tx.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions a
-                         WHERE a.gatekeeper_event_id = ?1 AND a.action_kind = 'retry_ci_job'
-                         AND json_extract(a.detail_json, '$.status') = 'succeeded')",
-                        [&event.id],
-                        |row| row.get(0),
-                    )?;
+                    let retried_ci = has_succeeded_ci_retry_in_tx(tx, &event.id)?;
                     if !linked && !retried_ci {
                         return Err(refuse(
                             Refusal::InvalidResolution,
                             "An answer is required unless an audited prerequisite link or CI job retry handles the blocker.",
                         ));
                     }
-                    withdraw_unbound_question(tx, event)?;
                     if linked {
+                        withdraw_unbound_question(tx, event)?;
                         finish_dependency_gate(tx, pending, event, &now)?;
                     } else {
-                        finish_ci_retry_gate(tx, event, &now)?;
+                        withdraw_question_after_ci_retry(tx, event)?;
+                        finish_ci_retry_gate(tx, pending, event, &now)?;
                     }
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::Answer { answer: Some(answer) } => {
                     let record = pending_question(tx, event)?;
                     let answer_type = &record.question.answer_type;
+                    if infra_ci_rerun_enabled(tx)?
+                        && has_succeeded_ci_retry_in_tx(tx, &event.id)?
+                        && ci_retry_matches_answer(answer_type, &answer, record.complete_item_on_yes)
+                        && !has_bound_proposal_answer_actions(tx, event)?
+                    {
+                        withdraw_question_after_ci_retry(tx, event)?;
+                        finish_ci_retry_gate(tx, pending, event, &now)?;
+                        (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
+                    } else {
                     let scope_card = crate::finding_confirmation::is_pure_scope_confirmation_decision(&OperatorQuestion {
                         text: record.question.text.clone(),
                         explanation: record.question.explanation.clone(),
                         answer_type: answer_type.clone(),
                     });
+                    let disposition_requires_human = owner_disposition_requires_human(tx, answer_type, &answer)?;
                     if answer_type.file_count_bypass().is_some() || record.complete_item_on_yes
                         || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
-                        || owner_disposition_requires_human(tx, answer_type, &answer)? {
-                        return Err(refuse(Refusal::HumanOnly, "Bypasses and owner dispositions require the human."));
+                        || disposition_requires_human {
+                        let wants_retry_ci = match &answer {
+                            OperatorAnswer::MultipleChoice { value } => answer_type
+                                .choice_disposition(value)
+                                .is_some_and(|d| d == ChoiceDisposition::RetryCi),
+                            _ => false,
+                        };
+                        let message = if disposition_requires_human && wants_retry_ci && infra_ci_rerun_enabled(tx)? {
+                            "Bypasses and owner dispositions require the human. If this card recommends re-running \
+                             infrastructure-failed CI checks on the PR, inspect the failing checks with `bossctl ci log` \
+                             and trigger the re-run first with `bossctl ci retry --pr <pr> --reason \"...\"`, then resolve \
+                             with `--outcome answer` (forward only when the failure is non-infrastructure or the per-head \
+                             retry limit is exhausted)."
+                        } else {
+                            "Bypasses and owner dispositions require the human."
+                        };
+                        return Err(refuse(Refusal::HumanOnly, message));
                     }
-                    if let Some(proposal) = event.proposal_id.as_deref()
-                        && let Some(payload) = tx
-                            .query_row(
-                                "SELECT payload_json FROM worker_proposals WHERE id = ?1",
-                                [proposal],
-                                |row| row.get::<_, String>(0),
-                            )
-                            .optional()?
-                        && !boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg)?.is_empty()
-                    {
+                    if has_bound_proposal_answer_actions(tx, event)? {
                         return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));
                     }
                     let answer = per_finding_answer(answer_type, answer);
@@ -1269,6 +1562,7 @@ impl WorkDb {
                         }
                     }
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
+                    }
                 }
                 GatekeeperResolution::PushBack { feedback } => {
                     if feedback.trim().is_empty() { return Err(refuse(Refusal::InvalidResolution, "Push-back requires concrete feedback.")); }

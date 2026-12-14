@@ -5,7 +5,7 @@
 //! and error excerpt extraction and `boss_ci_log_reader::transient::classify_job`
 //! (plus stored `ci_failure_classifications`) for infrastructure classification.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex as StdMutex;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,7 +19,7 @@ use boss_ci_log_reader::{
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
-    FrontendEvent, FrontendRequest, GatekeeperRefusal,
+    FrontendEvent, FrontendRequest, GatekeeperActionKind, GatekeeperRefusal, GatekeeperResolution,
 };
 use boss_work_db::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use tokio::sync::Mutex;
@@ -132,19 +132,26 @@ async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_u
         .await
         .map_err(|_| anyhow!("timed out probing PR `{pr_url}`"))?
         .with_context(|| format!("failed to probe PR `{pr_url}`"))?;
+    let rerun_flag = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG);
     let head_sha = probe.head_ref_oid.clone().filter(|s| !s.trim().is_empty());
-    let currently_failing = matches!(&probe.state,
+    let mut currently_failing = matches!(&probe.state,
         boss_engine_merge_poller::PrLifecycleState::Open(open)
             if matches!(open.ci, boss_engine_merge_poller::OpenPrCiStatus::Failing { .. }));
     let mut failures = match &probe.state {
         boss_engine_merge_poller::PrLifecycleState::Open(open) => match &open.ci {
             boss_engine_merge_poller::OpenPrCiStatus::Failing { failures } => failures.clone(),
+            _ if rerun_flag => live_failed_required_checks_from_probe(&probe),
             _ => Vec::new(),
         },
         _ => Vec::new(),
     };
+    if !failures.is_empty() && matches!(&probe.state, boss_engine_merge_poller::PrLifecycleState::Open(_)) {
+        currently_failing = true;
+    }
     if failures.is_empty() {
-        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref());
+        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref(), rerun_flag);
     }
     Ok(DiscoveredPrCi {
         pr_url: pr_url.to_owned(),
@@ -154,7 +161,40 @@ async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_u
     })
 }
 
-fn fallback_stored_failures(work_db: &WorkDb, pr_url: &str, head_sha: Option<&str>) -> Vec<RequiredCheckFailure> {
+/// Extract live failed required checks from `probe.pr_checks` when sibling
+/// required checks are still queued/running (`OpenPrCiStatus::InFlight`).
+fn live_failed_required_checks_from_probe(
+    probe: &boss_engine_merge_poller::PrLifecycleProbe,
+) -> Vec<RequiredCheckFailure> {
+    let mut out = Vec::new();
+    for check in &probe.pr_checks {
+        if !check.is_required || check.state != "failed" || check.name.starts_with("Trunk Merge Queue (") {
+            continue;
+        }
+        let Some(url) = check.target_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let provider = boss_github::provider_for_url(url);
+        let job_id = boss_github::parse_provider_job_id(provider, url);
+        out.push(
+            RequiredCheckFailure::builder()
+                .name(&check.name)
+                .conclusion(check.conclusion.as_deref().unwrap_or("FAILURE"))
+                .target_url(url)
+                .provider(provider)
+                .maybe_provider_job_id(job_id)
+                .build(),
+        );
+    }
+    out
+}
+
+fn fallback_stored_failures(
+    work_db: &WorkDb,
+    pr_url: &str,
+    head_sha: Option<&str>,
+    include_classifications: bool,
+) -> Vec<RequiredCheckFailure> {
     let Some(pr_number) = pr_url::pr_number_from_url(pr_url) else {
         return Vec::new();
     };
@@ -205,6 +245,31 @@ fn fallback_stored_failures(work_db: &WorkDb, pr_url: &str, head_sha: Option<&st
                         return out;
                     }
                 }
+            }
+        }
+        if include_classifications
+            && let Ok(stored) = work_db.stored_classification_failures_for_head(&item.owner.id, head_sha)
+        {
+            for (check_name, job_id, url) in stored {
+                if out.iter().any(|existing| existing.name == check_name) {
+                    continue;
+                }
+                let provider = boss_github::provider_for_url(&url);
+                let resolved_job_id = (!job_id.starts_with("build:") && !job_id.contains(':'))
+                    .then_some(job_id)
+                    .or_else(|| boss_github::parse_provider_job_id(provider, &url));
+                out.push(
+                    RequiredCheckFailure::builder()
+                        .name(check_name)
+                        .conclusion("FAILURE")
+                        .target_url(url)
+                        .provider(provider)
+                        .maybe_provider_job_id(resolved_job_id)
+                        .build(),
+                );
+            }
+            if !out.is_empty() {
+                return out;
             }
         }
     }
@@ -926,16 +991,345 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
     send_response(&sink, &request_id, FrontendEvent::CiJobRetried { receipt });
 }
 
+fn push_unique_retry_target(
+    targets: &mut Vec<ResolvedCiJob>,
+    saw_in_flight_or_passed: &mut bool,
+    candidate: ResolvedCiJob,
+) {
+    if let Some(record) = candidate.job_record.as_ref()
+        && is_in_flight_or_passed_state(&record.outcome.state)
+    {
+        *saw_in_flight_or_passed = true;
+        return;
+    }
+    if !targets.iter().any(|existing| existing.job_id == candidate.job_id) {
+        targets.push(candidate);
+    }
+}
+
+/// Collect every still-failed CI check target on the current PR head, deduped
+/// by provider `job_id`, skipping sibling checks whose Buildkite retry tip is
+/// already in-flight or passed.
+async fn collect_still_failed_bg_targets(
+    server: &ServerState,
+    ci: &DiscoveredPrCi,
+) -> Result<(Vec<ResolvedCiJob>, bool)> {
+    let available_jobs: Vec<String> = ci
+        .failures
+        .iter()
+        .map(|f| f.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut build_cache: HashMap<String, Option<BuildkiteBuild>> = HashMap::new();
+    let mut targets: Vec<ResolvedCiJob> = Vec::new();
+    let mut saw_in_flight_or_passed = false;
+
+    for failure in &ci.failures {
+        if failure.provider != CiProvider::Buildkite {
+            push_unique_retry_target(
+                &mut targets,
+                &mut saw_in_flight_or_passed,
+                resolve_target_job(server, ci, Some(&failure.name)).await?,
+            );
+            continue;
+        }
+        let build_url = failure
+            .target_url
+            .split('#')
+            .next()
+            .unwrap_or(failure.target_url.as_str())
+            .to_owned();
+        let preloaded_build = if let Some(cached) = build_cache.get(&build_url) {
+            cached.clone()
+        } else {
+            let reader = (server.ci_log_reader)(failure.provider, &failure.target_url);
+            let loaded = tokio::time::timeout(PROVIDER_CALL_TIMEOUT, reader.read_build_record())
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten();
+            build_cache.insert(build_url, loaded.clone());
+            loaded
+        };
+        let build_id = preloaded_build
+            .as_ref()
+            .map(|b| b.number.to_string())
+            .or_else(|| parse_buildkite_build_id(&failure.target_url));
+
+        if let Some(build) = preloaded_build.as_ref()
+            && incomplete_build::evidence(build).is_some()
+        {
+            let key = incomplete_build::key(build);
+            push_unique_retry_target(
+                &mut targets,
+                &mut saw_in_flight_or_passed,
+                ResolvedCiJob {
+                    job_name: failure.name.clone(),
+                    failure: failure.clone(),
+                    reader: (server.ci_log_reader)(failure.provider, &failure.target_url),
+                    job_id: key.clone(),
+                    job_key: key,
+                    build_id,
+                    job_record: None,
+                    available_jobs: available_jobs.clone(),
+                    incomplete_build: Some(build.clone()),
+                },
+            );
+            continue;
+        }
+
+        if let Some(raw_id) = failure.provider_job_id.as_deref().filter(|s| !s.is_empty()) {
+            let (job_id, job_record) = if let Some(ref b) = preloaded_build
+                && let Some(tip) = follow_retry_chain(b, raw_id)
+            {
+                (tip.id.clone(), Some(tip.clone()))
+            } else {
+                (raw_id.to_owned(), None)
+            };
+            let job_key = job_record
+                .as_ref()
+                .and_then(|j| j.step_key.clone())
+                .or_else(|| failure.job_key.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| failure.name.clone());
+            push_unique_retry_target(
+                &mut targets,
+                &mut saw_in_flight_or_passed,
+                ResolvedCiJob {
+                    job_name: failure.name.clone(),
+                    failure: failure.clone(),
+                    reader: (server.ci_log_reader)(failure.provider, &failure.target_url),
+                    job_id,
+                    job_key,
+                    build_id,
+                    job_record,
+                    available_jobs: available_jobs.clone(),
+                    incomplete_build: None,
+                },
+            );
+            continue;
+        }
+
+        let Some(ref b) = preloaded_build else {
+            bail!(
+                "failing check `{}` on `{}` has no provider job id and build metadata is unavailable",
+                failure.name,
+                ci.pr_url
+            );
+        };
+        let selectors = [
+            failure.job_key.as_deref(),
+            Some(failure.name.as_str()),
+            failure.name.rsplit_once('/').map(|(_, suffix)| suffix),
+        ];
+        let mut matched: Vec<BuildkiteJob> = b
+            .script_jobs()
+            .filter(|j| {
+                !j.retry.superseded
+                    && is_terminal_failure_state(&j.outcome.state)
+                    && selectors.iter().flatten().any(|sel| selector_matches_bk_job(j, sel))
+            })
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            let any_named_in_flight = b.script_jobs().any(|j| {
+                !j.retry.superseded
+                    && is_in_flight_or_passed_state(&j.outcome.state)
+                    && selectors.iter().flatten().any(|sel| selector_matches_bk_job(j, sel))
+            });
+            if any_named_in_flight {
+                saw_in_flight_or_passed = true;
+                continue;
+            }
+            // Build-level check (`buildkite/mono`) covering all failed script steps in `b`.
+            matched = b
+                .script_jobs()
+                .filter(|j| !j.retry.superseded && is_terminal_failure_state(&j.outcome.state))
+                .cloned()
+                .collect();
+        }
+        if matched.is_empty() {
+            bail!(
+                "check `{}` matched 0 failed Buildkite jobs; specify a unique job id or step key",
+                failure.name
+            );
+        }
+        for picked in matched {
+            let job_key = picked
+                .step_key
+                .clone()
+                .or_else(|| failure.job_key.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| failure.name.clone());
+            let job_name = picked
+                .step_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty() && !failure.name.ends_with(k))
+                .map(|k| format!("{}/{k}", failure.name))
+                .unwrap_or_else(|| failure.name.clone());
+            push_unique_retry_target(
+                &mut targets,
+                &mut saw_in_flight_or_passed,
+                ResolvedCiJob {
+                    failure: failure.clone(),
+                    reader: (server.ci_log_reader)(failure.provider, &failure.target_url),
+                    job_id: picked.id.clone(),
+                    job_name,
+                    job_key,
+                    build_id: build_id.clone(),
+                    job_record: Some(picked),
+                    available_jobs: available_jobs.clone(),
+                    incomplete_build: None,
+                },
+            );
+        }
+    }
+
+    targets.sort_by(|a, b| {
+        a.job_key
+            .trim()
+            .to_ascii_lowercase()
+            .cmp(&b.job_key.trim().to_ascii_lowercase())
+            .then_with(|| a.job_id.cmp(&b.job_id))
+    });
+    Ok((targets, saw_in_flight_or_passed))
+}
+
+/// Resolve every currently failing CI check target on the current PR head when
+/// the background coordinator omits `--job`, skipping sibling checks whose
+/// Buildkite retry tip is already in-flight or passed.
+async fn resolve_bg_retry_targets(
+    server: &ServerState,
+    ci: &DiscoveredPrCi,
+    job: &str,
+    rerun_flag: bool,
+) -> Result<Vec<ResolvedCiJob>> {
+    if !rerun_flag || !job.trim().is_empty() {
+        return Ok(vec![resolve_retry_target(server, ci, job).await?]);
+    }
+    if !ci.currently_failing {
+        bail!("PR is not currently failing CI; stored failure history does not authorize a retry");
+    }
+    if ci.failures.is_empty() {
+        bail!("no failing CI checks found on `{}`", ci.pr_url);
+    }
+    let (targets, saw_in_flight_or_passed) = collect_still_failed_bg_targets(server, ci).await?;
+    if targets.is_empty() {
+        if saw_in_flight_or_passed {
+            bail!(
+                "all failing checks on `{}` are already running or passed; no retry needed",
+                ci.pr_url
+            );
+        }
+        bail!("no failing CI checks found on `{}`", ci.pr_url);
+    }
+    Ok(targets)
+}
+
+fn record_bg_retry_classification(
+    work_db: &WorkDb,
+    binding: &GatekeeperBinding,
+    ci: &DiscoveredPrCi,
+    resolved: &ResolvedCiJob,
+    classification: &CiJobFailureClassification,
+    retry_job_id: Option<&str>,
+) -> Vec<String> {
+    let Some(head_sha) = ci.head_sha.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    if resolved.incomplete_build.is_some() {
+        return Vec::new();
+    }
+    let pr_url = ci.pr_url.as_str();
+    let evidence = classification.evidence.as_deref().unwrap_or("infrastructure failure");
+    let mut owners: Vec<(String, String)> = Vec::new();
+    if let Some(number) = pr_url::pr_number_from_url(pr_url)
+        && let Ok(items) = work_db.find_work_items_by_pr(number as i64)
+    {
+        for item in items {
+            if item
+                .owner
+                .pr_url
+                .as_deref()
+                .is_some_and(|url| pr_url::same_pr(url, pr_url))
+                && !owners.iter().any(|(id, _)| id == &item.owner.id)
+            {
+                owners.push((item.owner.id, item.owner.product_id));
+            }
+        }
+    }
+    if owners.is_empty()
+        && let Ok(detail) = work_db.gatekeeper_event_detail(&binding.event_id)
+    {
+        owners.push((detail.event.work_item_id, detail.event.product_id));
+    }
+    let host = resolved
+        .job_record
+        .as_ref()
+        .and_then(|j| j.agent_name.clone())
+        .filter(|s| !s.is_empty());
+    let mut excerpt = evidence.trim().to_owned();
+    if excerpt.chars().count() > 1_000 {
+        excerpt = excerpt.chars().take(1_000).collect();
+        excerpt.push('…');
+    }
+    let mut touched = Vec::new();
+    for (work_item_id, product_id) in owners {
+        let input = boss_work_db::CiFailureClassificationInsertInput::builder()
+            .product_id(product_id)
+            .work_item_id(work_item_id.clone())
+            .pr_url(pr_url)
+            .head_sha(head_sha)
+            .check_name(&resolved.job_name)
+            .maybe_build_id(resolved.build_id.clone())
+            .job_id(&resolved.job_id)
+            .maybe_host(host.clone())
+            .verdict("infra")
+            .decision("retried")
+            .maybe_matched_signature(
+                classification
+                    .matched_signature
+                    .clone()
+                    .or_else(|| Some(boss_protocol::BG_COORDINATOR_CI_SIGNATURE.to_owned())),
+            )
+            .maybe_signal_label(classification.signal_label.clone())
+            .maybe_log_excerpt((!excerpt.is_empty()).then(|| excerpt.clone()))
+            .maybe_retry_job_id(retry_job_id.map(str::to_owned))
+            .retry_requested(true)
+            .provider_url(&resolved.failure.target_url)
+            .build();
+        if let Err(err) = work_db.upsert_bg_coordinator_ci_retry_classification(input) {
+            tracing::warn!(
+                ?err,
+                work_item_id,
+                "failed to record bg coordinator CI retry classification"
+            );
+        } else {
+            touched.push(work_item_id);
+        }
+    }
+    touched
+}
+
+struct VerifiedCiRetryTarget {
+    resolved: ResolvedCiJob,
+    classification: CiJobFailureClassification,
+    evidence: String,
+}
+
 /// Authenticated background-coordinator CI job retry handler (dispatched via
 /// `gatekeeper::handle` during an active evaluating gatekeeper event).
 ///
 /// Enforces:
-/// 1. Kill-switch feature flag (`bg_coordinator_ci_verbs`).
+/// 1. Kill-switch feature flags (`bg_coordinator_ci_verbs`, `bg_coordinator_infra_ci_rerun`).
 /// 2. Active event PR scope (the PR must belong to the active event's work item or revision chain).
-/// 3. Per-PR/job rate limit (at most 1 background retry per job per hour).
+/// 3. Per-head-SHA retry limit (at most 1 automatic background retry per check per head commit,
+///    falling back to 1 per hour when `head_sha` is unknown or `bg_coordinator_infra_ci_rerun` is off).
 /// 4. Infrastructure-only gate (reuses stored `ci_failure_classifications` and live `classify_job`;
 ///    refuses deterministic or indeterminate failures with `GatekeeperRefusal::NonInfraFailure`).
-/// 5. Durable audit entry in `gatekeeper_actions` (`action_kind = 'retry_ci_job'`) with reason and evidence.
+/// 5. Durable audit entry in `gatekeeper_actions` (`action_kind = 'retry_ci_job'`) plus card-visible
+///    `ci_failure_classifications` projection.
 pub(super) async fn handle_bg_retry_ci_job(
     ctx: Dispatch,
     binding: GatekeeperBinding,
@@ -971,6 +1365,11 @@ pub(super) async fn handle_bg_retry_ci_job(
         return;
     }
 
+    let rerun_flag = ctx
+        .server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG);
+
     let pr_url = match resolve_pr_url(&ctx.work_db, &pr) {
         Ok(url) => url,
         Err(err) => {
@@ -985,194 +1384,306 @@ pub(super) async fn handle_bg_retry_ci_job(
             return;
         }
     };
-    let resolved = match resolve_retry_target(&ctx.server_state, &ci, &job).await {
-        Ok(r) => r,
+    let targets = match resolve_bg_retry_targets(&ctx.server_state, &ci, &job, rerun_flag).await {
+        Ok(list) => list,
         Err(err) => {
             reject(GatekeeperRefusal::InvalidResolution, format!("{err:#}"));
             return;
         }
     };
 
-    if resolved.incomplete_build.is_none()
-        && resolved
-            .job_record
-            .as_ref()
-            .and_then(|job| job.step_key.as_deref())
-            .is_none_or(|key| key.trim().is_empty())
-    {
-        reject(
-            GatekeeperRefusal::InvalidResolution,
-            "Background retries require Buildkite metadata with a stable step key.".to_owned(),
-        );
-        return;
-    }
-
-    // Per-PR/job lock: PR probe and job resolution already ran without it,
-    // and a slow provider on this job cannot block a retry of a different job.
-    let retry_lock = ctx
-        .server_state
-        .background
-        .bg_ci_retry_locks
-        .lock_for(&pr_url, &resolved.job_key);
-    let _guard = retry_lock.lock().await;
-
-    let build_scope = resolved.build_scope();
-    // Validate active-event PR scope and rate limit BEFORE touching Buildkite.
-    if let Err(err) =
-        ctx.work_db
-            .check_bg_ci_retry_allowed(&binding, &pr_url, &resolved.job_key, build_scope.as_deref())
-    {
-        send_gatekeeper_error(&ctx, &binding, err);
-        return;
-    }
-
-    if let Some(record) = resolved.job_record.as_ref()
-        && is_in_flight_or_passed_state(&record.outcome.state)
-    {
-        reject(
-            GatekeeperRefusal::InvalidResolution,
-            format!(
-                "Job `{}` (`{}`) is already `{}`; no retry needed.",
-                resolved.job_name, resolved.job_id, record.outcome.state
-            ),
-        );
-        return;
-    }
-
-    if let Err(err) = record_incomplete_build(&ctx.work_db, &ci, &resolved) {
-        send_work_error(&ctx.sink, &ctx.request_id, &err);
-        return;
-    }
-    let raw_log = resolved.read_log().await.ok();
-    let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&ctx.server_state, raw));
-    let classification = classify_resolved_job(
-        &ctx.work_db,
-        &pr_url,
-        ci.head_sha.as_deref(),
-        &resolved.job_id,
-        resolved.job_record.as_ref(),
-        cleaned_tail.as_deref().filter(|s| !s.is_empty()),
-        resolved.incomplete_build.as_ref(),
-    );
-
-    if classification.verdict != "infra" {
-        let label = classification
-            .signal_label
-            .as_deref()
-            .unwrap_or(&classification.verdict);
-        let ev = classification.evidence.as_deref().unwrap_or("no infrastructure signal");
-        boss_engine_runtime::audit::record_event(
-            "bg_coordinator_ci_retry_refused",
-            &serde_json::json!({
-                "event_id": binding.event_id,
-                "pr_url": pr_url,
-                "job_name": resolved.job_name,
-                "job_id": resolved.job_id,
-                "verdict": classification.verdict,
-                "signal_label": label,
-                "evidence": ev,
-                "reason": reason,
-            }),
-        );
-        reject(
-            GatekeeperRefusal::NonInfraFailure,
-            format!(
-                "Refused: background coordinator may only retry infrastructure-classified CI failures. \
-                 Job `{}` on `{}` is classified as `{}` ({label}: {ev}). Escalate to the human instead.",
-                resolved.job_name, pr_url, classification.verdict
-            ),
-        );
-        return;
-    }
-
-    let evidence = classification
-        .evidence
-        .clone()
-        .or_else(|| classification.signal_label.clone())
-        .unwrap_or_else(|| "infrastructure failure".to_owned());
-
-    let detail = serde_json::json!({
-        "pr_url": pr_url,
-        "head_sha": ci.head_sha,
-        "job_key": resolved.job_key,
-        "job_name": resolved.job_name,
-        "job_id": resolved.job_id,
-        "build_id": resolved.build_id,
-        "build_scope": build_scope.as_deref(),
-        "verdict": classification.verdict,
-        "classification_source": classification.source,
-        "matched_signature": classification.matched_signature,
-        "signal_label": classification.signal_label,
-        "evidence": evidence,
-        "reason": reason,
-    });
-
-    let action_id = match ctx.work_db.reserve_gatekeeper_ci_retry(
-        &binding,
-        &pr_url,
-        &resolved.job_key,
-        build_scope.as_deref(),
-        detail.clone(),
-    ) {
-        Ok(id) => id,
-        Err(err) => {
-            send_gatekeeper_error(&ctx, &binding, err);
-            return;
-        }
-    };
-
-    let provider_output = match resolved.retry().await {
-        Ok(out) => out,
-        Err(err) if incomplete_build::is_provider_timeout(&err) => {
-            send_work_error(
-                &ctx.sink,
-                &ctx.request_id,
-                anyhow!("timed out retrying CI job `{}`", resolved.job_id),
+    for resolved in &targets {
+        if resolved.incomplete_build.is_none()
+            && resolved
+                .job_record
+                .as_ref()
+                .and_then(|j| j.step_key.as_deref())
+                .is_none_or(|key| key.trim().is_empty())
+        {
+            reject(
+                GatekeeperRefusal::InvalidResolution,
+                "Background retries require Buildkite metadata with a stable step key.".to_owned(),
             );
             return;
         }
-        Err(err) => {
-            if let Err(audit_err) = ctx.work_db.complete_gatekeeper_ci_retry(
-                &action_id,
-                serde_json::json!({"status": "failed", "error": format!("{err:#}")}),
-            ) {
-                send_work_error(&ctx.sink, &ctx.request_id, &audit_err);
-                return;
-            }
+    }
+
+    // Acquire each unique per-PR/job_key lock once in deterministic sorted
+    // order so parallel jobs or same-named steps in different pipelines never
+    // deadlock by locking the same tokio mutex twice.
+    let unique_lock_keys: BTreeSet<String> = targets
+        .iter()
+        .map(|resolved| resolved.job_key.trim().to_ascii_lowercase())
+        .collect();
+    let retry_locks: Vec<BgCiRetryLock> = unique_lock_keys
+        .iter()
+        .map(|key| ctx.server_state.background.bg_ci_retry_locks.lock_for(&pr_url, key))
+        .collect();
+    let mut lock_guards = Vec::with_capacity(retry_locks.len());
+    for lock in &retry_locks {
+        lock_guards.push(lock.lock().await);
+    }
+
+    // Pre-flight EVERY target (scope, per-head bound, in-flight check, and
+    // infrastructure classification) BEFORE mutating Buildkite on any target.
+    let effective_head_for_limit = rerun_flag.then_some(ci.head_sha.as_deref()).flatten();
+    let mut verified: Vec<VerifiedCiRetryTarget> = Vec::with_capacity(targets.len());
+    for resolved in targets {
+        let build_scope = resolved.build_scope();
+        if let Err(err) = ctx.work_db.check_bg_ci_retry_allowed_for_head(
+            &binding,
+            &pr_url,
+            effective_head_for_limit,
+            &resolved.job_key,
+            build_scope.as_deref(),
+        ) {
+            send_gatekeeper_error(&ctx, &binding, err);
+            return;
+        }
+        if let Some(record) = resolved.job_record.as_ref()
+            && is_in_flight_or_passed_state(&record.outcome.state)
+        {
+            reject(
+                GatekeeperRefusal::InvalidResolution,
+                format!(
+                    "Job `{}` (`{}`) is already `{}`; no retry needed.",
+                    resolved.job_name, resolved.job_id, record.outcome.state
+                ),
+            );
+            return;
+        }
+        if let Err(err) = record_incomplete_build(&ctx.work_db, &ci, &resolved) {
             send_work_error(&ctx.sink, &ctx.request_id, &err);
             return;
         }
-    };
-
-    let retry_job_id = parse_retry_job_id(&provider_output);
-    if let Err(err) = ctx.work_db.complete_gatekeeper_ci_retry(
-        &action_id,
-        serde_json::json!({"status": "succeeded", "retry_job_id": retry_job_id,
-            "retry_build_key": incomplete_build::rebuilt_key(&provider_output), "provider_output": provider_output}),
-    ) {
-        send_work_error(&ctx.sink, &ctx.request_id, &err);
-        return;
+        let raw_log = resolved.read_log().await.ok();
+        let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&ctx.server_state, raw));
+        let classification = classify_resolved_job(
+            &ctx.work_db,
+            &pr_url,
+            ci.head_sha.as_deref(),
+            &resolved.job_id,
+            resolved.job_record.as_ref(),
+            cleaned_tail.as_deref().filter(|s| !s.is_empty()),
+            resolved.incomplete_build.as_ref(),
+        );
+        if classification.verdict != "infra" {
+            let label = classification
+                .signal_label
+                .as_deref()
+                .unwrap_or(&classification.verdict);
+            let ev = classification.evidence.as_deref().unwrap_or("no infrastructure signal");
+            boss_engine_runtime::audit::record_event(
+                "bg_coordinator_ci_retry_refused",
+                &serde_json::json!({
+                    "event_id": binding.event_id,
+                    "pr_url": pr_url,
+                    "head_sha": ci.head_sha,
+                    "job_name": resolved.job_name,
+                    "job_id": resolved.job_id,
+                    "verdict": classification.verdict,
+                    "signal_label": label,
+                    "evidence": ev,
+                    "reason": reason,
+                }),
+            );
+            reject(
+                GatekeeperRefusal::NonInfraFailure,
+                format!(
+                    "Refused: background coordinator may only retry infrastructure-classified CI failures. \
+                     Job `{}` on `{}` is classified as `{}` ({label}: {ev}). Escalate to the human instead.",
+                    resolved.job_name, pr_url, classification.verdict
+                ),
+            );
+            return;
+        }
+        let evidence = classification
+            .evidence
+            .clone()
+            .or_else(|| classification.signal_label.clone())
+            .unwrap_or_else(|| "infrastructure failure".to_owned());
+        verified.push(VerifiedCiRetryTarget {
+            resolved,
+            classification,
+            evidence,
+        });
     }
 
-    boss_engine_runtime::audit::record_event(
-        "bg_coordinator_ci_job_retried",
-        &serde_json::json!({
-            "event_id": binding.event_id,
-            "action_id": action_id,
+    // Group verified targets by normalized `job_key` so parallel jobs or
+    // same-named steps across pipelines reserve once per key for the batch.
+    let mut grouped: Vec<(String, Vec<VerifiedCiRetryTarget>)> = Vec::new();
+    for entry in verified {
+        let key_lower = entry.resolved.job_key.trim().to_ascii_lowercase();
+        if let Some((last_key, bucket)) = grouped.last_mut()
+            && *last_key == key_lower
+        {
+            bucket.push(entry);
+        } else {
+            grouped.push((key_lower, vec![entry]));
+        }
+    }
+
+    let mut receipts: Vec<CiJobRetryReceipt> = Vec::new();
+    let mut touched_owners: Vec<String> = Vec::new();
+    for (_, group) in grouped {
+        let first = &group[0];
+        let build_scope = group.iter().find_map(|entry| entry.resolved.build_scope());
+        let job_ids: Vec<&str> = group.iter().map(|entry| entry.resolved.job_id.as_str()).collect();
+        let job_names: Vec<&str> = group.iter().map(|entry| entry.resolved.job_name.as_str()).collect();
+        let detail = serde_json::json!({
             "pr_url": pr_url,
-            "job_name": resolved.job_name,
-            "job_id": resolved.job_id,
-            "retry_job_id": retry_job_id,
-            "matched_signature": classification.matched_signature,
-            "signal_label": classification.signal_label,
-            "evidence": evidence,
+            "head_sha": ci.head_sha,
+            "job_key": first.resolved.job_key,
+            "job_name": first.resolved.job_name,
+            "job_id": first.resolved.job_id,
+            "job_ids": job_ids,
+            "job_names": job_names,
+            "build_id": first.resolved.build_id,
+            "build_scope": build_scope.as_deref(),
+            "verdict": first.classification.verdict,
+            "classification_source": first.classification.source,
+            "matched_signature": first.classification.matched_signature,
+            "signal_label": first.classification.signal_label,
+            "evidence": first.evidence,
             "reason": reason,
-            "pid": ctx.peer_pid,
-        }),
-    );
+        });
+
+        let action_id = match ctx.work_db.reserve_gatekeeper_ci_retry(
+            &binding,
+            &pr_url,
+            &first.resolved.job_key,
+            build_scope.as_deref(),
+            detail,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                send_gatekeeper_error(&ctx, &binding, err);
+                return;
+            }
+        };
+
+        let mut completed_in_group = Vec::with_capacity(group.len());
+        let mut succeeded_job_ids: Vec<String> = Vec::with_capacity(group.len());
+        let mut retry_job_ids: Vec<Option<String>> = Vec::with_capacity(group.len());
+        let mut provider_outputs: Vec<String> = Vec::with_capacity(group.len());
+        let mut rebuilt_key: Option<String> = None;
+
+        for VerifiedCiRetryTarget {
+            resolved,
+            classification,
+            evidence,
+        } in group
+        {
+            let provider_output = match resolved.retry().await {
+                Ok(out) => out,
+                Err(err) if incomplete_build::is_provider_timeout(&err) => {
+                    send_work_error(
+                        &ctx.sink,
+                        &ctx.request_id,
+                        anyhow!("timed out retrying CI job `{}`", resolved.job_id),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    if let Err(audit_err) = ctx.work_db.complete_gatekeeper_ci_retry(
+                        &action_id,
+                        serde_json::json!({
+                            "status": "failed",
+                            "error": format!("{err:#}"),
+                            "failed_job_id": resolved.job_id,
+                            "succeeded_job_ids": succeeded_job_ids,
+                        }),
+                    ) {
+                        send_work_error(&ctx.sink, &ctx.request_id, &audit_err);
+                        return;
+                    }
+                    send_work_error(&ctx.sink, &ctx.request_id, &err);
+                    return;
+                }
+            };
+            let retry_job_id = parse_retry_job_id(&provider_output);
+            if rebuilt_key.is_none() {
+                rebuilt_key = incomplete_build::rebuilt_key(&provider_output);
+            }
+            succeeded_job_ids.push(resolved.job_id.clone());
+            retry_job_ids.push(retry_job_id.clone());
+            provider_outputs.push(provider_output.clone());
+            completed_in_group.push((resolved, classification, evidence, retry_job_id, provider_output));
+        }
+
+        let first_retry_job_id = retry_job_ids.first().and_then(|id| id.as_deref());
+        if let Err(err) = ctx.work_db.complete_gatekeeper_ci_retry(
+            &action_id,
+            serde_json::json!({
+                "status": "succeeded",
+                "retry_job_id": first_retry_job_id,
+                "retry_job_ids": retry_job_ids,
+                "retry_build_key": rebuilt_key,
+                "provider_output": provider_outputs.join("\n"),
+            }),
+        ) {
+            send_work_error(&ctx.sink, &ctx.request_id, &err);
+            return;
+        }
+
+        for (resolved, classification, evidence, retry_job_id, provider_output) in completed_in_group {
+            if rerun_flag {
+                touched_owners.extend(record_bg_retry_classification(
+                    &ctx.work_db,
+                    &binding,
+                    &ci,
+                    &resolved,
+                    &classification,
+                    retry_job_id.as_deref(),
+                ));
+            }
+
+            boss_engine_runtime::audit::record_event(
+                "bg_coordinator_ci_job_retried",
+                &serde_json::json!({
+                    "event_id": binding.event_id,
+                    "action_id": action_id,
+                    "pr_url": pr_url,
+                    "head_sha": ci.head_sha,
+                    "job_name": resolved.job_name,
+                    "job_id": resolved.job_id,
+                    "retry_job_id": retry_job_id,
+                    "matched_signature": classification.matched_signature,
+                    "signal_label": classification.signal_label,
+                    "evidence": evidence,
+                    "reason": reason,
+                    "pid": ctx.peer_pid,
+                }),
+            );
+
+            receipts.push(
+                CiJobRetryReceipt::builder()
+                    .pr_url(pr_url.clone())
+                    .maybe_head_sha(ci.head_sha.clone())
+                    .job_name(resolved.job_name)
+                    .job_id(resolved.job_id)
+                    .maybe_build_id(resolved.build_id)
+                    .maybe_retry_job_id(retry_job_id)
+                    .provider_output(provider_output)
+                    .classification_verdict(classification.verdict)
+                    .maybe_matched_signature(classification.matched_signature)
+                    .maybe_signal_label(classification.signal_label)
+                    .evidence(evidence)
+                    .reason(reason.clone())
+                    .gatekeeper_action_id(action_id.clone())
+                    .build(),
+            );
+        }
+    }
+
+    drop(lock_guards);
 
     if let Ok(event_detail) = ctx.work_db.gatekeeper_event_detail(&binding.event_id) {
         let event = event_detail.event;
+        let mut touched = vec![event.work_item_id];
+        touched.extend(touched_owners);
+        touched.sort();
+        touched.dedup();
         publish_work_invalidation(
             &ctx.server_state,
             &ctx.session_id,
@@ -1180,28 +1691,118 @@ pub(super) async fn handle_bg_retry_ci_job(
             vec![work_product_topic(&event.product_id)],
             "gatekeeper_action",
             Some(event.product_id),
-            vec![event.work_item_id],
+            touched,
         )
         .await;
     }
 
-    let receipt = CiJobRetryReceipt::builder()
-        .pr_url(pr_url)
-        .maybe_head_sha(ci.head_sha)
-        .job_name(resolved.job_name)
-        .job_id(resolved.job_id)
-        .maybe_build_id(resolved.build_id)
-        .maybe_retry_job_id(retry_job_id)
-        .provider_output(provider_output)
-        .classification_verdict(classification.verdict)
-        .maybe_matched_signature(classification.matched_signature)
-        .maybe_signal_label(classification.signal_label)
-        .evidence(evidence)
-        .reason(reason)
-        .gatekeeper_action_id(action_id)
-        .build();
+    let receipt = if receipts.len() == 1 {
+        receipts.remove(0)
+    } else {
+        let joined_names = receipts
+            .iter()
+            .map(|r| r.job_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let joined_output = receipts
+            .iter()
+            .map(|r| r.provider_output.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut first = receipts.remove(0);
+        first.job_name = joined_names;
+        first.provider_output = joined_output;
+        first
+    };
 
     send_response(&ctx.sink, &ctx.request_id, FrontendEvent::CiJobRetried { receipt });
+}
+
+/// Before withdrawing a pending question via the CI-retry path, verify that
+/// every currently failed required check on the PR is covered by a succeeded
+/// `retry_ci_job` action in this gatekeeper event (or is already running/passed).
+pub(super) async fn verify_all_failed_checks_retried_if_applicable(
+    ctx: &Dispatch,
+    binding: &GatekeeperBinding,
+    resolution: &GatekeeperResolution,
+) -> Result<()> {
+    if !ctx
+        .server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG)
+    {
+        return Ok(());
+    }
+    if !ctx.work_db.is_ci_retry_withdrawal_candidate(binding, resolution)? {
+        return Ok(());
+    }
+    let actions = ctx.work_db.list_gatekeeper_actions_for_event(&binding.event_id)?;
+    let mut pr_url: Option<String> = None;
+    let mut retried_job_ids: HashSet<String> = HashSet::new();
+    let mut retried_incomplete_keys: HashSet<String> = HashSet::new();
+    for action in &actions {
+        if action.action_kind != GatekeeperActionKind::RetryCiJob {
+            continue;
+        }
+        let Ok(detail) = serde_json::from_str::<serde_json::Value>(&action.detail_json) else {
+            continue;
+        };
+        if detail.get("status").and_then(serde_json::Value::as_str) != Some("succeeded") {
+            continue;
+        }
+        if pr_url.is_none() {
+            pr_url = detail
+                .get("pr_url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if let Some(id) = detail.get("job_id").and_then(serde_json::Value::as_str) {
+            retried_job_ids.insert(id.to_owned());
+        }
+        if let Some(ids) = detail.get("job_ids").and_then(serde_json::Value::as_array) {
+            for id in ids.iter().filter_map(serde_json::Value::as_str) {
+                retried_job_ids.insert(id.to_owned());
+            }
+        }
+        if detail
+            .get("build_scope")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            && let Some(key) = detail.get("job_key").and_then(serde_json::Value::as_str)
+        {
+            retried_incomplete_keys.insert(key.trim().to_ascii_lowercase());
+        }
+    }
+    let Some(pr_url) = pr_url else {
+        return Ok(());
+    };
+    let ci = discover_pr_failures(&ctx.server_state, &ctx.work_db, &pr_url).await?;
+    if !ci.currently_failing || ci.failures.is_empty() {
+        return Ok(());
+    }
+    let (still_failed, _) = collect_still_failed_bg_targets(&ctx.server_state, &ci).await?;
+    let unretried: Vec<String> = still_failed
+        .into_iter()
+        .filter(|target| {
+            let covered_by_id = retried_job_ids.contains(&target.job_id);
+            let covered_by_incomplete = target.incomplete_build.is_some()
+                && retried_incomplete_keys.contains(&target.job_key.trim().to_ascii_lowercase());
+            !covered_by_id && !covered_by_incomplete
+        })
+        .map(|target| format!("{} ({})", target.job_name, target.job_id))
+        .collect();
+    if !unretried.is_empty() {
+        return Err(anyhow::Error::new(GatekeeperError {
+            reason: GatekeeperRefusal::InvalidResolution,
+            message: format!(
+                "Cannot withdraw the pending question while required CI check(s) {} are still failed without a succeeded retry in this event.",
+                unretried.join(", ")
+            ),
+        }));
+    }
+    Ok(())
 }
 
 fn send_gatekeeper_error(ctx: &Dispatch, binding: &GatekeeperBinding, error: anyhow::Error) {
