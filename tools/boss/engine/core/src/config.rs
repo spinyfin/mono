@@ -129,13 +129,13 @@ pub const COORDINATOR_ACP_ADAPTER_CMD_ENV: &str = "BOSS_COORDINATOR_ACP_ADAPTER_
 
 /// Environment override for the orphan-process reaper mode (`off`, `log-only`,
 /// or `enforce`). When unset, live feature flags (`orphan_process_reaper` and
-/// `orphan_process_reaper_enforce`) decide the mode (`log-only` by default).
+/// `orphan_process_reaper_enforce`) decide the mode (`enforce` by default).
 pub const ORPHAN_PROCESS_REAPER_MODE_ENV: &str = "BOSS_ORPHAN_PROCESS_REAPER_MODE";
 
 /// Environment override for the workspace Claude scratch-tree sweeper mode
 /// (`off`, `log-only`, or `enforce`). When unset, live feature flags
 /// (`orphan_scratch_tree_sweep` and `orphan_scratch_tree_sweep_enforce`) decide
-/// the mode (`log-only` by default).
+/// the mode (`enforce` by default).
 pub const ORPHAN_SCRATCH_TREE_SWEEP_MODE_ENV: &str = "BOSS_ORPHAN_SCRATCH_TREE_SWEEP_MODE";
 
 /// Operating mode for the orphan-process reaper and scratch-tree sweeper.
@@ -143,12 +143,12 @@ pub const ORPHAN_SCRATCH_TREE_SWEEP_MODE_ENV: &str = "BOSS_ORPHAN_SCRATCH_TREE_S
 pub enum ReaperMode {
     /// Disabled: neither scans nor logs.
     Off,
-    /// Dry-run audit (the default when enabled): records every candidate
-    /// process or scratch-tree path with attribution and reason, acting on none.
-    #[default]
+    /// Dry-run audit: records every candidate process or scratch-tree path with
+    /// attribution and reason, acting on none.
     LogOnly,
-    /// Active cleanup: signals verified orphan processes or deletes unoccupied
-    /// scratch trees of unleased/removed workspaces.
+    /// Active cleanup (the default when enabled): signals verified orphan
+    /// processes or deletes unoccupied scratch trees of removed workspaces.
+    #[default]
     Enforce,
 }
 
@@ -349,13 +349,13 @@ pub struct WorkConfig {
     /// Optional environment override for the orphan-process reaper mode
     /// ([`ORPHAN_PROCESS_REAPER_MODE_ENV`]). `None` defers to live feature
     /// flags (`orphan_process_reaper` / `orphan_process_reaper_enforce`), which
-    /// default to [`ReaperMode::LogOnly`].
+    /// default to [`ReaperMode::Enforce`].
     pub orphan_process_reaper_mode: Option<ReaperMode>,
     /// Optional environment override for the workspace scratch-tree sweeper
     /// mode ([`ORPHAN_SCRATCH_TREE_SWEEP_MODE_ENV`]). `None` defers to live
     /// feature flags (`orphan_scratch_tree_sweep` /
     /// `orphan_scratch_tree_sweep_enforce`), which default to
-    /// [`ReaperMode::LogOnly`].
+    /// [`ReaperMode::Enforce`].
     pub orphan_scratch_tree_sweep_mode: Option<ReaperMode>,
 }
 

@@ -19,16 +19,20 @@ fn leaseless_terminal_execution(db: &WorkDb, name: &str) -> WorkExecution {
 }
 
 #[tokio::test]
-async fn default_log_only_mode_logs_leaseless_escaped_jobs_without_signalling_them() {
+async fn log_only_mode_logs_leaseless_escaped_jobs_without_signalling_them() {
     let logs = crate::test_support::log_capture::install();
     let (_dir, db) = open_db();
     let execution = leaseless_terminal_execution(&db, "leaseless-log-only");
     let elsewhere = tempfile::TempDir::new().unwrap();
     let nohup = spawn_escaped(Escape::Nohup, elsewhere.path(), Some(&execution.id));
 
-    reap_leaseless_run_processes(&db, &execution).await;
+    with_scoped_policy(
+        OrphanReaperPolicy::fixed(ReaperMode::LogOnly, ReaperMode::LogOnly),
+        reap_leaseless_run_processes(&db, &execution),
+    )
+    .await;
 
-    assert!(nohup.is_alive(), "log-only default must not signal escaped jobs");
+    assert!(nohup.is_alive(), "log-only mode must not signal escaped jobs");
     let text = String::from_utf8_lossy(&logs.lock()).into_owned();
     assert!(
         text.contains("would_kill") && text.contains(&execution.id) && text.contains(&nohup.pid().to_string()),
@@ -42,7 +46,7 @@ async fn default_log_only_mode_logs_leaseless_escaped_jobs_without_signalling_th
 }
 
 #[tokio::test]
-async fn enforce_mode_stops_escaped_jobs_of_a_finished_run_without_a_lease() {
+async fn default_enforce_mode_stops_escaped_jobs_of_a_finished_run_without_a_lease() {
     let (_dir, db) = open_db();
     let execution = leaseless_terminal_execution(&db, "leaseless");
     let elsewhere = tempfile::TempDir::new().unwrap();
@@ -50,11 +54,7 @@ async fn enforce_mode_stops_escaped_jobs_of_a_finished_run_without_a_lease() {
     let setsid = spawn_escaped(Escape::Setsid, elsewhere.path(), Some(&execution.id));
     let other_run = spawn_escaped(Escape::Nohup, elsewhere.path(), Some("exec_another_run"));
 
-    with_scoped_policy(
-        OrphanReaperPolicy::fixed(ReaperMode::Enforce, ReaperMode::LogOnly),
-        reap_leaseless_run_processes(&db, &execution),
-    )
-    .await;
+    reap_leaseless_run_processes(&db, &execution).await;
 
     assert!(nohup.exited_within(Duration::from_secs(5)), "nohup job survived");
     assert!(setsid.exited_within(Duration::from_secs(5)), "new-session job survived");
