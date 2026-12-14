@@ -501,6 +501,68 @@ enum BossCardStatusCapture {
             detail: "Boss fixed the merge conflict. Start AI review of the latest changes before merging.",
             tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "start_review"
         )
+
+        var conflictRunning = baseTask(id: "mp-conflict-running", name: "Conflict fix pending", number: 4276)
+        conflictRunning.prMergeableState = "conflicting"
+        conflictRunning.status = "blocked"
+        conflictRunning.blockedReason = "merge_conflict"
+        conflictRunning.mergeQueueState = "resolving_conflicts"
+        conflictRunning.mergeIntent = WorkMergeIntent(status: "active")
+        conflictRunning.blockedStatusSummary = StatusReasonSummary(
+            tone: "pending", summary: "Boss is resolving a merge conflict", nextActor: "boss"
+        )
+        conflictRunning.reviewBlockedReason = "Boss is resolving a merge conflict"
+        conflictRunning.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: resolving conflicts",
+            detail: "Boss is fixing the merge conflict. You do not need to do anything yet.",
+            tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
+        )
+        let conflictRunningContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", showsTerminalButton: true,
+            showsMergeWhenReady: conflictRunning.isMergeWhenReadyEligible
+        )
+
+        var conflictFailed = baseTask(id: "mp-conflict-failed", name: "Conflict fix failed", number: 4277)
+        conflictFailed.prMergeableState = "conflicting"
+        conflictFailed.status = "blocked"
+        conflictFailed.blockedReason = "merge_conflict"
+        conflictFailed.mergeIntent = WorkMergeIntent(status: "active")
+        conflictFailed.blockedStatusSummary = StatusReasonSummary(
+            tone: "attention", summary: "Blocked: conflict fix failed", nextActor: "human"
+        )
+        conflictFailed.reviewBlockedReason = "Blocked: conflict fix failed — request merge to retry the conflict fix"
+        conflictFailed.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: conflict fix failed",
+            detail: "Automatic conflict fix failed (failed: product_decision_required) on “Resolve merge conflict against main”.\nRequest merge to retry the conflict fix.",
+            tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge",
+            retryConflictFix: true
+        )
+        let conflictFailedContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", showsTerminalButton: true,
+            showsMergeWhenReady: conflictFailed.isMergeWhenReadyEligible
+        )
+
+        var conflictRetried = baseTask(id: "mp-conflict-retried", name: "Conflict fix running", number: 4278)
+        conflictRetried.prMergeableState = "conflicting"
+        conflictRetried.status = "blocked"
+        conflictRetried.blockedReason = "merge_conflict"
+        conflictRetried.mergeQueueState = "resolving_conflicts"
+        conflictRetried.hasInProgressRevision = true
+        conflictRetried.mergeIntent = WorkMergeIntent(status: "active")
+        conflictRetried.blockedStatusSummary = StatusReasonSummary(
+            tone: "pending", summary: "Boss is resolving a merge conflict", nextActor: "boss"
+        )
+        conflictRetried.reviewBlockedReason = "Boss is resolving a merge conflict"
+        conflictRetried.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: resolving conflicts",
+            detail: "Boss is fixing the merge conflict (Resolve merge conflict against main is running). You do not need to do anything yet.",
+            tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you.",
+            runningRevisionID: "rev-conflict-4278"
+        )
+        let conflictRetriedContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", showsTerminalButton: true,
+            showsMergeWhenReady: conflictRetried.isMergeWhenReadyEligible
+        )
         return [
             ("0. In GitHub merge queue", WorkCardSnapshot.build(task: queued, context: defaultContext)),
             ("1. Findings addressed by R1 (clean head)", WorkCardSnapshot.build(task: addressed, context: addressedContext)),
@@ -517,6 +579,9 @@ enum BossCardStatusCapture {
             ("10. Waiting on Boss", WorkCardSnapshot.build(task: revising, context: defaultContext)),
             ("11. Waiting on required checks", WorkCardSnapshot.build(task: checks, context: defaultContext)),
             ("12. Unreviewed conflict fix: start AI review", WorkCardSnapshot.build(task: needsReview, context: defaultContext)),
+            ("13. Conflict fix pending; Boss is resolving", WorkCardSnapshot.build(task: conflictRunning, context: conflictRunningContext)),
+            ("14. Conflict fix failed; merge retries it", WorkCardSnapshot.build(task: conflictFailed, context: conflictFailedContext)),
+            ("15. Conflict fix running; show that revision", WorkCardSnapshot.build(task: conflictRetried, context: conflictRetriedContext)),
         ]
     }
 
@@ -555,13 +620,17 @@ enum BossCardStatusCapture {
             guard let blockerState else { return true }
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
-        let captureHeight: CGFloat = capabilityState != nil ? 620 : blockerState == nil ? 3800 : 430
-        let mergeActions = WorkMergeActionHandlers(startReview: {}, requestMerge: {})
+        let captureHeight: CGFloat = capabilityState != nil ? 620 : blockerState == nil ? 4600 : 430
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
             ForEach(Array(items.enumerated()), id: \.offset) { index, pair in
                 let (heading, snap) = pair
                 let mergeStatus = snap.statuses.first { $0.id == .merge }!
+                let mergeActions = WorkMergeActionHandlers(
+                    startReview: {},
+                    requestMerge: snap.showsMergeWhenReady ? {} : nil,
+                    openRunningRevision: mergeStatus.runningRevisionID != nil ? {} : nil
+                )
                 HStack(alignment: .top, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)

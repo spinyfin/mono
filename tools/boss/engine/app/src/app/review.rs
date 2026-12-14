@@ -181,8 +181,9 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
             );
             return;
         }
-        let is_conflict_blocked =
-            task_status == TaskStatus::Blocked && blocked_reason.as_deref() == Some("merge_conflict");
+        let is_conflict_blocked = task_status == TaskStatus::Blocked
+            && blocked_reason.as_deref() == Some("merge_conflict")
+            && pr_mergeable_state.as_deref() != Some("mergeable");
         let ci_blocked_reason = if is_conflict_blocked {
             None
         } else if task_status == TaskStatus::InReview {
@@ -233,35 +234,53 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 return;
             }
         };
+        // When a merge press retries a parked conflict-fix revision, exclude
+        // that very revision from the "Merge anyway?" confirmation prompt so
+        // the owner is not asked to confirm merging past the fix being re-run.
+        let is_known_conflict = task_status == TaskStatus::InReview
+            && ci_blocked_reason.is_none()
+            && pr_mergeable_state.as_deref() == Some("conflicting");
+        let retry_conflict_revision_id = if is_conflict_blocked || is_known_conflict {
+            super::review_conflict_merge::parked_conflict_revision_to_retry(&work_db, &work_item_id)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         // The open revisions the person confirmed with this request. They are
         // stored with the request only once it is about to reach GitHub, so
         // every refusal before that point leaves nothing behind.
         let confirmed_now = match work_db.open_merge_revisions(&work_item_id) {
-            Ok(revisions) if revisions.iter().any(|revision| !confirmed_revisions.contains(revision)) => {
-                tracing::info!(%work_item_id, %request_id, revision_count = revisions.len(), "merge confirmation required: open revisions");
-                if let Err(err) = work_db.record_merge_observation(
-                    &work_item_id,
-                    "confirmation_required",
-                    "open_revisions",
-                    (
-                        "engine",
-                        "engine_internal",
-                        "handle_merge_when_ready:open_merge_revisions",
-                    ),
-                ) {
-                    tracing::warn!(?err, %work_item_id, "could not record merge confirmation observation");
+            Ok(mut revisions) => {
+                if let Some(ref retry_id) = retry_conflict_revision_id {
+                    revisions.retain(|revision| revision.id != *retry_id);
                 }
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::MergeConfirmationRequired {
-                        work_item_id,
-                        revisions,
-                    },
-                );
-                return;
+                if revisions.iter().any(|revision| !confirmed_revisions.contains(revision)) {
+                    tracing::info!(%work_item_id, %request_id, revision_count = revisions.len(), "merge confirmation required: open revisions");
+                    if let Err(err) = work_db.record_merge_observation(
+                        &work_item_id,
+                        "confirmation_required",
+                        "open_revisions",
+                        (
+                            "engine",
+                            "engine_internal",
+                            "handle_merge_when_ready:open_merge_revisions",
+                        ),
+                    ) {
+                        tracing::warn!(?err, %work_item_id, "could not record merge confirmation observation");
+                    }
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::MergeConfirmationRequired {
+                            work_item_id,
+                            revisions,
+                        },
+                    );
+                    return;
+                }
+                revisions
             }
-            Ok(revisions) => revisions,
             Err(err) => {
                 refuse_merge_when_ready(
                     &sink,

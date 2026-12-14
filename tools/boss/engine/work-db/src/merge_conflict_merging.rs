@@ -11,7 +11,8 @@ pub(crate) const SUPERSEDED_STALE_HEAD: &str = "superseded_stale_head";
 pub(crate) const HANDED_OFF_TO_REVISION_REASON: &str = "Conflict resolution needs a revision";
 
 /// Reason passed to [`stop`] when repeated conflict attempts trip the churn cap.
-pub(crate) const CHURN_STOPPED_REASON: &str = "Conflict resolution stopped after repeated attempts — needs a human";
+pub(crate) const CHURN_STOPPED_REASON: &str =
+    "Conflict resolution stopped after repeated attempts — request merge to retry the conflict fix";
 
 /// Reason passed to [`stop`] when a completed mechanical repair hands back to
 /// its merge intent while required checks settle.
@@ -35,7 +36,9 @@ pub fn human_reason(reason: &str) -> String {
         "manual_abandon" => "conflict resolution was stopped manually",
         SUPERSEDED_STALE_HEAD => "the branch changed during conflict resolution",
         "lockfile_regeneration_failed" => "couldn't regenerate the lockfile",
-        crate::CHURN_GUARD_REASON => "conflict resolution stopped after repeated attempts — needs a human",
+        crate::CHURN_GUARD_REASON => {
+            "conflict resolution stopped after repeated attempts — request merge to retry the conflict fix"
+        }
         crate::REPEATED_DECLARED_BLOCKER_REASON => "conflict resolution hit the same blocker twice",
         _ => "conflict resolution didn't finish",
     }

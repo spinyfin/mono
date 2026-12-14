@@ -1230,7 +1230,7 @@ async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
-                message.contains("rebase it manually"),
+                message.contains("automatic rebasing is disabled"),
                 "unexpected refusal message: {message}"
             );
             assert_plain_merge_message(&message);
@@ -2533,7 +2533,9 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
             RefusalCase::LockfileRegenerationFailed => {
                 assert_eq!(
                     task.blocked_detail.as_deref(),
-                    Some("This PR's lockfile could not be updated; resolve it manually and try merging again.")
+                    Some(
+                        "This PR's lockfile could not be updated automatically; request merge to retry the conflict fix."
+                    )
                 );
                 let reasons: Vec<String> = state
                     .work_db

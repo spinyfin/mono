@@ -786,8 +786,8 @@ final class MarkdownDocumentChromeTests: XCTestCase {
     }
 
     /// A task routed into Review only because it is `blocked` on a
-    /// non-CI review-phase reason (`merge_conflict`) must not render the
-    /// Merge When Ready control — `WorkTask.isMergeWhenReadyEligible` is
+    /// non-eligible review-phase reason (`review_feedback`) must not render
+    /// the Merge When Ready control — `WorkTask.isMergeWhenReadyEligible` is
     /// `false` here even though `boardColumn == .review`, and the header
     /// must be narrower than the same task made eligible, since the
     /// control is the only thing in the header's trailing `HStack` slot.
@@ -795,7 +795,7 @@ final class MarkdownDocumentChromeTests: XCTestCase {
         let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         var blocked = Self.makeReviewGuideTestTask(id: "task_1")
         blocked.status = "blocked"
-        blocked.blockedReason = "merge_conflict"
+        blocked.blockedReason = "review_feedback"
         XCTAssertEqual(blocked.boardColumn, .review)
         XCTAssertFalse(blocked.isMergeWhenReadyEligible)
         model.taskIndexByID = [blocked.id: blocked]

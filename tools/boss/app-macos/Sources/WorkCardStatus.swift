@@ -222,6 +222,10 @@ struct WorkCardStatus: Equatable, Identifiable {
     var waitsOnPerson: Bool = false
     /// Merge only: the step the popover offers the person.
     var mergeAction: WorkMergePopoverAction? = nil
+    /// Merge only: true when pressing `requestMerge` retries a failed or paused conflict fix.
+    var retryConflictFix: Bool = false
+    /// Merge only: work-item id of the running conflict-fix revision while Boss is resolving conflicts.
+    var runningRevisionID: String? = nil
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -835,6 +839,8 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.waitsOnPerson = status.nextActor == "human"
             result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
                 ?? (status.requestMerge ? .requestMerge : nil)
+            result.retryConflictFix = status.retryConflictFix
+            result.runningRevisionID = status.runningRevisionID
             let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
             if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
                 || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",

@@ -542,11 +542,7 @@ async fn genuinely_dead_fourth_attempt_clears_in_progress_flag_and_surfaces_need
     );
     let blocking = parent.merge_blocking_state.expect("must have merge_blocking_state");
     assert_eq!(blocking.kind, boss_protocol::MERGE_BLOCKING_KIND_CONFLICT);
-    assert!(
-        blocking.badge_label.contains("needs a human"),
-        "{}",
-        blocking.badge_label
-    );
+    assert!(blocking.badge_label.contains("fix failed"), "{}", blocking.badge_label);
     let stopped_attentions: Vec<_> = db
         .list_attention_items_for_work_item(&chore)
         .unwrap()

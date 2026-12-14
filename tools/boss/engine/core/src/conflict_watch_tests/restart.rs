@@ -36,7 +36,7 @@ fn assert_no_stop(db: &WorkDb, chore: &str) {
     assert!(
         parent
             .merge_blocking_state
-            .is_none_or(|state| !state.badge_label.contains("needs a human"))
+            .is_none_or(|state| !state.badge_label.contains("fix failed"))
     );
 }
 
@@ -181,13 +181,7 @@ async fn restart_does_not_erase_genuine_exhaustion_and_card_requires_human_actio
             .unwrap()
             .contains("repeated unsuccessful attempts")
     );
-    assert!(
-        parent
-            .merge_blocking_state
-            .unwrap()
-            .badge_label
-            .contains("needs a human")
-    );
+    assert!(parent.merge_blocking_state.unwrap().badge_label.contains("fix failed"));
     assert!(db.active_conflict_resolution_for_work_item(&chore).unwrap().is_none());
     assert_eq!(
         db.get_conflict_resolution(&orphan.id)

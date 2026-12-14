@@ -16,9 +16,16 @@ enum WorkMergePopoverAction: String, CaseIterable {
     /// Label of the popover button. The pull request is opened by the link
     /// the popover already carries, so that step adds no second control.
     var buttonTitle: String? {
+        buttonTitle(retryConflictFix: false)
+    }
+
+    /// Label of the popover button, using the engine's explicit
+    /// `retryConflictFix` flag when merge retries a failed or paused conflict fix.
+    func buttonTitle(retryConflictFix: Bool) -> String? {
         switch self {
         case .startReview: "Start AI review"
-        case .requestMerge: "Request merge"
+        case .requestMerge:
+            retryConflictFix ? "Merge (retries the conflict fix)" : "Request merge"
         case .openPullRequest: nil
         case .openRevision: "Show revisions"
         case .readReviewFindings: "Read findings"
@@ -41,6 +48,9 @@ struct WorkMergeActionHandlers {
     /// Records that the confirmation is on screen, before it is answered.
     var willConfirmMergeRequest: (() -> Void)? = nil
     var openRevision: (() -> Void)? = nil
+    /// Opens the conflict-fix revision the engine named on merge status
+    /// (`runningRevisionID`), not the highest-sequence open descendant.
+    var openRunningRevision: (() -> Void)? = nil
     var readReviewFindings: (() -> Void)? = nil
     var unpark: (() -> Void)? = nil
     var unparkProject: (() -> Void)? = nil
@@ -70,6 +80,7 @@ struct WorkMergeActionHandlers {
             requestMerge: wrap(requestMerge),
             willConfirmMergeRequest: willConfirmMergeRequest,
             openRevision: wrap(openRevision),
+            openRunningRevision: wrap(openRunningRevision),
             readReviewFindings: wrap(readReviewFindings),
             unpark: wrap(unpark),
             unparkProject: wrap(unparkProject),

@@ -132,19 +132,36 @@ fn assert_badges_agree_on_restart(card: &Task) {
     assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_CONFLICT);
     assert_eq!(blocking.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     let next_step = blocking.next_step.as_deref().unwrap();
-    assert!(next_step.contains("Resolve merge conflict against main"), "{next_step}");
-    assert!(next_step.contains(start_paths), "{next_step}");
+    assert!(
+        next_step.contains("request merge to retry the conflict fix"),
+        "{next_step}"
+    );
     assert!(
         blocking.tooltip.contains("failed: product_decision_required"),
         "{}",
         blocking.tooltip
     );
+    assert!(
+        blocking.tooltip.contains("Resolve merge conflict against main"),
+        "{}",
+        blocking.tooltip
+    );
 
     let merge = card.merge_popover_status.as_ref().expect("merge popover");
-    assert_eq!(merge.summary, "Merge: conflict needs attention");
+    assert_eq!(merge.summary, "Merge: conflict fix failed");
     assert_eq!(merge.tone, "attention");
+    assert_eq!(
+        merge.action.as_deref(),
+        Some(boss_protocol::MERGE_POPOVER_ACTION_REQUEST_MERGE)
+    );
     assert!(!merge.detail.contains("Boss is fixing"), "{}", merge.detail);
-    assert!(merge.detail.contains(start_paths), "{}", merge.detail);
+    assert!(
+        merge.detail.contains("Request merge to retry the conflict fix"),
+        "{}",
+        merge.detail
+    );
+    assert!(!merge.detail.contains(start_paths), "{}", merge.detail);
+    assert!(!merge.detail.contains("compare both versions"), "{}", merge.detail);
 
     let revision = card.in_progress_revision_status.as_ref().expect("revision badge");
     assert_eq!(revision.tone, "attention");

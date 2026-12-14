@@ -494,6 +494,8 @@ mod tests {
             next_actor: None,
             next_step: None,
             popover_title: None,
+            conflict_fix_failed: false,
+            active_revision_id: None,
         }));
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }
@@ -602,6 +604,8 @@ mod tests {
             next_actor: None,
             next_step: None,
             popover_title: None,
+            conflict_fix_failed: false,
+            active_revision_id: None,
         })
     }
 
@@ -652,6 +656,8 @@ mod tests {
             next_actor: None,
             next_step: None,
             popover_title: None,
+            conflict_fix_failed: false,
+            active_revision_id: None,
         }));
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
         assert!(t.ready_for_review);
@@ -672,6 +678,8 @@ mod tests {
             next_actor: None,
             next_step: None,
             popover_title: None,
+            conflict_fix_failed: false,
+            active_revision_id: None,
         }));
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }
@@ -959,7 +967,7 @@ mod tests {
     #[test]
     fn blocked_causes_publish_actions_and_unknown_causes_do_not_block() {
         for (cause, action) in [
-            ("merge_conflict", "resolve the conflict"),
+            ("merge_conflict", "request merge so Boss can resolve the conflict"),
             ("ci_failure", "retry or fix"),
             ("ci_failure_exhausted", "grant another attempt or fix"),
             ("review_feedback", "address the feedback"),
@@ -1131,5 +1139,57 @@ mod tests {
             task.review_card_summary.as_deref(),
             Some("Review before merging: check changes in 2 files")
         );
+    }
+
+    #[test]
+    fn merge_conflict_review_reason_follows_attempt_state() {
+        use boss_protocol::{MERGE_BLOCKING_KIND_CONFLICT, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MergeBlockingState};
+        let mut task = ready_card();
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some("merge_conflict".into());
+        task.blocked_status_summary = Some(Box::new(
+            boss_protocol::StatusReasonSummary::builder()
+                .tone("pending")
+                .summary("Boss is resolving a merge conflict")
+                .build(),
+        ));
+        task.merge_blocking_state = Some(Box::new(MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned(),
+            badge_label: "Resolving conflict".to_owned(),
+            status_line: "Resolving merge conflict".to_owned(),
+            tooltip: "Boss is handling this merge conflict automatically.".to_owned(),
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
+            conflict_fix_failed: false,
+            active_revision_id: None,
+        }));
+        attach_review_card(&mut task, None);
+        assert_eq!(
+            task.review_blocked_reason.as_deref(),
+            Some("Boss is resolving a merge conflict")
+        );
+
+        task.merge_blocking_state = Some(Box::new(MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
+            badge_label: "Conflict — fix failed".to_owned(),
+            status_line: "Automatic conflict fix failed".to_owned(),
+            tooltip: "Automatic conflict fix failed.".to_owned(),
+            next_actor: None,
+            next_step: Some("Your action: request merge to retry the conflict fix.".to_owned()),
+            popover_title: None,
+            conflict_fix_failed: true,
+            active_revision_id: None,
+        }));
+        task.blocked_status_summary = Some(Box::new(
+            boss_protocol::StatusReasonSummary::builder()
+                .tone("attention")
+                .summary("Blocked: conflict fix failed")
+                .build(),
+        ));
+        attach_review_card(&mut task, None);
+        let reason = task.review_blocked_reason.as_deref().unwrap();
+        assert!(reason.contains("conflict fix failed"), "{reason}");
+        assert!(reason.contains("request merge to retry the conflict fix"), "{reason}");
     }
 }
