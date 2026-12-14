@@ -428,6 +428,8 @@ final class CoordinatorChatFollowTests: XCTestCase {
         defer { window.contentView = nil }
         settle(host)
         let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        // Let the initial queued follow finish before driving the history gesture.
+        assertAtBottom(scroll)
         for delta: Int32 in [100_000, -100_000] {
             let phases = probe.nonIdleScrollPhases
             try CoordinatorChatPerformanceFixture.scroll(scroll, delta: delta)

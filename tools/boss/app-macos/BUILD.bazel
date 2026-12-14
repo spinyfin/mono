@@ -340,6 +340,7 @@ _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS = [
     "Tests/BossTests/CoordinatorChatFollowTests.swift",
     "Tests/BossTests/CoordinatorChatLiveTraceTests.swift",
     "Tests/BossTests/CoordinatorChatResizeTests.swift",
+    "Tests/BossTests/CoordinatorChatScrollIntentTests.swift",
     "Tests/BossTests/CoordinatorChatTurnEndFollowTests.swift",
 ]
 
