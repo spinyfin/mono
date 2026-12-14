@@ -3,6 +3,9 @@ use boss_protocol::{ExperimentGateProjection, ExperimentHealth};
 
 pub(super) fn lines(health: &ExperimentHealth, tz: &DisplayTz) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(balance) = &health.balance {
+        lines.extend(balance_lines(balance));
+    }
     for cohort in std::iter::once(&health.overall).chain(&health.by_driver) {
         let label = cohort.driver.as_deref().unwrap_or("overall");
         let ratio = &cohort.sample_ratio;
@@ -47,6 +50,34 @@ pub(super) fn lines(health: &ExperimentHealth, tz: &DisplayTz) -> Vec<String> {
         }
     }
     lines.push("  Projections assume the observed arrival rate of each gate sample continues; repeated runs do not advance family gates. Per-driver family counts use first-launched driver; qualifying event counts use the stage run's launch driver. Eligibility rates exclude unmeasured runs and use the measured span when legacy data exists. SRM uses enrolled families and the current configured split; historical split changes can explain a warning.".into());
+    lines
+}
+
+fn balance_lines(balance: &boss_protocol::ExperimentBalance) -> Vec<String> {
+    let mut lines =
+        vec!["  Balance checks: enrolled families before PR/stage exclusions; warnings do not withhold deltas.".into()];
+    for (dimension, groups) in [
+        ("first-launch driver", &balance.by_first_driver),
+        ("product", &balance.by_product),
+    ] {
+        if groups.is_empty() {
+            lines.push(format!("    Balance by {dimension}: no enrolled families."));
+        }
+        for group in groups {
+            let ratio = &group.sample_ratio;
+            let label = match &group.key {
+                Some(key) if key != &group.label => format!("{} ({key})", group.label),
+                _ => group.label.clone(),
+            };
+            let p = ratio
+                .two_sided_p_value
+                .map(|p| format!("{p:.6}"))
+                .unwrap_or_else(|| "unknown".into());
+            lines.push(format!("    Balance by {dimension} — {label}: treatment {} / control {}; expected {:.0}% treatment; two-sided binomial p={p}{}",
+                ratio.treatment_families, ratio.control_families, ratio.expected_treatment_share * 100.0,
+                if ratio.warning { " — WARNING: imbalance (p < 0.01)" } else { "" }));
+        }
+    }
     lines
 }
 
@@ -103,6 +134,39 @@ fn projection(gate: &ExperimentGateProjection, tz: &DisplayTz) -> String {
             "{progress}; not projected: {}",
             gate.not_projected_reason.as_deref().unwrap_or("rate unknown")
         ),
+    }
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use super::*;
+
+    #[test]
+    fn subgroup_warnings_counts_and_unknown_values_are_rendered() {
+        let balance: boss_protocol::ExperimentBalance = serde_json::from_value(serde_json::json!({
+            "by_first_driver": [{"key":"codex", "label":"codex", "sample_ratio": {
+                "treatment_families":26, "control_families":57, "expected_treatment_share":0.5,
+                "two_sided_p_value":0.00087755178, "warning":true}}],
+            "by_product": [{"key":"product-a", "label":"A", "sample_ratio": {
+                "treatment_families":11, "control_families":0, "expected_treatment_share":1.0,
+                "two_sided_p_value":null, "warning":false}}]
+        }))
+        .unwrap();
+        let lines = balance_lines(&balance).join("\n");
+        assert!(lines.contains("first-launch driver — codex: treatment 26 / control 57"));
+        assert!(lines.contains("p=0.000878 — WARNING: imbalance (p < 0.01)"));
+        assert!(lines.contains(
+            "product — A (product-a): treatment 11 / control 0; expected 100% treatment; two-sided binomial p=unknown"
+        ));
+        assert_eq!(lines.matches("WARNING").count(), 1);
+        assert!(
+            balance_lines(&boss_protocol::ExperimentBalance {
+                by_first_driver: vec![],
+                by_product: vec![]
+            })
+            .iter()
+            .any(|line| line.contains("Balance by product: no enrolled families"))
+        );
     }
 }
 

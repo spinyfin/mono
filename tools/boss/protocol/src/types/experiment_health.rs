@@ -3,8 +3,26 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentHealth {
+    /// Standing checks on enrolled families, before PR/stage outcome exclusions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<ExperimentBalance>,
     pub overall: ExperimentCohortHealth,
     pub by_driver: Vec<ExperimentCohortHealth>,
+}
+
+/// Separate sample-ratio checks within each observed population group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentBalance {
+    pub by_first_driver: Vec<ExperimentBalanceGroup>,
+    pub by_product: Vec<ExperimentBalanceGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentBalanceGroup {
+    /// Stable product id or driver slug; absent for unknown metadata.
+    pub key: Option<String>,
+    pub label: String,
+    pub sample_ratio: ExperimentSampleRatio,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -329,6 +329,9 @@ pub struct FamilyEnrolmentRecord {
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct FamilyOutcomeRecord {
+    /// Current product of the family root; absent when unavailable.
+    pub product_id: Option<String>,
+    pub product_name: Option<String>,
     /// Why this ledger family is excluded from PR outcomes (`no_pr` or `deleted`).
     pub exclusion: Option<String>,
     /// The chain root work item.

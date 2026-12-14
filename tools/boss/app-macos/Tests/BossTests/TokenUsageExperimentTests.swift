@@ -6,6 +6,36 @@ import XCTest
 /// transitions to Breakdown and Over time.
 final class TokenUsageExperimentTests: XCTestCase {
 
+    func testBalanceWireCompatibilityAndWarningFormatting() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let data = Data(#"{"by_first_driver":[{"key":"codex","label":"codex","sample_ratio":{"treatment_families":26,"control_families":57,"expected_treatment_share":0.5,"two_sided_p_value":0.00087755178,"warning":true}}],"by_product":[{"key":"product-a","label":"Same name","sample_ratio":{"treatment_families":11,"control_families":0,"expected_treatment_share":1,"two_sided_p_value":null,"warning":false}}]}"#.utf8)
+        let balance = try decoder.decode(ExperimentBalance.self, from: data)
+        let driver = try XCTUnwrap(balance.byFirstDriver.first)
+        XCTAssertTrue(driver.sampleRatio.warning)
+        XCTAssertEqual(driver.summary, "Treatment 26 / Control 57 · expected 50% treatment · two-sided binomial p=0.000878")
+        let product = try XCTUnwrap(balance.byProduct.first)
+        XCTAssertEqual(product.displayLabel, "Same name (product-a)")
+        XCTAssertTrue(product.summary.hasSuffix("p=unknown"))
+        XCTAssertFalse(product.sampleRatio.warning)
+        var snapshot = ExperimentComparisonBuilder.previewSnapshotForHealth()
+        XCTAssertNil(snapshot.health?.balance, "Older reports omit standing balance checks")
+        snapshot.health?.balance = balance
+        XCTAssertEqual(snapshot.health?.balance?.byFirstDriver.first?.sampleRatio.controlFamilies, 57)
+        let empty = try decoder.decode(ExperimentBalance.self, from: Data(#"{"by_first_driver":[],"by_product":[]}"#.utf8))
+        XCTAssertTrue(empty.byProduct.isEmpty)
+    }
+
+    func testStandingDriverDeltaSummaryPreservesComparabilityAndUnknowns() throws {
+        let snapshot = ExperimentComparisonBuilder.previewSnapshotForDeltaColors()
+        let claude = try XCTUnwrap(snapshot.driverBreakdowns.first { $0.driver == "claude" })
+        let codex = try XCTUnwrap(snapshot.driverBreakdowns.first { $0.driver == "codex" })
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: "outcome-merge-rate", driver: claude), "+10.0 pp")
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: "missing-metric", driver: claude), "unknown")
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: "outcome-estimated-usd-per-family", driver: claude), "— unknown")
+        XCTAssertEqual(ExperimentDriverDeltaSummary.deltaText(rowID: "outcome-merge-rate", driver: codex), "not comparable")
+    }
+
     func testVerdictTitlesCoverEveryWireStateAndUnknownFallback() throws {
         let cases = [
             ("too_early", "Too early"),

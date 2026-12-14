@@ -487,6 +487,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
         text.contains("first launch on claude: Delta (treatment - control): estimated cost/merged family -$0.40"),
         "{text}"
     );
+    assert!(text.contains("Stratified deltas by first-launch driver (treatment - control):"));
     assert!(
         text.contains("first launch on codex: Not comparable: control has 2 families; need 15."),
         "{text}"

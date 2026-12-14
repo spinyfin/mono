@@ -310,6 +310,8 @@ fn drop_temp_family_roots(conn: &Connection) -> Result<()> {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct LedgerFamily {
+    product_id: Option<String>,
+    product_name: Option<String>,
     exclusion: Option<String>,
     root: String,
     opened_at_epoch_s: Option<i64>,
@@ -601,6 +603,8 @@ fn map_ledger_family(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerFamily> 
         merged_at: row.get(4)?,
         first_green_at_epoch_s: row.get::<_, Option<String>>(5)?.and_then(|at| at.parse::<i64>().ok()),
         exclusion: row.get(6)?,
+        product_id: row.get(7)?,
+        product_name: row.get(8)?,
     })
 }
 
@@ -616,8 +620,9 @@ fn read_family_outcomes_impl(
         .prepare(
             "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at,
                     CASE WHEN root.deleted_at IS NOT NULL THEN 'deleted'
-                         WHEN root.pr_url IS NULL THEN 'no_pr' END
+                         WHEN root.pr_url IS NULL THEN 'no_pr' END, root.product_id, product.name
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
+             LEFT JOIN products product ON product.id = root.product_id
              WHERE (?1 IS NULL OR CAST(o.opened_at AS INTEGER) >= ?1)
                AND (?2 IS NULL OR CAST(o.opened_at AS INTEGER) < ?2)
              ORDER BY CAST(o.opened_at AS INTEGER), o.work_item_id",
@@ -655,8 +660,9 @@ pub(crate) fn read_family_outcomes_for_roots(
         .prepare(
             "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at,
                     CASE WHEN root.deleted_at IS NOT NULL THEN 'deleted'
-                         WHEN root.pr_url IS NULL THEN 'no_pr' END
+                         WHEN root.pr_url IS NULL THEN 'no_pr' END, root.product_id, product.name
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
+             LEFT JOIN products product ON product.id = root.product_id
              WHERE o.work_item_id IN (SELECT value FROM json_each(?1))
              ORDER BY CAST(o.opened_at AS INTEGER), o.work_item_id",
         )?
@@ -945,6 +951,8 @@ fn read_family_outcomes_for_ledger(
                 ci_fix_revisions.remove(&root).unwrap_or(0) + ci_remediation_execs.remove(&root).unwrap_or(0);
             FamilyOutcomeRecord::builder()
                 .family_root(&root)
+                .maybe_product_id(family.product_id)
+                .maybe_product_name(family.product_name)
                 .maybe_exclusion(family.exclusion)
                 .maybe_opened_at_epoch_s(family.opened_at_epoch_s)
                 .maybe_first_driver(family.first_driver)

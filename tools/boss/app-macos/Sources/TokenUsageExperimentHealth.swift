@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ExperimentHealth: Codable, Equatable, Hashable, Sendable {
+    var balance: ExperimentBalance? = nil
     var overall: ExperimentCohortHealth
     var byDriver: [ExperimentCohortHealth]
 }
