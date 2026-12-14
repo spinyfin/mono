@@ -2061,6 +2061,7 @@ dependencies = [
  "boss-engine-driver",
  "boss-engine-network-verification",
  "boss-engine-utils",
+ "boss-github",
  "boss-protocol",
  "boss-work-db",
  "rusqlite",

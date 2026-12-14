@@ -106,3 +106,39 @@ async fn run_one_pass_for_product_returns_none_for_unbound_product() {
         run_one_pass_for_product(&db, &registry, &metrics, &product.id, &noop_pub(), &ambient_resolver()).await;
     assert!(result.is_none(), "unbound product should return None");
 }
+
+#[tokio::test]
+async fn paused_credentials_skip_both_reconcile_routes_without_auth_failure_metrics() {
+    struct PausedResolver;
+    #[async_trait]
+    impl TrackerCredentialResolver for PausedResolver {
+        async fn resolve(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> std::result::Result<TrackerCredential, TrackerCredentialError> {
+            Err(TrackerCredentialError::Paused)
+        }
+    }
+    let db = in_memory_db();
+    let product = setup_product_with_tracker(&db);
+    let registry = spy_registry(SpyTracker::new(vec![open_item(1, "Paused issue")]));
+    let metrics = Registry::new();
+    register_metrics(&metrics);
+    let outcome = run_one_pass(&db, &registry, &metrics, &noop_pub(), &PausedResolver).await;
+    assert_eq!(outcome.items_imported, 0);
+    assert_eq!(outcome.products_skipped, 0);
+    assert!(
+        run_one_pass_for_product(&db, &registry, &metrics, &product.id, &noop_pub(), &PausedResolver)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        metrics
+            .counter_value("external_tracker.skip_no_credential")
+            .unwrap_or(0),
+        0
+    );
+    let resumed = run_one_pass(&db, &registry, &metrics, &noop_pub(), &ambient_resolver()).await;
+    assert_eq!(resumed.items_imported, 1);
+}

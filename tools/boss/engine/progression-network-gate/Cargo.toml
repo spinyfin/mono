@@ -19,6 +19,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+boss-github = { path = "../../github" }
 boss-work-db = { path = "../work-db", features = ["test-support"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }

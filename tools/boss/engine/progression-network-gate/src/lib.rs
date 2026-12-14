@@ -598,6 +598,12 @@ impl<P: Prober + 'static> NetworkGate<P> {
             if book.contains_key(&key) {
                 continue;
             }
+            if host == boss_protocol::LOCAL_HOST_ID
+                && let Some(skipped) = boss_engine_network_verification::github_pause_probe(endpoint)
+            {
+                book.insert(key, Some(skipped));
+                continue;
+            }
             let db = work_db.clone();
             let lookup_key = key.clone();
             let stored = match tokio::task::spawn_blocking(move || {
@@ -613,8 +619,8 @@ impl<P: Prober + 'static> NetworkGate<P> {
             };
             let fresh = stored.and_then(|stored| {
                 let probe = serde_json::from_str::<EndpointProbe>(&stored.evidence_json).ok()?;
-                // A paused skip records no network observation. Never let a
-                // skip written by an older engine satisfy the cadence.
+                // A paused skip records no network observation. Defensively
+                // ignore stored skips when checking the cadence.
                 if probe.is_skipped() {
                     return None;
                 }
@@ -2565,6 +2571,26 @@ mod tests {
                 .all(|signal| signal.kind == NetworkSignalKind::EndpointOutage && signal.waiting_items == 1)
         );
         assert!(mint.minted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn paused_github_does_not_starve_reference_probe_budget() {
+        let fx = fx_with(NetworkGateConfig {
+            references: references(),
+            max_probes_per_pass: 1,
+            ..NetworkGateConfig::default()
+        });
+        fx.prober.set_down(&[HUB]);
+        fx.failed("Needs the hub", ERROR);
+        boss_github::with_github_traffic_enabled_for_test(false, async {
+            let (first, _) = fx.pass(NOW).await;
+            assert!(first.signals.is_empty());
+            let (second, _) = fx.pass(NOW + 10).await;
+            assert_eq!(fx.prober.probed(REFERENCES[0]), 0);
+            assert_eq!(fx.prober.probed(REFERENCES[1]), 1);
+            assert_eq!(second.signals[0].kind, NetworkSignalKind::EndpointOutage);
+        })
+        .await;
     }
 
     #[tokio::test]

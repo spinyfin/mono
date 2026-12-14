@@ -5,6 +5,30 @@ use boss_protocol_spoke::v1::{Cursor, WorkspaceOp};
 use prost::Message;
 
 #[tokio::test]
+async fn deferred_composition_sends_no_spawn_command() {
+    let fx = Fixture::new().await;
+    fx.ready(HOST);
+    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+    let peer = fx.spoke(Box::new(standard), None, 0).await;
+    lease(&adapter).await;
+    let before = peer.commands().len();
+    fx.defer_composition.store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome = spawn(&adapter).await.unwrap();
+    assert!(matches!(
+        outcome.wait_state,
+        boss_execution_contracts::RunWaitState::Deferred
+    ));
+    assert!(outcome.spawn_config.is_none());
+    assert_eq!(peer.commands().len(), before);
+    fx.defer_composition.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        spawn(&adapter).await.unwrap().wait_state,
+        boss_execution_contracts::RunWaitState::WorkerPaneAlive
+    ));
+    assert!(peer.commands().len() > before);
+}
+
+#[tokio::test]
 async fn definitive_lease_errors_clear_the_in_doubt_flag() {
     for failure in ["unknown", "parse", "mismatch", "bind", "repo"] {
         let fx = Fixture::new().await;
