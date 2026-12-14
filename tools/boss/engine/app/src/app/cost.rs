@@ -492,6 +492,9 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
         &records,
         &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
+            legacy_live_verdict: !server_state
+                .feature_flags
+                .is_enabled("experiment_completed_run_verdict"),
             event_records: Some(&event_records),
             guardrail: focus.and_then(|s| s.guardrail),
             qualification_source: focus.map(|s| s.qualification_source),
@@ -1270,7 +1273,7 @@ mod tests {
             db.connect()
                 .unwrap()
                 .execute(
-                    "UPDATE work_executions SET created_at = '10', started_at = '10' WHERE id = ?1",
+                    "UPDATE work_executions SET created_at = '10', started_at = '10', status = 'completed' WHERE id = ?1",
                     [&execution.id],
                 )
                 .unwrap();

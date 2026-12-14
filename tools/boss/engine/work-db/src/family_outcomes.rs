@@ -28,7 +28,7 @@
 //! tracked: its first launch is gone, and opening a row at a later execution
 //! would call a mid-life family "new".
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
@@ -411,7 +411,7 @@ impl WorkDb {
         populate_temp_family_roots(&conn, &root_refs)?;
         let launch_arms = read_launch_arms_from_temp(&conn, experiment);
         let _ = drop_temp_family_roots(&conn);
-        let mut launch_arms = launch_arms?;
+        let mut launch_arms = launch_arms?.arms;
         Ok(first_drivers
             .into_iter()
             .map(|(root, first_driver)| FamilyEnrolmentRecord {
@@ -694,8 +694,11 @@ fn read_family_outcomes_for_ledger(
     populate_temp_family_roots(conn, &all_roots)?;
 
     let mut launch_arms: HashMap<String, Vec<RecordedLaunchArm>> = HashMap::new();
+    let mut settled_roots: HashSet<String> = HashSet::new();
     let metric_roots: Vec<&str> = if let Some(experiment) = experiment {
-        launch_arms = read_launch_arms_from_temp(conn, experiment)?;
+        let loaded_arms = read_launch_arms_from_temp(conn, experiment)?;
+        launch_arms = loaded_arms.arms;
+        settled_roots = loaded_arms.settled_roots;
         // Families that never recorded an enrolled arm still come back so the
         // builder counts `not_enrolled`, `not_applicable` and `not_recorded`,
         // but they never enter an arm so they cost the metric/run queries nothing.
@@ -957,6 +960,7 @@ fn read_family_outcomes_for_ledger(
                 .maybe_opened_at_epoch_s(family.opened_at_epoch_s)
                 .maybe_first_driver(family.first_driver)
                 .launch_arms(launch_arms.remove(&root).unwrap_or_default())
+                .has_terminal_execution(settled_roots.contains(&root))
                 .merged(merged)
                 .maybe_merged_at_epoch_s(merged_at_epoch_s)
                 .maybe_first_ci(family.first_ci)
@@ -992,27 +996,34 @@ fn count_by_family(conn: &Connection, sql: &str, ids: &str) -> Result<HashMap<St
         .collect::<rusqlite::Result<_>>()?)
 }
 
+struct LoadedLaunchArms {
+    arms: HashMap<String, Vec<RecordedLaunchArm>>,
+    settled_roots: HashSet<String>,
+}
+
 /// For each family in `temp._family_roots`, what every launched execution of
-/// the family recorded for `experiment` up to the family's merge.
-fn read_launch_arms_from_temp(conn: &Connection, experiment: &str) -> Result<HashMap<String, Vec<RecordedLaunchArm>>> {
+/// the family recorded for `experiment` up to the family's merge, and whether
+/// at least one such execution has reached a terminal status.
+fn read_launch_arms_from_temp(conn: &Connection, experiment: &str) -> Result<LoadedLaunchArms> {
     let task_join = task_execution_join("e");
     let guide_join = guide_execution_join("e");
     let mut stmt = conn.prepare(&format!(
         "SELECT roots.cycle_root_id, e.experiment_arms, e.id,
-                CAST(COALESCE(e.started_at, e.created_at) AS INTEGER)
+                CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), e.status
          FROM {TEMP_ALL_ROOTS} roots
          JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
          {task_join}
          WHERE {LAUNCHED} AND {BEFORE_MERGE}
          UNION ALL
          SELECT roots.cycle_root_id, e.experiment_arms, e.id,
-                CAST(COALESCE(e.started_at, e.created_at) AS INTEGER)
+                CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), e.status
          FROM {TEMP_ALL_ROOTS} roots
          JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
          {guide_join}
          WHERE {LAUNCHED} AND {BEFORE_MERGE}"
     ))?;
     let mut per_family: HashMap<String, Vec<(i64, String, RecordedLaunchArm)>> = HashMap::new();
+    let mut settled_roots: HashSet<String> = HashSet::new();
     let rows = stmt.query_map([], |row| {
         let root: String = row.get(0)?;
         let arm = match row.get_ref(1)?.as_str_or_null()? {
@@ -1025,19 +1036,28 @@ fn read_launch_arms_from_temp(conn: &Connection, experiment: &str) -> Result<Has
         };
         let execution_id: String = row.get(2)?;
         let started: i64 = row.get(3)?;
-        Ok((root, started, execution_id, arm))
+        let is_terminal = row
+            .get_ref(4)?
+            .as_str_or_null()?
+            .and_then(|status| status.parse::<ExecutionStatus>().ok())
+            .is_some_and(|status| status.is_terminal());
+        Ok((root, started, execution_id, arm, is_terminal))
     })?;
     for row in rows {
-        let (root, started, execution_id, arm) = row?;
+        let (root, started, execution_id, arm, is_terminal) = row?;
+        if is_terminal {
+            settled_roots.insert(root.clone());
+        }
         per_family.entry(root).or_default().push((started, execution_id, arm));
     }
-    Ok(per_family
+    let arms = per_family
         .into_iter()
         .map(|(root, mut launches)| {
             launches.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
             (root, launches.into_iter().map(|(_, _, arm)| arm).collect())
         })
-        .collect())
+        .collect();
+    Ok(LoadedLaunchArms { arms, settled_roots })
 }
 
 pub(crate) struct FamilyLaunches {

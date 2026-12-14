@@ -1,3 +1,4 @@
+use super::measurement::{family_has_settled_execution, run_is_settled};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, RecordedLaunchArm, StageScope, TREATMENT,
     UNKNOWN_DRIVER, enrolment,
@@ -59,6 +60,15 @@ pub(super) fn sample_ratio(treatment: u64, control: u64, p: f64) -> ExperimentSa
     }
 }
 
+fn expected_treatment_share(options: &ExperimentOutcomesOptions<'_>) -> f64 {
+    options
+        .expected_treatment_share
+        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0)
+}
+
+pub(super) fn ratio_warning(treatment: u64, control: u64, options: &ExperimentOutcomesOptions<'_>) -> bool {
+    sample_ratio(treatment, control, expected_treatment_share(options)).warning
+}
 pub(super) fn build(
     families: &[FamilyOutcomeRecord],
     options: &ExperimentOutcomesOptions<'_>,
@@ -172,6 +182,7 @@ fn cohort(
                             .is_none_or(|drivers| event.run.driver.as_deref().is_some_and(|d| drivers.contains(&d)))
                         && in_window(&&event.run)
                         && super::run_stage(&event.run) == scope.primary_stage
+                        && (options.legacy_live_verdict || run_is_settled(&event.run))
                 }) {
                     use boss_feature_flags::QualificationSource;
                     let qualifies = match source {
@@ -195,6 +206,7 @@ fn cohort(
                         .chain(&family.post_merge_runs)
                         .filter(in_window)
                         .filter(|run| super::run_stage(run) == scope.primary_stage)
+                        .filter(|run| options.legacy_live_verdict || run_is_settled(run))
                     {
                         match qualification(family, run) {
                             Some(value) => measured.push((run.created_at_epoch_s, value)),
@@ -256,7 +268,15 @@ fn cohort(
             .iter()
             .filter(|family| {
                 family.exclusion.is_none()
-                    && (!options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
+                    && (options.legacy_live_verdict || family_has_settled_execution(family))
+                    && (!options.reached_stage
+                        || scope.is_none_or(|s| {
+                            if options.legacy_live_verdict {
+                                s.family_qualifies(family)
+                            } else {
+                                s.matching_runs(family).into_iter().any(run_is_settled)
+                            }
+                        }))
             })
             .count() as u64;
         let comparison_rate = days.map(|d| comparison_count as f64 / d);
@@ -285,7 +305,12 @@ fn cohort(
                 ),
                 GuardrailSample::Families | GuardrailSample::MergedFamilies => {
                     let merged = sample == GuardrailSample::MergedFamilies;
-                    let count = enrolled.iter().filter(|f| !merged || f.merged).count() as u64;
+                    let count = enrolled
+                        .iter()
+                        .filter(|f| {
+                            (!merged || f.merged) && (options.legacy_live_verdict || family_has_settled_execution(f))
+                        })
+                        .count() as u64;
                     let reason = if count == 0 {
                         Some("0 guardrail families in window")
                     } else if days.is_none() {
@@ -354,10 +379,7 @@ fn cohort(
         };
         *excluded.entry((arm, reason)).or_insert(0) += 1;
     }
-    let p = options
-        .expected_treatment_share
-        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
-    let sample_ratio = sample_ratio(counts[0], counts[1], p);
+    let sample_ratio = sample_ratio(counts[0], counts[1], expected_treatment_share(options));
     let ratio_warning = sample_ratio.warning;
     ExperimentCohortHealth {
         verdict: Some(super::verdict::build(families, options, scope, ratio_warning)),
@@ -418,6 +440,7 @@ mod tests {
         FamilyOutcomeRecord::builder()
             .family_root("root")
             .launch_arms(vec![RecordedLaunchArm::Arm(TREATMENT.into())])
+            .has_terminal_execution(true)
             .opened_at_epoch_s(0)
             .merged(merged)
             .revisions(0)

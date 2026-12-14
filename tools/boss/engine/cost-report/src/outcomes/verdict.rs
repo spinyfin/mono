@@ -4,13 +4,20 @@
 //! are the independent units, including when a family has many runs.
 use std::collections::BTreeSet;
 
-use super::measurement::measure_run;
+use super::measurement::{family_has_settled_execution, measure_run, run_is_settled};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope,
     TREATMENT, enrolment, run_stage,
 };
 use boss_feature_flags::ExperimentPrimaryMetric;
 use boss_protocol::{ExperimentVerdict, ExperimentVerdictState};
+
+const SAMPLE_RATIO_MISMATCH_DETAIL: &str =
+    "Sample-ratio mismatch; resolve sample health before interpreting the signal.";
+
+#[cfg(test)]
+#[path = "verdict_stability_tests.rs"]
+mod stability_tests;
 
 #[derive(Clone, Copy)]
 enum HeadlineMetric<'a> {
@@ -163,6 +170,27 @@ fn sample(
             && enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
             && (!options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
     }) {
+        // A run row can be marked completed as soon as its worker is spawned.
+        // Only execution status fences live token capture. For family totals,
+        // wait for every contributing execution rather than summing a partial
+        // family. Per-run stages can retain earlier settled runs in a family.
+        let settled = |run: &&super::CostRunRecord| run_is_settled(run);
+        let contributing: Vec<_> = match metric {
+            HeadlineMetric::TokensPerMergedFamily => family.runs.iter().collect(),
+            HeadlineMetric::StagePerFinishedFamily(stage) => {
+                family.runs.iter().filter(|run| run_stage(run) == stage).collect()
+            }
+            HeadlineMetric::StagePerRun(_) => run_scope.unwrap().matching_runs(family),
+        };
+        if !options.legacy_live_verdict {
+            let eligible = match metric {
+                HeadlineMetric::StagePerRun(_) => contributing.iter().any(settled),
+                _ => family.merged && contributing.iter().all(settled),
+            };
+            if !eligible {
+                continue;
+            }
+        }
         sample.comparison_families += 1;
         match metric {
             HeadlineMetric::TokensPerMergedFamily => {
@@ -177,23 +205,31 @@ fn sample(
             }
             HeadlineMetric::StagePerRun(stage) => {
                 debug_assert_eq!(run_scope.unwrap().primary_stage, stage);
-                let (mut tokens, mut runs) = (0.0, 0.0);
-                for run in run_scope.unwrap().matching_runs(family) {
+                let (mut tokens, mut runs) = (0i64, 0u64);
+                for run in contributing
+                    .into_iter()
+                    .filter(|run| options.legacy_live_verdict || settled(run))
+                {
                     match measure_run(run) {
                         Some(measured) => {
-                            tokens += measured.tokens as f64;
-                            runs += 1.0;
+                            tokens += measured.tokens;
+                            runs += 1;
                             sample.note_coverage(measured.present, measured.missing, run.driver.as_deref());
                         }
                         None => sample.unmeasured_runs += 1,
                     }
                 }
-                if runs > 0.0 {
-                    sample.families.push((tokens, runs));
+                if runs > 0 {
+                    sample.families.push((tokens as f64, runs as f64));
                 }
             }
         }
     }
+    // Canonical summation order makes the interval bit-for-bit repeatable
+    // even when a storage reader supplies the same families in another order.
+    sample
+        .families
+        .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     sample
 }
 
@@ -230,10 +266,36 @@ pub(super) fn build(
     };
     let treatment = sample(families, TREATMENT, options, scope, metric);
     let control = sample(families, CONTROL, options, scope, metric);
-    summarize(&treatment, &control, metric.label(), ratio_warning)
+    // Live enrolments remain visible in sample health, but cannot change a
+    // verdict until an execution settles. Check randomization over settled
+    // enrolled families regardless of merge or stage reach so a real enrolment
+    // mismatch still withholds a directional call even when the headline-metric
+    // subset happens to be balanced, and outcome-dependent merge/stage-reach
+    // differences are not misclassified as randomization failures.
+    let ratio_warning = if options.legacy_live_verdict {
+        ratio_warning
+    } else {
+        let settled_enrolled = |arm| {
+            families
+                .iter()
+                .copied()
+                .filter(|family| {
+                    enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
+                        && family_has_settled_execution(family)
+                })
+                .count() as u64
+        };
+        super::health::ratio_warning(settled_enrolled(TREATMENT), settled_enrolled(CONTROL), options)
+    };
+    summarize(
+        &treatment,
+        &control,
+        metric.label(),
+        ratio_warning.then_some(SAMPLE_RATIO_MISMATCH_DETAIL),
+    )
 }
 
-fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: bool) -> ExperimentVerdict {
+fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: Option<&str>) -> ExperimentVerdict {
     use ExperimentVerdictState::*;
     let treatment = t.mean();
     let control = c.mean();
@@ -266,7 +328,7 @@ fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: bool) -> Exp
     result.delta = Some(delta);
     result.interval_low = Some(delta - radius);
     result.interval_high = Some(delta + radius);
-    result.state = if ratio_warning || incomplete > 0 || radius == 0.0 {
+    result.state = if ratio_warning.is_some() || incomplete > 0 || radius == 0.0 {
         NoClearDifference
     } else if delta + radius < 0.0 {
         Promising
@@ -275,19 +337,16 @@ fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: bool) -> Exp
     } else {
         NoClearDifference
     };
-    result.detail = if ratio_warning && incomplete > 0 {
-        format!(
-            "Sample-ratio mismatch; resolve sample health before interpreting the signal. {}",
-            coverage_detail(t, c)
-        )
-    } else if ratio_warning {
-        "Sample-ratio mismatch; resolve sample health before interpreting the signal.".into()
-    } else if incomplete > 0 {
-        coverage_detail(t, c)
-    } else if radius == 0.0 {
-        "No observed variation; uncertainty cannot be established from this sample.".into()
-    } else {
-        "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.".into()
+    result.detail = match (ratio_warning, incomplete > 0) {
+        (Some(message), true) => format!("{message} {}", coverage_detail(t, c)),
+        (Some(message), false) => message.into(),
+        (None, true) => coverage_detail(t, c),
+        (None, false) if radius == 0.0 => {
+            "No observed variation; uncertainty cannot be established from this sample.".into()
+        }
+        (None, false) => {
+            "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.".into()
+        }
     };
     if incomparable {
         result
@@ -318,7 +377,7 @@ mod tests {
             (observations(10.0, 30), observations(100.0, 30), Promising),
             (observations(100.0, 30), observations(10.0, 30), NotPromising),
         ] {
-            let verdict = summarize(&t, &c, "tokens".into(), false);
+            let verdict = summarize(&t, &c, "tokens".into(), None);
             assert_eq!(verdict.state, expected);
             if expected == TooEarly {
                 assert!(verdict.delta.is_none());
@@ -338,7 +397,7 @@ mod tests {
             value.0 *= 100.0;
             value.1 *= 100.0;
         }
-        let verdict = summarize(&t, &observations(100.0, 40), "tokens".into(), false);
+        let verdict = summarize(&t, &observations(100.0, 40), "tokens".into(), None);
         assert_eq!(verdict.state, ExperimentVerdictState::TooEarly);
     }
 
@@ -346,13 +405,13 @@ mod tests {
     fn interval_uses_family_variation_even_with_many_runs() {
         let t = observations(10.0, 30);
         let c = observations(100.0, 30);
-        let before = summarize(&t, &c, "tokens".into(), false);
+        let before = summarize(&t, &c, "tokens".into(), None);
         let mut repeated = observations(10.0, 30);
         for value in &mut repeated.families {
             value.0 *= 100.0;
             value.1 *= 100.0;
         }
-        let after = summarize(&repeated, &c, "tokens".into(), false);
+        let after = summarize(&repeated, &c, "tokens".into(), None);
         assert_eq!(before.interval_low, after.interval_low);
         assert_eq!(before.interval_high, after.interval_high);
         // Sample variance for 0..30 is 77.5; variance of each mean is 77.5/30.
@@ -365,11 +424,11 @@ mod tests {
         let mut t = observations(10.0, 30);
         let c = observations(100.0, 30);
         assert_eq!(
-            summarize(&t, &c, "tokens".into(), true).state,
+            summarize(&t, &c, "tokens".into(), Some(SAMPLE_RATIO_MISMATCH_DETAIL)).state,
             ExperimentVerdictState::NoClearDifference
         );
         t.unmeasured_runs = 1;
-        let incomplete = summarize(&t, &c, "tokens".into(), false);
+        let incomplete = summarize(&t, &c, "tokens".into(), None);
         assert_eq!(incomplete.state, ExperimentVerdictState::NoClearDifference);
         assert!(incomplete.detail.contains("1 run unmeasured/credit-billed"));
     }
@@ -673,7 +732,7 @@ mod tests {
                 Some("agy"),
             );
         }
-        let verdict = summarize(&t, &c, "tokens".into(), false);
+        let verdict = summarize(&t, &c, "tokens".into(), None);
         assert_eq!(verdict.state, ExperimentVerdictState::Promising);
         assert!(!verdict.detail.contains("Incomplete token coverage"));
     }
@@ -687,7 +746,7 @@ mod tests {
         c.classes
             .present
             .extend(["input", "output", "cache_read", "cache_creation"]);
-        let verdict = summarize(&t, &c, "tokens".into(), false);
+        let verdict = summarize(&t, &c, "tokens".into(), None);
         assert_eq!(verdict.state, ExperimentVerdictState::NoClearDifference);
         assert!(verdict.detail.contains("1 run partially measured"));
     }
