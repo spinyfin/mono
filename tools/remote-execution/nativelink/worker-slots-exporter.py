@@ -479,8 +479,12 @@ JOURNAL_METRICS = (
     ),
     (
         "nativelink_hub_compressed_upload_decoded_size_errors_total",
-        "Compressed-upload decoded-size-exceeds-digest-size errors logged by the hub.",
-        re.compile(r"Decoded compressed upload size [0-9]+ bytes exceeds digest size"),
+        "Compressed-upload decoded-size mismatch errors logged by the hub.",
+        re.compile(
+            r"Decoded compressed upload size [0-9]+ bytes exceeds digest size"
+            r"|decoded output exceeded digest size [0-9]+"
+            r"|Decoded size [0-9]+ does not match digest size [0-9]+"
+        ),
     ),
 )
 
