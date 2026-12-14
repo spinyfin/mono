@@ -974,6 +974,7 @@ async fn write_permission_config_requires_prior_provision() {
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
     let err = GrokDriver::default()
         .write_permission_config(&input, tmp.path())
@@ -1024,6 +1025,7 @@ async fn write_permission_config_writes_real_hook_wiring() {
         checkleft_guard_script: Some(checkleft_guard_script),
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
 
     let artifacts = driver.write_permission_config(&input, tmp.path()).await.unwrap();
@@ -1106,6 +1108,7 @@ async fn write_permission_config_renders_sandbox_and_deny_extra_args() {
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
 
     let artifacts = driver.write_permission_config(&input, tmp.path()).await.unwrap();
@@ -1223,6 +1226,7 @@ async fn restricted_kind_is_launched_deny_by_default_without_always_approve() {
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
     let artifacts = driver.write_permission_config(&input, tmp.path()).await.unwrap();
 
@@ -1312,6 +1316,7 @@ async fn write_permission_config_reviewer_selects_read_only_sandbox() {
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
 
     let artifacts = driver.write_permission_config(&input, tmp.path()).await.unwrap();
@@ -1388,6 +1393,7 @@ async fn write_permission_config_remote_omits_sandbox_toml_and_data_dir_deny() {
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
 
     let artifacts = driver.write_permission_config(&input, tmp.path()).await.unwrap();
@@ -1513,6 +1519,7 @@ async fn write_permission_config_live_sandbox_denies_workspace_write() {
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
     let artifacts = driver
         .write_permission_config(&input, scratch_root.as_path())
@@ -1680,6 +1687,7 @@ async fn write_permission_config_live_review_result_round_trips_under_reviewer_s
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
     let artifacts = driver
         .write_permission_config(&input, scratch_root.as_path())
@@ -1802,6 +1810,7 @@ async fn write_permission_config_live_standard_sandbox_allows_workspace_write() 
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
+        disable_ci_polling_guard: false,
     };
     let artifacts = driver
         .write_permission_config(&input, scratch_root.as_path())

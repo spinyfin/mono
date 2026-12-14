@@ -31,6 +31,7 @@ impl Fixture {
             is_standard_worker: !reviewer,
             is_reviewer: reviewer,
             is_review_guide: false,
+            disable_ci_polling_guard: false,
             run_id: Some(run_id.clone()),
             workspace_path: Some(dir.path().to_owned()),
         };
