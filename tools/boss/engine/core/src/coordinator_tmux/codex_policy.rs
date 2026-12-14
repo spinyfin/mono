@@ -1,7 +1,7 @@
 //! Qualified Codex coordinator permission profile.
 //!
 //! Renders the isolated `CODEX_HOME/config.toml`, `CODEX_HOME/rules/coordinator.rules`,
-//! launch environment, and `spawn_agent` PreToolUse guard that qualification
+//! launch environment, and coordinator PreToolUse guard that qualification
 //! established: `approval_policy = "on-request"`, `sandbox_mode = "read-only"`,
 //! and `INITIAL_AGENT_MODE=read-only`. Production selection is not wired here;
 //! a later runtime consumes these artifacts.
@@ -9,28 +9,44 @@
 //! `codex-cli` 0.177.3 rejects `approval_policy = "untrusted"`. `codex-acp`
 //! 2.14.1 falls back to its own Auto mode unless `INITIAL_AGENT_MODE` is set
 //! explicitly. The spawn_agent guard is defense in depth for
-//! `fork_turns: "none"` (Codex defaults to forking).
+//! `fork_turns: "none"` (Codex defaults to forking). Codex execpolicy
+//! prefixes are enumerated per subcommand so a global flag before the
+//! verb (`boss --json project delete`) is not precleared.
 
 use std::fs;
+#[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow, bail};
+#[cfg(test)]
+use anyhow::bail;
+use anyhow::{Context, Result, anyhow};
 use boss_engine_codex_hook_trust::{
     ArmRequest, CommandHookSpec, HookEvent, HookTrustAttestation, TrustObserver, arm_and_attest_with_observer,
-    command_hook_trusted_hash, hook_state_key, resolve_absolute, write_attestation_file,
+    resolve_absolute, write_attestation_file,
 };
+#[cfg(test)]
+use boss_engine_codex_hook_trust::{command_hook_trusted_hash, hook_state_key};
 use boss_engine_driver::codex::{
-    HOOK_TRUST_ATTESTATION_FILENAME, MaterializedGuard, append_hooks_toml, toml_basic_string, write_executable,
+    HOOK_TRUST_ATTESTATION_FILENAME, MaterializedGuard, append_hooks_toml, materialize_fail_closed_guard,
+    toml_basic_string,
 };
 use boss_engine_driver::scoped_home::trust_path_variants;
 use serde::Deserialize;
+#[cfg(test)]
 use serde_json::Value;
 
-/// Filename of the spawn_agent PreToolUse guard under `$CODEX_HOME/guards/`.
-pub const SPAWN_AGENT_GUARD_NAME: &str = "spawn_agent_fork_turns.py";
+/// Guard name passed to [`materialize_fail_closed_guard`]. The wrapper
+/// Codex invokes is `$CODEX_HOME/guards/00_spawn_agent_fork_turns.sh`.
+pub const SPAWN_AGENT_GUARD_NAME: &str = "spawn_agent_fork_turns";
+
+/// Matcher for the coordinator policy guard. `.*` so a namespaced
+/// Codex tool name (`collaborationspawn_agent`, `collaboration.spawn_agent`)
+/// still reaches the script; the script itself decides which tools to inspect.
+pub const SPAWN_AGENT_GUARD_MATCHER: &str = ".*";
 
 /// Filename of the execpolicy rules file under `$CODEX_HOME/rules/`.
 pub const EXECPOLICY_RULES_NAME: &str = "coordinator.rules";
@@ -49,8 +65,12 @@ const COORDINATOR_PERMISSIONS_JSON: &str = include_str!("coordinator_permissions
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ShellAllowRule {
-    pub tokens: Vec<String>,
     pub claude_rule: String,
+    /// Codex execpolicy prefixes. Each inner list is one `prefix_rule`.
+    /// Enumerated so a blanket `["boss"]` / `["bossctl"]` cannot preclear
+    /// destructive verbs, and a global flag before the subcommand cannot
+    /// ride a three-token prompt rule.
+    pub codex_prefixes: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -84,14 +104,26 @@ pub fn project_doc_max_bytes() -> usize {
 }
 
 const SPAWN_AGENT_GUARD_SCRIPT: &str = r#"#!/usr/bin/env python3
-"""Coordinator spawn_agent PreToolUse guard.
+"""Coordinator PreToolUse guard (spawn_agent fork_turns + jj --config/--tool).
 
-Fail closed unless fork_turns is exactly "none". Codex defaults to forking,
-which shares the parent session's history including private handoff
-credentials. Silence and exit 0 is approval: Codex has no allow token, and a
-rejected JSON allow would fail open.
+Speak Claude Code's hook dialect (approve / block). The fail-closed shim
+translates that into Codex's deny-only vocabulary: approve becomes silence,
+block becomes decision=block with a reason. Empty stdout is a shim error,
+not approval.
+
+Fail closed on spawn_agent unless fork_turns is exactly "none". Codex
+defaults to forking, which shares the parent session's history including
+private handoff credentials. Namespaced tool names
+(collaborationspawn_agent, collaboration.spawn_agent) are treated as
+spawn_agent.
+
+Also deny jj log/diff/status invocations that pass --config or --tool,
+which can launch an arbitrary program while the execpolicy prefix still
+matches. Other tools are approved so matcher `.*` does not block the rest
+of the session.
 """
 import json
+import shlex
 import sys
 
 DENY_REASON = (
@@ -106,11 +138,55 @@ MALFORMED = (
     "PreToolUse payload, so it cannot tell whether fork_turns is none."
 )
 
+JJ_DENY = (
+    "Blocked: coordinator jj log/diff/status must not pass --config or "
+    "--tool, which can launch an arbitrary program outside the read-only "
+    "sandbox."
+)
+
 
 def deny(reason):
     json.dump({"decision": "block", "reason": reason}, sys.stdout)
     sys.stdout.write("\n")
     raise SystemExit(0)
+
+
+def allow():
+    json.dump({"decision": "approve"}, sys.stdout)
+    sys.stdout.write("\n")
+    raise SystemExit(0)
+
+
+def spawn_tool_name(tool):
+    if not isinstance(tool, str) or not tool:
+        return False
+    compact = tool.replace(".", "").replace("_", "").replace("-", "").lower()
+    return compact.endswith("spawnagent") or compact == "agent"
+
+
+def jj_argv(command):
+    if not isinstance(command, str) or not command.strip():
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    i = 0
+    while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
+        i += 1
+    tokens = tokens[i:]
+    if len(tokens) < 2:
+        return None
+    if tokens[0] == "jj" and tokens[1] in ("log", "diff", "status"):
+        return tokens
+    return None
+
+
+def has_jj_escape(tokens):
+    for token in tokens[2:]:
+        if token in ("--config", "--tool") or token.startswith("--config=") or token.startswith("--tool="):
+            return True
+    return False
 
 
 def main():
@@ -122,35 +198,35 @@ def main():
     if not isinstance(payload, dict):
         deny(MALFORMED)
     tool = payload.get("tool_name") or payload.get("toolName")
-    if tool != "spawn_agent":
-        deny(MALFORMED)
     tool_input = payload.get("tool_input")
     if tool_input is None:
         tool_input = payload.get("toolInput")
     if tool_input is None:
         tool_input = {}
-    if not isinstance(tool_input, dict):
-        deny(DENY_REASON)
-    fork = tool_input.get("fork_turns")
-    if fork != "none":
-        deny(DENY_REASON)
-    raise SystemExit(0)
+
+    if spawn_tool_name(tool):
+        if not isinstance(tool_input, dict):
+            deny(DENY_REASON)
+        fork = tool_input.get("fork_turns")
+        if fork != "none":
+            deny(DENY_REASON)
+        allow()
+
+    command = None
+    if isinstance(tool_input, dict):
+        command = tool_input.get("command")
+    arguments = payload.get("arguments")
+    if command is None and isinstance(arguments, dict):
+        command = arguments.get("command")
+    tokens = jj_argv(command) if command is not None else None
+    if tokens is not None and has_jj_escape(tokens):
+        deny(JJ_DENY)
+    allow()
 
 
 if __name__ == "__main__":
     main()
 "#;
-
-/// Rendered coordinator Codex policy: config body, execpolicy rules, launch env,
-/// and relative paths once materialised under `CODEX_HOME`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoordinatorCodexPolicy {
-    pub config_toml: String,
-    pub execpolicy_rules: String,
-    pub launch_env: Vec<(String, String)>,
-    pub spawn_agent_guard_relpath: PathBuf,
-    pub execpolicy_rules_relpath: PathBuf,
-}
 
 /// Launch env for a Codex coordinator session. Always sets
 /// `INITIAL_AGENT_MODE=read-only`; never Auto.
@@ -161,11 +237,12 @@ pub fn coordinator_codex_launch_env() -> Vec<(String, String)> {
 /// Render `$CODEX_HOME/rules/coordinator.rules` from the shared
 /// `coordinator_permissions.json` policy.
 ///
-/// Emits `prefix_rule(..., decision="allow")` for every pre-cleared command
+/// Emits `prefix_rule(..., decision="allow")` for every enumerated Codex
 /// prefix and `prefix_rule(..., decision="prompt", justification=...)` for
-/// destructive subcommands (such as `boss project delete`) that fall under a
-/// broader allow prefix — Codex has no separate auto-mode classifier gate, and
-/// execpolicy resolves overlapping rules in favour of the strictest decision.
+/// destructive subcommands (such as `boss project delete`). Codex has no
+/// separate auto-mode classifier gate. Prefixes start at argv[0], so a
+/// global flag before the subcommand (`boss --json project delete`) does
+/// not match a verb prefix and is not precleared.
 pub fn render_coordinator_codex_execpolicy() -> String {
     let policy = coordinator_permissions_policy();
     let mut out = String::from(
@@ -173,8 +250,10 @@ pub fn render_coordinator_codex_execpolicy() -> String {
          # Source of truth: tools/boss/engine/core/src/coordinator_tmux/coordinator_permissions.json\n\n",
     );
     for rule in &policy.shell_allow {
-        let pattern = format_starlark_string_list(&rule.tokens);
-        out.push_str(&format!("prefix_rule(pattern={pattern}, decision=\"allow\")\n"));
+        for prefix in &rule.codex_prefixes {
+            let pattern = format_starlark_string_list(prefix);
+            out.push_str(&format!("prefix_rule(pattern={pattern}, decision=\"allow\")\n"));
+        }
     }
     if !policy.shell_prompt.is_empty() {
         out.push('\n');
@@ -235,36 +314,29 @@ pub fn render_coordinator_codex_config(workspace: &Path, guard_command: &Path) -
     );
     let guards = [MaterializedGuard {
         command_path: guard_command.to_path_buf(),
-        matcher: Some("spawn_agent"),
+        matcher: Some(SPAWN_AGENT_GUARD_MATCHER),
         timeout_sec: None,
     }];
     append_hooks_toml(&base, &guards)
 }
 
-/// Policy bundle for `workspace` before any files are written.
-pub fn coordinator_codex_policy(workspace: &Path, guard_command: &Path) -> CoordinatorCodexPolicy {
-    CoordinatorCodexPolicy {
-        config_toml: render_coordinator_codex_config(workspace, guard_command),
-        execpolicy_rules: render_coordinator_codex_execpolicy(),
-        launch_env: coordinator_codex_launch_env(),
-        spawn_agent_guard_relpath: PathBuf::from("guards").join(SPAWN_AGENT_GUARD_NAME),
-        execpolicy_rules_relpath: PathBuf::from("rules").join(EXECPOLICY_RULES_NAME),
-    }
-}
-
 /// Write the qualified coordinator Codex home: config, execpolicy rules,
-/// spawn_agent guard, and hook-trust attestation. `observer` is injected so
-/// unit tests can prove arming without a live Codex binary.
+/// spawn_agent guard (fail-closed wrapper), and hook-trust attestation.
+/// `observer` is injected so unit tests can prove arming without a live
+/// Codex binary.
 pub fn materialize_coordinator_codex_home<O: TrustObserver>(
     codex_home: &Path,
     workspace: &Path,
     observer: &O,
 ) -> Result<HookTrustAttestation> {
-    let guards_dir = codex_home.join("guards");
-    fs::create_dir_all(&guards_dir).with_context(|| format!("creating {}", guards_dir.display()))?;
-    let guard_path = guards_dir.join(SPAWN_AGENT_GUARD_NAME);
-    write_executable(&guard_path, SPAWN_AGENT_GUARD_SCRIPT)?;
-    let guard_abs = resolve_absolute(&guard_path);
+    let materialized = materialize_fail_closed_guard(
+        codex_home,
+        SPAWN_AGENT_GUARD_NAME,
+        SPAWN_AGENT_GUARD_SCRIPT,
+        SPAWN_AGENT_GUARD_MATCHER,
+    )
+    .context("materialising coordinator spawn_agent fail-closed guard")?;
+    let guard_abs = resolve_absolute(&materialized.command_path);
 
     let rules_dir = codex_home.join("rules");
     fs::create_dir_all(&rules_dir).with_context(|| format!("creating {}", rules_dir.display()))?;
@@ -282,7 +354,7 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
 
     let hook = CommandHookSpec::builder()
         .event(HookEvent::PreToolUse)
-        .matcher("spawn_agent")
+        .matcher(SPAWN_AGENT_GUARD_MATCHER)
         .command(guard_abs)
         .group_index(0usize)
         .handler_index(0usize)
@@ -303,15 +375,30 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
     Ok(attestation)
 }
 
-/// Run the materialised spawn_agent guard against one PreToolUse payload.
-pub fn evaluate_spawn_agent_guard(guard_path: &Path, payload: &Value) -> Result<SpawnAgentGuardVerdict> {
-    let mut child = Command::new("python3")
-        .arg(guard_path)
+/// Run the materialised fail-closed wrapper against one PreToolUse payload.
+/// Codex-dialect stdout: silence is allow; `decision=block` with a reason denies.
+#[cfg(test)]
+fn evaluate_spawn_agent_guard(guard_path: &Path, payload: &Value) -> Result<SpawnAgentGuardVerdict> {
+    evaluate_spawn_agent_guard_with_path(guard_path, payload, None)
+}
+
+#[cfg(test)]
+fn evaluate_spawn_agent_guard_with_path(
+    guard_path: &Path,
+    payload: &Value,
+    path: Option<&std::ffi::OsStr>,
+) -> Result<SpawnAgentGuardVerdict> {
+    let mut command = Command::new(guard_path);
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let mut child = command
         .spawn()
-        .with_context(|| format!("spawning python3 {}", guard_path.display()))?;
+        .with_context(|| format!("spawning coordinator guard wrapper {}", guard_path.display()))?;
     let stdin = child
         .stdin
         .as_mut()
@@ -345,21 +432,24 @@ pub fn evaluate_spawn_agent_guard(guard_path: &Path, payload: &Value) -> Result<
     }
 }
 
-/// Guard stdout contract: silence is allow; `decision=block` with a reason denies.
+/// Guard stdout contract after the fail-closed wrapper: silence is allow;
+/// `decision=block` with a reason denies.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpawnAgentGuardVerdict {
+enum SpawnAgentGuardVerdict {
     Allow,
     Deny { reason: String },
 }
 
 /// Trusted-hash the spawn_agent hook would stamp for `guard_command`.
-pub fn spawn_agent_trusted_hash(config_path: &Path, guard_command: &Path) -> (String, String) {
+#[cfg(test)]
+fn spawn_agent_trusted_hash(config_path: &Path, guard_command: &Path) -> (String, String) {
     let command = resolve_absolute(guard_command);
     let config = resolve_absolute(config_path);
     let hash = command_hook_trusted_hash(
         HookEvent::PreToolUse,
         &command.to_string_lossy(),
-        Some("spawn_agent"),
+        Some(SPAWN_AGENT_GUARD_MATCHER),
         HookEvent::PreToolUse.default_timeout_sec(),
         false,
     );
@@ -460,10 +550,39 @@ mod tests {
             .unwrap_or_else(|err| panic!("parsing execpolicy check stdout for {argv:?}: {err}\n{stdout}"))
     }
 
+    fn assert_not_precleared(codex_bin: &Path, codex_home: &Path, rules_path: &Path, argv: &[&str]) {
+        let verdict = check_execpolicy(codex_bin, codex_home, rules_path, argv);
+        assert_eq!(
+            verdict.get("decision"),
+            None,
+            "expected no preclearance decision for {argv:?}, got {verdict}"
+        );
+        assert_eq!(
+            verdict.get("matchedRules").and_then(Value::as_array).map(Vec::len),
+            Some(0),
+            "expected zero matched rules for {argv:?}, got {verdict}"
+        );
+    }
+
+    fn materialize_guard_wrapper(codex_home: &Path) -> PathBuf {
+        materialize_fail_closed_guard(
+            codex_home,
+            SPAWN_AGENT_GUARD_NAME,
+            SPAWN_AGENT_GUARD_SCRIPT,
+            SPAWN_AGENT_GUARD_MATCHER,
+        )
+        .unwrap()
+        .command_path
+    }
+
+    fn fixture_payload(body: &str) -> Value {
+        serde_json::from_str(body).expect("pinned Codex PreToolUse fixture must be valid JSON")
+    }
+
     #[test]
     fn config_is_the_qualified_on_request_read_only_profile() {
         let workspace = Path::new("/tmp/boss-coord-session");
-        let guard = Path::new("/tmp/home/guards/spawn_agent_fork_turns.py");
+        let guard = Path::new("/tmp/home/guards/00_spawn_agent_fork_turns.sh");
         let rendered = render_coordinator_codex_config(workspace, guard);
         let value = parse_config(&rendered);
         assert_eq!(value["approval_policy"].as_str(), Some(APPROVAL_POLICY));
@@ -495,7 +614,7 @@ mod tests {
         }
         let hooks = value["hooks"]["PreToolUse"].as_array().expect("PreToolUse hooks");
         assert_eq!(hooks.len(), 1);
-        assert_eq!(hooks[0]["matcher"].as_str(), Some("spawn_agent"));
+        assert_eq!(hooks[0]["matcher"].as_str(), Some(SPAWN_AGENT_GUARD_MATCHER));
         assert_eq!(hooks[0]["hooks"][0]["command"].as_str(), Some(guard.to_str().unwrap()));
     }
 
@@ -525,6 +644,7 @@ mod tests {
             &["boss", "task", "list", "--json"][..],
             &["boss", "task", "delete", "task-id"][..],
             &["boss", "handoff", "write", "--authorization", "tok", "-"][..],
+            &["boss", "project", "list"][..],
             &["bossctl", "agents", "list"][..],
             &["gh", "pr", "view", "12", "--json", "title"][..],
             &["gh", "pr", "edit", "12", "--title", "new"][..],
@@ -541,9 +661,9 @@ mod tests {
             );
         }
 
-        // Destructive override: `boss project delete` falls under `boss` allow
-        // but must require explicit approval because Codex has no separate
-        // auto-mode classifier second gate.
+        // Exact argv still matches the prompt rule. Flag-first forms do not:
+        // execpolicy prefixes start at argv[0], and no enumerated allow covers
+        // `boss --json …`.
         let project_delete = check_execpolicy(
             &codex_bin,
             &codex_home,
@@ -556,26 +676,38 @@ mod tests {
             "expected prompt override for boss project delete, got {project_delete}"
         );
 
-        // Unlisted / mutating / compound-shell commands must not match any
-        // allow rule so `approval_policy = "on-request"` prompts.
         let gh_merge_argv: Vec<&str> = "gh pr merge 12".split_whitespace().collect();
         for not_precleared in [
+            &["boss", "--json", "project", "delete", "proj-1"][..],
+            &["boss", "--quiet", "--no-input", "project", "delete", "proj-1"][..],
+            &["boss", "uninstall", "--purge-state", "--yes"][..],
+            &["boss", "release"][..],
+            &["boss", "shake"][..],
+            &["boss", "engine", "stop"][..],
+            &["bossctl", "flags", "set"][..],
             &["git", "push", "origin", "main"][..],
             gh_merge_argv.as_slice(),
             &["jj", "git", "push"][..],
             &["rm", "-rf", "/tmp/something"][..],
             &["/bin/zsh", "-lc", "boss task list && git push origin main"][..],
         ] {
-            let verdict = check_execpolicy(&codex_bin, &codex_home, &rules_path, not_precleared);
-            assert_eq!(
-                verdict.get("decision"),
-                None,
-                "expected no preclearance decision for {not_precleared:?}, got {verdict}"
-            );
-            assert_eq!(
-                verdict.get("matchedRules").and_then(Value::as_array).map(Vec::len),
-                Some(0),
-                "expected zero matched rules for {not_precleared:?}, got {verdict}"
+            assert_not_precleared(&codex_bin, &codex_home, &rules_path, not_precleared);
+        }
+
+        let rules = render_coordinator_codex_execpolicy();
+        assert!(
+            !rules.contains("prefix_rule(pattern=[\"boss\"],"),
+            "blanket [\"boss\"] allow must not be emitted:\n{rules}"
+        );
+        assert!(
+            !rules.contains("prefix_rule(pattern=[\"bossctl\"],"),
+            "blanket [\"bossctl\"] allow must not be emitted:\n{rules}"
+        );
+        for rule in &coordinator_permissions_policy().shell_allow {
+            assert!(
+                !rule.codex_prefixes.is_empty(),
+                "Claude rule {} has no Codex prefixes",
+                rule.claude_rule
             );
         }
     }
@@ -590,9 +722,7 @@ mod tests {
         fs::create_dir_all(codex_home.join("guards")).unwrap();
         fs::create_dir_all(codex_home.join("rules")).unwrap();
 
-        let guard_path = codex_home.join("guards").join(SPAWN_AGENT_GUARD_NAME);
-        write_executable(&guard_path, SPAWN_AGENT_GUARD_SCRIPT).unwrap();
-        let guard_abs = resolve_absolute(&guard_path);
+        let guard_abs = materialize_guard_wrapper(&codex_home);
         fs::write(
             codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
             render_coordinator_codex_execpolicy(),
@@ -677,8 +807,7 @@ mod tests {
     #[test]
     fn spawn_agent_guard_allows_none_and_denies_everything_else() {
         let tmp = tempfile::tempdir().unwrap();
-        let guard = tmp.path().join(SPAWN_AGENT_GUARD_NAME);
-        write_executable(&guard, SPAWN_AGENT_GUARD_SCRIPT).unwrap();
+        let guard = materialize_guard_wrapper(tmp.path());
 
         let allow = evaluate_spawn_agent_guard(
             &guard,
@@ -705,6 +834,100 @@ mod tests {
     }
 
     #[test]
+    fn spawn_agent_guard_uses_pinned_codex_pretooluse_fixtures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = materialize_guard_wrapper(tmp.path());
+
+        let none = fixture_payload(include_str!("fixtures/codex_spawn_agent_pretooluse_none.json"));
+        assert_eq!(
+            evaluate_spawn_agent_guard(&guard, &none).unwrap(),
+            SpawnAgentGuardVerdict::Allow
+        );
+
+        let all = fixture_payload(include_str!("fixtures/codex_spawn_agent_pretooluse_all.json"));
+        match evaluate_spawn_agent_guard(&guard, &all).unwrap() {
+            SpawnAgentGuardVerdict::Deny { reason } => {
+                assert!(reason.contains("fork_turns"), "{reason}");
+            }
+            SpawnAgentGuardVerdict::Allow => panic!("expected deny for fork_turns=all fixture"),
+        }
+
+        let namespaced_none = fixture_payload(include_str!(
+            "fixtures/codex_collaborationspawn_agent_pretooluse_none.json"
+        ));
+        assert_eq!(
+            evaluate_spawn_agent_guard(&guard, &namespaced_none).unwrap(),
+            SpawnAgentGuardVerdict::Allow
+        );
+
+        let namespaced_all = fixture_payload(include_str!(
+            "fixtures/codex_collaboration_dot_spawn_agent_pretooluse_all.json"
+        ));
+        match evaluate_spawn_agent_guard(&guard, &namespaced_all).unwrap() {
+            SpawnAgentGuardVerdict::Deny { reason } => {
+                assert!(reason.contains("fork_turns"), "{reason}");
+            }
+            SpawnAgentGuardVerdict::Allow => panic!("expected deny for collaboration.spawn_agent all fixture"),
+        }
+
+        let bytes = fs::read(test_codex_binary()).expect("read pinned Codex binary");
+        assert!(
+            bytes
+                .windows(b"spawn_agent".len())
+                .any(|window| window == b"spawn_agent"),
+            "pinned Codex binary must contain spawn_agent so the PreToolUse fixture name is not invented"
+        );
+    }
+
+    #[test]
+    fn spawn_agent_guard_denies_jj_config_and_tool_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = materialize_guard_wrapper(tmp.path());
+
+        let allowed_jj = json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "jj log -r @"}
+        });
+        assert_eq!(
+            evaluate_spawn_agent_guard(&guard, &allowed_jj).unwrap(),
+            SpawnAgentGuardVerdict::Allow
+        );
+
+        for command in [
+            "jj log --config ui.paginate=never",
+            "jj diff --config=ui.editor=true",
+            "jj status --tool emacs",
+            "jj log --tool=/bin/sh",
+        ] {
+            let payload = json!({"tool_name": "Bash", "tool_input": {"command": command}});
+            match evaluate_spawn_agent_guard(&guard, &payload).unwrap() {
+                SpawnAgentGuardVerdict::Deny { reason } => {
+                    assert!(reason.contains("--config") || reason.contains("--tool"), "{reason}");
+                }
+                SpawnAgentGuardVerdict::Allow => panic!("expected deny for {command}"),
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_agent_wrapper_blocks_when_python3_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = materialize_guard_wrapper(tmp.path());
+        let empty_path = tmp.path().join("empty-path");
+        fs::create_dir_all(&empty_path).unwrap();
+        let payload = json!({"tool_name": "spawn_agent", "tool_input": {"fork_turns": "none"}});
+        match evaluate_spawn_agent_guard_with_path(&guard, &payload, Some(empty_path.as_os_str())).unwrap() {
+            SpawnAgentGuardVerdict::Deny { reason } => {
+                assert!(
+                    reason.contains("fail-closed") || reason.contains("Blocked"),
+                    "missing python3 must fail closed, got {reason}"
+                );
+            }
+            SpawnAgentGuardVerdict::Allow => panic!("missing python3 must not fail open"),
+        }
+    }
+
+    #[test]
     fn materialize_attests_spawn_agent_hook_with_observer() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("codex-home");
@@ -712,18 +935,19 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&workspace).unwrap();
 
-        let guard_path = home.join("guards").join(SPAWN_AGENT_GUARD_NAME);
-        fs::create_dir_all(guard_path.parent().unwrap()).unwrap();
-        write_executable(&guard_path, SPAWN_AGENT_GUARD_SCRIPT).unwrap();
+        let wrapper_path = home.join("guards").join("00_spawn_agent_fork_turns.sh");
+        fs::create_dir_all(wrapper_path.parent().unwrap()).unwrap();
+        fs::write(&wrapper_path, "placeholder\n").unwrap();
         let config_path = home.join("config.toml");
         fs::write(&config_path, "placeholder\n").unwrap();
-        let (key, hash) = spawn_agent_trusted_hash(&config_path, &guard_path);
+        let wrapper_abs = fs::canonicalize(&wrapper_path).unwrap();
+        let (key, hash) = spawn_agent_trusted_hash(&config_path, &wrapper_abs);
         let observer = FakeObserver::new();
         observer.set(&key, "trusted", &hash);
 
         let attestation = materialize_coordinator_codex_home(&home, &workspace, &observer).unwrap();
         assert_eq!(attestation.hooks.len(), 1);
-        assert_eq!(attestation.hooks[0].matcher.as_deref(), Some("spawn_agent"));
+        assert_eq!(attestation.hooks[0].matcher.as_deref(), Some(SPAWN_AGENT_GUARD_MATCHER));
         assert_eq!(attestation.hooks[0].observed_trust_status, "trusted");
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(config.contains("approval_policy = \"on-request\""));
@@ -732,9 +956,12 @@ mod tests {
         assert!(config.contains("shell_snapshot = false"));
         assert!(config.contains("[shell_environment_policy]"));
         assert!(!config.contains("untrusted"));
+        assert!(config.contains("matcher = \".*\""));
         let rules = fs::read_to_string(home.join("rules").join(EXECPOLICY_RULES_NAME)).unwrap();
         assert_eq!(rules, render_coordinator_codex_execpolicy());
         assert!(home.join(HOOK_TRUST_ATTESTATION_FILENAME).is_file());
+        assert!(wrapper_path.is_file());
+        assert!(home.join("guards").join("boss_guard_trace.py").is_file());
     }
 
     #[test]

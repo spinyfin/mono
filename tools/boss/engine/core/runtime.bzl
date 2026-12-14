@@ -87,6 +87,7 @@ def runtime_libraries():
         compile_data = native.glob([
             "src/run_cost/testdata/*.jsonl",
             "src/bg_coordinator/testdata/*.jsonl",
+            "src/coordinator_tmux/fixtures/*.json",
         ]) + [
             "src/bg_coordinator/classification_rules.md",
             "src/bg_coordinator/guard.py",

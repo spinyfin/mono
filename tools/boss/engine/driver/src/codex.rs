@@ -23,9 +23,7 @@ use async_trait::async_trait;
 use boss_codex_auth::{
     AuthSnapshot, adopt_refresh_if_newer, resolve_operator_auth_path, snapshot_auth_into_codex_home,
 };
-use boss_engine_codex_hook_trust::{
-    ArmRequest, CommandHookSpec, HookEvent, arm_and_attest, sha256_hex_prefixed, write_attestation_file,
-};
+use boss_engine_codex_hook_trust::{ArmRequest, CommandHookSpec, HookEvent, arm_and_attest, write_attestation_file};
 use boss_engine_codex_rollout::flatten_tool_output_text;
 use boss_engine_structured_output::StructuredOutputKind;
 use boss_engine_structured_output::fallback::{FallbackCandidate, json_object_candidates};
@@ -34,9 +32,11 @@ use boss_ssh_transport::shell_quote;
 use serde::{Deserialize, Serialize};
 
 mod decision;
+mod fail_closed;
 mod guard_chain;
 use crate::guard_python;
 
+pub use fail_closed::materialize_fail_closed_guard;
 pub mod guard_trace;
 mod pane_monitor;
 mod progress;
@@ -51,7 +51,11 @@ mod reviewer_publish_guard;
 mod rollout_calls;
 mod tool_surface_guard;
 
-use guard_trace::{GUARD_TRACE_SHIM_FILENAME, GUARD_TRACE_SHIM_SCRIPT, guard_trace_path, wrapper_body};
+#[cfg(test)]
+use boss_engine_codex_hook_trust::sha256_hex_prefixed;
+use fail_closed::{prepare_fail_closed_home, wrap_existing_guard};
+#[cfg(test)]
+use guard_trace::{GUARD_TRACE_SHIM_FILENAME, GUARD_TRACE_SHIM_SCRIPT, guard_trace_path};
 #[cfg(test)]
 pub(crate) use review_guide_guard::with_review_guide_command as codex_review_guide_guard_script_for_test;
 pub(crate) use review_guide_guard::{codex_review_guide_guard_script, with_source_reads};
@@ -1633,21 +1637,11 @@ fn materialize_guards_for(
     config: &ToolUseInterceptionConfig,
     progression: bool,
 ) -> anyhow::Result<Vec<MaterializedGuard>> {
-    let guards_dir = codex_home.join("guards");
-    fs::create_dir_all(&guards_dir).with_context(|| format!("creating {}", guards_dir.display()))?;
-
     // Every guard below is invoked through this shim rather than directly, so
     // each decision lands in the run's guard trace and a guard that cannot
     // answer becomes a block instead of Codex's silent approval. See
     // [`guard_trace`].
-    let shim = guards_dir.join(GUARD_TRACE_SHIM_FILENAME);
-    write_executable(&shim, GUARD_TRACE_SHIM_SCRIPT)?;
-    // The shim is the one file in the chain the attestation cannot bind (it
-    // hashes each wrapper, the `command` path). Each wrapper — which *is*
-    // bound — re-checks this digest before exec'ing the shim, so replacing the
-    // shim can no longer neutralise every guard with the hashes still valid.
-    let shim_sha256 = sha256_hex_prefixed(GUARD_TRACE_SHIM_SCRIPT.as_bytes());
-    let trace_path = guard_trace_path(codex_home);
+    let ctx = prepare_fail_closed_home(codex_home)?;
 
     let mut out = Vec::new();
 
@@ -1824,37 +1818,22 @@ fn materialize_guards_for(
         let guard_name = format!("{index:02}_{}", guard.name);
         let guard_path = match guard.source {
             GuardSource::Inline(source) => {
-                let script = guards_dir.join(format!("{guard_name}.py"));
+                let script = ctx.guards_dir.join(format!("{guard_name}.py"));
                 write_executable(&script, &source)?;
                 script
             }
             GuardSource::Existing(path) => path,
         };
-        // Content-bind the guard the shim will run. The trust gate hashes the
-        // wrapper (the `command` path); this is what keeps the guard itself
-        // bound, and the shim re-checks it on every invocation.
-        let guard_sha256 = sha256_hex_prefixed(
-            &fs::read(&guard_path).with_context(|| format!("reading guard {}", guard_path.display()))?,
-        );
-        let wrapper = guards_dir.join(format!("{guard_name}.sh"));
-        write_executable(
-            &wrapper,
-            &wrapper_body(
-                &shim,
-                &shim_sha256,
-                &guard_path,
-                &guard_name,
-                &guard_sha256,
-                &trace_path,
-                &guard.extra_env,
-            ),
-        )?;
-        out.push(MaterializedGuard {
-            command_path: fs::canonicalize(&wrapper).unwrap_or(wrapper),
-            matcher: Some(guard.matcher),
-            timeout_sec: (guard.name == "checkleft_push_guard")
-                .then_some(crate::CHECKLEFT_GUARD_CODEX_RUNNER_TIMEOUT_SECS),
-        });
+        let timeout_sec =
+            (guard.name == "checkleft_push_guard").then_some(crate::CHECKLEFT_GUARD_CODEX_RUNNER_TIMEOUT_SECS);
+        out.push(wrap_existing_guard(
+            &ctx,
+            &guard_name,
+            &guard_path,
+            guard.matcher,
+            &guard.extra_env,
+            timeout_sec,
+        )?);
     }
 
     if out.is_empty() {

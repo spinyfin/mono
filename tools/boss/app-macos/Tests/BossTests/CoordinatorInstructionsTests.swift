@@ -30,6 +30,12 @@ final class CoordinatorInstructionsTests: XCTestCase {
         XCTAssertFalse(prompt.contains("wait_agent"))
         XCTAssertFalse(prompt.contains("## Existing coordinator memory"))
         XCTAssertTrue(prompt.contains("not in recall.\n\n## Session handoff"))
+        XCTAssertTrue(prompt.contains("`boss/T19`"))
+        XCTAssertTrue(prompt.contains("`flunge/P12`"))
+        XCTAssertTrue(prompt.contains("`T19`, `19`, `#19`"))
+        XCTAssertTrue(prompt.contains("no scratch file, no Write tool"))
+        XCTAssertTrue(prompt.contains("**whole** Bash command"))
+        XCTAssertTrue(prompt.contains("Subagents of a Boss coordinator session share a single scratchpad directory"))
     }
 
     func testCodexPromptRequiresFreshBackgroundChildrenAndMemoryIndex() {
@@ -54,6 +60,15 @@ final class CoordinatorInstructionsTests: XCTestCase {
         XCTAssertFalse(prompt.contains("run_in_background: false"))
         XCTAssertFalse(prompt.contains("auto-mode classifier"))
         XCTAssertFalse(prompt.contains("untrusted"))
+        XCTAssertTrue(prompt.contains("no scratch file, no file-write tool"))
+        XCTAssertFalse(prompt.contains("no Write tool"))
+        XCTAssertTrue(prompt.contains("argv prefix from the start of the command"))
+        XCTAssertTrue(prompt.contains("boss --json project delete"))
+        XCTAssertFalse(prompt.contains("**whole** Bash command"))
+        XCTAssertFalse(prompt.contains("share a single scratchpad directory"))
+        XCTAssertTrue(prompt.contains("Concurrent subagents must not collide on temp files"))
+        XCTAssertTrue(prompt.contains("`boss/T19`"))
+        XCTAssertTrue(prompt.contains("`flunge/P12`"))
     }
 
     func testCodexAgentsMdFitsWithinProjectDocMaxBytes() {

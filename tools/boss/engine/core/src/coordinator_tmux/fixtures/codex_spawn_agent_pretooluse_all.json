@@ -1,0 +1,9 @@
+{
+  "session_id": "sess_coord_fixture",
+  "cwd": "/tmp/boss-coord-session",
+  "tool_name": "spawn_agent",
+  "tool_input": {
+    "fork_turns": "all",
+    "prompt": "gather failing test logs"
+  }
+}
