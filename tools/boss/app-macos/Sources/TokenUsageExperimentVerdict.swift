@@ -21,6 +21,7 @@ struct ExperimentVerdict: Codable, Equatable, Hashable, Sendable {
     var treatmentMeasuredFamilies: UInt64
     var controlMeasuredFamilies: UInt64
     var detail: String
+    var explanation: String? = nil
 
     var title: String {
         switch state {
@@ -52,6 +53,12 @@ struct TokenUsageExperimentVerdictView: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(verdict.title).font(.title2.weight(.semibold)).foregroundStyle(verdict.color)
                 Text("Token signal").font(.caption).foregroundStyle(.secondary)
+            }
+            if let explanation = verdict.explanation, !explanation.isEmpty {
+                Text(explanation)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text(verdict.metric).font(.subheadline.weight(.medium))
             Text("Treatment \(ExperimentVerdict.number(verdict.treatment))  vs  Control \(ExperimentVerdict.number(verdict.control))")

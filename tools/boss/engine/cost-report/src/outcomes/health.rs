@@ -381,8 +381,28 @@ fn cohort(
     }
     let sample_ratio = sample_ratio(counts[0], counts[1], expected_treatment_share(options));
     let ratio_warning = sample_ratio.warning;
+    let guardrail_check = arms[0]
+        .guardrail_projection
+        .as_ref()
+        .zip(arms[1].guardrail_projection.as_ref())
+        .map(|(t_gate, c_gate)| super::verdict::GuardrailCheck {
+            unit: t_gate.unit.clone(),
+            required_per_arm: t_gate.required_per_arm,
+            treatment_observed: t_gate.observed,
+            control_observed: c_gate.observed,
+            observed_unknown: t_gate.observed_unknown || c_gate.observed_unknown,
+        });
+    let verdict_context = super::verdict::VerdictContext {
+        ratio_warning,
+        sample_ratio: Some(super::verdict::SampleRatioCheck {
+            treatment_families: sample_ratio.treatment_families,
+            control_families: sample_ratio.control_families,
+            two_sided_p_value: sample_ratio.two_sided_p_value,
+        }),
+        guardrail: guardrail_check,
+    };
     ExperimentCohortHealth {
-        verdict: Some(super::verdict::build(families, options, scope, ratio_warning)),
+        verdict: Some(super::verdict::build(families, options, scope, &verdict_context)),
         driver: driver.map(str::to_owned),
         sample_ratio,
         arms,

@@ -26,4 +26,7 @@ pub struct ExperimentVerdict {
     pub treatment_measured_families: u64,
     pub control_measured_families: u64,
     pub detail: String,
+    /// Plain-language one-sentence summary of the verdict criteria and observed values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
 }
