@@ -36,7 +36,7 @@ pub use detect::{
     BazelInvocation, BazelRemoteEndpoints, Endpoint, FailureClass, NetworkFailure, RcFile, RemoteHeaders, Scheme,
     bazel_remote_endpoints, detect, host_platform_config,
 };
-pub use probe::{EndpointProbe, ProbeLimits, ProbeOptions, Prober, Stage, SystemProber};
+pub use probe::{EndpointProbe, GITHUB_PAUSE_SKIP_DETAIL, ProbeLimits, ProbeOptions, Prober, Stage, SystemProber};
 
 /// What live conditions say about a network or infrastructure failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,8 +86,13 @@ impl GeneralReachability {
     /// reachable without heavy connect loss. With no reference to consult
     /// there is no evidence against the host, so this holds.
     pub fn reachable(&self) -> bool {
-        self.references.is_empty()
-            || self.references.iter().any(|reference| {
+        let references: Vec<&EndpointProbe> = self
+            .references
+            .iter()
+            .filter(|reference| !reference.is_skipped())
+            .collect();
+        references.is_empty()
+            || references.iter().any(|reference| {
                 reference.reachable()
                     && reference
                         .connect_loss_percent()
@@ -127,6 +132,7 @@ impl GeneralReachability {
 /// healthy host network shows nothing about a service nobody checked. Those
 /// rows are unverified, and the engine asks the owner rather than retrying.
 pub fn decide(endpoint: Option<&EndpointProbe>, class: FailureClass, general: &GeneralReachability) -> Verdict {
+    let endpoint = endpoint.filter(|probe| !probe.is_skipped());
     match endpoint {
         Some(probe) if probe.reachable() => {
             if probe.confirms_recovery_from(class) {
@@ -347,5 +353,53 @@ mod tests {
     fn the_default_references_are_two_independent_https_hosts() {
         let keys: Vec<String> = default_references().iter().map(Endpoint::key).collect();
         assert_eq!(keys, vec!["https://api.github.com:443", "https://one.one.one.one:443"]);
+    }
+
+    fn skipped_github() -> EndpointProbe {
+        EndpointProbe {
+            endpoint: "https://api.github.com:443".to_owned(),
+            resolve: Stage::failed(0, GITHUB_PAUSE_SKIP_DETAIL),
+            connect_attempts: 0,
+            connect_successes: 0,
+            connect_millis: None,
+            connect_error: None,
+            operation: None,
+        }
+    }
+
+    #[test]
+    fn a_skipped_github_probe_is_neither_network_up_nor_network_down() {
+        let skipped = skipped_github();
+        assert!(skipped.is_skipped());
+        assert!(!skipped.reachable());
+
+        let only_skip = GeneralReachability {
+            references: vec![skipped.clone()],
+        };
+        assert!(only_skip.reachable(), "a skip is no evidence against the host");
+        assert_eq!(
+            decide(Some(&skipped), CLASS, &only_skip),
+            Verdict::Unverified,
+            "a skipped GitHub endpoint is not an outage"
+        );
+
+        let skip_and_up = GeneralReachability {
+            references: vec![skipped.clone(), probe(true)],
+        };
+        assert!(skip_and_up.reachable());
+        assert_eq!(decide(Some(&skipped), CLASS, &skip_and_up), Verdict::Unverified);
+
+        let skip_and_down = GeneralReachability {
+            references: vec![skipped.clone(), probe(false)],
+        };
+        assert!(!skip_and_down.reachable());
+        assert_eq!(
+            decide(Some(&skipped), CLASS, &skip_and_down),
+            Verdict::HostNetworkDegraded
+        );
+        assert_eq!(
+            decide(Some(&probe(false)), CLASS, &skip_and_down),
+            Verdict::HostNetworkDegraded
+        );
     }
 }

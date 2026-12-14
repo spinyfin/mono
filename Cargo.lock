@@ -1331,6 +1331,7 @@ dependencies = [
  "bazel-support",
  "bon",
  "boss-engine-storage-values",
+ "boss-github",
  "boss-http-retry",
  "prost",
  "rcgen",

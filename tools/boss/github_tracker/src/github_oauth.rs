@@ -155,10 +155,21 @@ pub enum PollOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FlowError {
+    #[error("{0}")]
+    Paused(#[from] boss_github::GitHubPausedError),
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("GitHub API error: {code}")]
     GitHubError { code: String },
+}
+
+impl From<boss_github::DirectGitHubError> for FlowError {
+    fn from(err: boss_github::DirectGitHubError) -> Self {
+        match err {
+            boss_github::DirectGitHubError::Paused(paused) => Self::Paused(paused),
+            boss_github::DirectGitHubError::Http(http) => Self::Http(http),
+        }
+    }
 }
 
 // ── DeviceFlow ────────────────────────────────────────────────────────────────
@@ -185,6 +196,7 @@ impl DeviceFlow {
 
     /// **Step 1** — POST to `/login/device/code` and return the device-code info.
     pub async fn request_device_code(&self) -> Result<DeviceCodeInfo, FlowError> {
+        boss_github::check_github_traffic_allowed()?;
         let form_body = format!("client_id={}&scope={}", self.config.client_id, SCOPE_ENCODED);
         let raw: RawDeviceCodeResponse = self
             .client
@@ -232,6 +244,9 @@ impl DeviceFlow {
         let hard_deadline = expires_at + EXPIRY_GRACE_SECS as i64;
 
         loop {
+            if let Err(paused) = boss_github::check_github_traffic_allowed() {
+                return PollOutcome::Error(paused.to_string());
+            }
             // --- Cancellation / expiry check before sleeping ----------------
             if *cancel_rx.borrow() {
                 return PollOutcome::Cancelled;
@@ -253,6 +268,9 @@ impl DeviceFlow {
             // --- Post-sleep checks -----------------------------------------
             if *cancel_rx.borrow() {
                 return PollOutcome::Cancelled;
+            }
+            if let Err(paused) = boss_github::check_github_traffic_allowed() {
+                return PollOutcome::Error(paused.to_string());
             }
             if unix_now() >= hard_deadline {
                 return PollOutcome::Expired;
@@ -406,7 +424,15 @@ impl DeviceFlow {
         .await;
 
         let response = match result {
-            Err(e) => {
+            Err(boss_github::DirectGitHubError::Paused(_)) => {
+                tracing::debug!(
+                    target: "boss_github_tracker::github_oauth",
+                    %org,
+                    "org/SSO probe skipped while GitHub traffic is paused"
+                );
+                return OrgAuthState::Unknown;
+            }
+            Err(boss_github::DirectGitHubError::Http(e)) => {
                 tracing::warn!(
                     target: "boss_github_tracker::github_oauth",
                     %org, error = %e,
@@ -1917,5 +1943,45 @@ mod tests {
         assert!(matches!(merge_org_state(approval, sso), OrgAuthState::NeedsSso { .. }));
         // A transient Unknown never downgrades an Ok.
         assert!(matches!(merge_org_state(ok, OrgAuthState::Unknown), OrgAuthState::Ok));
+    }
+
+    #[tokio::test]
+    async fn device_flow_skips_network_calls_while_github_traffic_is_paused() {
+        let server = MockServer::start().await;
+        let flow = DeviceFlow::new(config_for(&server), test_client());
+
+        boss_github::with_github_traffic_enabled_for_test(false, async {
+            let err = flow
+                .request_device_code()
+                .await
+                .expect_err("device code request must fail fast while paused");
+            assert!(matches!(err, FlowError::Paused(_)), "expected Paused, got {err:?}");
+
+            let val_err = flow
+                .validate_token("gho_test")
+                .await
+                .expect_err("token validation must fail fast while paused");
+            assert!(
+                matches!(val_err, FlowError::Paused(_)),
+                "expected Paused, got {val_err:?}"
+            );
+
+            assert!(matches!(
+                flow.probe_org_state("gho_test", Some("spinyfin")).await,
+                OrgAuthState::Unknown
+            ));
+
+            let (_tx, rx) = watch::channel(false);
+            assert!(matches!(
+                flow.poll_for_token("dev_code", 1, unix_now() + 60, rx).await,
+                PollOutcome::Error(ref msg) if boss_github::is_github_paused_message(msg)
+            ));
+        })
+        .await;
+
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "no OAuth requests may hit GitHub while paused"
+        );
     }
 }

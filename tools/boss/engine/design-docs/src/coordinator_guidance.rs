@@ -161,6 +161,7 @@ fn failed(owner_repo: &str, step: &str, err: &boss_github::trees::TreeApiError) 
             "`{owner_repo}` was not found (the product's repo URL may be wrong, or the signed-in account cannot see a \
              private repo by that name)"
         ),
+        TreeApiErrorKind::Paused => "GitHub traffic is paused".to_owned(),
         TreeApiErrorKind::Unreachable => "could not reach GitHub (connection, or `gh` not installed)".to_owned(),
     };
     CoordinatorGuidanceState::Failed {
@@ -419,6 +420,22 @@ mod tests {
             source.blob_calls.load(Ordering::SeqCst),
             3,
             "an unreachable fetch is retried per the service's retry policy"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_blob_fetch_fails_without_retry() {
+        let source = FakeSource::with_blob_error(TreeApiErrorKind::Paused, boss_github::GITHUB_PAUSED_MESSAGE);
+        let service = DesignDocsService::with_source(source.clone());
+        let fetch = service.fetch_coordinator_guidance(Some(REPO)).await;
+        let CoordinatorGuidanceState::Failed { reason } = fetch.state else {
+            panic!("expected Failed, got {:?}", fetch.state);
+        };
+        assert!(reason.contains("GitHub traffic is paused"), "{reason}");
+        assert_eq!(
+            source.blob_calls.load(Ordering::SeqCst),
+            1,
+            "paused GitHub traffic must not retry"
         );
     }
 

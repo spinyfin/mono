@@ -87,6 +87,12 @@ impl TrackerCredentialResolver for GhAuthStatusResolver {
         match kind {
             "github" => {
                 let host = "github.com";
+                if let Err(paused) = boss_github::check_github_traffic_allowed() {
+                    return Err(TrackerCredentialError::AuthFailed {
+                        host: host.to_owned(),
+                        detail: paused.to_string(),
+                    });
+                }
                 // Retry a few times on ETXTBSY (errno 26): a just-written + chmod'd
                 // binary (tests' fake `gh`, or a freshly deployed CLI) can briefly
                 // still be held open for writing by the kernel after close(), making
@@ -390,5 +396,35 @@ mod tests {
             matches!(err, TrackerCredentialError::UnsupportedKind(ref k) if k == "jira"),
             "expected UnsupportedKind(jira), got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn gh_auth_status_resolver_does_not_spawn_gh_while_paused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("invoked");
+        let fake_gh = make_fake_gh(&format!("touch '{}'\nexit 0\n", marker.display()));
+        let resolver = GhAuthStatusResolver::with_gh_binary(&*fake_gh);
+
+        let err = boss_github::with_github_traffic_enabled_for_test(
+            false,
+            resolver.resolve("github", &serde_json::Value::Null),
+        )
+        .await
+        .expect_err("paused credential check must fail fast");
+        match err {
+            TrackerCredentialError::AuthFailed { detail, .. } => {
+                assert!(
+                    boss_github::is_github_paused_message(&detail),
+                    "expected paused detail, got {detail:?}"
+                );
+            }
+            other => panic!("expected AuthFailed, got {other:?}"),
+        }
+        assert!(!marker.exists(), "gh binary must not be spawned while paused");
+
+        boss_github::with_github_traffic_enabled_for_test(true, resolver.resolve("github", &serde_json::Value::Null))
+            .await
+            .expect("resumed credential check must succeed");
+        assert!(marker.exists(), "gh binary should run once resumed");
     }
 }

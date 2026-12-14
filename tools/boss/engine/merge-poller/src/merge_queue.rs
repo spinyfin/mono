@@ -174,6 +174,10 @@ fn parse_dequeue_output(
     let output = match output {
         Ok(output) => output,
         Err(err) => {
+            if boss_github::is_github_paused_io(&err) {
+                tracing::debug!("merge poller: dequeue-events skipped while GitHub traffic is paused");
+                return Err(());
+            }
             tracing::warn!(
                 ?err,
                 "merge poller: failed to spawn dequeue-events query; retrying next pass"
@@ -1619,5 +1623,27 @@ pub(crate) fn sample_review_pool_gauges(work_db: &WorkDb, outcome: &mut SweepOut
     match work_db.list_tasks_awaiting_pre_merge_review_admission() {
         Ok(items) => outcome.deferred_pre_merge_count = items.len(),
         Err(err) => tracing::warn!(?err, "merge poller: failed to sample deferred pre-merge holds"),
+    }
+}
+
+#[cfg(test)]
+mod github_pause_dequeue_tests {
+    use super::*;
+
+    #[test]
+    fn parse_dequeue_output_stops_chunk_walk_immediately_when_paused() {
+        let alias_map = BatchAliasMap::default();
+        assert!(
+            parse_dequeue_output(Err(boss_github::github_paused_io_error()), &alias_map).is_err(),
+            "paused dequeue output must return Err(()) to break the chunk loop immediately"
+        );
+        assert!(
+            parse_dequeue_output(
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe")),
+                &alias_map
+            )
+            .is_ok(),
+            "non-paused spawn errors continue remaining chunks"
+        );
     }
 }

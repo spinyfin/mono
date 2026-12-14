@@ -30,6 +30,15 @@ use tonic::codegen::http::uri::PathAndQuery;
 
 use crate::detect::{Endpoint, FailureClass, Scheme};
 
+/// `resolve.detail` recorded when a GitHub host is not probed because
+/// engine-originated GitHub API traffic is paused. [`EndpointProbe::is_skipped`]
+/// matches this exact string so a skip is neither network-up nor network-down.
+pub const GITHUB_PAUSE_SKIP_DETAIL: &str = "skipped while GitHub API traffic is paused";
+
+fn is_github_host(host: &str) -> bool {
+    host == "github.com" || host.ends_with(".github.com")
+}
+
 /// Upper bounds for one probe. Every stage is cut off at its bound and
 /// reported as failed, so a probe cannot outlive [`ProbeLimits::worst_case`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +172,11 @@ impl EndpointProbe {
         }
     }
 
+    /// This probe did not run because GitHub API traffic is paused.
+    pub fn is_skipped(&self) -> bool {
+        self.resolve.detail == GITHUB_PAUSE_SKIP_DETAIL
+    }
+
     /// Share of connect attempts that failed, when any were made.
     pub fn connect_loss_percent(&self) -> Option<u32> {
         (self.connect_attempts > 0).then(|| {
@@ -265,6 +279,17 @@ impl Prober for SystemProber {
     }
 
     async fn probe_with(&self, endpoint: &Endpoint, options: &ProbeOptions) -> EndpointProbe {
+        if is_github_host(&endpoint.host) && boss_github::is_github_traffic_paused() {
+            return EndpointProbe {
+                endpoint: endpoint.key(),
+                resolve: Stage::failed(0, GITHUB_PAUSE_SKIP_DETAIL),
+                connect_attempts: 0,
+                connect_successes: 0,
+                connect_millis: None,
+                connect_error: None,
+                operation: None,
+            };
+        }
         let limits = self.limits;
         let mut probe = EndpointProbe {
             endpoint: endpoint.key(),
@@ -1104,5 +1129,27 @@ mod tests {
     #[test]
     fn the_worst_case_is_the_sum_of_every_stage_bound() {
         assert_eq!(ProbeLimits::default().worst_case(), Duration::from_secs(3 + 5 * 3 + 10));
+    }
+
+    #[tokio::test]
+    async fn github_hosts_are_skipped_while_paused_and_other_hosts_are_still_probed() {
+        let github = Endpoint::new(Scheme::Https, "api.github.com", 443).unwrap();
+        let (listener, port) = listener().await;
+        drop(listener);
+        let other = local(Scheme::Tcp, port);
+
+        boss_github::with_github_traffic_enabled_for_test(false, async {
+            let skipped = prober().probe(&github).await;
+            assert!(skipped.is_skipped(), "{skipped:?}");
+            assert!(!skipped.reachable());
+            assert_eq!(skipped.connect_attempts, 0);
+
+            let probed = prober().probe(&other).await;
+            assert!(!probed.is_skipped(), "{probed:?}");
+            assert!(probed.resolve.ok, "{probed:?}");
+            assert_eq!(probed.connect_attempts, 2);
+            assert!(!probed.reachable());
+        })
+        .await;
     }
 }

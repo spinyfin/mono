@@ -77,7 +77,7 @@ pub struct PinnedTree {
 }
 
 /// Why a GitHub tree/blob read failed, in the terms a UI needs to pick
-/// a remedy. Anything that is not recognisably one of the first three
+/// a remedy. Anything that is not recognisably one of the first four
 /// is [`Self::Unreachable`] — the catch-all for offline, DNS failure, a
 /// missing `gh` binary, or a 5xx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,9 @@ pub enum TreeApiErrorKind {
     /// repos an unauthorized token asks about, so this and
     /// `NotAuthorized` are genuinely ambiguous — the message says so.
     NotFound,
+    /// Engine-originated GitHub API traffic is paused. Not a network
+    /// failure and not retryable until traffic is resumed.
+    Paused,
     /// Everything else: network failure, `gh` not installed, 5xx.
     Unreachable,
 }
@@ -144,16 +147,32 @@ fn classify_failure(stderr: &str) -> TreeApiError {
     }
 }
 
+/// Map a `gh` spawn/`io` failure onto a classified tree error.
+///
+/// A paused gate is [`TreeApiErrorKind::Paused`] so callers can skip
+/// retries and avoid treating the pause as "GitHub is unreachable".
+/// A spawn failure (no `gh` on PATH) is [`TreeApiErrorKind::Unreachable`].
+fn spawn_error(err: std::io::Error) -> TreeApiError {
+    if crate::is_github_paused_io(&err) {
+        TreeApiError {
+            kind: TreeApiErrorKind::Paused,
+            message: crate::GITHUB_PAUSED_MESSAGE.to_owned(),
+        }
+    } else {
+        TreeApiError {
+            kind: TreeApiErrorKind::Unreachable,
+            message: format!("could not run `gh`: {err}"),
+        }
+    }
+}
+
 /// Run `gh <args>` and return stdout, classifying any failure.
 ///
 /// A spawn failure (no `gh` on PATH) is [`TreeApiErrorKind::Unreachable`]
 /// — from the operator's point of view it is the same "can't reach
 /// GitHub from here" condition as being offline.
 async fn gh_api(args: &[&str]) -> TreeResult<Vec<u8>> {
-    let output = gh_output(args).await.map_err(|e| TreeApiError {
-        kind: TreeApiErrorKind::Unreachable,
-        message: format!("could not run `gh`: {e}"),
-    })?;
+    let output = gh_output(args).await.map_err(spawn_error)?;
     if !output.status.success() {
         return Err(classify_failure(&String::from_utf8_lossy(&output.stderr)));
     }
@@ -424,10 +443,7 @@ pub async fn fetch_blob(
 ) -> TreeResult<BlobFetch> {
     let (_endpoint, args) = crate::contents::raw_content_args_conditional(owner, repo, path, git_ref, etag);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = gh_output(&arg_refs).await.map_err(|e| TreeApiError {
-        kind: TreeApiErrorKind::Unreachable,
-        message: format!("could not run `gh`: {e}"),
-    })?;
+    let output = gh_output(&arg_refs).await.map_err(spawn_error)?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     match crate::contents::classify_contents_with_headers(output.status.success(), &output.stdout, &stderr) {
         Ok(crate::contents::ContentsFetch::Body {
@@ -524,6 +540,15 @@ mod tests {
         let err = classify_failure("   \n ");
         assert_eq!(err.kind, TreeApiErrorKind::Unreachable);
         assert!(!err.message.is_empty());
+    }
+
+    #[test]
+    fn paused_io_error_classifies_as_paused_not_unreachable() {
+        let err = spawn_error(crate::github_paused_io_error());
+        assert_eq!(err.kind, TreeApiErrorKind::Paused);
+        assert_eq!(err.message, crate::GITHUB_PAUSED_MESSAGE);
+        let other = spawn_error(std::io::Error::new(std::io::ErrorKind::NotFound, "gh"));
+        assert_eq!(other.kind, TreeApiErrorKind::Unreachable);
     }
 
     #[test]

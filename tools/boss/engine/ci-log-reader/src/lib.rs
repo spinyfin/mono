@@ -365,11 +365,20 @@ impl GithubActionsLogReader {
     }
 
     async fn run(&self, args: &[&str]) -> Result<String> {
+        boss_github::check_github_traffic_allowed()?;
         let mut args = args.to_vec();
         if let Some(repository) = self.repository.as_deref() {
             args.extend(["--repo", repository]);
         }
         run_capture(&self.binary, &args).await
+    }
+
+    /// `gh api` paths that already embed `owner/repo` must not go through
+    /// [`Self::run`], which appends `--repo`. The pause gate still runs
+    /// before the spawn.
+    async fn run_gh_api(&self, args: &[&str]) -> Result<String> {
+        boss_github::check_github_traffic_allowed()?;
+        run_capture(&self.binary, args).await
     }
 }
 
@@ -393,13 +402,13 @@ impl CiLogReader for GithubActionsLogReader {
             "repos/{repo}/actions/runs?status=failure&per_page={}",
             crate::failure_detail::MAX_HISTORY_BUILDS + 1
         );
-        let raw = run_capture(&self.binary, &["api", &runs_path]).await?;
+        let raw = self.run_gh_api(&["api", &runs_path]).await?;
         let runs =
             parse_gha_recent_failed_runs(&raw, self.run_id.as_deref(), crate::failure_detail::MAX_HISTORY_BUILDS)?;
         let mut out = Vec::new();
         for (run_id, html_url, branch) in runs {
             let jobs_path = format!("repos/{repo}/actions/runs/{run_id}/jobs");
-            let jobs_raw = run_capture(&self.binary, &["api", &jobs_path]).await?;
+            let jobs_raw = self.run_gh_api(&["api", &jobs_path]).await?;
             for job_id in parse_gha_failed_job_ids(&jobs_raw) {
                 out.push(RecentFailedJob {
                     url: format!("{html_url}/job/{job_id}"),
@@ -420,7 +429,7 @@ impl CiLogReader for GithubActionsLogReader {
             .as_deref()
             .context("missing GitHub repository for runner metadata")?;
         let path = format!("repos/{repo}/actions/jobs/{job_id}");
-        let raw = run_capture(&self.binary, &["api", &path]).await?;
+        let raw = self.run_gh_api(&["api", &path]).await?;
         let job: serde_json::Value = serde_json::from_str(&raw)?;
         Ok((
             job["runner_name"].as_str().map(str::to_owned),
@@ -2319,6 +2328,42 @@ exit 2
             "unused-gh",
         );
         assert!(reader.retrigger("7").await.unwrap().contains("builds/8"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn github_actions_reader_is_blocked_while_paused_without_blocking_buildkite() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh_marker = dir.path().join("gh-called");
+        let gh_path = write_script(
+            dir.path(),
+            "gh",
+            &format!("#!/bin/sh\ntouch '{}'\necho ok\n", gh_marker.display()),
+        );
+        let bk_path = write_script(dir.path(), "bk", "#!/bin/sh\necho 'buildkite log line'\n");
+
+        let gha = GithubActionsLogReader::with_binary(gh_path.to_str().unwrap()).with_repository("spinyfin/mono");
+        let bk = BuildkiteLogReader::with_binary(bk_path.to_str().unwrap(), "mono", "42");
+
+        boss_github::with_github_traffic_enabled_for_test(false, async {
+            for res in [
+                gha.read_log_tail("123", 10).await.map(|_| ()),
+                gha.list_recent_failed_jobs().await.map(|_| ()),
+                gha.read_host("123").await.map(|_| ()),
+                gha.retrigger("456").await.map(|_| ()),
+            ] {
+                let err = res.expect_err("GitHub Actions reader must fail fast when paused");
+                assert!(boss_github::is_github_paused(&err), "expected paused error: {err:#}");
+            }
+            assert!(!gh_marker.exists(), "gh binary must not run while paused");
+
+            let bk_log = bk
+                .read_log_tail("job-1", 10)
+                .await
+                .expect("Buildkite reader must remain usable while GitHub is paused");
+            assert!(bk_log.contains("buildkite log line"));
+        })
+        .await;
     }
 }
 

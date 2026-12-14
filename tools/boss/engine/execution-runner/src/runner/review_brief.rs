@@ -180,7 +180,7 @@ where
             DesignAttach::Section { section } => {
                 design_section = Some(section);
             }
-            DesignAttach::NoneExpected => {}
+            DesignAttach::NoneExpected | DesignAttach::Deferred => {}
             DesignAttach::Unresolved(reason) => {
                 unresolved.push(UnresolvedReviewInput::DesignSection { reason });
             }
@@ -216,8 +216,14 @@ fn load_dropped_scope_findings(work_db: &WorkDb, cycle_root_id: &str) -> Vec<Dro
 }
 
 enum DesignAttach {
-    Section { section: DesignDocSection },
+    Section {
+        section: DesignDocSection,
+    },
     NoneExpected,
+    /// GitHub traffic is paused. Do not retry, file attention, or treat the
+    /// missing section as unresolved review input — the next review pass
+    /// retries once traffic resumes.
+    Deferred,
     Unresolved(String),
 }
 
@@ -258,6 +264,16 @@ where
             )
             .await;
             let outcome = match first {
+                DocFetchOutcome::Paused => {
+                    tracing::info!(
+                        work_item_id,
+                        path = %resolved.path,
+                        git_ref = %resolved.branch,
+                        repo = %resolved.repo_remote_url,
+                        "pr_review: GitHub traffic is paused; deferring design-doc attach"
+                    );
+                    return DesignAttach::Deferred;
+                }
                 DocFetchOutcome::FetchFailed { reason } => {
                     tracing::warn!(
                         work_item_id,
@@ -313,6 +329,7 @@ where
                     file_design_doc_attention(work_db, work_item_id, &reason);
                     DesignAttach::Unresolved(reason)
                 }
+                DocFetchOutcome::Paused => DesignAttach::Deferred,
             }
         }
     }
@@ -732,6 +749,69 @@ mod tests {
         assert!(
             prompt.contains("Do **not** raise a `deferred_scope` finding"),
             "engine-side fetch failure must not instruct a revision-forcing finding: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paused_design_doc_fetch_defers_without_retry_or_attention() {
+        let (_dir, db) = open_db();
+        insert_host(&db);
+        let product = create_test_product(&db);
+        let project = db
+            .create_project(
+                CreateProjectInput::builder()
+                    .product_id(product.id.clone())
+                    .name("review-guides")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        db.set_project_design_doc(SetProjectDesignDocInput {
+            project_id: project.id.clone(),
+            unset: false,
+            design_doc_path: Some("tools/boss/docs/designs/automatic-pr-review-guides.md".into()),
+            design_doc_branch: Some("main".into()),
+            design_doc_repo_remote_url: None,
+        })
+        .unwrap();
+        let task = db
+            .create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(product.id.clone())
+                    .project_id(project.id.clone())
+                    .name("Run durable Astra-high guide jobs")
+                    .description("Implement a revision-aware broker.")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let attempts_for_fetch = attempts.clone();
+        let fetch = move |_repo: String, _path: String, _git_ref: String| {
+            let attempts = attempts_for_fetch.clone();
+            async move {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                DocFetchOutcome::Paused
+            }
+        };
+        let item = db.get_work_item(&task.id).unwrap();
+        let packet = assemble_with_doc_fetch(&db, &item, &execution_for(&task.id), fetch).await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(packet.design_section.is_none());
+        assert!(
+            packet
+                .unresolved
+                .iter()
+                .all(|u| !matches!(u, UnresolvedReviewInput::DesignSection { .. })),
+            "paused fetch must not leave a design-section unresolved: {:?}",
+            packet.unresolved
+        );
+        let attentions = db.list_attention_items_for_work_item(&task.id).unwrap();
+        assert!(
+            attentions
+                .iter()
+                .all(|a| { a.kind != crate::attention_lifecycle::REVIEW_DESIGN_DOC_UNRESOLVED_ATTENTION_KIND }),
+            "paused fetch must not file design-doc attention: {attentions:?}"
         );
     }
 

@@ -210,6 +210,9 @@ pub enum PopulateOutcome {
     DocMissing,
     /// The doc fetch exhausted its retries (transient GitHub / transport).
     FetchFailed,
+    /// GitHub API traffic is paused. The claimed `planner_runs` row was
+    /// released without a terminal outcome so a later pass can retry.
+    Deferred,
     /// The Planner failed (no API key, API error, transport, or schema-
     /// invalid output) after its own bounded retry.
     PlannerFailed { detail: String },
@@ -239,6 +242,7 @@ impl PopulateOutcome {
             PopulateOutcome::RejectedInvalidBreakdown => "rejected_invalid_breakdown",
             PopulateOutcome::DocMissing => "doc_missing",
             PopulateOutcome::FetchFailed => "fetch_failed",
+            PopulateOutcome::Deferred => "deferred",
             PopulateOutcome::PlannerFailed { .. } => "planner_failed",
             PopulateOutcome::Staged { .. } => "staged",
             PopulateOutcome::Errored => "errored",
@@ -260,6 +264,9 @@ enum PlanAttempt {
         title: &'static str,
         body: String,
     },
+    /// GitHub traffic is paused. Release the claim without a terminal
+    /// outcome or attention item so a later pass can retry.
+    Deferred { message: String },
     Valid {
         output: PlannerOutput,
         low_confidence: bool,
@@ -474,6 +481,10 @@ impl Populator {
 
         match Self::attempt_plan(db, steps, project_id, &product_id, &project_tasks, None, max_tasks).await? {
             PlanAttempt::Terminal { outcome, body, .. } => Ok(PreviewOutcome::Terminal { outcome, message: body }),
+            PlanAttempt::Deferred { message } => Ok(PreviewOutcome::Terminal {
+                outcome: PopulateOutcome::Deferred,
+                message,
+            }),
             PlanAttempt::Valid {
                 output, low_confidence, ..
             } => Ok(PreviewOutcome::Valid { output, low_confidence }),
@@ -555,6 +566,23 @@ impl Populator {
             } => {
                 Self::finish(db, ctx, run_id, patch, title, body, publisher).await;
                 Ok(outcome)
+            }
+            PlanAttempt::Deferred { message } => {
+                tracing::info!(
+                    project_id = %ctx.project_id,
+                    message,
+                    "populator: GitHub traffic is paused; releasing claim without a terminal outcome"
+                );
+                if let Err(err) = db.delete_planner_run(run_id) {
+                    tracing::warn!(
+                        project_id = %ctx.project_id,
+                        run_id,
+                        ?err,
+                        "populator: failed to release claimed planner run after GitHub pause"
+                    );
+                }
+                Self::publish_planner_run_changed(publisher, ctx).await;
+                Ok(PopulateOutcome::Deferred)
             }
             PlanAttempt::Valid { output, low_confidence } => {
                 Self::apply_and_stage(db, ctx, run_id, &output, low_confidence, publisher).await
@@ -683,6 +711,15 @@ impl Populator {
                          ({reason}). No tasks were created. Re-run `boss project plan <project>` \
                          once GitHub is reachable."
                     ),
+                });
+            }
+            DocFetchOutcome::Paused => {
+                tracing::info!(
+                    project_id,
+                    "populator: GitHub traffic is paused; deferring auto-populate"
+                );
+                return Ok(PlanAttempt::Deferred {
+                    message: "GitHub traffic is paused; auto-populate will retry when traffic resumes.".to_owned(),
                 });
             }
         };
@@ -1378,6 +1415,7 @@ mod tests {
         Content(String),
         Missing,
         Failed,
+        Paused,
     }
     enum PlannerOutcomeKind {
         Success(PlannerOutput),
@@ -1400,6 +1438,7 @@ mod tests {
                 DocFetchOutcomeKind::Failed => DocFetchOutcome::FetchFailed {
                     reason: "boom".to_owned(),
                 },
+                DocFetchOutcomeKind::Paused => DocFetchOutcome::Paused,
             }
         }
 
@@ -1828,6 +1867,27 @@ mod tests {
         .await;
         assert_eq!(outcome, PopulateOutcome::FetchFailed);
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
+    }
+
+    #[tokio::test]
+    async fn paused_doc_fetch_defers_without_attention_or_terminal_row() {
+        let db = open();
+        let (product_id, project_id, design_id) = seed(&db);
+        let steps = steps_with(DocFetchOutcomeKind::Paused, PlannerOutcomeKind::NoApiKey);
+        let publisher = RecordingPublisher::default();
+        let outcome = Populator::run(
+            &db,
+            &steps,
+            &ctx(&product_id, &project_id, &design_id),
+            DEFAULT_MAX_TASKS,
+            &publisher,
+        )
+        .await;
+        assert_eq!(outcome, PopulateOutcome::Deferred);
+        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
+        assert_eq!(open_attention_count(&db, &product_id, &design_id), 0);
+        assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
+        assert_eq!(publisher.attentions_created().await, 0);
     }
 
     #[tokio::test]

@@ -461,6 +461,11 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
             outcome.tag().to_owned(),
             "Could not fetch the design doc from GitHub after retries.".to_owned(),
         ),
+        PopulateOutcome::Deferred => (
+            outcome.tag().to_owned(),
+            "GitHub traffic is paused; run `boss project plan <project>` to populate manually after traffic resumes."
+                .to_owned(),
+        ),
         PopulateOutcome::PlannerFailed { detail } => (outcome.tag().to_owned(), detail.clone()),
         PopulateOutcome::Staged {
             created,
@@ -637,6 +642,7 @@ mod tests {
             PopulateOutcome::RejectedInvalidBreakdown,
             PopulateOutcome::DocMissing,
             PopulateOutcome::FetchFailed,
+            PopulateOutcome::Deferred,
             PopulateOutcome::PlannerFailed {
                 detail: "planner error".into(),
             },

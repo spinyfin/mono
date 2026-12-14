@@ -1039,6 +1039,10 @@ fn combined_state_lookup_propagates_rate_limit_and_swallows_other_errors() {
         combined_state_lookup_outcome(Err(crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned())).is_err(),
         "an empty rollup whose REST lookup did not finish must not classify as Clean"
     );
+    assert!(
+        combined_state_lookup_outcome(Err(boss_github::GITHUB_PAUSED_MESSAGE.to_owned())).is_err(),
+        "a paused commit-status lookup must not classify an empty rollup as Clean"
+    );
     assert_eq!(
         combined_state_lookup_outcome(Ok(Some("pending".into())))
             .unwrap()
