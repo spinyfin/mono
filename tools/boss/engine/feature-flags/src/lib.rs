@@ -347,13 +347,28 @@ fn state_path_for(path: &Path) -> Option<PathBuf> {
 }
 
 /// Mutable runtime state of [`FeatureFlagsStore`], kept under a single mutex
-/// so override values, state-since records, and change generations always
-/// update atomically with no lock-ordering hazards.
-#[derive(Debug, Default)]
+/// so override values, state-since records, change generations, and replica
+/// snapshot generations always update atomically with no lock-ordering hazards.
+#[derive(Debug)]
 struct StoreState {
     overrides: HashMap<String, bool>,
     state_since: HashMap<String, FlagStateRecord>,
     generations: HashMap<String, u64>,
+    /// Monotonic snapshot counter incremented on every persisted write (and
+    /// `load`), so remote spokes can reject stale snapshots that arrive out of
+    /// order.
+    snapshot_generation: u64,
+}
+
+impl Default for StoreState {
+    fn default() -> Self {
+        Self {
+            overrides: HashMap::new(),
+            state_since: HashMap::new(),
+            generations: HashMap::new(),
+            snapshot_generation: 1,
+        }
+    }
 }
 
 /// Thread-safe store. Holds an in-memory map of overrides keyed by
@@ -449,6 +464,17 @@ impl FeatureFlagsStore {
         }
     }
 
+    /// Atomically snapshot the current override file bytes together with a
+    /// monotonic generation number. Holding `self.inner` ensures the returned
+    /// generation matches the bytes on disk across concurrent `set`/`unset`
+    /// calls.
+    pub fn snapshot_toml(&self) -> Result<(u64, Vec<u8>)> {
+        let guard = self.inner.lock().expect("feature-flags lock poisoned");
+        let generation = guard.snapshot_generation;
+        let bytes = self.toml_bytes()?;
+        Ok((generation, bytes))
+    }
+
     /// Re-read the file into memory. Missing file = empty overrides
     /// (every flag is at its registry default). A parse error returns
     /// `Err` without touching the in-memory map — callers should log
@@ -514,6 +540,7 @@ impl FeatureFlagsStore {
             let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
             inner.overrides = loaded_overrides;
             inner.state_since = reconciled.clone();
+            inner.snapshot_generation += 1;
         }
 
         if changed
@@ -666,6 +693,7 @@ impl FeatureFlagsStore {
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
+        inner.snapshot_generation += 1;
         Ok(())
     }
 
@@ -711,6 +739,7 @@ impl FeatureFlagsStore {
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
+        inner.snapshot_generation += 1;
         Ok(true)
     }
 

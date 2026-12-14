@@ -1782,31 +1782,130 @@ async fn terminal_settle_keeps_an_already_written_output_file() {
 }
 
 #[test]
-fn feature_flags_replica_is_written_and_toml_env_is_stripped() {
-    let tmp = tempfile::tempdir().unwrap();
-    let replica = tmp.path().join("events.feature-flags.toml");
+fn feature_flags_replica_uses_spoke_events_socket_and_ignores_wire_path() {
+    let spoke_dir = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let spoke_socket = spoke_dir.path().join("events.sock");
+    let spoke_replica = spoke_dir.path().join("events.feature-flags.toml");
+    let hub_replica = hub_dir.path().join("events.feature-flags.toml");
     let mut env = BTreeMap::from([
         (
             boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.to_owned(),
-            replica.display().to_string(),
+            hub_replica.display().to_string(),
         ),
         (
             boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
             "github_repo_admin_guard = false\n".to_owned(),
         ),
+        (
+            boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV.to_owned(),
+            "2".to_owned(),
+        ),
         ("KEEP".to_owned(), "yes".to_owned()),
     ]);
-    super::materialise_feature_flags_replica(&mut env, None).unwrap();
+    let tracker = std::sync::atomic::AtomicU64::new(0);
+    super::materialise_feature_flags_replica(&mut env, Some(&spoke_socket), Some(&tracker)).unwrap();
     assert_eq!(
-        std::fs::read_to_string(&replica).unwrap(),
+        std::fs::read_to_string(&spoke_replica).unwrap(),
         "github_repo_admin_guard = false\n"
     );
+    assert!(
+        !hub_replica.exists(),
+        "spoke must ignore hub-configured BOSS_FEATURE_FLAGS_PATH"
+    );
     assert!(!env.contains_key(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV));
+    assert!(!env.contains_key(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV));
     assert_eq!(
         env[boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV],
-        replica.display().to_string()
+        spoke_replica.display().to_string()
     );
     assert_eq!(env["KEEP"], "yes");
+    assert_eq!(tracker.load(std::sync::atomic::Ordering::Acquire), 2);
+}
+
+#[test]
+fn stale_spawn_feature_flags_snapshot_does_not_overwrite_newer_live_toggle() {
+    let spoke_dir = tempfile::tempdir().unwrap();
+    let spoke_socket = spoke_dir.path().join("events.sock");
+    let spoke_replica = spoke_dir.path().join("events.feature-flags.toml");
+    let tracker = std::sync::atomic::AtomicU64::new(0);
+
+    // Simulate a live FeatureFlags toggle (generation 2) arriving before a
+    // Spawn that was composed earlier (generation 1).
+    boss_engine_driver::github_repo_admin_guard::apply_replica_if_fresh(
+        &spoke_replica,
+        b"github_repo_admin_guard = false\n",
+        2,
+        Some(&tracker),
+    )
+    .unwrap();
+
+    let mut env = BTreeMap::from([
+        (
+            boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
+            String::new(),
+        ),
+        (
+            boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV.to_owned(),
+            "1".to_owned(),
+        ),
+    ]);
+    super::materialise_feature_flags_replica(&mut env, Some(&spoke_socket), Some(&tracker)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&spoke_replica).unwrap(),
+        "github_repo_admin_guard = false\n",
+        "older Spawn snapshot must not revert newer live toggle"
+    );
+    assert_eq!(
+        env[boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV],
+        spoke_replica.display().to_string()
+    );
+}
+
+#[tokio::test]
+async fn prepare_observation_prefixes_guard_hook_with_spoke_replica_path() {
+    let spoke_root = tempfile::tempdir().unwrap();
+    let supervisor = supervisor(spoke_root.path(), Arc::new(FakeTmux::default())).await;
+    seed(&supervisor.store, Phase::Alive);
+    let mut record = stored(&supervisor.store);
+    record.spawn_token = "flags-path-token".into();
+    let guard = json!({
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "python3 -c 'github_repo_admin_guard'"}]
+    });
+    let mut spawn = Spawn {
+        settings_json: serde_json::to_vec(&json!({"hooks": {"PreToolUse": [guard]}})).unwrap(),
+        ..Default::default()
+    };
+    let spoke_socket = spoke_root.path().join("events.sock");
+    supervisor
+        .prepare_observation(
+            &mut record,
+            &mut spawn,
+            &boss_engine_driver::ClaudeDriver,
+            boss_engine_driver::ProgressObservationConfig {
+                events_socket_path: spoke_socket.clone(),
+                forwarder_binary: "/test/boss-event".into(),
+                lease_id: "lease".into(),
+                run_id: "run-test".into(),
+                workspace_path: spoke_root.path().into(),
+            },
+        )
+        .unwrap();
+    let settings: Value = serde_json::from_slice(&spawn.settings_json).unwrap();
+    let guard_cmd = settings["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["hooks"][0]["command"].as_str())
+        .find(|cmd| cmd.contains(boss_engine_driver::github_repo_admin_guard::GUARD_MARKER))
+        .expect("guard hook must be preserved");
+    let expected_replica = boss_engine_driver::github_repo_admin_guard::replica_path(&spoke_socket);
+    assert!(
+        guard_cmd.starts_with("BOSS_FEATURE_FLAGS_PATH=")
+            && guard_cmd.contains(&expected_replica.display().to_string()),
+        "guard hook must point at spoke replica path, got: {guard_cmd}"
+    );
 }
 
 #[test]

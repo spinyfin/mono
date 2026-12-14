@@ -800,6 +800,7 @@ mod tests {
             run: None,
             body: Some(command::Body::FeatureFlags(v1::FeatureFlags {
                 toml: b"github_repo_admin_guard = false\n".to_vec(),
+                generation: 1,
             })),
         };
         command.validate().expect("host feature-flags replica");
@@ -811,6 +812,7 @@ mod tests {
         command.run = None;
         command.body = Some(command::Body::FeatureFlags(v1::FeatureFlags {
             toml: vec![0; crate::limits::MAX_FEATURE_FLAGS_TOML_BYTES + 1],
+            generation: 1,
         }));
         assert!(matches!(
             command.validate(),
@@ -819,7 +821,10 @@ mod tests {
                 ..
             })
         ));
-        command.body = Some(command::Body::FeatureFlags(v1::FeatureFlags { toml: Vec::new() }));
+        command.body = Some(command::Body::FeatureFlags(v1::FeatureFlags {
+            toml: Vec::new(),
+            generation: 0,
+        }));
         command.validate().expect("empty replica is all-defaults");
     }
 

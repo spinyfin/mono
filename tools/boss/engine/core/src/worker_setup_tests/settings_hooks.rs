@@ -513,9 +513,10 @@ fn github_repo_admin_guard_is_always_wired_and_remote_points_at_the_replica() {
         "{local}"
     );
     let remote = guard_command(&render_remote_settings_json(&input, &ClaudeDriver));
-    let replica = boss_engine_driver::github_repo_admin_guard::replica_path(&input.events_socket_path);
+    // Remote settings leave BOSS_FEATURE_FLAGS_PATH unset so the spoke owns the
+    // replica path (derived from its own events.sock) and SSH stays fail-closed.
     assert!(
-        remote.contains("BOSS_FEATURE_FLAGS_PATH=") && remote.contains(&replica.display().to_string()),
-        "{remote}"
+        !remote.contains("BOSS_FEATURE_FLAGS_PATH="),
+        "remote settings must not bake a hub-configured replica path: {remote}"
     );
 }

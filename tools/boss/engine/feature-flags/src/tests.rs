@@ -542,6 +542,23 @@ fn experiment_control_failed_persistence_changes_neither_flag() {
         );
     }
 }
+#[test]
+fn snapshot_toml_advances_generation_monotonically_on_each_write() {
+    let (_tmp, store) = local_plain_store();
+    let (g0, b0) = store.snapshot_toml().unwrap();
+    assert!(g0 >= 1);
+    assert!(b0.is_empty());
+
+    store.set(LOCAL_FLAG, false).unwrap();
+    let (g1, b1) = store.snapshot_toml().unwrap();
+    assert!(g1 > g0);
+    assert!(String::from_utf8_lossy(&b1).contains(&format!("{LOCAL_FLAG} = false")));
+
+    store.unset(LOCAL_FLAG).unwrap();
+    let (g2, b2) = store.snapshot_toml().unwrap();
+    assert!(g2 > g1);
+    assert!(!String::from_utf8_lossy(&b2).contains(LOCAL_FLAG));
+}
 
 fn clocked_store(
     flags: Vec<FeatureFlagSpec>,

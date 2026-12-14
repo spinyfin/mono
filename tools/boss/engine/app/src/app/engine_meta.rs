@@ -602,15 +602,17 @@ fn push_feature_flag_replicas(server_state: &ServerState) {
     let Some(stream) = server_state.hub_stream() else {
         return;
     };
-    let toml = match server_state.feature_flags.toml_bytes() {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(?err, "feature-flags: could not snapshot overrides for remote replicas");
-            return;
-        }
-    };
+    let flags = Arc::clone(&server_state.feature_flags);
     boss_task_scope::spawn(async move {
-        stream.push_feature_flags(toml).await;
+        stream
+            .push_feature_flags(move || match flags.snapshot_toml() {
+                Ok(snapshot) => Some(snapshot),
+                Err(err) => {
+                    tracing::warn!(?err, "feature-flags: could not snapshot overrides for remote replicas");
+                    None
+                }
+            })
+            .await;
     });
 }
 

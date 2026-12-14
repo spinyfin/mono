@@ -654,3 +654,269 @@ async fn network_probe_submission_classifies_unavailable_unsupported_and_invalid
     );
     hub.stop().await;
 }
+
+async fn enroll_host(hub: &Running, credentials: &HostCredentials, host_id: &str) -> (Spoke, v1::Certificate) {
+    credentials.authorize_host(host_id, "test").expect("authorize");
+    let grant = credentials
+        .issue_enrollment_token(host_id, &format!("job-{host_id}"))
+        .expect("token");
+    let spoke = Spoke::new();
+    let mut anonymous = EnrollmentClient::new(dial(hub, None).await.expect("dial"));
+    let cert = anonymous
+        .enroll(EnrollRequest {
+            host_id: host_id.into(),
+            job_id: format!("job-{host_id}"),
+            request_id: format!("req-{host_id}"),
+            token: grant.token.as_bytes().to_vec(),
+            csr_der: spoke.csr(),
+        })
+        .await
+        .expect("enroll")
+        .into_inner();
+    (spoke, cert)
+}
+
+async fn ack_command_ok(peer: &mut Peer, command_journal_id: &str, command: &v1::Command, record_seq: u64) {
+    peer.tx
+        .send(v1::SpokeFrame {
+            body: Some(spoke_frame::Body::CommandReceipt(v1::Cursor {
+                journal_id: command_journal_id.to_owned(),
+                through: command.sequence,
+            })),
+        })
+        .await
+        .unwrap();
+    peer.tx
+        .send(v1::SpokeFrame {
+            body: Some(spoke_frame::Body::Record(v1::Record {
+                sequence: record_seq,
+                observed: Some(stamp()),
+                body: Some(record::Body::Result(CommandResult {
+                    command_id: command.command_id.clone(),
+                    code: ResultCode::Ok.into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, Some(v1::hub_frame::Body::RecordReceipt(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_feature_flags_reaches_negotiated_spokes_and_skips_legacy_ones() {
+    let fx = Credentials::new();
+    let (_dir, db) = work_db();
+    spoke_ready(&db, "edge-new");
+    spoke_ready(&db, "edge-old");
+    let hub = start(db.clone(), fx.credentials.clone()).await;
+
+    let (spoke_new, cert_new) = enroll_host(&hub, &fx.credentials, "edge-new").await;
+    let (spoke_old, cert_old) = enroll_host(&hub, &fx.credentials, "edge-old").await;
+
+    let mut greeting_new = hello("edge-new");
+    greeting_new.features.retain(|f| f.name != "feature-flags");
+    greeting_new.features.push(v1::Feature {
+        name: "feature-flags".into(),
+        revision: 1,
+    });
+    let mut peer_new = connect(
+        dial(&hub, Some(identity_of(&spoke_new, &cert_new))).await.unwrap(),
+        greeting_new,
+    )
+    .await
+    .unwrap();
+    let Some(v1::hub_frame::Body::Welcome(welcome_new)) = peer_new.next().await else {
+        panic!("missing welcome for edge-new");
+    };
+
+    let mut greeting_old = hello("edge-old");
+    greeting_old.features.retain(|f| f.name != "feature-flags");
+    let mut peer_old = connect(
+        dial(&hub, Some(identity_of(&spoke_old, &cert_old))).await.unwrap(),
+        greeting_old,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(peer_old.next().await, Some(v1::hub_frame::Body::Welcome(_))));
+
+    let mut connected = hub.stream.manager().connected_host_ids().await;
+    connected.sort();
+    assert_eq!(connected, vec!["edge-new".to_owned(), "edge-old".to_owned()]);
+
+    let stream = hub.stream.clone();
+    let push = tokio::spawn(async move {
+        stream
+            .push_feature_flags(|| Some((3, b"github_repo_admin_guard = false\n".to_vec())))
+            .await;
+    });
+
+    let Some(v1::hub_frame::Body::Command(command)) = peer_new.next().await else {
+        panic!("edge-new must receive FeatureFlags command");
+    };
+    assert!(command.run.is_none());
+    let Some(v1::command::Body::FeatureFlags(flags)) = &command.body else {
+        panic!("expected FeatureFlags command, got {:?}", command.body);
+    };
+    assert_eq!(flags.generation, 3);
+    assert_eq!(flags.toml, b"github_repo_admin_guard = false\n");
+    ack_command_ok(&mut peer_new, &welcome_new.command_journal_id, &command, 1).await;
+
+    tokio::time::timeout(STEP, push).await.unwrap().unwrap();
+    assert!(
+        db.host_command_after("edge-old", 0).unwrap().is_none(),
+        "nothing may be appended to the outbox for a spoke without feature-flags/1"
+    );
+    match tokio::time::timeout(std::time::Duration::from_millis(200), peer_old.next()).await {
+        Err(_) | Ok(None) => {}
+        Ok(Some(v1::hub_frame::Body::Pulse(_))) => {}
+        Ok(Some(other)) => panic!("legacy spoke must not receive FeatureFlags, got {other:?}"),
+    }
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_feature_flags_on_connect_refreshes_spoke_after_disconnect() {
+    let fx = Credentials::new();
+    let (_dir, db) = work_db();
+    spoke_ready(&db, "edge-1");
+    let hub = start(db, fx.credentials.clone()).await;
+    let (spoke, cert) = enroll_edge(&hub, &fx.credentials).await;
+
+    let state = std::sync::Arc::new(std::sync::Mutex::new((1u64, Vec::<u8>::new())));
+    let sync_state = std::sync::Arc::clone(&state);
+    let sync_stream = hub.stream.clone();
+    let sync_task = tokio::spawn(async move {
+        sync_stream
+            .sync_feature_flags_on_connect(move || Some(sync_state.lock().unwrap().clone()))
+            .await;
+    });
+    tokio::task::yield_now().await;
+
+    // First session receives generation 1.
+    let mut greeting = hello("edge-1");
+    greeting.features.retain(|f| f.name != "feature-flags");
+    greeting.features.push(v1::Feature {
+        name: "feature-flags".into(),
+        revision: 1,
+    });
+    let mut peer = connect(
+        dial(&hub, Some(identity_of(&spoke, &cert))).await.unwrap(),
+        greeting.clone(),
+    )
+    .await
+    .unwrap();
+    let Some(v1::hub_frame::Body::Welcome(welcome)) = peer.next().await else {
+        panic!("missing welcome");
+    };
+    let Some(v1::hub_frame::Body::Command(first)) = peer.next().await else {
+        panic!("expected initial FeatureFlags push on connect");
+    };
+    let Some(v1::command::Body::FeatureFlags(flags)) = &first.body else {
+        panic!("expected FeatureFlags, got {:?}", first.body);
+    };
+    assert_eq!(flags.generation, 1);
+    assert!(flags.toml.is_empty());
+    ack_command_ok(&mut peer, &welcome.command_journal_id, &first, 1).await;
+
+    // Disconnect, toggle while disconnected, then reconnect.
+    drop(peer);
+    *state.lock().unwrap() = (2, b"github_repo_admin_guard = false\n".to_vec());
+
+    let mut reconnect_greeting = greeting;
+    reconnect_greeting.last_record = 1;
+    reconnect_greeting.received_commands = Some(v1::Cursor {
+        journal_id: welcome.command_journal_id.clone(),
+        through: first.sequence,
+    });
+    let mut peer2 = connect(
+        dial(&hub, Some(identity_of(&spoke, &cert))).await.unwrap(),
+        reconnect_greeting,
+    )
+    .await
+    .unwrap();
+    let Some(v1::hub_frame::Body::Welcome(welcome2)) = peer2.next().await else {
+        panic!("missing welcome on reconnect");
+    };
+    let Some(v1::hub_frame::Body::Command(second)) = peer2.next().await else {
+        panic!("expected refreshed FeatureFlags push on reconnect");
+    };
+    let Some(v1::command::Body::FeatureFlags(flags2)) = &second.body else {
+        panic!("expected FeatureFlags, got {:?}", second.body);
+    };
+    assert_eq!(flags2.generation, 2);
+    assert_eq!(flags2.toml, b"github_repo_admin_guard = false\n");
+    ack_command_ok(&mut peer2, &welcome2.command_journal_id, &second, 2).await;
+
+    sync_task.abort();
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_feature_flags_fans_out_so_stalled_host_does_not_delay_other_hosts() {
+    let fx = Credentials::new();
+    let (_dir, db) = work_db();
+    spoke_ready(&db, "edge-stalled");
+    spoke_ready(&db, "edge-fast");
+    let hub = start(db, fx.credentials.clone()).await;
+
+    let (spoke_stalled, cert_stalled) = enroll_host(&hub, &fx.credentials, "edge-stalled").await;
+    let (spoke_fast, cert_fast) = enroll_host(&hub, &fx.credentials, "edge-fast").await;
+
+    let mut greeting_stalled = hello("edge-stalled");
+    greeting_stalled.features.retain(|f| f.name != "feature-flags");
+    greeting_stalled.features.push(v1::Feature {
+        name: "feature-flags".into(),
+        revision: 1,
+    });
+    let mut peer_stalled = connect(
+        dial(&hub, Some(identity_of(&spoke_stalled, &cert_stalled)))
+            .await
+            .unwrap(),
+        greeting_stalled,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        peer_stalled.next().await,
+        Some(v1::hub_frame::Body::Welcome(_))
+    ));
+
+    let mut greeting_fast = hello("edge-fast");
+    greeting_fast.features.retain(|f| f.name != "feature-flags");
+    greeting_fast.features.push(v1::Feature {
+        name: "feature-flags".into(),
+        revision: 1,
+    });
+    let mut peer_fast = connect(
+        dial(&hub, Some(identity_of(&spoke_fast, &cert_fast))).await.unwrap(),
+        greeting_fast,
+    )
+    .await
+    .unwrap();
+    let Some(v1::hub_frame::Body::Welcome(welcome_fast)) = peer_fast.next().await else {
+        panic!("missing welcome for edge-fast");
+    };
+
+    // Start pushing; edge-stalled never responds, yet edge-fast must receive
+    // the kill switch promptly (well below the 15s per-host deadline).
+    let stream = hub.stream.clone();
+    let push = tokio::spawn(async move {
+        stream
+            .push_feature_flags(|| Some((4, b"github_repo_admin_guard = false\n".to_vec())))
+            .await;
+    });
+    let fast_cmd = tokio::time::timeout(std::time::Duration::from_secs(3), peer_fast.next())
+        .await
+        .expect("edge-fast must not wait on stalled host")
+        .expect("edge-fast frame");
+    let v1::hub_frame::Body::Command(command) = fast_cmd else {
+        panic!("expected FeatureFlags command on edge-fast, got {fast_cmd:?}");
+    };
+    ack_command_ok(&mut peer_fast, &welcome_fast.command_journal_id, &command, 1).await;
+
+    push.abort();
+    drop(peer_stalled);
+    hub.stop().await;
+}

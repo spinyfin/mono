@@ -155,11 +155,7 @@ pub async fn compose_remote_spawn_with_config(
         bail!("{reason}");
     }
     opts.remote_workspace = true;
-    let flags_toml = opts
-        .feature_flags
-        .as_ref()
-        .and_then(|store| store.toml_bytes().ok())
-        .unwrap_or_default();
+    let feature_flags = opts.feature_flags.clone();
     let mut composed = compose_worker_spawn(
         db,
         worker_id,
@@ -170,6 +166,13 @@ pub async fn compose_remote_spawn_with_config(
         opts.clone(),
     )
     .await?;
+    // Snapshot after async composition so a toggle during composition is seen,
+    // and pair with a monotonic generation so the spoke ignores any older
+    // snapshot if a live push arrives first.
+    let (flags_generation, flags_toml) = feature_flags
+        .as_ref()
+        .and_then(|store| store.snapshot_toml().ok())
+        .unwrap_or((0, Vec::new()));
     let RemoteLaunch {
         prompt_text,
         driver,
@@ -222,19 +225,18 @@ pub async fn compose_remote_spawn_with_config(
             value: execution.id.clone(),
         });
     }
-    let flags_path = boss_engine_driver::github_repo_admin_guard::replica_path(events_socket_path)
-        .display()
-        .to_string();
-    if seen.insert(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.to_owned()) {
-        env.push(Env {
-            name: boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV.into(),
-            value: flags_path,
-        });
-    }
     if seen.insert(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned()) {
         env.push(Env {
             name: boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.into(),
             value: String::from_utf8(flags_toml).unwrap_or_default(),
+        });
+    }
+    if flags_generation > 0
+        && seen.insert(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV.to_owned())
+    {
+        env.push(Env {
+            name: boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV.into(),
+            value: flags_generation.to_string(),
         });
     }
 
@@ -850,14 +852,17 @@ mod tests {
             "credential or hub events env leaked: {:?}",
             spawn.env
         );
-        let replica = boss_engine_driver::github_repo_admin_guard::replica_path(Path::new("/spoke/run/events.sock"));
         assert!(
-            spawn.env.iter().any(|env| {
-                env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV
-                    && env.value == replica.display().to_string()
-            }),
-            "remote replica path missing from env: {:?}",
+            spawn
+                .env
+                .iter()
+                .all(|env| { env.name != boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV }),
+            "hub must not send BOSS_FEATURE_FLAGS_PATH; the spoke owns the replica path: {:?}",
             spawn.env
+        );
+        assert!(
+            !settings.contains("BOSS_FEATURE_FLAGS_PATH="),
+            "hub must not bake BOSS_FEATURE_FLAGS_PATH into remote settings: {settings}"
         );
         assert!(
             spawn
@@ -866,6 +871,56 @@ mod tests {
                 .any(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV),
             "feature-flags replica payload missing from env: {:?}",
             spawn.env
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_remote_spawn_propagates_persisted_github_repo_admin_guard_override() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, item) = chore_fixture(workspace.path());
+        let flags_store = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+            workspace.path().join("feature-flags.toml"),
+        ));
+        flags_store
+            .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
+            .unwrap();
+        let mut spawn_opts = opts(Some(false));
+        spawn_opts.feature_flags = Some(std::sync::Arc::clone(&flags_store));
+        let spawn = compose_remote_spawn(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .worker_id("worker-1")
+                .host_id("spoke-a")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(workspace.path())
+                .events_socket_path(Path::new("/spoke/run/events.sock"))
+                .lease_id("lease-1")
+                .workspace_id("ws-1")
+                .opts(spawn_opts)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let toml = spawn
+            .env
+            .iter()
+            .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV)
+            .map(|env| env.value.as_str())
+            .expect("BOSS_FEATURE_FLAGS_TOML must be present");
+        assert!(
+            toml.contains("github_repo_admin_guard = false"),
+            "persisted override must be in Spawn.env: {toml:?}"
+        );
+        let generation: u64 = spawn
+            .env
+            .iter()
+            .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV)
+            .and_then(|env| env.value.parse().ok())
+            .expect("BOSS_FEATURE_FLAGS_GENERATION must be present");
+        assert!(
+            generation >= 2,
+            "expected generation >= 2 after set(), got {generation}"
         );
     }
 

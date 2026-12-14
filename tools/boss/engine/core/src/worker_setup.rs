@@ -400,15 +400,7 @@ fn settings_value(
             if let Some(commands) = entry["hooks"].as_array_mut() {
                 for hook in commands {
                     if let Some(command) = hook["command"].as_str() {
-                        let command = if sandbox == EngineDataDirSandbox::Disabled {
-                            boss_engine_driver::github_repo_admin_guard::with_remote_flags_path(
-                                command,
-                                &input.events_socket_path,
-                            )
-                        } else {
-                            command.to_owned()
-                        };
-                        hook["command"] = boss_engine_driver::guard_with_call_completion(&command, &observation).into();
+                        hook["command"] = boss_engine_driver::guard_with_call_completion(command, &observation).into();
                     }
                 }
             }

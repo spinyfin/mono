@@ -18,6 +18,7 @@ mod commands {
         pub std::path::PathBuf,
         pub std::path::PathBuf,
         pub std::path::PathBuf,
+        pub std::sync::Arc<std::sync::atomic::AtomicU64>,
     );
     impl ExecutionStore for JournalExecutions {
         fn worker_api_paths(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -25,6 +26,9 @@ mod commands {
         }
         fn observation_paths(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
             Some((self.1.clone(), self.2.clone()))
+        }
+        fn feature_flags_generation(&self) -> Option<&std::sync::atomic::AtomicU64> {
+            Some(self.5.as_ref())
         }
         fn observations_drained(&self, record: &worker::ExecutionRecord) -> Result<bool> {
             let run = boss_spoke_ingress::run_identity(record);
@@ -75,6 +79,7 @@ mod commands {
         stamp: impl Fn() -> Result<Stamp>,
         gateway: &boss_spoke_worker_api::Gateway,
         execution: &std::sync::atomic::AtomicU8,
+        feature_flags_generation: &std::sync::atomic::AtomicU64,
     ) -> Result<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -206,7 +211,7 @@ mod commands {
                         apply_upgrade(&gateway.state_dir, &command.command_id, upgrade)
                     }
                     Some(command::Body::FeatureFlags(flags)) => {
-                        apply_feature_flags(&gateway.state_dir, &command.command_id, flags)
+                        apply_feature_flags(&gateway.state_dir, &command.command_id, flags, feature_flags_generation)
                     }
                     _ => CommandResult {
                         command_id: command.command_id.clone(),
@@ -277,10 +282,16 @@ mod commands {
         state_dir: &Path,
         command_id: &str,
         flags: &boss_protocol_spoke::v1::FeatureFlags,
+        last_generation: &std::sync::atomic::AtomicU64,
     ) -> CommandResult {
         let path = boss_engine_driver::github_repo_admin_guard::replica_path(&state_dir.join("events.sock"));
-        match boss_engine_driver::github_repo_admin_guard::write_replica(&path, &flags.toml) {
-            Ok(()) => CommandResult {
+        match boss_engine_driver::github_repo_admin_guard::apply_replica_if_fresh(
+            &path,
+            &flags.toml,
+            flags.generation,
+            Some(last_generation),
+        ) {
+            Ok(_) => CommandResult {
                 command_id: command_id.into(),
                 code: ResultCode::Ok.into(),
                 reason: String::new(),
@@ -406,17 +417,26 @@ struct HealthAttempt {
     nonce: String,
 }
 
+struct SessionState {
+    // 0: awaiting the first Welcome; 1: management only; 2: execution admitted.
+    execution: AtomicU8,
+    feature_flags_generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
 struct HealthWatch {
     inner: Arc<boss_spoke_ingress::capture::Captures>,
     path: PathBuf,
     flags: HealthFlags,
-    // 0: awaiting the first Welcome; 1: management only; 2: execution admitted.
-    execution: AtomicU8,
+    session: SessionState,
     attempt: HealthAttempt,
 }
 
 impl HealthWatch {
-    fn new(inner: Arc<boss_spoke_ingress::capture::Captures>, path: PathBuf) -> Self {
+    fn new(
+        inner: Arc<boss_spoke_ingress::capture::Captures>,
+        path: PathBuf,
+        feature_flags_generation: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         let (release_id, nonce) = attempt_identity();
         Self {
             inner,
@@ -427,7 +447,10 @@ impl HealthWatch {
                 inventory_ok: AtomicBool::new(false),
                 handshake_ok: AtomicBool::new(false),
             },
-            execution: AtomicU8::new(0),
+            session: SessionState {
+                execution: AtomicU8::new(0),
+                feature_flags_generation,
+            },
             attempt: HealthAttempt { release_id, nonce },
         }
     }
@@ -463,7 +486,10 @@ impl HealthWatch {
 impl SessionObserver for HealthWatch {
     fn connected(&self, pane_capture: bool, received_commands: u64, execution: bool) {
         self.inner.connected(pane_capture, received_commands, execution);
-        self.execution.store(if execution { 2 } else { 1 }, Ordering::Relaxed);
+        self.session.feature_flags_generation.store(0, Ordering::Release);
+        self.session
+            .execution
+            .store(if execution { 2 } else { 1 }, Ordering::Relaxed);
         self.flags.handshake_ok.store(true, Ordering::Relaxed);
         self.write();
     }
@@ -570,12 +596,14 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
             })
         },
     };
+    let feature_flags_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let executions = commands::JournalExecutions(
         Arc::clone(&journal),
         hook_path.clone(),
         args.event_bin.clone(),
         worker_path.clone(),
         args.worker_bin.clone(),
+        Arc::clone(&feature_flags_generation),
     );
     let tmux = match boss_host_execution::worker::open_tmux(args.tmux_bin.as_deref(), args.state_dir.join("tmux.sock"))
     {
@@ -602,6 +630,7 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
     let health = Arc::new(HealthWatch::new(
         Arc::clone(&captures),
         args.state_dir.join("update-health.json"),
+        Arc::clone(&feature_flags_generation),
     ));
     health.mark_lock_and_journal();
     let supervisor = tmux.map(|tmux| boss_host_execution::worker::Supervisor {
@@ -613,6 +642,7 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
             args.event_bin,
             worker_path,
             args.worker_bin,
+            Arc::clone(&feature_flags_generation),
         ),
         host_id: args.host_id.clone(),
         homes_root,
@@ -621,7 +651,7 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
     });
     tokio::select! {
         result = boss_spoke_outbound::run_with_observer(Arc::clone(&journal), endpoint, stamp, true, health.as_ref()) => result,
-        result = commands::run(Arc::clone(&journal), executor, supervisor, Arc::clone(&captures), stamp, &gateway, &health.execution) => result,
+        result = commands::run(Arc::clone(&journal), executor, supervisor, Arc::clone(&captures), stamp, &gateway, &health.session.execution, feature_flags_generation.as_ref()) => result,
         result = capture_loop(Arc::clone(&journal), Arc::clone(&captures), panes, stamp) => result,
         result = produce(&journal, &args.state_dir, host_clock.as_ref(), tmux_ready, preflights, first_report, health.as_ref()) => result,
         result = preflight_loop(readiness, failures, first_report_sent) => result,

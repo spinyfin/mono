@@ -100,10 +100,13 @@ pub(crate) struct Inner {
     hosts: Mutex<HashMap<String, Host>>,
     connections: Arc<Semaphore>,
     captures: broadcast::Sender<Arc<CapturedPane>>,
+    connected: broadcast::Sender<String>,
 }
 
 /// Snapshots a slow viewer feed may lag behind by before it skips the oldest.
 const CAPTURE_FEED_CAPACITY: usize = 32;
+/// Session-established notifications buffered before a slow subscriber lags.
+const CONNECTION_FEED_CAPACITY: usize = 64;
 
 /// One pane snapshot a spoke reported for a viewer's capture subscription.
 ///
@@ -144,6 +147,7 @@ impl StreamManager {
         assert!(!config.hub_id.is_empty() && !config.authority_generation.is_empty());
         let connections = Arc::new(Semaphore::new(config.max_hosts.saturating_mul(2)));
         let (captures, _) = broadcast::channel(CAPTURE_FEED_CAPACITY);
+        let (connected, _) = broadcast::channel(CONNECTION_FEED_CAPACITY);
         Self(Arc::new(
             Inner::builder()
                 .config(config)
@@ -152,6 +156,7 @@ impl StreamManager {
                 .hosts(Mutex::new(HashMap::new()))
                 .connections(connections)
                 .captures(captures)
+                .connected(connected)
                 .build(),
         ))
     }
@@ -161,6 +166,13 @@ impl StreamManager {
     /// per subscription matters.
     pub fn subscribe_captures(&self) -> broadcast::Receiver<Arc<CapturedPane>> {
         self.0.captures.subscribe()
+    }
+
+    /// Host ids announced each time a spoke establishes a session (`Welcome`
+    /// sent and driver live). A receiver that lags should resync all currently
+    /// connected hosts via [`Self::connected_host_ids`].
+    pub fn subscribe_connections(&self) -> broadcast::Receiver<String> {
+        self.0.connected.subscribe()
     }
 
     /// Whether `host_id` has a live connection that negotiated `feature`.

@@ -33,6 +33,12 @@ pub const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
 /// from the worker process environment after the file is written.
 pub const FEATURE_FLAGS_TOML_ENV: &str = "BOSS_FEATURE_FLAGS_TOML";
 
+/// Spawn.env payload carrying the monotonic snapshot generation for
+/// [`FEATURE_FLAGS_TOML_ENV`], so an older `Spawn` payload cannot overwrite a
+/// newer live `FeatureFlags` push on the spoke. Stripped from the worker
+/// process environment after the replica is materialised.
+pub const FEATURE_FLAGS_GENERATION_ENV: &str = "BOSS_FEATURE_FLAGS_GENERATION";
+
 /// Feature-flag key checked in `feature-flags.toml`. Matches
 /// `boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`.
 pub const GITHUB_REPO_ADMIN_GUARD_FLAG: &str = "github_repo_admin_guard";
@@ -76,6 +82,33 @@ pub fn with_remote_flags_path(command: &str, events_socket: &Path) -> String {
     )
 }
 
+/// Prefix every `PreToolUse` guard hook in `settings` with the spoke's own
+/// `BOSS_FEATURE_FLAGS_PATH` derived from `events_socket`. Called on the spoke
+/// so the spoke owns the replica path and live `FeatureFlags` pushes write to
+/// the exact file every hook reads.
+pub fn with_remote_flags_path_in_settings(settings: &mut serde_json::Value, events_socket: &Path) {
+    let Some(entries) = settings
+        .get_mut("hooks")
+        .and_then(|hooks| hooks.get_mut("PreToolUse"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in entries {
+        let Some(commands) = entry.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else {
+            continue;
+        };
+        for hook in commands {
+            if let Some(command) = hook.get("command").and_then(serde_json::Value::as_str) {
+                let updated = with_remote_flags_path(command, events_socket);
+                if updated != command {
+                    hook["command"] = updated.into();
+                }
+            }
+        }
+    }
+}
+
 /// Atomically write a feature-flag replica. Rejects payloads larger than 64KiB.
 pub fn write_replica(path: &Path, toml: &[u8]) -> std::io::Result<()> {
     const MAX: usize = 64 * 1024;
@@ -94,6 +127,28 @@ pub fn write_replica(path: &Path, toml: &[u8]) -> std::io::Result<()> {
     std::fs::write(&tmp, toml)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Write a feature-flag replica unless `last_generation` has already observed a
+/// strictly newer snapshot. Returns `Ok(true)` when the file was written and
+/// `Ok(false)` when the snapshot was stale and ignored.
+pub fn apply_replica_if_fresh(
+    path: &Path,
+    toml: &[u8],
+    generation: u64,
+    last_generation: Option<&std::sync::atomic::AtomicU64>,
+) -> std::io::Result<bool> {
+    if let Some(tracker) = last_generation {
+        let current = tracker.load(std::sync::atomic::Ordering::Acquire);
+        if generation < current {
+            return Ok(false);
+        }
+    }
+    write_replica(path, toml)?;
+    if let Some(tracker) = last_generation {
+        tracker.fetch_max(generation, std::sync::atomic::Ordering::AcqRel);
+    }
+    Ok(true)
 }
 
 /// Shell command installed as a `PreToolUse` hook for Claude, Agy, Grok, and
@@ -877,5 +932,30 @@ pub(crate) mod tests {
         assert!(!path.with_extension("toml.tmp").exists());
         let err = write_replica(&path, &vec![b'x'; 64 * 1024 + 1]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn apply_replica_if_fresh_ignores_older_generations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("events.feature-flags.toml");
+        let tracker = std::sync::atomic::AtomicU64::new(0);
+
+        assert!(apply_replica_if_fresh(&path, b"github_repo_admin_guard = false\n", 2, Some(&tracker)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "github_repo_admin_guard = false\n"
+        );
+        // Older snapshot (e.g. a Spawn composed before the toggle) must not revert it.
+        assert!(!apply_replica_if_fresh(&path, b"", 1, Some(&tracker)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "github_repo_admin_guard = false\n"
+        );
+        // Newer snapshot overwrites it.
+        assert!(apply_replica_if_fresh(&path, b"github_repo_admin_guard = true\n", 3, Some(&tracker)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "github_repo_admin_guard = true\n"
+        );
     }
 }

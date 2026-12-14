@@ -154,7 +154,7 @@ impl Prepared {
             Arc::new(Composer {
                 db,
                 hosts,
-                feature_flags: Some(feature_flags),
+                feature_flags: Some(Arc::clone(&feature_flags)),
             }),
             SpokeAdapterConfig::builder().build(),
             signals,
@@ -166,6 +166,18 @@ impl Prepared {
                 custody_db, root,
             )));
         }
+        let sync_stream = bound.stream.clone();
+        boss_task_scope::spawn(async move {
+            sync_stream
+                .sync_feature_flags_on_connect(move || match feature_flags.snapshot_toml() {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(err) => {
+                        tracing::warn!(?err, "feature-flags: could not snapshot overrides for connected spoke");
+                        None
+                    }
+                })
+                .await;
+        });
         boss_task_scope::spawn(async move {
             if let Err(error) = bound.serve().await {
                 tracing::error!(error = %error, "spoke listener stopped");
