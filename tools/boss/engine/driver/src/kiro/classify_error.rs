@@ -281,6 +281,11 @@ pub fn classify_preflight_output(raw: &str) -> KiroPreflightError {
 pub(super) fn extract_kiro_provider_limit(text: &str, now_epoch_s: i64) -> Option<ProviderLimitSignal> {
     let cleaned = strip_false_positive_auth_lines(text);
     let text = latest_error_record(&cleaned);
+    // Boss-authored structured throttle evidence outranks provider prose,
+    // which may mention credits without describing a spent balance.
+    if super::throttle_turn::is_throttle_evidence(text) {
+        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
+    }
     let lower = text.to_ascii_lowercase();
 
     if contains_any(

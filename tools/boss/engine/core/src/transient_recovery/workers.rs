@@ -72,6 +72,22 @@ pub trait WorkerNudger: Send + Sync {
         Ok(())
     }
 
+    /// Continue a native turn that the provider throttled. The turn has
+    /// already ended, so no interrupt is sent; the driver releases only its
+    /// own un-started placeholder prompt before admitting the continuation.
+    async fn resume_throttled_turn_worker(&self, run_id: &str, text: String) -> Result<(), ResumeTurnError> {
+        self.resume_failed_turn_worker(run_id, text, true).await
+    }
+
+    /// Runtime kill switch lookup. Sessions without a flag store use the
+    /// registered default.
+    fn feature_enabled(&self, flag: &str) -> bool {
+        crate::feature_flags::REGISTRY
+            .iter()
+            .find(|spec| spec.name == flag)
+            .is_some_and(|spec| spec.default_enabled)
+    }
+
     /// End a still-looping native turn so an in-place credit resume can admit.
     async fn interrupt_credit_worker(&self, _run_id: &str) -> Result<(), String> {
         Ok(())

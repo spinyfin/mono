@@ -1,6 +1,7 @@
 //! Observe Kiro turn failures and continue the same session after backoff.
 
 mod network;
+mod throttle;
 
 pub(super) enum RecoveryResult {
     Unhandled,
@@ -66,6 +67,11 @@ struct Recovery {
     #[serde(default)]
     #[builder(default)]
     credit_escalated: bool,
+    /// In-place resumes sent after structured throttle turn ends, carried
+    /// across later throttles of the same execution.
+    #[serde(default)]
+    #[builder(default)]
+    throttle_resumes: u32,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -127,9 +133,14 @@ pub(super) async fn recover(
         let mut throttle = cx.throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         retry_look(&execution.id, &inspection.lines, recovery.as_ref(), now, &mut throttle)
     };
+    // A structured throttle turn end is definitive; no pane text is needed.
+    let throttled = throttle::observe(cx, &inspection.lines);
     let mut pane_absent = false;
     let mut pane_busy = false;
     let evidence = match retry {
+        _ if throttled.is_some() => throttled
+            .as_ref()
+            .map(|turn| (turn.evidence(), turn.identity(), turn.at.clone().unwrap_or_default())),
         RetryLook::Hit(hit) => Some((hit.evidence, hit.identity, hit.latest_failure_at)),
         RetryLook::Skipped
             if !should_inspect(state.activity) && !network_pending && inspection.trailing_error.is_none() =>
@@ -227,6 +238,7 @@ pub(super) async fn recover(
         identity == previous.identity
             || (inspection.trailing_error.is_none()
                 && !identity.starts_with("kiro-retry-turn:")
+                && !throttle::is_identity(identity)
                 && message == previous.evidence)
     };
     if let Some(previous) = recovery.as_mut()
@@ -259,7 +271,10 @@ pub(super) async fn recover(
                                 .is_none_or(|at| latest_failure_at.as_str() > at))))
         })
     {
-        let signal = classified_limit(driver.as_ref(), &evidence, now);
+        let signal = match throttled.as_ref().filter(|turn| turn.identity() == identity) {
+            Some(turn) => turn.provider_limit(now),
+            None => classified_limit(driver.as_ref(), &evidence, now),
+        };
         let retry_at = signal
             .reset_epoch_s
             .or_else(|| {
@@ -286,13 +301,18 @@ pub(super) async fn recover(
             execution_id = execution.id,
             retry_at,
             evidence = signal.provider_message,
-            "Kiro live credit-rate refusal: holding dispatch before in-place resume"
+            "Kiro live credit-rate refusal: adaptive cap applied; worker waits before in-place resume"
         );
         if let Some(previous) = recovery.as_mut() {
             resolve_recovery_attention(cx, &execution.id, previous);
         }
+        let throttle_resumes = recovery.as_ref().map_or(0, |previous| previous.throttle_resumes);
+        if throttle::is_identity(&identity) {
+            throttle::audit_hold(cx, execution, &signal.provider_message, retry_at, throttle_resumes, now);
+        }
         recovery = Some(
             Recovery::builder()
+                .throttle_resumes(throttle_resumes)
                 .evidence(evidence)
                 .identity(identity)
                 .retry_at(retry_at)
@@ -307,6 +327,9 @@ pub(super) async fn recover(
     let Some(mut recovery) = recovery else {
         return Ok(RecoveryResult::Unhandled);
     };
+    if throttle::drop_if_disabled(cx, execution, state, &recovery, now).await? {
+        return Ok(RecoveryResult::Unhandled);
+    }
     if recovery.recovered {
         // Keep the observation while this execution is live so stale pane
         // history cannot arm it again; settlement/teardown deletes the key.
@@ -334,6 +357,7 @@ pub(super) async fn recover(
         }
     }
     if now < recovery.retry_at {
+        throttle::show_wait(cx, state, recovery.retry_at).await;
         return Ok(RecoveryResult::Handled);
     }
     if recovery.resume_at.is_none()
@@ -366,22 +390,32 @@ pub(super) async fn recover(
                 .unwrap_or_else(|| "in-place credit resume retries exhausted".into());
             return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &last, outcome).await;
         }
-        recovery.resume_at = Some(now);
-        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
-        let interrupted = if recovery.identity.starts_with("kiro-retry-turn:")
-            && retry_log::open_turn(&inspection.lines)
-        {
-            match cx.nudger.interrupt_credit_worker(&execution.id).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(execution_id = execution.id, %error, "Kiro silent retry interrupt failed; trying in-place resume");
-                    false
+        if throttle::is_identity(&recovery.identity) {
+            match throttle::resume(cx, execution, state, &mut recovery, now, outcome).await? {
+                throttle::Resume::Sent => return Ok(RecoveryResult::Handled),
+                throttle::Resume::Held(error) => {
+                    return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &error, outcome).await;
                 }
+                throttle::Resume::Escalate(evidence) => return Ok(RecoveryResult::RetryableFailure(evidence)),
+                throttle::Resume::Failed => {}
             }
         } else {
-            false
-        };
-        match cx.nudger.resume_failed_turn_worker(&execution.id,
+            recovery.resume_at = Some(now);
+            cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+            let interrupted = if recovery.identity.starts_with("kiro-retry-turn:")
+                && retry_log::open_turn(&inspection.lines)
+            {
+                match cx.nudger.interrupt_credit_worker(&execution.id).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(execution_id = execution.id, %error, "Kiro silent retry interrupt failed; trying in-place resume");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            match cx.nudger.resume_failed_turn_worker(&execution.id,
             "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into(), interrupted).await {
             Ok(()) => {
                 outcome.nudged += 1;
@@ -395,6 +429,7 @@ pub(super) async fn recover(
                 }
                 tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume failed; requeueing provider limit");
             }
+        }
         }
     }
     if recovery.requeue_at.is_none() {

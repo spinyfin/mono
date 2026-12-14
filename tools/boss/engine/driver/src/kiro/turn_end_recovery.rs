@@ -120,6 +120,47 @@ impl BoundaryControl for KiroControl {
         })
     }
 
+    fn prepare_throttled_turn_retry(&self) -> anyhow::Result<()> {
+        let control = home::control_dir_for_run(&self.run)?;
+        pending_input::inspect(&control, |state| {
+            ensure!(
+                !state.stopped && !state.interrupting && state.permitted.is_none(),
+                "Kiro admission fence is closed"
+            );
+            self.binding().verify_boundary()?;
+            let orphaned = native_records::read(&self.run, |records, complete| {
+                // Every hook admission has a settled native turn, so the
+                // trailing user record was never admitted as a prompt.
+                ensure!(
+                    complete
+                        && records.ledger.settled()
+                        && self.admitted_turns(records) == state.admitted
+                        && records.last_stop_reason.as_deref() == Some("error"),
+                    "Kiro throttle retry requires a settled turn that ended in error and no pending admission"
+                );
+                let orphaned = records.orphaned_prompt().map(str::to_owned);
+                let pending = if self.options.attribute_native_turns {
+                    records.admission.pending_prompt
+                } else {
+                    records.pending_user && orphaned.is_none()
+                };
+                ensure!(
+                    !pending,
+                    "Kiro throttle retry found a pending prompt that is not an empty placeholder"
+                );
+                Ok(orphaned)
+            })?;
+            if let Some(key) = orphaned {
+                let path = control.join(native_records::ORPHANED_PROMPTS);
+                home::check_private_entry(&path)?;
+                let mut acks = native_records::orphaned_prompt_acks(&self.run)?;
+                acks.insert(key);
+                boss_engine_utils::atomic_blob::write_blob_atomic_with_mode(&path, &serde_json::to_vec(&acks)?, 0o600)?;
+            }
+            Ok(())
+        })
+    }
+
     fn input_ready(&self) -> anyhow::Result<bool> {
         let control = home::control_dir_for_run(&self.run)?;
         pending_input::inspect(&control, |state| {

@@ -6,7 +6,7 @@ import SwiftUI
 enum BossCardStatusCapture {
     private static var window: NSWindow?
 
-    static func snapshot(_ index: Int, liveStatus: String = "Running the app tests", workerHung: Bool = false) -> WorkCardSnapshot {
+    static func snapshot(_ index: Int, liveStatus: String = "Running the app tests", workerHung: Bool = false, recoveryStatus: String? = nil) -> WorkCardSnapshot {
         let names = ["No PR yet", "CI running", "CI failed", "AI findings",
                      "Conflict deferred", "Conflict needs attention", "Worker active", "Revision in flight", "In merge queue", "Merge requested waiting", "Dequeued",
                      "New head: CI recovered", "Current queue failure", "Human revision fixing CI"]
@@ -63,13 +63,17 @@ enum BossCardStatusCapture {
         let worker: WorkerLiveState? = index == 6 ? WorkerLiveState(
             name: "Spock", slotId: 1, runId: "capture-worker", model: "gpt-6",
             shellPid: 0, lastEventAt: nil, currentTool: "bazel", lastToolEndedAt: nil,
-            activity: .working, liveStatus: liveStatus, liveStatusAt: nil,
-            recoveryStatus: nil, tmuxHosted: true, hungSince: workerHung ? "2026-12-03T12:00:00Z" : nil
+            activity: recoveryStatus == nil ? .working : .idle, liveStatus: liveStatus, liveStatusAt: nil,
+            recoveryStatus: recoveryStatus, tmuxHosted: true, hungSince: workerHung ? "2026-12-03T12:00:00Z" : nil
         ) : nil
         if index == 6 { task.status = "active" }
+        let column: WorkBoardColumnKey = index == 6 ? .doing : index == 0 ? .backlog : .review
         var context = WorkCardSnapshotContext(
-            column: index == 6 ? .doing : index == 0 ? .backlog : .review,
-            projectName: "Boss", liveState: worker, liveStatus: worker?.liveStatus,
+            column: column,
+            projectName: "Boss", liveState: worker,
+            liveStatus: WorkCardLiveStatus.resolve(
+                task: task, column: column, runtime: nil, liveState: worker
+            ),
             showsTerminalButton: index > 0, showsMergeWhenReady: index > 0 && index != 6
         )
         if index == 2 {
@@ -1234,6 +1238,52 @@ enum BossCardStatusCapture {
                 NSApp.terminate(nil)
             } catch {
                 fputs("AI review cycle-limit popover capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    /// Quiet fixture for `--capture-reveal-state=kiro-throttle-wait --capture-to`.
+    static func startKiroThrottleWait(path: String) {
+        guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        let cards: [(String, WorkCardSnapshot)] = [
+            ("Before: throttled worker still labelled working",
+             snapshot(6, liveStatus: "Editing files")),
+            ("After: waiting on Kiro rate limit",
+             snapshot(6, liveStatus: "Editing files",
+                      recoveryStatus: "waiting on Kiro rate limit; resumes automatically after 04:01 UTC")),
+            ("After: in-place resume",
+             snapshot(6, liveStatus: "Editing files",
+                      recoveryStatus: "resuming after Kiro rate limit (attempt 1/3)")),
+        ]
+        let view = VStack(alignment: .leading, spacing: 20) {
+            Text("Kiro throttle wait on the worker card").font(.title2.bold())
+            HStack(alignment: .top, spacing: 16) {
+                ForEach(Array(cards.enumerated()), id: \.offset) { _, item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.0).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        WorkBoardCardView(snapshot: item.1, onFocusAgent: { _ in }, onOpenTerminal: {})
+                            .frame(width: 280)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(width: 980, height: 420, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 420),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("Kiro throttle wait capture failed: \(error)\n", stderr)
                 exit(1)
             }
         }

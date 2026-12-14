@@ -98,6 +98,8 @@ def runtime_libraries():
             "//tools/boss/engine/driver:agy_claude_opus_capture",
             "//tools/boss/engine/driver:kiro_acceptance_lifecycle",
             "//tools/boss/engine/driver:kiro_acceptance_permissions",
+            "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
+            "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
             "//tools/boss/engine/core:kiro_credit_fixture",
             "remote/boss-remote-run.sh",
             # Read by boss_construct_scan.rs's self-test to assert the CHECKS.yaml
@@ -126,6 +128,8 @@ def runtime_libraries():
             "KIRO_ACCEPTANCE_LIFECYCLE": "$(execpath //tools/boss/engine/driver:kiro_acceptance_lifecycle)",
             "KIRO_ACCEPTANCE_PERMISSIONS": "$(execpath //tools/boss/engine/driver:kiro_acceptance_permissions)",
             "KIRO_ACCEPTANCE_CREDITS": "$(execpath //tools/boss/engine/core:kiro_credit_fixture)",
+            "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
+            "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
             # Absolute path to the root CHECKS.yaml, read by
             # boss_construct_scan.rs's self-test via include_str!(env!(...)). A
             # plain relative include_str! can't cross this package boundary: the
