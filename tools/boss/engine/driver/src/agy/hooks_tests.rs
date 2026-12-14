@@ -248,7 +248,7 @@ fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload
             .collect();
         if observed
             .iter()
-            .any(|event| event.get("hook_event_name") == Some(&Value::String("PostToolUseFailure".into())))
+            .any(|event| event.get("hookEventName") == Some(&Value::String("PostToolUseFailure".into())))
         {
             break observed;
         }
@@ -260,10 +260,44 @@ fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload
     };
     let pres: Vec<_> = observed
         .iter()
-        .filter(|event| event.get("hook_event_name") != Some(&Value::String("PostToolUseFailure".into())))
+        .filter(|event| event.get("hookEventName") != Some(&Value::String("PostToolUseFailure".into())))
         .cloned()
         .collect();
     assert_eq!(pres, payloads);
+    use crate::ProgressSessionNormalizer;
+    let mut normalizer = super::super::progress::AgyProgressSession::new(None, None);
+    normalizer
+        .normalize_progress_events(&json!({"hookEventName": "SessionStart", "conversationId": "parent"}))
+        .unwrap();
+    for conversation in ["parent", "child"] {
+        let mut pre = payloads[1].clone();
+        pre["conversationId"] = json!(conversation);
+        pre["hookEventName"] = json!("PreToolUse");
+        pre["toolCall"]["id"] = json!("refused");
+        normalizer.normalize_progress_events(&pre).unwrap();
+        let mut close = observed
+            .iter()
+            .find(|event| event["hookEventName"] == "PostToolUseFailure")
+            .unwrap()
+            .clone();
+        close["conversationId"] = json!(conversation);
+        close["toolCall"]["id"] = json!("refused");
+        let events = normalizer.normalize_progress_events(&close).unwrap();
+        assert!(
+            matches!(&events[..], [boss_protocol::WorkerEvent::PostToolUse { session_id, .. }] if session_id == conversation)
+        );
+        assert_eq!(normalizer.last_event_from_subagent(), conversation == "child");
+        assert_eq!(boss_protocol::hook_tool_call_id(&close).as_deref(), Some("refused"));
+    }
+    let events = normalizer
+        .normalize_progress_events(&json!({
+            "hookEventName": "Stop", "conversationId": "parent", "fullyIdle": true,
+        }))
+        .unwrap();
+    for conversation in ["parent", "child"] {
+        assert!(events.iter().any(|event| matches!(event,
+            boss_protocol::WorkerEvent::Notification { message, .. } if message.contains(conversation))));
+    }
     for (payload, result) in payloads.iter().zip(batch) {
         assert_eq!(result, authorize(&fx.process_home, payload));
     }

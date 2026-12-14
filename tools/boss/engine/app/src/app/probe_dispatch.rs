@@ -16,10 +16,6 @@ fn spawn_reserved_interrupt_if_needed(
 ) -> InterruptSpawn {
     if probe.interrupt && posture != PaneInputPosture::Parked {
         server_state.mark_in_flight_probe_interrupting(run_id, &probe.probe_id);
-        // Out of the queue means out of `Queued` before the interrupt task's
-        // first `.await`. The spawned delivery reports `Injected` immediately;
-        // later confirmation rewrites that to the real terminal state.
-        server_state.set_probe_lifecycle(&probe.probe_id, ProbeDeliveryState::Injected);
         let server = server_state.clone();
         let run = run_id.to_owned();
         boss_task_scope::spawn(super::probe_interrupt::reserved_interrupt_task(

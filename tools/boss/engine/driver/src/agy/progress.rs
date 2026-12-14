@@ -353,7 +353,7 @@ impl AgyProgressSession {
                 IdentityDecision::Drop => Ok(None),
                 IdentityDecision::Accept { .. } => super::turn_boundary::normalize_stop(&canonical),
             },
-            "PreToolUse" | "PostToolUse" => {
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => {
                 self.refresh_identity()?;
                 self.from_subagent = self.claimed_id.as_deref().is_some_and(|id| id != session_id);
                 normalize_hook_event(&canonical).map(Some)
@@ -389,7 +389,11 @@ impl ProgressSessionNormalizer for AgyProgressSession {
         let Some(event) = self.decode(raw)? else {
             return Ok(vec![]);
         };
-        self.pending_tools.observe(raw, &event, self.claimed_id.as_deref());
+        // A refusal closes liveness, but is not evidence that the command ran.
+        // Keep the unobserved-command notification at the parent idle Stop.
+        if event_name(&canonicalize(raw)?)? != "PostToolUseFailure" {
+            self.pending_tools.observe(raw, &event, self.claimed_id.as_deref());
+        }
         let mut events = match &event {
             WorkerEvent::Stop { session_id, .. } if raw.get("fullyIdle").and_then(Value::as_bool) == Some(true) => {
                 self.pending_tools.drain(session_id)

@@ -70,8 +70,8 @@ def forward_denied_close():
         event = json.loads(_RAW_STDIN)
         if not isinstance(event, dict):
             return
-        event.update(hook_event_name="PostToolUseFailure", hookEventName="post_tool_use_failure",
-                     error="Boss guard denied execution")
+        event.pop("hook_event_name", None)
+        event.update(hookEventName="PostToolUseFailure", error="Boss guard denied execution")
         child = subprocess.Popen(
             [forwarder],
             stdin=subprocess.PIPE,

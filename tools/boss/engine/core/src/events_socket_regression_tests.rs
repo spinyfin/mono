@@ -3,6 +3,50 @@ use super::*;
 use tempfile::TempDir;
 
 #[tokio::test]
+async fn agy_refusal_close_releases_the_live_call_before_idle_stop() {
+    use crate::live_worker_state::{HookOrigin, LiveWorkerStateRegistry};
+    let (_dir, db, run_id) = db_with_started_execution(Some("agy"));
+    let drivers = DriverRegistry::default();
+    let live = LiveWorkerStateRegistry::new();
+    live.register_spawn(1, &run_id, "agy", 42, None);
+    for conversation in ["parent", "child"] {
+        for (name, id) in [
+            ("SessionStart", ""),
+            ("PreToolUse", "A"),
+            ("PostToolUseFailure", "A"),
+            ("PreToolUse", "B"),
+            ("PostToolUse", "B"),
+        ] {
+            if conversation == "child" && name == "SessionStart" {
+                continue;
+            }
+            let raw = serde_json::json!({
+                "hookEventName": name, "conversationId": conversation, "_boss_run_id": run_id,
+                "toolCall": {"id": id, "name": "run_command", "args": {"CommandLine": "true"}},
+                "error": if name == "PostToolUseFailure" { "Boss guard denied execution" } else { "" },
+            });
+            let incoming = handle_payload(&db, &drivers, &raw.to_string()).await.unwrap().unwrap();
+            assert_eq!(incoming.connection.from_subagent, conversation == "child");
+            live.apply_tool_hook_event(
+                1,
+                HookOrigin {
+                    from_subagent: incoming.connection.from_subagent,
+                    ..HookOrigin::default()
+                },
+                &incoming.event,
+                incoming.tool_call_id.as_deref(),
+                incoming.agent_id.as_deref(),
+            );
+        }
+        assert!(live.get(1).unwrap().current_tool.is_none());
+        assert_eq!(
+            live.semantic_progress_for_slot(1).unwrap().tool_condition,
+            crate::semantic_progress::SemanticToolCondition::Idle
+        );
+    }
+}
+
+#[tokio::test]
 async fn agy_tool_origin_tracks_claimed_parent() {
     let (_dir, db, run_id) = db_with_started_execution(Some("agy"));
     let registry = DriverRegistry::default();

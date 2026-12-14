@@ -2633,6 +2633,12 @@ impl ServerState {
         for id in &ids {
             resolutions.remove(id);
         }
+        drop(resolutions);
+        for id in &ids {
+            if let Some(record) = self.probe_record(id) {
+                self.after_probe_lifecycle_change(id, record.state);
+            }
+        }
         ids
     }
 
@@ -2758,7 +2764,7 @@ impl ServerState {
     }
 
     /// What a probe reaching `state` settles beyond its own record.
-    fn after_probe_lifecycle_change(&self, probe_id: &str, state: ProbeDeliveryState) {
+    pub(super) fn after_probe_lifecycle_change(&self, probe_id: &str, state: ProbeDeliveryState) {
         if state.is_delivered() {
             self.resolve_worker_signal_attentions_if_pending(probe_id);
         } else if state.is_undeliverable() {
@@ -2798,20 +2804,17 @@ impl ServerState {
         let reason = format!(
             "lifecycle: {}; {}",
             record.state.as_str(),
-            record
-                .detail
-                .as_deref()
-                .unwrap_or("terminal hung-wait probe transition"),
+            record.detail.as_deref().unwrap_or("hung-wait probe transition"),
         );
-        self.dispatch_events.emit_sync(
-            DispatchEvent::new(Stage::ExecutionLivenessReconcile, outcome, &record.run_id).with_details(
-                serde_json::json!({
-                    "action": "hung_wait_probe",
-                    "probe_id": probe_id,
-                    "reason": reason,
-                }),
-            ),
-        );
+        let mut event = DispatchEvent::new(Stage::ExecutionLivenessReconcile, outcome, &record.run_id);
+        if let Ok(execution) = self.work_db.get_execution(&record.run_id) {
+            event = event.with_work_item(&execution.work_item_id);
+        }
+        self.dispatch_events.emit_sync(event.with_details(serde_json::json!({
+            "action": "hung_wait_probe",
+            "probe_id": probe_id,
+            "reason": reason,
+        })));
     }
 
     /// Tag `probe_id` (targeting `run_id`) so that once its lifecycle first

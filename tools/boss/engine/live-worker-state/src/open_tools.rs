@@ -40,6 +40,7 @@ impl OpenTools {
     }
 
     pub(super) fn end_earlier_turn(&mut self, seq: u64) {
+        self.restored_in_flight = false;
         self.calls.retain(|call| call.seq.is_some_and(|started| started > seq));
         self.reset_seq = Some(self.reset_seq.unwrap_or_default().max(seq));
     }
@@ -98,8 +99,10 @@ impl OpenTools {
                 session_id,
                 agent_id: batch_agent,
             } => {
-                self.restored_in_flight = false;
                 let agent = batch_agent.as_deref().or(agent_id);
+                if agent.is_none() {
+                    self.restored_in_flight = false;
+                }
                 self.calls.retain(|call| {
                     call.session != *session_id
                         || call.agent_id.as_deref() != agent
@@ -529,5 +532,26 @@ mod tests {
             restarted.semantic_progress_for_slot(1).unwrap().tool_condition,
             SemanticToolCondition::Idle
         );
+    }
+
+    #[test]
+    fn restored_call_survives_child_batch_but_not_a_late_main_stop() {
+        let mut tools = OpenTools::default();
+        tools.mark_restored_in_flight();
+        tools.apply(
+            &WorkerEvent::PostToolBatch {
+                session_id: "session".into(),
+                agent_id: Some("child".into()),
+            },
+            None,
+            Some(2),
+            Some("child"),
+        );
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
+        tools.apply(&tool("Read", false), Some("new-turn"), Some(4), None);
+        tools.end_earlier_turn(3);
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
+        tools.apply(&tool("Read", true), Some("new-turn"), Some(5), None);
+        assert_eq!(tools.condition(), None);
     }
 }

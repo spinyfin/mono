@@ -39,7 +39,7 @@ pub fn hook_agent_id(raw: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
->>>>>>> Conflict 1 of 1 ends#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerEvent {
     /// A yielded command returned control to the model, or a continuation began waiting.
