@@ -941,6 +941,139 @@ async fn rebase_conflict_hands_off_to_existing_conflict_ladder_in_both_arms() {
     }
 }
 
+#[tokio::test]
+async fn merge_press_records_owner_override_when_current_head_has_no_ai_review() {
+    // The press is a deliberate owner override of the AI review gate, not a
+    // gap: the accepted merge also leaves an explicit audit observation.
+    let server = MockServer::start().await;
+    let pr_url = "https://github.com/spinyfin/mono/pull/409";
+    let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-unreviewed"));
+    let cube = RebaseCube::clean_pushed();
+    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-unreviewed", "BEHIND"), true);
+    let (state, _temp) = test_server(
+        trunk_client_for(server.uri()),
+        direct_executor.clone(),
+        cube.clone(),
+        probe.clone(),
+    );
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "owner-review-override",
+        Some("git@github.com:spinyfin/mono.git"),
+    );
+    let chore = create_test_chore_manual(&state.work_db, product.id, "Unreviewed merge press");
+    state
+        .work_db
+        .update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(pr_url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // A clean review of an older head plus an active standing request makes
+    // the current head's AI review due, so the press is a real override.
+    let old_head = "head-reviewed";
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &chore.id,
+            boss_work_db::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some(old_head),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let execution = state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(boss_protocol::ExecutionKind::PrReview)
+                .status(boss_protocol::ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let conn = state.work_db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+        [&execution.id],
+    )
+    .unwrap();
+    boss_work_db::WorkDb::insert_review_verdict_in_tx(
+        &conn,
+        &execution.id,
+        &chore.id,
+        &boss_work_db::ReviewVerdictInput {
+            head_sha: Some(old_head.to_owned()),
+            findings_count: 0,
+            revision_warranted: false,
+            gate_outcome: boss_work_db::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+        },
+    )
+    .unwrap();
+    drop(conn);
+    state
+        .work_db
+        .record_merge_intent(&chore.id, pr_url, Some(old_head))
+        .unwrap();
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &chore.id,
+            boss_work_db::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-unreviewed"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sink = make_session_sink();
+
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            work_item_id: chore.id.clone(),
+            confirmed_revisions: vec![],
+        },
+    )
+    .await;
+
+    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .expect("expected reply");
+    assert!(
+        matches!(envelope.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
+        "press should still submit the merge"
+    );
+    let (event, reason): (String, String) = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(new_value, '$.event'), reason_code
+             FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'merge_intent'
+               AND json_extract(new_value, '$.event') = 'owner_override'
+             ORDER BY id DESC LIMIT 1",
+            [&chore.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(event, "owner_override");
+    assert_eq!(reason, "ai_review_not_current");
+}
+
 /// (f) `InReview` merge path is unchanged: no live behind-base probe and no
 /// mechanical rebase — directly arms GitHub auto-merge as before.
 #[tokio::test]

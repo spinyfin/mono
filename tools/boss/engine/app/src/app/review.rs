@@ -64,6 +64,15 @@ pub(super) fn merge_status(
     );
 }
 
+/// Handle the owner's Merge press.
+///
+/// This path is an intentional owner override of the AI review gate: it does
+/// not require a completed AI review of the current head before submitting
+/// the merge. That is a human decision about the head as it stands, not the
+/// engine re-authorizing a standing request. Automatic continuation of a
+/// standing request is separate (`merge_intent::review_section_allows_settle`)
+/// and still holds the merge until the current head's AI review clears.
+/// Keep this distinction documented in `tools/boss/docs/merge-intent.md`.
 pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -142,27 +151,36 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 return;
             }
         };
-        let (pr_url, task_status, blocked_reason, product_id, is_parked, review_required_state, pr_mergeable_state) =
-            match &item {
-                WorkItem::Task(task) | WorkItem::Chore(task) => (
-                    task.pr_url.clone(),
-                    task.status.clone(),
-                    task.blocked_reason.clone(),
-                    task.product_id.clone(),
-                    task.is_parked(),
-                    task.review_required_state.clone(),
-                    task.pr_mergeable_state.clone(),
-                ),
-                _ => {
-                    refuse_merge_when_ready(
-                        &sink,
-                        &request_id,
-                        &work_item_id,
-                        "Merge is only available for tasks and chores.".to_owned(),
-                    );
-                    return;
-                }
-            };
+        let (
+            pr_url,
+            task_status,
+            blocked_reason,
+            product_id,
+            is_parked,
+            review_required_state,
+            pr_mergeable_state,
+            ai_review_state,
+        ) = match &item {
+            WorkItem::Task(task) | WorkItem::Chore(task) => (
+                task.pr_url.clone(),
+                task.status.clone(),
+                task.blocked_reason.clone(),
+                task.product_id.clone(),
+                task.is_parked(),
+                task.review_required_state.clone(),
+                task.pr_mergeable_state.clone(),
+                task.ai_review_state.clone(),
+            ),
+            _ => {
+                refuse_merge_when_ready(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    "Merge is only available for tasks and chores.".to_owned(),
+                );
+                return;
+            }
+        };
         if is_parked {
             refuse_merge_when_ready(
                 &sink,
@@ -392,6 +410,36 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
             )
             .await;
             return;
+        }
+        // A press is the owner's explicit decision about the head as it
+        // stands, so it may bypass the AI review gate that automatic
+        // continuation of a standing request must honour. Leave an audit
+        // trail of that override whenever the pressed head has no completed
+        // current review; the behaviour itself is intentional, not a gap.
+        let ai_review_unfinished = matches!(
+            ai_review_state.as_deref(),
+            Some(
+                boss_work_db::AI_REVIEW_STATE_NOT_REVIEWED
+                    | boss_work_db::AI_REVIEW_STATE_REVIEW_QUEUED
+                    | boss_work_db::AI_REVIEW_STATE_REVIEWING
+            )
+        );
+        if ai_review_unfinished {
+            let actor = resolve_status_actor(&server_state, peer_pid);
+            tracing::info!(
+                %work_item_id,
+                %pr_url,
+                ai_review_state = ?ai_review_state,
+                "merge press: owner explicitly overrides the current head's unfinished AI review",
+            );
+            if let Err(err) = work_db.record_merge_observation(
+                &work_item_id,
+                "owner_override",
+                "ai_review_not_current",
+                (actor, surface, &basis),
+            ) {
+                tracing::warn!(?err, %work_item_id, "could not record merge AI-review override observation");
+            }
         }
         match mechanism {
             boss_engine_runtime::merge_mechanism::MergeMechanism::Direct => {

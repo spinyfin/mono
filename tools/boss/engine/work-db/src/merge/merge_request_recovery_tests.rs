@@ -509,6 +509,211 @@ fn auto_merge_card_without_active_intent_gets_pending_review_admission_lookup() 
     );
 }
 
+#[test]
+fn trigger_ended_merge_request_preserves_failed_checks_dequeue() {
+    // The end trigger reconciles stale merge-conflict state only. A
+    // failed-checks queue departure is still valid without a new head, so the
+    // badge must survive a trigger-driven ending.
+    let db = test_db();
+    let (product, id) = seed_review_chore(&db, "trigger-ended-failed-checks");
+    db.record_merge_intent(&id, PR, Some("original")).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET created_at = '1' WHERE work_item_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    db.note_merge_intent_left_queue_at_head(
+        &id,
+        PR,
+        "failed_checks",
+        2,
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    )
+    .unwrap();
+    assert_eq!(
+        get_chore(&db, &product, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some("queue_rejected_ci")
+    );
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET parked_at = '10' WHERE id = ?1", [&id])
+        .unwrap();
+
+    let conn = db.connect().unwrap();
+    let (task_reason, intent_status): (Option<String>, String) = conn
+        .query_row(
+            "SELECT t.github_dequeue_reason, mi.status
+             FROM tasks t JOIN merge_intents mi ON mi.work_item_id = t.id WHERE t.id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(task_reason.as_deref(), Some("failed_checks"));
+    assert_eq!(intent_status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    drop(conn);
+    assert_eq!(
+        get_chore(&db, &product, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some("queue_rejected_ci")
+    );
+}
+
+#[test]
+fn end_reconciliation_kill_switch_restores_previous_trigger_and_revision_behaviour() {
+    let db = test_db();
+    db.set_merge_intent_end_reconciliation(false).unwrap();
+    let (product, id) = seed_review_chore(&db, "reconcile-kill-switch");
+    rejected(&db, &id, Some("original"));
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET parked_at = '10' WHERE id = ?1", [&id])
+        .unwrap();
+    let task_reason: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT github_dequeue_reason FROM tasks WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        task_reason.as_deref(),
+        Some("merge_conflict"),
+        "kill switch must leave the conflict departure in place"
+    );
+
+    // Replay suppression belongs to the same reconciliation: with it off,
+    // an ended request no longer hides a replayed merge-conflict departure.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET github_dequeue_reason = NULL, github_dequeue_pr_url = NULL,
+                              github_dequeue_at = NULL, github_dequeue_head_sha = NULL
+             WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    db.note_merge_intent_left_queue_at_head(&id, PR, "merge_conflict", 2, Some("original"))
+        .unwrap();
+    let replayed: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT github_dequeue_reason FROM tasks WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(replayed.as_deref(), Some("merge_conflict"));
+
+    // The same switch restores the old refusal to retire an in_review
+    // conflict-fix revision whose implementation failed without publishing.
+    let revision = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&id)
+                .description("Resolve conflict")
+                .created_via("merge-conflict:ended")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&revision.id)
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Ready)
+            .build(),
+    )
+    .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+        [&revision.id],
+    )
+    .unwrap();
+    conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision.id])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO conflict_resolutions
+        (id, work_item_id, product_id, pr_url, pr_number, head_branch, base_branch, status, revision_task_id, created_at)
+        VALUES ('ended', ?1, ?2, ?3, 2143, 'feature', 'main', 'failed', ?4, '1')",
+        rusqlite::params![id, product, PR, revision.id],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(
+        !db.open_conflict_revisions_of_ended_attempts(&id)
+            .unwrap()
+            .contains(&revision.id)
+    );
+    assert!(
+        db.close_moot_revision_task(
+            &revision.id,
+            crate::ArchiveProvenance::new(
+                crate::ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION,
+                "test retired revision",
+            ),
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn end_reconciliation_kill_switch_leaves_replacement_head_conflict_state() {
+    let db = test_db();
+    db.set_merge_intent_end_reconciliation(false).unwrap();
+    let (product, id) = seed_review_chore(&db, "reconcile-replacement-head-off");
+    rejected(&db, &id, Some("original"));
+    poll(&db, &id, "success", "replacement");
+    assert_eq!(
+        get_chore(&db, &product, &id)
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some("queue_rejected_conflict"),
+        "kill switch must leave the replacement-head conflict reconciliation off"
+    );
+}
+
+#[test]
+fn standing_request_readmission_kill_switch_restores_previous_admission() {
+    let db = test_db();
+    let (_product, id) = seed_review_chore(&db, "readmission-kill-switch");
+    rejected(&db, &id, Some("original"));
+    poll(&db, &id, "success", "replacement");
+    assert!(
+        db.list_tasks_awaiting_pre_merge_review_admission()
+            .unwrap()
+            .iter()
+            .any(|c| c.task_id == id)
+    );
+
+    db.set_merge_review_standing_request_readmission(false).unwrap();
+    assert!(
+        !db.list_tasks_awaiting_pre_merge_review_admission()
+            .unwrap()
+            .iter()
+            .any(|c| c.task_id == id),
+        "kill switch must stop the standing-request readmission arm"
+    );
+
+    db.set_merge_review_standing_request_readmission(true).unwrap();
+    assert!(
+        db.list_tasks_awaiting_pre_merge_review_admission()
+            .unwrap()
+            .iter()
+            .any(|c| c.task_id == id)
+    );
+}
+
 fn capture(name: &str, task: &Task, revisions: &[Task]) {
     if let Ok(output) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
         let path = std::path::Path::new(&output).join(format!("{name}.json"));

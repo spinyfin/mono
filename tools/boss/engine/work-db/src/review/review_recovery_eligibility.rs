@@ -116,7 +116,10 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 ///
 /// - a standing merge request with pre-merge review history has an observed
 ///   head with no batch or verdict, including a merge-flow push after an older
-///   review completed successfully; or
+///   review completed successfully. This standing-request disjunct is the
+///   `merge_review_standing_request_readmission` kill switch: when its
+///   mirrored metadata value is false, only the two batch-state arms of this
+///   predicate can admit a review; or
 /// - it `failed` without a consolidated verdict and is under
 ///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
 ///   [`failed_batch_is_remintable_in`]), so `enqueue` will
@@ -177,7 +180,8 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                     )
                 )
             )
-        ) OR (CASE WHEN EXISTS (SELECT 1 FROM merge_intents WHERE status = 'active')
+        ) OR (CASE WHEN {standing_request_readmission}
+              AND EXISTS (SELECT 1 FROM merge_intents WHERE status = 'active')
           THEN {cycle_root_expr} IN (
             SELECT intent.work_item_id FROM merge_intents intent
             CROSS JOIN tasks requested ON requested.id = intent.work_item_id
@@ -199,5 +203,6 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
         stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
         skips = crate::review_verdicts::skipped_gate_outcomes_sql(),
         skip_enabled = crate::review_skip_policy::ENABLED_SQL,
+        standing_request_readmission = super::merge_review_admission_policy::ENABLED_SQL,
     )
 }

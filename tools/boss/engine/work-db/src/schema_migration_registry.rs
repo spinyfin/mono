@@ -846,6 +846,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_intent_audit::migrate,
         },
         Migration {
+            id: merge_intent::CLEAR_CONFLICT_DEQUEUE_ON_END_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: merge_intent::migrate_clear_conflict_dequeue_on_end,
+        },
+        Migration {
             id: merge_intent::CLEAR_DEQUEUE_ON_END_MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_intent::migrate_clear_dequeue_on_end,

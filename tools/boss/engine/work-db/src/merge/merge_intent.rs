@@ -275,6 +275,26 @@ pub(crate) fn migrate_review_fix_hold(conn: &Connection) -> Result<()> {
 
 pub(crate) const CLEAR_DEQUEUE_ON_END_MIGRATION_ID: &str = "20261213_0345_merge_intent_clear_dequeue_on_end";
 
+/// Metadata key mirroring `merge_intent_end_reconciliation` for SQL readers
+/// (including the end trigger, which cannot call the flag store).
+pub(crate) const END_RECONCILIATION_METADATA_KEY: &str = "merge_intent_end_reconciliation";
+
+/// SQL boolean for the `merge_intent_end_reconciliation` kill switch. Missing
+/// metadata keeps it enabled (the default-on flag's behavior).
+pub(crate) const END_RECONCILIATION_ENABLED_SQL: &str =
+    "COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'merge_intent_end_reconciliation'), 1)";
+
+/// Whether end-of-intent conflict reconciliation is enabled in this
+/// transaction. Reads the same metadata projection as
+/// [`END_RECONCILIATION_ENABLED_SQL`], which the trigger uses.
+pub(crate) fn end_reconciliation_enabled(conn: &Connection) -> Result<bool> {
+    Ok(
+        conn.query_row(&format!("SELECT {END_RECONCILIATION_ENABLED_SQL}"), [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
 /// Retire a task's stored GitHub queue departure whenever its active standing
 /// merge request transitions to any terminal state (including trigger-driven
 /// `invalidated`, `withdrawn`, and `closed` transitions), while keeping the
@@ -348,6 +368,62 @@ pub(crate) fn migrate_delta_review_hold(conn: &Connection) -> Result<()> {
         "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
     ))?;
     Ok(())
+}
+
+pub(crate) const CLEAR_CONFLICT_DEQUEUE_ON_END_MIGRATION_ID: &str =
+    "20261214_1200_merge_intent_clear_conflict_dequeue_on_end";
+
+/// Replacement for the original `merge_intents_clear_dequeue_on_end` trigger.
+/// The first version nulled every queue-departure reason on the task, which
+/// also erased a still-valid `failed_checks` rejection and its badge whenever
+/// an intent ended without a new head. Only a `merge_conflict` departure is
+/// stale conflict state owned by this reconciliation, so the trigger now
+/// clears exactly that reason. It is also gated on the
+/// `merge_intent_end_reconciliation` kill switch (mirrored into `metadata`,
+/// which a trigger can read) so turning the flag off restores the previous
+/// leave-the-columns-alone behaviour.
+pub(crate) fn migrate_clear_conflict_dequeue_on_end(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "merge_intents")?
+        || !table_exists(conn, "tasks")?
+        || !crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_reason")?
+    {
+        return Ok(());
+    }
+    let clear_head_sql = if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
+        ", github_dequeue_head_sha = NULL"
+    } else {
+        ""
+    };
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end;
+         CREATE TRIGGER merge_intents_clear_dequeue_on_end
+         AFTER UPDATE OF status ON merge_intents
+         WHEN OLD.status = '{MERGE_INTENT_ACTIVE}' AND NEW.status != '{MERGE_INTENT_ACTIVE}'
+         BEGIN
+             UPDATE tasks
+             SET github_dequeue_reason = NULL,
+                 github_dequeue_pr_url = NULL,
+                 github_dequeue_at = NULL{clear_head_sql}
+             WHERE id = NEW.work_item_id
+               AND github_dequeue_reason = 'merge_conflict'
+               AND {END_RECONCILIATION_ENABLED_SQL}
+               AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = NEW.pr_url);
+         END;"
+    ))?;
+    Ok(())
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    /// Mirror the runtime flag at boot and whenever its override changes.
+    pub fn set_merge_intent_end_reconciliation(&self, enabled: bool) -> Result<()> {
+        self.connect()?.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![END_RECONCILIATION_METADATA_KEY, if enabled { "true" } else { "false" }],
+        )?;
+        Ok(())
+    }
 }
 
 /// Whether `created_via` names an automatic pre-merge PR review-finding
@@ -1439,8 +1515,13 @@ impl WorkDb {
             // of an event the ended request already handled (or that predates
             // `ended_at`, covering backfill without a watermark) must not
             // restore `github_dequeue_*`. Other reasons, including
-            // `failed_checks`, still persist.
+            // `failed_checks`, still persist. With the end-reconciliation
+            // kill switch off, the trigger no longer clears the columns, so
+            // replay suppression is disabled too and the previous behaviour
+            // is restored.
+            let reconciliation_enabled = end_reconciliation_enabled(&tx)?;
             let persist = reason != "merge_conflict"
+                || !reconciliation_enabled
                 || !ended_intent_already_handled_conflict_dequeue(&tx, work_item_id, pr_url, event_created_at)?;
             if persist {
                 crate::merge_blocking::persist_github_queue_departure(

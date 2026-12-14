@@ -1499,6 +1499,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
+        work_db.set_merge_review_standing_request_readmission(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),
+        )?;
+        work_db.set_merge_intent_end_reconciliation(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG),
+        )?;
         work_db.set_bg_coordinator_resume_answers(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),
         )?;
