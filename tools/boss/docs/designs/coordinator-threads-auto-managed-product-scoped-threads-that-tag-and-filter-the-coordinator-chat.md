@@ -337,21 +337,20 @@ Per `BOSS_COORDINATOR.md`, two runtime flags registered in `tools/boss/engine/fe
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 7 entries (7 in-scope, 0 deferred) — Four entries deliver the first shippable deterministic slice across WorkDb/protocol storage, engine turn-and-work-item thread reconciliation, the product-scoped macOS Threads pane, and chat message badges with timeline filtering, followed by three focused entries for the coordinator CLI and session-start brief, detached UtilityModel semantic follow-up detection, and per-trigger resolution settle rules with configurable inactivity expiry.
-
-Dependency and parallelism structure: `Persist coordinator thread model, protocol types, and WorkDb storage` -> `Auto-create and tag threads from work items, background agents, and chat RPCs` forms the shared foundation. Once the second entry merges, three tracks fan out in parallel across disjoint file surfaces: (A) the macOS UI track (`Build the product-scoped Threads pane in the macOS coordinator panel` -> `Add chat message thread badges, timeline filtering, and scroll preservation`, serialized on `app-macos` because both co-edit `CoordinatorChatModel.swift` and `CoordinatorChatPanel.swift`), (B) `Expose coordinator thread CLI verbs and session-start thread brief`, and (C) `Detect semantic follow-up turns and refine thread titles via UtilityModel`. The final entry (`Manage automatic thread resolution, configurable inactivity expiry, and settings`) runs after (A) and (C) because it co-edits `work-db/src/coordinator_threads.rs` and `engine/app/src/app/coordinator_threads.rs` with (C) and consumes `MarkThreadSeen` from (A).
+Breakdown size: 7 entries (7 in-scope, 0 deferred) — Four entries deliver the first shippable deterministic slice across WorkDb/protocol storage, engine turn-and-work-item thread reconciliation, the product-scoped macOS Threads pane, and chat message badges with timeline filtering, followed by three focused entries for the coordinator CLI and session-start brief, detached UtilityModel semantic follow-up detection, and per-trigger resolution settle rules with configurable inactivity expiry. Each entry owns one cohesive capability boundary at 12-21 files (well within the 25-file planner cap and 30-file PR limit) and 800-1,250 changed lines.
 
 ### Persist coordinator thread model, protocol types, and WorkDb storage
 
 Define the shared `boss-protocol` thread types, extend the existing app-only `CoordinatorChatOperation` / `CoordinatorChatOutcome` / `CoordinatorChatFetchOutcome` / `CoordinatorChatTopicUpdate` wire types without adding new top-level `FrontendRequest` fan-out, register the default-on `coordinator_threads` runtime kill switch, and land the independent UTC SQLite migration (`YYYYMMDD_HHMM_coordinator_threads`) in `boss-work-db`. Implement explicit `Deferred` / `Immediate` transactional storage APIs for `coordinator_threads`, `coordinator_thread_products`, `coordinator_thread_links`, `coordinator_thread_items`, and `coordinator_turn_anchors`, including task revision-chain-root normalization (`parent_task_id`), deterministic work-item and project `status_line` derivation, multi-product queries, and pruned-generation cleanup.
+
+Task kind: project_task
 
 Major deliverables:
 
 1. Protocol types (`CoordinatorThreadSummary`, `CoordinatorThreadStatus`, `CoordinatorThreadCreationTrigger`, `CoordinatorThreadLink`, `CoordinatorChatItemThreadTags`), multiplexed `CoordinatorChat` wire extensions, and the default-on `coordinator_threads` feature flag.
 2. Independent UTC `WorkDb` migration creating `coordinator_threads`, `coordinator_thread_products`, `coordinator_thread_links`, `coordinator_thread_items`, and `coordinator_turn_anchors` (including reserved `session_mode` and `fork_generation_id` columns).
 3. `WorkDb` CRUD, lineage-root normalization, multi-product and closed-search queries, deterministic work-item `status_line` projection, and migration/upgrade unit tests.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/protocol/src/types/coordinator_threads.rs` (new)
 - `tools/boss/protocol/src/types.rs`
@@ -359,8 +358,6 @@ Likely changed files:
 - `tools/boss/protocol/src/wire/coordinator_chat.rs`
 - `tools/boss/protocol/src/wire/coordinator_chat_tests.rs`
 - `tools/boss/engine/feature-flags/src/flags/coordinator_threads.rs` (new)
-- `tools/boss/engine/feature-flags/src/flags.rs`
-- `tools/boss/engine/feature-flags/src/lib.rs`
 - `tools/boss/engine/work-db/src/schema_coordinator_threads.rs` (new)
 - `tools/boss/engine/work-db/src/coordinator_threads.rs` (new)
 - `tools/boss/engine/work-db/src/schema_init.rs`
@@ -368,26 +365,25 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/schema_migration_tests.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
 - `tools/boss/engine/work-db/src/tests/coordinator_threads_tests.rs` (new)
+  Estimated size: ~14 files / ~950 changed lines
 
-Estimated size: ~16 files / ~950 changed lines
-
-Effort hint: medium
-
-Dependencies: none
-
+Reasoning: Separates the durable WorkDb schema migration, lineage-root query layer, and multiplexed CoordinatorChat wire types from runtime reconciliation (~14 files / ~950 lines vs ~31 files / ~2,200 lines combined, which would exceed both the 25-file and 1,500-line limits) while delivering a self-contained, migration-tested storage contract.
 Scope: in-scope
+Effort: medium
+Dependencies: none
 
 ### Auto-create and tag threads from work items, background agents, and chat RPCs
 
 Entry condition: `Persist coordinator thread model, protocol types, and WorkDb storage` has merged. Expose pure `TurnSpan` and subagent/root-tool attribution snapshots from `engine/coordinator-chat` (keeping `ConversationReducer` free of SQLite dependencies, while recording `active_thread_id` on `Send` in `IntentLog` and injecting the one-line active-filter prompt context header on wire dispatch). Build the deterministic Tier 1 thread reconciler in `engine/app`: auto-create and tag threads on background subagent spawns and `TaskNotification`/`Peer` completion turns, correlate root-turn `PeerClass::Coordinator` RPCs (`CreateProject`, `RequestExecution`, single started `CreateTask` vs. latent anchors for batch/queued filings) without background-subagent cross-contamination, match explicit short-id mentions and promote matched latent anchors, handle multi-product membership and `'ambient_selection'` re-homing, emit zero-token tagged `ChatService::append_notice` lines on tracked work-item completion or open human `OperatorQuestion` transitions, and serve `Fetch` hydration plus `ListThreads` / `CloseThread` / `ReopenThread` / `MarkThreadSeen` on `handle_coordinator_chat` behind `coordinator_threads`.
+
+Task kind: project_task
 
 Major deliverables:
 
 1. Pure `TurnSpan` projection and `Send { active_thread_id }` wire-context plumbing in `boss-engine-coordinator-chat`, plus generation-prune callback hookup.
 2. Deterministic Tier 1 thread reconciler in `engine/app` covering subagent spawns/completions, root-turn `PeerClass::Coordinator` work-item RPC correlation, latent batch/queued anchors, short-id promotion, and cross-product scoping.
 3. Work-item completion and `Needs Attention` reconciliation hooks (`publish_work_invalidation` and `BrokerExecutionPublisher`) emitting tagged `ChatService::append_notice` items and `CoordinatorChatTopicUpdate::Threads` pushes, with socket-level integration tests.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/coordinator-chat/src/turns.rs` (new)
 - `tools/boss/engine/coordinator-chat/src/intent.rs`
@@ -405,26 +401,25 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/projects.rs`
 - `tools/boss/engine/app/src/app/executions.rs`
 - `tools/boss/engine/app/src/app/tests/coordinator_threads.rs` (new)
+  Estimated size: ~17 files / ~1250 changed lines
 
-Estimated size: ~17 files / ~1250 changed lines
-
-Effort hint: large
-
-Dependencies: Persist coordinator thread model, protocol types, and WorkDb storage
-
+Reasoning: Delivers the complete deterministic Tier 1 engine thread pipeline — pure TurnSpan projection, subagent and root-turn Coordinator RPC attribution, latent batch-chore anchors, zero-token work-item completion notices, and live CoordinatorChat topic updates — as one end-to-end engine capability that unblocks the macOS UI, CLI, and classifier tracks in parallel.
 Scope: in-scope
+Effort: large
+Dependencies: Persist coordinator thread model, protocol types, and WorkDb storage
 
 ### Build the product-scoped Threads pane in the macOS coordinator panel
 
 Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (may run in parallel with `Expose coordinator thread CLI verbs and session-start thread brief` and `Detect semantic follow-up turns and refine thread titles via UtilityModel`). Decode `CoordinatorThreadSummary`, `CoordinatorChatItemThreadTags`, and `CoordinatorChatTopicUpdate.threads` in `app-macos`, bind `ChatViewModel.selectedProduct?.id` into `CoordinatorChatModel` so switching products scopes the visible threads list with zero RPC round-trip delay (including multi-product threads with `+ <slug>` badges), and mount `CoordinatorThreadsPane` at the top of `CoordinatorChatPanel`. Support zero-height collapse when empty, 3.5-row bounded scrolling, live status indicators (running, orange `Needs attention`, green `reported` with unread dot), linked work-item reveal clicks, manual `×` close, and the `"Closed"` popover with instant title/short-id search and reopen. Verify every visual state with quiet `--capture-to` screenshots registered via `boss attach --caption`.
+
+Task kind: project_task
 
 Major deliverables:
 
 1. Wire parsers, request senders (`ListThreads`, `CloseThread`, `ReopenThread`, `MarkThreadSeen`), and product-scoped thread state in `CoordinatorChatModel` respecting the live `threads_enabled` kill-switch state.
 2. `CoordinatorThreadsPane` and `"Closed"` search/reopen popover mounted at the top of `CoordinatorChatPanel`, with empty collapse, 3.5-row height cap, multi-product pills, work-item reveal chips, and manual close.
 3. Unit tests and quiet `--capture-to` screenshot fixtures (`boss attach --caption`) covering empty/collapsed, single active thread, >3 scrollable threads, multi-product badge, `Needs attention`, `reported` unread dot, and the `"Closed"` search popover.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorThreadsModels.swift` (new)
 - `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorThreadsPane.swift` (new)
@@ -438,26 +433,25 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/BossCoordinatorChatCapture.swift`
 - `tools/boss/app-macos/Tests/BossTests/CoordinatorThreadsPaneTests.swift` (new)
 - `tools/boss/app-macos/BUILD.bazel`
+  Estimated size: ~13 files / ~950 changed lines
 
-Estimated size: ~13 files / ~950 changed lines
-
-Effort hint: medium
-
-Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
-
+Reasoning: Ships a standalone, screenshot-verifiable macOS capability — decoding live thread summaries, scoping the top Threads pane to the active product, revealing linked work items, closing/reopening threads, and searching closed threads — while keeping combined app-macos UI changes (~1,850 lines across pane and timeline filtering) split below the 1,500-line per-PR cap.
 Scope: in-scope
+Effort: medium
+Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
 
 ### Add chat message thread badges, timeline filtering, and scroll preservation
 
 Entry condition: `Build the product-scoped Threads pane in the macOS coordinator panel` has merged (serialized after the Threads pane task rather than parallel because both substantially co-edit `CoordinatorChatModel.swift`, `CoordinatorChatPanel.swift`, and `BossCoordinatorChatCapture.swift`; forward-port and build directly on the pane state). Complete the first shippable end-to-end slice: render clickable multi-thread pill badges on `Operator`, `Coordinator`, `Peer`/`TurnSource`, and `Notice` cards plus linked-thread badges inside `CoordinatorChatBackgroundAgentsPopover`; wire `activeFilterThreadID` selection from pane rows and message pills (auto-clearing when switching to a product that does not own the filtered thread); filter `transcriptItems` (including cross-generation tagged items), `streamingDisplay`, and `outgoing` to the active thread while passing `active_thread_id` on `Send`; preserve unfiltered scroll position and suppress off-filter `scrollVersion` jumps; render the off-filter `WaitingForPermission` safety banner and `"Show in full chat"` context jump; and report `MarkThreadSeen` when viewing a thread's latest items.
+
+Task kind: project_task
 
 Major deliverables:
 
 1. Clickable multi-thread (`M:N`) badges on message, subagent-report, notice, and background-agents-popover rows, plus `"Show in full chat"` anchored jump.
 2. Timeline filtering (`transcriptItems`, `streamingDisplay`, `outgoing`, cross-generation history divider, sticky filter/closed-thread banner, off-filter pending-permission banner, and `Send` `active_thread_id` tagging) with `MarkThreadSeen` reporting.
 3. Unfiltered scroll-anchor preservation, off-filter `scrollVersion` isolation in `CoordinatorChatModel` / `CoordinatorChatScrollFollowing`, unit tests, and `--capture-to` before/after screenshots (`boss attach --caption`) across unfiltered badged chat, single-thread and multi-thread filtered views, and off-filter permission warning states.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatModel.swift`
 - `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatPanel.swift`
@@ -470,30 +464,30 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/BossCoordinatorChatCapture.swift`
 - `tools/boss/app-macos/Tests/BossTests/CoordinatorChatThreadFilterTests.swift` (new)
 - `tools/boss/app-macos/BUILD.bazel`
+  Estimated size: ~12 files / ~900 changed lines
 
-Estimated size: ~12 files / ~900 changed lines
-
-Effort hint: medium
-
-Dependencies: Build the product-scoped Threads pane in the macOS coordinator panel
-
+Reasoning: Completes the interactive chat filtering experience — inline M:N message pills, cross-generation filtered transcript projection, unfiltered scroll-anchor restoration, off-filter permission safety banner, and MarkThreadSeen reporting — serialized after the Threads pane entry because both substantially co-edit CoordinatorChatModel.swift, CoordinatorChatPanel.swift, and BossCoordinatorChatCapture.swift.
 Scope: in-scope
+Effort: medium
+Dependencies: Build the product-scoped Threads pane in the macOS coordinator panel
 
 ### Expose coordinator thread CLI verbs and session-start thread brief
 
 Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (touches files disjoint from `CoordinatorChat/*.swift` and the classifier crate, so it may run in parallel with the two macOS UI tasks and the follow-up classifier task). Add one consolidated `FrontendRequest::CoordinatorThreads { operation }` / `FrontendEvent::CoordinatorThreadsResult` RPC gated to interactive `PeerClass::Coordinator` and human terminal callers (refused to `Worker`, `Progression`, and `BackgroundCoordinator`). Implement `boss coordinator thread` (`list`, `show` with redacted cross-generation message excerpts, `tag`, `untag`, `rename`, `close`, `reopen`) in `tools/boss/cli/src/coordinator.rs`, inject an engine-rendered `## Active coordinator threads` section into the session-start brief (`coordinator_tmux/session_start.rs`), and add concise non-bookkeeping thread guidance to `CoordinatorInstructions.swift` for both Claude and Codex.
+
+Task kind: project_task
 
 Major deliverables:
 
 1. Multiplexed `CoordinatorThreads` wire request/event, tier-policy confinement (denying `Worker`, `Progression`, and `BackgroundCoordinator`), and `engine/app` handler including redacted cross-generation `show` excerpts.
 2. `boss coordinator thread` CLI subcommands (`list`, `show`, `tag`, `untag`, `rename`, `close`, `reopen`) defaulting `list` to `GetSelectedProduct`.
 3. `## Active coordinator threads` injection in `coordinator_tmux/session_start.rs` and Claude/Codex guidance in `CoordinatorInstructions.swift`, with CLI, tier-matrix, and prompt tests.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/protocol/src/types/coordinator_threads.rs`
 - `tools/boss/protocol/src/wire/requests.rs`
 - `tools/boss/protocol/src/wire/events.rs`
+- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/request_contract_tests.rs`
 - `tools/boss/client/src/replay.rs`
@@ -510,26 +504,25 @@ Likely changed files:
 - `tools/boss/cli/src/coordinator.rs`
 - `tools/boss/app-macos/Sources/Ghostty/CoordinatorInstructions.swift`
 - `tools/boss/app-macos/Tests/BossTests/CoordinatorInstructionsTests.swift`
+  Estimated size: ~21 files / ~950 changed lines
 
-Estimated size: ~20 files / ~950 changed lines
-
-Effort hint: medium
-
-Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
-
+Reasoning: Bundles the single multiplexed CoordinatorThreads RPC, its worker-tier confinement, the boss coordinator thread CLI verbs, session-start brief injection, and Claude/Codex instructions into one cohesive coordinator-awareness slice (~21 files / ~950 lines, within the 25-file planner budget) that runs in parallel with the SwiftUI chat views and UtilityModel classifier.
 Scope: in-scope
+Effort: medium
+Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
 
 ### Detect semantic follow-up turns and refine thread titles via UtilityModel
 
 Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (may run in parallel with the two macOS UI tasks and `Expose coordinator thread CLI verbs and session-start thread brief`). Create the focused `tools/boss/engine/coordinator-thread-classifier` crate (mirroring `tools/boss/engine/comment-classifier` with minimal Bazel visibility), add `UtilityTask::CoordinatorThread` (defaulting to Haiku 4.5, override `BOSS_UTILITY_MODEL_COORDINATOR_THREAD`), and register the default-on `coordinator_thread_followup_classifier` kill switch. Run detached post-turn classification only on unlinked human root turns against open/recent threads and the last 15 `coordinator_turn_anchors` (all prompt inputs nonce-fenced as data) to attach conversational continuations, promote earlier one-shot Q&A or batch-filed chores into a new Trigger-2 thread with retroactive tagging of prior turns, and perform one-time title refinement on generic `'seed'` subagent titles without renaming settled titles.
+
+Task kind: project_task
 
 Major deliverables:
 
 1. `boss-engine-coordinator-thread-classifier` crate, `UtilityTask::CoordinatorThread` in `boss-engine-utility-model`, and the default-on `coordinator_thread_followup_classifier` feature flag.
 2. Detached post-turn follow-up classification (`none` / `attach_existing` / `promote_prior_turns` at `confidence >= 0.75`) with retroactive `coordinator_thread_items` tagging and live `CoordinatorChatTopicUpdate::Threads` pushes.
 3. One-time title polish for `'seed'` subagent threads (preserving settled `'work_item'`, `'utility_refined'`, and `'manual'` titles) plus loopback/mock `UtilityModel` tests covering batch-chore follow-up promotion, one-off Q&A non-creation, and keyless graceful degradation.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/coordinator-thread-classifier/BUILD.bazel` (new)
 - `tools/boss/engine/coordinator-thread-classifier/Cargo.toml` (new)
@@ -538,33 +531,30 @@ Likely changed files:
 - `Cargo.lock`
 - `tools/boss/engine/utility-model/src/task.rs`
 - `tools/boss/engine/feature-flags/src/flags/coordinator_thread_followup_classifier.rs` (new)
-- `tools/boss/engine/feature-flags/src/flags.rs`
-- `tools/boss/engine/feature-flags/src/lib.rs`
 - `tools/boss/engine/work-db/src/coordinator_threads.rs`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/Cargo.toml`
 - `tools/boss/engine/app/src/app/coordinator_threads.rs`
 - `tools/boss/engine/app/src/app/tests/coordinator_thread_followup.rs` (new)
+  Estimated size: ~13 files / ~900 changed lines
 
-Estimated size: ~15 files / ~900 changed lines
-
-Effort hint: medium
-
-Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
-
+Reasoning: Isolates the Tier 2 LLM inference surface in its own minimal-visibility boss-engine-coordinator-thread-classifier crate with its own runtime kill switch (coordinator_thread_followup_classifier), keeping keyless deterministic Tier 1 threads independent and testable without external model calls.
 Scope: in-scope
+Effort: medium
+Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
 
 ### Manage automatic thread resolution, configurable inactivity expiry, and settings
 
 Entry condition: `Add chat message thread badges, timeline filtering, and scroll preservation` and `Detect semantic follow-up turns and refine thread titles via UtilityModel` have merged (ordered after the follow-up classifier task because both co-edit `work-db/src/coordinator_threads.rs` and `engine/app/src/app/coordinator_threads.rs`; forward-port the classifier's `followup` trigger logic preservingly). Register `coordinator.thread_inactivity_hours` (`IntSettingSpec`, default `72`, min `1`, max `720`) in `boss-engine-settings` and expose it in the macOS Coordinator settings tab (`SettingsView.swift`). Implement the per-trigger automatic resolution transitions (`reported` -> `resolved` once `last_seen_at >= reported_at` and the owner sends an unrelated turn or 15 minutes of post-view quiet time pass; conversational `followup` Q&A resolving after 2 unrelated owner turns or 2 hours of quiet time) and wire `thread_lifecycle_sweep` onto `spawn_sweep_loop` every 60 seconds to expire threads with no chat or linked-work-item activity past `coordinator.thread_inactivity_hours`.
+
+Task kind: project_task
 
 Major deliverables:
 
 1. Registered `coordinator.thread_inactivity_hours` integer setting (`default: 72`, `min: 1`, `max: 720`) in `boss-engine-settings` and Coordinator settings control in `SettingsView.swift` (with `--capture-to` screenshot verification via `boss attach --caption`).
 2. Per-trigger `reported` -> `resolved` settle state machine driven by `last_seen_at`, subsequent unrelated turn counts, and reply reactivation across `subagent`, `work_item`, and `followup` triggers.
 3. Periodic `thread_lifecycle_sweep` on `spawn_sweep_loop` expiring inactive threads while honoring linked work-item execution progress in `last_activity_at`, with deterministic clock tests covering every resolution and expiry transition.
-
-Likely changed files:
+   Likely changed files:
 
 - `tools/boss/engine/settings/src/lib.rs`
 - `tools/boss/engine/work-db/src/coordinator_threads.rs`
@@ -577,11 +567,14 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/Settings/SettingsView.swift`
 - `tools/boss/app-macos/Tests/BossTests/CoordinatorThreadSettingsTests.swift` (new)
 - `tools/boss/app-macos/BUILD.bazel`
+  Estimated size: ~12 files / ~800 changed lines
 
-Estimated size: ~12 files / ~800 changed lines
-
-Effort hint: medium
-
-Dependencies: Add chat message thread badges, timeline filtering, and scroll preservation; Detect semantic follow-up turns and refine thread titles via UtilityModel
-
+Reasoning: Groups the per-trigger post-report resolution state machine, the 60-second inactivity expiry sweep, and the runtime-configurable coordinator.thread_inactivity_hours setting after timeline MarkThreadSeen reporting and Trigger-2 follow-up creation have landed, avoiding three-way merge conflicts in coordinator_threads.rs.
 Scope: in-scope
+Effort: medium
+Dependencies: Add chat message thread badges, timeline filtering, and scroll preservation, Detect semantic follow-up turns and refine thread titles via UtilityModel
+
+Non-blocking merge-order hints:
+
+- Expose coordinator thread CLI verbs and session-start thread brief / Detect semantic follow-up turns and refine thread titles via UtilityModel: Parallel tracks after `Auto-create and tag threads from work items, background agents, and chat RPCs`; if the CLI entry adds query or mutation helpers to `tools/boss/engine/work-db/src/coordinator_threads.rs` or `tools/boss/engine/app/src/app/coordinator_threads.rs`, rebase whichever branch merges second to retain both sets of helpers.
+- Expose coordinator thread CLI verbs and session-start thread brief / Manage automatic thread resolution, configurable inactivity expiry, and settings: Parallel tracks; if both are in flight simultaneously and the CLI entry touches `tools/boss/engine/work-db/src/coordinator_threads.rs`, rebase the later branch cleanly without dropping lifecycle or CLI helpers.
