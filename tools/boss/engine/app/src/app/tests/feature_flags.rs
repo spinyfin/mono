@@ -91,6 +91,48 @@ fn find<'a>(flags: &'a [boss_protocol::FeatureFlagSnapshot], name: &str) -> &'a 
 }
 
 #[tokio::test]
+async fn review_guide_files_rule_set_and_unset_updates_storage_eligibility() {
+    let (state, _dir) = test_server_state();
+    let db = &state.work_db;
+    let product = db
+        .create_product(CreateProductInput::builder().name("Guides").build())
+        .unwrap();
+    let task = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id)
+                .name("Investigate code")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind = 'investigation' WHERE id = ?1", [&task.id])
+        .unwrap();
+    // With no file evidence, the default rule cannot call this doc-only.
+    assert!(!db.review_guide_root_is_doc_only(&task.id).unwrap());
+    let sink = make_session_sink();
+    let name = boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG;
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    assert!(db.review_guide_root_is_doc_only(&task.id).unwrap());
+    assert!(db.review_guide_skip_source_capture(&task.id).unwrap());
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert!(!db.review_guide_root_is_doc_only(&task.id).unwrap());
+    assert!(!db.review_guide_skip_source_capture(&task.id).unwrap());
+}
+
+#[tokio::test]
 async fn review_quota_hold_cli_switch_updates_dispatch_and_unset_restores_default() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Arc::new(RuntimeConfig::from_parts(

@@ -10,8 +10,9 @@ use super::*;
 use crate::test_support::{review_guide_source_packet, seed_review_guide_series, seed_review_guide_series_for_pr};
 
 #[test]
-fn review_guide_eligibility_comes_from_the_engine_rule_for_every_card_shape() {
+fn disabled_files_rule_restores_kind_eligibility_for_every_card_shape() {
     let (_dir, db) = open_db();
+    db.set_review_guide_doc_only_files(false).unwrap();
     let ts = "2026-05-14T00:00:00Z";
     let mut tasks = vec![
         make_bare_task(
@@ -97,6 +98,7 @@ fn review_guide_eligibility_comes_from_the_engine_rule_for_every_card_shape() {
 #[test]
 fn doc_only_skip_reason_requires_bound_pr_and_clears_when_a_readable_guide_exists() {
     let (_dir, db) = open_db();
+    db.set_review_guide_doc_only_files(false).unwrap();
     let product_id = create_product(&db);
     let root = create_active_chore(&db, &product_id, "design with manual guide");
     db.connect()
@@ -167,13 +169,10 @@ fn single_item_reads_project_review_guide_eligibility() {
     let WorkItem::Task(design) = db.get_work_item(&design.id).unwrap() else {
         panic!("design task must be a task work item")
     };
-    assert_eq!(design.review_guide_eligible, Some(false));
-    assert!(
-        design
-            .review_guide_skip_reason
-            .as_deref()
-            .unwrap()
-            .contains("design and investigation")
+    assert_eq!(design.review_guide_eligible, Some(true));
+    assert_eq!(
+        design.review_guide_skip_reason, None,
+        "no file evidence means no doc-only label"
     );
 
     let chore = create_active_chore(&db, &product_id, "implementation work");

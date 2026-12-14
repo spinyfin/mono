@@ -336,7 +336,21 @@ pub fn reconcile_review_guide_source_with_collector(
         observation_sequence,
         revision,
     } = request;
-    match work_db.review_guide_root_is_doc_only(&root_task_id) {
+    let root_task_id = match work_db
+        .connect()
+        .and_then(|conn| crate::work::chain_root(&conn, &root_task_id))
+    {
+        Ok(root) => root,
+        Err(error) => {
+            tracing::warn!(
+                root_task_id,
+                ?error,
+                "review-guide source capture: could not resolve root"
+            );
+            return None;
+        }
+    };
+    match work_db.review_guide_skip_source_capture(&root_task_id) {
         Ok(true) => {
             tracing::info!(
                 root_task_id,
@@ -689,6 +703,18 @@ pub fn enqueue_review_guide_when_ready(
                 return false;
             }
         };
+    match work_db.review_guide_comparison_is_doc_only(root_task_id, &comparison_id) {
+        Ok(false) => {}
+        Ok(true) => return false,
+        Err(error) => {
+            tracing::warn!(
+                root_task_id,
+                ?error,
+                "review-guide ready trigger: could not classify comparison"
+            );
+            return false;
+        }
+    }
     match work_db.review_guide_family_is_quiet(root_task_id) {
         Ok(true) => {}
         Ok(false) => return false,

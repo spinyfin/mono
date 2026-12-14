@@ -1217,6 +1217,14 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_batch_solo::migrate_review_batch_single_reviewer,
         },
         Migration {
+            id: "20261214_2230_review_guide_doc_only_files".into(),
+            legacy_version: None,
+            apply: |conn| {
+                conn.execute_batch("ALTER TABLE pr_review_guide_source_comparisons ADD COLUMN doc_only INTEGER")?;
+                Ok(())
+            },
+        },
+        Migration {
             id: review_guide_sources::RETENTION_INDEXES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: review_guide_sources::migrate_retention_indexes,

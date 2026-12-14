@@ -1076,6 +1076,57 @@ final class ReviewGuideTests: XCTestCase {
             }
         }
 
+        func fileRuleTask(kind: String, name: String) -> WorkTask {
+            var task = Self.makeTask(id: "file-rule-\(kind)", readableVersionId: nil, name: name, kind: kind)
+            task.ciRequiredState = "success"
+            task.prMergeableState = "mergeable"
+            task.reviewGuideLifecycle = nil
+            return task
+        }
+        var codeBefore = fileRuleTask(kind: "investigation", name: "Fix automatic review guides")
+        codeBefore.reviewGuideEligible = false
+        codeBefore.reviewGuideSkipReason = "No guide: doc-only PR"
+        var codeAfter = codeBefore
+        codeAfter.reviewGuideEligible = true
+        codeAfter.reviewGuideSkipReason = nil
+        var choreBefore = fileRuleTask(kind: "chore", name: "Update the contributor guide")
+        choreBefore.reviewGuideEligible = true
+        choreBefore.reviewGuideSkipReason = nil
+        var choreAfter = choreBefore
+        choreAfter.reviewGuideEligible = false
+        choreAfter.reviewGuideSkipReason = "No guide: doc-only PR"
+        for (label, before, after) in [
+            ("investigation-code", codeBefore, codeAfter),
+            ("chore-markdown", choreBefore, choreAfter),
+        ] {
+            try writePNG(cardView(before), name: "\(label)-card-before.png")
+            try writePNG(cardView(after), name: "\(label)-card-after.png")
+            try writePNG(WorkCardPopoverView(model: model, task: before), name: "\(label)-popover-before.png")
+            try writePNG(WorkCardPopoverView(model: model, task: after), name: "\(label)-popover-after.png")
+            for (phase, task) in [("before", before), ("after", after)] {
+                try writePNG(
+                    WorkNavigatorReview(context: NavigatorDetailContext(
+                        model: model, root: task, ask: nil, isReadOnly: false, isActive: false
+                    )).frame(width: 520, height: 220),
+                    name: "\(label)-navigator-\(phase).png"
+                )
+            }
+        }
+        try writePNG(
+            VStack(alignment: .leading, spacing: 10) {
+                cardView(codeBefore)
+                cardView(choreBefore)
+                cardView(docTask)
+            }, name: "file-rule-cards-before.png"
+        )
+        try writePNG(
+            VStack(alignment: .leading, spacing: 10) {
+                cardView(codeAfter)
+                cardView(choreAfter)
+                cardView(docTask)
+            }, name: "file-rule-cards-after.png"
+        )
+
         try writePNG(cardView(docTask), name: "doc-only-review-card.png")
         var silentDocTask = docTask
         silentDocTask.reviewGuideSkipReason = nil
