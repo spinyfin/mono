@@ -1,10 +1,26 @@
 # Deferred-scope triage
 
-A worker that declares deferred scope (`boss propose deferred-scope`) gets an
-engine-owned follow-up in Backlog. That follow-up stays held until the
-background coordinator records a START, KEEP, REJECT, or RAISE verdict, or
-until the owner answers a RAISE question. Manual start and dispatch are
-blocked while the hold is in place.
+Live deferred-scope declarations (`boss propose deferred-scope`) require an
+explicit `--category`:
+
+- `--category later`: coherent, worker-executable work that can run in a later
+  PR. The engine records a candidate in `candidate_tasks` (never a work item
+  directly) and enqueues `candidate_review` (`Keep`, `Reject` with a closed-set
+  reason, or `Raise` as a compact decision on the origin). When a `kept`
+  deferral candidate is later accepted into a task, it still receives a
+  `blocks` dependency on any unfinished origin PR chain root.
+- `--category blocked`: work prevented by missing access, credentials,
+  hardware/environment, an owner decision, or another external constraint.
+  Requires `--blocker-kind` and `--unblock`. The engine records an
+  `origin_gaps` row (and one compact decision request on the origin for
+  `owner-decision` blockers) without creating any work item, candidate, or
+  execution.
+
+Declarations without `--category` are rejected. Historical deferred-scope
+follow-up tasks (created before classification or converted from legacy
+`deferred_scope` attentions) are not re-migrated; the sections below cover the
+`deferred_scope_reviews` hold that continues to govern those historical
+follow-up tasks.
 
 ## What review needs
 

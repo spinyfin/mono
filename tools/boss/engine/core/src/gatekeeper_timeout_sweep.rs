@@ -818,27 +818,19 @@ mod tests {
                 [&origin],
             )
             .unwrap();
-        let outcome = db
-            .submit_worker_proposal_with_apply_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &exec.id,
-                    work_item_id: &origin,
-                    kind: ProposalKind::DeferredScope,
-                    payload_json: r#"{"summary":"parser recovery","reason":"Separate parser change"}"#,
-                    idempotency_key: "deferred-1",
-                },
-                ProposalApplyFlags {
-                    background_coordinator: false,
-                    ..ProposalApplyFlags::default()
-                },
-            )
-            .unwrap()
+        let attention = db
+            .create_attention_item(boss_work_db::CreateAttentionItemInput {
+                execution_id: Some(exec.id.clone()),
+                work_item_id: None,
+                kind: "deferred_scope".into(),
+                status: None,
+                title: "parser recovery".into(),
+                body_markdown: "[deferred-scope] summary=\"parser recovery\" reason=\"Separate parser change\"".into(),
+                resolved_at: None,
+            })
             .unwrap();
-        let followup_id = outcome
-            .proposal
-            .applied_ref
-            .clone()
-            .expect("deferred-scope follow-up id");
+        let (_, followup) = db.create_task_from_deferred_scope_attention(&attention.id).unwrap();
+        let followup_id = followup.id;
 
         let sweep = GatekeeperTimeoutSweep::builder()
             .work_db(db.clone())

@@ -425,6 +425,51 @@ pub struct BlockedProposalPayload {
     pub reason: String,
 }
 
+/// Explicit classification required for `ProposalKind::DeferredScope`.
+///
+/// The engine never guesses this from `reason`: `Later` is coherent work a
+/// future worker can execute after this PR (routed through candidates and
+/// reviewer triage); `Blocked` is work prevented by missing access,
+/// credentials, hardware/environment, an owner decision, or another external
+/// constraint (recorded as a durable origin gap without creating work).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredScopeCategory {
+    Later,
+    Blocked,
+}
+
+impl DeferredScopeCategory {
+    pub const ALL: &'static [Self] = &[Self::Later, Self::Blocked];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Later => "later",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+impl std::fmt::Display for DeferredScopeCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DeferredScopeCategory {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "later" => Ok(Self::Later),
+            "blocked" => Ok(Self::Blocked),
+            other => Err(format!(
+                "unknown deferred-scope category `{other}`; expected one of: later, blocked"
+            )),
+        }
+    }
+}
+
 /// Closed blocker vocabulary for a `blocked` deferred-scope declaration.
 /// Stored on origin-gap rows as snake_case text (`access`, `credentials`,
 /// `hardware_environment`, `owner_decision`, `other`).
@@ -482,16 +527,58 @@ impl std::str::FromStr for DeferredScopeBlockerKind {
     }
 }
 
-/// Payload for `ProposalKind::DeferredScope`. Auto-applies to a gated
-/// follow-up work item plus a durable audit line on the originating item.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Payload for `ProposalKind::DeferredScope`.
+///
+/// `Later` routes into candidate storage and background-reviewer triage;
+/// `Blocked` records an origin gap (and one compact decision request when
+/// `blocker_kind == Some(OwnerDecision)`). Neither category auto-creates a
+/// work item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DeferredScopeProposalPayload {
-    /// The review finding this deferral answers. It is what links the
-    /// follow-up to that finding's scope disposition.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finding: Option<String>,
+    pub category: DeferredScopeCategory,
     pub reason: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_kind: Option<DeferredScopeBlockerKind>,
+    /// The review finding this deferral answers, linking the candidate or
+    /// origin gap to that finding's scope disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
+    /// Required when `category == Blocked` and `blocker_kind == Some(OwnerDecision)`;
+    /// forbidden otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<OperatorQuestion>,
+    /// What external change or action would unblock a `Blocked` deferral.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblock_condition: Option<String>,
+}
+
+impl DeferredScopeProposalPayload {
+    /// Render the canonical single-line `[deferred-scope]` marker carrying
+    /// the required classification, any `blocked` metadata, and optional
+    /// review-finding link.
+    pub fn marker_line(&self) -> String {
+        fn clean(raw: &str) -> String {
+            raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
+        }
+        let mut out = format!("[deferred-scope] category=\"{}\"", self.category.as_str());
+        if let Some(kind) = self.blocker_kind {
+            out.push_str(&format!(" blocker_kind=\"{}\"", kind.as_str()));
+        }
+        if let Some(unblock) = self.unblock_condition.as_deref() {
+            out.push_str(&format!(" unblock=\"{}\"", clean(unblock)));
+        }
+        out.push_str(&format!(
+            " summary=\"{}\" reason=\"{}\"",
+            clean(&self.summary),
+            clean(&self.reason),
+        ));
+        if let Some(finding) = self.finding.as_deref() {
+            out.push_str(&format!(" finding=\"{}\"", clean(finding)));
+        }
+        out
+    }
 }
 
 impl DeferredScopeProposalPayload {

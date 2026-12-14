@@ -432,17 +432,21 @@ fn deferred_declarations_for(work_db: &WorkDb, work_item_id: &str) -> Vec<String
         Ok(proposals) => {
             for proposal in proposals {
                 match serde_json::from_str::<DeferredScopeProposalPayload>(&proposal.payload_json) {
-                    Ok(payload) => out.push(format!(
-                        "[deferred-scope] summary=\"{}\" reason=\"{}\"",
-                        payload.summary, payload.reason
-                    )),
+                    Ok(payload) => out.push(payload.marker_line()),
                     Err(err) => {
-                        tracing::warn!(
-                            work_item_id,
-                            proposal_id = %proposal.id,
-                            error = %err,
-                            "pr_review: deferred-scope proposal payload did not parse; dropping from brief packet"
-                        );
+                        if let Ok(legacy) = serde_json::from_str::<serde_json::Value>(&proposal.payload_json)
+                            && let Some(summary) = legacy.get("summary").and_then(serde_json::Value::as_str)
+                            && let Some(reason) = legacy.get("reason").and_then(serde_json::Value::as_str)
+                        {
+                            out.push(format!("[deferred-scope] summary=\"{summary}\" reason=\"{reason}\""));
+                        } else {
+                            tracing::warn!(
+                                work_item_id,
+                                proposal_id = %proposal.id,
+                                error = %err,
+                                "pr_review: deferred-scope proposal payload did not parse; dropping from brief packet"
+                            );
+                        }
                     }
                 }
             }
@@ -1315,7 +1319,7 @@ mod tests {
 
     fn submit_deferred_scope(db: &WorkDb, work_item_id: &str, summary: &str, reason: &str) {
         let execution = create_ready_chore_execution(db, work_item_id);
-        let payload = format!(r#"{{"summary":"{summary}","reason":"{reason}"}}"#);
+        let payload = format!(r#"{{"category":"later","summary":"{summary}","reason":"{reason}"}}"#);
         db.submit_worker_proposal(SubmitWorkerProposalInput {
             execution_id: &execution.id,
             work_item_id,
@@ -1525,10 +1529,11 @@ mod tests {
         let item = db.get_work_item(&chore.id).unwrap();
         let packet = assemble_with_doc_fetch(&db, &item, &execution_for(&chore.id), canned_missing).await;
         assert!(
-            packet
-                .deferred_scope_declarations
-                .iter()
-                .any(|d| d.contains("[deferred-scope] summary=\"revision-aware broker\" reason=\"needs a pipeline\"")),
+            packet.deferred_scope_declarations.iter().any(|d| {
+                d.contains(
+                    "[deferred-scope] category=\"later\" summary=\"revision-aware broker\" reason=\"needs a pipeline\"",
+                )
+            }),
             "proposal must populate deferred_scope_declarations: {:?}",
             packet.deferred_scope_declarations
         );

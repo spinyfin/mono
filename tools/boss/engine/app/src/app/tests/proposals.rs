@@ -2010,7 +2010,7 @@ async fn an_explicit_key_reused_with_a_different_kind_is_refused() {
             submit_request_keyed(
                 &fx.execution_id,
                 ProposalKind::DeferredScope,
-                json!({"summary": "S", "reason": "R"}),
+                json!({"category": "later", "summary": "S", "reason": "R"}),
                 "my-key",
             ),
         )
@@ -2245,7 +2245,14 @@ async fn the_per_kind_cap_is_enforced_with_a_typed_error() {
     assert_eq!(error.code, ProposalErrorCode::RateLimited);
 
     // The cap is per kind, so another kind still has its own budget.
-    submitted(submit(&fx, ProposalKind::DeferredScope, json!({"summary": "S", "reason": "R"})).await);
+    submitted(
+        submit(
+            &fx,
+            ProposalKind::DeferredScope,
+            json!({"category": "later", "summary": "S", "reason": "R"}),
+        )
+        .await,
+    );
 }
 
 /// A replay at an exhausted cap must still succeed — otherwise a worker that
@@ -2618,7 +2625,14 @@ async fn listing_honours_the_kind_and_state_filters() {
     let fx = WorkerFixture::new();
     // AutoApply — lands `applied`.
     submitted(submit(&fx, ProposalKind::Blocked, json!({"reason": "stuck"})).await);
-    submitted(submit(&fx, ProposalKind::DeferredScope, json!({"summary": "S", "reason": "R"})).await);
+    submitted(
+        submit(
+            &fx,
+            ProposalKind::DeferredScope,
+            json!({"category": "later", "summary": "S", "reason": "R"}),
+        )
+        .await,
+    );
     // Gated — stays `proposed`.
     submitted(
         submit(
@@ -2714,7 +2728,7 @@ async fn every_kind_can_be_submitted() {
             ProposalKind::Attention => json!({"title": "T", "body_markdown": "B"}),
             ProposalKind::EffortEscalation => json!({"requested_level": "large", "reason": "R"}),
             ProposalKind::Blocked => json!({"reason": "R"}),
-            ProposalKind::DeferredScope => json!({"summary": "S", "reason": "R"}),
+            ProposalKind::DeferredScope => json!({"category": "later", "summary": "S", "reason": "R"}),
             ProposalKind::FollowupTask => {
                 json!({"proposed_name": "N", "proposed_description": "D", "rationale": "R"})
             }

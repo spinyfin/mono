@@ -356,3 +356,252 @@ fn candidate_closure_migration_preserves_existing_candidates() {
         Some("origins_deleted")
     );
 }
+
+#[test]
+fn later_deferral_creates_candidate_and_kept_candidate_waits_for_unfinished_origin_chain() {
+    let db = WorkDb::open(temp_db_path("later-deferral-chain-gate")).unwrap();
+    db.set_bg_coordinator_available(true).unwrap();
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id.clone(), "Refactor parser.rs streaming");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/301' WHERE id = ?1",
+            [&root.id],
+        )
+        .unwrap();
+    let revision = db
+        .create_revision(revision_input(&root.id), &FakePrStateChecker::always(PrOpenState::Open))
+        .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url(TEST_REPO_REMOTE_URL)
+                .build(),
+        )
+        .unwrap();
+
+    // Even when `reason` mentions access/credentials wording, explicit `category: later`
+    // routes strictly by category (no keyword-guessing) and mentions the same file `parser.rs`
+    // without colliding with its own active origin chain.
+    let payload = serde_json::json!({
+        "category": "later",
+        "summary": "Add chunked backpressure tests in parser.rs",
+        "reason": "Separate test pass after main streaming lands (needs no external credentials)",
+    })
+    .to_string();
+    let outcome = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &revision.id,
+                kind: boss_protocol::ProposalKind::DeferredScope,
+                payload_json: &payload,
+                idempotency_key: "defer-later-1",
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    // Only root + revision exist; zero follow-up tasks created.
+    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 2);
+    assert!(db.origin_gaps_for_chain(&root.id).unwrap().is_empty());
+
+    let cand_id = outcome.proposal.applied_ref.expect("candidate id");
+    let cand = db.get_candidate(&cand_id).unwrap().unwrap();
+    assert_eq!(cand.state, "unreviewed");
+    let origins = db.candidate_origins(&cand_id).unwrap();
+    assert_eq!(origins.len(), 1);
+    assert_eq!(origins[0].work_item_id, revision.id);
+    assert_eq!(origins[0].chain_root_id, root.id);
+    assert_eq!(
+        origins[0].pr_url.as_deref(),
+        Some("https://github.com/spinyfin/mono/pull/301")
+    );
+
+    // Unreviewed deferral-origin candidate cannot bypass reviewer triage into a task.
+    let accepted_task = create_test_chore_manual(&db, product.id.clone(), "Deferred: Add chunked backpressure tests");
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        assert!(
+            !candidate_tasks::accept_candidate_in_transaction(&tx, &cand_id, &accepted_task.id).unwrap(),
+            "deferral-origin candidate must not accept before reviewer triage keeps it"
+        );
+    }
+
+    // Background reviewer triages the candidate with KEEP.
+    let gk_event = db
+        .get_active_gatekeeper_event_for_item(&revision.id)
+        .unwrap()
+        .expect("candidate review event enqueued");
+    assert_eq!(
+        gk_event.trigger_kind,
+        boss_protocol::GatekeeperTriggerKind::CandidateReview
+    );
+    db.mark_gatekeeper_event_evaluating(&gk_event.id, Some("tok-1"))
+        .unwrap()
+        .unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: gk_event.id,
+        spawn_token: "tok-1".into(),
+    };
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Coherent later unit",
+        boss_protocol::GatekeeperResolution::CandidateReview {
+            verdict: boss_protocol::CandidateReviewVerdict::Keep,
+            reason: None,
+            question: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(db.get_candidate(&cand_id).unwrap().unwrap().state, "kept");
+    // KEEP still creates no task on its own.
+    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 3);
+
+    // Accepting the kept candidate gates the resulting task on the unfinished origin chain root.
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        assert!(candidate_tasks::accept_candidate_in_transaction(&tx, &cand_id, &accepted_task.id).unwrap());
+        tx.commit().unwrap();
+    }
+    let gated = query_task(&db.connect().unwrap(), &accepted_task.id).unwrap().unwrap();
+    assert_eq!(gated.status, TaskStatus::Blocked);
+    assert_eq!(gated.blocked_reason.as_deref(), Some("dependency"));
+    let deps = db
+        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
+            work_item: accepted_task.id.clone(),
+            direction: None,
+        })
+        .unwrap();
+    assert!(
+        deps.prerequisites
+            .iter()
+            .any(|edge| edge.id == root.id && edge.relation == crate::work_dependencies::RELATION_BLOCKS),
+        "kept deferral candidate must wait on its unfinished origin chain root: {deps:?}"
+    );
+
+    // Finishing the origin chain root unblocks the accepted task.
+    db.update_work_item(
+        &root.id,
+        WorkItemPatch {
+            status: Some("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let unblocked = query_task(&db.connect().unwrap(), &accepted_task.id).unwrap().unwrap();
+    assert_eq!(unblocked.status, TaskStatus::Todo);
+    assert!(unblocked.blocked_reason.is_none());
+}
+
+#[test]
+fn blocked_deferrals_record_capability_gaps_and_owner_decisions_without_creating_tasks_or_candidates() {
+    let db = WorkDb::open(temp_db_path("blocked-deferral-gaps")).unwrap();
+    let product = create_test_product(&db);
+    let origin = create_test_chore_manual(&db, product.id.clone(), "Verify restart flow");
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&origin.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url(TEST_REPO_REMOTE_URL)
+                .build(),
+        )
+        .unwrap();
+
+    // 1. Capability/environment blocker: records gap in origin history + product aggregation, dispatches nothing.
+    let cap_payload = serde_json::json!({
+        "category": "blocked",
+        "blocker_kind": "hardware_environment",
+        "unblock_condition": "Run inside an interactive macOS GUI session",
+        "summary": "live restart window interruption verification",
+        "reason": "headless worker sandbox has no GUI session",
+    })
+    .to_string();
+    let cap_outcome = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution.id,
+            work_item_id: &origin.id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &cap_payload,
+            idempotency_key: "blocked-gui",
+        })
+        .unwrap()
+        .unwrap();
+    let cap_gap_id = cap_outcome.proposal.applied_ref.unwrap();
+    let cap_gap = db.origin_gap(&cap_gap_id).unwrap().unwrap();
+    assert_eq!(
+        cap_gap.blocker_kind,
+        crate::origin_gaps::BlockerKind::HardwareEnvironment
+    );
+    assert!(cap_gap.question_id.is_none());
+
+    // 2. Owner-decision blocker: opens one compact decision request on the origin, creates no task/candidate.
+    let decision_payload = serde_json::json!({
+        "category": "blocked",
+        "blocker_kind": "owner_decision",
+        "unblock_condition": "Repo owner approves writing sample fixtures to shared staging",
+        "summary": "shared staging write verification",
+        "reason": "policy choice belongs to repo owner",
+        "question": {
+            "text": "Allow verification runs to write sample objects to shared staging?",
+            "answer_type": {"kind": "yes_no"},
+            "explanation": "Context:\nStaging verification needs write permission.\nYes:\nPermit writes to shared staging.\nNo:\nKeep verification read-only.\nRecommendation:\nI recommend Yes because staging is isolated."
+        }
+    })
+    .to_string();
+    let dec_outcome = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution.id,
+            work_item_id: &origin.id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &decision_payload,
+            idempotency_key: "blocked-decision",
+        })
+        .unwrap()
+        .unwrap();
+    let dec_gap_id = dec_outcome.proposal.applied_ref.unwrap();
+    let dec_gap = db.origin_gap(&dec_gap_id).unwrap().unwrap();
+    assert_eq!(dec_gap.blocker_kind, crate::origin_gaps::BlockerKind::OwnerDecision);
+    assert!(dec_gap.question_id.is_some());
+
+    // Zero tasks created, zero candidates created, zero new executions dispatched.
+    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 1);
+    assert!(db.list_candidates(&product.id).unwrap().is_empty());
+    assert_eq!(db.list_executions(Some(&origin.id)).unwrap().len(), 1);
+
+    // Origin history shows the gaps and capability-gap aggregation counts both blocker kinds.
+    let origin_after = query_task(&db.connect().unwrap(), &origin.id).unwrap().unwrap();
+    assert!(origin_after.description.contains("[origin-gap]"));
+    assert!(
+        origin_after
+            .description
+            .contains("live restart window interruption verification")
+    );
+    let counts = db.origin_gap_counts_by_blocker_kind(&product.id).unwrap();
+    assert_eq!(
+        counts,
+        vec![
+            crate::origin_gaps::OriginGapKindCount {
+                blocker_kind: crate::origin_gaps::BlockerKind::HardwareEnvironment,
+                count: 1,
+            },
+            crate::origin_gaps::OriginGapKindCount {
+                blocker_kind: crate::origin_gaps::BlockerKind::OwnerDecision,
+                count: 1,
+            },
+        ]
+    );
+    let questions = db.list_operator_questions(&origin.id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+}

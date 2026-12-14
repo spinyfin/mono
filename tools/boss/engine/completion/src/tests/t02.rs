@@ -1283,14 +1283,14 @@ async fn leftover_transcript_marker_with_a_distinct_reason_is_not_filed() {
 // -----------------------------------------------------------
 
 #[tokio::test]
-async fn deferred_scope_proposal_records_audit_line_and_attention_item() {
+async fn deferred_scope_proposal_records_audit_line_and_candidate_without_creating_task() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
         kind: ProposalKind::DeferredScope,
-        payload_json: r#"{"summary":"notifications wiring","reason":"needs new data plumbing, not just wiring"}"#,
+        payload_json: r#"{"category":"later","summary":"notifications wiring","reason":"needs new data plumbing, not just wiring"}"#,
         idempotency_key: "key-1",
     })
     .unwrap()
@@ -1303,8 +1303,8 @@ async fn deferred_scope_proposal_records_audit_line_and_attention_item() {
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => {
             assert!(
-                t.description.contains("[deferred-scope]"),
-                "description must carry a [deferred-scope] audit line; got: {}",
+                t.description.contains("[deferred-scope]") && t.description.contains("category=\"later\""),
+                "description must carry a classified [deferred-scope] audit line; got: {}",
                 t.description,
             );
             assert!(
@@ -1327,7 +1327,7 @@ async fn deferred_scope_proposal_records_audit_line_and_attention_item() {
             .unwrap()
             .iter()
             .all(|i| i.kind != crate::work::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND),
-        "a declared deferral files a follow-up task, not a deferred_scope attention"
+        "a declared deferral records a candidate, not a deferred_scope attention"
     );
     let followups: i64 = db
         .connect()
@@ -1338,7 +1338,15 @@ async fn deferred_scope_proposal_records_audit_line_and_attention_item() {
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
-    assert_eq!(followups, 1, "the declared deferral must create one follow-up task");
+    assert_eq!(
+        followups, 0,
+        "the declared deferral must not auto-create a follow-up task"
+    );
+    assert_eq!(
+        db.list_candidates(&product_id).unwrap().len(),
+        1,
+        "a `later` deferral must record one candidate"
+    );
 }
 
 #[tokio::test]
@@ -1349,7 +1357,7 @@ async fn deferred_scope_proposal_does_not_suppress_the_produce_a_pr_nudge() {
         execution_id: &execution_id,
         work_item_id: &chore_id,
         kind: ProposalKind::DeferredScope,
-        payload_json: r#"{"summary":"notifications wiring","reason":"needs new data plumbing"}"#,
+        payload_json: r#"{"category":"later","summary":"notifications wiring","reason":"needs new data plumbing"}"#,
         idempotency_key: "key-1",
     })
     .unwrap()
@@ -1367,12 +1375,12 @@ async fn deferred_scope_proposal_does_not_suppress_the_produce_a_pr_nudge() {
 #[tokio::test]
 async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
         kind: ProposalKind::DeferredScope,
-        payload_json: r#"{"summary":"notifications wiring","reason":"needs new data plumbing"}"#,
+        payload_json: r#"{"category":"later","summary":"notifications wiring","reason":"needs new data plumbing"}"#,
         idempotency_key: "key-1",
     })
     .unwrap()
@@ -1392,9 +1400,11 @@ async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
+    assert_eq!(followups, 0);
     assert_eq!(
-        followups, 1,
-        "the same proposal must only ever create one follow-up task"
+        db.list_candidates(&product_id).unwrap().len(),
+        1,
+        "the same proposal must only ever record one candidate"
     );
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(

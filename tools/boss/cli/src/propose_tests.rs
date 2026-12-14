@@ -1198,6 +1198,8 @@ fn payload_for_blocked_pins_wire_shape() {
 fn payload_for_deferred_scope_pins_wire_shape() {
     let (kind, payload, _) = payload_for(command_for(&[
         "deferred-scope",
+        "--category",
+        "later",
         "--summary",
         "wiring for the third data source",
         "--reason",
@@ -1208,10 +1210,80 @@ fn payload_for_deferred_scope_pins_wire_shape() {
     assert_eq!(
         payload,
         serde_json::json!({
+            "category": "later",
             "summary": "wiring for the third data source",
             "reason": "needs a new ingestion pipeline",
         })
     );
+
+    // Missing --category is rejected by clap.
+    assert!(Cli::try_parse_from(["boss", "propose", "deferred-scope", "--summary", "s", "--reason", "r",]).is_err());
+
+    // Blocked capability gap requires --blocker-kind and --unblock.
+    let (_, blocked_gap, _) = payload_for(command_for(&[
+        "deferred-scope",
+        "--category",
+        "blocked",
+        "--blocker-kind",
+        "hardware/environment",
+        "--unblock",
+        "Run on a physical macOS GUI session",
+        "--summary",
+        "live restart interruption check",
+        "--reason",
+        "headless worker has no GUI session",
+    ]))
+    .unwrap();
+    assert_eq!(
+        blocked_gap,
+        serde_json::json!({
+            "category": "blocked",
+            "blocker_kind": "hardware_environment",
+            "unblock_condition": "Run on a physical macOS GUI session",
+            "summary": "live restart interruption check",
+            "reason": "headless worker has no GUI session",
+        })
+    );
+
+    // Blocked owner-decision requires a structured decision question.
+    assert!(
+        payload_for(command_for(&[
+            "deferred-scope",
+            "--category",
+            "blocked",
+            "--blocker-kind",
+            "owner-decision",
+            "--unblock",
+            "Owner decides policy",
+            "--summary",
+            "s",
+            "--reason",
+            "r",
+        ]))
+        .is_err()
+    );
+
+    let (_, decision_gap, _) = payload_for(command_for(&[
+        "deferred-scope",
+        "--category",
+        "blocked",
+        "--blocker-kind",
+        "owner-decision",
+        "--unblock",
+        "Repo owner chooses whether staging writes are permitted",
+        "--summary",
+        "staging write check",
+        "--reason",
+        "needs policy choice",
+        "--question",
+        "Allow staging write checks?",
+        "--explanation",
+        "Context:\nVerification needs staging writes.\nYes:\nWrite to staging.\nNo:\nKeep read-only checks.\nRecommendation:\nI recommend Yes because staging is isolated.",
+    ]))
+    .unwrap();
+    assert_eq!(decision_gap["category"], "blocked");
+    assert_eq!(decision_gap["blocker_kind"], "owner_decision");
+    assert_eq!(decision_gap["question"]["answer_type"]["kind"], "yes_no");
 }
 
 #[test]

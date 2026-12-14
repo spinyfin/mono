@@ -645,6 +645,7 @@ fn stored_legacy_scope_and_mixed_questions_show_plain_labels_before_and_after_ex
             );
         }
         let (db, revision_id, execution_id, _) = fixture_for_review("legacy-present", &review);
+        file_finding_record(&db, &execution_id, "legacy-c1", "C1");
         dispose(
             &db,
             &revision_id,
@@ -862,10 +863,10 @@ fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
     assert!(only_required.contains("f_2"), "{only_required}");
     assert!(!only_required.contains("f_1"), "{only_required}");
     assert!(accepted_section.contains("f_1"), "{accepted_section}");
-    let deferred = followups(&db, &task);
-    assert_eq!(deferred.len(), 1, "only the accepted scope finding is deferred");
-    assert!(deferred[0].name.contains("f_1"));
-    assert!(is_tracked_followup(&db.connect().unwrap(), &deferred[0]).unwrap());
+    assert!(
+        followups(&db, &task).is_empty(),
+        "scope_disposition without an explicit classified deferral creates no unclassified task"
+    );
 }
 
 #[test]
@@ -926,7 +927,7 @@ fn duplicate_scope_rows_coalesce_to_one_item_and_one_deferral() {
         rows.iter()
             .all(|row| row.owner_answer.as_deref() == Some(ANSWER_CONFIRMED))
     );
-    assert_eq!(followups(&db, &task).len(), 1, "one finding must produce one follow-up");
+    assert!(followups(&db, &task).is_empty());
 }
 
 #[test]
@@ -1204,13 +1205,15 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         .unwrap();
     }
 
-    // Revision worker files a real `deferred_scope` proposal: immediately creates
-    // an engine-owned follow-up held for triage, retaining its parent merge dependency.
-    let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
-        finding: None,
-        summary: "Remaining 159 geometry, data, and probability procedures".into(),
-        reason: "Keep PR focused on algebra and functions".into(),
-    })
+    // Revision worker files a `later` `deferred_scope` proposal: records an
+    // unreviewed candidate without auto-creating any task.
+    let deferral_payload = serde_json::to_string(
+        &boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary("Remaining 159 geometry, data, and probability procedures")
+            .reason("Keep PR focused on algebra and functions")
+            .build(),
+    )
     .unwrap();
     let submitted = db
         .submit_worker_proposal(SubmitWorkerProposalInput {
@@ -1222,57 +1225,27 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         })
         .unwrap()
         .expect("deferred_scope proposal must apply");
-    let followup_id = submitted
+    let candidate_id = submitted
         .proposal
         .applied_ref
-        .expect("deferred_scope proposal produces a follow-up work item id");
+        .expect("later deferred_scope proposal produces a candidate id");
+    assert!(candidate_id.starts_with("cand_"), "{candidate_id}");
+    assert!(followups(&db, &revision_id).is_empty());
 
-    let followup = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
-    assert!(!followup.autostart, "follow-up must await triage");
-    assert!(!followup.deferred, "follow-up must not be parked as deferred");
-    assert_eq!(followup.status, TaskStatus::Todo);
-    assert_eq!(followup.blocked_reason, None);
-    assert_eq!(followup.kind, TaskKind::Followup);
-    assert_eq!(followup.origin_pr_number, Some(274));
+    let candidate = db.get_candidate(&candidate_id).unwrap().unwrap();
+    assert_eq!(candidate.state, "unreviewed");
     assert_eq!(
-        followup.name,
+        candidate.name,
         "Deferred: Remaining 159 geometry, data, and probability procedures"
     );
-    assert!(
-        followup
-            .description
-            .contains("Keep PR focused on algebra and functions")
-    );
-    assert!(followup.description.contains(pr_url));
+    assert!(candidate.rationale.contains("Keep PR focused on algebra and functions"));
+    let origins = db.candidate_origins(&candidate_id).unwrap();
+    assert_eq!(origins.len(), 1);
+    assert_eq!(origins[0].chain_root_id, parent_id);
+    assert_eq!(origins[0].pr_url.as_deref(), Some(pr_url));
 
-    // Linked bidirectionally on both items' dependency details.
-    let parent_deps = db
-        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
-            work_item: parent_id.clone(),
-            direction: None,
-        })
-        .unwrap();
-    assert!(
-        parent_deps
-            .dependents
-            .iter()
-            .any(|e| e.id == followup_id && e.relation == crate::work_dependencies::RELATION_BLOCKS)
-    );
-    let followup_deps = db
-        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
-            work_item: followup_id.clone(),
-            direction: None,
-        })
-        .unwrap();
-    assert!(
-        followup_deps
-            .prerequisites
-            .iter()
-            .any(|e| e.id == parent_id && e.relation == crate::work_dependencies::RELATION_BLOCKS)
-    );
-
-    // Worker disposes C1 as `scope_disposition` and raises the confirmation question.
-    dispose_citing(&db, &revision_id, &execution_id, "C1", &followup_id);
+    // Worker disposes C1 as `scope_disposition` citing the candidate and raises confirmation.
+    dispose_citing(&db, &revision_id, &execution_id, "C1", &candidate_id);
     let question = worker_claimed_scope_question();
     run_done(
         &db,
@@ -1286,18 +1259,19 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
         .unwrap();
 
-    // Decision card links the engine-created follow-up work item and states what Confirm gives up.
+    // Decision card links the recorded candidate and states what Confirm gives up.
     let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
     let deferral = stored
         .answer_type
         .scope_deferral()
         .expect("scope decision must carry resolved scope_deferral");
     assert_eq!(deferral.records.len(), 1);
-    assert_eq!(deferral.records[0].id, followup_id);
-    assert_eq!(deferral.records[0].work_item_id, followup_id);
+    assert_eq!(deferral.records[0].id, candidate_id);
+    assert_eq!(deferral.records[0].work_item_id, revision_id);
+    assert_eq!(deferral.records[0].status.as_deref(), Some("candidate, unreviewed"));
     assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
     assert!(
-        deferral.confirm_effect.contains("Backlog, autostart off")
+        deferral.confirm_effect.contains("candidate, unreviewed")
             && deferral.confirm_effect.contains("leaves it tracked"),
         "unexpected confirm_effect: {}",
         deferral.confirm_effect
@@ -1311,7 +1285,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         deferral.reject_effect
     );
 
-    // Confirm leaves the gated follow-up as-is without creating duplicates.
+    // Confirm leaves the candidate awaiting review without creating tasks.
     let chores_before = db.get_work_tree(&product_id).unwrap().chores.len();
     db.answer_operator_question(
         &stored.id,
@@ -1322,23 +1296,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     .unwrap();
     let chores_after = db.get_work_tree(&product_id).unwrap().chores.len();
     assert_eq!(chores_before, chores_after);
-
-    let still_gated = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
-    assert_eq!(still_gated.status, TaskStatus::Todo);
-    assert!(!still_gated.autostart);
-
-    // Merging the originating PR must not release the triage hold.
-    db.update_work_item(
-        &parent_id,
-        boss_protocol::WorkItemPatch {
-            status: Some("done".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let unblocked = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
-    assert_eq!(unblocked.status, TaskStatus::Todo);
-    assert!(!unblocked.autostart);
+    assert_eq!(db.get_candidate(&candidate_id).unwrap().unwrap().state, "unreviewed");
 }
 
 #[test]
@@ -1527,13 +1485,15 @@ fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revisio
     let review = scope_review_for_pr(pr_url);
     let (db, revision_id, execution_id, _) = fixture_for_review("reject-scope-archives", &review);
 
-    let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
-        finding: None,
-        summary: "Remaining geometry, data, and probability groups".into(),
-        reason: "Split review".into(),
-    })
+    let deferral_payload = serde_json::to_string(
+        &boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary("Remaining geometry, data, and probability groups")
+            .reason("Split review")
+            .build(),
+    )
     .unwrap();
-    let followup_id = db
+    let candidate_id = db
         .submit_worker_proposal(SubmitWorkerProposalInput {
             execution_id: &execution_id,
             work_item_id: &revision_id,
@@ -1547,8 +1507,8 @@ fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revisio
         .applied_ref
         .unwrap();
 
-    dispose_citing(&db, &revision_id, &execution_id, "C1", &followup_id);
-    assert_eq!(followups(&db, &revision_id).len(), 1, "the cited follow-up is reused");
+    dispose_citing(&db, &revision_id, &execution_id, "C1", &candidate_id);
+    assert!(followups(&db, &revision_id).is_empty());
     let question = worker_claimed_scope_question();
     run_done(
         &db,
@@ -1571,24 +1531,19 @@ fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revisio
     )
     .unwrap();
 
-    let (boss_protocol::WorkItem::Chore(archived) | boss_protocol::WorkItem::Task(archived)) =
-        db.get_work_item(&followup_id).unwrap()
-    else {
-        panic!("expected follow-up work item");
-    };
-    assert_eq!(archived.status, TaskStatus::Archived);
+    let rejected = db.get_candidate(&candidate_id).unwrap().unwrap();
+    assert_eq!(rejected.state, "rejected");
     assert!(
-        archived
-            .archived_reason
+        rejected
+            .rejection_reason
             .as_deref()
             .is_some_and(|r| r.contains("Scope disposition rejected") && r.contains("fixed in the originating PR")),
-        "archived_reason must record why the follow-up was archived: {:?}",
-        archived.archived_reason
+        "rejection_reason must record why the candidate was retired: {:?}",
+        rejected.rejection_reason
     );
 
     let rev = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
     assert_eq!(rev.status, TaskStatus::Todo, "Reject must resume the revision");
-    assert!(rev.description.contains("Archived deferred-scope follow-up(s):"));
 }
 
 #[test]
@@ -1939,6 +1894,7 @@ fn per_finding_cards_refresh_tracking_and_archive_only_rejected_records() {
     review.findings.push(second);
     let (db, revision, execution, _) = fixture_for_review("per-finding-records", &review);
     for id in ["C1", "C2"] {
+        file_finding_record(&db, &execution, &format!("init-{id}"), id);
         dispose(&db, &revision, &execution, id, FindingDisposition::ScopeDisposition).unwrap();
     }
     let question = worker_claimed_scope_question();
@@ -2016,13 +1972,6 @@ fn scope_card_refreshes_late_records_and_does_not_archive_earlier_deferrals() {
     // A deferral that names no finding is never borrowed, however similar its wording.
     let current = resume_execution(&db, &revision);
     dispose(&db, &revision, &current, "C1", FindingDisposition::ScopeDisposition).unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET status = 'archived' WHERE created_via LIKE 'deferred-scope:%' AND id != ?1",
-            [&earlier.id],
-        )
-        .unwrap();
     let question = worker_claimed_scope_question();
     run_done(
         &db,
@@ -2242,6 +2191,28 @@ fn scope_disposition_requires_owner_confirmation() {
         let mut review = high_deferred_scope(true);
         review.findings[0].severity = ReviewFindingSeverity::Medium;
         let (db, revision_id, execution_id, _) = fixture_for_review("scope-owner", &review);
+        let deferral_payload = serde_json::to_string(
+            &boss_protocol::DeferredScopeProposalPayload::builder()
+                .category(boss_protocol::DeferredScopeCategory::Later)
+                .finding("C1")
+                .summary("Case left without a hunk")
+                .reason("Handled in a later cleanup")
+                .build(),
+        )
+        .unwrap();
+        let candidate_id = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &revision_id,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &deferral_payload,
+                idempotency_key: "defer-c1",
+            })
+            .unwrap()
+            .unwrap()
+            .proposal
+            .applied_ref
+            .unwrap();
         dispose(
             &db,
             &revision_id,
@@ -2367,16 +2338,13 @@ fn scope_disposition_requires_owner_confirmation() {
             "confirm restores a delivered revision; reject resumes the fix"
         );
         assert!(task.description.contains(choice));
-        let deferred = followups(&db, &revision_id);
-        assert_eq!(deferred.len(), 1);
+        assert!(followups(&db, &revision_id).is_empty());
+        let cand = db.get_candidate(&candidate_id).unwrap().unwrap();
         if choice == SCOPE_ACCEPT {
-            assert!(
-                is_tracked_followup(&db.connect().unwrap(), &deferred[0]).unwrap(),
-                "accepted scope stays scheduled: {deferred:?}"
-            );
+            assert_eq!(cand.state, "unreviewed");
             assert!(task.description.contains(crate::deferred_scope::DEFERRED_SCOPE_MARKER));
         } else {
-            assert_eq!(deferred[0].status, TaskStatus::Archived, "rejected scope is not redone");
+            assert_eq!(cand.state, "rejected", "rejected scope retires its candidate");
         }
         assert!(
             db.list_open_deferred_scope_attentions_for_product(&task.product_id)
@@ -2599,13 +2567,10 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         assert!(accepted_section.contains("C3"), "{accepted_section}");
         assert!(accepted_section.contains("live production data"), "{accepted_section}");
 
-        let deferred: Vec<Task> = followups(&db, &revision_id)
-            .into_iter()
-            .filter(|task| is_tracked_followup(&db.connect().unwrap(), task).unwrap())
-            .collect();
-        assert_eq!(deferred.len(), 1, "only accepted C3 should stay scheduled");
-        assert!(deferred[0].name.contains("C3"));
-        assert!(deferred[0].description.contains("live production data"));
+        assert!(
+            followups(&db, &revision_id).is_empty(),
+            "scope_disposition without an explicit classified deferral creates no unclassified task"
+        );
     }
 
     // Case 2: All-accept via bulk convenience label `"Accept all"` on a recovered in_review revision.
@@ -2657,15 +2622,7 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         assert!(rows.iter().all(|r| r.owner_answer.as_deref() == Some(ANSWER_CONFIRMED)));
         let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
         assert_eq!(task.status, TaskStatus::InReview);
-        let deferred = followups(&db, &revision_id);
-        assert_eq!(deferred.len(), 2, "both accepted findings get a follow-up");
-        assert!(
-            deferred
-                .iter()
-                .all(|task| is_tracked_followup(&db.connect().unwrap(), task).unwrap())
-        );
-        assert!(deferred.iter().any(|task| task.name.contains("C2")));
-        assert!(deferred.iter().any(|task| task.name.contains("C3")));
+        assert!(followups(&db, &revision_id).is_empty());
     }
 
     // Case 3: Ambiguous finding with no basis gets explicit "No recommendation." and no recommended_choice.

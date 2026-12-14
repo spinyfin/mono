@@ -34,14 +34,14 @@ use std::str::FromStr;
 pub use boss_engine_planner_validation::validate_project_plan;
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
-    CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeProposalPayload, DependProposalPayload,
-    EffortEscalationProposalPayload, FindingDisposition, FindingDispositionProposalPayload,
-    FollowupTaskProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION,
-    PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion, ProjectPlan,
-    ProjectPlanProposalPayload, ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError, ProposalKind,
-    ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload,
-    ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload,
-    WAIT_MAX_DURATION_SECS, WaitProposalPayload,
+    CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeBlockerKind, DeferredScopeCategory,
+    DeferredScopeProposalPayload, DependProposalPayload, EffortEscalationProposalPayload, FindingDisposition,
+    FindingDispositionProposalPayload, FollowupTaskProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
+    PROPOSAL_CAP_TOTAL_PER_EXECUTION, PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion,
+    ProjectPlan, ProjectPlanProposalPayload, ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError,
+    ProposalKind, ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload,
+    ReviewVerdictProposalPayload, ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload,
+    UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS, WaitProposalPayload,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -150,10 +150,57 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
             })
         }
         ProposalKind::DeferredScope => {
+            let category = reader.required_enum::<DeferredScopeCategory>("category");
             let reason = reader.required_text("reason", MAX_SHORT_FIELD_CHARS);
             let summary = reader.required_text("summary", MAX_SHORT_FIELD_CHARS);
             let finding = reader.optional_text("finding", MAX_SHORT_FIELD_CHARS);
-            for (field, value) in [("summary", &summary), ("reason", &reason), ("finding", &finding)] {
+            let (blocker_kind, unblock_condition, question) = match category {
+                None => {
+                    reader.claim("blocker_kind");
+                    reader.claim("unblock_condition");
+                    reader.claim("question");
+                    (None, None, None)
+                }
+                Some(DeferredScopeCategory::Later) => {
+                    if reader.raw("blocker_kind").is_some() {
+                        reader.error("blocker_kind", "only valid when `category` is `blocked`");
+                    }
+                    if reader.raw("unblock_condition").is_some() {
+                        reader.error("unblock_condition", "only valid when `category` is `blocked`");
+                    }
+                    if reader.raw("question").is_some() {
+                        reader.error(
+                            "question",
+                            "only valid when `category` is `blocked` and `blocker_kind` is `owner_decision`",
+                        );
+                    }
+                    (None, None, None)
+                }
+                Some(DeferredScopeCategory::Blocked) => {
+                    let blocker_kind = reader.required_enum::<DeferredScopeBlockerKind>("blocker_kind");
+                    let unblock_condition = reader.required_text("unblock_condition", MAX_SHORT_FIELD_CHARS);
+                    let question = match blocker_kind {
+                        None => {
+                            reader.claim("question");
+                            None
+                        }
+                        Some(DeferredScopeBlockerKind::OwnerDecision) => reader.required_deferred_scope_question(),
+                        Some(_) => {
+                            if reader.raw("question").is_some() {
+                                reader.error("question", "only `owner_decision` blockers take a decision question");
+                            }
+                            None
+                        }
+                    };
+                    (blocker_kind, unblock_condition, question)
+                }
+            };
+            for (field, value) in [
+                ("summary", &summary),
+                ("reason", &reason),
+                ("finding", &finding),
+                ("unblock_condition", &unblock_condition),
+            ] {
                 if let Some(text) = value
                     && let Some(problem) = quoted_marker_field_problem(text)
                 {
@@ -162,9 +209,13 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
             }
             reader.finish()?;
             to_json(&DeferredScopeProposalPayload {
+                category: category.unwrap_or(DeferredScopeCategory::Later),
+                blocker_kind,
                 finding,
+                question,
                 reason: reason.unwrap_or_default(),
                 summary: summary.unwrap_or_default(),
+                unblock_condition,
             })
         }
         ProposalKind::FollowupTask => {
@@ -1221,6 +1272,137 @@ impl<'a> PayloadReader<'a> {
         }
         if let Some((field, message)) = boss_protocol::question_internal_id_error(&question) {
             self.error(field, message);
+            return None;
+        }
+        if let Err(message) = question.validate_no_cli_instructions() {
+            self.error("question", message);
+            return None;
+        }
+        Some(question)
+    }
+
+    fn required_deferred_scope_question(&mut self) -> Option<boss_protocol::OperatorQuestion> {
+        let Some(value) = self.raw("question") else {
+            self.error(
+                "question",
+                "required field is missing (`owner_decision` blockers require a structured yes/no or multiple-choice decision)",
+            );
+            return None;
+        };
+        if let Some(kind) = value.pointer("/answer_type/kind").and_then(Value::as_str)
+            && !matches!(kind, "yes_no" | "multiple_choice")
+        {
+            self.error(
+                "question.answer_type.kind",
+                format!("unsupported answer type `{kind}`; an owner-decision deferral requires `yes_no` or `multiple_choice`"),
+            );
+            return None;
+        }
+        let mut question_value = value.clone();
+        if question_value.pointer("/answer_type/kind").and_then(Value::as_str) == Some("multiple_choice") {
+            let Some(raw_options) = question_value.pointer("/answer_type/options").and_then(Value::as_array) else {
+                self.error(
+                    "question.answer_type.options",
+                    "an owner-decision multiple-choice question needs at least two options",
+                );
+                return None;
+            };
+            if raw_options.len() < 2 {
+                self.error(
+                    "question.answer_type.options",
+                    "an owner-decision multiple-choice question needs at least two options",
+                );
+                return None;
+            }
+            if question_value
+                .pointer("/answer_type/choices")
+                .is_none_or(Value::is_null)
+            {
+                let derived: Vec<Value> = raw_options
+                    .iter()
+                    .filter_map(|item| item.get("label").cloned())
+                    .collect();
+                if let Some(answer_type) = question_value.get_mut("answer_type").and_then(Value::as_object_mut) {
+                    answer_type.insert("choices".to_owned(), Value::Array(derived));
+                }
+            }
+        }
+        let mut question = match serde_json::from_value::<boss_protocol::OperatorQuestion>(question_value) {
+            Ok(question) => question,
+            Err(err) => {
+                self.error("question", format!("unsupported or invalid question: {err}"));
+                return None;
+            }
+        };
+        match question.answer_type {
+            boss_protocol::OperatorAnswerType::YesNo => {}
+            boss_protocol::OperatorAnswerType::MultipleChoice {
+                choices,
+                options,
+                scope_deferral,
+            } => {
+                if scope_deferral.is_some() {
+                    self.error(
+                        "question.answer_type.scope_deferral",
+                        "`scope_deferral` is resolved by the engine and cannot be set by a worker",
+                    );
+                    return None;
+                }
+                let mut canonical_options = Vec::with_capacity(options.len());
+                for (idx, mut option) in options.into_iter().enumerate() {
+                    option.label = option.label.trim().to_owned();
+                    if let Some(addendum) = option.addendum {
+                        let trimmed = addendum.trim();
+                        if trimmed.is_empty() {
+                            self.error(
+                                "question.answer_type.options",
+                                format!("choice {} addendum must not be empty", idx + 1),
+                            );
+                            return None;
+                        }
+                        option.addendum = Some(trimmed.to_owned());
+                    }
+                    if let Some(target) = option.target {
+                        let trimmed = target.trim();
+                        option.target = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    }
+                    canonical_options.push(option);
+                }
+                let trimmed_choices: Vec<String> = choices.into_iter().map(|c| c.trim().to_owned()).collect();
+                if trimmed_choices.len() != canonical_options.len()
+                    || trimmed_choices
+                        .iter()
+                        .zip(&canonical_options)
+                        .any(|(choice, option)| choice != &option.label)
+                {
+                    self.error(
+                        "question.answer_type.choices",
+                        "multiple-choice `choices` must match `options` labels in order",
+                    );
+                    return None;
+                }
+                if let Err(message) = boss_protocol::OperatorAnswerType::validate_worker_options(&canonical_options) {
+                    self.error("question.answer_type.options", message);
+                    return None;
+                }
+                question.answer_type = boss_protocol::OperatorAnswerType::multiple_choice(canonical_options);
+            }
+            _ => {
+                self.error(
+                    "question.answer_type.kind",
+                    "an owner-decision deferral requires `yes_no` or `multiple_choice`",
+                );
+                return None;
+            }
+        }
+        question.text = self.text_from("question.text", &Value::String(question.text), 500)?;
+        question.explanation = self.text_from(
+            "question.explanation",
+            &Value::String(question.explanation),
+            MAX_LONG_FIELD_CHARS,
+        )?;
+        if let Err(message) = boss_protocol::validate_gatekeeper_card(&question) {
+            self.error("question", message);
             return None;
         }
         if let Err(message) = question.validate_no_cli_instructions() {

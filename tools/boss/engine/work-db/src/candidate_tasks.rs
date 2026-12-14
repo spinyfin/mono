@@ -142,6 +142,10 @@ pub fn intake_candidate_in_transaction(
     );
     let root_id = chain_root(tx, &origin.id)?;
     let root = query_task(tx, &root_id)?.context("candidate chain root is missing")?;
+    let mut own_chain = std::collections::HashSet::from([origin.id.clone(), root_id.clone()]);
+    own_chain.extend(crate::chain_helpers::collect_chain_revision_ids_including_deleted(
+        tx, &root_id,
+    )?);
     let proposed = fingerprint(&input.name, Some(&input.description));
     let mut tasks = tx.prepare(
         "SELECT id, name, description FROM tasks WHERE product_id = ?1
@@ -157,6 +161,9 @@ pub fn intake_candidate_in_transaction(
     })?;
     for row in rows {
         let (id, name, description) = row?;
+        if own_chain.contains(&id) {
+            continue;
+        }
         if proposed.duplicate_of(&fingerprint(&name, Some(&description))).is_some() {
             return Ok(CandidateIntakeOutcome::DuplicateTask(id));
         }
@@ -254,21 +261,67 @@ pub(crate) fn close_candidates_for_task(
 }
 
 /// Complete acceptance in the same transaction that creates the ordinary task.
-/// The caller owns task creation and origin dependency edges.
+///
+/// Candidates carrying a `deferred-scope:` origin must pass background-reviewer
+/// triage (`state = 'kept'`) before any task can be accepted for them, and
+/// automatically receive `blocks` dependency edges onto any unfinished
+/// deferral-origin chain root so kept deferred work still waits for its
+/// originating PR chain to finish.
 pub fn accept_candidate_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     candidate_id: &str,
     task_id: &str,
 ) -> Result<bool> {
-    Ok(tx.execute(
+    let now = now_string();
+    let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);
+    let updated = tx.execute(
         "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
          closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
-         WHERE id = ?1 AND state IN ('unreviewed', 'kept')
+         WHERE id = ?1
+         AND (
+             state = 'kept'
+             OR (
+                 state = 'unreviewed'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM candidate_origins o
+                     WHERE o.candidate_id = candidate_tasks.id
+                       AND o.source_key LIKE ?4
+                 )
+             )
+         )
          AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
          AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
                      AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
-        params![candidate_id, task_id, now_string()],
-    )? > 0)
+        params![candidate_id, task_id, now, deferral_prefix],
+    )? > 0;
+    if !updated {
+        return Ok(false);
+    }
+    let mut prereqs = std::collections::BTreeSet::new();
+    for origin in candidate_origins_in_tx(tx, candidate_id)? {
+        if crate::deferred_scope::is_deferral_candidate_source_key(&origin.source_key) {
+            for root in crate::dep_helpers::unfinished_origin_dependency(tx, &origin.work_item_id)? {
+                if root != task_id {
+                    prereqs.insert(root);
+                }
+            }
+        }
+    }
+    if !prereqs.is_empty() {
+        let mut pending = crate::event_publish::PendingEvents::new();
+        for prereq_id in prereqs {
+            crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
+                &mut pending,
+                tx,
+                task_id,
+                &prereq_id,
+                crate::work_dependencies::RELATION_BLOCKS,
+                &now,
+                "engine",
+            )?;
+        }
+    }
+    Ok(true)
 }
 
 #[work_db_boundary::instrument]
