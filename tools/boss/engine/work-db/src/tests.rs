@@ -2,6 +2,7 @@ use super::*;
 mod failed_conflict_badge_tests;
 mod merge_ended_revision_tests;
 mod merge_evidence_tests;
+mod parent_revision_reconcile_tests;
 
 use crate::test_support::*;
 /// Returns the `:memory:` sentinel so `WorkDb::open` allocates a

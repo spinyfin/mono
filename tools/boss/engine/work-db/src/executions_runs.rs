@@ -1792,6 +1792,16 @@ impl WorkDb {
                AND dispatch_failed_reason IS NOT NULL",
             params![execution.work_item_id],
         )?;
+        if execution.kind == ExecutionKind::RevisionImplementation {
+            let _ = crate::parent_revision_reconcile::reconcile_parent_in_review_for_active_revision_in_tx(
+                &mut pending,
+                &tx,
+                &execution.work_item_id,
+                "engine",
+                crate::task_status_audit::START_EXECUTION_RUN_BASIS,
+                false,
+            )?;
+        }
         run_start_operation.end()?;
 
         let run_id = next_id("run");
@@ -2260,6 +2270,26 @@ impl WorkDb {
         };
         let normalized_result_summary = normalize_optional_text(result_summary.map(str::to_owned));
         let normalized_error_text = normalize_optional_text(error_text.map(str::to_owned));
+        let effective_execution_error = if execution_status == ExecutionStatus::Failed {
+            Some(
+                normalized_error_text
+                    .clone()
+                    .or_else(|| normalized_result_summary.clone())
+                    .unwrap_or_else(|| "execution failed".to_owned()),
+            )
+        } else if record_last_error {
+            normalized_error_text.clone()
+        } else {
+            None
+        };
+        let effective_run_error = if execution_status == ExecutionStatus::Failed || run_status == "failed" {
+            normalized_error_text
+                .clone()
+                .or_else(|| effective_execution_error.clone())
+        } else {
+            normalized_error_text.clone()
+        };
+        let should_record_last_error = record_last_error || execution_status == ExecutionStatus::Failed;
         let fail_review_guide_attempt = record_last_error
             && execution.kind == ExecutionKind::PrReviewGuide
             && execution_status.is_terminal()
@@ -2278,7 +2308,7 @@ impl WorkDb {
                  cube_lease_id = CASE WHEN ?3 THEN NULL ELSE cube_lease_id END,
                  cube_workspace_id = CASE WHEN ?3 THEN NULL ELSE cube_workspace_id END,
                  workspace_path = CASE WHEN ?3 THEN NULL ELSE workspace_path END,
-                 finished_at = ?4,
+                 finished_at = CASE WHEN ?4 IS NOT NULL THEN COALESCE(finished_at, ?4) ELSE NULL END,
                  pre_start_failure_count = pre_start_failure_count + CASE WHEN ?5 THEN 1 ELSE 0 END,
                  launch_failed = ?8,
                  last_error = CASE WHEN ?7 THEN COALESCE(?6, last_error) ELSE last_error END
@@ -2289,8 +2319,8 @@ impl WorkDb {
                 clear_workspace_lease,
                 execution_finished_at,
                 increment_pre_start_failure_count,
-                normalized_error_text.as_deref(),
-                record_last_error,
+                effective_execution_error.as_deref(),
+                should_record_last_error,
                 launch_failed,
             ],
         )?;
@@ -2300,15 +2330,9 @@ impl WorkDb {
              SET status = ?2,
                  error_text = ?3,
                  result_summary = ?4,
-                 finished_at = ?5
+                 finished_at = COALESCE(finished_at, ?5)
              WHERE id = ?1",
-            params![
-                run_id,
-                run_status,
-                normalized_error_text,
-                normalized_result_summary,
-                now,
-            ],
+            params![run_id, run_status, effective_run_error, normalized_result_summary, now,],
         )?;
 
         let attention_item = if let Some(input) = attention {
@@ -2530,34 +2554,37 @@ impl WorkDb {
         }
 
         let now = now_string();
-        let normalized_error = normalize_optional_text(Some(error_text.to_owned()));
+        let normalized_error = normalize_optional_text(Some(error_text.to_owned()))
+            .unwrap_or_else(|| "driver reported fatal error".to_owned());
         tx.execute(
             "UPDATE work_runs
              SET status = 'failed',
-                 error_text = COALESCE(?2, error_text),
-                 result_summary = COALESCE(?2, result_summary),
+                 error_text = COALESCE(NULLIF(TRIM(error_text), ''), ?2),
+                 result_summary = COALESCE(NULLIF(TRIM(result_summary), ''), ?2),
                  finished_at = COALESCE(finished_at, ?3)
              WHERE execution_id = ?1
                AND finished_at IS NULL",
             params![execution_id, normalized_error, now],
         )?;
-        // Keep the diagnostic on the latest run even when it was already closed.
+        // Keep the diagnostic and failed status on the latest run even when it was already closed.
         tx.execute(
             "UPDATE work_runs
-             SET error_text = COALESCE(NULLIF(TRIM(error_text), ''), ?2)
+             SET status = 'failed',
+                 error_text = COALESCE(NULLIF(TRIM(error_text), ''), ?2),
+                 finished_at = COALESCE(finished_at, ?3)
              WHERE id = (
                  SELECT id FROM work_runs
                  WHERE execution_id = ?1
                  ORDER BY created_at DESC, id DESC
                  LIMIT 1
              )",
-            params![execution_id, normalized_error],
+            params![execution_id, normalized_error, now],
         )?;
         tx.execute(
             "UPDATE work_executions
              SET status = 'failed',
-                 finished_at = ?2,
-                 last_error = COALESCE(?3, last_error)
+                 finished_at = COALESCE(finished_at, ?2),
+                 last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?3)
              WHERE id = ?1",
             params![execution_id, now, normalized_error],
         )?;
@@ -2756,7 +2783,15 @@ pub(crate) fn reconcile_tasks(
     // (PR detection, in_review→done, dependency cascade) is the
     // unchanged task path.
     let mut project_tasks: HashMap<String, Vec<Task>> = HashMap::new();
+    let mut blocked_pr_roots: Vec<String> = Vec::new();
     for task in tasks {
+        if task.kind != TaskKind::Revision
+            && task.deleted_at.is_none()
+            && task.status == TaskStatus::Blocked
+            && task.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        {
+            blocked_pr_roots.push(task.id.clone());
+        }
         match task.kind {
             TaskKind::Chore | TaskKind::Followup => {
                 if task_accepts_execution(&task) {
@@ -2887,6 +2922,17 @@ pub(crate) fn reconcile_tasks(
                 admission_limit,
             )?;
         }
+    }
+
+    for root_id in blocked_pr_roots {
+        let _ = crate::parent_revision_reconcile::reconcile_parent_in_review_for_active_revision_in_tx(
+            pending,
+            tx,
+            &root_id,
+            "engine",
+            "reconcile_tasks",
+            false,
+        )?;
     }
 
     Ok(())

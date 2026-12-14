@@ -2088,6 +2088,16 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     if restore_review && execution.kind == ExecutionKind::PrReview {
         super::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;
     }
+    if execution.kind == ExecutionKind::RevisionImplementation {
+        let _ = crate::parent_revision_reconcile::reconcile_parent_in_review_for_active_revision_in_tx(
+            pending,
+            conn,
+            &work_item_id,
+            actor,
+            "request_revision_execution",
+            explicit_start,
+        )?;
+    }
     operation.end()?;
     Ok(execution)
 }

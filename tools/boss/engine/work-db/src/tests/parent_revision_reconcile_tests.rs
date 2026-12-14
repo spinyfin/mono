@@ -1,0 +1,625 @@
+//! Lifecycle tests for parent status reconciliation and execution closeout when
+//! a CI-fix revision fails and is subsequently restarted.
+
+use super::*;
+use boss_engine_board_gesture::BoardRow;
+use boss_protocol::{
+    BoardColumn, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionStatus, ReviewSection,
+};
+
+const PR_URL: &str = "https://github.com/spinyfin/mono/pull/4821";
+
+struct CiFixFixture {
+    db: WorkDb,
+    product_id: String,
+    parent_id: String,
+    revision_id: String,
+    attempt_id: String,
+}
+
+fn task_row(db: &WorkDb, id: &str) -> Task {
+    query_task(&db.connect().unwrap(), id)
+        .unwrap()
+        .expect("task row must exist")
+}
+
+fn setup_running_ci_fix_revision(label: &str) -> (CiFixFixture, String) {
+    let db = WorkDb::open(temp_db_path(label)).unwrap();
+    let product_id = make_revision_product(&db, label);
+    let parent_id = make_in_review_chore(&db, &product_id, PR_URL);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET autostart = 0, ci_required_state = 'fail' WHERE id = ?1",
+            [&parent_id],
+        )
+        .unwrap();
+
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: product_id.clone(),
+            work_item_id: parent_id.clone(),
+            pr_url: PR_URL.to_owned(),
+            pr_number: 4821,
+            head_branch: "feature/fix".to_owned(),
+            head_sha_at_trigger: "deadbeef1111".to_owned(),
+            attempt_kind: "fix".to_owned(),
+            consumes_budget: 1,
+            failed_checks: r#"["unit-tests"]"#.to_owned(),
+            failure_kind: "pr_branch_ci".to_owned(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .expect("fresh ci_remediations row");
+
+    let checker = StaticPrStateChecker(PrOpenState::Open);
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&parent_id)
+                .description("Repair unit-tests check failure")
+                .created_via(format!("ci-fix:{}", attempt.id))
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET revision_task_id = ?2, status = 'running' WHERE id = ?1",
+            params![attempt.id, revision.id],
+        )
+        .unwrap();
+    db.record_ci_failure_in_flight(&parent_id, &attempt.id).unwrap();
+
+    let executions = db.list_executions(Some(&revision.id)).unwrap();
+    assert_eq!(executions.len(), 1);
+    let first_execution_id = executions[0].id.clone();
+    let (_started_exec, started_run) = db
+        .start_execution_run(
+            &first_execution_id,
+            "worker-1",
+            "repo-1",
+            "lease-1",
+            "ws-1",
+            "/tmp/ws-1",
+        )
+        .unwrap();
+    // Simulate PaneSpawnRunner closing the spawn run row when the pane comes up,
+    // which is the real runtime shape before a worker fails mid-session.
+    db.finish_execution_run(
+        FinishExecutionRunInput::builder()
+            .execution_id(&first_execution_id)
+            .run_id(&started_run.id)
+            .execution_status(ExecutionStatus::Running)
+            .run_status("completed")
+            .result_summary("Spawned worker pane")
+            .build(),
+    )
+    .unwrap();
+
+    (
+        CiFixFixture {
+            db,
+            product_id,
+            parent_id,
+            revision_id: revision.id,
+            attempt_id: attempt.id,
+        },
+        first_execution_id,
+    )
+}
+
+fn projected_parent(db: &WorkDb, product_id: &str, parent_id: &str) -> Task {
+    db.get_work_tree(product_id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|chore| chore.id == parent_id)
+        .expect("parent chore in work tree")
+}
+
+fn board_column(task: &Task) -> BoardColumn {
+    BoardRow {
+        status: task.status.clone(),
+        autostart: task.autostart,
+        deferred: task.deferred,
+        blocked_reason: task.blocked_reason.clone(),
+        merge_queue_state: task.merge_queue_state.clone(),
+        has_open_question: task.operator_question.is_some(),
+    }
+    .position()
+    .column
+}
+
+fn park_parent_with_ci_fix_owner_question(fx: &CiFixFixture) -> String {
+    let prog_exec = fx
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&fx.parent_id)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Completed)
+                .finished_at("100")
+                .build(),
+        )
+        .unwrap();
+    let question = OperatorQuestion {
+        text: "Restart the CI fix or retire it?".to_owned(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume("Restart CI fix"),
+            OperatorChoiceOption::park("Park item"),
+        ]),
+        explanation: "Context:\nThe CI-fix revision failed.\nRecommendation:\nRestart CI fix.".to_owned(),
+    };
+    {
+        let conn = fx.db.connect().unwrap();
+        crate::task_status_audit::execute(
+            &conn,
+            "progression_question",
+            "progression",
+            "UPDATE tasks
+                SET status = 'blocked',
+                    blocked_reason = 'awaiting_operator_answer',
+                    blocked_detail = ?2,
+                    autostart = 0,
+                    last_status_actor = 'progression'
+              WHERE id = ?1",
+            params![fx.parent_id, question.text],
+        )
+        .unwrap();
+        insert_question(&conn, &prog_exec.id, "prop_ci_fix_q", &question).unwrap();
+    }
+    let questions = fx.db.list_operator_questions(&fx.parent_id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, OperatorQuestionStatus::Open);
+    questions[0].question.id.clone()
+}
+
+#[test]
+fn failed_ci_fix_attempt_blocks_parent_restarting_revision_moves_parent_to_in_revision_and_closes_failed_execution() {
+    let (fx, first_execution_id) = setup_running_ci_fix_revision("ci-fix-restart-with-question");
+
+    // 1. Fail the CI-fix attempt (worker declares blocked / fails, attempt retires failed).
+    fx.db
+        .record_worker_failure_with_basis(
+            &first_execution_id,
+            "Buildkite job failed due to remote cache outage",
+            WorkerFailureBasis::DeclaredBlocked,
+        )
+        .unwrap()
+        .expect("worker failure recorded");
+    fx.db
+        .mark_ci_remediation_failed(&fx.attempt_id, "worker_declared_blocked")
+        .unwrap()
+        .expect("ci remediation marked failed");
+
+    // Verify failed execution and its run are completely closed out with end time and error.
+    let failed_exec = fx.db.get_execution(&first_execution_id).unwrap();
+    assert_eq!(failed_exec.status, ExecutionStatus::Failed);
+    assert!(
+        failed_exec.finished_at.is_some(),
+        "failed execution must have finished_at set"
+    );
+    assert_eq!(
+        failed_exec.last_error.as_deref(),
+        Some("Buildkite job failed due to remote cache outage"),
+        "failed execution must record last_error"
+    );
+    let runs = fx.db.list_runs(&first_execution_id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0].finished_at.is_some(), "failed run must have finished_at set");
+    assert_eq!(
+        runs[0].error_text.as_deref(),
+        Some("Buildkite job failed due to remote cache outage"),
+        "failed run must record error_text"
+    );
+
+    // 2. Parent goes to `blocked` (autostart = false) with owner question
+    //    "Restart the CI fix or retire it?".
+    let question_id = park_parent_with_ci_fix_owner_question(&fx);
+    let blocked_parent = task_row(&fx.db, &fx.parent_id);
+    assert_eq!(blocked_parent.status, TaskStatus::Blocked);
+    assert!(!blocked_parent.autostart);
+
+    // 3. Restart the CI-fix revision (`bossctl work start <revision>`).
+    let restarted_exec = fx
+        .db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&fx.revision_id)
+                .explicit_start(true)
+                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                .audit_basis("rpc:request_execution")
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(restarted_exec.status, ExecutionStatus::Ready);
+
+    // Even before the pane spawns (dispatched / Ready), the parent has left `blocked`,
+    // the moot question is withdrawn as `work_resumed`, and the board projects
+    // `Review / In Revision`.
+    let parent_after_dispatch = projected_parent(&fx.db, &fx.product_id, &fx.parent_id);
+    assert_eq!(parent_after_dispatch.status, TaskStatus::InReview);
+    assert_eq!(parent_after_dispatch.blocked_reason, None);
+    assert!(parent_after_dispatch.operator_question.is_none());
+    assert_eq!(board_column(&parent_after_dispatch), BoardColumn::Review);
+    assert_eq!(parent_after_dispatch.review_section, Some(ReviewSection::InRevision));
+
+    let question_record = fx
+        .db
+        .list_operator_questions(&fx.parent_id)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == question_id)
+        .unwrap();
+    assert_eq!(question_record.status, OperatorQuestionStatus::Withdrawn);
+
+    // 4. Spawn the revision worker (`start_execution_run`) and verify the parent
+    //    remains `in_review` and renders in `Review / In Revision` with the
+    //    in-flight CI signal preserved for merge-poller retirement.
+    fx.db
+        .start_execution_run(&restarted_exec.id, "worker-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+    let parent_while_running = projected_parent(&fx.db, &fx.product_id, &fx.parent_id);
+    assert_eq!(parent_while_running.status, TaskStatus::InReview);
+    assert_eq!(parent_while_running.blocked_reason, None);
+    assert_eq!(board_column(&parent_while_running), BoardColumn::Review);
+    assert_eq!(parent_while_running.review_section, Some(ReviewSection::InRevision));
+
+    let active_signals = fx.db.active_blocked_signals(&fx.parent_id).unwrap();
+    assert!(
+        active_signals
+            .iter()
+            .any(|s| s.reason == "ci_failure" && s.attempt_id.as_deref() == Some(fx.attempt_id.as_str())),
+        "in-flight ci_failure signal must stay armed for merge-poller retirement: {active_signals:?}"
+    );
+}
+
+#[test]
+fn dismissing_parent_question_while_revision_runs_moves_parent_to_in_review_not_backlog() {
+    let (fx, first_execution_id) = setup_running_ci_fix_revision("dismiss-question-while-revision-runs");
+
+    // Fail the first attempt, then simulate the exact state observed in production:
+    // the revision was restarted and is actively running while an open question sits
+    // on the `blocked` (`autostart = false`) parent, and the operator dismisses the question.
+    fx.db
+        .record_worker_failure(&first_execution_id, "first attempt failed")
+        .unwrap();
+    fx.db
+        .mark_ci_remediation_failed(&fx.attempt_id, "first attempt failed")
+        .unwrap();
+
+    // Disable the flag transiently while starting the revision so we construct the
+    // exact pre-dismissal state (parent still `blocked` with open question while
+    // revision execution is `running`), then re-enable the flag and dismiss.
+    fx.db.set_reconcile_parent_on_active_revision(false).unwrap();
+    let question_id = park_parent_with_ci_fix_owner_question(&fx);
+    let restarted = fx
+        .db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&fx.revision_id)
+                .explicit_start(true)
+                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+    fx.db
+        .start_execution_run(&restarted.id, "worker-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
+
+    fx.db.set_reconcile_parent_on_active_revision(true).unwrap();
+    fx.db
+        .dismiss_operator_question_from(
+            &fx.parent_id,
+            Some(&question_id),
+            Some("Revision already restarted"),
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:dismiss_question"),
+        )
+        .unwrap();
+
+    let parent = projected_parent(&fx.db, &fx.product_id, &fx.parent_id);
+    assert_eq!(
+        parent.status,
+        TaskStatus::InReview,
+        "dismissing a question on a parent with a running revision must move it out of blocked"
+    );
+    assert_eq!(parent.blocked_reason, None);
+    assert_eq!(board_column(&parent), BoardColumn::Review);
+    assert_eq!(parent.review_section, Some(ReviewSection::InRevision));
+}
+
+#[test]
+fn restarting_revision_clears_parent_ci_failure_exhausted_block_to_in_revision() {
+    let (fx, first_execution_id) = setup_running_ci_fix_revision("ci-exhausted-parent-restart");
+
+    fx.db
+        .fail_pane_parked_execution(&first_execution_id, "   ")
+        .unwrap()
+        .expect("pane-parked execution failed");
+    let failed_exec = fx.db.get_execution(&first_execution_id).unwrap();
+    assert_eq!(failed_exec.status, ExecutionStatus::Failed);
+    assert!(failed_exec.finished_at.is_some());
+    assert_eq!(failed_exec.last_error.as_deref(), Some("driver reported fatal error"));
+    let runs = fx.db.list_runs(&first_execution_id).unwrap();
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0].finished_at.is_some());
+    assert_eq!(runs[0].error_text.as_deref(), Some("driver reported fatal error"));
+
+    fx.db
+        .mark_ci_remediation_failed(&fx.attempt_id, "driver_error")
+        .unwrap();
+    fx.db
+        .mark_chore_blocked_ci_failure_exhausted(&fx.parent_id, PR_URL)
+        .unwrap()
+        .expect("parent marked blocked: ci_failure_exhausted");
+    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
+
+    let restarted = fx
+        .db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&fx.revision_id)
+                .explicit_start(true)
+                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+    fx.db
+        .start_execution_run(&restarted.id, "worker-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+
+    let parent = projected_parent(&fx.db, &fx.product_id, &fx.parent_id);
+    assert_eq!(parent.status, TaskStatus::InReview);
+    assert_eq!(parent.blocked_reason, None);
+    assert_eq!(board_column(&parent), BoardColumn::Review);
+    assert_eq!(parent.review_section, Some(ReviewSection::InRevision));
+}
+
+#[test]
+fn empty_worker_failure_detail_still_closes_execution_and_run_with_finished_at_and_error() {
+    let (fx, first_execution_id) = setup_running_ci_fix_revision("empty-failure-detail");
+    fx.db
+        .record_worker_failure_with_basis(&first_execution_id, "   ", WorkerFailureBasis::NudgeBreaker)
+        .unwrap()
+        .expect("worker failure recorded");
+
+    let failed_exec = fx.db.get_execution(&first_execution_id).unwrap();
+    assert_eq!(failed_exec.status, ExecutionStatus::Failed);
+    assert!(failed_exec.finished_at.is_some());
+    assert_eq!(failed_exec.last_error.as_deref(), Some("worker failed (nudge_breaker)"));
+
+    let runs = fx.db.list_runs(&first_execution_id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0].finished_at.is_some());
+    assert_eq!(runs[0].error_text.as_deref(), Some("worker failed (nudge_breaker)"));
+}
+
+#[test]
+fn kill_switch_and_protected_parent_holds_preserve_blocked_parent() {
+    // 1. Kill switch disabled preserves legacy blocked status on parent.
+    let (fx, first_execution_id) = setup_running_ci_fix_revision("kill-switch-off");
+    fx.db.record_worker_failure(&first_execution_id, "failed").unwrap();
+    fx.db.mark_ci_remediation_failed(&fx.attempt_id, "failed").unwrap();
+    fx.db
+        .mark_chore_blocked_ci_failure_exhausted(&fx.parent_id, PR_URL)
+        .unwrap();
+    fx.db.set_reconcile_parent_on_active_revision(false).unwrap();
+
+    let restarted = fx
+        .db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&fx.revision_id)
+                .explicit_start(true)
+                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+    fx.db
+        .start_execution_run(&restarted.id, "worker-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
+
+    // Turning the kill switch back on and reconciling restores `in_review`.
+    fx.db.set_reconcile_parent_on_active_revision(true).unwrap();
+    fx.db.reconcile_product_executions(&fx.product_id).unwrap();
+    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::InReview);
+
+    // 2. Protected holds (`deletion_signoff`) are never clobbered.
+    let (fx_hold, hold_first_exec) = setup_running_ci_fix_revision("protected-holds");
+    fx_hold.db.record_worker_failure(&hold_first_exec, "failed").unwrap();
+    fx_hold
+        .db
+        .mark_ci_remediation_failed(&fx_hold.attempt_id, "failed")
+        .unwrap();
+    {
+        let conn = fx_hold.db.connect().unwrap();
+        crate::task_status_audit::execute(
+            &conn,
+            "test_deletion_signoff",
+            "engine",
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'deletion_signoff' WHERE id = ?1",
+            [&fx_hold.parent_id],
+        )
+        .unwrap();
+    }
+    fx_hold
+        .db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&fx_hold.revision_id)
+                .explicit_start(true)
+                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+    let held_parent = task_row(&fx_hold.db, &fx_hold.parent_id);
+    assert_eq!(held_parent.status, TaskStatus::Blocked);
+    assert_eq!(held_parent.blocked_reason.as_deref(), Some("deletion_signoff"));
+
+    // 3. Unmet dependency hold on the parent is also preserved across revision start.
+    let (fx_dep, dep_first_exec) = setup_running_ci_fix_revision("protected-dep-hold");
+    fx_dep.db.record_worker_failure(&dep_first_exec, "failed").unwrap();
+    fx_dep
+        .db
+        .mark_ci_remediation_failed(&fx_dep.attempt_id, "failed")
+        .unwrap();
+    let prereq = create_test_chore(&fx_dep.db, fx_dep.product_id.clone(), "Prerequisite task");
+    {
+        let conn = fx_dep.db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES (?1, ?2, 'blocks', '1')",
+            params![fx_dep.parent_id, prereq.id],
+        )
+        .unwrap();
+        crate::task_status_audit::execute(
+            &conn,
+            "test_dep_hold",
+            "engine",
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+            [&fx_dep.parent_id],
+        )
+        .unwrap();
+    }
+    fx_dep
+        .db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&fx_dep.revision_id)
+                .explicit_start(true)
+                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+    let dep_held_parent = task_row(&fx_dep.db, &fx_dep.parent_id);
+    assert_eq!(dep_held_parent.status, TaskStatus::Blocked);
+    assert_eq!(dep_held_parent.blocked_reason.as_deref(), Some("dependency"));
+}
+
+#[test]
+fn finish_execution_run_failed_always_records_finished_at_and_error() {
+    let db = WorkDb::open(temp_db_path("finish-exec-run-failed")).unwrap();
+    let product_id = make_revision_product(&db, "finish-exec-run-failed");
+    let chore = create_test_chore(&db, product_id, "Test failure closeout");
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let (_started_exec, run) = db
+        .start_execution_run(&exec.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+
+    // Even when a caller omits `record_last_error(true)` and `error_text`, finishing
+    // an execution as `Failed` must close out both the execution and run with
+    // `finished_at` and non-empty error text.
+    let (finished_exec, finished_run, _) = db
+        .finish_execution_run(
+            FinishExecutionRunInput::builder()
+                .execution_id(&exec.id)
+                .run_id(&run.id)
+                .execution_status(ExecutionStatus::Failed)
+                .run_status("failed")
+                .result_summary("worker process exited unexpectedly")
+                .build(),
+        )
+        .unwrap();
+
+    assert_eq!(finished_exec.status, ExecutionStatus::Failed);
+    assert!(finished_exec.finished_at.is_some());
+    assert_eq!(
+        finished_exec.last_error.as_deref(),
+        Some("worker process exited unexpectedly")
+    );
+    assert_eq!(finished_run.status, "failed");
+    assert!(finished_run.finished_at.is_some());
+    assert_eq!(
+        finished_run.error_text.as_deref(),
+        Some("worker process exited unexpectedly")
+    );
+}
+
+#[test]
+fn passive_run_start_preserves_watcher_ci_failure_until_explicit_start() {
+    let db = WorkDb::open(temp_db_path("passive-ci-failure-signal")).unwrap();
+    let product_id = make_revision_product(&db, "passive-ci-failure-signal");
+    let parent_id = make_in_review_chore(&db, &product_id, PR_URL);
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: product_id.clone(),
+            work_item_id: parent_id.clone(),
+            pr_url: PR_URL.to_owned(),
+            pr_number: 4812,
+            head_branch: "boss/exec_parent".into(),
+            head_sha_at_trigger: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: "[]".into(),
+            failure_kind: "trunk_queue_eviction".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    db.mark_chore_blocked_ci_failure(&parent_id, PR_URL, Some(&attempt.id))
+        .unwrap();
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&parent_id)
+                .description("Fix queue eviction")
+                .created_via(format!("ci-fix:{}", attempt.id))
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
+        .unwrap();
+
+    let passive_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .pr_url(PR_URL)
+                .build(),
+        )
+        .unwrap();
+    db.start_execution_run(&passive_exec.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+
+    // Watcher-owned `ci_failure` stays on the parent across passive run start so
+    // queue-eviction completion guards cannot see the block silently cleared.
+    let after_passive = task_row(&db, &parent_id);
+    assert_eq!(after_passive.status, TaskStatus::Blocked);
+    assert_eq!(after_passive.blocked_reason.as_deref(), Some("ci_failure"));
+
+    // Once that attempt fails and the operator explicitly restarts the revision,
+    // the parent leaves `blocked` and enters `in_review`.
+    db.record_worker_failure(&passive_exec.id, "first queue-eviction fix failed")
+        .unwrap();
+    db.mark_ci_remediation_failed(&attempt.id, "worker_failed").unwrap();
+    db.request_execution(
+        RequestExecutionInput::builder()
+            .work_item_id(&revision.id)
+            .explicit_start(true)
+            .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+            .build(),
+    )
+    .unwrap();
+    let after_explicit = task_row(&db, &parent_id);
+    assert_eq!(after_explicit.status, TaskStatus::InReview);
+    assert_eq!(after_explicit.blocked_reason, None);
+}
