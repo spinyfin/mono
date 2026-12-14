@@ -130,7 +130,8 @@ fn pair_files(
     let rem_after: Vec<AuthoredFile> = after
         .iter()
         .enumerate()
-        .filter_map(|(idx, file)| (!matched_after[idx]).then(|| file.clone()))
+        .filter(|&(idx, _)| !matched_after[idx])
+        .map(|(_, file)| file.clone())
         .collect();
 
     let before = coalesce_add_delete(rem_before)?;
