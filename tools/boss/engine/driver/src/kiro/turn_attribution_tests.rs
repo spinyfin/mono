@@ -244,3 +244,58 @@ async fn self_started_notification_turns_settle_once_every_admission_has_its_tur
     append_all(&fx, &mut reader, &[end("human", "end_turn")]);
     assert!(control.input_ready().unwrap());
 }
+
+#[tokio::test]
+async fn admission_deadline_after_a_self_started_turn_waits_for_the_admitted_turn_start() {
+    for turn_started in [false, true] {
+        let fx = NativeFixture::new(&format!("attribution-deadline-{turn_started}")).await;
+        let mut reader = fx.reader();
+        append_all(
+            &fx,
+            &mut reader,
+            &[
+                hook_pass("pass-brief"),
+                user("brief", "brief"),
+                start("first"),
+                end("first", "end_turn"),
+                user("notification", "Background job ended"),
+                start("notification"),
+                end("notification", "end_turn"),
+            ],
+        );
+        let control = KiroControl::new(fx.run.clone());
+        control.authorize_input("please continue").unwrap();
+        // The prompt hook consumes the permit before the native turn starts.
+        pending_input::update(&fx.control, |state| {
+            state.admitted += 1;
+            state.permitted = None;
+            state.deadline_ms = Some(0);
+            Ok(())
+        })
+        .unwrap();
+        append_all(
+            &fx,
+            &mut reader,
+            &[hook_pass("pass-next"), user("next", "please continue")],
+        );
+        if turn_started {
+            append_all(&fx, &mut reader, &[start("next")]);
+            control.check_health().unwrap();
+            pending_input::inspect(&fx.control, |state| {
+                assert!(state.deadline_ms.is_none());
+                assert!(state.reserved_digest.is_none());
+                assert!(!state.stopped);
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            let error = control.check_health().unwrap_err().to_string();
+            assert!(error.contains("no native turn_start within 45 seconds"), "{error}");
+            pending_input::inspect(&fx.control, |state| {
+                assert!(state.stopped);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}

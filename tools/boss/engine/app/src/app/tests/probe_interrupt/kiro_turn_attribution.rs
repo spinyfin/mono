@@ -150,7 +150,7 @@ async fn kiro_cancelled_turn_clears_the_hung_warning() {
         let run = run.clone();
         async move {
             for event in events {
-                dispatch_live_worker_state(
+                crate::app::worker_events::dispatch_worker_event_fanout(
                     &state,
                     &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(run.clone()), None),
                 )
@@ -191,10 +191,28 @@ async fn kiro_cancelled_turn_clears_the_hung_warning() {
         state.worker_hung_since(&snapshot, false, now).is_some(),
         "silent turn is hung"
     );
+    let mut events = Vec::new();
     for record in [end("first", "cancelled"), user("residue", "")] {
         fixture.append_row(&record);
-        dispatch(reader.normalize_progress_events(&record).unwrap()).await;
+        events.extend(reader.normalize_progress_events(&record).unwrap());
     }
+    state.feature_flags.set("kiro_native_turn_attribution", false).unwrap();
+    dispatch(events.clone()).await;
+    assert!(state.deferred_native_boundaries.lock().unwrap().contains_key(&run));
+    let snapshot = state.live_worker_states.get(3).unwrap();
+    assert_eq!(
+        state
+            .live_worker_states
+            .semantic_progress_for_slot(3)
+            .unwrap()
+            .turn_condition,
+        SemanticTurnCondition::InTurn
+    );
+    assert!(state.worker_hung_since(&snapshot, false, now).is_some());
+
+    state.feature_flags.set("kiro_native_turn_attribution", true).unwrap();
+    state.retry_native_boundary(&run).await;
+    assert!(!state.deferred_native_boundaries.lock().unwrap().contains_key(&run));
     let snapshot = state.live_worker_states.get(3).unwrap();
     assert_ne!(snapshot.activity, boss_protocol::WorkerActivity::Working);
     assert_eq!(

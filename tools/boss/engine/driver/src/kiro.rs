@@ -407,6 +407,8 @@ impl KiroDriver {
             }
         }
 
+        // Resume validates the native history using attribution regardless of
+        // the runtime delivery kill switch, which only governs boundary controls.
         if resume_session_id.is_some()
             && let Err(error) = turn_end_recovery::KiroControl::new(run_id.to_owned()).validate_resume()
         {

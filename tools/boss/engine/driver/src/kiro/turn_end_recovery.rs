@@ -56,15 +56,24 @@ impl KiroControl {
         })
     }
 
+    fn admitted_turns(&self, records: &native_records::NativeRecords) -> u64 {
+        let turns = records.ledger.turns.len() as u64;
+        if self.options.attribute_native_turns {
+            records.admission.admitted_turns(turns)
+        } else {
+            turns
+        }
+    }
+
     /// Every hook admission has its native turn and no native prompt is
     /// waiting for one. Hook admissions count before their turn_start flushes.
     fn admissions_consumed(&self, records: &native_records::NativeRecords, admitted: u64) -> bool {
-        let turns = records.ledger.turns.len() as u64;
-        if self.options.attribute_native_turns {
-            records.admission.admitted_turns(turns) == admitted && !records.admission.pending_prompt
-        } else {
-            turns == admitted && !records.pending_user
-        }
+        self.admitted_turns(records) == admitted
+            && if self.options.attribute_native_turns {
+                !records.admission.pending_prompt
+            } else {
+                !records.pending_user
+            }
     }
 }
 
@@ -163,7 +172,7 @@ impl BoundaryControl for KiroControl {
             records
                 .approvals
                 .check(boss_engine_utils::epoch_time::now_epoch_ms() as i64)?;
-            Ok(records.ledger.turns.len() as u64)
+            Ok(self.admitted_turns(records))
         })?;
         let failure = pending_input::update(&control, |state| {
             if state.stopped || state.interrupting {
