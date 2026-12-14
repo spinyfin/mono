@@ -78,8 +78,7 @@ mod commands {
         captures: std::sync::Arc<boss_spoke_ingress::capture::Captures>,
         stamp: impl Fn() -> Result<Stamp>,
         gateway: &boss_spoke_worker_api::Gateway,
-        execution: &std::sync::atomic::AtomicU8,
-        feature_flags_generation: &std::sync::atomic::AtomicU64,
+        session: &super::SessionState,
     ) -> Result<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -88,7 +87,7 @@ mod commands {
         loop {
             interval.tick().await;
             // Wait for Welcome before consuming durable commands.
-            let admission = execution.load(std::sync::atomic::Ordering::Relaxed);
+            let admission = session.execution.load(std::sync::atomic::Ordering::Relaxed);
             let finished = if let Some(index) = probes.iter().position(|(_, task)| task.is_finished()) {
                 let (command, task) = probes.swap_remove(index);
                 let result = task.await.unwrap_or_else(|_| CommandResult {
@@ -210,9 +209,12 @@ mod commands {
                     Some(command::Body::Upgrade(upgrade)) => {
                         apply_upgrade(&gateway.state_dir, &command.command_id, upgrade)
                     }
-                    Some(command::Body::FeatureFlags(flags)) => {
-                        apply_feature_flags(&gateway.state_dir, &command.command_id, flags, feature_flags_generation)
-                    }
+                    Some(command::Body::FeatureFlags(flags)) => apply_feature_flags(
+                        &gateway.state_dir,
+                        &command.command_id,
+                        flags,
+                        session.feature_flags_generation.as_ref(),
+                    ),
                     _ => CommandResult {
                         command_id: command.command_id.clone(),
                         code: ResultCode::Rejected.into(),
@@ -651,7 +653,7 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
     });
     tokio::select! {
         result = boss_spoke_outbound::run_with_observer(Arc::clone(&journal), endpoint, stamp, true, health.as_ref()) => result,
-        result = commands::run(Arc::clone(&journal), executor, supervisor, Arc::clone(&captures), stamp, &gateway, &health.session.execution, feature_flags_generation.as_ref()) => result,
+        result = commands::run(Arc::clone(&journal), executor, supervisor, Arc::clone(&captures), stamp, &gateway, &health.session) => result,
         result = capture_loop(Arc::clone(&journal), Arc::clone(&captures), panes, stamp) => result,
         result = produce(&journal, &args.state_dir, host_clock.as_ref(), tmux_ready, preflights, first_report, health.as_ref()) => result,
         result = preflight_loop(readiness, failures, first_report_sent) => result,
