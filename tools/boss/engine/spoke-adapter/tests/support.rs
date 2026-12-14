@@ -654,19 +654,31 @@ impl HostAdapter for LegacyAdapter {
     }
 }
 
-struct Composer(Arc<Mutex<Vec<bool>>>);
+struct Composer(Arc<Mutex<Vec<bool>>>, Arc<std::sync::atomic::AtomicBool>);
 #[async_trait]
 impl SpawnComposer for Composer {
     async fn compose(&self, input: SpawnInput<'_>) -> anyhow::Result<ComposedSpawn> {
         self.0.lock().unwrap().push(input.record_launch_evidence);
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(ComposedSpawn {
+                spawn: None,
+                outcome: RunOutcome {
+                    wait_state: RunWaitState::Deferred,
+                    result_summary: Some("Review deferred".into()),
+                    attention: None,
+                    slot_id: None,
+                    spawn_config: None,
+                },
+            });
+        }
         Ok(ComposedSpawn {
-            spawn: Spawn {
+            spawn: Some(Spawn {
                 driver_id: "claude".into(),
                 model: "model".into(),
                 prompt_utf8: b"do the work".to_vec(),
                 settings_json: b"{}".to_vec(),
                 ..Default::default()
-            },
+            }),
             outcome: RunOutcome {
                 wait_state: RunWaitState::WorkerPaneAlive,
                 result_summary: None,
@@ -681,6 +693,7 @@ impl SpawnComposer for Composer {
 #[derive(bon::Builder)]
 pub struct Fixture {
     pub compositions: Arc<Mutex<Vec<bool>>>,
+    pub defer_composition: Arc<std::sync::atomic::AtomicBool>,
     pub db: Arc<WorkDb>,
     pub signals: Arc<PromptSignals>,
     pub stop_submissions: Arc<AtomicU64>,
@@ -802,16 +815,18 @@ impl Fixture {
             std::sync::atomic::AtomicUsize::new(0),
         ));
         let compositions = Arc::new(Mutex::new(Vec::new()));
+        let defer_composition = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let provider = SpokeHostAdapterProvider::new(
             Arc::new(LegacyProvider(Arc::clone(&legacy))),
             manager.clone(),
             Arc::clone(&db),
-            Arc::new(Composer(Arc::clone(&compositions))),
+            Arc::new(Composer(Arc::clone(&compositions), Arc::clone(&defer_composition))),
             config,
             signals.clone(),
         );
         Self::builder()
             .compositions(compositions)
+            .defer_composition(defer_composition)
             .signals(signals)
             .stop_submissions(stop_submissions)
             .db(db)

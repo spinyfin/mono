@@ -38,7 +38,7 @@ impl SpawnComposer for Composer {
             .hosts
             .get(&input.assignment.host_id)
             .with_context(|| format!("host {} spawn paths are not configured", input.assignment.host_id))?;
-        let (spawn, spawn_config) = boss_engine_runtime::hub_spawn::compose_remote_spawn_with_config(
+        let composed = boss_engine_runtime::hub_spawn::compose_remote_spawn_with_config(
             boss_engine_runtime::hub_spawn::ComposeRemoteSpawn::builder()
                 .db(&self.db)
                 .worker_id(input.worker_id)
@@ -67,8 +67,27 @@ impl SpawnComposer for Composer {
                 .build(),
         )
         .await?;
+        let (spawn, spawn_config) = match composed {
+            Ok(ready) => ready,
+            Err(reason) => {
+                if input.record_launch_evidence {
+                    self.db
+                        .set_dispatch_wait_reason(&input.execution.id, boss_github::GITHUB_PAUSED_MESSAGE)?;
+                }
+                return Ok(ComposedSpawn {
+                    spawn: None,
+                    outcome: RunOutcome {
+                        wait_state: RunWaitState::Deferred,
+                        result_summary: Some(format!("Review deferred: {reason}")),
+                        attention: None,
+                        slot_id: None,
+                        spawn_config: None,
+                    },
+                });
+            }
+        };
         Ok(ComposedSpawn {
-            spawn,
+            spawn: Some(spawn),
             outcome: RunOutcome {
                 wait_state: RunWaitState::WorkerPaneAlive,
                 result_summary: None,
@@ -222,6 +241,107 @@ pub(super) fn progression_network_probe(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn composer_defers_paused_review_without_spawn_or_launch_config() {
+        let workspace = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let product = db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Review")
+                    .repo_remote_url("https://github.com/org/repo")
+                    .build(),
+            )
+            .unwrap();
+        let project = db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(product.id.clone())
+                    .name("review-guides")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        db.set_project_design_doc(boss_protocol::SetProjectDesignDocInput {
+            project_id: project.id.clone(),
+            unset: false,
+            design_doc_path: Some("tools/boss/docs/designs/automatic-pr-review-guides.md".into()),
+            design_doc_branch: Some("main".into()),
+            design_doc_repo_remote_url: None,
+        })
+        .unwrap();
+        let task = db
+            .create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(product.id.clone())
+                    .project_id(project.id.clone())
+                    .name("Review implementation")
+                    .description("Review the implementation against its design document.")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let pr_url = "https://github.com/org/repo/pull/42";
+        let execution = db
+            .create_execution(
+                boss_work_db::CreateExecutionInput::builder()
+                    .work_item_id(task.id.clone())
+                    .kind(boss_protocol::ExecutionKind::PrReview)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .pr_url(pr_url)
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &task.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(pr_url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let work_item = db.get_work_item(&task.id).unwrap();
+
+        db.add_host("spoke", "worker@spoke", 1, &[]).unwrap();
+        let mut assignment = db.reserve_spoke_assignment(&execution.id, "spoke").unwrap();
+        assignment.lease_id = Some("lease".into());
+        assignment.workspace_id = Some("workspace".into());
+        let composer = Composer {
+            db: db.clone(),
+            feature_flags: None,
+            hosts: BTreeMap::from([(
+                "spoke".into(),
+                HostPaths {
+                    events_socket: PathBuf::from("/spoke/events.sock"),
+                    bazel_workspace: true,
+                },
+            )]),
+        };
+        let composed = boss_github::with_github_traffic_enabled_for_test(
+            false,
+            composer.compose(
+                SpawnInput::builder()
+                    .worker_id("review")
+                    .execution(&execution)
+                    .work_item(&work_item)
+                    .assignment(&assignment)
+                    .workspace(workspace.path())
+                    .build(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(composed.spawn.is_none());
+        assert!(matches!(composed.outcome.wait_state, RunWaitState::Deferred));
+        assert!(composed.outcome.spawn_config.is_none());
+        assert!(composed.outcome.attention.is_none());
+        assert_eq!(
+            db.get_execution(&execution.id).unwrap().dispatch_wait_reason.as_deref(),
+            Some(boss_github::GITHUB_PAUSED_MESSAGE)
+        );
+    }
+
+    #[tokio::test]
     async fn progression_probe_does_not_retain_server_and_missing_listener_is_unavailable() {
         let (state, _dir) = super::super::tests::test_server_state();
         let probe = progression_network_probe(&state);
@@ -350,7 +470,7 @@ mod tests {
         )
         .await
         .expect("production composer should compose when host paths are present");
-        assert!(!composed.spawn.prompt_utf8.is_empty());
+        assert!(!composed.spawn.as_ref().expect("ready spawn").prompt_utf8.is_empty());
         assert_eq!(composed.outcome.wait_state, RunWaitState::WorkerPaneAlive);
         let spawn_config = composed
             .outcome
@@ -434,6 +554,8 @@ mod tests {
         assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
         let replica_toml = composed
             .spawn
+            .as_ref()
+            .expect("ready spawn")
             .env
             .iter()
             .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV)

@@ -245,6 +245,7 @@ pub async fn run_one_pass(
 
         let credential = match credential_resolver.resolve(&kind, &config).await {
             Ok(c) => c,
+            Err(TrackerCredentialError::Paused) => continue,
             Err(TrackerCredentialError::AuthFailed { host, detail }) => {
                 SKIP_NO_CREDENTIAL.inc(metrics);
                 warn!(
@@ -383,6 +384,7 @@ pub async fn run_one_pass_for_product(
 
     let credential = match credential_resolver.resolve(&kind, &config).await {
         Ok(c) => c,
+        Err(TrackerCredentialError::Paused) => return None,
         Err(TrackerCredentialError::AuthFailed { host, detail }) => {
             SKIP_NO_CREDENTIAL.inc(metrics);
             warn!(product_id, %kind, %host, %detail, "credential resolution failed; skipping product");

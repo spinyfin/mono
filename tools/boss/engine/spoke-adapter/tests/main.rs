@@ -282,6 +282,8 @@ async fn a_spawn_timeout_is_uncertain_and_a_retry_never_starts_a_second_worker()
             "{refused:#}"
         );
 
+        // A pause after an uncertain send cannot make the existing worker unstarted.
+        fx.defer_composition.store(true, std::sync::atomic::Ordering::SeqCst);
         // Dispatching again reaches the same assignment and the same stored spawn.
         let retry = fx.adapter(HOST, "exec_1").await.unwrap();
         let waiting = tokio::spawn(async move { spawn(&retry).await });

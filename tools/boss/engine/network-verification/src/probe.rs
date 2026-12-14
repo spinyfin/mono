@@ -269,22 +269,28 @@ pub struct SystemProber {
     pub tls_trust_anchor_pem: Option<String>,
 }
 
+/// Return synthetic evidence for a GitHub endpoint while traffic is paused.
+/// Callers can exclude this skipped operation from their network probe budget.
+pub fn github_pause_probe(endpoint: &Endpoint) -> Option<EndpointProbe> {
+    (is_github_host(&endpoint.host) && boss_github::is_github_traffic_paused()).then(|| EndpointProbe {
+        endpoint: endpoint.key(),
+        resolve: Stage::failed(0, GITHUB_PAUSE_SKIP_DETAIL),
+        connect_attempts: 0,
+        connect_successes: 0,
+        connect_millis: None,
+        connect_error: None,
+        operation: None,
+    })
+}
+
 impl Prober for SystemProber {
     async fn probe(&self, endpoint: &Endpoint) -> EndpointProbe {
         self.probe_with(endpoint, &ProbeOptions::default()).await
     }
 
     async fn probe_with(&self, endpoint: &Endpoint, options: &ProbeOptions) -> EndpointProbe {
-        if is_github_host(&endpoint.host) && boss_github::is_github_traffic_paused() {
-            return EndpointProbe {
-                endpoint: endpoint.key(),
-                resolve: Stage::failed(0, GITHUB_PAUSE_SKIP_DETAIL),
-                connect_attempts: 0,
-                connect_successes: 0,
-                connect_millis: None,
-                connect_error: None,
-                operation: None,
-            };
+        if let Some(skipped) = github_pause_probe(endpoint) {
+            return skipped;
         }
         let limits = self.limits;
         let mut probe = EndpointProbe {

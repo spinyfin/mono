@@ -122,15 +122,19 @@ fn remote_unsupported(kind: &ExecutionKind, item: &WorkItem) -> Option<&'static 
 
 /// Compose a validated spoke [`Spawn`] from the shared worker-spawn policy.
 pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spawn> {
-    compose_remote_spawn_with_config(request).await.map(|(spawn, _)| spawn)
+    compose_remote_spawn_with_config(request)
+        .await?
+        .map(|(spawn, _)| spawn)
+        .map_err(anyhow::Error::msg)
 }
+
+/// A ready remote launch, or the reason composition must be deferred.
+pub type RemoteSpawnComposition = std::result::Result<(Spawn, crate::effort::SpawnConfig), String>;
 
 /// Compose a validated spoke [`Spawn`] together with the resolved [`crate::effort::SpawnConfig`]
 /// so the dispatch coordinator persists the execution's launch record (`{}`
 /// `not_enrolled` arm set) and per-run experiment predicate qualification.
-pub async fn compose_remote_spawn_with_config(
-    request: ComposeRemoteSpawn<'_>,
-) -> Result<(Spawn, crate::effort::SpawnConfig)> {
+pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -> Result<RemoteSpawnComposition> {
     let ComposeRemoteSpawn {
         record_launch_evidence,
         db,
@@ -171,6 +175,9 @@ pub async fn compose_remote_spawn_with_config(
         opts.clone(),
     )
     .await?;
+    if let Some(reason) = composed.review_deferral {
+        return Ok(Err(reason));
+    }
     // Snapshot after async composition so a toggle during composition is seen,
     // and pair with a monotonic generation so the spoke ignores any older
     // snapshot if a live push arrives first.
@@ -291,7 +298,7 @@ pub async fn compose_remote_spawn_with_config(
                 .build(),
         )?;
     }
-    Ok((spawn, composed.spawn_config))
+    Ok(Ok((spawn, composed.spawn_config)))
 }
 
 /// Peers that predate the launch-input fields would launch with default
@@ -480,6 +487,84 @@ mod tests {
             .review_signal_checks(|_| &[])
             .maybe_bazel_workspace(bazel_workspace)
             .build()
+    }
+
+    #[tokio::test]
+    async fn paused_review_never_prepares_a_remote_launch() {
+        let workspace = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let project = db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(product.id.clone())
+                    .name("review-guides")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        db.set_project_design_doc(boss_protocol::SetProjectDesignDocInput {
+            project_id: project.id.clone(),
+            unset: false,
+            design_doc_path: Some("tools/boss/docs/designs/automatic-pr-review-guides.md".into()),
+            design_doc_branch: Some("main".into()),
+            design_doc_repo_remote_url: None,
+        })
+        .unwrap();
+        let task = db
+            .create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(product.id.clone())
+                    .project_id(project.id.clone())
+                    .name("Review implementation")
+                    .description("Review the implementation against its design document.")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let pr_url = "https://github.com/org/repo/pull/42";
+        let execution = db
+            .create_execution(
+                crate::work::CreateExecutionInput::builder()
+                    .work_item_id(task.id.clone())
+                    .kind(ExecutionKind::PrReview)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .pr_url(pr_url)
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &task.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(pr_url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let work_item = db.get_work_item(&task.id).unwrap();
+
+        let composed = boss_github::with_github_traffic_enabled_for_test(
+            false,
+            compose_remote_spawn_with_config(
+                ComposeRemoteSpawn::builder()
+                    .db(&db)
+                    .worker_id("review")
+                    .host_id("spoke")
+                    .execution(&execution)
+                    .item(&work_item)
+                    .workspace_path(workspace.path())
+                    .events_socket_path(Path::new("/spoke/events.sock"))
+                    .lease_id("lease")
+                    .workspace_id("workspace")
+                    .opts(opts(Some(true)))
+                    .build(),
+            ),
+        )
+        .await
+        .unwrap();
+        let reason = composed.expect_err("paused review must not produce a spawn");
+        assert!(reason.contains("GitHub API traffic is paused"), "{reason}");
     }
 
     #[tokio::test]
@@ -1098,6 +1183,7 @@ mod tests {
                     .build(),
             )
             .await
+            .unwrap()
             .unwrap();
             assert_eq!(config.driver, "claude");
             assert_eq!(config.experiment_arms.as_deref(), Some("{}"));
@@ -1126,6 +1212,7 @@ mod tests {
                 .build(),
         )
         .await
+        .unwrap()
         .unwrap();
         assert_eq!(spoke_config.driver, "claude");
         assert_eq!(spoke_config.experiment_arms.as_deref(), Some("{}"));

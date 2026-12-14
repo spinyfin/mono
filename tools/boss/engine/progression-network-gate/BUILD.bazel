@@ -52,7 +52,10 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    deps = ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(
+    deps = [
+        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/github",
+    ] + all_crate_deps(
         normal = True,
         normal_dev = True,
     ),

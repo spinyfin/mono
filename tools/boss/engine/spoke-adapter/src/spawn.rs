@@ -45,8 +45,8 @@ use crate::{HostCallError, SpokeHostAdapter, expect_ok, outbox, run_of};
 #[derive(Debug, Clone)]
 pub struct ComposedSpawn {
     /// The spawn without its lease and workspace, which come from the
-    /// assignment.
-    pub spawn: Spawn,
+    /// assignment. `None` means composition deferred before any command is sent.
+    pub spawn: Option<Spawn>,
     /// What a successful spawn reports to the dispatcher.
     pub outcome: RunOutcome,
 }
@@ -93,6 +93,19 @@ fn pane_in(result: &CommandResult) -> Option<WorkerPane> {
     }
 }
 
+enum PreparedSpawn {
+    Deferred(Box<RunOutcome>),
+    Ready(Box<ReadySpawn>),
+}
+
+struct ReadySpawn {
+    assignment: SpokeAssignment,
+    id: String,
+    had_stored: bool,
+    command: Command,
+    template: Option<RunOutcome>,
+}
+
 enum ControlId {
     Fresh,
     /// A stop: its id is the work database's `stop-{grace_ms}-{run_id}`.
@@ -113,10 +126,20 @@ impl SpokeHostAdapter {
     ) -> Result<RunOutcome> {
         // Everything before the command is sent is local: a failure there is no
         // evidence about an earlier attempt of the same spawn.
-        let (assignment, id, had_stored, command, template) = self
+        let prepared = self
             .prepare_spawn(worker_id, execution, work_item, workspace_path, cube_change_id)
             .await
             .map_err(|error| anyhow::Error::new(LocalSpawnFailure(error)))?;
+        let (assignment, id, had_stored, command, template) = match prepared {
+            PreparedSpawn::Deferred(outcome) => return Ok(*outcome),
+            PreparedSpawn::Ready(ready) => (
+                ready.assignment,
+                ready.id,
+                ready.had_stored,
+                ready.command,
+                ready.template,
+            ),
+        };
         let sent = self
             .hub
             .send_command(self.host_name(), "spawn", command, self.hub.config.spawn_deadline)
@@ -198,7 +221,7 @@ impl SpokeHostAdapter {
         work_item: &WorkItem,
         workspace_path: &Path,
         cube_change_id: Option<&str>,
-    ) -> Result<(SpokeAssignment, String, bool, Command, Option<RunOutcome>)> {
+    ) -> Result<PreparedSpawn> {
         let assignment = self.bound_open().await?;
         ensure!(
             assignment.execution_id == execution.id,
@@ -248,13 +271,24 @@ impl SpokeHostAdapter {
             )
             .await;
         let (mut command, template) = match (stored, composed) {
-            (Some(stored), Ok(composed)) => (stored, Some(composed.outcome)),
+            (Some(stored), Ok(composed)) => {
+                // A stored spawn may already be running. A newly paused compose
+                // cannot turn its replay into a never-launched deferral.
+                let template = composed.spawn.map(|_| composed.outcome);
+                (stored, template)
+            }
             (Some(stored), Err(error)) => {
                 tracing::warn!(error = %format!("{error:#}"), "recomposing a retried spawn failed; reusing the stored command");
                 (stored, None)
             }
             (None, Ok(composed)) => {
-                let mut spawn = composed.spawn;
+                let Some(mut spawn) = composed.spawn else {
+                    ensure!(
+                        matches!(composed.outcome.wait_state, RunWaitState::Deferred),
+                        "missing spawn without deferral"
+                    );
+                    return Ok(PreparedSpawn::Deferred(Box::new(composed.outcome)));
+                };
                 spawn.lease_id = lease_id;
                 spawn.workspace_id = workspace_id;
                 spawn
@@ -270,7 +304,13 @@ impl SpokeHostAdapter {
         };
         command.sequence = 0;
 
-        Ok((assignment, id, had_stored, command, template))
+        Ok(PreparedSpawn::Ready(Box::new(ReadySpawn {
+            assignment,
+            id,
+            had_stored,
+            command,
+            template,
+        })))
     }
 
     fn uncertain_spawn(&self, command_id: &str, reason: String, settled: bool) -> anyhow::Error {

@@ -628,8 +628,6 @@ mod tests {
 
     #[tokio::test]
     async fn github_pause_gate_blocks_gh_cli_helpers_and_resume_restores_gate() {
-        static GLOBAL_SWITCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
         with_github_traffic_enabled_for_test(false, async {
             assert!(is_github_traffic_paused());
             for result in [
@@ -646,19 +644,13 @@ mod tests {
         })
         .await;
 
-        struct ResetGlobalGate;
-        impl Drop for ResetGlobalGate {
-            fn drop(&mut self) {
-                set_github_traffic_enabled(true);
-            }
-        }
-        let _guard = GLOBAL_SWITCH_LOCK.lock().expect("lock global gate");
-        let _reset = ResetGlobalGate;
-        set_github_traffic_paused(true);
-        assert!(is_github_traffic_paused());
-        assert_eq!(check_github_traffic_allowed(), Err(GitHubPausedError));
-        set_github_traffic_paused(false);
-        assert!(is_github_traffic_enabled());
-        assert_eq!(check_github_traffic_allowed(), Ok(()));
+        with_github_traffic_enabled_blocking_for_test(false, || {
+            assert!(is_github_traffic_paused());
+            assert_eq!(check_github_traffic_allowed(), Err(GitHubPausedError));
+        });
+        with_github_traffic_enabled_blocking_for_test(true, || {
+            assert!(is_github_traffic_enabled());
+            assert_eq!(check_github_traffic_allowed(), Ok(()));
+        });
     }
 }

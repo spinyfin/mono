@@ -213,8 +213,8 @@ pub enum PopulateOutcome {
     FetchFailed,
     /// GitHub traffic is paused. The claimed `planner_runs` row was
     /// released without a terminal outcome. Automatic merge-triggered
-    /// populates surface a follow-up telling the operator to run
-    /// `boss project plan <project>` manually after traffic resumes.
+    /// populates surface a follow-up attention naming the manual
+    /// `boss project plan <project>` command to run after traffic resumes.
     Deferred,
     /// The Planner failed (no API key, API error, transport, or schema-
     /// invalid output) after its own bounded retry.
@@ -380,9 +380,9 @@ impl Populator {
         };
         let run_id = run.id.clone();
 
-        // From here every early return records a terminal outcome on the
-        // claimed row (releasing the idempotency gate for a later re-plan)
-        // and surfaces an attention item.
+        // From here every early return either records a terminal outcome on the
+        // claimed row or, when GitHub traffic is paused, deletes the claim.
+        // Both release the idempotency gate for a later re-plan.
         match Self::run_claimed(db, steps, ctx, &run, max_tasks, force, publisher).await {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -1229,7 +1229,7 @@ impl Populator {
 
     /// Surface a merge-triggered populate that could not read its design doc
     /// because GitHub traffic is paused. The claim row is already released;
-    /// this is the operator's only notification, so it carries the exact
+    /// this attention is the only notice of the deferral, so it carries the exact
     /// manual recovery command rather than promising an automatic retry.
     async fn surface_deferred(db: &WorkDb, ctx: &PopulateContext, publisher: &dyn ExecutionPublisher, message: &str) {
         let body = format!(

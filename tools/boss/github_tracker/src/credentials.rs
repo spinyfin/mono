@@ -24,6 +24,8 @@ use crate::github_oauth::KeychainTokenStore;
 
 #[derive(Debug, Error)]
 pub enum TrackerCredentialError {
+    #[error("GitHub API traffic is paused")]
+    Paused,
     #[error("gh auth status failed for {host}: {detail}")]
     AuthFailed { host: String, detail: String },
     #[error("unsupported tracker kind: {0}")]
@@ -53,7 +55,8 @@ pub trait TrackerCredentialResolver: Send + Sync {
 /// On success the returned credential is ambient (empty token): every
 /// subsequent `gh api` call will use the user's existing `gh` login.
 /// On failure, a structured warning is logged so the attention-item hook
-/// can surface it; the caller gets `AuthFailed`.
+/// can surface it; the caller gets `AuthFailed`. Paused traffic returns
+/// `Paused` without invoking the CLI or logging an authorization failure.
 pub struct GhAuthStatusResolver {
     gh_binary: PathBuf,
 }
@@ -87,11 +90,8 @@ impl TrackerCredentialResolver for GhAuthStatusResolver {
         match kind {
             "github" => {
                 let host = "github.com";
-                if let Err(paused) = boss_github::check_github_traffic_allowed() {
-                    return Err(TrackerCredentialError::AuthFailed {
-                        host: host.to_owned(),
-                        detail: paused.to_string(),
-                    });
+                if boss_github::check_github_traffic_allowed().is_err() {
+                    return Err(TrackerCredentialError::Paused);
                 }
                 // Retry a few times on ETXTBSY (errno 26): a just-written + chmod'd
                 // binary (tests' fake `gh`, or a freshly deployed CLI) can briefly
@@ -411,15 +411,7 @@ mod tests {
         )
         .await
         .expect_err("paused credential check must fail fast");
-        match err {
-            TrackerCredentialError::AuthFailed { detail, .. } => {
-                assert!(
-                    boss_github::is_github_paused_message(&detail),
-                    "expected paused detail, got {detail:?}"
-                );
-            }
-            other => panic!("expected AuthFailed, got {other:?}"),
-        }
+        assert!(matches!(err, TrackerCredentialError::Paused));
         assert!(!marker.exists(), "gh binary must not be spawned while paused");
 
         boss_github::with_github_traffic_enabled_for_test(true, resolver.resolve("github", &serde_json::Value::Null))

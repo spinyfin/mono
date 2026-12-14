@@ -372,7 +372,9 @@ fn describe_doc_failure(owner_repo: &str, err: &TreeApiError) -> String {
                 "`{owner_repo}` was not found at that path and ref. The file may have moved, or the signed-in account cannot see a private repo by that name."
             )
         }
-        TreeApiErrorKind::Paused => "GitHub traffic is paused. Resume GitHub traffic, then retry.".to_owned(),
+        TreeApiErrorKind::Paused => {
+            "GitHub traffic is paused. Resume GitHub traffic, then reopen this document.".to_owned()
+        }
         TreeApiErrorKind::Unreachable => {
             "Couldn't reach GitHub. Check your connection and that `gh` is installed, then retry.".to_owned()
         }
@@ -751,6 +753,7 @@ mod tests {
             DesignDocContent::Failed { reason, retryable } => {
                 assert!(reason.contains("GitHub traffic is paused"), "got: {reason}");
                 assert!(!retryable, "paused first load must not offer retry");
+                assert!(reason.contains("then reopen this document"), "{reason}");
             }
             other => panic!("expected Failed, got {other:?}"),
         }
