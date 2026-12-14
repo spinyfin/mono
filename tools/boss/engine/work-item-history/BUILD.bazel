@@ -1,0 +1,34 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+# Pure assembly of unified chronological work-item history from a work-db
+# snapshot. Kept out of boss-engine-app so history assembly and its unit tests
+# rebuild and run independently of the engine server and SQLite.
+rust_library(
+    name = "work-item-history",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_work_item_history",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "work-item-history_test",
+    size = "small",
+    crate = ":work-item-history",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

@@ -197,6 +197,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetTokenUsageSeries(_)
             | R::GetTopCostConsumers { .. }
             | R::GetWorkItemCostReport { .. }
+            | R::GetWorkItemHistory { .. }
             | R::GitHubAuthStatus
             | R::ListAttentionMerges { .. }
             | R::ListAutomationDedupSuppressions { .. }

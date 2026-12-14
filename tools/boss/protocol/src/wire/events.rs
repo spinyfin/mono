@@ -1915,6 +1915,9 @@ pub enum FrontendEvent {
         /// Seconds elapsed since the existing row was created.
         age_secs: i64,
     },
+    /// Response to [`FrontendRequest::GetWorkItemHistory`].
+    #[worker(passthrough)]
+    WorkItemHistory { history: Box<crate::WorkItemHistory> },
     /// A board gesture (`MoveWorkItemOnBoard`) was refused or reverted by
     /// the engine. Sent instead of [`Self::WorkError`] so the app can show
     /// `message` on the card that was dragged (`id`) and offer

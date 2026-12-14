@@ -337,6 +337,34 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
                     &server_state,
                     work_db.review_guide_is_current(&root_task_id).unwrap_or(false),
                 );
+                if server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_RPC_FLAG)
+                {
+                    let head_sha = work_db
+                        .get_pr_review_guide_comparison_by_id(&version.comparison_id)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.packet.head_sha);
+                    let pr_url = work_db
+                        .get_pr_review_guide_summary_for_root(&root_task_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.canonical_pr_url);
+                    if let Err(err) = work_db.record_review_guide_viewed(
+                        &boss_work_db::ReviewGuideViewedObservation::builder()
+                            .root_task_id(&root_task_id)
+                            .version_id(&version.id)
+                            .series_id(&version.series_id)
+                            .comparison_id(&version.comparison_id)
+                            .maybe_pr_url(pr_url.as_deref())
+                            .maybe_head_sha(head_sha.as_deref())
+                            .actor("human")
+                            .build(),
+                    ) {
+                        tracing::warn!(?err, root_task_id, version_id = %version.id, "failed to record review_guide_viewed audit row");
+                    }
+                }
             }
             send_response(
                 &sink,

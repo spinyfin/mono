@@ -1156,6 +1156,16 @@ remaining_requests! {
         include_revisions: bool,
     },
 
+    /// Unified chronological history for a work item, its revision family, and
+    /// its bound PR, plus summary metrics (current state, elapsed duration,
+    /// run count, and token/USD cost breakdown). Replies with
+    /// [`FrontendEvent::WorkItemHistory`].
+    GetWorkItemHistory {
+        work_item_id: String,
+        #[serde(default = "crate::types::default_true")]
+        estimate_usd: bool,
+    },
+
     /// Re-read a few cards of one product without assembling its board. The
     /// reply ([`FrontendEvent::WorkRuntimePatch`]) carries each named card
     /// and the other members of its revision chain (their derived flags

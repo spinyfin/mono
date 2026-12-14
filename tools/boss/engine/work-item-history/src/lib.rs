@@ -1,0 +1,1847 @@
+//! Pure assembly of unified chronological work-item history.
+//!
+//! Turns a [`WorkItemHistorySnapshot`] projected by `work-db` into a
+//! [`WorkItemHistory`] payload ready for the macOS History timeline and CLI
+//! callers. All timestamps are normalized without fabricating unknown legacy
+//! values, events are deterministically ordered, and cost totals reuse
+//! [`boss_cost_report::build_task_cost_report`].
+
+use std::collections::{BTreeMap, HashMap};
+
+use boss_engine_storage_values::work_item_history::{
+    HistoryAttentionGroupRecord, HistoryAttentionItemRecord, HistoryAuditRow, HistoryDecisionRecord,
+    HistoryExecutionRecord, HistoryGuideFailedAttemptRecord, HistoryGuideVersionRecord, HistoryOperatorQuestionRecord,
+    HistoryReviewVerdictRecord, HistoryRunRecord, HistoryTaskRecord, WorkItemHistorySnapshot,
+};
+use boss_protocol::{
+    WorkItemHistory, WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLink, WorkItemHistoryLinkKind,
+    WorkItemHistorySummary,
+};
+use serde_json::{Value, json};
+
+/// Assemble the unified chronological history for one work-item family.
+pub fn build_work_item_history(
+    snapshot: &WorkItemHistorySnapshot,
+    estimate_usd: bool,
+    generated_at_epoch_s: i64,
+) -> WorkItemHistory {
+    let mut short_ids: HashMap<&str, Option<i64>> = HashMap::new();
+    short_ids.insert(&snapshot.root.id, snapshot.root.short_id);
+    for rev in &snapshot.revisions {
+        short_ids.insert(&rev.id, rev.short_id);
+    }
+
+    let exec_by_id: HashMap<&str, &HistoryExecutionRecord> =
+        snapshot.executions.iter().map(|e| (e.id.as_str(), e)).collect();
+
+    let mut events: Vec<WorkItemHistoryEvent> = Vec::new();
+
+    // 1. Creation with origin title/link.
+    events.push(build_created_event(
+        &snapshot.root,
+        snapshot.source_automation_name.as_deref(),
+    ));
+
+    // 2. Actual run starts & finishes.
+    for run in &snapshot.runs {
+        let short_id = short_ids.get(run.work_item_id.as_str()).copied().flatten();
+        let exec = exec_by_id.get(run.execution_id.as_str()).copied();
+        append_run_events(&mut events, run, exec, short_id);
+    }
+
+    // 3. Revision creation & delivery.
+    for rev in &snapshot.revisions {
+        append_revision_events(&mut events, rev);
+    }
+
+    // 4. Audit rows (PR binding/head updates, CI results, merge-intent lifecycle,
+    //    execution abandonments, review-guide views, archive/restore).
+    let mut saw_pr_url_audit = false;
+    let mut saw_pr_head_audit = false;
+    let mut saw_ci_audit = false;
+    let mut saw_root_archived_audit = false;
+    let mut saw_root_deleted_audit = false;
+
+    for row in &snapshot.audit_rows {
+        let short_id = short_ids.get(row.work_item_id.as_str()).copied().flatten();
+        if let Some(ev) = build_audit_event(row, short_id, snapshot.root.pr_url.as_deref()) {
+            match row.property.as_str() {
+                "pr_url" => saw_pr_url_audit = true,
+                "pr_head_sha" => saw_pr_head_audit = true,
+                "ci_required_state" => saw_ci_audit = true,
+                "status"
+                    if row.work_item_id == snapshot.root.id
+                        && ev.kind == WorkItemHistoryEventKind::WorkItemArchived =>
+                {
+                    saw_root_archived_audit = true;
+                }
+                "deleted_at"
+                    if row.work_item_id == snapshot.root.id
+                        && ev.kind == WorkItemHistoryEventKind::WorkItemArchived =>
+                {
+                    saw_root_deleted_audit = true;
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
+    }
+
+    // Legacy fallbacks (never fabricate timestamps!).
+    if !saw_pr_url_audit && let Some(pr_url) = snapshot.root.pr_url.as_deref().filter(|s| !s.is_empty()) {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("pr_url".into(), json!(pr_url));
+        metadata.insert("legacy_inferred".into(), json!(true));
+        let (ts, raw_bad) = match snapshot.pr_family_opened_at.as_deref() {
+            Some(raw) => parse_timestamp_or_record_bad(raw),
+            None => (None, None),
+        };
+        if let Some(bad) = raw_bad {
+            metadata.insert("raw_timestamp".into(), json!(bad));
+        }
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("legacy_pr_opened:{}", snapshot.root.id))
+                .work_item_id(&snapshot.root.id)
+                .maybe_work_item_short_id(snapshot.root.short_id)
+                .kind(WorkItemHistoryEventKind::PrOpened)
+                .title(format!("Pull request linked: {}", short_pr_label(pr_url)))
+                .links(vec![pr_link(pr_url)])
+                .metadata(metadata)
+                .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+
+    if !saw_pr_head_audit {
+        for exec in &snapshot.executions {
+            let contributed = exec
+                .revision_stop_contributed_head
+                .as_deref()
+                .or(exec.pr_head_after.as_deref())
+                .filter(|s| !s.is_empty());
+            if let Some(head) = contributed
+                && exec.pr_head_before.as_deref() != Some(head)
+            {
+                let wid = exec.owner_task_id.as_deref().unwrap_or(&exec.work_item_id);
+                let short_id = short_ids.get(wid).copied().flatten();
+                let mut metadata = BTreeMap::new();
+                metadata.insert("execution_id".into(), json!(exec.id));
+                metadata.insert("head_sha".into(), json!(head));
+                if let Some(before) = &exec.pr_head_before {
+                    metadata.insert("previous_head_sha".into(), json!(before));
+                }
+                metadata.insert("legacy_inferred".into(), json!(true));
+                let (ts, raw_bad) = match exec.finished_at.as_deref() {
+                    Some(raw) => parse_timestamp_or_record_bad(raw),
+                    None => (None, None),
+                };
+                if let Some(bad) = raw_bad {
+                    metadata.insert("raw_timestamp".into(), json!(bad));
+                }
+                let mut links = Vec::new();
+                if let Some(url) = exec.pr_url.as_deref().or(snapshot.root.pr_url.as_deref()) {
+                    links.push(pr_link(url));
+                }
+                events.push(
+                    WorkItemHistoryEvent::builder()
+                        .id(format!("legacy_exec_head:{}", exec.id))
+                        .work_item_id(wid)
+                        .maybe_work_item_short_id(short_id)
+                        .kind(WorkItemHistoryEventKind::PrHeadUpdated)
+                        .title(format!("PR head updated to {}", short_sha(head)))
+                        .links(links)
+                        .metadata(metadata)
+                        .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+                        .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+                        .build(),
+                );
+            }
+        }
+    }
+
+    if !saw_ci_audit && let Some(ci_state) = snapshot.root.ci_required_state.as_deref().filter(|s| !s.is_empty()) {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("ci_required_state".into(), json!(ci_state));
+        metadata.insert("legacy_inferred".into(), json!(true));
+        let mut links = Vec::new();
+        if let Some(url) = snapshot.root.pr_url.as_deref() {
+            links.push(pr_link(url));
+        }
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("legacy_ci_state:{}", snapshot.root.id))
+                .work_item_id(&snapshot.root.id)
+                .maybe_work_item_short_id(snapshot.root.short_id)
+                .kind(WorkItemHistoryEventKind::CiResult)
+                .title(ci_state_sentence(ci_state))
+                .maybe_detail(snapshot.root.ci_required_detail.clone())
+                .outcome(ci_state)
+                .links(links)
+                .metadata(metadata)
+                .build(),
+        );
+    }
+
+    if !saw_root_archived_audit && snapshot.root.status == "archived" {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("legacy_inferred".into(), json!(true));
+        if let Some(reason) = &snapshot.root.archived_reason {
+            metadata.insert("archived_reason".into(), json!(reason));
+        }
+        let (ts, raw_bad) = match snapshot.root.archived_at.as_deref() {
+            Some(raw) => parse_timestamp_or_record_bad(raw),
+            None => (None, None),
+        };
+        if let Some(bad) = raw_bad {
+            metadata.insert("raw_timestamp".into(), json!(bad));
+        }
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("legacy_archived:{}", snapshot.root.id))
+                .work_item_id(&snapshot.root.id)
+                .maybe_work_item_short_id(snapshot.root.short_id)
+                .kind(WorkItemHistoryEventKind::WorkItemArchived)
+                .maybe_actor(snapshot.root.archived_by.clone())
+                .title("Work item archived")
+                .maybe_detail(snapshot.root.archived_reason.clone())
+                .metadata(metadata)
+                .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+
+    if !saw_root_deleted_audit && let Some(deleted_at) = snapshot.root.deleted_at.as_deref().filter(|s| !s.is_empty()) {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("legacy_inferred".into(), json!(true));
+        metadata.insert("soft_deleted".into(), json!(true));
+        let (ts, raw_bad) = parse_timestamp_or_record_bad(deleted_at);
+        if let Some(bad) = raw_bad {
+            metadata.insert("raw_timestamp".into(), json!(bad));
+        }
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("legacy_deleted:{}", snapshot.root.id))
+                .work_item_id(&snapshot.root.id)
+                .maybe_work_item_short_id(snapshot.root.short_id)
+                .kind(WorkItemHistoryEventKind::WorkItemArchived)
+                .title("Work item archived (deleted)")
+                .metadata(metadata)
+                .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+
+    // 5. Automated reviews.
+    for verdict in &snapshot.review_verdicts {
+        let short_id = short_ids.get(verdict.work_item_id.as_str()).copied().flatten();
+        events.push(build_review_event(verdict, short_id, snapshot.root.pr_url.as_deref()));
+    }
+
+    // 6. Review guide generations and failures.
+    for version in &snapshot.guide_versions {
+        events.push(build_guide_version_event(
+            version,
+            &snapshot.root.id,
+            snapshot.root.short_id,
+        ));
+    }
+    for attempt in &snapshot.guide_failed_attempts {
+        events.push(build_guide_failed_event(
+            attempt,
+            &snapshot.root.id,
+            snapshot.root.short_id,
+        ));
+    }
+
+    // 7. Operator questions, attentions, and owner decisions.
+    for question in &snapshot.operator_questions {
+        let short_id = short_ids.get(question.work_item_id.as_str()).copied().flatten();
+        append_operator_question_events(&mut events, question, short_id);
+    }
+    for item in &snapshot.attention_items {
+        let short_id = short_ids.get(item.work_item_id.as_str()).copied().flatten();
+        append_attention_item_events(&mut events, item, short_id);
+    }
+    for group in &snapshot.attention_groups {
+        let short_id = short_ids.get(group.work_item_id.as_str()).copied().flatten();
+        append_attention_group_events(&mut events, group, short_id);
+    }
+    for decision in &snapshot.decisions {
+        let short_id = short_ids.get(decision.work_item_id.as_str()).copied().flatten();
+        events.push(build_decision_event(decision, short_id));
+    }
+
+    // Deterministic chronological sort: known timestamps ascending, unknown last,
+    // tie-broken by lifecycle priority and stable event id.
+    events.sort_by(|a, b| {
+        (
+            a.occurred_at_epoch_s.is_none(),
+            a.occurred_at_epoch_s.unwrap_or(i64::MAX),
+            kind_priority(a.kind),
+            a.id.as_str(),
+        )
+            .cmp(&(
+                b.occurred_at_epoch_s.is_none(),
+                b.occurred_at_epoch_s.unwrap_or(i64::MAX),
+                kind_priority(b.kind),
+                b.id.as_str(),
+            ))
+    });
+
+    // Summary & cost aggregation (reusing boss-cost-report).
+    let created_at_epoch_s = parse_timestamp(&snapshot.root.created_at).map(|t| t.epoch_s);
+    let completed_at_epoch_s = snapshot
+        .root
+        .completed_at
+        .as_deref()
+        .and_then(parse_timestamp)
+        .map(|t| t.epoch_s);
+    let elapsed_secs = created_at_epoch_s.map(|created| {
+        let end = completed_at_epoch_s.unwrap_or(generated_at_epoch_s);
+        end.saturating_sub(created).max(0)
+    });
+
+    let mut cost = boss_cost_report::build_task_cost_report(
+        &snapshot.root.id,
+        snapshot.root.short_id,
+        &snapshot.root.name,
+        &snapshot.cost_records,
+        estimate_usd,
+        generated_at_epoch_s,
+    );
+    cost.revisions_included = snapshot.cost_revisions_included;
+
+    let summary = WorkItemHistorySummary::builder()
+        .cost(cost)
+        .current_status(&snapshot.root.status)
+        .deleted(snapshot.root.deleted_at.is_some())
+        .revision_count(snapshot.revisions.len() as u64)
+        .run_count(snapshot.runs.len() as u64)
+        .maybe_blocked_reason(snapshot.root.blocked_reason.clone())
+        .maybe_completed_at_epoch_s(completed_at_epoch_s)
+        .maybe_created_at_epoch_s(created_at_epoch_s)
+        .maybe_elapsed_secs(elapsed_secs)
+        .build();
+
+    WorkItemHistory::builder()
+        .work_item_id(&snapshot.requested_work_item_id)
+        .root_work_item_id(&snapshot.root.id)
+        .maybe_short_id(snapshot.root.short_id)
+        .events(events)
+        .generated_at_epoch_s(generated_at_epoch_s)
+        .kind(&snapshot.root.kind)
+        .name(&snapshot.root.name)
+        .summary(summary)
+        .maybe_pr_url(snapshot.root.pr_url.clone())
+        .build()
+}
+
+struct NormalizedTimestamp {
+    epoch_s: i64,
+    rfc3339: String,
+}
+
+fn parse_timestamp(raw: &str) -> Option<NormalizedTimestamp> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        if secs <= 0 {
+            return None;
+        }
+        let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)?;
+        return Some(NormalizedTimestamp {
+            epoch_s: secs,
+            rfc3339: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        });
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        let utc = dt.with_timezone(&chrono::Utc);
+        let secs = utc.timestamp();
+        if secs <= 0 {
+            return None;
+        }
+        return Some(NormalizedTimestamp {
+            epoch_s: secs,
+            rfc3339: utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        });
+    }
+    None
+}
+
+fn parse_timestamp_or_record_bad(raw: &str) -> (Option<NormalizedTimestamp>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    match parse_timestamp(trimmed) {
+        Some(ts) => (Some(ts), None),
+        None => (None, Some(trimmed.to_owned())),
+    }
+}
+
+fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
+    match kind {
+        WorkItemHistoryEventKind::WorkItemCreated => 0,
+        WorkItemHistoryEventKind::RevisionCreated => 1,
+        WorkItemHistoryEventKind::RunStarted => 2,
+        WorkItemHistoryEventKind::RunFinished => 3,
+        WorkItemHistoryEventKind::ExecutionAbandoned => 4,
+        WorkItemHistoryEventKind::PrOpened => 5,
+        WorkItemHistoryEventKind::PrHeadUpdated => 6,
+        WorkItemHistoryEventKind::RevisionDelivered => 7,
+        WorkItemHistoryEventKind::CiResult => 8,
+        WorkItemHistoryEventKind::ReviewCompleted => 9,
+        WorkItemHistoryEventKind::ReviewGuideGenerated => 10,
+        WorkItemHistoryEventKind::ReviewGuideFailed => 11,
+        WorkItemHistoryEventKind::ReviewGuideViewed => 12,
+        WorkItemHistoryEventKind::AttentionRaised => 13,
+        WorkItemHistoryEventKind::DecisionRecorded => 14,
+        WorkItemHistoryEventKind::AttentionResolved => 15,
+        WorkItemHistoryEventKind::MergeRequested => 16,
+        WorkItemHistoryEventKind::MergeDeferred => 17,
+        WorkItemHistoryEventKind::MergeEnded => 18,
+        WorkItemHistoryEventKind::PrMerged => 19,
+        WorkItemHistoryEventKind::WorkItemArchived => 20,
+        WorkItemHistoryEventKind::WorkItemRestored => 21,
+    }
+}
+
+fn build_created_event(root: &HistoryTaskRecord, automation_name: Option<&str>) -> WorkItemHistoryEvent {
+    let mut links = Vec::new();
+    let mut metadata = BTreeMap::new();
+    metadata.insert("kind".into(), json!(root.kind));
+    metadata.insert("created_via".into(), json!(root.created_via));
+
+    let title = if let Some(raw_ref) = root
+        .external_ref_raw
+        .as_deref()
+        .or(root.external_ref_canonical_id.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ref_kind) = &root.external_ref_kind {
+            metadata.insert("external_ref_kind".into(), json!(ref_kind));
+        }
+        if let Some(canon) = &root.external_ref_canonical_id {
+            metadata.insert("external_ref_canonical_id".into(), json!(canon));
+        }
+        let origin_label = root
+            .external_ref_upstream_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_ref);
+        links.push(WorkItemHistoryLink {
+            kind: WorkItemHistoryLinkKind::Origin,
+            label: origin_label.to_owned(),
+            target: raw_ref.to_owned(),
+        });
+        match root.external_ref_upstream_title.as_deref().filter(|s| !s.is_empty()) {
+            Some(upstream) => format!("Created from origin: {upstream}"),
+            None => format!("Created from {raw_ref}"),
+        }
+    } else if let Some(aid) = root.source_automation_id.as_deref().filter(|s| !s.is_empty()) {
+        metadata.insert("source_automation_id".into(), json!(aid));
+        match automation_name {
+            Some(name) => format!("Created by automation \"{name}\""),
+            None => format!("Created by automation {aid}"),
+        }
+    } else if let Some(pr_num) = root.origin_pr_number {
+        metadata.insert("origin_pr_number".into(), json!(pr_num));
+        format!("Created from PR #{pr_num}")
+    } else if let Some(origin_short) = root.origin_task_short_id {
+        metadata.insert("origin_task_short_id".into(), json!(origin_short));
+        format!("Created from work item #{origin_short}")
+    } else if let Some(doc_path) = root.doc_path.as_deref().filter(|s| !s.is_empty()) {
+        metadata.insert("doc_path".into(), json!(doc_path));
+        links.push(WorkItemHistoryLink {
+            kind: WorkItemHistoryLinkKind::Document,
+            label: doc_path.to_owned(),
+            target: doc_path.to_owned(),
+        });
+        format!("Created for document {doc_path}")
+    } else if !root.created_via.is_empty() && root.created_via != "unknown" {
+        format!("Work item created via {}", root.created_via)
+    } else {
+        "Work item created".to_owned()
+    };
+
+    let (ts, raw_bad) = parse_timestamp_or_record_bad(&root.created_at);
+    if let Some(bad) = raw_bad {
+        metadata.insert("raw_timestamp".into(), json!(bad));
+    }
+
+    WorkItemHistoryEvent::builder()
+        .id(format!("created:{}", root.id))
+        .work_item_id(&root.id)
+        .maybe_work_item_short_id(root.short_id)
+        .kind(WorkItemHistoryEventKind::WorkItemCreated)
+        .title(title)
+        .links(links)
+        .metadata(metadata)
+        .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+        .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+        .build()
+}
+
+fn append_run_events(
+    events: &mut Vec<WorkItemHistoryEvent>,
+    run: &HistoryRunRecord,
+    exec: Option<&HistoryExecutionRecord>,
+    short_id: Option<i64>,
+) {
+    let driver_label = run.driver.as_deref().filter(|s| !s.is_empty()).unwrap_or("Worker");
+    let kind_label = human_execution_kind(&run.execution_kind);
+
+    let (start_ts, start_bad) = match run.started_at.as_deref() {
+        Some(raw) => parse_timestamp_or_record_bad(raw),
+        None => (None, None),
+    };
+    let mut start_meta = base_run_metadata(run, exec);
+    if let Some(bad) = start_bad {
+        start_meta.insert("raw_timestamp".into(), json!(bad));
+    }
+    let mut start_links = Vec::new();
+    if let Some(path) = run.transcript_path.as_deref().filter(|s| !s.is_empty()) {
+        start_links.push(WorkItemHistoryLink {
+            kind: WorkItemHistoryLinkKind::Transcript,
+            label: "Transcript".to_owned(),
+            target: path.to_owned(),
+        });
+    }
+    events.push(
+        WorkItemHistoryEvent::builder()
+            .id(format!("run_started:{}", run.id))
+            .work_item_id(&run.work_item_id)
+            .maybe_work_item_short_id(short_id)
+            .kind(WorkItemHistoryEventKind::RunStarted)
+            .actor(driver_label)
+            .title(format!("{driver_label} {kind_label} run started"))
+            .links(start_links.clone())
+            .metadata(start_meta)
+            .maybe_occurred_at_epoch_s(start_ts.as_ref().map(|t| t.epoch_s))
+            .maybe_occurred_at_rfc3339(start_ts.as_ref().map(|t| t.rfc3339.clone()))
+            .build(),
+    );
+
+    let is_terminal = run.finished_at.is_some()
+        || matches!(
+            run.status.as_str(),
+            "completed" | "succeeded" | "failed" | "cancelled" | "abandoned" | "orphaned" | "timed_out" | "error"
+        );
+    if is_terminal {
+        let (finish_ts, finish_bad) = match run.finished_at.as_deref() {
+            Some(raw) => parse_timestamp_or_record_bad(raw),
+            None => (None, None),
+        };
+        let duration_secs = match (&start_ts, &finish_ts) {
+            (Some(s), Some(f)) if f.epoch_s >= s.epoch_s => Some(f.epoch_s - s.epoch_s),
+            _ => None,
+        };
+        let outcome = exec
+            .and_then(|e| e.run_done_outcome.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&run.status);
+        let mut finish_meta = base_run_metadata(run, exec);
+        if let Some(bad) = finish_bad {
+            finish_meta.insert("raw_timestamp".into(), json!(bad));
+        }
+        let duration_suffix = duration_secs
+            .map(|d| format!(", {}", format_duration(d)))
+            .unwrap_or_default();
+        let detail = run
+            .error_text
+            .clone()
+            .or_else(|| run.result_summary.clone())
+            .or_else(|| exec.and_then(|e| e.last_error.clone()));
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("run_finished:{}", run.id))
+                .work_item_id(&run.work_item_id)
+                .maybe_work_item_short_id(short_id)
+                .kind(WorkItemHistoryEventKind::RunFinished)
+                .actor(driver_label)
+                .title(format!(
+                    "{driver_label} {kind_label} run finished ({outcome}{duration_suffix})"
+                ))
+                .maybe_detail(detail)
+                .outcome(outcome)
+                .maybe_duration_secs(duration_secs)
+                .links(start_links)
+                .metadata(finish_meta)
+                .maybe_occurred_at_epoch_s(finish_ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(finish_ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+}
+
+fn base_run_metadata(run: &HistoryRunRecord, exec: Option<&HistoryExecutionRecord>) -> BTreeMap<String, Value> {
+    let mut meta = BTreeMap::new();
+    meta.insert("run_id".into(), json!(run.id));
+    meta.insert("execution_id".into(), json!(run.execution_id));
+    meta.insert("execution_kind".into(), json!(run.execution_kind));
+    meta.insert("run_status".into(), json!(run.status));
+    if let Some(driver) = &run.driver {
+        meta.insert("driver".into(), json!(driver));
+    }
+    if let Some(model) = &run.model {
+        meta.insert("model".into(), json!(model));
+    }
+    if let Some(path) = &run.transcript_path {
+        meta.insert("transcript_path".into(), json!(path));
+    }
+    if let Some(exec) = exec {
+        if let Some(outcome) = &exec.run_done_outcome {
+            meta.insert("run_done_outcome".into(), json!(outcome));
+        }
+        if let Some(cause) = &exec.terminal_cause {
+            meta.insert("terminal_cause".into(), json!(cause));
+        }
+    }
+    meta
+}
+
+fn append_revision_events(events: &mut Vec<WorkItemHistoryEvent>, rev: &HistoryTaskRecord) {
+    let mut create_meta = BTreeMap::new();
+    create_meta.insert("revision_id".into(), json!(rev.id));
+    create_meta.insert("created_via".into(), json!(rev.created_via));
+    let (create_ts, create_bad) = parse_timestamp_or_record_bad(&rev.created_at);
+    if let Some(bad) = create_bad {
+        create_meta.insert("raw_timestamp".into(), json!(bad));
+    }
+    let rev_link = WorkItemHistoryLink {
+        kind: WorkItemHistoryLinkKind::WorkItem,
+        label: rev.name.clone(),
+        target: rev.id.clone(),
+    };
+    events.push(
+        WorkItemHistoryEvent::builder()
+            .id(format!("revision_created:{}", rev.id))
+            .work_item_id(&rev.id)
+            .maybe_work_item_short_id(rev.short_id)
+            .kind(WorkItemHistoryEventKind::RevisionCreated)
+            .title(format!("Revision created: {}", rev.name))
+            .links(vec![rev_link.clone()])
+            .metadata(create_meta)
+            .maybe_occurred_at_epoch_s(create_ts.as_ref().map(|t| t.epoch_s))
+            .maybe_occurred_at_rfc3339(create_ts.map(|t| t.rfc3339))
+            .build(),
+    );
+
+    if rev.completed_at.is_some() || matches!(rev.status.as_str(), "done" | "in_review") {
+        let mut deliv_meta = BTreeMap::new();
+        deliv_meta.insert("revision_id".into(), json!(rev.id));
+        deliv_meta.insert("revision_status".into(), json!(rev.status));
+        let (deliv_ts, deliv_bad) = match rev.completed_at.as_deref() {
+            Some(raw) => parse_timestamp_or_record_bad(raw),
+            None => (None, None),
+        };
+        if let Some(bad) = deliv_bad {
+            deliv_meta.insert("raw_timestamp".into(), json!(bad));
+        }
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("revision_delivered:{}", rev.id))
+                .work_item_id(&rev.id)
+                .maybe_work_item_short_id(rev.short_id)
+                .kind(WorkItemHistoryEventKind::RevisionDelivered)
+                .title(format!("Revision delivered: {}", rev.name))
+                .outcome(&rev.status)
+                .links(vec![rev_link])
+                .metadata(deliv_meta)
+                .maybe_occurred_at_epoch_s(deliv_ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(deliv_ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+}
+
+fn build_audit_event(
+    row: &HistoryAuditRow,
+    short_id: Option<i64>,
+    root_pr_url: Option<&str>,
+) -> Option<WorkItemHistoryEvent> {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("audit_id".into(), json!(row.id));
+    metadata.insert("property".into(), json!(row.property));
+    metadata.insert("basis".into(), json!(row.basis));
+    if let Some(reason_code) = &row.reason_code {
+        metadata.insert("reason_code".into(), json!(reason_code));
+    }
+    if let Some(op_id) = &row.operation_id {
+        metadata.insert("operation_id".into(), json!(op_id));
+    }
+    if let Some(exec_id) = &row.execution_id {
+        metadata.insert("execution_id".into(), json!(exec_id));
+    }
+
+    // Legacy backfill rows stamped with `unknown_legacy` carry migration time,
+    // not the real event time: keep their timestamp unknown (never fabricated).
+    let (ts, is_lower_bound) = if row.basis == "unknown_legacy" {
+        metadata.insert("legacy_timestamp_unknown".into(), json!(true));
+        (None, false)
+    } else {
+        let (parsed, raw_bad) = parse_timestamp_or_record_bad(&row.changed_at);
+        if let Some(bad) = raw_bad {
+            metadata.insert("raw_timestamp".into(), json!(bad));
+        }
+        (parsed, row.age_is_lower_bound)
+    };
+
+    let (kind, title, detail, outcome, links) = match row.property.as_str() {
+        "pr_url" => {
+            let new_url = row.new_value.as_deref().filter(|s| !s.is_empty())?;
+            metadata.insert("pr_url".into(), json!(new_url));
+            if let Some(old_url) = row.old_value.as_deref().filter(|s| !s.is_empty()) {
+                metadata.insert("previous_pr_url".into(), json!(old_url));
+            }
+            let title = if row.old_value.is_some() {
+                format!("Bound pull request changed to {}", short_pr_label(new_url))
+            } else {
+                format!("Pull request opened: {}", short_pr_label(new_url))
+            };
+            (
+                WorkItemHistoryEventKind::PrOpened,
+                title,
+                row.detail.clone(),
+                None,
+                vec![pr_link(new_url)],
+            )
+        }
+        "pr_head_sha" => {
+            let new_sha = row.new_value.as_deref().filter(|s| !s.is_empty())?;
+            metadata.insert("head_sha".into(), json!(new_sha));
+            if let Some(old_sha) = row.old_value.as_deref().filter(|s| !s.is_empty()) {
+                metadata.insert("previous_head_sha".into(), json!(old_sha));
+            }
+            let mut links = Vec::new();
+            if let Some(url) = root_pr_url {
+                links.push(pr_link(url));
+            }
+            (
+                WorkItemHistoryEventKind::PrHeadUpdated,
+                format!("PR head updated to {}", short_sha(new_sha)),
+                row.detail.clone(),
+                None,
+                links,
+            )
+        }
+        "ci_required_state" => {
+            let state = row.new_value.as_deref().filter(|s| !s.is_empty())?;
+            metadata.insert("ci_required_state".into(), json!(state));
+            if let Some(old) = row.old_value.as_deref().filter(|s| !s.is_empty()) {
+                metadata.insert("previous_ci_required_state".into(), json!(old));
+            }
+            let mut links = Vec::new();
+            if let Some(url) = root_pr_url {
+                links.push(pr_link(url));
+            }
+            (
+                WorkItemHistoryEventKind::CiResult,
+                ci_state_sentence(state),
+                row.detail.clone(),
+                Some(state.to_owned()),
+                links,
+            )
+        }
+        "execution_abandoned" => {
+            let reason = row.reason_code.as_deref().unwrap_or("abandoned");
+            let detail = row.detail.clone().or_else(|| row.failure_error.clone());
+            (
+                WorkItemHistoryEventKind::ExecutionAbandoned,
+                format!("Execution abandoned ({reason})"),
+                detail,
+                Some("abandoned".to_owned()),
+                Vec::new(),
+            )
+        }
+        "review_guide_viewed" => {
+            let payload: Value = row
+                .new_value
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let version_id = payload.get("version_id").and_then(Value::as_str);
+            let pr_url = payload.get("pr_url").and_then(Value::as_str).or(root_pr_url);
+            if let Some(vid) = version_id {
+                metadata.insert("guide_version_id".into(), json!(vid));
+            }
+            if let Some(sid) = payload.get("series_id").and_then(Value::as_str) {
+                metadata.insert("series_id".into(), json!(sid));
+            }
+            if let Some(cid) = payload.get("comparison_id").and_then(Value::as_str) {
+                metadata.insert("comparison_id".into(), json!(cid));
+            }
+            if let Some(sha) = payload.get("head_sha").and_then(Value::as_str) {
+                metadata.insert("head_sha".into(), json!(sha));
+            }
+            let mut links = Vec::new();
+            if let Some(vid) = version_id {
+                links.push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::ReviewGuide,
+                    label: "Review guide".to_owned(),
+                    target: vid.to_owned(),
+                });
+            }
+            if let Some(url) = pr_url {
+                links.push(pr_link(url));
+            }
+            (
+                WorkItemHistoryEventKind::ReviewGuideViewed,
+                "Review guide viewed".to_owned(),
+                None,
+                None,
+                links,
+            )
+        }
+        "merge_intent" => {
+            let payload: Value = row
+                .new_value
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let event_name = payload.get("event").and_then(Value::as_str).unwrap_or("unknown");
+            let status_field = payload.get("status").and_then(Value::as_str);
+            let pr_url = payload.get("pr_url").and_then(Value::as_str).or(root_pr_url);
+            metadata.insert("merge_event".into(), json!(event_name));
+            for field in [
+                "intent_id",
+                "head_sha",
+                "surface",
+                "origin",
+                "decision_id",
+                "policy_digest",
+            ] {
+                if let Some(val) = payload.get(field).filter(|v| !v.is_null()) {
+                    metadata.insert(field.into(), val.clone());
+                }
+            }
+            let reason = row.reason_code.as_deref().filter(|s| !s.is_empty());
+            let (kind, verb, outcome) = match event_name {
+                "accepted" => (WorkItemHistoryEventKind::MergeRequested, "Merge requested", "requested"),
+                "enqueued" => (
+                    WorkItemHistoryEventKind::MergeRequested,
+                    "Submitted to merge queue",
+                    "enqueued",
+                ),
+                "attempt_recorded" | "queue_state" => (
+                    WorkItemHistoryEventKind::MergeRequested,
+                    "Merge queue state updated",
+                    "queued",
+                ),
+                "deferred" => (WorkItemHistoryEventKind::MergeDeferred, "Merge deferred", "deferred"),
+                "dequeued" => (
+                    WorkItemHistoryEventKind::MergeDeferred,
+                    "Removed from merge queue",
+                    "dequeued",
+                ),
+                "merged" => (WorkItemHistoryEventKind::PrMerged, "Pull request merged", "merged"),
+                "cleared" | "attempt_ended" | "disarm_failed" => {
+                    (WorkItemHistoryEventKind::MergeEnded, "Merge request ended", "ended")
+                }
+                "historical_state" => match status_field {
+                    Some("merged") => (WorkItemHistoryEventKind::PrMerged, "Pull request merged", "merged"),
+                    Some("active") => (WorkItemHistoryEventKind::MergeRequested, "Merge requested", "requested"),
+                    _ => (WorkItemHistoryEventKind::MergeEnded, "Merge request ended", "ended"),
+                },
+                _ => (
+                    WorkItemHistoryEventKind::MergeEnded,
+                    "Merge lifecycle updated",
+                    event_name,
+                ),
+            };
+            let title = match reason {
+                Some(r) if r != outcome && r != "active" => format!("{verb}: {}", humanize_code(r)),
+                _ => verb.to_owned(),
+            };
+            let mut links = Vec::new();
+            if let Some(url) = pr_url {
+                links.push(pr_link(url));
+            }
+            (kind, title, row.detail.clone(), Some(outcome.to_owned()), links)
+        }
+        "status" => {
+            let old = row.old_value.as_deref();
+            let new = row.new_value.as_deref();
+            if new == Some("archived") && old != Some("archived") {
+                (
+                    WorkItemHistoryEventKind::WorkItemArchived,
+                    "Work item archived".to_owned(),
+                    row.detail.clone(),
+                    Some("archived".to_owned()),
+                    Vec::new(),
+                )
+            } else if old == Some("archived") && new != Some("archived") {
+                let target = new.unwrap_or("active");
+                (
+                    WorkItemHistoryEventKind::WorkItemRestored,
+                    format!("Work item restored to {}", humanize_code(target)),
+                    row.detail.clone(),
+                    Some(target.to_owned()),
+                    Vec::new(),
+                )
+            } else {
+                return None;
+            }
+        }
+        "deleted_at" => {
+            let old = row.old_value.as_deref().filter(|s| !s.is_empty());
+            let new = row.new_value.as_deref().filter(|s| !s.is_empty());
+            if old.is_none() && new.is_some() {
+                metadata.insert("soft_deleted".into(), json!(true));
+                (
+                    WorkItemHistoryEventKind::WorkItemArchived,
+                    "Work item archived (deleted)".to_owned(),
+                    row.detail.clone(),
+                    Some("deleted".to_owned()),
+                    Vec::new(),
+                )
+            } else if old.is_some() && new.is_none() {
+                metadata.insert("restored_from_delete".into(), json!(true));
+                (
+                    WorkItemHistoryEventKind::WorkItemRestored,
+                    "Work item restored".to_owned(),
+                    row.detail.clone(),
+                    Some("restored".to_owned()),
+                    Vec::new(),
+                )
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    Some(
+        WorkItemHistoryEvent::builder()
+            .id(format!("audit:{}", row.id))
+            .work_item_id(&row.work_item_id)
+            .maybe_work_item_short_id(short_id)
+            .kind(kind)
+            .actor(&row.actor)
+            .title(title)
+            .maybe_detail(detail)
+            .maybe_outcome(outcome)
+            .links(links)
+            .metadata(metadata)
+            .timestamp_is_lower_bound(is_lower_bound)
+            .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+            .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+            .build(),
+    )
+}
+
+fn build_review_event(
+    verdict: &HistoryReviewVerdictRecord,
+    short_id: Option<i64>,
+    root_pr_url: Option<&str>,
+) -> WorkItemHistoryEvent {
+    let reviewer = verdict
+        .reviewer_driver
+        .as_deref()
+        .or(verdict.reviewer_role.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("automated reviewer");
+    let findings_word = if verdict.findings_count == 1 {
+        "1 finding"
+    } else {
+        "findings"
+    };
+    let findings_label = if verdict.findings_count == 1 {
+        findings_word.to_owned()
+    } else {
+        format!("{} {findings_word}", verdict.findings_count)
+    };
+    let title = format!(
+        "Review by {reviewer}: {} ({findings_label})",
+        humanize_code(&verdict.gate_outcome)
+    );
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert("verdict_id".into(), json!(verdict.id));
+    metadata.insert("execution_id".into(), json!(verdict.execution_id));
+    metadata.insert("findings_count".into(), json!(verdict.findings_count));
+    metadata.insert("revision_warranted".into(), json!(verdict.revision_warranted));
+    metadata.insert("gate_outcome".into(), json!(verdict.gate_outcome));
+    if let Some(batch_id) = &verdict.batch_id {
+        metadata.insert("batch_id".into(), json!(batch_id));
+    }
+    if let Some(head_sha) = &verdict.head_sha {
+        metadata.insert("head_sha".into(), json!(head_sha));
+    }
+    if let Some(role) = &verdict.reviewer_role {
+        metadata.insert("reviewer_role".into(), json!(role));
+    }
+    if let Some(driver) = &verdict.reviewer_driver {
+        metadata.insert("reviewer_driver".into(), json!(driver));
+    }
+    if let Some(model) = &verdict.reviewer_model {
+        metadata.insert("reviewer_model".into(), json!(model));
+    }
+    if let Some(rev_id) = &verdict.revision_task_id {
+        metadata.insert("revision_task_id".into(), json!(rev_id));
+    }
+
+    let (ts, raw_bad) = parse_timestamp_or_record_bad(&verdict.created_at);
+    if let Some(bad) = raw_bad {
+        metadata.insert("raw_timestamp".into(), json!(bad));
+    }
+
+    let mut links = Vec::new();
+    if let Some(url) = root_pr_url {
+        links.push(pr_link(url));
+    }
+    if let Some(rev_id) = &verdict.revision_task_id {
+        links.push(WorkItemHistoryLink {
+            kind: WorkItemHistoryLinkKind::WorkItem,
+            label: "Revision".to_owned(),
+            target: rev_id.clone(),
+        });
+    }
+
+    WorkItemHistoryEvent::builder()
+        .id(format!("review_verdict:{}", verdict.id))
+        .work_item_id(&verdict.work_item_id)
+        .maybe_work_item_short_id(short_id)
+        .kind(WorkItemHistoryEventKind::ReviewCompleted)
+        .actor(reviewer)
+        .title(title)
+        .outcome(&verdict.gate_outcome)
+        .links(links)
+        .metadata(metadata)
+        .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+        .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+        .build()
+}
+
+fn build_guide_version_event(
+    version: &HistoryGuideVersionRecord,
+    root_id: &str,
+    short_id: Option<i64>,
+) -> WorkItemHistoryEvent {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("guide_version_id".into(), json!(version.id));
+    metadata.insert("series_id".into(), json!(version.series_id));
+    metadata.insert("comparison_id".into(), json!(version.comparison_id));
+    metadata.insert("attempt_id".into(), json!(version.attempt_id));
+    metadata.insert("prompt_version".into(), json!(version.prompt_version));
+    if let Some(sha) = &version.head_sha {
+        metadata.insert("head_sha".into(), json!(sha));
+    }
+    if let Some(driver) = &version.driver {
+        metadata.insert("driver".into(), json!(driver));
+    }
+    if let Some(model) = &version.model {
+        metadata.insert("model".into(), json!(model));
+    }
+    if let Some(exec_id) = &version.execution_id {
+        metadata.insert("execution_id".into(), json!(exec_id));
+    }
+
+    let (ts, raw_bad) = parse_timestamp_or_record_bad(&version.generated_at);
+    if let Some(bad) = raw_bad {
+        metadata.insert("raw_timestamp".into(), json!(bad));
+    }
+
+    let title = match version.head_sha.as_deref() {
+        Some(sha) => format!("Review guide generated for {}", short_sha(sha)),
+        None => "Review guide generated".to_owned(),
+    };
+    let links = vec![
+        WorkItemHistoryLink {
+            kind: WorkItemHistoryLinkKind::ReviewGuide,
+            label: "Review guide".to_owned(),
+            target: version.id.clone(),
+        },
+        pr_link(&version.pr_url),
+    ];
+
+    WorkItemHistoryEvent::builder()
+        .id(format!("guide_version:{}", version.id))
+        .work_item_id(root_id)
+        .maybe_work_item_short_id(short_id)
+        .kind(WorkItemHistoryEventKind::ReviewGuideGenerated)
+        .maybe_actor(version.driver.clone())
+        .title(title)
+        .outcome("generated")
+        .links(links)
+        .metadata(metadata)
+        .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+        .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+        .build()
+}
+
+fn build_guide_failed_event(
+    attempt: &HistoryGuideFailedAttemptRecord,
+    root_id: &str,
+    short_id: Option<i64>,
+) -> WorkItemHistoryEvent {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("attempt_id".into(), json!(attempt.id));
+    metadata.insert("series_id".into(), json!(attempt.series_id));
+    metadata.insert("comparison_id".into(), json!(attempt.comparison_id));
+    metadata.insert("status".into(), json!(attempt.status));
+    if let Some(sha) = &attempt.head_sha {
+        metadata.insert("head_sha".into(), json!(sha));
+    }
+    if let Some(exec_id) = &attempt.execution_id {
+        metadata.insert("execution_id".into(), json!(exec_id));
+    }
+
+    let raw_ts = attempt.finished_at.as_deref().unwrap_or(&attempt.created_at);
+    let (ts, raw_bad) = parse_timestamp_or_record_bad(raw_ts);
+    if let Some(bad) = raw_bad {
+        metadata.insert("raw_timestamp".into(), json!(bad));
+    }
+
+    WorkItemHistoryEvent::builder()
+        .id(format!("guide_attempt:{}", attempt.id))
+        .work_item_id(root_id)
+        .maybe_work_item_short_id(short_id)
+        .kind(WorkItemHistoryEventKind::ReviewGuideFailed)
+        .maybe_actor(attempt.driver.clone())
+        .title(format!("Review guide generation {}", attempt.status))
+        .maybe_detail(attempt.error.clone())
+        .outcome(&attempt.status)
+        .links(vec![pr_link(&attempt.pr_url)])
+        .metadata(metadata)
+        .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+        .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+        .build()
+}
+
+fn append_operator_question_events(
+    events: &mut Vec<WorkItemHistoryEvent>,
+    q: &HistoryOperatorQuestionRecord,
+    short_id: Option<i64>,
+) {
+    let prompt = extract_json_text(&q.question_json, &["question", "prompt", "summary", "title"]);
+    let mut raised_meta = BTreeMap::new();
+    raised_meta.insert("question_id".into(), json!(q.id));
+    raised_meta.insert("status".into(), json!(q.status));
+    if let Some(exec_id) = &q.execution_id {
+        raised_meta.insert("execution_id".into(), json!(exec_id));
+    }
+    let (raised_ts, raised_bad) = parse_timestamp_or_record_bad(&q.created_at);
+    if let Some(bad) = raised_bad {
+        raised_meta.insert("raw_timestamp".into(), json!(bad));
+    }
+    let raised_title = match prompt.as_deref() {
+        Some(text) => format!("Owner decision requested: {}", truncate_inline(text, 120)),
+        None => "Owner decision requested".to_owned(),
+    };
+    events.push(
+        WorkItemHistoryEvent::builder()
+            .id(format!("question_raised:{}", q.id))
+            .work_item_id(&q.work_item_id)
+            .maybe_work_item_short_id(short_id)
+            .kind(WorkItemHistoryEventKind::AttentionRaised)
+            .title(raised_title)
+            .metadata(raised_meta)
+            .maybe_occurred_at_epoch_s(raised_ts.as_ref().map(|t| t.epoch_s))
+            .maybe_occurred_at_rfc3339(raised_ts.map(|t| t.rfc3339))
+            .build(),
+    );
+
+    if q.status == "answered" || q.status == "withdrawn" {
+        let mut resolved_meta = BTreeMap::new();
+        resolved_meta.insert("question_id".into(), json!(q.id));
+        resolved_meta.insert("status".into(), json!(q.status));
+        let (resolved_ts, resolved_bad) = match q.answered_at.as_deref() {
+            Some(raw) => parse_timestamp_or_record_bad(raw),
+            None => (None, None),
+        };
+        if let Some(bad) = resolved_bad {
+            resolved_meta.insert("raw_timestamp".into(), json!(bad));
+        }
+        let (kind, title, detail) = if q.status == "answered" {
+            let ans = q
+                .answer_json
+                .as_deref()
+                .and_then(|raw| extract_json_text(raw, &["answer", "choice", "text", "value"]));
+            let title = match ans.as_deref() {
+                Some(text) => format!("Owner answered: {}", truncate_inline(text, 120)),
+                None => "Owner answered question".to_owned(),
+            };
+            (WorkItemHistoryEventKind::DecisionRecorded, title, ans)
+        } else {
+            (
+                WorkItemHistoryEventKind::AttentionResolved,
+                "Question withdrawn".to_owned(),
+                q.withdrawn_reason.clone(),
+            )
+        };
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("question_resolved:{}", q.id))
+                .work_item_id(&q.work_item_id)
+                .maybe_work_item_short_id(short_id)
+                .kind(kind)
+                .maybe_actor(q.answered_by.clone())
+                .title(title)
+                .maybe_detail(detail)
+                .outcome(&q.status)
+                .metadata(resolved_meta)
+                .maybe_occurred_at_epoch_s(resolved_ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(resolved_ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+}
+
+fn append_attention_item_events(
+    events: &mut Vec<WorkItemHistoryEvent>,
+    item: &HistoryAttentionItemRecord,
+    short_id: Option<i64>,
+) {
+    let mut raised_meta = BTreeMap::new();
+    raised_meta.insert("attention_item_id".into(), json!(item.id));
+    raised_meta.insert("attention_kind".into(), json!(item.kind));
+    if let Some(exec_id) = &item.execution_id {
+        raised_meta.insert("execution_id".into(), json!(exec_id));
+    }
+    let (raised_ts, raised_bad) = parse_timestamp_or_record_bad(&item.created_at);
+    if let Some(bad) = raised_bad {
+        raised_meta.insert("raw_timestamp".into(), json!(bad));
+    }
+    events.push(
+        WorkItemHistoryEvent::builder()
+            .id(format!("attention_item_raised:{}", item.id))
+            .work_item_id(&item.work_item_id)
+            .maybe_work_item_short_id(short_id)
+            .kind(WorkItemHistoryEventKind::AttentionRaised)
+            .title(format!("Attention raised: {}", item.title))
+            .metadata(raised_meta)
+            .maybe_occurred_at_epoch_s(raised_ts.as_ref().map(|t| t.epoch_s))
+            .maybe_occurred_at_rfc3339(raised_ts.map(|t| t.rfc3339))
+            .build(),
+    );
+
+    if item.resolved_at.is_some() || item.status != "open" {
+        let mut res_meta = BTreeMap::new();
+        res_meta.insert("attention_item_id".into(), json!(item.id));
+        res_meta.insert("attention_kind".into(), json!(item.kind));
+        res_meta.insert("status".into(), json!(item.status));
+        if let Some(converted) = &item.converted_task_id {
+            res_meta.insert("converted_task_id".into(), json!(converted));
+        }
+        let (res_ts, res_bad) = match item.resolved_at.as_deref() {
+            Some(raw) => parse_timestamp_or_record_bad(raw),
+            None => (None, None),
+        };
+        if let Some(bad) = res_bad {
+            res_meta.insert("raw_timestamp".into(), json!(bad));
+        }
+        let mut links = Vec::new();
+        if let Some(converted) = &item.converted_task_id {
+            links.push(WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::WorkItem,
+                label: "Created work item".to_owned(),
+                target: converted.clone(),
+            });
+        }
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("attention_item_resolved:{}", item.id))
+                .work_item_id(&item.work_item_id)
+                .maybe_work_item_short_id(short_id)
+                .kind(WorkItemHistoryEventKind::AttentionResolved)
+                .title(format!("Attention {}: {}", humanize_code(&item.status), item.title))
+                .outcome(&item.status)
+                .links(links)
+                .metadata(res_meta)
+                .maybe_occurred_at_epoch_s(res_ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(res_ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+}
+
+fn append_attention_group_events(
+    events: &mut Vec<WorkItemHistoryEvent>,
+    group: &HistoryAttentionGroupRecord,
+    short_id: Option<i64>,
+) {
+    let mut raised_meta = BTreeMap::new();
+    raised_meta.insert("attention_group_id".into(), json!(group.id));
+    raised_meta.insert("attention_kind".into(), json!(group.kind));
+    raised_meta.insert("member_count".into(), json!(group.member_count));
+    if let Some(sid) = group.short_id {
+        raised_meta.insert("attention_group_short_id".into(), json!(sid));
+    }
+    let (raised_ts, raised_bad) = parse_timestamp_or_record_bad(&group.created_at);
+    if let Some(bad) = raised_bad {
+        raised_meta.insert("raw_timestamp".into(), json!(bad));
+    }
+    events.push(
+        WorkItemHistoryEvent::builder()
+            .id(format!("attention_group_raised:{}", group.id))
+            .work_item_id(&group.work_item_id)
+            .maybe_work_item_short_id(short_id)
+            .kind(WorkItemHistoryEventKind::AttentionRaised)
+            .title(format!(
+                "Attention group raised: {} ({} items)",
+                humanize_code(&group.kind),
+                group.member_count
+            ))
+            .metadata(raised_meta)
+            .maybe_occurred_at_epoch_s(raised_ts.as_ref().map(|t| t.epoch_s))
+            .maybe_occurred_at_rfc3339(raised_ts.map(|t| t.rfc3339))
+            .build(),
+    );
+
+    if matches!(group.state.as_str(), "actioned" | "dismissed")
+        || group.actioned_at.is_some()
+        || group.dismissed_at.is_some()
+    {
+        let mut res_meta = BTreeMap::new();
+        res_meta.insert("attention_group_id".into(), json!(group.id));
+        res_meta.insert("state".into(), json!(group.state));
+        res_meta.insert("answered_count".into(), json!(group.answered_count));
+        if let Some(art_kind) = &group.produced_artifact_kind {
+            res_meta.insert("produced_artifact_kind".into(), json!(art_kind));
+        }
+        if let Some(art_ref) = &group.produced_artifact_ref {
+            res_meta.insert("produced_artifact_ref".into(), json!(art_ref));
+        }
+        let raw_ts = group.actioned_at.as_deref().or(group.dismissed_at.as_deref());
+        let (res_ts, res_bad) = match raw_ts {
+            Some(raw) => parse_timestamp_or_record_bad(raw),
+            None => (None, None),
+        };
+        if let Some(bad) = res_bad {
+            res_meta.insert("raw_timestamp".into(), json!(bad));
+        }
+        events.push(
+            WorkItemHistoryEvent::builder()
+                .id(format!("attention_group_resolved:{}", group.id))
+                .work_item_id(&group.work_item_id)
+                .maybe_work_item_short_id(short_id)
+                .kind(WorkItemHistoryEventKind::AttentionResolved)
+                .title(format!(
+                    "Attention group {}: {}",
+                    humanize_code(&group.state),
+                    humanize_code(&group.kind)
+                ))
+                .maybe_detail(group.dismissed_reason.clone())
+                .outcome(&group.state)
+                .metadata(res_meta)
+                .maybe_occurred_at_epoch_s(res_ts.as_ref().map(|t| t.epoch_s))
+                .maybe_occurred_at_rfc3339(res_ts.map(|t| t.rfc3339))
+                .build(),
+        );
+    }
+}
+
+fn build_decision_event(decision: &HistoryDecisionRecord, short_id: Option<i64>) -> WorkItemHistoryEvent {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("decision_id".into(), json!(decision.id));
+    metadata.insert("decision_source".into(), json!(decision.source));
+    metadata.insert("decision_kind".into(), json!(decision.kind));
+    metadata.insert("status".into(), json!(decision.status));
+    if let Some(sid) = decision.short_id {
+        metadata.insert("decision_short_id".into(), json!(sid));
+    }
+
+    let is_unanswered_scope = decision.source == "review_scope_decision" && decision.status == "unanswered";
+    let raw_ts = if decision.source == "review_scope_decision" && !is_unanswered_scope {
+        decision.answered_at.as_deref()
+    } else {
+        Some(decision.created_at.as_str())
+    };
+    let (ts, raw_bad) = match raw_ts {
+        Some(raw) => parse_timestamp_or_record_bad(raw),
+        None => (None, None),
+    };
+    if let Some(bad) = raw_bad {
+        metadata.insert("raw_timestamp".into(), json!(bad));
+    }
+
+    let (kind, title) = if is_unanswered_scope {
+        (
+            WorkItemHistoryEventKind::AttentionRaised,
+            format!("Review scope decision requested: {}", decision.title),
+        )
+    } else if decision.source == "review_scope_decision" {
+        (
+            WorkItemHistoryEventKind::DecisionRecorded,
+            format!(
+                "Review scope decision ({}): {}",
+                humanize_code(&decision.status),
+                decision.title
+            ),
+        )
+    } else {
+        (
+            WorkItemHistoryEventKind::DecisionRecorded,
+            format!("Decision recorded: {}", decision.title),
+        )
+    };
+
+    WorkItemHistoryEvent::builder()
+        .id(format!("decision:{}", decision.id))
+        .work_item_id(&decision.work_item_id)
+        .maybe_work_item_short_id(short_id)
+        .kind(kind)
+        .maybe_actor(decision.actor.clone())
+        .title(title)
+        .maybe_detail(decision.detail.clone())
+        .outcome(&decision.status)
+        .metadata(metadata)
+        .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+        .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+        .build()
+}
+
+fn pr_link(pr_url: &str) -> WorkItemHistoryLink {
+    WorkItemHistoryLink {
+        kind: WorkItemHistoryLinkKind::PullRequest,
+        label: short_pr_label(pr_url),
+        target: pr_url.to_owned(),
+    }
+}
+
+fn short_pr_label(pr_url: &str) -> String {
+    if let Some((_, num)) = pr_url.rsplit_once("/pull/") {
+        let digits = num.split(['/', '?', '#']).next().unwrap_or(num);
+        if !digits.is_empty() {
+            return format!("PR #{digits}");
+        }
+    }
+    pr_url.to_owned()
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn ci_state_sentence(state: &str) -> String {
+    match state {
+        "passed" | "green" | "success" => "Required CI checks passed".to_owned(),
+        "failed" | "red" | "failure" => "Required CI checks failed".to_owned(),
+        "pending" | "running" => "Required CI checks running".to_owned(),
+        other => format!("Required CI checks: {}", humanize_code(other)),
+    }
+}
+
+fn human_execution_kind(kind: &str) -> String {
+    match kind {
+        "task_implementation" | "chore_implementation" => "implementation".to_owned(),
+        "revision_implementation" => "revision".to_owned(),
+        "pr_review" => "review".to_owned(),
+        "pr_review_guide" => "review guide".to_owned(),
+        "ci_remediation" => "CI repair".to_owned(),
+        "conflict_resolution" => "conflict resolution".to_owned(),
+        other => humanize_code(other),
+    }
+}
+
+fn humanize_code(code: &str) -> String {
+    code.replace('_', " ")
+}
+
+fn format_duration(secs: i64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 { format!("{m}m") } else { format!("{m}m {s}s") }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 { format!("{h}h") } else { format!("{h}h {m}m") }
+    }
+}
+
+fn extract_json_text(raw: &str, keys: &[&str]) -> Option<String> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn truncate_inline(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let prefix: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_engine_storage_values::CostRunRecord;
+
+    fn base_root() -> HistoryTaskRecord {
+        HistoryTaskRecord::builder()
+            .id("wrk_root")
+            .short_id(42)
+            .name("Ship timeline")
+            .kind("task")
+            .status("in_review")
+            .created_at("1790000000")
+            .updated_at("1790003600")
+            .created_via("cli")
+            .pr_url("https://github.com/spinyfin/mono/pull/999")
+            .external_ref_kind("github_issue")
+            .external_ref_raw("https://github.com/spinyfin/mono/issues/12")
+            .external_ref_upstream_title("Add history timeline")
+            .build()
+    }
+
+    #[test]
+    fn behavioral_ordering_and_full_lifecycle_events() {
+        let rev = HistoryTaskRecord::builder()
+            .id("wrk_rev_1")
+            .short_id(43)
+            .name("Address review findings")
+            .kind("revision")
+            .status("done")
+            .parent_task_id("wrk_root")
+            .created_at("1790001500")
+            .updated_at("1790002000")
+            .completed_at("1790002000")
+            .created_via("review")
+            .build();
+
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_rev_1")
+            .root(base_root())
+            .revisions(vec![rev])
+            .executions(vec![
+                HistoryExecutionRecord::builder()
+                    .id("exec_1")
+                    .work_item_id("wrk_root")
+                    .kind("task_implementation")
+                    .status("completed")
+                    .driver("claude")
+                    .model("claude-opus-4-6")
+                    .run_done_outcome("delivered")
+                    .created_at("1790000100")
+                    .started_at("1790000100")
+                    .finished_at("1790000400")
+                    .build(),
+            ])
+            .runs(vec![
+                HistoryRunRecord::builder()
+                    .id("run_1")
+                    .execution_id("exec_1")
+                    .work_item_id("wrk_root")
+                    .execution_kind("task_implementation")
+                    .status("completed")
+                    .driver("claude")
+                    .model("claude-opus-4-6")
+                    .transcript_path("/tmp/transcript-1.jsonl")
+                    .created_at("1790000100")
+                    .started_at("1790000100")
+                    .finished_at("1790000400")
+                    .build(),
+            ])
+            .audit_rows(vec![
+                HistoryAuditRow::builder()
+                    .id(1)
+                    .work_item_id("wrk_root")
+                    .property("pr_url")
+                    .new_value("https://github.com/spinyfin/mono/pull/999")
+                    .actor("engine")
+                    .changed_at("1790000500")
+                    .basis("bind_pr")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(2)
+                    .work_item_id("wrk_root")
+                    .property("pr_head_sha")
+                    .new_value("abcdef1234567890")
+                    .actor("engine")
+                    .changed_at("1790000500")
+                    .basis("bind_pr")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(3)
+                    .work_item_id("wrk_root")
+                    .property("ci_required_state")
+                    .new_value("passed")
+                    .actor("engine")
+                    .changed_at("1790000800")
+                    .basis("merge_poller")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(4)
+                    .work_item_id("wrk_root")
+                    .property("review_guide_viewed")
+                    .new_value(r#"{"version_id":"rgv_1","pr_url":"https://github.com/spinyfin/mono/pull/999","head_sha":"abcdef1234567890"}"#)
+                    .actor("human")
+                    .changed_at("1790001200")
+                    .basis("handle_get_review_guide_content")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(5)
+                    .work_item_id("wrk_root")
+                    .property("merge_intent")
+                    .new_value(r#"{"event":"accepted","intent_id":"mi_1","pr_url":"https://github.com/spinyfin/mono/pull/999","head_sha":"abcdef1234567890"}"#)
+                    .actor("human")
+                    .changed_at("1790002500")
+                    .basis("record_merge_intent_in_tx")
+                    .reason_code("active")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(6)
+                    .work_item_id("wrk_root")
+                    .property("merge_intent")
+                    .new_value(r#"{"event":"deferred","intent_id":"mi_1","pr_url":"https://github.com/spinyfin/mono/pull/999"}"#)
+                    .actor("engine")
+                    .changed_at("1790002600")
+                    .basis("record_waiting_merge_intent")
+                    .reason_code("waiting_for_checks")
+                    .detail("Required CI checks still running")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(7)
+                    .work_item_id("wrk_root")
+                    .property("merge_intent")
+                    .new_value(r#"{"event":"merged","intent_id":"mi_1","pr_url":"https://github.com/spinyfin/mono/pull/999"}"#)
+                    .actor("engine")
+                    .changed_at("1790003000")
+                    .basis("end_merge_intent")
+                    .reason_code("merged")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(8)
+                    .work_item_id("wrk_root")
+                    .property("status")
+                    .old_value("done")
+                    .new_value("archived")
+                    .actor("human")
+                    .changed_at("1790003400")
+                    .basis("archive_work_item")
+                    .build(),
+                HistoryAuditRow::builder()
+                    .id(9)
+                    .work_item_id("wrk_root")
+                    .property("status")
+                    .old_value("archived")
+                    .new_value("done")
+                    .actor("human")
+                    .changed_at("1790003500")
+                    .basis("restore_work_item")
+                    .build(),
+            ])
+            .review_verdicts(vec![
+                HistoryReviewVerdictRecord::builder()
+                    .id("rv_1")
+                    .execution_id("exec_rev")
+                    .work_item_id("wrk_root")
+                    .head_sha("abcdef1234567890")
+                    .findings_count(2)
+                    .revision_warranted(true)
+                    .gate_outcome("changes_requested")
+                    .revision_task_id("wrk_rev_1")
+                    .reviewer_driver("codex")
+                    .created_at("1790001000")
+                    .build(),
+            ])
+            .guide_versions(vec![
+                HistoryGuideVersionRecord::builder()
+                    .id("rgv_1")
+                    .series_id("rgs_1")
+                    .comparison_id("rgc_1")
+                    .attempt_id("rga_1")
+                    .pr_url("https://github.com/spinyfin/mono/pull/999")
+                    .head_sha("abcdef1234567890")
+                    .driver("claude")
+                    .prompt_version("v1")
+                    .generated_at("1790001100")
+                    .build(),
+            ])
+            .operator_questions(vec![
+                HistoryOperatorQuestionRecord::builder()
+                    .id("oq_1")
+                    .work_item_id("wrk_root")
+                    .status("answered")
+                    .question_json(r#"{"question":"Should we keep legacy fallback?"}"#)
+                    .answer_json(r#"{"answer":"Yes, keep unknown times as None"}"#)
+                    .answered_by("human")
+                    .created_at("1790001300")
+                    .answered_at("1790001400")
+                    .build(),
+            ])
+            .build();
+
+        let history = build_work_item_history(&snapshot, true, 1_790_004_000);
+        assert_eq!(history.work_item_id, "wrk_rev_1");
+        assert_eq!(history.root_work_item_id, "wrk_root");
+        assert_eq!(history.summary.revision_count, 1);
+        assert_eq!(history.summary.run_count, 1);
+        assert_eq!(history.summary.elapsed_secs, Some(4_000));
+
+        let kinds: Vec<WorkItemHistoryEventKind> = history.events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                WorkItemHistoryEventKind::WorkItemCreated,
+                WorkItemHistoryEventKind::RunStarted,
+                WorkItemHistoryEventKind::RunFinished,
+                WorkItemHistoryEventKind::PrOpened,
+                WorkItemHistoryEventKind::PrHeadUpdated,
+                WorkItemHistoryEventKind::CiResult,
+                WorkItemHistoryEventKind::ReviewCompleted,
+                WorkItemHistoryEventKind::ReviewGuideGenerated,
+                WorkItemHistoryEventKind::ReviewGuideViewed,
+                WorkItemHistoryEventKind::AttentionRaised,
+                WorkItemHistoryEventKind::DecisionRecorded,
+                WorkItemHistoryEventKind::RevisionCreated,
+                WorkItemHistoryEventKind::RevisionDelivered,
+                WorkItemHistoryEventKind::MergeRequested,
+                WorkItemHistoryEventKind::MergeDeferred,
+                WorkItemHistoryEventKind::PrMerged,
+                WorkItemHistoryEventKind::WorkItemArchived,
+                WorkItemHistoryEventKind::WorkItemRestored,
+            ]
+        );
+
+        // Verify origin link, transcript link, review finding count, guide link, merge deferral reason.
+        let created = &history.events[0];
+        assert!(created.title.contains("Add history timeline"));
+        assert_eq!(created.links[0].kind, WorkItemHistoryLinkKind::Origin);
+
+        let finished = &history.events[2];
+        assert_eq!(finished.duration_secs, Some(300));
+        assert_eq!(finished.outcome.as_deref(), Some("delivered"));
+        assert_eq!(finished.links[0].kind, WorkItemHistoryLinkKind::Transcript);
+
+        let review = &history.events[6];
+        assert!(review.title.contains("codex"));
+        assert!(review.title.contains("2 findings"));
+
+        let guide_viewed = &history.events[8];
+        assert_eq!(guide_viewed.links[0].kind, WorkItemHistoryLinkKind::ReviewGuide);
+        assert_eq!(guide_viewed.links[0].target, "rgv_1");
+
+        let deferred = &history.events[14];
+        assert!(deferred.title.contains("waiting for checks"));
+        assert_eq!(deferred.detail.as_deref(), Some("Required CI checks still running"));
+    }
+
+    #[test]
+    fn unknown_and_malformed_legacy_timestamps_are_never_fabricated() {
+        let root = HistoryTaskRecord::builder()
+            .id("wrk_legacy")
+            .name("Legacy item")
+            .kind("chore")
+            .status("archived")
+            .created_at("not-a-timestamp")
+            .updated_at("also-bad")
+            .created_via("unknown")
+            .pr_url("https://github.com/spinyfin/mono/pull/7")
+            .ci_required_state("passed")
+            .build();
+
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_legacy")
+            .root(root)
+            .audit_rows(vec![
+                HistoryAuditRow::builder()
+                    .id(10)
+                    .work_item_id("wrk_legacy")
+                    .property("ci_required_state")
+                    .new_value("passed")
+                    .actor("engine")
+                    .changed_at("1790099999")
+                    .basis("unknown_legacy")
+                    .age_is_lower_bound(true)
+                    .build(),
+            ])
+            .build();
+
+        let history = build_work_item_history(&snapshot, false, 1_790_100_000);
+        // Elapsed duration cannot be fabricated when created_at is malformed.
+        assert_eq!(history.summary.created_at_epoch_s, None);
+        assert_eq!(history.summary.elapsed_secs, None);
+
+        // Every event has unknown timestamp (None), never fabricated from now or migration time.
+        for ev in &history.events {
+            assert_eq!(ev.occurred_at_epoch_s, None, "event {} fabricated timestamp", ev.id);
+            assert_eq!(ev.occurred_at_rfc3339, None);
+        }
+
+        // Malformed created_at is preserved in technical metadata for debugging.
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.metadata.get("raw_timestamp"), Some(&json!("not-a-timestamp")));
+    }
+
+    #[test]
+    fn reuses_cost_report_builder_for_usd_and_token_aggregation() {
+        let run_a = CostRunRecord::builder()
+            .run_id("run_a")
+            .execution_id("exec_a")
+            .work_item_id("wrk_root")
+            .work_item_name("Ship timeline")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1_790_000_100)
+            .driver("claude")
+            .model("claude-sonnet-5-5")
+            .input_tokens(1_000_000)
+            .output_tokens(100_000)
+            .cache_creation_tokens(0)
+            .cache_read_tokens(0)
+            .build();
+        let run_unmeasured = CostRunRecord::builder()
+            .run_id("run_b")
+            .execution_id("exec_b")
+            .work_item_id("wrk_rev")
+            .work_item_name("Rev")
+            .execution_kind("revision_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1_790_000_200)
+            .driver("claude")
+            .model("claude-sonnet-5-5")
+            .build();
+
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(base_root())
+            .cost_records(vec![run_a, run_unmeasured])
+            .cost_revisions_included(1)
+            .build();
+
+        let history = build_work_item_history(&snapshot, true, 1_790_001_000);
+        assert_eq!(history.summary.cost.revisions_included, 1);
+        assert_eq!(history.summary.cost.overall.runs_measured, 1);
+        assert_eq!(history.summary.cost.overall.runs_unmeasured, 1);
+        assert_eq!(history.summary.cost.overall.total_tokens, 1_100_000);
+        assert!(
+            history.summary.cost.overall.estimated_usd.is_some_and(|usd| usd > 0.0),
+            "expected positive USD estimate for priced model"
+        );
+    }
+}

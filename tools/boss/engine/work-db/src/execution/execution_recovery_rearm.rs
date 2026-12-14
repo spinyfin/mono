@@ -683,6 +683,9 @@ mod tests {
             "deferred",
             "pr_mergeable_state",
             "ci_required_state",
+            "pr_url",
+            "pr_head_sha",
+            "deleted_at",
         ] {
             conn.execute_batch(&format!(
                 "DROP TRIGGER IF EXISTS task_status_audit_insert_{property};

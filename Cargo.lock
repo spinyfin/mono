@@ -867,6 +867,7 @@ dependencies = [
  "boss-trunk-client",
  "boss-usage-report",
  "boss-work-db",
+ "boss-work-item-history",
  "boss-worker-processes",
  "chrono",
  "fs4",
@@ -2573,6 +2574,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "boss-work-item-history"
+version = "0.1.0"
+dependencies = [
+ "boss-cost-report",
+ "boss-engine-storage-values",
+ "boss-protocol",
+ "chrono",
+ "serde_json",
 ]
 
 [[package]]

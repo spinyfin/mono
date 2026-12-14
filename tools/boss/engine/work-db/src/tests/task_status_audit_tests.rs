@@ -396,6 +396,9 @@ fn upgrading_existing_tasks_backfills_once_and_preserves_known_dispatch_age() {
             "deferred",
             "pr_mergeable_state",
             "ci_required_state",
+            "pr_url",
+            "pr_head_sha",
+            "deleted_at",
         ] {
             conn.execute_batch(&format!(
                 "DROP TRIGGER task_status_audit_insert_{property}; DROP TRIGGER task_status_audit_update_{property};"
@@ -436,12 +439,13 @@ fn upgrading_existing_tasks_backfills_once_and_preserves_known_dispatch_age() {
             .unwrap();
         } else {
             conn.execute(
-                "DELETE FROM schema_migrations WHERE id IN (?1, ?2, ?3, ?4)",
+                "DELETE FROM schema_migrations WHERE id IN (?1, ?2, ?3, ?4, ?5)",
                 [
                     task_status_audit::MIGRATION_ID,
                     task_status_audit::DEFERRED_MIGRATION_ID,
                     task_status_audit::EXECUTION_ABANDON_MIGRATION_ID,
                     task_status_audit::PR_OBSERVATION_MIGRATION_ID,
+                    task_status_audit::HISTORY_OBSERVATION_MIGRATION_ID,
                 ],
             )
             .unwrap();
@@ -1636,6 +1640,9 @@ fn upgrading_keeps_old_ledger_rows_unattributed_and_records_new_abandonments() {
         "deferred",
         "pr_mergeable_state",
         "ci_required_state",
+        "pr_url",
+        "pr_head_sha",
+        "deleted_at",
     ] {
         conn.execute_batch(&format!(
             "DROP TRIGGER task_status_audit_insert_{property}; DROP TRIGGER task_status_audit_update_{property};"
@@ -1671,10 +1678,11 @@ fn upgrading_keeps_old_ledger_rows_unattributed_and_records_new_abandonments() {
     conn.execute("UPDATE tasks SET autostart = 1 WHERE id = ?1", [&chore.id])
         .unwrap();
     conn.execute(
-        "DELETE FROM schema_migrations WHERE id IN (?1, ?2)",
+        "DELETE FROM schema_migrations WHERE id IN (?1, ?2, ?3)",
         [
             task_status_audit::EXECUTION_ABANDON_MIGRATION_ID,
             task_status_audit::PR_OBSERVATION_MIGRATION_ID,
+            task_status_audit::HISTORY_OBSERVATION_MIGRATION_ID,
         ],
     )
     .unwrap();

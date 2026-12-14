@@ -10,7 +10,10 @@ rust_library(
     crate_name = "boss_cost_report",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/core:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/work-item-history:__pkg__",
+    ],
     deps = [
         "//tools/boss/engine/cost-pricing",
         "//tools/boss/engine/feature-flags",
