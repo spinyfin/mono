@@ -74,6 +74,20 @@ fn assignment(conn: &Connection, execution_id: &str) -> Result<Option<Assignment
     if !remediates_review_findings(execution.kind) {
         return Ok(None);
     }
+    if let Some((verdict_id, finding_ids)) =
+        crate::review::non_blocking_finding_routing::routed_assignment_for_work_item(conn, &execution.work_item_id)?
+    {
+        if finding_ids.is_empty() {
+            return Ok(None);
+        }
+        let root = chain_root(conn, &execution.work_item_id)?;
+        let pr_url = query_task(conn, &root)?.and_then(|task| task.pr_url);
+        return Ok(Some(Assignment {
+            verdict_id,
+            finding_ids,
+            pr_url,
+        }));
+    }
     let mut stmt = conn.prepare(
         "SELECT v.id, p.payload_json FROM pr_review_verdicts v
          JOIN worker_proposals p ON p.id = v.proposal_id

@@ -2,6 +2,7 @@
 
 pub(crate) mod light_review_fallback;
 pub(crate) mod merge_review_admission_policy;
+pub(crate) mod non_blocking_finding_routing;
 pub(crate) mod review_badge;
 pub(crate) mod review_batch_member_lookup;
 pub(crate) mod review_batch_quota;
@@ -22,6 +23,10 @@ pub(crate) mod review_verdict_apply;
 pub(crate) mod review_verdicts;
 pub(crate) mod review_yield_db;
 
+pub use non_blocking_finding_routing::{
+    NonBlockingReviewFindingsView, NonBlockingRoutingRejection, RouteNonBlockingFindingsInput,
+    RouteNonBlockingFindingsOutcome,
+};
 pub use review_batch_quota::ReviewBatchQuotaReconcileOutcome;
 pub use review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS;
 pub use review_batches::{

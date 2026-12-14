@@ -149,7 +149,13 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::ExecutionTranscript { .. } => on_heap(|| executions::handle_execution_transcript(ctx, r)),
         r @ FrontendRequest::FeatureFlagCleanup { .. } => on_heap(|| engine_meta::flag_cleanup::handle(ctx, r)),
         r @ FrontendRequest::FindWorkItemsByPr { .. } => on_heap(|| work_items::handle_find_work_items_by_pr(ctx, r)),
+        r @ FrontendRequest::FixNonBlockingReviewFindings { .. } => {
+            on_heap(|| non_blocking_review_routing::handle_fix_non_blocking_review_findings(ctx, r))
+        }
         r @ FrontendRequest::FocusWorkerPane { .. } => on_heap(|| panes::handle_focus_worker_pane(ctx, r)),
+        r @ FrontendRequest::FollowUpNonBlockingReviewFindings { .. } => {
+            on_heap(|| non_blocking_review_routing::handle_follow_up_non_blocking_review_findings(ctx, r))
+        }
         r @ FrontendRequest::GatekeeperBossBug { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::GenerateReviewGuide { .. } => {
             on_heap(|| review_guide::handle_generate_review_guide(ctx, r))
@@ -202,6 +208,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetGatekeeperEvent { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::GetHost { .. } => on_heap(|| hosts::handle_get_host(ctx, r)),
         r @ FrontendRequest::GetIdea { .. } => on_heap(|| ideas::handle_get_idea(ctx, r)),
+        r @ FrontendRequest::GetNonBlockingReviewFindings { .. } => {
+            on_heap(|| non_blocking_review_routing::handle_get_non_blocking_review_findings(ctx, r))
+        }
         r @ FrontendRequest::GetOffsiteBackup => on_heap(|| engine_meta::handle_get_offsite_backup(ctx, r)),
         r @ FrontendRequest::GetPrBody { .. } => on_heap(|| pr_status::handle_get_pr_body(ctx, r)),
         r @ FrontendRequest::GetPrChecks { .. } => on_heap(|| pr_status::handle_get_pr_checks(ctx, r)),
