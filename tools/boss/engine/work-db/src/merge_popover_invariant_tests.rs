@@ -58,6 +58,8 @@ const COMPARISON_FAILURES: &[&str] = &[
     "invalid or truncated unified diff response",
     "unified diff fallback is unavailable",
     "Patchless renames lack complete content and file mode evidence.",
+    "rename pairing is ambiguous for src/area/feature.rs: multiple files with the same contents could be the rename, and GitHub did not choose a unique pairing",
+    "could not compare renamed file src/area/feature.rs: contents changed without a text patch",
     "Could not serialize the PR comparison: key must be a string",
     "The approved and repaired patches are too large to compare automatically (912345 bytes).",
     "The approved and repaired patches are too large to compare automatically (912345 bytes). (src/a.rs, src/b.rs)",
@@ -1133,8 +1135,25 @@ fn every_comparison_failure_is_restated_in_plain_words() {
         )
     );
     assert_eq!(
-        plain_repair_cause(COMPARISON_FAILURES[14]).as_deref(),
+        plain_repair_cause(
+            "The approved and repaired patches are too large to compare automatically (912345 bytes). (src/a.rs, src/b.rs)"
+        )
+        .as_deref(),
         Some("The changes are too large to compare automatically. Files that differ: src/a.rs, src/b.rs.")
+    );
+    assert_eq!(
+        plain_repair_cause(
+            "rename pairing is ambiguous for src/area/feature.rs: multiple files with the same contents could be the rename, and GitHub did not choose a unique pairing"
+        )
+        .as_deref(),
+        Some(
+            "The rename of src/area/feature.rs could not be matched automatically. The approved change and the repair paired it differently, and the contents cannot tell which pairing is right."
+        )
+    );
+    assert_eq!(
+        plain_repair_cause("could not compare renamed file src/area/feature.rs: contents changed without a text patch")
+            .as_deref(),
+        Some("The renamed file src/area/feature.rs changed in a way Boss could not compare automatically.")
     );
 }
 

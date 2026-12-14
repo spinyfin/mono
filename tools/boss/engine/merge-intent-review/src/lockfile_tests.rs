@@ -1034,7 +1034,10 @@ async fn rename_into_lockfile_path_is_never_treated_as_generated_lockfile() {
     let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
-    assert!(matches!(verdict, Decision::NeedsReview(detail) if detail.contains("Patchless renames")));
+    assert!(
+        matches!(verdict, Decision::Equivalent(_)),
+        "a rename into a lockfile path is compared as a rename, not regenerated: {verdict:?}"
+    );
     assert!(verifier.requests.lock().unwrap().is_empty());
 }
 

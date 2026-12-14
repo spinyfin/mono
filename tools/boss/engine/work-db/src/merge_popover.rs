@@ -1643,6 +1643,18 @@ fn plain_repair_cause(cause: &str) -> Option<String> {
     if let Some(path) = named("refusing unsafe lockfile path ") {
         return Some(format!("The generated lockfile {path} could not be checked safely."));
     }
+    if let Some(rest) = named("rename pairing is ambiguous for ") {
+        let path = rest.split(':').next().unwrap_or(rest).trim();
+        return Some(format!(
+            "The rename of {path} could not be matched automatically. The approved change and the repair paired it differently, and the contents cannot tell which pairing is right."
+        ));
+    }
+    if let Some(rest) = named("could not compare renamed file ") {
+        let path = rest.split(':').next().unwrap_or(rest).trim();
+        return Some(format!(
+            "The renamed file {path} changed in a way Boss could not compare automatically."
+        ));
+    }
     if lower.starts_with("the approved and repaired patches are too large to compare automatically") {
         // The files that differ follow the size when the comparison got that far.
         let files = cause

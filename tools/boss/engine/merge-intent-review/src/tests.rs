@@ -945,31 +945,35 @@ fn normalization_preserves_content_carriage_returns() {
 }
 
 #[tokio::test]
-async fn patchless_renames_require_review_even_with_matching_blob_identity() {
-    for repaired_sha in ["approved-blob", "changed-blob"] {
-        let mut before = diff("base", "");
-        before["files"][0]["status"] = json!("renamed");
-        before["files"][0]["previous_filename"] = json!("old/feature.rs");
-        before["files"][0]["patch"] = serde_json::Value::Null;
-        before["files"][0]["sha"] = json!("approved-blob");
-        let mut after = before.clone();
-        after["files"][0]["sha"] = json!(repaired_sha);
-        let comparison = RangeDiff::new(
-            source::parse_diff(&before, "approved").unwrap(),
-            source::parse_diff(&after, "repaired").unwrap(),
-        );
-        let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
-        assert!(matches!(
-            assess_comparison(&comparison, &model).await.unwrap(),
-            Decision::NeedsReview(_)
-        ));
-        assert!(model.prompts.lock().unwrap().is_empty());
-        after["files"][0]["sha"] = serde_json::Value::Null;
-        assert!(matches!(
-            source::parse_diff(&after, "repaired"),
-            Err(SourceError::Incomplete(_))
-        ));
-    }
+async fn patchless_renames_with_matching_blob_identity_are_equivalent() {
+    let mut before = diff("base", "");
+    before["files"][0]["status"] = json!("renamed");
+    before["files"][0]["previous_filename"] = json!("old/feature.rs");
+    before["files"][0]["patch"] = serde_json::Value::Null;
+    before["files"][0]["sha"] = json!("approved-blob");
+    let comparison = RangeDiff::new(
+        source::parse_diff(&before, "approved").unwrap(),
+        source::parse_diff(&before, "repaired").unwrap(),
+    );
+    let model = reviewer("needs_review", "must not be called", &["src/feature.rs"]);
+    assert!(matches!(
+        assess_comparison(&comparison, &model).await.unwrap(),
+        Decision::Equivalent(_)
+    ));
+    assert!(model.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_patchless_rename_still_requires_a_blob_sha() {
+    let mut after = diff("base", "");
+    after["files"][0]["status"] = json!("renamed");
+    after["files"][0]["previous_filename"] = json!("old/feature.rs");
+    after["files"][0]["patch"] = serde_json::Value::Null;
+    after["files"][0]["sha"] = serde_json::Value::Null;
+    assert!(matches!(
+        source::parse_diff(&after, "repaired"),
+        Err(SourceError::Incomplete(_))
+    ));
 }
 
 #[tokio::test]

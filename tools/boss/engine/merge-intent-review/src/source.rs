@@ -367,7 +367,7 @@ fn parse_raw_diff(value: &Value, head: &str) -> Result<RawDiff, SourceError> {
         .map_err(SourceError::incomplete)?;
     let mut entries = Vec::with_capacity(inventory.len());
     for file in inventory {
-        if file.status == "renamed"
+        if is_rename_or_copy(&file.status)
             && file
                 .previous_filename
                 .as_deref()
@@ -418,7 +418,7 @@ fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
         }
         let patch = match file.patch {
             _ if entry.binary.is_some() => String::new(),
-            None if file.status == "renamed" && file.additions == 0 && file.deletions == 0 => String::new(),
+            None if is_pure_rename_or_copy(&file) => String::new(),
             Some(patch) => boss_engine_unified_patch::normalize(
                 &patch,
                 Some(boss_engine_unified_patch::ExpectedCounts {
@@ -458,6 +458,14 @@ fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
 #[cfg(test)]
 pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceError> {
     finalize_raw_diff(parse_raw_diff(value, head)?)
+}
+
+fn is_rename_or_copy(status: &str) -> bool {
+    matches!(status, "renamed" | "copied")
+}
+
+fn is_pure_rename_or_copy(file: &boss_github::pr_files::PrFileInventoryEntry) -> bool {
+    is_rename_or_copy(&file.status) && file.additions == 0 && file.deletions == 0
 }
 
 fn is_eligible_lockfile_entry(entry: &RawEntry) -> bool {
@@ -666,9 +674,7 @@ async fn populate_missing_patches_from_diff(
         Err(SourceError::Incomplete(_))
             if !recover_text
                 || raw.entries.iter().all(|entry| {
-                    entry.file.patch.is_some()
-                        || entry.binary.is_some()
-                        || (entry.file.status == "renamed" && entry.file.additions == 0 && entry.file.deletions == 0)
+                    entry.file.patch.is_some() || entry.binary.is_some() || is_pure_rename_or_copy(&entry.file)
                 }) =>
         {
             return Ok(());
