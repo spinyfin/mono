@@ -399,9 +399,28 @@ fn finish_dependency_gate(
 
 fn has_succeeded_ci_retry_in_tx(conn: &Connection, event_id: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions a
-         WHERE a.gatekeeper_event_id = ?1 AND a.action_kind = 'retry_ci_job'
-         AND json_extract(a.detail_json, '$.status') = 'succeeded')",
+        "SELECT EXISTS (
+             SELECT 1 FROM gatekeeper_actions a
+              WHERE a.gatekeeper_event_id = ?1
+                AND a.action_kind = 'retry_ci_job'
+                AND json_extract(a.detail_json, '$.status') = 'succeeded'
+         ) AND NOT EXISTS (
+             SELECT 1 FROM gatekeeper_actions a
+              WHERE a.gatekeeper_event_id = ?1
+                AND a.action_kind = 'retry_ci_job'
+                AND COALESCE(json_extract(a.detail_json, '$.status'), 'pending') != 'succeeded'
+                AND NOT EXISTS (
+                    SELECT 1 FROM gatekeeper_actions b
+                     WHERE b.gatekeeper_event_id = a.gatekeeper_event_id
+                       AND b.action_kind = 'retry_ci_job'
+                       AND b.rowid > a.rowid
+                       AND json_extract(b.detail_json, '$.status') = 'succeeded'
+                       AND LOWER(COALESCE(json_extract(b.detail_json, '$.pr_url'), ''))
+                           = LOWER(COALESCE(json_extract(a.detail_json, '$.pr_url'), ''))
+                       AND LOWER(COALESCE(json_extract(b.detail_json, '$.job_key'), ''))
+                           = LOWER(COALESCE(json_extract(a.detail_json, '$.job_key'), ''))
+                )
+         )",
         [event_id],
         |row| row.get(0),
     )?)
@@ -415,7 +434,7 @@ fn ci_retry_matches_answer(answer_type: &OperatorAnswerType, answer: &OperatorAn
         (OperatorAnswerType::YesNo, OperatorAnswer::YesNo { value: true }) => true,
         (OperatorAnswerType::MultipleChoice { .. }, OperatorAnswer::MultipleChoice { value }) => answer_type
             .choice_disposition(value)
-            .is_some_and(|disposition| disposition.effect() == ChoiceDispositionEffect::Resume),
+            .is_some_and(|disposition| disposition == ChoiceDisposition::RetryCi),
         _ => false,
     }
 }
@@ -572,10 +591,10 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
 
 /// Withdraw a pending question when an audited `retry_ci_job` action in this
 /// gatekeeper turn already performed the infrastructure CI re-run. Accepts
-/// unbound Yes/No cards and MultipleChoice cards offering at least one
-/// resume-effect option (`retry_ci`, `resume`, `restart`), while preserving
-/// owner-only cards (file-count bypass, complete-on-yes, bound `--on-answer`
-/// actions, per-finding review cards, and cards offering only park/archive).
+/// unbound Yes/No cards and MultipleChoice cards offering a `retry_ci` option,
+/// while preserving owner-only and non-CI cards (file-count bypass,
+/// complete-on-yes, bound `--on-answer` actions, per-finding review cards,
+/// non-CI resume/product-choice cards, and cards offering only park/archive).
 fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
     if !infra_ci_rerun_enabled(conn)? {
         return withdraw_unbound_question(conn, event);
@@ -600,7 +619,7 @@ fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::Ga
         OperatorAnswerType::YesNo => true,
         OperatorAnswerType::MultipleChoice { options, .. } => options
             .iter()
-            .any(|option| option.disposition.effect() == ChoiceDispositionEffect::Resume),
+            .any(|option| option.disposition == ChoiceDisposition::RetryCi),
         _ => false,
     };
     if !withdrawable {
@@ -671,6 +690,81 @@ impl WorkDb {
             params![INFRA_CI_RERUN_METADATA_KEY, enabled.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Read the mirrored `bg_coordinator_infra_ci_rerun` kill switch from the
+    /// transactional read model (defaults to `true` when absent).
+    pub fn bg_coordinator_infra_ci_rerun_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        infra_ci_rerun_enabled(&conn)
+    }
+
+    /// Whether resolving `binding` with `resolution` would take the CI-retry
+    /// question-withdrawal path (used by the async handler to verify no
+    /// current required CI check remains failed without a succeeded retry).
+    pub fn is_ci_retry_withdrawal_candidate(
+        &self,
+        binding: &GatekeeperBinding,
+        resolution: &GatekeeperResolution,
+    ) -> Result<bool> {
+        let conn = self.connect()?;
+        if !infra_ci_rerun_enabled(&conn)? {
+            return Ok(false);
+        }
+        let Ok(event) = crate::gatekeeper_guard::load_event(&conn, &binding.event_id) else {
+            return Ok(false);
+        };
+        if event.trigger_kind == GatekeeperTriggerKind::FollowupProposals || event.trigger_kind.is_ci_judgement() {
+            return Ok(false);
+        }
+        let has_any_retry: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+              WHERE gatekeeper_event_id = ?1 AND action_kind = 'retry_ci_job')",
+            [&event.id],
+            |row| row.get(0),
+        )?;
+        if !has_any_retry {
+            return Ok(false);
+        }
+        match resolution {
+            GatekeeperResolution::Answer { answer: None } => {
+                let linked: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM work_item_dependencies d
+                     JOIN tasks t ON t.id = d.prerequisite_id WHERE d.dependent_id = ?1 AND d.relation = 'blocks'
+                     AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'cancelled')
+                     AND EXISTS (SELECT 1 FROM gatekeeper_actions a WHERE a.gatekeeper_event_id = ?2
+                         AND a.action_kind = 'add_dependency' AND a.target_id = ?1))",
+                    params![event.work_item_id, event.id],
+                    |row| row.get(0),
+                )?;
+                Ok(!linked)
+            }
+            GatekeeperResolution::Answer { answer: Some(answer) } => {
+                let Some(id) = event.operator_question_id.as_deref() else {
+                    return Ok(false);
+                };
+                let Some(record) = conn
+                    .query_row(
+                        &format!("{} WHERE id = ?1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
+                        [id],
+                        crate::mappers::map_question,
+                    )
+                    .optional()?
+                else {
+                    return Ok(false);
+                };
+                if record.status != OperatorQuestionStatus::PendingGatekeeper
+                    || record.gatekeeper_event_id.as_deref() != Some(&event.id)
+                {
+                    return Ok(false);
+                }
+                Ok(
+                    ci_retry_matches_answer(&record.question.answer_type, answer, record.complete_item_on_yes)
+                        && !has_bound_proposal_answer_actions(&conn, &event)?,
+                )
+            }
+            _ => Ok(false),
+        }
     }
 
     pub fn gatekeeper_event_detail(&self, event_id: &str) -> Result<GatekeeperEventDetail> {
@@ -1366,13 +1460,13 @@ impl WorkDb {
                     if answer_type.file_count_bypass().is_some() || record.complete_item_on_yes
                         || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
                         || disposition_requires_human {
-                        let wants_retry_or_resume = match &answer {
+                        let wants_retry_ci = match &answer {
                             OperatorAnswer::MultipleChoice { value } => answer_type
                                 .choice_disposition(value)
-                                .is_some_and(|d| d.effect() == ChoiceDispositionEffect::Resume),
+                                .is_some_and(|d| d == ChoiceDisposition::RetryCi),
                             _ => false,
                         };
-                        let message = if disposition_requires_human && wants_retry_or_resume && infra_ci_rerun_enabled(tx)? {
+                        let message = if disposition_requires_human && wants_retry_ci && infra_ci_rerun_enabled(tx)? {
                             "Bypasses and owner dispositions require the human. If this card recommends re-running \
                              infrastructure-failed CI checks on the PR, inspect the failing checks with `bossctl ci log` \
                              and trigger the re-run first with `bossctl ci retry --pr <pr> --reason \"...\"`, then resolve \

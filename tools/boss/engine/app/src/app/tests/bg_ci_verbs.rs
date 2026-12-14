@@ -52,6 +52,8 @@ struct ReaderBehavior {
     ci_in_flight: bool,
     #[builder(default)]
     per_job_logs: std::collections::HashMap<String, String>,
+    #[builder(default)]
+    fail_retry_job_ids: std::collections::HashSet<String>,
     on_retry: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -97,6 +99,10 @@ impl CiLogReader for StubCiLogReader {
             std::future::pending::<()>().await;
         }
         anyhow::ensure!(!self.behavior.retry_error, "provider refused retry");
+        anyhow::ensure!(
+            !self.behavior.fail_retry_job_ids.contains(job_id),
+            "provider refused retry for {job_id}"
+        );
         anyhow::ensure!(!self.behavior.retry_not_allowed, "job is not retryable");
         Ok(format!("https://buildkite.com/spinyfin/mono/builds/500#{job_id}-retry"))
     }
@@ -1824,4 +1830,293 @@ async fn non_infra_failure_and_mixed_failures_refuse_blanket_retry_and_follow_es
         .await;
     assert_eq!(withdraw_off["type"], "gatekeeper_rejected", "{withdraw_off}");
     assert_eq!(withdraw_off["reason"], "human_only", "{withdraw_off}");
+}
+
+#[tokio::test]
+async fn shared_step_key_jobs_are_all_classified_locked_once_and_retried_in_one_reservation() {
+    // 1. Two distinct jobs sharing `step_key = "bazel-build-test"` where the
+    //    second job is deterministic: omitting `--job` must NOT drop the
+    //    second job by `job_key`; it must classify both and refuse with 0 retries.
+    let mut logs = std::collections::HashMap::new();
+    logs.insert("job-par-1".into(), DISK_FULL_LOG.into());
+    logs.insert("job-par-2".into(), DETERMINISTIC_TEST_LOG.into());
+    let fx_mixed_shared = BgCiFixture::with_behavior(
+        DISK_FULL_LOG,
+        vec![
+            bk_failure("buildkite/mono/bazel-build-test (1)", "job-par-1"),
+            bk_failure("buildkite/mono/bazel-build-test (2)", "job-par-2"),
+        ],
+        vec![
+            bk_job("job-par-1", "bazel-build-test", "rascal", 36),
+            bk_job("job-par-2", "bazel-build-test", "empiricist", 1),
+        ],
+        Arc::new(ReaderBehavior {
+            per_job_logs: logs,
+            ..Default::default()
+        }),
+    );
+    let refused = fx_mixed_shared
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "reason": "Must classify both parallel jobs sharing a step key"
+        }))
+        .await;
+    assert_eq!(refused["type"], "gatekeeper_rejected", "{refused}");
+    assert_eq!(refused["reason"], "non_infra_failure", "{refused}");
+    assert_eq!(
+        fx_mixed_shared.retry_calls.load(Ordering::SeqCst),
+        0,
+        "deterministic sibling with shared step_key must block the whole batch"
+    );
+
+    // 2. Two distinct infra jobs sharing `step_key = "bazel-build-test"`:
+    //    acquires the key lock once (no deadlock), reserves once for the batch,
+    //    retries both provider job ids, and allows withdrawing the CI rerun card.
+    let fx_shared_infra = BgCiFixture::new(
+        DISK_FULL_LOG,
+        vec![
+            bk_failure("buildkite/mono/bazel-build-test (1)", "job-par-a"),
+            bk_failure("buildkite/mono/bazel-build-test (2)", "job-par-b"),
+        ],
+        vec![
+            bk_job("job-par-a", "bazel-build-test", "rascal", 36),
+            bk_job("job-par-b", "bazel-build-test", "rascal", 36),
+        ],
+    );
+    let parent_id = seed_progression_rerun_question(&fx_shared_infra, "gk_shared_1", "oq_shared_1", "spawn-shared-1");
+    let retried = fx_shared_infra
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "reason": "Both parallel jobs hit ENOSPC"
+        }))
+        .await;
+    assert_eq!(retried["type"], "ci_job_retried", "{retried}");
+    assert_eq!(fx_shared_infra.retry_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *fx_shared_infra.retried_job_ids.lock().unwrap(),
+        vec!["job-par-a".to_owned(), "job-par-b".to_owned()]
+    );
+    let actions = fx_shared_infra
+        .state
+        .work_db
+        .list_gatekeeper_actions_for_event("gk_shared_1")
+        .unwrap();
+    let retry_actions: Vec<_> = actions
+        .iter()
+        .filter(|a| a.action_kind == GatekeeperActionKind::RetryCiJob)
+        .collect();
+    assert_eq!(
+        retry_actions.len(),
+        1,
+        "shared step_key batch must reserve once per key"
+    );
+    let detail: Value = serde_json::from_str(&retry_actions[0].detail_json).unwrap();
+    assert_eq!(detail["status"], "succeeded");
+    assert_eq!(detail["job_ids"], json!(["job-par-a", "job-par-b"]));
+
+    let resolved = fx_shared_infra
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_shared_1",
+            "outcome": placeholder_outcome("Retried both parallel infra jobs"),
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(resolved["type"], "gatekeeper_event", "{resolved}");
+    let questions = fx_shared_infra
+        .state
+        .work_db
+        .list_operator_questions(&parent_id)
+        .unwrap();
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Withdrawn);
+}
+
+#[tokio::test]
+async fn second_target_provider_failure_or_unretried_check_refuses_question_withdrawal() {
+    // 1. Two infra targets: first succeeds, second fails at Buildkite.
+    //    Resolving with `--outcome answer` must NOT withdraw the pending card.
+    let mut fail_ids = std::collections::HashSet::new();
+    fail_ids.insert("job-second-fail".to_owned());
+    let fx = BgCiFixture::with_behavior(
+        DISK_FULL_LOG,
+        vec![
+            bk_failure("buildkite/mono/bazel-build-test", "job-first-ok"),
+            bk_failure("buildkite/mono/checks", "job-second-fail"),
+        ],
+        vec![
+            bk_job("job-first-ok", "bazel-build-test", "rascal", 36),
+            bk_job("job-second-fail", "checks", "rascal", 36),
+        ],
+        Arc::new(ReaderBehavior {
+            fail_retry_job_ids: fail_ids,
+            ..Default::default()
+        }),
+    );
+    let parent_id = seed_progression_rerun_question(&fx, "gk_partial_1", "oq_partial_1", "spawn-partial-1");
+    let retry_reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "reason": "Re-run both infra checks"
+        }))
+        .await;
+    assert_eq!(retry_reply["type"], "work_error", "{retry_reply}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 2);
+
+    let withdraw_attempt = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_partial_1",
+            "outcome": placeholder_outcome("Attempt withdrawal after partial failure"),
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(withdraw_attempt["type"], "gatekeeper_rejected", "{withdraw_attempt}");
+    assert_eq!(withdraw_attempt["reason"], "invalid_resolution", "{withdraw_attempt}");
+    let questions = fx.state.work_db.list_operator_questions(&parent_id).unwrap();
+    assert_eq!(
+        questions[0].status,
+        boss_protocol::OperatorQuestionStatus::PendingGatekeeper,
+        "partial retry failure must keep the pending question intact"
+    );
+
+    // 2. Two failed checks where the coordinator explicitly retries only ONE
+    //    (`--job bazel-build-test`), leaving the second check failed with no retry:
+    //    withdrawal must be refused.
+    let mut mixed_logs = std::collections::HashMap::new();
+    mixed_logs.insert("job-one-ok".into(), DISK_FULL_LOG.into());
+    mixed_logs.insert("job-two-det".into(), DETERMINISTIC_TEST_LOG.into());
+    let fx_unretried = BgCiFixture::with_behavior(
+        DISK_FULL_LOG,
+        vec![
+            bk_failure("buildkite/mono/bazel-build-test", "job-one-ok"),
+            bk_failure("buildkite/mono/checks", "job-two-det"),
+        ],
+        vec![
+            bk_job("job-one-ok", "bazel-build-test", "rascal", 36),
+            bk_job("job-two-det", "checks", "empiricist", 1),
+        ],
+        Arc::new(ReaderBehavior {
+            per_job_logs: mixed_logs,
+            ..Default::default()
+        }),
+    );
+    let parent_id_2 = seed_progression_rerun_question(&fx_unretried, "gk_unretried_1", "oq_unretried_1", "spawn-u-1");
+    let single_retry = fx_unretried
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "Retried only the infra check"
+        }))
+        .await;
+    assert_eq!(single_retry["type"], "ci_job_retried", "{single_retry}");
+    let withdraw_with_unretried = fx_unretried
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_unretried_1",
+            "outcome": placeholder_outcome("Attempt withdrawal with second check still failed"),
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(
+        withdraw_with_unretried["type"], "gatekeeper_rejected",
+        "{withdraw_with_unretried}"
+    );
+    assert_eq!(
+        withdraw_with_unretried["reason"], "invalid_resolution",
+        "{withdraw_with_unretried}"
+    );
+    assert!(
+        withdraw_with_unretried["message"]
+            .as_str()
+            .unwrap()
+            .contains("job-two-det"),
+        "{withdraw_with_unretried}"
+    );
+    let questions_2 = fx_unretried
+        .state
+        .work_db
+        .list_operator_questions(&parent_id_2)
+        .unwrap();
+    assert_eq!(
+        questions_2[0].status,
+        boss_protocol::OperatorQuestionStatus::PendingGatekeeper
+    );
+}
+
+#[tokio::test]
+async fn non_ci_multiple_choice_resume_card_cannot_be_withdrawn_by_ci_retry() {
+    let fx = BgCiFixture::new(
+        DISK_FULL_LOG,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-non-ci")],
+        vec![bk_job("job-non-ci", "bazel-build-test", "rascal", 36)],
+    );
+    let parent_id = seed_progression_rerun_question(&fx, "gk_non_ci_1", "oq_non_ci_1", "spawn-non-ci-1");
+    // Replace the pending question with a non-CI product-choice MultipleChoice
+    // card offering a `Resume` option and a `Park` option (no `RetryCi`).
+    let product_question = boss_protocol::OperatorQuestion {
+        text: "Which rollout strategy should the migration use?".into(),
+        explanation: "Context:\nTwo rollout strategies exist for the schema migration.\nGradual:\nRolls out in phases.\nPark it:\nPauses the work item.\nRecommendation:\nGradual reduces risk.".into(),
+        answer_type: boss_protocol::OperatorAnswerType::multiple_choice(vec![
+            boss_protocol::OperatorChoiceOption::resume("Gradual"),
+            boss_protocol::OperatorChoiceOption::park("Park it"),
+        ]),
+    };
+    let product_question_json = serde_json::to_string(&product_question).unwrap();
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = 'oq_non_ci_1'",
+            params![parent_id, product_question_json],
+        )
+        .unwrap();
+
+    // Even after a succeeded CI retry in this event, neither `--outcome answer`
+    // nor `--outcome answer --answer "Gradual"` may withdraw the non-CI card.
+    let retry_reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "Retried unrelated disk-full CI job"
+        }))
+        .await;
+    assert_eq!(retry_reply["type"], "ci_job_retried", "{retry_reply}");
+
+    let bare_withdraw = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_non_ci_1",
+            "outcome": placeholder_outcome("Attempt to withdraw non-CI product choice via CI retry"),
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(bare_withdraw["type"], "gatekeeper_rejected", "{bare_withdraw}");
+    assert_eq!(bare_withdraw["reason"], "human_only", "{bare_withdraw}");
+
+    let answered_withdraw = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_non_ci_1",
+            "outcome": placeholder_outcome("Attempt to answer non-CI product choice via CI retry"),
+            "resolution": {
+                "outcome": "answer",
+                "answer": {"kind": "multiple_choice", "value": "Gradual"}
+            }
+        }))
+        .await;
+    assert_eq!(answered_withdraw["type"], "gatekeeper_rejected", "{answered_withdraw}");
+    assert_eq!(answered_withdraw["reason"], "human_only", "{answered_withdraw}");
+
+    let questions = fx.state.work_db.list_operator_questions(&parent_id).unwrap();
+    assert_eq!(
+        questions[0].status,
+        boss_protocol::OperatorQuestionStatus::PendingGatekeeper,
+        "non-CI MultipleChoice resume card must remain pending"
+    );
 }

@@ -338,6 +338,7 @@ pub fn compose_turn_prompt(
         .to_string(),
     );
 
+    let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
     let instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
@@ -351,7 +352,7 @@ pub fn compose_turn_prompt(
          and single-PR projects as chores, and supply the required shape assessment flags. Include each shape check \
          in the outcome reason, then close the event with \
          `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`."
-    } else {
+    } else if infra_ci_rerun_enabled {
         "Evaluate this event and resolve it through boss gatekeeper resolve. \
          Questions whose only sensible answer is a safe, reversible, mechanical retry must not reach the owner: \
          when an event or pending question recommends restarting or re-running failed CI checks on the PR, inspect \
@@ -359,6 +360,15 @@ pub fn compose_turn_prompt(
          yourself with `bossctl ci retry --pr <repo#n> [--job <name>] --reason \"<infrastructure cause>\"` when \
          infrastructure-classified, and resolve with `--outcome answer` (escalating only if the per-head retry \
          bound is exhausted or the failure is non-infrastructure or ambiguous)."
+    } else {
+        "Evaluate this event and resolve it through boss gatekeeper resolve. \
+         OVERRIDE OF SYSTEM_PROMPT CI-RERUN GUIDANCE: `bg_coordinator_infra_ci_rerun` is currently OFF. \
+         Do NOT trigger `bossctl ci retry` to withdraw `operator_question` or multiple-choice cards (the engine \
+         refuses multiple-choice withdrawal as `human_only` while this kill switch is off); if answering a \
+         multiple-choice card is refused as `human_only`, forward it to the owner. For `live_blocked`, \
+         `declared_blocked`, or unbound yes/no CI-fix infrastructure blockers, `bossctl ci retry` requires an \
+         explicit `--job <name>` unless the build failed with no failed command, and enforces the 1-retry-per-PR/job-per-hour \
+         rate limit rather than a per-head-commit bound."
     };
     out.push_str(&format!(
         "{instruction}\n\
@@ -663,6 +673,54 @@ mod followup_prompt_tests {
         assert!(
             before_fence.contains("mechanical retry must not reach the owner"),
             "{before_fence}"
+        );
+    }
+
+    #[test]
+    fn operator_question_turn_prompt_overrides_ci_rerun_guidance_when_kill_switch_is_off() {
+        let (_dir, db) = open_db();
+        db.set_bg_coordinator_infra_ci_rerun(false).unwrap();
+        let product = create_product(&db);
+        let root = create_active_chore(&db, &product, "PR owner chore");
+        let event = GatekeeperEvent::builder()
+            .id("gk_ci_q_off")
+            .work_item_id(root)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json(
+                serde_json::json!({
+                    "question": "Restart the last failed check now, or park it?",
+                    "recommendation": "Start the checks again now",
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            !before_fence.contains("mechanical retry must not reach the owner"),
+            "flag-off prompt must not emit act-instead-of-ask CI rerun guidance: {before_fence}"
+        );
+        assert!(
+            before_fence.contains("OVERRIDE OF SYSTEM_PROMPT CI-RERUN GUIDANCE"),
+            "flag-off prompt must explicitly override SYSTEM_PROMPT: {before_fence}"
+        );
+        assert!(
+            before_fence.contains("bg_coordinator_infra_ci_rerun` is currently OFF"),
+            "{before_fence}"
+        );
+        assert!(
+            before_fence.contains("forward it to the owner"),
+            "flag-off prompt must restore owner-card forwarding guidance: {before_fence}"
+        );
+        assert!(
+            before_fence.contains("1-retry-per-PR/job-per-hour"),
+            "flag-off prompt must describe the reverted hourly limit: {before_fence}"
         );
     }
 }

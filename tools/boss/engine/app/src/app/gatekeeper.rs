@@ -186,13 +186,18 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         FrontendRequest::ResolveGatekeeperEvent {
             resolution, outcome, ..
         } => {
-            let resolved = ctx
-                .work_db
-                .resolve_structured_gatekeeper_event(&binding, &outcome, resolution);
-            if let Ok(ref detail) = resolved {
-                deliver_project_plan_review_feedback(&ctx, detail);
+            if let Err(err) = ci_jobs::verify_all_failed_checks_retried_if_applicable(&ctx, &binding, &resolution).await
+            {
+                Err(err)
+            } else {
+                let resolved = ctx
+                    .work_db
+                    .resolve_structured_gatekeeper_event(&binding, &outcome, resolution);
+                if let Ok(ref detail) = resolved {
+                    deliver_project_plan_review_feedback(&ctx, detail);
+                }
+                resolved.map(|detail| FrontendEvent::GatekeeperEvent { detail })
             }
-            resolved.map(|detail| FrontendEvent::GatekeeperEvent { detail })
         }
         FrontendRequest::GatekeeperBossBug { action, .. } => ctx
             .work_db
