@@ -955,6 +955,12 @@ impl Populator {
                     .result_summary(format!("rejected: proposed {count} tasks, cap is {max}"))
                     .build(),
                 title: "Auto-populate rejected: too many tasks",
+                // Both the merge-trigger attention item and the operator
+                // CLI (including `--dry-run`) share this body. Naming the
+                // real `--cap` flag makes the remedy copy-pasteable; the
+                // merge trigger cannot take a flag itself, but a manual
+                // re-run after a terminal rejection works because
+                // `rejected_too_many` does not hold the live gate.
                 body: format!(
                     "The planner proposed {count} tasks, over the cap of {max}. The whole \
                      proposal was rejected (nothing is silently truncated) and no tasks were \
@@ -2602,6 +2608,59 @@ mod tests {
                 created: 2,
                 edges: 2,
                 skipped: 2,
+                low_confidence: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn background_coordinator_off_materialises_changes_requested_and_escalated_plans() {
+        let db = open();
+        let (product_id, project_id, design_id) = seed(&db);
+        seed_stored_plan(&db, &design_id, "Storage slice", "CLI slice");
+
+        // Move the plan to ChangesRequested while the flag was on.
+        let event = db.get_active_gatekeeper_event_for_item(&design_id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("tok-bg")).unwrap();
+        let binding = boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: event.id,
+            spawn_token: "tok-bg".into(),
+        };
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &boss_protocol::GatekeeperOutcome {
+                situation: "Submitted plan has findings.".into(),
+                decision: "Request changes.".into(),
+                reason: "Needs split.".into(),
+                actions: vec!["Returned findings.".into()],
+            },
+            boss_protocol::GatekeeperResolution::ProjectPlanReview {
+                verdict: boss_protocol::ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec!["Split storage and CLI.".into()],
+                question: None,
+            },
+        )
+        .unwrap();
+
+        // Emergency kill switch: turning background_coordinator OFF must allow
+        // deterministic materialisation without any database edit.
+        let steps = PanicIfLlmCalledSteps {
+            bg_coordinator_enabled: false,
+        };
+        let outcome = Populator::run(
+            &db,
+            &steps,
+            &ctx(&product_id, &project_id, &design_id),
+            DEFAULT_MAX_TASKS,
+            &RecordingPublisher::default(),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            PopulateOutcome::Staged {
+                created: 2,
+                edges: 1,
+                skipped: 0,
                 low_confidence: false,
             }
         );

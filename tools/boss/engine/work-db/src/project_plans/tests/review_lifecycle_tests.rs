@@ -484,3 +484,519 @@ fn merged_design_plan_card_can_be_dismissed_without_touching_done_row() {
             .contains("leave unapproved")
     );
 }
+
+#[test]
+fn background_coordinator_off_short_circuits_editorial_approval_for_every_status() {
+    let (_dir, db, design, execution) = fixture();
+
+    // 1. Pending with an active queued review event -> flag OFF returns false.
+    submit_with_bg(&db, &design, &execution, &plan("Pending with event"), "plan-1");
+    assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
+    let pending_plan = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert!(
+        db.project_plan_requires_editorial_approval(&pending_plan, true)
+            .unwrap()
+    );
+    assert!(
+        !db.project_plan_requires_editorial_approval(&pending_plan, false)
+            .unwrap(),
+        "turning background_coordinator off must short-circuit Pending even with an active review event"
+    );
+
+    // 2. ChangesRequested -> flag OFF returns false and allows delivery.
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Needs split."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::RequestChanges,
+            findings: vec!["Split the two subsystems.".into()],
+            question: None,
+        },
+    )
+    .unwrap();
+    let changes_plan = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(changes_plan.review.status, ProjectPlanReviewStatus::ChangesRequested);
+    assert!(
+        db.project_plan_requires_editorial_approval(&changes_plan, true)
+            .unwrap()
+    );
+    assert!(
+        !db.project_plan_requires_editorial_approval(&changes_plan, false)
+            .unwrap(),
+        "turning background_coordinator off must short-circuit ChangesRequested"
+    );
+    assert!(
+        db.unapproved_project_plan_blocker_for_execution(&execution, false)
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Escalated -> flag OFF returns false, allows delivery, and allows replacement submission.
+    submit_with_bg(&db, &design, &execution, &plan("Will escalate"), "plan-2");
+    let binding2 = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding2,
+        &review_outcome("Escalate to owner."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Escalate,
+            findings: vec!["Confirm scope.".into()],
+            question: Some(Box::new(OperatorQuestion {
+                text: "Approve escalated plan?".into(),
+                explanation: "Context:\nNeeds call.\nYes:\nApprove.\nNo:\nRevise.\nRecommendation:\nI recommend Yes."
+                    .into(),
+                answer_type: OperatorAnswerType::YesNo,
+            })),
+        },
+    )
+    .unwrap();
+    let escalated_plan = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(escalated_plan.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(
+        db.project_plan_requires_editorial_approval(&escalated_plan, true)
+            .unwrap()
+    );
+    assert!(
+        !db.project_plan_requires_editorial_approval(&escalated_plan, false)
+            .unwrap(),
+        "turning background_coordinator off must short-circuit Escalated"
+    );
+    assert!(
+        db.unapproved_project_plan_blocker_for_execution(&execution, false)
+            .unwrap()
+            .is_none()
+    );
+    let replacement = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &design,
+                kind: ProposalKind::ProjectPlan,
+                payload_json: &serde_json::to_string(&ProjectPlanProposalPayload {
+                    design_task_id: design.clone(),
+                    submitted_execution_id: execution.clone(),
+                    pr_url: Some("https://github.com/o/r/pull/7".into()),
+                    pr_head_sha: Some("head-1".into()),
+                    plan: plan("Flag-off replacement"),
+                })
+                .unwrap(),
+                idempotency_key: "plan-flag-off-replace",
+            },
+            ProposalApplyFlags::default().with_background_coordinator(false),
+        )
+        .unwrap()
+        .unwrap()
+        .proposal;
+    assert_eq!(replacement.state, ProposalState::Applied);
+}
+
+#[test]
+fn merged_design_with_open_worker_card_escalates_and_recovers_card_after_block_clears() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Pending at merge"), "plan-1");
+    assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
+
+    // Mark the design task done first, then open an unrelated worker card on
+    // the design task so `ensure_merged_design_plan_route_forward_in_tx` sees
+    // an open worker card and cannot raise the plan card immediately.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design])
+        .unwrap();
+    let other_qid = next_id("oq");
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, question_json, status, created_at, question_kind)
+             VALUES (?1, ?2, ?3, 'open', '100', 'worker')",
+            params![
+                other_qid,
+                design,
+                serde_json::to_string(&OperatorQuestion {
+                    text: "Unrelated question?".into(),
+                    explanation: "Context:\nOther.\nYes:\nYes.\nNo:\nNo.\nRecommendation:\nYes.".into(),
+                    answer_type: OperatorAnswerType::YesNo,
+                })
+                .unwrap()
+            ],
+        )
+        .unwrap();
+
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut pending = PendingEvents::new();
+        ensure_merged_design_plan_route_forward_in_tx(&tx, &mut pending, &design, true, "200").unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+    assert!(
+        db.get_active_gatekeeper_event_for_item(&design).unwrap().is_none(),
+        "in-flight coordinator review must be superseded even when another card is open"
+    );
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(
+        stored.review.escalation_question_id.is_none(),
+        "card is queued until the blocking worker card closes"
+    );
+
+    // Close the unrelated card, then run the catch-up sweep -> merged-design card is raised.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'done' WHERE id = ?1",
+            [&other_qid],
+        )
+        .unwrap();
+    db.enqueue_project_plan_reviews().unwrap();
+    let recovered = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(recovered.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(
+        recovered.review.escalation_question_id.is_some(),
+        "sweep must raise the merged-design card once the unrelated card closes"
+    );
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+}
+
+#[test]
+fn request_changes_on_done_design_escalates_and_dismissed_card_recovers_while_owner_no_sticks() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Done design review"), "plan-1");
+    let binding = claim_review_event(&db, &design);
+
+    // Mark the design task done before the coordinator resolves with RequestChanges.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design])
+        .unwrap();
+
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Found issues after merge."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::RequestChanges,
+            findings: vec!["Split the two entries.".into()],
+            question: None,
+        },
+    )
+    .unwrap();
+    let after_verdict = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(
+        after_verdict.review.status,
+        ProjectPlanReviewStatus::Escalated,
+        "request_changes on a done design must escalate to an owner decision rather than stranding"
+    );
+    let qid = after_verdict
+        .review
+        .escalation_question_id
+        .clone()
+        .expect("done design must receive an owner decision card");
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+
+    // Dismissing the card leaves changes_requested immediately, and the sweep recovers it.
+    db.dismiss_operator_question_from(&design, Some(&qid), Some("dismiss for now"), "human", None)
+        .unwrap();
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
+        ProjectPlanReviewStatus::ChangesRequested
+    );
+    db.enqueue_project_plan_reviews().unwrap();
+    let recovered = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(
+        recovered.review.status,
+        ProjectPlanReviewStatus::Escalated,
+        "sweep must recover a dismissed merged-design plan back to an owner decision"
+    );
+    let recovered_qid = recovered
+        .review
+        .escalation_question_id
+        .clone()
+        .expect("sweep must raise a fresh merged-design card");
+    assert_ne!(recovered_qid, qid);
+
+    // Explicitly answering No leaves it unapproved and the sweep must NOT re-raise a card.
+    db.answer_operator_question_from(
+        &recovered_qid,
+        boss_protocol::OperatorAnswer::YesNo { value: false },
+        db.pr_state_checker.as_ref(),
+        "human",
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
+        ProjectPlanReviewStatus::ChangesRequested
+    );
+    db.enqueue_project_plan_reviews().unwrap();
+    let after_no_sweep = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(
+        after_no_sweep.review.status,
+        ProjectPlanReviewStatus::ChangesRequested,
+        "explicit owner No on a merged design must not be re-raised by the sweep"
+    );
+    assert!(after_no_sweep.review.escalation_question_id.is_none());
+}
+
+#[test]
+fn requeue_for_findings_preserves_blocked_status_and_dependency_gate() {
+    let (_dir, db, design, _execution) = fixture();
+
+    // 1. Blocked on an open owner card (`awaiting_operator_answer`).
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = 'Waiting on owner' WHERE id = ?1",
+            [&design],
+        )
+        .unwrap();
+    let requeued = db
+        .requeue_work_item_for_project_plan_findings(&design, "Needs split", &["Split A and B".into()])
+        .unwrap();
+    assert!(!requeued, "must not requeue a task blocked on an owner decision");
+    let after_blocked = task(&db, &design);
+    assert_eq!(after_blocked.status, TaskStatus::Blocked);
+    assert_eq!(
+        after_blocked.blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+    assert!(
+        after_blocked.description.contains("Split A and B"),
+        "findings must still be appended to the task description"
+    );
+
+    // 2. Unblocked status (`in_review`) but gated by an unfinished prerequisite dependency.
+    let prereq = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(task(&db, &design).product_id)
+                .project_id(task(&db, &design).project_id.unwrap())
+                .name("Blocking prerequisite")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', blocked_reason = NULL, blocked_detail = NULL WHERE id = ?1",
+            [&design],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at) VALUES (?1, ?2, 'blocks', '100')",
+            params![design, prereq.id],
+        )
+        .unwrap();
+    let requeued_dep = db
+        .requeue_work_item_for_project_plan_findings(&design, "Another finding", &["Fix edge".into()])
+        .unwrap();
+    assert!(
+        !requeued_dep,
+        "must not requeue a task with an unmet prerequisite dependency"
+    );
+    let after_dep = task(&db, &design);
+    assert_eq!(after_dep.status, TaskStatus::InReview);
+    assert!(after_dep.description.contains("Fix edge"));
+}
+
+#[test]
+fn escalate_and_stalled_verdicts_queue_behind_open_worker_card_instead_of_looping() {
+    let (_dir, db, design, execution) = fixture();
+
+    // Part A: escalate verdict while another worker card is open.
+    submit_with_bg(&db, &design, &execution, &plan("Escalate with open card"), "plan-1");
+    let binding = claim_review_event(&db, &design);
+    let blocker_qid = next_id("oq");
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, question_json, status, created_at, question_kind)
+             VALUES (?1, ?2, ?3, 'open', '100', 'worker')",
+            params![
+                blocker_qid,
+                design,
+                serde_json::to_string(&OperatorQuestion {
+                    text: "Existing worker card?".into(),
+                    explanation: "Context:\nOpen.\nYes:\nYes.\nNo:\nNo.\nRecommendation:\nYes.".into(),
+                    answer_type: OperatorAnswerType::YesNo,
+                })
+                .unwrap()
+            ],
+        )
+        .unwrap();
+
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Escalate behind existing card."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Escalate,
+            findings: vec!["Confirm split.".into()],
+            question: Some(Box::new(OperatorQuestion {
+                text: "Approve plan?".into(),
+                explanation: "Context:\nNeeds call.\nYes:\nApprove.\nNo:\nRevise.\nRecommendation:\nYes.".into(),
+                answer_type: OperatorAnswerType::YesNo,
+            })),
+        },
+    )
+    .unwrap();
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(stored.review.escalation_question_id.is_none());
+    assert!(
+        db.enqueue_project_plan_reviews().unwrap().is_empty(),
+        "must not enqueue more coordinator review turns while escalated behind an open card"
+    );
+
+    // Close the blocking card -> sweep raises the queued escalation card.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'done' WHERE id = ?1",
+            [&blocker_qid],
+        )
+        .unwrap();
+    db.enqueue_project_plan_reviews().unwrap();
+    let recovered = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(recovered.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(recovered.review.escalation_question_id.is_some());
+
+    // Part B: stalled review cap on a done design with an open worker card transitions to escalated
+    // and uses closed-design No wording when the card is raised.
+    let (_dir2, db2, design2, exec2) = fixture();
+    submit_with_bg(&db2, &design2, &exec2, &plan("Stalled on done"), "plan-stalled");
+    let ev2 = db2.get_active_gatekeeper_event_for_item(&design2).unwrap().unwrap();
+    db2.promote_gatekeeper_event_passthrough(&ev2.id, boss_protocol::GatekeeperDisposition::PassthroughTimeout)
+        .unwrap();
+    db2.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET review_attempts = ?2 WHERE design_task_id = ?1",
+            params![design2, MAX_REVIEW_ATTEMPTS],
+        )
+        .unwrap();
+    db2.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design2])
+        .unwrap();
+    let blocker_qid2 = next_id("oq");
+    db2.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, question_json, status, created_at, question_kind)
+             VALUES (?1, ?2, ?3, 'open', '100', 'worker')",
+            params![
+                blocker_qid2,
+                design2,
+                serde_json::to_string(&OperatorQuestion {
+                    text: "Existing card on done design?".into(),
+                    explanation: "Context:\nOpen.\nYes:\nYes.\nNo:\nNo.\nRecommendation:\nYes.".into(),
+                    answer_type: OperatorAnswerType::YesNo,
+                })
+                .unwrap()
+            ],
+        )
+        .unwrap();
+    assert!(db2.enqueue_project_plan_reviews().unwrap().is_empty());
+    let stalled = db2.project_plan_for_design_task(&design2).unwrap().unwrap();
+    assert_eq!(
+        stalled.review.status,
+        ProjectPlanReviewStatus::Escalated,
+        "stalled review must transition out of pending even when another card is open"
+    );
+    assert!(stalled.review.escalation_question_id.is_none());
+
+    // Also verify build_stalled_review_question wording for closed designs.
+    let closed_q = build_stalled_review_question("Auth design", MAX_REVIEW_ATTEMPTS, true);
+    assert!(
+        closed_q.explanation.contains("Leave the merged design complete"),
+        "closed-design stalled card must not promise worker re-dispatch: {}",
+        closed_q.explanation
+    );
+    assert!(!closed_q.explanation.contains("re-dispatched"));
+}
+
+#[test]
+fn closed_item_card_guard_flag_off_restores_unconditional_publish_and_forward() {
+    let (_dir, db, design, execution) = fixture();
+    // Seed a pending_gatekeeper operator question and gatekeeper event on `design`,
+    // then mark `design` done.
+    let qid = next_id("oq");
+    let eid = next_id("gk");
+    let question = OperatorQuestion {
+        text: "Proceed with option A?".into(),
+        explanation: "Context:\nNeed a call.\nYes:\nDo A.\nNo:\nDo B.\nRecommendation:\nYes.".into(),
+        answer_type: OperatorAnswerType::YesNo,
+    };
+    let event = GatekeeperEvent::builder()
+        .id(&eid)
+        .work_item_id(&design)
+        .product_id(task(&db, &design).product_id)
+        .execution_id(&execution)
+        .operator_question_id(&qid)
+        .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+        .original_payload_json("{}")
+        .task_snapshot_updated_at(task(&db, &design).updated_at)
+        .task_description_sha256(crate::gatekeeper::task_description_sha256(
+            &task(&db, &design).description,
+        ))
+        .state(GatekeeperEventState::Queued)
+        .created_at("100")
+        .build();
+    crate::gatekeeper::insert_gatekeeper_event_row(&db.connect().unwrap(), &event).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, execution_id, question_json, status, created_at, gatekeeper_event_id, question_kind)
+             VALUES (?1, ?2, ?3, ?4, 'pending_gatekeeper', '100', ?5, 'worker')",
+            params![qid, design, execution, serde_json::to_string(&question).unwrap(), eid],
+        )
+        .unwrap();
+    db.mark_gatekeeper_event_evaluating(&eid, Some("tok-guard")).unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design])
+        .unwrap();
+
+    // With kill switch OFF, Forward publishes the card unconditionally (previous behaviour).
+    db.set_gatekeeper_closed_item_card_guard(false).unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: eid.clone(),
+        spawn_token: "tok-guard".into(),
+    };
+    let detail = db
+        .resolve_structured_gatekeeper_event(
+            &binding,
+            &review_outcome("Forwarding to human."),
+            GatekeeperResolution::Forward {
+                text: question.text.clone(),
+                explanation: question.explanation.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        detail.event.disposition,
+        Some(boss_protocol::GatekeeperDisposition::Forwarded)
+    );
+    assert_eq!(task(&db, &design).status, TaskStatus::Blocked);
+}
