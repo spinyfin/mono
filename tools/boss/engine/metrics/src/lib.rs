@@ -36,6 +36,7 @@ pub mod sweep;
 
 pub use boss_engine_metrics_registry::{
     CounterHandle, CounterSnapshot, GaugeHandle, GaugeSnapshot, Registry, now_ms, register_counter, register_gauge,
+    validate_name,
 };
 pub use persistence::{FLUSH_INTERVAL, flush_all, seed_from_db, spawn_flush_task};
 pub use store::{MetricsCounterRow, MetricsGaugeRow, MetricsStore};

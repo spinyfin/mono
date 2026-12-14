@@ -536,7 +536,7 @@ impl Registry {
 /// empty, must not start or end with `.`. Dot-separated namespaces
 /// by convention but not enforced (see design §"Risks / open
 /// questions" item 4).
-fn validate_name(name: &str) {
+pub fn validate_name(name: &str) {
     if name.is_empty() {
         panic!("metric name must not be empty");
     }
