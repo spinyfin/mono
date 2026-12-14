@@ -48,6 +48,17 @@ fn binomial_p(treatment: u64, control: u64, p: f64) -> Option<f64> {
     Some((tail / total).min(1.0))
 }
 
+pub(super) fn sample_ratio(treatment: u64, control: u64, p: f64) -> ExperimentSampleRatio {
+    let p_value = binomial_p(treatment, control, p);
+    ExperimentSampleRatio {
+        treatment_families: treatment,
+        control_families: control,
+        expected_treatment_share: p,
+        two_sided_p_value: p_value,
+        warning: p_value.is_some_and(|p| p < SAMPLE_RATIO_WARNING_P_VALUE),
+    }
+}
+
 pub(super) fn build(
     families: &[FamilyOutcomeRecord],
     options: &ExperimentOutcomesOptions<'_>,
@@ -84,6 +95,7 @@ pub(super) fn build(
             .map(|event| event.run.driver.as_deref().unwrap_or(UNKNOWN_DRIVER)),
     );
     ExperimentHealth {
+        balance: Some(super::balance::build(families, options)),
         overall: cohort(&all, None, options, scope, days, end),
         by_driver: drivers
             .into_iter()
@@ -345,18 +357,12 @@ fn cohort(
     let p = options
         .expected_treatment_share
         .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
-    let p_value = binomial_p(counts[0], counts[1], p);
-    let ratio_warning = p_value.is_some_and(|p| p < SAMPLE_RATIO_WARNING_P_VALUE);
+    let sample_ratio = sample_ratio(counts[0], counts[1], p);
+    let ratio_warning = sample_ratio.warning;
     ExperimentCohortHealth {
         verdict: Some(super::verdict::build(families, options, scope, ratio_warning)),
         driver: driver.map(str::to_owned),
-        sample_ratio: ExperimentSampleRatio {
-            treatment_families: counts[0],
-            control_families: counts[1],
-            expected_treatment_share: p,
-            two_sided_p_value: p_value,
-            warning: ratio_warning,
-        },
+        sample_ratio,
         arms,
         excluded: excluded
             .into_iter()

@@ -45,6 +45,9 @@ struct TokenUsageExperimentsView: View {
                             applicableDrivers: snapshot.applicableDrivers, initiallyExpanded: initialHealthExpanded)
                             .id(snapshot.target.experimentKey)
                     }
+                    if let balance = snapshot.health?.balance {
+                        TokenUsageExperimentBalanceView(balance: balance)
+                    }
                     usageCard(snapshot)
                     outcomeCard(snapshot)
                     if !snapshot.notes.isEmpty {
@@ -337,6 +340,10 @@ struct TokenUsageExperimentsView: View {
                     showDelta: snapshot.showDeltaColumn,
                     experimentKey: nil
                 )
+
+                if snapshot.target.experimentKey != nil && snapshot.selectedDriverFilter == nil {
+                    ExperimentDriverDeltaSummary(snapshot: snapshot)
+                }
 
                 if !snapshot.quotaShareRows.isEmpty {
                     Divider()

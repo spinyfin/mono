@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod balance;
 mod cost;
 mod health;
 mod measurement;

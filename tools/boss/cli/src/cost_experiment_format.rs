@@ -194,6 +194,9 @@ pub(super) fn experiment_outcome_lines(
         if let Some(kiro) = &outcomes.kiro_quota_share_delta {
             lines.push(format!("  {}", kiro_quota_share_delta_line(kiro)));
         }
+        if !outcomes.by_driver.is_empty() {
+            lines.push("  Stratified deltas by first-launch driver (treatment - control):".into());
+        }
         for driver in &outcomes.by_driver {
             if driver.comparable
                 && let Some(deltas) = &driver.deltas

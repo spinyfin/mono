@@ -392,6 +392,9 @@ fn without_an_experiment_every_family_with_a_pr_is_read_with_no_arms() {
     assert!(merged_record.opened_at_epoch_s.is_some());
     assert_eq!(merged_record.merged_at_epoch_s, Some(50));
     assert_eq!(merged_record.first_driver.as_deref(), Some("claude"));
+    assert_eq!(merged_record.product_id.as_deref(), Some(product.as_str()));
+    let product_name = db.get_product(&product).unwrap().unwrap().name;
+    assert_eq!(merged_record.product_name.as_deref(), Some(product_name.as_str()));
     let open_record = records.iter().find(|record| record.family_root == open.id).unwrap();
     assert!(!open_record.merged);
     assert_eq!(open_record.merged_at_epoch_s, None);
