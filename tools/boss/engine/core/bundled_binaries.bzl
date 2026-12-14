@@ -1,7 +1,7 @@
 """Production set of files copied into Boss.app.
 
 macos_application additional_contents is this dict. The stamp-isolation
-genquery in this package walks the Resources/bin rust_binary entries so a
+genquery in this package walks the Resources/bin binary entries so a
 new bundled rust_binary is guarded without a second hand list.
 
 This file lives in engine/core rather than app-macos because Linux
@@ -45,19 +45,14 @@ BUNDLED_BIN_EXECUTABLES = [
     if dest == "Resources/bin"
 ]
 
-# Labels the stamp genquery cannot put in scope. These are still in
-# BUNDLED_APP_ADDITIONAL_CONTENTS / BUNDLED_BIN_EXECUTABLES. The guard is
-# for rust_binary stamp = 0; these are genrules or a cc_binary.
-# - ACP adapters and Codex CLI/host: macOS-only genrules.
-# - exit-observer: kqueue cc_binary under app-macos; putting it in genquery
-#   scope loads that package from engine/core and pulls macos_application
-#   into Linux //... .
+# macOS-only genrules cannot be analyzed by the Linux stamp guard.
+# The exit-observer cc_binary has its own rules_cc-only subpackage and can
+# be queried without loading the parent app-macos BUILD.
 _STAMP_GUARD_SKIP = {
     "//tools/boss/claude-agent-acp:adapter": True,
     "//tools/boss/codex-agent-acp:adapter": True,
     "//tools/boss/codex-agent-acp:codex_cli": True,
     "//tools/boss/codex-agent-acp:codex_code_mode_host": True,
-    "//tools/boss/app-macos/Sources/Resources/RelaunchHelper:exit-observer": True,
 }
 
 BUNDLED_STAMP_GUARD_BINARIES = [

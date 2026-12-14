@@ -11,6 +11,7 @@ cc_binary(
     visibility = [
         "//tools/boss/app-macos:__pkg__",
         "//tools/boss/app-macos/Tests/UpdateCore:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
         "//tools/boss/installer:__pkg__",
     ],
 )

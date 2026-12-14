@@ -353,10 +353,6 @@ fi
 PATH="$original_path"
 CI_DISK_CACHE_VOLUMES_ROOT="/Volumes"
 env_sh="${workspace}/.buildkite/steps/ci-env.sh"
-lib_sh="${workspace}/.buildkite/steps/disk-cache-gc-cap.sh"
-if ! grep -q 'ci_disk_cache_ensure_dir "$CI_DISK_CACHE_DIR"' "$lib_sh"; then
-  fail "ci_disk_cache_gc_configure must call ci_disk_cache_ensure_dir so it never mkdir's a /Volumes mount point"
-fi
 if grep -E '^[[:space:]]*mkdir -p "\$CI_DISK_CACHE_DIR"' "$env_sh"; then
   fail "ci-env.sh must not mkdir the disk-cache path itself (that would create /Volumes/<name>)"
 fi
@@ -463,6 +459,17 @@ install_df \
   "echo \"/dev/disk4s1 3906250000 0 3906250000 0% ${fake_volumes}/ssd\""
 install_diskutil \
   'echo "   Container Total Space:     245.1 GB (245000000000 Bytes) (exactly 478515625 512-Byte-Units)"'
+# configure must reject an absent volume before creating its mount point.
+unmounted_cache="${fake_volumes}/absent/bazel/disk_cache"
+write_lines "${rc_dir}/unmounted.bazelrc" \
+  "build:ci-darwin --disk_cache=${unmounted_cache}"
+expect_error "disk-cache volume ${fake_volumes}/absent is not mounted on ${host}" \
+  "darwin configure unmounted volume" \
+  ci_disk_cache_gc_configure darwin "${rc_dir}/unmounted.bazelrc"
+if [[ -e "${fake_volumes}/absent" ]]; then
+  fail "configure created an unmounted volume mount point"
+fi
+
 # Redirect, do not command-substitute: configure sets CI_DISK_CACHE_* in
 # the current shell, and a subshell would drop them.
 darwin_log_file="$(mktemp "${TEST_TMPDIR:?}/darwin-log.XXXXXX")"
@@ -503,9 +510,6 @@ else
   fi
 fi
 CI_DISK_CACHE_VOLUMES_ROOT="/Volumes"
-# configure() overwrites the process-wide percent; Linux arithmetic below
-# expects the default 80%.
-CI_DISK_CACHE_GC_PERCENT="$CI_DISK_CACHE_GC_PERCENT_LINUX"
 
 PATH="$original_path"
 

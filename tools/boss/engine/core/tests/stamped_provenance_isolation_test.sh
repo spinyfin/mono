@@ -78,10 +78,10 @@ if [[ -z "${default_stamp_control//[[:space:]]/}" ]]; then
 fi
 
 if [[ -n "${default_stamp_binaries//[[:space:]]/}" ]]; then
-  echo "ERROR: bundled production rust_binary target(s) still use default stamp = -1:" >&2
+  echo "ERROR: bundled production binary target(s) still use default stamp = -1:" >&2
   echo "$default_stamp_binaries" >&2
   echo "" >&2
-  echo "Set stamp = 0 on these targets so --config=release does not feed stable-status.txt into their rustc actions." >&2
+  echo "Set stamp = 0 on these targets so --config=release does not feed stable-status.txt into their build actions." >&2
   exit 1
 fi
 

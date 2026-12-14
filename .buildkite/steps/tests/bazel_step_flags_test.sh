@@ -66,36 +66,33 @@ expect_resolve "--compilation_mode=opt" \
   "CI_BAZEL_CHECKLEFT=1" "CI_BAZEL_STEP_FLAGS=--compilation_mode=opt"
 
 # --- ci-env.sh wiring ---------------------------------------------------------
-# Call the same export helper ci-env.sh uses, and the real bazel_verify_only
-# body, instead of searching ci-env.sh for the source lines of that wiring.
+# Execute the real flag block in a fresh bash, including its helper source.
+# Also call the real bazel_verify_only body to check its opt-in guard.
 
 steps="${workspace}/.buildkite/steps"
 env_sh="${steps}/ci-env.sh"
 
-if ! grep -qx 'ci_export_bazel_step_flags' "$env_sh"; then
-  fail "ci-env.sh must call ci_export_bazel_step_flags"
-fi
+flag_fixture="$(mktemp -d "${TEST_TMPDIR:?}/flag-block.XXXXXX")"
+cp "$flags_sh" "${flag_fixture}/bazel-step-flags.sh"
+{
+  printf '%s\n' 'set -euo pipefail'
+  sed -n '/^export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE}/,/^ci_export_bazel_step_flags$/p' "$env_sh"
+  printf '%s\n' \
+    'printf "ci=%s\n" "$CI_BAZEL_FLAGS"' \
+    'printf "repobin=%s\n" "$REPOBIN_BAZEL_FLAGS"' \
+    'printf "build=%s\n" "$REPOBIN_BAZEL_BUILD_FLAGS"' \
+    'printf "step=%s\n" "$CI_BAZEL_STEP_FLAGS"'
+} > "${flag_fixture}/ci-env.sh"
 
 base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
 verify_step_flags="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
 default_step_flags="--compilation_mode=fastbuild"
 
-# Run ci_export_bazel_step_flags in a subshell so VERIFY_ONLY / CHECKLEFT /
-# STEP_FLAGS cannot leak. Prints four prefixed lines.
+# env -i prevents inherited functions or flags from masking missing wiring.
+# The child shell enforces errexit independently of expect_exports' conditional.
 export_with() {
-  (
-    unset CI_BAZEL_VERIFY_ONLY CI_BAZEL_CHECKLEFT CI_BAZEL_STEP_FLAGS
-    local assign
-    for assign in "$@"; do
-      export "${assign?}"
-    done
-    export CI_BAZEL_FLAGS="$base_flags"
-    ci_export_bazel_step_flags
-    printf 'ci=%s\n' "$CI_BAZEL_FLAGS"
-    printf 'repobin=%s\n' "$REPOBIN_BAZEL_FLAGS"
-    printf 'build=%s\n' "$REPOBIN_BAZEL_BUILD_FLAGS"
-    printf 'step=%s\n' "$CI_BAZEL_STEP_FLAGS"
-  )
+  env -i PATH="$PATH" OS_TYPE=linux CI_DISK_CACHE_GC_MAX_SIZE=100G \
+    "$@" bash "${flag_fixture}/ci-env.sh"
 }
 
 expect_exports() {
@@ -103,7 +100,7 @@ expect_exports() {
   shift 5
   local output actual_ci actual_repobin actual_build actual_step
   if ! output="$(export_with "$@")"; then
-    fail "${what}: ci_export_bazel_step_flags failed"
+    fail "${what}: ci-env.sh flag block failed"
     return
   fi
   actual_ci="$(printf '%s\n' "$output" | sed -n 's/^ci=//p')"

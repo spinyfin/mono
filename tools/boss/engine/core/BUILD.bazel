@@ -1204,7 +1204,7 @@ genquery(
 )
 
 # Guard: bundled production binaries must keep stamp = 0 so --config=release
-# does not feed stable-status.txt directly into their rustc actions. Expression
+# does not feed stable-status.txt directly into their build actions. Expression
 # and scope are built from BUNDLED_APP_ADDITIONAL_CONTENTS (Resources/bin).
 genquery(
     name = "bundled_binaries_default_stamp",
