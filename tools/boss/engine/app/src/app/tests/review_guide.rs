@@ -32,14 +32,10 @@ impl Fixture {
         let mut packet = source_capture_packet(PR_URL, "base", "head");
         packet.body = Some(format!("## Validation\n\n{REPORTED_EVIDENCE}"));
         if markdown {
-            packet.files.push(
-                boss_pr_review_sources::SourceFile::builder()
-                    .path("docs/design.md")
-                    .change_kind(boss_pr_review_sources::ChangeKind::Modified)
-                    .additions(1)
-                    .deletions(0)
-                    .build(),
-            );
+            packet.files = serde_json::from_value(serde_json::json!([{
+                "path": "docs/design.md", "change_kind": "modified", "additions": 1, "deletions": 0
+            }]))
+            .unwrap();
         }
         let output = packet.clone();
         let collect: boss_engine_completion::review_guide_capture::PacketCollectFn =
