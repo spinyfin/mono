@@ -499,6 +499,7 @@ mod tests {
             is_standard_worker: true,
             is_reviewer: false,
             is_review_guide: false,
+            disable_ci_polling_guard: false,
             run_id: Some("run-1".into()),
             workspace_path: Some(PathBuf::from("/tmp/ws")),
         };

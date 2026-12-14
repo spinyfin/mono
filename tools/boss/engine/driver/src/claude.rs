@@ -1962,6 +1962,7 @@ mod tests {
             is_standard_worker: true,
             is_reviewer: false,
             is_review_guide: false,
+            disable_ci_polling_guard: false,
             run_id: None,
             workspace_path: None,
         }
@@ -1978,6 +1979,7 @@ mod tests {
             is_standard_worker: true,
             is_reviewer: false,
             is_review_guide: false,
+            disable_ci_polling_guard: false,
             run_id: None,
             workspace_path: None,
         }
@@ -2129,17 +2131,9 @@ mod tests {
         command: &str,
     ) -> (String, String) {
         let config = ToolUseInterceptionConfig {
-            feature_flags_path: None,
-            data_dir: None,
-            path_guard_script: None,
-            checkleft_guard_script: None,
             git_store_guard_script: Some(layout.script.clone()),
-            is_revision: false,
-            is_standard_worker: true,
-            is_reviewer: false,
-            is_review_guide: false,
-            run_id: None,
             workspace_path: Some(layout.workspace.clone()),
+            ..remote_standard_config()
         };
         let wiring = ClaudeDriver.tool_use_interception_wiring(&config);
         let hook = wiring
@@ -2233,17 +2227,10 @@ mod tests {
     #[test]
     fn reviewer_worker_skips_pr_redirect_and_checkleft() {
         let config = ToolUseInterceptionConfig {
-            feature_flags_path: None,
             data_dir: Some(PathBuf::from("/Library/Boss")),
-            path_guard_script: Some(PathBuf::from("/tmp/boss-path-guard.py")),
-            checkleft_guard_script: Some(PathBuf::from("/tmp/boss-checkleft-push-guard.py")),
-            git_store_guard_script: Some(PathBuf::from("/tmp/boss-git-store-guard.py")),
-            is_revision: false,
             is_standard_worker: false,
             is_reviewer: true,
-            is_review_guide: false,
-            run_id: None,
-            workspace_path: None,
+            ..local_standard_config()
         };
         let wiring = ClaudeDriver.tool_use_interception_wiring(&config);
         // path guard + git store guard + boss-launch guard + github-repo-admin guard + static-analysis guard (no PR redirect, no checkleft)

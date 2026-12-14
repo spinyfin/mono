@@ -1580,6 +1580,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             checkleft_guard_script: checkleft_guard_script.clone(),
             git_store_guard_script: git_store_guard_script.clone(),
             codex_sandbox_enforced: self.feature_flags.is_enabled("codex_sandbox_enforced"),
+            disable_ci_polling_guard: launch_options.disable_ci_polling_guard,
         };
         let permission_config_began = std::time::Instant::now();
         let permission_artifacts = driver

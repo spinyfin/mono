@@ -1289,6 +1289,7 @@ mod tests {
                     is_standard_worker: true,
                     is_reviewer: false,
                     is_review_guide: false,
+                    disable_ci_polling_guard: false,
                     run_id: None,
                     workspace_path: None,
                 })
@@ -1321,6 +1322,7 @@ mod tests {
             checkleft_guard_script: None,
             git_store_guard_script: None,
             codex_sandbox_enforced: false,
+            disable_ci_polling_guard: false,
         }
     }
 
