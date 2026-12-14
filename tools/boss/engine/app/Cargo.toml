@@ -78,6 +78,8 @@ sha2 = { workspace = true }
 [dev-dependencies]
 rcgen = { workspace = true }
 prost = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
 boss-worker-processes = { path = "../../worker-processes" }
 boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
 boss-engine-completion = { path = "../completion", features = ["test-support"] }

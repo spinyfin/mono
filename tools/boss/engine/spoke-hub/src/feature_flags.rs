@@ -2,7 +2,7 @@
 use crate::HubStream;
 use boss_protocol_spoke::{
     negotiate::feature,
-    v1::{Command, FeatureFlags, command},
+    v1::{Command, FeatureFlags, ResultCode, command},
 };
 use boss_spoke_stream::{CommandOutcome, store::CommandAdmission};
 use std::sync::{Arc, atomic::Ordering};
@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast};
 
 const PUSH_DEADLINE: Duration = Duration::from_secs(15);
+const MAX_SUBMIT_ATTEMPTS: usize = 4;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 
 impl HubStream {
     async fn host_feature_flags_lock(&self, host: &str) -> Arc<Mutex<()>> {
@@ -30,31 +32,80 @@ impl HubStream {
         }
         let host_lock = self.host_feature_flags_lock(host).await;
         let _guard = host_lock.lock().await;
-        let Some((generation, toml)) = snapshot() else {
-            return;
-        };
-        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-            return;
-        };
-        let seq = self.feature_flags_seq.fetch_add(1, Ordering::Relaxed);
-        let command = Command {
-            sequence: 0,
-            command_id: format!("feature-flags-{}-{seq}", now.as_nanos()),
-            run: None,
-            not_after_unix_ms: (now.as_millis().min(i64::MAX as u128) as i64).saturating_add(15_000),
-            body: Some(command::Body::FeatureFlags(FeatureFlags { toml, generation })),
-        };
-        match self
-            .manager()
-            .command(host, CommandAdmission::Recovery, command, PUSH_DEADLINE)
-            .await
-        {
-            Ok(_) => {}
-            Err(CommandOutcome::Invalid) => {
-                tracing::debug!(host, "spoke did not negotiate feature-flags/1; skipping push");
-            }
-            Err(error) => {
-                tracing::debug!(host, error = %error, "feature-flags replica push failed");
+        for attempt in 0..MAX_SUBMIT_ATTEMPTS {
+            let Some((generation, toml)) = snapshot() else {
+                return;
+            };
+            let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+                return;
+            };
+            let seq = self.feature_flags_seq.fetch_add(1, Ordering::Relaxed);
+            let command = Command {
+                sequence: 0,
+                command_id: format!("feature-flags-{}-{seq}", now.as_nanos()),
+                run: None,
+                not_after_unix_ms: (now.as_millis().min(i64::MAX as u128) as i64).saturating_add(15_000),
+                body: Some(command::Body::FeatureFlags(FeatureFlags { toml, generation })),
+            };
+            match self
+                .manager()
+                .command(host, CommandAdmission::Recovery, command, PUSH_DEADLINE)
+                .await
+            {
+                Ok(result) => {
+                    match ResultCode::try_from(result.code) {
+                        Ok(ResultCode::Ok) => {}
+                        code => {
+                            tracing::warn!(
+                                host,
+                                generation,
+                                code = ?code,
+                                reason = %result.reason,
+                                "feature-flags replica push was not accepted by spoke",
+                            );
+                        }
+                    }
+                    return;
+                }
+                Err(CommandOutcome::Invalid) => {
+                    tracing::debug!(host, "spoke did not negotiate feature-flags/1; skipping push");
+                    return;
+                }
+                Err(error @ (CommandOutcome::Busy | CommandOutcome::NotSubmitted)) => {
+                    if attempt + 1 < MAX_SUBMIT_ATTEMPTS {
+                        tracing::debug!(
+                            host,
+                            generation,
+                            attempt = attempt + 1,
+                            max_attempts = MAX_SUBMIT_ATTEMPTS,
+                            error = %error,
+                            "feature-flags replica push not submitted; retrying",
+                        );
+                        tokio::time::sleep(RETRY_BASE_DELAY * (1 << attempt)).await;
+                        continue;
+                    }
+                    tracing::warn!(
+                        host,
+                        generation,
+                        attempts = MAX_SUBMIT_ATTEMPTS,
+                        error = %error,
+                        "feature-flags replica push failed after retries",
+                    );
+                    return;
+                }
+                Err(CommandOutcome::OutcomeUncertain) => {
+                    tracing::warn!(
+                        host,
+                        generation,
+                        error = %CommandOutcome::OutcomeUncertain,
+                        "feature-flags replica push outcome uncertain; command remains durable in outbox",
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(host, generation, error = %error, "feature-flags replica push failed");
+                    return;
+                }
             }
         }
     }

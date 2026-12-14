@@ -920,3 +920,249 @@ async fn push_feature_flags_fans_out_so_stalled_host_does_not_delay_other_hosts(
     drop(peer_stalled);
     hub.stop().await;
 }
+
+async fn start_with_stream(stream: HubStream) -> Running {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let pki = ServerPki::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let identity = pki.identity();
+    let serving = stream.clone();
+    let task = tokio::spawn(async move {
+        let _ = serving.serve(listener, identity).await;
+    });
+    Running {
+        addr,
+        pki,
+        task,
+        stream,
+    }
+}
+
+async fn ack_command_with(
+    peer: &mut Peer,
+    command_journal_id: &str,
+    command: &v1::Command,
+    record_seq: u64,
+    code: ResultCode,
+    reason: &str,
+) {
+    peer.tx
+        .send(v1::SpokeFrame {
+            body: Some(spoke_frame::Body::CommandReceipt(v1::Cursor {
+                journal_id: command_journal_id.to_owned(),
+                through: command.sequence,
+            })),
+        })
+        .await
+        .unwrap();
+    peer.tx
+        .send(v1::SpokeFrame {
+            body: Some(spoke_frame::Body::Record(v1::Record {
+                sequence: record_seq,
+                observed: Some(stamp()),
+                body: Some(record::Body::Result(CommandResult {
+                    command_id: command.command_id.clone(),
+                    code: code.into(),
+                    reason: reason.to_owned(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, Some(v1::hub_frame::Body::RecordReceipt(_))));
+}
+
+struct WarnCapture {
+    warnings: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl tracing::Subscriber for WarnCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        struct Formatter(String);
+        impl tracing::field::Visit for Formatter {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        let mut fmt = Formatter(String::new());
+        event.record(&mut fmt);
+        self.warnings.lock().unwrap().push(fmt.0);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_feature_flags_logs_warning_when_spoke_rejects() {
+    use tracing::instrument::WithSubscriber;
+
+    let fx = Credentials::new();
+    let (_dir, db) = work_db();
+    spoke_ready(&db, "edge-1");
+    let hub = start(db, fx.credentials.clone()).await;
+    let (spoke, cert) = enroll_edge(&hub, &fx.credentials).await;
+
+    let mut greeting = hello("edge-1");
+    greeting.features.retain(|f| f.name != "feature-flags");
+    greeting.features.push(v1::Feature {
+        name: "feature-flags".into(),
+        revision: 1,
+    });
+    let mut peer = connect(dial(&hub, Some(identity_of(&spoke, &cert))).await.unwrap(), greeting)
+        .await
+        .unwrap();
+    let Some(v1::hub_frame::Body::Welcome(welcome)) = peer.next().await else {
+        panic!("missing welcome");
+    };
+
+    let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = WarnCapture {
+        warnings: std::sync::Arc::clone(&warnings),
+    };
+    let stream = hub.stream.clone();
+    let push = tokio::spawn(
+        async move {
+            stream
+                .push_feature_flags_to_host("edge-1", &|| Some((7, b"github_repo_admin_guard = false\n".to_vec())))
+                .await;
+        }
+        .with_subscriber(subscriber),
+    );
+
+    let Some(v1::hub_frame::Body::Command(command)) = peer.next().await else {
+        panic!("expected FeatureFlags command");
+    };
+    ack_command_with(
+        &mut peer,
+        &welcome.command_journal_id,
+        &command,
+        1,
+        ResultCode::Rejected,
+        "read-only replica dir",
+    )
+    .await;
+
+    tokio::time::timeout(STEP, push).await.unwrap().unwrap();
+    let recorded = warnings.lock().unwrap();
+    assert!(
+        recorded.iter().any(|line| line.contains("read-only replica dir")),
+        "expected WARN log with spoke rejection reason, got: {recorded:?}"
+    );
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_feature_flags_retries_when_host_is_busy() {
+    let fx = Credentials::new();
+    let (_dir, db) = work_db();
+    spoke_ready(&db, "edge-1");
+    let stream = HubStream::new(
+        boss_spoke_stream::Config::builder()
+            .hub_id("hub")
+            .authority_generation("1")
+            .build_fingerprint("test")
+            .max_pending(1)
+            .build(),
+        fx.credentials.clone(),
+        db,
+    );
+    let hub = start_with_stream(stream).await;
+    let (spoke, cert) = enroll_edge(&hub, &fx.credentials).await;
+
+    let mut greeting = hello("edge-1");
+    greeting.features.retain(|f| f.name != "feature-flags");
+    greeting.features.push(v1::Feature {
+        name: "feature-flags".into(),
+        revision: 1,
+    });
+    let mut peer = connect(dial(&hub, Some(identity_of(&spoke, &cert))).await.unwrap(), greeting)
+        .await
+        .unwrap();
+    let Some(v1::hub_frame::Body::Welcome(welcome)) = peer.next().await else {
+        panic!("missing welcome");
+    };
+
+    // Occupy the single pending waiter slot (max_pending = 1) directly via
+    // StreamManager::command (bypassing the per-host feature-flags lock) so
+    // push_feature_flags_to_host initially hits CommandOutcome::Busy.
+    let manager = hub.stream.manager().clone();
+    let blocker = tokio::spawn(async move {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let cmd = v1::Command {
+            sequence: 0,
+            command_id: "busy-blocker-1".into(),
+            run: None,
+            not_after_unix_ms: (now.as_millis() as i64) + 15_000,
+            body: Some(v1::command::Body::FeatureFlags(v1::FeatureFlags {
+                toml: Vec::new(),
+                generation: 1,
+            })),
+        };
+        manager
+            .command(
+                "edge-1",
+                boss_spoke_stream::store::CommandAdmission::Recovery,
+                cmd,
+                STEP,
+            )
+            .await
+    });
+
+    let Some(v1::hub_frame::Body::Command(first_cmd)) = peer.next().await else {
+        panic!("expected blocker command");
+    };
+
+    // Start the feature-flags push while max_pending is full; it must retry
+    // Busy instead of silently dropping the update.
+    let push_stream = hub.stream.clone();
+    let push = tokio::spawn(async move {
+        push_stream
+            .push_feature_flags_to_host("edge-1", &|| Some((9, b"github_repo_admin_guard = false\n".to_vec())))
+            .await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Free the waiter slot by acknowledging the blocker.
+    ack_command_ok(&mut peer, &welcome.command_journal_id, &first_cmd, 1).await;
+    tokio::time::timeout(STEP, blocker)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("blocker acked");
+
+    // The retried FeatureFlags command must now arrive.
+    let Some(v1::hub_frame::Body::Command(second_cmd)) = peer.next().await else {
+        panic!("expected retried FeatureFlags command after Busy cleared");
+    };
+    let Some(v1::command::Body::FeatureFlags(flags)) = &second_cmd.body else {
+        panic!("expected FeatureFlags body, got {:?}", second_cmd.body);
+    };
+    assert_eq!(flags.generation, 9);
+    assert_eq!(flags.toml, b"github_repo_admin_guard = false\n");
+    ack_command_ok(&mut peer, &welcome.command_journal_id, &second_cmd, 2).await;
+
+    tokio::time::timeout(STEP, push).await.unwrap().unwrap();
+    hub.stop().await;
+}
