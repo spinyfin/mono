@@ -246,6 +246,10 @@ pub(crate) fn attach(
         tracing::warn!(?error, "could not load compact repair reviews");
         HashMap::new()
     });
+    let ended_notes = crate::merge_request_ended::load_notes(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, "could not load ended merge request explanations");
+        HashMap::new()
+    });
     let ids: Vec<_> = tasks
         .iter()
         .chain(chores.iter())
@@ -268,14 +272,19 @@ pub(crate) fn attach(
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
         let current_head = heads.get(card.id.as_str()).map(String::as_str);
+        let ended_note = card
+            .merge_intent
+            .as_ref()
+            .and_then(|intent| ended_notes.get(&intent.id));
         card.merge_popover_status = ((card.pr_url.is_some() || card.revision_parent_pr_url.is_some())
             && !card.status.is_terminal())
         .then(|| {
-            let mut status = resolve_with_admission(
+            let mut status = resolve_with_admission_and_note(
                 card,
                 hold,
                 current_head,
                 admissions.iter().any(|candidate| candidate.task_id == card.id),
+                ended_note,
             );
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
@@ -338,9 +347,6 @@ pub(crate) fn attach(
                 card.merge_popover_status = Some(enriched_status);
             }
         }
-    }
-    if let Err(error) = crate::merge_request_ended::project(conn, tasks, chores) {
-        tracing::warn!(?error, "could not load ended merge request explanations");
     }
 }
 
@@ -600,11 +606,22 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
     resolve_with_admission(task, review_hold, current_head, false)
 }
 
+#[cfg(test)]
 fn resolve_with_admission(
     task: &Task,
     review_hold: Option<&TaskRuntime>,
     current_head: Option<&str>,
     admission_pending: bool,
+) -> MergePopoverStatus {
+    resolve_with_admission_and_note(task, review_hold, current_head, admission_pending, None)
+}
+
+fn resolve_with_admission_and_note(
+    task: &Task,
+    review_hold: Option<&TaskRuntime>,
+    current_head: Option<&str>,
+    admission_pending: bool,
+    ended_note: Option<&boss_protocol::MergeRequestEnded>,
 ) -> MergePopoverStatus {
     let status = |summary: &str, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
     if task.pr_url.is_none() && task.revision_parent_pr_url.is_some() {
@@ -716,6 +733,25 @@ fn resolve_with_admission(
         && let Some(intent) =
             awaiting_owner_intent.or_else(|| ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW))
     {
+        if let Some(note) =
+            ended_note.filter(|_| intent.status == MERGE_INTENT_NEEDS_REVIEW && task.status == TaskStatus::InReview)
+        {
+            let can_merge = can_request_merge(task);
+            return MergePopoverStatus::builder()
+                .request_merge(can_merge)
+                .ended_request(note.clone())
+                .summary(note.summary())
+                .detail(note.detail.clone())
+                .tone("neutral")
+                .next_actor(NEXT_ACTOR_HUMAN)
+                .next_step("Review the automatic fix, then request the merge again.")
+                .action(if can_merge {
+                    MERGE_POPOVER_ACTION_REQUEST_MERGE
+                } else {
+                    MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST
+                })
+                .build();
+        }
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
     }
     if matches!(field("source"), Some("conflict_resolution" | "ci_merge_rebase"))

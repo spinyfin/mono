@@ -414,6 +414,235 @@ fn repair_return_to_ready_live_switch_stops_legacy_question_migration() {
     assert!(f.standing().is_none());
 }
 
+struct FailingMainFetcher {
+    repaired_head: String,
+}
+
+#[async_trait::async_trait]
+impl boss_engine_merge_intent_review::SourceFetcher for FailingMainFetcher {
+    async fn metadata(
+        &self,
+        _pr_url: &str,
+    ) -> Result<boss_github::pr_files::PrComparisonMetadata, boss_engine_merge_intent_review::SourceError> {
+        Ok(boss_github::pr_files::PrComparisonMetadata::builder()
+            .number(4652)
+            .title("Ship PR")
+            .base_repository("acme/widget")
+            .head_repository("acme/widget")
+            .head_ref_name("feature")
+            .base_sha("base-new")
+            .head_sha(self.repaired_head.clone())
+            .changed_files(1)
+            .build())
+    }
+
+    async fn compare(
+        &self,
+        _repository: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<serde_json::Value, boss_engine_merge_intent_review::SourceError> {
+        if head == self.repaired_head {
+            Ok(serde_json::json!({
+                "merge_base_commit": { "sha": "base-new" },
+                "files": [{
+                    "filename": "src/feature.rs",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changes": 2,
+                    "patch": "@@ -1 +1 @@\n-a\n+c"
+                }]
+            }))
+        } else if base == "base-new" {
+            Ok(serde_json::json!({
+                "merge_base_commit": { "sha": "base-old" },
+                "files": [{
+                    "filename": "src/feature.rs",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "changes": 2,
+                    "patch": "@@ -1 +1 @@\n-a\n+b"
+                }]
+            }))
+        } else {
+            Err(boss_engine_merge_intent_review::SourceError::Fetch(
+                "503 Service Unavailable".into(),
+            ))
+        }
+    }
+}
+
+struct FetcherBackedRepairReview {
+    inner: boss_engine_merge_intent_review::LiveRepairReview,
+    fetcher: FailingMainFetcher,
+}
+
+#[async_trait::async_trait]
+impl RepairReview for FetcherBackedRepairReview {
+    async fn assess_for_ready(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
+        self.inner
+            .assess_for_ready_with(&self.fetcher, pr_url, approved, repaired, context)
+            .await
+    }
+
+    async fn assess(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
+        self.inner.assess_with(&self.fetcher, pr_url, approved, repaired).await
+    }
+
+    async fn assess_for_merge_intent(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
+        self.inner
+            .assess_for_merge_intent_with(&self.fetcher, pr_url, approved, repaired, context)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_question() {
+    for delta_ai_review in [true, false] {
+        let f = DeltaReviewScene::new(APPROVED, FIXED);
+        let dispatcher = StubDeltaReviewDispatcher::new("base111");
+        let review = FetcherBackedRepairReview {
+            inner: boss_engine_merge_intent_review::LiveRepairReview::new()
+                .with_lockfile_verification_enabled(|| false),
+            fetcher: FailingMainFetcher {
+                repaired_head: FIXED.into(),
+            },
+        };
+        settle_with_delta_options(
+            &f.db,
+            &f.candidate,
+            &f.github,
+            &review,
+            Some(&dispatcher),
+            SettleOptions {
+                repair_return_to_ready: true,
+                delta_ai_review,
+                keep_minor_review_fix: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(f.standing().is_none(), "request must end when main fetch fails");
+        assert!(f.github.merges().is_empty(), "must never auto-merge");
+        assert!(dispatcher.dispatched().is_empty(), "must not dispatch delta AI review");
+        assert!(f.open_decision_chores().is_empty(), "must not raise an owner question");
+        let ended = ending_card(&f).merge_popover_status.unwrap().ended_request.unwrap();
+        assert_eq!(ended.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
+    }
+}
+
+#[test]
+fn repair_ending_preserves_disarm_failure_in_popover_and_end_in_tx() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let intent = f.standing().unwrap();
+    let note = ended_note(boss_protocol::MergeRequestEndReason::OutsideScope, 1);
+    f.db.record_github_merge_intent(
+        GithubMergeIntentInsertInput::builder()
+            .work_item_id(&f.candidate.work_item_id)
+            .pr_url(PR)
+            .head_sha(FIXED)
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    assert!(f.db.end_merge_request_after_repair(&intent.id, &note).unwrap());
+    assert!(
+        f.db.record_merge_disarm_failure(&f.candidate.work_item_id, "gh pr merge --disable-auto failed")
+            .unwrap()
+    );
+    let popover = ending_card(&f).merge_popover_status.unwrap();
+    assert_eq!(popover.summary, "Merge: could not pause merging");
+    assert_eq!(
+        popover.action.as_deref(),
+        Some(boss_protocol::MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST)
+    );
+    assert!(!popover.request_merge);
+    assert!(popover.ended_request.is_none());
+
+    // Pre-existing disarm_error is also preserved when end_in_tx clears merge_queue_detail.
+    let f2 = DeltaReviewScene::new(APPROVED, FIXED);
+    let intent2 = f2.standing().unwrap();
+    f2.db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET merge_queue_state = 'queued',
+                              merge_queue_detail = '{\"disarm_error\":\"still armed\",\"state\":\"queued\"}'
+             WHERE id = ?1",
+            [&f2.candidate.work_item_id],
+        )
+        .unwrap();
+    assert!(f2.db.end_merge_request_after_repair(&intent2.id, &note).unwrap());
+    let card2 = ending_card(&f2);
+    assert!(card2.merge_queue_state.is_none());
+    let detail: serde_json::Value = serde_json::from_str(card2.merge_queue_detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["disarm_error"].as_str(), Some("still armed"));
+    assert!(detail.get("state").is_none());
+    let popover2 = card2.merge_popover_status.unwrap();
+    assert_eq!(popover2.summary, "Merge: could not pause merging");
+    assert_eq!(
+        popover2.action.as_deref(),
+        Some(boss_protocol::MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST)
+    );
+}
+
+#[test]
+fn repair_return_to_ready_migrates_stale_head_question_off_card() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let intent = f.standing().unwrap();
+    f.db.hold_merge_intent_for_owner_judgement(
+        &intent.id,
+        FIXED,
+        "Automatic fix changed an out-of-scope file",
+        "Changed `src/extra.rs` outside the PR scope",
+        "Out-of-scope files: `src/extra.rs`",
+        None,
+    )
+    .unwrap();
+    // Advance pr_head_sha directly so the legacy question is still active when
+    // migration runs, exercising the stale-head `on_card = 0` guard in end_in_tx.
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1",
+            rusqlite::params![f.candidate.work_item_id, REVISED],
+        )
+        .unwrap();
+    assert_eq!(f.db.migrate_merge_repair_questions().unwrap(), 1);
+    assert!(f.open_decision_chores().is_empty());
+    assert!(f.standing().is_none());
+    let on_card: i64 =
+        f.db.connect()
+            .unwrap()
+            .query_row("SELECT on_card FROM merge_intents WHERE id = ?1", [&intent.id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+    assert_eq!(on_card, 0);
+    let card = ending_card(&f);
+    assert!(card.merge_intent.is_none());
+    assert!(card.merge_popover_status.unwrap().ended_request.is_none());
+}
+
 struct RecordingMergeExecutor {
     merges: Mutex<Vec<String>>,
 }

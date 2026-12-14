@@ -12,14 +12,15 @@ pub(super) fn outside_scope(comparison: &RangeDiff) -> Option<crate::Decision> {
         MergeRequestEndReason::OutsideScope,
         files,
         comparison,
-        "The automatic fix changed files outside the approved PR that were not touched by main. Review these changes before requesting the merge again.".into(),
+        "The automatic fix made changes outside the approved PR's scope beyond conflict reconciliation. Review these changes before requesting the merge again.".into(),
     );
     Some(escalation(note))
 }
 
-pub(super) fn missing_main(comparison: &RangeDiff, renames: bool) -> Option<crate::Decision> {
+pub(super) fn missing_main(comparison: &RangeDiff, renames: bool, main_aware: bool) -> Option<crate::Decision> {
     let files = crate::authored_file_changes_with(comparison, renames);
-    if comparison.before.merge_base == comparison.after.merge_base
+    if !main_aware
+        || comparison.before.merge_base == comparison.after.merge_base
         || comparison.current_main.is_some()
         || files.is_empty()
     {

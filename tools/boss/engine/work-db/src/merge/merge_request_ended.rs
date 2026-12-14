@@ -1,20 +1,20 @@
 //! Automatic repairs that end a request return an explanation to the PR card.
 
 use crate::*;
-use boss_protocol::{MergePopoverStatus, MergeRequestEndReason, MergeRequestEnded};
+use boss_protocol::{MergeRequestEndReason, MergeRequestEnded};
 
 pub(crate) const MIGRATION_ID: &str = "20261214_2120_merge_request_ended";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE merge_request_endings (
+        "CREATE TABLE IF NOT EXISTS merge_request_endings (
             intent_id TEXT PRIMARY KEY REFERENCES merge_intents(id),
             explanation TEXT NOT NULL,
             comparison_attempted_at INTEGER
          );
-         CREATE INDEX merge_repair_owner_questions ON merge_intent_review_attempts(intent_id, head_sha)
+         CREATE INDEX IF NOT EXISTS merge_repair_owner_questions ON merge_intent_review_attempts(intent_id, head_sha)
             WHERE error_class = 'owner_judgement_required';
-         CREATE TRIGGER merge_repair_note_clear_on_head
+         CREATE TRIGGER IF NOT EXISTS merge_repair_note_clear_on_head
          AFTER UPDATE OF pr_head_sha ON tasks
          WHEN NULLIF(TRIM(NEW.pr_head_sha), '') IS NOT NULL
          BEGIN
@@ -84,7 +84,14 @@ fn end_in_tx(
     // Keep the submission tracked until the poller cancels it remotely.
     crate::trunk_merge_intents::mark_active_trunk_intent_withdraw_in_tx(conn, &intent.work_item_id)?;
     conn.execute(
-        "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
+        "UPDATE tasks
+        SET merge_queue_state = NULL,
+            merge_queue_detail = CASE
+                WHEN json_valid(merge_queue_detail)
+                     AND json_extract(merge_queue_detail, '$.disarm_error') IS NOT NULL
+                THEN json_object('disarm_error', json_extract(merge_queue_detail, '$.disarm_error'))
+                ELSE NULL
+            END
         WHERE id = ?1 AND pr_url = ?2",
         params![intent.work_item_id, intent.pr_url],
     )?;
@@ -260,7 +267,11 @@ pub fn legacy_explanation(approved: &str, repaired: &str, detail: &str) -> Merge
         .build()
 }
 
-pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) -> Result<()> {
+pub(crate) fn load_notes(
+    conn: &Connection,
+    tasks: &[Task],
+    chores: &[Task],
+) -> Result<std::collections::HashMap<String, MergeRequestEnded>> {
     let ids: Vec<&str> = tasks
         .iter()
         .chain(chores.iter())
@@ -268,8 +279,8 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
         .filter(|intent| intent.status == boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
         .map(|intent| intent.id.as_str())
         .collect();
-    if ids.is_empty() {
-        return Ok(());
+    if ids.is_empty() || !crate::schema_init::table_exists(conn, "merge_request_endings")? {
+        return Ok(std::collections::HashMap::new());
     }
     let mut stmt = conn.prepare(
         "SELECT intent_id, explanation FROM merge_request_endings
@@ -278,36 +289,7 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
     let rows = collect_rows(stmt.query_map([serde_json::to_string(&ids)?], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?)?;
-    let notes: std::collections::HashMap<_, _> = rows
-        .into_iter()
-        .map(|(id, raw)| serde_json::from_str::<MergeRequestEnded>(&raw).map(|note| (id, note)))
-        .collect::<std::result::Result<_, _>>()?;
-    for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        let Some(note) = task.merge_intent.as_ref().and_then(|intent| notes.get(&intent.id)) else {
-            continue;
-        };
-        // Other live work keeps its own merge status; the note is restored once
-        // the existing review readiness rules say this is the owner's turn.
-        if task.status != boss_protocol::TaskStatus::InReview || task.has_in_progress_revision {
-            continue;
-        }
-        let can_merge = task.merge_queue_state.is_none();
-        task.merge_popover_status = Some(
-            MergePopoverStatus::builder()
-                .request_merge(can_merge)
-                .ended_request(note.clone())
-                .summary(note.summary())
-                .detail(note.detail.clone())
-                .tone("neutral")
-                .next_actor("human")
-                .next_step("Review the automatic fix, then request the merge again.")
-                .action(if can_merge {
-                    "request_merge"
-                } else {
-                    "open_pull_request"
-                })
-                .build(),
-        );
-    }
-    Ok(())
+    rows.into_iter()
+        .map(|(id, raw)| Ok((id, serde_json::from_str::<MergeRequestEnded>(&raw)?)))
+        .collect()
 }
