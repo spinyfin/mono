@@ -2193,15 +2193,7 @@ fn stderr_only_insufficient_scopes_is_a_pass_level_auth_failure() {
 
 #[test]
 fn auth_failure_markers_agree_across_stderr_message_and_pass_level_paths() {
-    for marker in [
-        "HTTP 401",
-        "Bad credentials",
-        "authentication token",
-        "gh auth login",
-        "INSUFFICIENT_SCOPES",
-        "required scopes",
-        "Requires authentication",
-    ] {
+    for marker in crate::probe::AUTH_FAILURE_MARKERS {
         assert!(
             crate::probe::is_auth_failure_text(marker),
             "{marker} must be an auth-failure marker"
@@ -2209,6 +2201,27 @@ fn auth_failure_markers_agree_across_stderr_message_and_pass_level_paths() {
         assert!(
             crate::probe::is_pass_level_probe_error(marker),
             "{marker} must be pass-level on the error string"
+        );
+        assert!(
+            matches!(
+                classify_whole_batch_inaccessible(marker, None, &two_repo_alias_map()),
+                Some(WholeBatchInaccessible::PassLevel(_))
+            ),
+            "{marker} must classify the stderr-only path as pass-level"
+        );
+
+        let graphql = serde_json::json!({
+            "errors": [{
+                "type": "FORBIDDEN",
+                "message": marker,
+            }]
+        });
+        assert!(
+            matches!(
+                classify_whole_batch_inaccessible("", Some(&graphql), &two_repo_alias_map()),
+                Some(WholeBatchInaccessible::PassLevel(_))
+            ),
+            "{marker} must classify the GraphQL response-message path as pass-level"
         );
     }
 }
@@ -2345,5 +2358,140 @@ async fn field_level_forbidden_on_non_null_pr_node_routes_to_cli_fallback_not_in
     assert!(
         !crate::probe::is_inaccessible_probe_error(err),
         "a nested field-level FORBIDDEN must not produce a permanent inaccessible error, got {err}"
+    );
+}
+
+struct RestoreErrorBackoff(bool);
+
+impl RestoreErrorBackoff {
+    fn off() -> Self {
+        let previous = crate::error_backoff_enabled();
+        crate::set_error_backoff_enabled(false);
+        Self(previous)
+    }
+}
+
+impl Drop for RestoreErrorBackoff {
+    fn drop(&mut self) {
+        crate::set_error_backoff_enabled(self.0);
+    }
+}
+
+/// With the kill switch off, a request-level auth failure must not stop later
+/// chunks: the old bisection path reaches the CLI fallback, then the remaining
+/// chunks still run. With it on, the pass-level prefix would be propagated and
+/// no later chunk would be queried.
+#[tokio::test]
+async fn error_backoff_flag_off_does_not_abort_later_chunks_on_auth_failure() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _restore = RestoreErrorBackoff::off();
+    let graphql_calls = Arc::new(AtomicUsize::new(0));
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new({
+        let graphql_calls = graphql_calls.clone();
+        let cli_calls = cli_calls.clone();
+        move |args| {
+            if args.first().map(String::as_str) == Some("api") {
+                graphql_calls.fetch_add(1, Ordering::SeqCst);
+            } else {
+                cli_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"HTTP 401: Bad credentials\n".to_vec(),
+                })
+            })
+        }
+    }));
+
+    let urls: Vec<String> = (1..=60)
+        .map(|n| format!("https://github.com/acme/repo/pull/{n}"))
+        .collect();
+    let results = probe.probe_batch_via_graphql(&urls).await;
+
+    assert_eq!(results.len(), urls.len());
+    assert!(
+        graphql_calls.load(Ordering::SeqCst) >= 3,
+        "all three 25-PR chunks must still be attempted"
+    );
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        urls.len(),
+        "each singleton bisection leaf must use the old CLI fallback"
+    );
+    for url in &urls {
+        let err = results[url].as_ref().unwrap_err();
+        assert!(
+            !err.starts_with(crate::probe::PASS_LEVEL_PROBE_ERROR_PREFIX),
+            "flag off must not synthesize a pass-level abort for {url}: {err}"
+        );
+    }
+}
+
+/// A scoped inaccessible error with no `data` object used to be resolved
+/// directly from the GraphQL error (no CLI fallback). With the flag off it
+/// must follow the old singleton-leaf CLI path.
+#[tokio::test]
+async fn error_backoff_flag_off_falls_back_to_cli_for_scoped_inaccessible_errors() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _restore = RestoreErrorBackoff::off();
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new({
+        let cli_calls = cli_calls.clone();
+        move |args| {
+            let is_graphql = args.first().map(String::as_str) == Some("api");
+            if !is_graphql {
+                cli_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: if is_graphql {
+                        serde_json::json!({
+                            "errors": [{
+                                "type": "FORBIDDEN",
+                                "path": ["repo0"],
+                                "message": "Resource protected by organization SAML enforcement."
+                            }]
+                        })
+                        .to_string()
+                        .into_bytes()
+                    } else {
+                        Vec::new()
+                    },
+                    stderr: if is_graphql {
+                        Vec::new()
+                    } else {
+                        b"HTTP 401: Bad credentials\n".to_vec()
+                    },
+                })
+            })
+        }
+    }));
+
+    let url = "https://github.com/acme/repo/pull/1".to_owned();
+    let results = probe
+        .probe_batch_with_deadline(
+            std::slice::from_ref(&url),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            ProbeDepth::Full,
+        )
+        .await;
+
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        1,
+        "flag off must use the CLI fallback for the scoped error"
+    );
+    let err = results[&url].as_ref().unwrap_err();
+    assert!(
+        !crate::probe::is_inaccessible_probe_error(err),
+        "flag off must not resolve the scoped error directly as inaccessible: {err}"
     );
 }

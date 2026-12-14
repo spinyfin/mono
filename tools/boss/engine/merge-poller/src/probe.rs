@@ -41,7 +41,7 @@ pub(crate) fn is_inaccessible_probe_error(err: &str) -> bool {
 
 /// Substrings that identify a request-level credential or scope failure.
 /// One list so stderr, GraphQL `message`, and pass-level classification agree.
-const AUTH_FAILURE_MARKERS: &[&str] = &[
+pub(crate) const AUTH_FAILURE_MARKERS: &[&str] = &[
     "http 401",
     "bad credentials",
     "authentication token",
@@ -567,7 +567,9 @@ impl CommandMergeProbe {
                         let mut pass_level_failure: Option<String> = None;
                         for chunk in chunks {
                             let deadline = crate::probe_budget::deadline();
-                            if let Some(msg) = &pass_level_failure {
+                            if crate::error_backoff_enabled()
+                                && let Some(msg) = &pass_level_failure
+                            {
                                 out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
                                 continue;
                             }
@@ -590,7 +592,9 @@ impl CommandMergeProbe {
                             if matches!(depth, ProbeDepth::Full) {
                                 self.enrich_queue_capabilities(&mut chunk_out, deadline).await;
                             }
-                            if let Some(msg) = pass_level_error_in(&chunk_out) {
+                            if crate::error_backoff_enabled()
+                                && let Some(msg) = pass_level_error_in(&chunk_out)
+                            {
                                 tracing::warn!(
                                     depth = ?depth,
                                     chunk_size = chunk.len(),
@@ -643,7 +647,9 @@ impl CommandMergeProbe {
             }
             let (left, right) = order.split_at(order.len() / 2);
             let mut out = self.probe_batch_with_deadline(left, deadline, depth).await;
-            if let Some(msg) = pass_level_error_in(&out) {
+            if crate::error_backoff_enabled()
+                && let Some(msg) = pass_level_error_in(&out)
+            {
                 out.extend(right.iter().map(|url| (url.clone(), Err(msg.clone()))));
             } else if RATE_LIMIT_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
                 out.extend(right.iter().map(|url| {
@@ -763,8 +769,9 @@ impl CommandMergeProbe {
                     out.extend(crate::query_rejection::reject("probe", &messages, &order));
                     return out;
                 }
-                if let Some(classification) =
-                    classify_whole_batch_inaccessible(&stderr, parsed_json.as_ref().ok(), &alias_map)
+                if crate::error_backoff_enabled()
+                    && let Some(classification) =
+                        classify_whole_batch_inaccessible(&stderr, parsed_json.as_ref().ok(), &alias_map)
                 {
                     let (msg, pass_level) = match classification {
                         WholeBatchInaccessible::PassLevel(detail) => {
@@ -801,32 +808,36 @@ impl CommandMergeProbe {
                             // No `data` object. A repo-scoped inaccessible error
                             // still names its alias: mark only that alias's URLs
                             // and re-probe the rest, instead of backing off the
-                            // whole multi-repo chunk.
-                            let scoped = classify_scoped_url_errors(&v, &alias_map);
-                            let mut remaining = Vec::new();
-                            for url in &order {
-                                match scoped.get(url) {
-                                    Some(ScopedUrlAction::Inaccessible(reason)) => {
-                                        out.insert(
-                                            url.clone(),
-                                            Err(format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {reason}")),
-                                        );
+                            // whole multi-repo chunk. With the kill switch off
+                            // the pre-#4818 path retries every URL in halves,
+                            // reaching the CLI fallback at singleton leaves.
+                            if crate::error_backoff_enabled() {
+                                let scoped = classify_scoped_url_errors(&v, &alias_map);
+                                let mut remaining = Vec::new();
+                                for url in &order {
+                                    match scoped.get(url) {
+                                        Some(ScopedUrlAction::Inaccessible(reason)) => {
+                                            out.insert(
+                                                url.clone(),
+                                                Err(format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {reason}")),
+                                            );
+                                        }
+                                        _ => remaining.push(url.clone()),
                                     }
-                                    _ => remaining.push(url.clone()),
                                 }
-                            }
-                            if remaining.len() < order.len() {
-                                tracing::warn!(
-                                    marked_inaccessible = order.len() - remaining.len(),
-                                    remaining = remaining.len(),
-                                    pr_count = order.len(),
-                                    "merge poller: scoped inaccessible error with no data object; \
-                                     re-probing the rest of the chunk",
-                                );
-                                if !remaining.is_empty() {
-                                    out.extend(self.probe_batch_bisect(&remaining, deadline, depth).await);
+                                if remaining.len() < order.len() {
+                                    tracing::warn!(
+                                        marked_inaccessible = order.len() - remaining.len(),
+                                        remaining = remaining.len(),
+                                        pr_count = order.len(),
+                                        "merge poller: scoped inaccessible error with no data object; \
+                                         re-probing the rest of the chunk",
+                                    );
+                                    if !remaining.is_empty() {
+                                        out.extend(self.probe_batch_bisect(&remaining, deadline, depth).await);
+                                    }
+                                    return out;
                                 }
-                                return out;
                             }
                             tracing::warn!(
                                 stderr = %stderr.trim(),
@@ -872,11 +883,17 @@ impl CommandMergeProbe {
         let untrusted: std::collections::HashSet<String> = match batch_error_scope(&body, &alias_map) {
             BatchErrorScope::Clean => Default::default(),
             BatchErrorScope::Urls(urls) => {
-                scoped_actions = classify_scoped_url_errors(&body, &alias_map);
-                let cli_fallbacks = urls
-                    .iter()
-                    .filter(|url| matches!(scoped_actions.get(*url), None | Some(ScopedUrlAction::FallbackCli)))
-                    .count();
+                let error_backoff = crate::error_backoff_enabled();
+                if error_backoff {
+                    scoped_actions = classify_scoped_url_errors(&body, &alias_map);
+                }
+                let cli_fallbacks = if error_backoff {
+                    urls.iter()
+                        .filter(|url| matches!(scoped_actions.get(*url), None | Some(ScopedUrlAction::FallbackCli)))
+                        .count()
+                } else {
+                    urls.len()
+                };
                 tracing::info!(
                     errors = %body["errors"],
                     affected = urls.len(),
@@ -909,7 +926,10 @@ impl CommandMergeProbe {
         for url in &order {
             let pr_node = nodes.get(url).copied().flatten();
             if untrusted.contains(url) {
-                match scoped_actions.get(url) {
+                let scoped_action = crate::error_backoff_enabled()
+                    .then_some(scoped_actions.get(url))
+                    .flatten();
+                match scoped_action {
                     Some(ScopedUrlAction::PrNotFound) => {
                         // `PrNotFound` is only produced when the PR node is
                         // null; fall through to the null-node `ClosedUnmerged`

@@ -16,72 +16,6 @@ use crate::probe_tier::{
 };
 use tokio::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Tier {
-    Full,
-    Shallow,
-}
-
-/// A probe that answers from a [`StubProbe`] and records, per call, which
-/// tier asked and for which PRs.
-struct TierProbe {
-    stub: Arc<StubProbe>,
-    calls: StdMutex<Vec<(Tier, Vec<String>)>>,
-}
-
-impl TierProbe {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            stub: StubProbe::new(),
-            calls: StdMutex::new(Vec::new()),
-        })
-    }
-
-    /// The PRs each tier was asked about since the last call.
-    fn take(&self) -> (HashSet<String>, HashSet<String>) {
-        let mut full = HashSet::new();
-        let mut shallow = HashSet::new();
-        for (tier, urls) in std::mem::take(&mut *self.calls.lock().unwrap()) {
-            match tier {
-                Tier::Full => full.extend(urls),
-                Tier::Shallow => shallow.extend(urls),
-            }
-        }
-        (full, shallow)
-    }
-}
-
-#[async_trait]
-impl MergeProbe for TierProbe {
-    async fn probe(&self, url: &str) -> Result<PrLifecycleProbe> {
-        self.stub.probe(url).await
-    }
-
-    async fn probe_batch(&self, urls: &[String]) -> HashMap<String, std::result::Result<PrLifecycleProbe, String>> {
-        self.calls.lock().unwrap().push((Tier::Full, urls.to_vec()));
-        let mut out = HashMap::new();
-        for url in urls {
-            out.insert(url.clone(), self.stub.probe(url).await.map_err(|err| err.to_string()));
-        }
-        out
-    }
-
-    async fn probe_shallow_batch(&self, urls: &[String]) -> HashMap<String, std::result::Result<ShallowProbe, String>> {
-        self.calls.lock().unwrap().push((Tier::Shallow, urls.to_vec()));
-        let mut out = HashMap::new();
-        for url in urls {
-            let result = self
-                .stub
-                .probe(url)
-                .await
-                .map(ShallowProbe::from_full)
-                .map_err(|err| err.to_string());
-            out.insert(url.clone(), result);
-        }
-        out
-    }
-}
-
 /// Full-tier probe that records per-chunk starts and, on the first batch,
 /// lets later chunks take longer than [`PROBE_SNAPSHOT_MAX_AGE`]. A second
 /// `probe_batch` is the walk's refresh: PR 1 has merged.
@@ -1369,6 +1303,63 @@ async fn non_retiring_terminal_prs_demote_to_shallow_cadence_until_reopened() {
     tokio::time::advance(Duration::from_secs(60)).await;
     pass(&db, probe.as_ref(), &state).await;
     assert_eq!(probe.take(), (set_of(&[1, 3]), HashSet::new()));
+}
+
+/// A closed-unmerged PR with a non-default base is retired by the normal
+/// close path (`refuse_unlanded_base` is deliberately skipped for closes).
+/// If that retirement fails, the failure must not be mistaken for intentional
+/// base-refusal retention: the row stays on the full tier and is retried.
+#[tokio::test(start_paused = true)]
+async fn failed_closed_retirement_on_non_default_base_stays_on_full_tier() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let closed = row(&db, &mono, 1);
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_closed_unmerged_retire
+             BEFORE UPDATE OF status ON tasks
+             WHEN NEW.status = 'done'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated closed-unmerged retirement failure');
+             END;",
+        )
+        .unwrap();
+
+    let probe = TierProbe::new();
+    probe.stub.set_probe(
+        &pr(1),
+        PrLifecycleProbe::builder()
+            .url(pr(1))
+            .state(PrLifecycleState::ClosedUnmerged)
+            .base_ref_name("feature-base")
+            .base_branch_error("PR targets `feature-base` instead of default branch `main`")
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build(),
+    );
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    let outcome = pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(outcome.closed_unmerged, 0, "the simulated retirement must fail");
+    assert!(!is_done(&db, &closed));
+    assert!(
+        !state.tiering().memory.is_non_retiring(&pr(1)),
+        "a failed close retirement is not intentional base-refusal retention"
+    );
+    assert_eq!(probe.take(), (set_of(&[1]), HashSet::new()));
+
+    // The next full pass must retry the failed close retirement rather than
+    // leaving the row on the five-minute shallow cadence.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(
+        probe.take(),
+        (set_of(&[1]), HashSet::new()),
+        "the closed row must be full-probed again after the failed retirement"
+    );
+    assert!(!is_done(&db, &closed));
 }
 
 /// Transient backoff earned while a PR is idle must be bypassed and cleared as
