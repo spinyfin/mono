@@ -151,6 +151,29 @@ rust_test(
     ),
 )
 
+rust_test(
+    name = "dispatch_stuck_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = ["tests/dispatch_stuck.rs"],
+    data = [":bossctl"],
+    edition = "2024",
+    env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//tools/boss/client",
+        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/utils",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 # Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`,
 # the architecture guard for the tmux-only local-pane invariant.
 filegroup(

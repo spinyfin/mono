@@ -643,20 +643,11 @@ pub(crate) async fn run_runs_command(command: RunsCommand, ctx: &RunContext) -> 
 
 // ── Time-window parsing ──────────────────────────────────────────────
 
-/// Parse a `--since`/`--until` bound: an RFC3339 timestamp, or a
-/// relative duration ago (`24h`, `7d`, `2w`) resolved against `now`.
+/// Parse a `--since`/`--until`/`--updated-since`/`--created-since` bound:
+/// relative duration (`30m`, `6h`, `2d`, `2w`), RFC3339 timestamp, `YYYY-MM-DD`,
+/// or Unix epoch integer, resolved against `now`.
 pub(crate) fn parse_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> {
-    let trimmed = input.trim();
-    if let Some(epoch) = boss_engine_utils::iso8601::parse_iso8601_lenient(trimmed) {
-        return Ok(epoch);
-    }
-    let secs = boss_engine_utils::duration::parse_compact_duration_secs(trimmed).map_err(|_| {
-        CliError::usage(format!(
-            "could not parse {input:?} as a time bound: expected RFC3339 (e.g. 2026-07-01T00:00:00Z) \
-             or a relative duration like 24h / 7d / 2w"
-        ))
-    })?;
-    Ok(now.saturating_sub(i64::try_from(secs).unwrap_or(i64::MAX)))
+    boss_engine_utils::iso8601::parse_since_epoch_secs(input, now).map_err(CliError::usage)
 }
 
 fn resolve_window_bounds(

@@ -1831,6 +1831,7 @@ fn attach_task_projections_with_merge_presentation(
     );
     super::auto_stop_notice::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     super::ci_failure_classifications::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    attach_task_ci_state(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     if let Err(err) = attach_ai_reviewing_flag(conn, &mut tasks, &mut chores) {
         tracing::warn!(
             ?err,
@@ -1909,6 +1910,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.file_count_allowance = src.file_count_allowance.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
     dst.ci_failure_classifications = src.ci_failure_classifications.clone();
+    dst.ci_state = src.ci_state.clone();
     dst.ai_reviewing = src.ai_reviewing;
     dst.ai_review_stage = src.ai_review_stage.clone();
     dst.ai_review_state = src.ai_review_state.clone();
@@ -1933,6 +1935,146 @@ fn push_projection_row(task: Task, tasks: &mut Vec<Task>, chores: &mut Vec<Task>
     } else {
         tasks.push(task);
     }
+}
+
+/// Populate `Task::ci_state` from stored merge-poller columns without issuing
+/// any GitHub calls (`tasks.ci_required_state`, `tasks.ci_required_detail`,
+/// `tasks.pr_head_sha`, `tasks.pr_state_polled_at`).
+fn attach_task_ci_state(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
+    let heads = load_pr_head_shas_for_ci_state(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, caller, "could not load pr_head_sha for task ci_state");
+        HashMap::new()
+    });
+    for card in tasks.iter_mut().chain(chores.iter_mut()) {
+        let head_sha = heads.get(card.id.as_str()).cloned();
+        card.ci_state = build_task_ci_state(card, head_sha);
+    }
+}
+
+fn has_ci_surface(task: &Task, head_sha: Option<&str>) -> bool {
+    task.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        || task.ci_required_state.is_some()
+        || task.ci_required_detail.is_some()
+        || task.pr_state_polled_at.is_some()
+        || head_sha.is_some()
+}
+
+fn build_task_ci_state(task: &Task, head_sha: Option<String>) -> Option<boss_protocol::TaskCiState> {
+    let head_sha = head_sha.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    if !has_ci_surface(task, head_sha.as_deref()) {
+        return None;
+    }
+    Some(
+        boss_protocol::TaskCiState::builder()
+            .state(normalize_ci_overall_state(task.ci_required_state.as_deref()))
+            .checks(parse_stored_ci_checks(task.ci_required_detail.as_deref()))
+            .maybe_head_sha(head_sha)
+            .maybe_observed_at(format_ci_observed_at(task.pr_state_polled_at.as_deref()))
+            .build(),
+    )
+}
+
+fn normalize_ci_overall_state(raw: Option<&str>) -> boss_protocol::TaskCiOverallState {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("in_progress" | "pending") => boss_protocol::TaskCiOverallState::Pending,
+        Some("success" | "passing" | "pass") => boss_protocol::TaskCiOverallState::Passing,
+        Some("fail" | "failing" | "failure") => boss_protocol::TaskCiOverallState::Failing,
+        _ => boss_protocol::TaskCiOverallState::Unknown,
+    }
+}
+
+fn ci_json_non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiCheck> {
+    let Some(raw) = detail.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let name = ci_json_non_empty_str(obj.get("name"))?;
+            let status = ci_json_non_empty_str(obj.get("status_label"))
+                .or_else(|| ci_json_non_empty_str(obj.get("status")))
+                .or_else(|| ci_json_non_empty_str(obj.get("state")));
+            let conclusion = ci_json_non_empty_str(obj.get("conclusion"));
+            let required = obj
+                .get("is_required")
+                .and_then(|v| v.as_bool())
+                .or_else(|| obj.get("required").and_then(|v| v.as_bool()));
+            let target_url =
+                ci_json_non_empty_str(obj.get("target_url")).or_else(|| ci_json_non_empty_str(obj.get("details_url")));
+            let surface = ci_json_non_empty_str(obj.get("surface"));
+            Some(
+                boss_protocol::TaskCiCheck::builder()
+                    .name(name)
+                    .maybe_status(status)
+                    .maybe_conclusion(conclusion)
+                    .maybe_required(required)
+                    .maybe_target_url(target_url)
+                    .maybe_surface(surface)
+                    .build(),
+            )
+        })
+        .collect()
+}
+
+fn format_ci_observed_at(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(
+        boss_engine_utils::iso8601::parse_stored_timestamp(trimmed)
+            .map(boss_engine_utils::iso8601::format_epoch_iso8601)
+            .unwrap_or_else(|| trimmed.to_owned()),
+    )
+}
+
+fn load_pr_head_shas_for_ci_state(
+    conn: &Connection,
+    tasks: &[Task],
+    chores: &[Task],
+) -> Result<HashMap<String, String>> {
+    let ids: Vec<&str> = tasks
+        .iter()
+        .chain(chores)
+        .filter(|t| has_ci_surface(t, None))
+        .map(|t| t.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if !crate::schema_init::table_exists(conn, "tasks")?
+        || !crate::schema_init::table_has_column(conn, "tasks", "pr_head_sha")?
+    {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT t.id, NULLIF(TRIM(t.pr_head_sha), '')
+         FROM json_each(?1) wanted
+         JOIN tasks t ON t.id = wanted.value",
+    )?;
+    let rows = statement.query_map([serde_json::to_string(&ids)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut result = HashMap::new();
+    for row in rows {
+        let (id, head) = row?;
+        if let Some(head) = head {
+            result.insert(id, head);
+        }
+    }
+    Ok(result)
 }
 
 /// Load the requested row plus its revision chain so the in-memory

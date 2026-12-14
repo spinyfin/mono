@@ -15,6 +15,8 @@ pub struct TaskListQuery {
     #[serde(default)]
     pub kinds: Vec<crate::TaskKind>,
     pub created_since: Option<i64>,
+    #[serde(default)]
+    pub updated_since: Option<i64>,
 }
 
 /// One task preserved (not deleted) by [`FrontendRequest::UnpopulateProject`]

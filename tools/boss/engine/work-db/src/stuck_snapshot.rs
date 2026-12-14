@@ -87,7 +87,7 @@ impl WorkDb {
         if let Some(report) = stored_report {
             return Ok(SnapshotRead::Stored(report));
         }
-        let (report, probes) = build(&tx, 0, now - 86400, now)?;
+        let (report, probes) = build(&tx, 0, None, now - 86400, now)?;
         Ok(SnapshotRead::Built(report, probes))
     }
 }

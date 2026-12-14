@@ -1059,7 +1059,13 @@ remaining_requests! {
 
     /// Read-only age and provenance report for inactive work items.
     GetStuckReport {
+        #[serde(default)]
         minimum_age_secs: i64,
+        /// When set, include only items that entered their current
+        /// stuck/parked state at or after this Unix epoch second, and scope
+        /// the questions-filed counts to `[entered_since_epoch_s, now]`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entered_since_epoch_s: Option<i64>,
     },
 
     /// Per-work-item runtime snapshot — single-item flavour of the

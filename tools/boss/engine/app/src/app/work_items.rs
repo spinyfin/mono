@@ -368,6 +368,10 @@ pub(super) async fn handle_list_tasks(ctx: Dispatch, req: FrontendRequest) {
                         boss_engine_utils::iso8601::parse_stored_timestamp(&task.created_at)
                             .is_some_and(|created| created >= since)
                     })
+                    && query.updated_since.is_none_or(|since| {
+                        boss_engine_utils::iso8601::parse_stored_timestamp(&task.updated_at)
+                            .is_some_and(|updated| updated >= since)
+                    })
             });
             send_response_with_revision(
                 &sink,

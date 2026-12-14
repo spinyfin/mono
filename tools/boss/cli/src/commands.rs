@@ -2582,6 +2582,10 @@ pub(crate) struct ChoreListArgs {
     #[arg(long = "match")]
     pub(crate) match_term: Option<String>,
 
+    /// Last updated at or after this time (relative 30m/6h/2d/2w, RFC3339, YYYY-MM-DD, or Unix epoch).
+    #[arg(long = "updated-since")]
+    pub(crate) updated_since: Option<String>,
+
     /// Cap the number of returned rows (applied after filtering).
     #[arg(long)]
     pub(crate) limit: Option<usize>,

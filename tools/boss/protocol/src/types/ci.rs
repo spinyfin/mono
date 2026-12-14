@@ -805,6 +805,63 @@ pub struct QueueCiRun {
     pub coverage: String,
 }
 
+/// Normalized overall CI state for a work item's bound PR as last observed by
+/// the engine's merge poller.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCiOverallState {
+    Pending,
+    Passing,
+    Failing,
+    Unknown,
+}
+
+impl TaskCiOverallState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Passing => "passing",
+            Self::Failing => "failing",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One per-check entry inside [`TaskCiState`], decoded from the engine's
+/// stored PR-head check observation without triggering any new GitHub calls.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct TaskCiCheck {
+    pub name: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+}
+
+/// Engine's current view of a work item's PR CI state, derived from stored
+/// merge-poller observation columns without making new GitHub calls.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct TaskCiState {
+    pub state: TaskCiOverallState,
+    #[serde(default)]
+    #[builder(default)]
+    pub checks: Vec<TaskCiCheck>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// RFC 3339 UTC timestamp of the CI observation, or `None` when not yet
+    /// observed.
+    #[serde(default)]
+    pub observed_at: Option<String>,
+}
+
 impl ConflictResolution {
     /// Compact projection shared by lifecycle pushes and Activity lists.
     pub fn list_entry(&self) -> super::EngineAttemptListEntry {

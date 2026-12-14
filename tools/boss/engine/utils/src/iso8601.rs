@@ -139,6 +139,51 @@ pub fn parse_stored_timestamp(value: &str) -> Option<i64> {
         })
 }
 
+/// Parse a `--since` / `--updated-since` / `--created-since` bound into Unix
+/// epoch seconds, accepting the same formats as `bossctl logs --since`:
+/// - relative compact durations (`30s`, `30m`, `6h`, `2d`, `2w`, `1h30m`)
+///   measured backward from `now_secs`
+/// - RFC 3339 timestamps (`2026-12-13T00:00:00Z`, `+00:00`, fractional secs)
+/// - UTC calendar dates (`YYYY-MM-DD`, resolved to `00:00:00Z` of that day)
+/// - bare non-negative Unix epoch integers (seconds if `< 10^12`, else
+///   milliseconds truncated to whole seconds)
+pub fn parse_since_epoch_secs(input: &str, now_secs: i64) -> Result<i64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "could not parse {input:?} as a time bound: expected relative duration (30m/6h/2d/2w), \
+             RFC3339 (e.g. 2026-07-01T00:00:00Z), YYYY-MM-DD, or Unix epoch"
+        ));
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let n: u128 = trimmed
+            .parse()
+            .map_err(|_| format!("could not parse {input:?} as a Unix epoch: number out of range"))?;
+        let secs = if n < 1_000_000_000_000 { n } else { n / 1_000 };
+        return i64::try_from(secs)
+            .map_err(|_| format!("could not parse {input:?} as a Unix epoch: timestamp out of range"));
+    }
+    if trimmed.len() == 10 && trimmed.as_bytes().get(4) == Some(&b'-') && trimmed.as_bytes().get(7) == Some(&b'-') {
+        let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+            .map_err(|_| format!("could not parse {input:?} as a YYYY-MM-DD date"))?;
+        return Ok(date
+            .and_hms_opt(0, 0, 0)
+            .expect("00:00:00 is always valid")
+            .and_utc()
+            .timestamp());
+    }
+    if let Some(epoch) = parse_iso8601_lenient(trimmed) {
+        return Ok(epoch);
+    }
+    let secs = crate::duration::parse_compact_duration_secs(trimmed).map_err(|_| {
+        format!(
+            "could not parse {input:?} as a time bound: expected relative duration (30m/6h/2d/2w), \
+             RFC3339 (e.g. 2026-07-01T00:00:00Z), YYYY-MM-DD, or Unix epoch"
+        )
+    })?;
+    Ok(now_secs.saturating_sub(i64::try_from(secs).unwrap_or(i64::MAX)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +363,25 @@ mod tests {
                 parse_iso8601_lenient(s),
                 "disagreement on {s}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_since_epoch_secs_accepts_relative_rfc3339_date_and_epoch() {
+        let now = 2_000_000_000;
+        assert_eq!(parse_since_epoch_secs("30m", now).unwrap(), now - 1_800);
+        assert_eq!(parse_since_epoch_secs("6h", now).unwrap(), now - 6 * 3_600);
+        assert_eq!(parse_since_epoch_secs("2d", now).unwrap(), now - 2 * 86_400);
+        assert_eq!(parse_since_epoch_secs("2W", now).unwrap(), now - 2 * 604_800);
+        assert_eq!(
+            parse_since_epoch_secs("2026-07-01T00:00:00Z", now).unwrap(),
+            1_782_864_000
+        );
+        assert_eq!(parse_since_epoch_secs("2026-07-01", now).unwrap(), 1_782_864_000);
+        assert_eq!(parse_since_epoch_secs("1700000000", now).unwrap(), 1_700_000_000);
+        assert_eq!(parse_since_epoch_secs("1700000000500", now).unwrap(), 1_700_000_000);
+        for bad in ["", "   ", "yesterday-ish", "2026-02-30", "-5m"] {
+            assert!(parse_since_epoch_secs(bad, now).is_err(), "expected err for {bad:?}");
         }
     }
 }
