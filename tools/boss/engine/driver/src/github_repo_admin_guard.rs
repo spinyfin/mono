@@ -19,8 +19,8 @@
 //! and updates it when the hub pushes the host-scoped `FeatureFlags` command
 //! on flag changes. SSH remote workers receive no `BOSS_FEATURE_FLAGS_PATH`
 //! and no replica, so their hook fails closed and keeps the guard enabled
-//! regardless of the flag. Spoke workers spawned before this replica existed
-//! still need a respawn.
+//! regardless of the flag. A running spoke worker sees toggles only if its
+//! hook command or environment carries `BOSS_FEATURE_FLAGS_PATH`.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;

@@ -782,3 +782,306 @@ async fn list_surfaces_lower_bound_then_exact_state_since_across_rpc_and_engine_
     assert!(flag.state_since_epoch_s.unwrap() >= unset_since);
     assert!(flag.state_since_exact);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_and_unset_feature_flag_pushes_replica_to_connected_spoke() {
+    use boss_protocol_spoke::{
+        negotiate::{Contracts, feature},
+        v1::{
+            self, CommandResult, EnrollRequest, ResultCode, Stamp, command, enrollment_client::EnrollmentClient,
+            record, spoke_frame, spoke_hub_client::SpokeHubClient,
+        },
+    };
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, string::Ia5String,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (state, dir) = test_server_state();
+    state
+        .work_db
+        .set_host_transport("edge-1", boss_work_db::HostTransport::SpokeReady)
+        .unwrap();
+
+    // Generate a test server CA + hub certificate and bind a loopback hub.
+    let credentials_dir = dir.path().join("hub-credentials");
+    std::fs::create_dir(&credentials_dir).unwrap();
+    std::fs::set_permissions(&credentials_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cert_path = dir.path().join("hub.crt");
+    let key_path = dir.path().join("hub.key");
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.distinguished_name.push(DnType::CommonName, "test server CA");
+    let issuer = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+    let server_key = KeyPair::generate().unwrap();
+    let mut server_params = CertificateParams::default();
+    server_params.subject_alt_names = vec![
+        SanType::DnsName(Ia5String::try_from("localhost").unwrap()),
+        SanType::IpAddress("127.0.0.1".parse().unwrap()),
+    ];
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+    let server_ca = Certificate::from_pem(issuer.pem());
+
+    let hub_config = boss_engine_runtime::hub::HubConfig {
+        listen: Some("127.0.0.1:0".into()),
+        credentials_dir: Some(credentials_dir),
+        tls_cert: Some(cert_path),
+        tls_key: Some(key_path),
+        hub_id: "hub".into(),
+        authority_generation: "1".into(),
+        spoke_hub_config: None,
+    };
+    let bound = boss_engine_runtime::hub::bind_hub_listener_sync(&hub_config, state.work_db.as_ref().clone())
+        .unwrap()
+        .expect("hub listener should bind");
+    let addr = bound.local_addr;
+    let stream = bound.stream.clone();
+    let credentials = stream.credentials().clone();
+    state.set_hub_stream(Some(stream.clone()));
+    let serve_task = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    // Enroll edge-1 and connect a spoke peer that negotiates feature-flags/1.
+    credentials.authorize_host("edge-1", "test").unwrap();
+    let grant = credentials.issue_enrollment_token("edge-1", "job-1").unwrap();
+    let spoke_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let csr_der = CertificateParams::default()
+        .serialize_request(&spoke_key)
+        .unwrap()
+        .der()
+        .to_vec();
+
+    let anon_channel = Endpoint::from_shared(format!("https://127.0.0.1:{}", addr.port()))
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(server_ca.clone())
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let cert = EnrollmentClient::new(anon_channel)
+        .enroll(EnrollRequest {
+            host_id: "edge-1".into(),
+            job_id: "job-1".into(),
+            request_id: "req-1".into(),
+            token: grant.token.as_bytes().to_vec(),
+            csr_der,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    fn der_to_cert_pem(der: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+        for chunk in der.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            b64.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        pem
+    }
+
+    let spoke_identity = Identity::from_pem(der_to_cert_pem(&cert.leaf_der), spoke_key.serialize_pem());
+    let authed_channel = Endpoint::from_shared(format!("https://127.0.0.1:{}", addr.port()))
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(server_ca)
+                .domain_name("localhost")
+                .identity(spoke_identity),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    let mut features = Contracts::first_release().features;
+    if !features
+        .iter()
+        .any(|f| f.name == feature::FEATURE_FLAGS && f.revision == 1)
+    {
+        features.push(v1::Feature {
+            name: feature::FEATURE_FLAGS.into(),
+            revision: 1,
+        });
+    }
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(v1::SpokeFrame {
+        body: Some(spoke_frame::Body::Hello(v1::Hello {
+            host_id: "edge-1".into(),
+            journal_id: "journal".into(),
+            boot_id: "boot".into(),
+            min_epoch: 1,
+            max_epoch: 1,
+            features,
+            instance_nonce: vec![1; 16],
+            first_retained: 1,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut inbound = SpokeHubClient::new(authed_channel)
+        .connect(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let welcome = match tokio::time::timeout(Duration::from_secs(5), inbound.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .body
+    {
+        Some(v1::hub_frame::Body::Welcome(welcome)) => welcome,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+
+    async fn next_command(
+        inbound: &mut tonic::Streaming<v1::HubFrame>,
+        tx: &mpsc::Sender<v1::SpokeFrame>,
+    ) -> v1::Command {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), inbound.message())
+                .await
+                .expect("timed out waiting for FeatureFlags command on spoke")
+                .unwrap()
+                .expect("stream ended unexpectedly");
+            match frame.body {
+                Some(v1::hub_frame::Body::Pulse(pulse)) => {
+                    let _ = tx
+                        .send(v1::SpokeFrame {
+                            body: Some(spoke_frame::Body::PulseReply(pulse)),
+                        })
+                        .await;
+                }
+                Some(v1::hub_frame::Body::RecordReceipt(_)) => {}
+                Some(v1::hub_frame::Body::Command(cmd)) => return cmd,
+                other => panic!("unexpected hub frame: {other:?}"),
+            }
+        }
+    }
+
+    async fn ack_ok(tx: &mpsc::Sender<v1::SpokeFrame>, command_journal_id: &str, cmd: &v1::Command, record_seq: u64) {
+        tx.send(v1::SpokeFrame {
+            body: Some(spoke_frame::Body::CommandReceipt(v1::Cursor {
+                journal_id: command_journal_id.to_owned(),
+                through: cmd.sequence,
+            })),
+        })
+        .await
+        .unwrap();
+        tx.send(v1::SpokeFrame {
+            body: Some(spoke_frame::Body::Record(v1::Record {
+                sequence: record_seq,
+                observed: Some(Stamp {
+                    boot_id: "boot".into(),
+                    wall_unix_ms: 1_700_000_000_000,
+                    awake_ns: record_seq,
+                    elapsed_ns: record_seq,
+                }),
+                body: Some(record::Body::Result(CommandResult {
+                    command_id: cmd.command_id.clone(),
+                    code: ResultCode::Ok.into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    }
+
+    let sink = make_session_sink();
+    let flag_name = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
+
+    // 1. SetFeatureFlag -> false must push a FeatureFlags replica command.
+    set(&state, &sink, "set-off", flag_name, false, Some("bossctl")).await;
+    let set_cmd = next_command(&mut inbound, &tx).await;
+    let Some(command::Body::FeatureFlags(set_flags)) = &set_cmd.body else {
+        panic!(
+            "expected FeatureFlags command after SetFeatureFlag, got {:?}",
+            set_cmd.body
+        );
+    };
+    let set_toml = String::from_utf8_lossy(&set_flags.toml);
+    assert!(
+        set_toml.contains("github_repo_admin_guard = false"),
+        "expected disabled guard in pushed TOML, got: {set_toml:?}"
+    );
+    ack_ok(&tx, &welcome.command_journal_id, &set_cmd, 1).await;
+
+    // 2. UnsetFeatureFlag must push an updated FeatureFlags replica command
+    //    clearing the override so the spoke reverts to default (enabled).
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag_name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    let unset_cmd = next_command(&mut inbound, &tx).await;
+    let Some(command::Body::FeatureFlags(unset_flags)) = &unset_cmd.body else {
+        panic!(
+            "expected FeatureFlags command after UnsetFeatureFlag, got {:?}",
+            unset_cmd.body
+        );
+    };
+    assert!(
+        unset_flags.generation > set_flags.generation,
+        "unset generation {} must advance past set generation {}",
+        unset_flags.generation,
+        set_flags.generation
+    );
+    let unset_toml = String::from_utf8_lossy(&unset_flags.toml);
+    assert!(
+        !unset_toml.contains("github_repo_admin_guard"),
+        "expected cleared guard override in pushed TOML, got: {unset_toml:?}"
+    );
+    ack_ok(&tx, &welcome.command_journal_id, &unset_cmd, 2).await;
+
+    drop(tx);
+    serve_task.abort();
+    let _ = serve_task.await;
+}
