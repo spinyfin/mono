@@ -1,4 +1,5 @@
 import Foundation
+import PaneLayout
 
 /// One worker attached to a kanban card. The worker popover repeats the
 /// single-worker block (avatar, "Worker: Name", model/liveness/activity,
@@ -14,7 +15,7 @@ struct WorkCardAttachedWorker: Equatable, Identifiable {
     let progress: String?
     let needsAttention: Bool
 
-    var headline: String { "Worker: \(displayName)" }
+    var headline: String { "Worker: \(displayName) (\(role))" }
 
     var detailText: String {
         [model, activity, progress]
@@ -68,9 +69,23 @@ enum WorkCardAttachedWorkers {
         if resolvingConflict && live.executionKind != "pr_review" {
             return "Resolving conflict"
         }
-        if live.badgeType != .unknown {
-            return live.badgeLabel
+        // reviewStage comes from the durable review-batch member role.
+        // Older snapshots may identify a review only by its attributed pool.
+        if live.executionKind == "pr_review" || (live.executionKind == nil && live.pool == "review") {
+            return live.reviewStage == AgentReviewStage.consolidation ? "Supervising review" : "Reviewing"
         }
-        return live.activity.label
+        switch live.executionKind {
+        case "chore_implementation", "task_implementation": return "Implementing"
+        case "revision_implementation": return "Revising"
+        case "ci_remediation": return "Fixing CI"
+        case "conflict_resolution": return "Resolving conflict"
+        case "product_design", "project_design": return "Designing"
+        case "pr_review_guide": return "Writing review guide"
+        case "investigation_implementation": return "Investigating"
+        case "answer_agent": return "Answering questions"
+        case "automation_triage": return "Triaging automation"
+        case "progression": return "Unblocking work"
+        default: return "Working"
+        }
     }
 }

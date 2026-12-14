@@ -748,7 +748,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(worker.iconBadgeText, "2")
         XCTAssertFalse(worker.summary.contains("identity not yet reported"))
         XCTAssertEqual(worker.attachedWorkers.map(\.displayName), ["Chekov", "Seven"])
-        XCTAssertEqual(worker.attachedWorkers.map(\.headline), ["Worker: Chekov", "Worker: Seven"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.headline), ["Worker: Chekov (Reviewing)", "Worker: Seven (Reviewing)"])
         XCTAssertEqual(worker.attachedWorkers.map(\.role), ["Reviewing", "Reviewing"])
         XCTAssertEqual(worker.attachedWorkers.map(\.runId), ["review-0", "review-1"])
         XCTAssertEqual(worker.attachedWorkers.map(\.model), ["grok-4", "grok-4"])
@@ -758,7 +758,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(BossCardStatusCapture.workerPopoverStatus().attachedWorkers.map(\.displayName),
                        ["Chekov", "Seven"])
         XCTAssertEqual(BossCardStatusCapture.workerPopoverStatus().attachedWorkers.map(\.headline),
-                       ["Worker: Chekov", "Worker: Seven"])
+                       ["Worker: Chekov (Reviewing)", "Worker: Seven (Reviewing)"])
     }
 
     func testAttachedWorkersMergeIncludesRevisionWorkerAndDropsTerminated() {
@@ -885,7 +885,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(model.inReviewRevisions(forParentTaskID: parent.id).map(\.id), [folded.id])
         XCTAssertEqual(model.activeRevisions(forParentID: parent.id).map(\.id), [active.id])
         XCTAssertEqual(worker.attachedWorkers.map(\.displayName), ["Seven"])
-        XCTAssertEqual(worker.attachedWorkers.map(\.headline), ["Worker: Seven"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.headline), ["Worker: Seven (Working)"])
         XCTAssertEqual(worker.attachedWorkers.map(\.runId), ["rev-exec"])
         XCTAssertEqual(worker.workerCount, nil)
         XCTAssertFalse(worker.summary.contains("identity not yet reported"))

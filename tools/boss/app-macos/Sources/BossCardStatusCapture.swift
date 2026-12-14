@@ -728,34 +728,43 @@ enum BossCardStatusCapture {
     /// the worker popover that lists them as repeated single-worker blocks.
     static func startWorkerPopover(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
-        let snap = workerPopoverSnapshot()
-        let workerStatus = snap.statuses.first { $0.id == .worker }!
-        let view = VStack(alignment: .leading, spacing: 18) {
-            Text("Worker popover repeats the single-worker block per attached worker").font(.title2.bold())
-            HStack(alignment: .top, spacing: 24) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("AI Review card — worker icon carries the count").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    WorkBoardCardView(snapshot: snap, onFocusAgent: { _ in }, onOpenTerminal: {})
-                        .frame(width: 310)
+        func worker(_ name: String, _ kind: String, stage: String? = nil) -> WorkCardAttachedWorker {
+            WorkCardAttachedWorkers.present(WorkerLiveState(
+                name: name, slotId: 1, runId: name, model: "gpt-6-astra",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+                activity: .working, liveStatus: "Reading the diff", liveStatusAt: nil,
+                recoveryStatus: nil, tmuxHosted: true, reviewStage: stage,
+                executionKind: kind, pool: kind == "pr_review" ? "review" : "main"
+            ), resolvingConflict: false)
+        }
+        let groups: [(String, [WorkCardAttachedWorker])] = [
+            ("Single worker", [worker("Barclay", "task_implementation")]),
+            ("Review batch", [worker("Chekov", "pr_review", stage: "reviewers"),
+                              worker("Seven", "pr_review", stage: "reviewers"),
+                              worker("Spock", "pr_review", stage: "consolidation")]),
+            ("Unknown kind", [worker("Nog", "future_kind")])
+        ]
+        let view = HStack(alignment: .top, spacing: 24) {
+            ForEach(groups.indices, id: \.self) { index in
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(groups[index].0).font(.title2.bold())
+                    let status = WorkCardStatus(id: .worker, tone: .progress,
+                                                symbol: "person.crop.circle", summary: "Workers")
+                    WorkCardStatusPopoverContent(status: {
+                        var result = status
+                        result.attachedWorkers = groups[index].1
+                        return result
+                    }(), onFocusAgent: { _ in })
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                 }
-                WorkCardStatusPopoverContent(status: workerStatus, onFocusAgent: { _ in })
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                            )
-                    )
-                    .padding(.top, 20)
+                .frame(width: 340, alignment: .topLeading)
             }
-            Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 780, height: 720, alignment: .topLeading)
+        .frame(width: 1116, height: 640, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 720),
+            contentRect: NSRect(x: 0, y: 0, width: 1116, height: 640),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)
