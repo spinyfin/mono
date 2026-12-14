@@ -419,6 +419,34 @@ fn editorial_review_approve_path_records_verdict_and_allows_design_delivery() {
         detail.event.disposition,
         Some(boss_protocol::GatekeeperDisposition::Answered)
     );
+    let resolve_action = detail
+        .actions
+        .iter()
+        .find(|action| action.action_kind == GatekeeperActionKind::ResolveEvent)
+        .expect("plan review must record its resolution action");
+    let audit: serde_json::Value = serde_json::from_str(&resolve_action.detail_json).unwrap();
+    assert_eq!(audit["outcome"]["decision"], "Approved plan (round 1 of 3)");
+    assert_eq!(
+        audit["outcome"]["situation"],
+        "Design worker submitted a validated project plan."
+    );
+    assert_eq!(
+        audit["outcome"]["reason"],
+        "Checked capability boundaries, sizes, and repo leaseability."
+    );
+    assert_eq!(
+        audit["outcome"]["actions"],
+        serde_json::json!(["Recorded editorial review verdict on stored plan."])
+    );
+    assert_eq!(
+        detail.event.decision_summary.as_deref(),
+        Some(
+            "Approved plan (round 1 of 3) — Checked capability boundaries, sizes, and repo leaseability.\n\
+             Situation: Design worker submitted a validated project plan.\n\
+             Actions:\n\
+             - Recorded editorial review verdict on stored plan."
+        )
+    );
 
     let approved = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(approved.review.status, ProjectPlanReviewStatus::Approved);
@@ -454,6 +482,8 @@ fn editorial_review_findings_returned_and_resubmission_re_reviewed() {
         detail_r1.event.disposition,
         Some(boss_protocol::GatekeeperDisposition::PushedBack)
     );
+    let audit: serde_json::Value = serde_json::from_str(&detail_r1.actions[0].detail_json).unwrap();
+    assert_eq!(audit["outcome"]["decision"], "Requested plan changes (round 1 of 3)");
 
     let after_r1 = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(after_r1.review.status, ProjectPlanReviewStatus::ChangesRequested);
@@ -535,6 +565,13 @@ fn editorial_review_round_cap_escalates_to_owner_and_answers_resolve_it() {
             assert_eq!(
                 detail.event.disposition,
                 Some(boss_protocol::GatekeeperDisposition::RaisedCard)
+            );
+            let audit: serde_json::Value = serde_json::from_str(&detail.actions[0].detail_json).unwrap();
+            assert_eq!(
+                audit["outcome"]["decision"],
+                format!(
+                    "Escalated plan (round {DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS} of {DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS})"
+                )
             );
             let qid = stored
                 .review

@@ -73,7 +73,7 @@ enum BossGatekeeperDigestCapture {
             case .window, .windowCollapsed:
                 let expandedIDs: Set<String> = captureScene == .windowCollapsed
                     ? []
-                    : ["gk_forwarded_1", "gk_answered_1", "gk_pushback_1"]
+                    : ["gk_plan_review_1", "gk_forwarded_1", "gk_answered_1", "gk_pushback_1"]
                 rect = NSRect(x: 0, y: 0, width: 1020, height: captureScene == .windowCollapsed ? 1100 : 1500)
                 rootView = AnyView(
                     GatekeeperDigestWindow(
@@ -311,6 +311,22 @@ enum BossGatekeeperDigestCapture {
                 updatedAt: "1796394000",
                 shortID: 45
             ),
+            WorkTask(
+                id: "task_plan_review",
+                productID: "prod_boss",
+                projectID: nil,
+                kind: "design",
+                name: "Design opencode-on-Bedrock worker integration",
+                description: "",
+                status: "in_review",
+                priority: "high",
+                ordinal: 5,
+                prURL: "https://github.com/spinyfin/mono/pull/4915",
+                deletedAt: nil,
+                createdAt: "1796310000",
+                updatedAt: "1796395000",
+                shortID: 46
+            ),
         ]
         model.choresByProductID["prod_checkleft"] = [
             WorkTask(
@@ -491,7 +507,40 @@ enum BossGatekeeperDigestCapture {
             ]
         )
 
-        var events: [GatekeeperEventDetail] = [forwardedEvent, answeredBriefEvent, pushedBackEvent]
+        let planReviewEvent = GatekeeperEventDetail(
+            event: GatekeeperEvent(
+                id: "gk_plan_review_1",
+                workItemID: "task_plan_review",
+                productID: "prod_boss",
+                executionID: "exec_plan_review",
+                createdAt: String(epoch - 1020),
+                originalPayloadJSON: "{\"design_task_id\":\"task_plan_review\",\"review_round\":1,\"max_rounds\":3}",
+                state: .resolved,
+                taskDescriptionSHA256: "sha_plan",
+                taskSnapshotUpdatedAt: String(epoch - 1100),
+                triggerKind: .projectPlanReview,
+                decisionSummary: "Approved plan (round 1 of 3) — The rows and deliverables match the design, with every row landing in spinyfin/mono at about 18 files or fewer.\nSituation: The opencode-on-Bedrock design worker resubmitted the plan after addressing the prior findings.\nActions:\n- Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915) and approved it.",
+                disposition: .answered,
+                operatorQuestionID: nil,
+                proposalID: "prp_plan",
+                resolvedAt: String(epoch - 960),
+                resultQuestionID: nil,
+                startedAt: String(epoch - 1010),
+                statusLabel: nil
+            ),
+            actions: [
+                GatekeeperAction(
+                    id: "gka_plan_resolve",
+                    gatekeeperEventID: "gk_plan_review_1",
+                    actionKind: .resolveEvent,
+                    createdAt: String(epoch - 960),
+                    detailJSON: "{\"verdict\":\"approve\",\"review_status\":\"approved\",\"review_round\":1,\"max_rounds\":3,\"escalated\":false,\"cap_hit\":false,\"design_task_id\":\"task_plan_review\",\"target_work_item_id\":\"task_plan_review\",\"findings\":[],\"summary\":\"Approve the plan. — The rows and deliverables match the design, with every row landing in spinyfin/mono at about 18 files or fewer.\\nSituation: The opencode-on-Bedrock design worker resubmitted the plan after addressing the prior findings.\\nActions:\\n- Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915) and approved it.\",\"outcome\":{\"situation\":\"The opencode-on-Bedrock design worker resubmitted the plan after addressing the prior findings.\",\"decision\":\"Approved plan (round 1 of 3)\",\"reason\":\"The rows and deliverables match the design, with every row landing in spinyfin/mono at about 18 files or fewer.\",\"actions\":[\"Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915) and approved it.\"]},\"question_id\":null}",
+                    targetID: "task_plan_review"
+                ),
+            ]
+        )
+
+        var events: [GatekeeperEventDetail] = [planReviewEvent, forwardedEvent, answeredBriefEvent, pushedBackEvent]
 
         if scene == .degraded {
             let passthroughEvent = GatekeeperEventDetail(

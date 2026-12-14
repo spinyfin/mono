@@ -1353,12 +1353,15 @@ impl WorkDb {
                 return Ok(((), kind, target, detail));
             }
             if event.trigger_kind == GatekeeperTriggerKind::CandidateReview {
-                let (kind, target, detail) = crate::candidate_review::resolve_in_tx(tx, pending, event, summary, &resolution)?;
+                let (kind, target, detail) =
+                    crate::candidate_review::resolve_in_tx(tx, pending, event, summary, outcome, &resolution)?;
                 return Ok(((), kind, target, detail));
             }
             if event.trigger_kind == GatekeeperTriggerKind::ProjectPlanReview {
                 let (kind, target, detail) =
-                    crate::project_plans::resolve_project_plan_review_in_tx(tx, pending, event, summary, &resolution)?;
+                    crate::project_plans::resolve_project_plan_review_in_tx(
+                        tx, pending, event, summary, outcome, &resolution,
+                    )?;
                 return Ok(((), kind, target, detail));
             }
             if event.trigger_kind.is_ci_judgement() {

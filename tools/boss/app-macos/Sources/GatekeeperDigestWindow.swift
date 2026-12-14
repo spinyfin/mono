@@ -566,7 +566,8 @@ struct GatekeeperBeforeAfterInspector: View {
                                         .textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
                                 } else if let summaryText = parsed.summaryText,
-                                          summaryText != detail.event.decisionSummary {
+                                          summaryText != detail.event.decisionSummary,
+                                          !GatekeeperOutcomePresentation.hasStructuredOutcome(in: action.detailJSON) {
                                     if action.actionKind == .writeNotes {
                                         GatekeeperCoordinatorNotesMarkdown(markdown: summaryText, style: .compact)
                                     } else {

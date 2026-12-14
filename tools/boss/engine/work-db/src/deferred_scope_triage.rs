@@ -656,7 +656,9 @@ pub(crate) fn resolve_in_tx(
             maybe_engine_block_dependent(pending, tx, &event.work_item_id, &now)?;
         }
     }
-    let decision = format!("{}: {}", verdict.as_str(), summary.trim());
+    let decision = outcome
+        .map(boss_protocol::GatekeeperOutcome::summary)
+        .unwrap_or_else(|| format!("{}: {}", verdict.as_str(), summary.trim()));
     let audit = format!(
         "\n\n[deferred-scope verdict] {}: {} · item {}",
         verdict.as_str(),
