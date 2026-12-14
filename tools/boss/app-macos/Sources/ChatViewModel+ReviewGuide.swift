@@ -7,6 +7,25 @@ import Foundation
 /// the response-identity key. See
 /// `tools/boss/docs/designs/automatic-pr-review-guides.md`, "Review card
 /// and viewer".
+/// Snapshot of a task's authoritative review-guide state at the moment a
+/// client request error was recorded, so later engine progress or publication
+/// clears the stale client error while unrelated task updates keep it.
+struct ReviewGuideErrorBaseline: Equatable {
+    let lifecycle: String?
+    let readableVersionId: String?
+    let selectedComparisonId: String?
+    let staleSource: Bool?
+    let error: String?
+
+    init(task: WorkTask?) {
+        self.lifecycle = task?.reviewGuideLifecycle
+        self.readableVersionId = task?.reviewGuideReadableVersionId
+        self.selectedComparisonId = task?.reviewGuideSelectedComparisonId
+        self.staleSource = task?.reviewGuideStaleSource
+        self.error = task?.reviewGuideError
+    }
+}
+
 extension ChatViewModel {
     /// A replacement document or closed window cannot inherit a prior merge action.
     func invalidateReviewGuideViewerPresentation() {
@@ -116,7 +135,7 @@ extension ChatViewModel {
     /// reported too; the engine counts the open without retrying the failed
     /// attempt.
     func shouldRequestReviewGuideOnOpen(_ task: WorkTask) -> Bool {
-        task.generateReviewGuideMenuTitle != nil && !hasCurrentReviewGuide(task)
+        task.reviewGuideEligible == true && task.generateReviewGuideMenuTitle != nil && !hasCurrentReviewGuide(task)
     }
 
     @MainActor
@@ -168,8 +187,15 @@ extension ChatViewModel {
     func generateReviewGuide(for task: WorkTask) {
         guard !retryingReviewGuideRootTaskIDs.contains(task.id) else { return }
         retryingReviewGuideRootTaskIDs.insert(task.id)
-        if engine.sendGenerateReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) == nil {
-            retryingReviewGuideRootTaskIDs.remove(task.id)
+        clearReviewGuideRequestError(for: task.id)
+        if let requestID = engine.sendGenerateReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) {
+            reviewGuideRequests[requestID] = task.id
+        } else {
+            failReviewGuideRequests(
+                message: "Reconnect to Boss and retry.",
+                taskID: task.id,
+                surfaceOffReviewBanner: false
+            )
             showDisconnectedActionNotice()
         }
     }
@@ -179,9 +205,39 @@ extension ChatViewModel {
     func retryReviewGuide(for task: WorkTask) {
         guard !retryingReviewGuideRootTaskIDs.contains(task.id) else { return }
         retryingReviewGuideRootTaskIDs.insert(task.id)
-        if engine.sendRetryReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) == nil {
-            retryingReviewGuideRootTaskIDs.remove(task.id)
+        clearReviewGuideRequestError(for: task.id)
+        if let requestID = engine.sendRetryReviewGuide(rootTaskID: task.id, idempotencyToken: UUID().uuidString) {
+            reviewGuideRequests[requestID] = task.id
+        } else {
+            failReviewGuideRequests(
+                message: "Reconnect to Boss and retry.",
+                taskID: task.id,
+                surfaceOffReviewBanner: false
+            )
             showDisconnectedActionNotice()
+        }
+    }
+
+    /// Whether `RetryReviewGuide` has an engine-recorded failed refresh on an
+    /// existing series with a captured comparison to resume incrementally.
+    /// Client-side request errors (e.g. a failed send before reaching the
+    /// engine) and series with no captured comparison fall back to
+    /// `GenerateReviewGuide`, which recaptures sources and starts a full run.
+    func shouldResumeReviewGuideRetry(for task: WorkTask) -> Bool {
+        reviewGuideRequestErrors[task.id] == nil
+            && task.reviewGuideLifecycle == "failed"
+            && task.reviewGuideReadableVersionId != nil
+            && task.reviewGuideSelectedComparisonId != nil
+    }
+
+    /// Resume an engine-recorded refresh failure incrementally via
+    /// `RetryReviewGuide`, or fall back to `GenerateReviewGuide` for client
+    /// request failures and series with no captured comparison to resume.
+    func retryOrGenerateReviewGuide(for task: WorkTask) {
+        if shouldResumeReviewGuideRetry(for: task) {
+            retryReviewGuide(for: task)
+        } else {
+            generateReviewGuide(for: task)
         }
     }
 
@@ -192,5 +248,45 @@ extension ChatViewModel {
     /// lands, not from this reply directly.
     func applyReviewGuideRetryQueued(rootTaskId: String) {
         retryingReviewGuideRootTaskIDs.remove(rootTaskId)
+        reviewGuideRequests = reviewGuideRequests.filter { $0.value != rootTaskId }
+        clearReviewGuideRequestError(for: rootTaskId)
+    }
+
+    func clearReviewGuideRequestError(for taskID: String) {
+        reviewGuideRequestErrors.removeValue(forKey: taskID)
+        reviewGuideRequestErrorBaselines.removeValue(forKey: taskID)
+    }
+
+    func reconcileReviewGuideRequestErrors(from tasks: [WorkTask]) {
+        guard !reviewGuideRequestErrors.isEmpty else { return }
+        for task in tasks where reviewGuideRequestErrors[task.id] != nil {
+            let current = ReviewGuideErrorBaseline(task: task)
+            let isActiveProgress = task.reviewGuideLifecycle == "queued" || task.reviewGuideLifecycle == "generating"
+            if isActiveProgress || reviewGuideRequestErrorBaselines[task.id] != current {
+                clearReviewGuideRequestError(for: task.id)
+            }
+        }
+    }
+
+    func failReviewGuideRequests(
+        message: String,
+        taskID: String? = nil,
+        surfaceOffReviewBanner: Bool = true
+    ) {
+        let ids = taskID.map { Set([$0]) } ?? retryingReviewGuideRootTaskIDs
+        var needsBanner = false
+        for id in ids {
+            let currentTask = task(withID: id)
+            reviewGuideRequestErrors[id] = message
+            reviewGuideRequestErrorBaselines[id] = ReviewGuideErrorBaseline(task: currentTask)
+            retryingReviewGuideRootTaskIDs.remove(id)
+            if currentTask?.boardColumn != .review {
+                needsBanner = true
+            }
+        }
+        reviewGuideRequests = reviewGuideRequests.filter { !ids.contains($0.value) }
+        if surfaceOffReviewBanner && needsBanner {
+            workErrorMessage = message
+        }
     }
 }

@@ -79,9 +79,8 @@ pub enum PrSourceCapturePersistOutcome {
 
 /// The review-guide eligibility rule, in one place. Automatic scheduling
 /// skips design/investigation tasks because their deliverable is a markdown
-/// doc rather than an implementation PR. The on-demand RPC and the card
-/// projection both compose from this predicate, so eligibility cannot drift
-/// between the automatic and manual paths.
+/// doc rather than an implementation PR. The card projection also uses this
+/// predicate to explain the skip. Explicit generation may override it.
 pub fn review_guide_kind_is_doc_only(kind: &TaskKind) -> bool {
     matches!(kind, TaskKind::Design | TaskKind::Investigation)
 }
@@ -93,7 +92,8 @@ pub fn review_guide_kind_is_doc_only(kind: &TaskKind) -> bool {
 /// root), so its card is ineligible even when the root is an implementation
 /// task. The on-demand RPC resolves a revision to its chain root before
 /// consulting [`review_guide_kind_is_doc_only`], so it can still operate on
-/// the root's series when asked through a revision id.
+/// the root's series when asked through a revision id. Document cards may
+/// offer an explicit override alongside the engine-projected skip reason.
 pub fn review_guide_card_eligible(kind: &TaskKind) -> bool {
     !matches!(kind, TaskKind::Revision) && !review_guide_kind_is_doc_only(kind)
 }

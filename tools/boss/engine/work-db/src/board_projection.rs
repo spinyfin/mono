@@ -163,6 +163,7 @@ impl WorkDb {
             // push large boards over the retained-byte bound. It is
             // re-derived on the response copy above.
             card.review_guide_eligible = None;
+            card.review_guide_skip_reason = None;
         }
         let retained_bytes = serde_json::to_vec(&retained)?.len() + 3;
         *projection = if retainable(&retained, retained_bytes, max_retained_bytes) {
@@ -291,6 +292,7 @@ fn incremental(
                 // Keep the retained model free of this derived field; the
                 // response copy re-derives it from `kind`.
                 task.review_guide_eligible = None;
+                task.review_guide_skip_reason = None;
             }
             _ => unreachable!("board patch contains only cards"),
         }

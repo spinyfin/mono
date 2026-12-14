@@ -530,11 +530,14 @@ struct WorkCardPopoverView: View {
     /// `WorkCardSnapshot`, since the popover already takes the live task.
     @ViewBuilder
     private var reviewGuideRow: some View {
+        let requestError = model.reviewGuideRequestErrors[task.id]
+        let taskGuideActive = task.reviewGuideLifecycle == "queued" || task.reviewGuideLifecycle == "generating"
+        let effectiveRequestError = taskGuideActive ? nil : requestError
         if let presentation = ReviewGuideCardPresentation.from(
-            lifecycle: model.retryingReviewGuideRootTaskIDs.contains(task.id) ? "generating" : task.reviewGuideLifecycle,
+            lifecycle: model.retryingReviewGuideRootTaskIDs.contains(task.id) ? "generating" : (effectiveRequestError != nil ? "failed" : task.reviewGuideLifecycle),
             readableVersionId: task.reviewGuideReadableVersionId,
             staleSource: task.reviewGuideStaleSource ?? false,
-            error: task.reviewGuideError
+            error: effectiveRequestError ?? task.reviewGuideError
         ) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Review guide")
@@ -562,7 +565,7 @@ struct WorkCardPopoverView: View {
                     }
                     if presentation.showsRetry {
                         Button("Retry") {
-                            model.retryReviewGuide(for: task)
+                            model.retryOrGenerateReviewGuide(for: task)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.orange)

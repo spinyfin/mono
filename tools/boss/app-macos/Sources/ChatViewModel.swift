@@ -1001,6 +1001,9 @@ final class ChatViewModel: ObservableObject {
     /// `review_guide_retry_queued` (or `work_error`) has not yet arrived.
     /// Guards against a duplicate tap on the card's Retry affordance.
     @Published var retryingReviewGuideRootTaskIDs: Set<String> = []
+    @Published var reviewGuideRequestErrors: [String: String] = [:]
+    var reviewGuideRequestErrorBaselines: [String: ReviewGuideErrorBaseline] = [:]
+    var reviewGuideRequests: [String: String] = [:]
 
     /// The root task whose review guide the navigator's Review tab is showing
     /// right now, so one visit counts as one open however many times the tab's

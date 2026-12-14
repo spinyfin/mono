@@ -1,16 +1,6 @@
 import SwiftUI
 
-/// Review-card guide affordance beside the merge control — the five brief
-/// states from the design's "Review card and viewer" table, all derived
-/// from `ReviewGuideCardPresentation`:
-///
-/// | State                                | Presentation                                          |
-/// | ------------------------------------- | ------------------------------------------------------ |
-/// | Queued/generating, no previous content | small indeterminate spinner only, no button            |
-/// | Current guide ready                   | `doc.text.magnifyingglass` button                       |
-/// | Refreshing with earlier content       | document button + spinner                               |
-/// | Failed, no prior content              | `exclamationmark.triangle` + keyboard-accessible Retry  |
-/// | Refresh failed with prior content     | document button + error/Retry                           |
+/// Review-card guide control: generate, open, progress, stale and retry.
 struct ReviewGuideCardBadge: View {
     let presentation: ReviewGuideCardPresentation
     var onOpen: () -> Void
@@ -32,11 +22,21 @@ struct ReviewGuideCardBadge: View {
                     .accessibilityLabel(presentation.accessibilityLabel)
                     .help(presentation.tooltip)
             }
+            if presentation.staleSource && !presentation.showsProgress {
+                Text("Stale").font(.caption2).foregroundStyle(.orange)
+            }
             if presentation.showsProgress {
                 ProgressView()
                     .controlSize(.mini)
                     .accessibilityLabel(presentation.accessibilityLabel)
                     .help(presentation.tooltip)
+            }
+            if presentation.showsGenerate {
+                Button(presentation.generationTitle, action: onRetry)
+                    .buttonStyle(.plain)
+                    .font(.caption2)
+                    .help(presentation.tooltip)
+                    .accessibilityLabel(presentation.readableVersionId == nil ? "Generate review guide" : "Regenerate stale review guide")
             }
             if presentation.showsRetry {
                 Button("Retry", action: onRetry)

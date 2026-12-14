@@ -109,10 +109,8 @@ pub(super) async fn handle_generate_review_guide(ctx: Dispatch, req: FrontendReq
     }
 }
 
-/// The work item's deliverable is a design/investigation doc, so it can
-/// never have a review guide. Carries enough structure for the handler to
-/// reply with a typed refusal instead of an operational `WorkError`; the
-/// display text is the stable user-facing message.
+/// A document PR whose automatic skip has not been explicitly overridden.
+/// The typed refusal keeps opening a skipped guide from scheduling work.
 #[derive(Debug)]
 struct ReviewGuideIneligible {
     root_task_id: String,
@@ -184,11 +182,15 @@ async fn generate_review_guide(
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
         _ => anyhow::bail!("review guides require a task with a PR"),
     };
-    // The automatic scheduler skips doc-only work items; on-demand generation
-    // must refuse the same set rather than create a guide the scheduler would
-    // never have produced. Resolve the chain root first, exactly as the
-    // automatic path does, so a revision of a design item is refused too.
-    if db.review_guide_root_is_doc_only(task_id)? {
+    // Opening a skipped guide never overrides the automatic rule. Only an
+    // explicit Generate action may do so, with a runtime emergency off switch.
+    if db.review_guide_root_is_doc_only(task_id)?
+        && (on_open
+            || !ctx
+                .server_state
+                .feature_flags
+                .is_enabled("review_guide_manual_skip_override"))
+    {
         return Err(ReviewGuideIneligible {
             // Echo the requested card so a caller that asked through a
             // revision id can still clear that card's in-flight state.

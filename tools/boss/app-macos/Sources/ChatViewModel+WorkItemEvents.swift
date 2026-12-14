@@ -58,6 +58,7 @@ extension ChatViewModel {
         // the next render uses real boardColumn values — no visible flicker.
         reconcileOptimisticOverrides(from: tasks + chores)
         reconcileCIFailureBadges(from: tasks + chores)
+        reconcileReviewGuideRequestErrors(from: tasks + chores)
         finishDoneRevealLoad(productID: product.id)
         reconcileWorkSelection()
         reconcileNavigatorSelection()
@@ -250,6 +251,7 @@ extension ChatViewModel {
             // the confirmed state — the update above already wrote the new
             // status, so the real column matches the optimistic target.
             reconcileOptimisticOverrides(from: [updatedTask])
+            reconcileReviewGuideRequestErrors(from: [updatedTask])
         }
         if workErrorMessage != nil { workErrorMessage = nil }
     }

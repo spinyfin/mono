@@ -1341,15 +1341,17 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_error: Option<String>,
 
-    /// Whether this work item's own card may offer on-demand review-guide
-    /// generation, decided by the engine's single review-guide eligibility
-    /// rule. `false` for design/investigation tasks (their deliverable is a
+    /// Whether this work item's own card is ordinarily eligible for review-guide
+    /// generation, decided by the engine's automatic eligibility rule. `false` for design/investigation tasks (their deliverable is a
     /// markdown doc) and for revision rows (the chain root owns the series);
     /// `true` for implementation work. `None` when the read path did not
     /// populate it. Clients must use this field rather than re-deriving
     /// eligibility from `kind`/`status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_eligible: Option<bool>,
+    /// Rule that skips automatic guides. An explicit Generate request may override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_guide_skip_reason: Option<String>,
 
     /// Reviewer names for the review indicator tooltip. JSON-encoded list of
     /// login strings. For `"approved"`: the approving reviewers. For

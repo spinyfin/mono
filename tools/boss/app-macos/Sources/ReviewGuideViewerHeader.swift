@@ -286,13 +286,19 @@ struct ReviewGuideViewerHeader: View {
     }
 
     private func currentness(for task: WorkTask) -> ReviewGuideViewerCurrentness {
+        let taskGuideActive = task.reviewGuideLifecycle == "queued" || task.reviewGuideLifecycle == "generating"
+        let requestError = taskGuideActive ? nil : chatModel.reviewGuideRequestErrors[task.id]
+        let isRequesting = chatModel.retryingReviewGuideRootTaskIDs.contains(task.id)
+        let effectiveLifecycle: String? = isRequesting
+            ? "generating"
+            : (requestError != nil ? "failed" : task.reviewGuideLifecycle)
         return ReviewGuideViewerCurrentness.from(
-            lifecycle: task.reviewGuideLifecycle,
+            lifecycle: effectiveLifecycle,
             readableVersionId: task.reviewGuideReadableVersionId,
             selectedComparisonId: task.reviewGuideSelectedComparisonId,
             displayedVersionId: inlineGuide != nil ? inlineGuide?.versionID : chatModel.pendingReviewGuideVersionId,
             displayedComparisonId: inlineGuide != nil ? inlineGuide?.comparisonID : chatModel.asyncMarkdownViewerVM.reviewGuideComparisonId,
-            error: task.reviewGuideError
+            error: requestError ?? task.reviewGuideError
         )
     }
 
@@ -363,7 +369,7 @@ struct ReviewGuideViewerHeader: View {
                         .lineLimit(2)
                 }
             }
-            Button("Retry") { chatModel.retryReviewGuide(for: task) }
+            Button("Retry") { chatModel.retryOrGenerateReviewGuide(for: task) }
                 .controlSize(.small)
                 .disabled(actionsDisabled || chatModel.retryingReviewGuideRootTaskIDs.contains(task.id))
         }

@@ -5,7 +5,7 @@ extension WorkTask {
     /// `reviewGuideEligible`) and it carries a PR. The engine owns the
     /// eligibility rule — the app does not re-derive it from `kind`/`status`.
     var generateReviewGuideMenuTitle: String? {
-        guard reviewGuideEligible == true,
+        guard reviewGuideEligible == true || reviewGuideSkipReason != nil,
               let prURL,
               !prURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
@@ -76,14 +76,11 @@ struct ReviewGuideAttempt: Codable, Equatable {
     }
 }
 
-/// Compact per-card presentation for the Review-card guide affordance —
-/// derived purely from `WorkTask.reviewGuideLifecycle` /
-/// `reviewGuideReadableVersionId`, matching the design's "Review card and
-/// viewer" brief-state table exactly (five states, all mechanically
-/// derivable from those two fields: `queued`/`ready`/`failed` crossed with
-/// whether a readable version already exists).
+/// Engine lifecycle and source currentness, plus whether explicit generation
+/// is available for a PR that has no guide yet.
 struct ReviewGuideCardPresentation: Equatable {
     enum Kind: Equatable {
+        case generate
         /// Queued or generating, no previous content — no document button,
         /// only an indeterminate spinner.
         case generating
@@ -101,20 +98,20 @@ struct ReviewGuideCardPresentation: Equatable {
     /// The version to open, when a document button should be shown at all
     /// (`ready`, `refreshing`, `refreshFailed`).
     let readableVersionId: String?
-    /// Mirrors `WorkTask.reviewGuideStaleSource` — only meaningful for
-    /// `.refreshFailed`, where it distinguishes genuine source staleness
-    /// (the PR's head moved) from a same-comparison prompt/prose retry
-    /// failure. Defaulted `false` for callers that only need the other four
-    /// states, which never consult it.
+    /// The readable version covers an older PR comparison.
     var staleSource: Bool = false
     /// Engine-provided failure text (`WorkTask.reviewGuideError`). Rendered
     /// as-is; the app does not infer a cause. `nil` unless `kind` is a
     /// failed state and the engine stored a reason.
     var error: String? = nil
 
+    var skipReason: String? = nil
+
     var showsDocumentButton: Bool { readableVersionId != nil }
     var showsProgress: Bool { kind == .generating || kind == .refreshing }
     var showsRetry: Bool { kind == .failed || kind == .refreshFailed }
+    var showsGenerate: Bool { kind == .generate || (staleSource && !showsProgress && !showsRetry) }
+    var generationTitle: String { readableVersionId == nil ? "Generate" : "Regenerate" }
 
     /// First line of `error`, truncated for the summary chip. Full text
     /// stays on `error` for hover/expand.
@@ -124,9 +121,10 @@ struct ReviewGuideCardPresentation: Equatable {
 
     var accessibilityLabel: String {
         switch kind {
+        case .generate: return "Generate review guide"
         case .generating: return "Generating review guide"
         case .refreshing: return "Open older review guide; updating"
-        case .ready: return "Open review guide"
+        case .ready: return staleSource ? "Open stale review guide; regenerate for the current head" : "Open review guide"
         case .failed:
             if let errorSummary { return "Review guide failed to generate: \(errorSummary)" }
             return "Review guide failed to generate"
@@ -147,9 +145,11 @@ struct ReviewGuideCardPresentation: Equatable {
     var tooltip: String {
         let fullError = error?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch kind {
+        case .generate:
+            return [skipReason, "Generate a review guide for the current PR head."].compactMap { $0 }.joined(separator: " ")
         case .generating: return "Generating review guide\u{2026}"
         case .refreshing: return "Open older review guide; updating\u{2026}"
-        case .ready: return "Open review guide"
+        case .ready: return staleSource ? "Open stale review guide; regenerate for the current head" : "Open review guide"
         case .failed:
             if let fullError, !fullError.isEmpty {
                 return "Review guide failed to generate. \(fullError)"
@@ -166,17 +166,15 @@ struct ReviewGuideCardPresentation: Equatable {
         }
     }
 
-    /// `nil` when `lifecycle` is `nil`/`"idle"`/unrecognized — no series has
-    /// been captured for this PR yet (including every non-root row, since a
-    /// series is always keyed by the chain-root task id), so the card
-    /// renders no affordance at all.
+    /// Missing content offers generation only on engine-authorized PR cards.
     static func from(
         lifecycle: String?,
         readableVersionId: String?,
         staleSource: Bool = false,
-        error: String? = nil
+        error: String? = nil,
+        canGenerate: Bool = false,
+        skipReason: String? = nil
     ) -> ReviewGuideCardPresentation? {
-        guard let lifecycle else { return nil }
         let hasContent = readableVersionId != nil
         switch lifecycle {
         case "queued", "generating":
@@ -185,7 +183,7 @@ struct ReviewGuideCardPresentation: Equatable {
                 readableVersionId: readableVersionId
             )
         case "ready":
-            return ReviewGuideCardPresentation(kind: .ready, readableVersionId: readableVersionId)
+            return ReviewGuideCardPresentation(kind: .ready, readableVersionId: readableVersionId, staleSource: staleSource)
         case "failed":
             return ReviewGuideCardPresentation(
                 kind: hasContent ? .refreshFailed : .failed,
@@ -194,7 +192,12 @@ struct ReviewGuideCardPresentation: Equatable {
                 error: error
             )
         default:
-            return nil
+            if let readableVersionId {
+                return ReviewGuideCardPresentation(kind: .ready, readableVersionId: readableVersionId, staleSource: staleSource)
+            }
+            return canGenerate
+                ? ReviewGuideCardPresentation(kind: .generate, readableVersionId: nil, skipReason: skipReason)
+                : nil
         }
     }
 

@@ -100,6 +100,13 @@ fn single_item_reads_project_review_guide_eligibility() {
         panic!("design task must be a task work item")
     };
     assert_eq!(design.review_guide_eligible, Some(false));
+    assert!(
+        design
+            .review_guide_skip_reason
+            .as_deref()
+            .unwrap()
+            .contains("design and investigation")
+    );
 
     let chore = create_active_chore(&db, &product_id, "implementation work");
     let WorkItem::Chore(chore) = db.get_work_item(&chore).unwrap() else {
