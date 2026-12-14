@@ -20,9 +20,10 @@
 //! than the first increment.
 
 use std::collections::HashMap;
+use std::ptr;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering};
 
 /// Static descriptor for a counter, produced by [`register_counter!`].
 ///
@@ -30,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 /// running `u64` value lives inside the [`Registry`] this handle is
 /// resolved against — the call site invokes
 /// `HANDLE.inc(&registry)` and the registry does the lookup.
+#[derive(Debug)]
 pub struct CounterHandle {
     name: &'static str,
     description: &'static str,
@@ -68,6 +70,7 @@ impl CounterHandle {
 /// Like [`CounterHandle`] but with `set` / `get` for signed `i64`
 /// values. Each `set` overwrites the previous value and stamps the
 /// observation time.
+#[derive(Debug)]
 pub struct GaugeHandle {
     name: &'static str,
     description: &'static str,
@@ -93,6 +96,94 @@ impl GaugeHandle {
     }
 }
 
+/// Static handle collected at link time from every [`register_counter!`] and
+/// [`register_gauge!`] invocation linked into the binary.
+#[derive(Debug, Clone, Copy)]
+pub enum DeclaredMetric {
+    Counter(&'static CounterHandle),
+    Gauge(&'static GaugeHandle),
+}
+
+impl DeclaredMetric {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Counter(handle) => handle.name(),
+            Self::Gauge(handle) => handle.name(),
+        }
+    }
+}
+
+/// Intrusive linked-list node emitted by [`register_counter!`] /
+/// [`register_gauge!`] for link-time collection into [`declared_metrics`].
+#[doc(hidden)]
+pub struct DeclaredMetricNode {
+    metric: DeclaredMetric,
+    next: AtomicPtr<DeclaredMetricNode>,
+}
+
+impl DeclaredMetricNode {
+    pub const fn new(metric: DeclaredMetric) -> Self {
+        Self {
+            metric,
+            next: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+}
+
+static DECLARED_METRICS_HEAD: AtomicPtr<DeclaredMetricNode> = AtomicPtr::new(ptr::null_mut());
+
+#[doc(hidden)]
+pub fn __register_declared_metric(node: &'static DeclaredMetricNode) {
+    let node_ptr = ptr::from_ref(node).cast_mut();
+    let mut head = DECLARED_METRICS_HEAD.load(Ordering::Acquire);
+    loop {
+        node.next.store(head, Ordering::Relaxed);
+        match DECLARED_METRICS_HEAD.compare_exchange_weak(head, node_ptr, Ordering::Release, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => head = actual,
+        }
+    }
+}
+
+/// Return every static counter and gauge handle declared via
+/// [`register_counter!`] or [`register_gauge!`] in the crates linked into the
+/// current binary.
+pub fn declared_metrics() -> Vec<DeclaredMetric> {
+    let mut out = Vec::new();
+    let mut cur: *const DeclaredMetricNode = DECLARED_METRICS_HEAD.load(Ordering::Acquire);
+    while !cur.is_null() {
+        // SAFETY: Every pointer in this list was pushed from a `'static`
+        // `DeclaredMetricNode` by `__register_declared_metric` and is only
+        // read through shared references.
+        let node = unsafe { &*cur };
+        out.push(node.metric);
+        cur = node.next.load(Ordering::Acquire);
+    }
+    out
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __submit_declared_metric {
+    ($metric:expr) => {
+        const _: () = {
+            static NODE: $crate::DeclaredMetricNode = $crate::DeclaredMetricNode::new($metric);
+
+            extern "C" fn register_declared_metric() {
+                $crate::__register_declared_metric(&NODE);
+            }
+
+            #[cfg_attr(
+                target_os = "macos",
+                unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")
+            )]
+            #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+            #[used]
+            static REGISTER_DECLARED_METRIC: extern "C" fn() = register_declared_metric;
+        };
+    };
+}
+
 /// Declare a static [`CounterHandle`].
 ///
 /// Engine modules reach this macro through the `boss_engine` crate-root
@@ -113,18 +204,20 @@ impl GaugeHandle {
 /// item 2).
 #[macro_export]
 macro_rules! register_counter {
-    ($static_name:ident, $name:literal, $description:literal $(,)?) => {
+    ($static_name:ident, $name:literal, $description:expr $(,)?) => {
         #[allow(dead_code)]
         pub static $static_name: $crate::CounterHandle = $crate::CounterHandle::new($name, $description);
+        $crate::__submit_declared_metric!($crate::DeclaredMetric::Counter(&$static_name));
     };
 }
 
 /// Declare a static [`GaugeHandle`].
 #[macro_export]
 macro_rules! register_gauge {
-    ($static_name:ident, $name:literal, $description:literal $(,)?) => {
+    ($static_name:ident, $name:literal, $description:expr $(,)?) => {
         #[allow(dead_code)]
         pub static $static_name: $crate::GaugeHandle = $crate::GaugeHandle::new($name, $description);
+        $crate::__submit_declared_metric!($crate::DeclaredMetric::Gauge(&$static_name));
     };
 }
 
@@ -536,7 +629,7 @@ impl Registry {
 /// empty, must not start or end with `.`. Dot-separated namespaces
 /// by convention but not enforced (see design §"Risks / open
 /// questions" item 4).
-fn validate_name(name: &str) {
+pub fn validate_name(name: &str) {
     if name.is_empty() {
         panic!("metric name must not be empty");
     }
@@ -911,5 +1004,21 @@ mod tests {
         assert_eq!(registry.counter_value("test.counter_a"), Some(0));
         assert_eq!(registry.counter_value("test.counter_b"), Some(0));
         assert_eq!(registry.gauge_value("test.gauge_a"), Some(0));
+    }
+
+    #[test]
+    fn declared_metrics_collects_macro_handles() {
+        let mut counters = Vec::new();
+        let mut gauges = Vec::new();
+        for metric in declared_metrics() {
+            match metric {
+                DeclaredMetric::Counter(handle) => counters.push(handle.name()),
+                DeclaredMetric::Gauge(handle) => gauges.push(handle.name()),
+            }
+        }
+        counters.sort_unstable();
+        gauges.sort_unstable();
+        assert_eq!(counters, vec!["test.counter_a", "test.counter_b"]);
+        assert_eq!(gauges, vec!["test.gauge_a"]);
     }
 }
