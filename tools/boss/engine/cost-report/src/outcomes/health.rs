@@ -398,6 +398,7 @@ fn cohort(
             treatment_families: sample_ratio.treatment_families,
             control_families: sample_ratio.control_families,
             two_sided_p_value: sample_ratio.two_sided_p_value,
+            warning_p_value: SAMPLE_RATIO_WARNING_P_VALUE,
         }),
         guardrail: guardrail_check,
     };
