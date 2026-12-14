@@ -139,7 +139,7 @@ class HubCompressionTests(unittest.TestCase):
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow"',
+            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire"',
                           (checkout / "BUILD.bazel").read_text())
             self.assertEqual((checkout / "nativelink-service/tests/data/mono-hub.json5").read_bytes(),
                              (SOURCE / "hub.json5").read_bytes())
