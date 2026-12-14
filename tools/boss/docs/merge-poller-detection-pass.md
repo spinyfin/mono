@@ -166,6 +166,36 @@ every pass even after an engine restart: the pass unions live
 reads `mergeQueueEntry` and `autoMergeRequest`, so an external enqueue of a
 row that had gone shallow is noticed and the next pass promotes it.
 
+## Error backoff, CI demotion, and detection latency
+
+These constants ride the `merge_poller_error_backoff` flag (default on).
+Turning the flag off restores the previous behaviour: no per-URL backoff, no
+15-minute idle dequeue throttle, no CI-only Hot-to-Cold demotion, no 60-minute
+terminal recheck, and stranded-blocked merged/closed rows stay listed until
+another path retires them.
+
+| Constant                         |                 Value | Why                                                                                                                                                                                                                                                                                                                         |
+| -------------------------------- | --------------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Transient backoff                |        120 s → 15 min | One failed full probe is a grace pass, so a single 502 adds no latency. The next failure waits two missed 60 s passes, then doubles to 15 minutes so a prolonged GitHub incident does not re-query the same URLs every minute.                                                                                              |
+| Permanent / inaccessible backoff |        5 min → 60 min | Inaccessible (SAML, FORBIDDEN, missing repo) is deterministic. Five minutes is soon enough to recover from a SAML flap; the 60-minute cap is one recheck an hour.                                                                                                                                                           |
+| Idle dequeue throttle            |                15 min | GitHub `updatedAt` already covers "something changed". Re-querying dequeue timelines for idle PRs every pass was the bulk of `merge_poller.merge_queue` traffic. Fifteen minutes is long enough to drop that bulk and still catch a dequeue that `updatedAt` missed.                                                        |
+| Terminal merged recheck          |                60 min | Applies only to rows the sweep has confirmed are staying listed on purpose (refused non-default base, or a human-driven closed card). A merged PR does not un-merge; this is a safety net, not a retry of a failed retirement. A merged/closed row whose `complete_merged_transition` merely failed stays on the full tier. |
+| CI-only Hot → Cold               | 40 s → 180 s adaptive | A clean, in-flight, non-merging PR that already has a `CiObservations` subscriber is demoted on the adaptive schedule so `PrPollSchedule` does not duplicate the shared-CI timer. Unsubscribed CI, conflicts, and merges in flight stay Hot.                                                                                |
+
+`CiObservations` itself doubles 30 s → 60 s → 120 s → 240 s (`MAX_CI_INTERVAL`)
+while the check rollup is unchanged, and resets to 30 s on progress. That is
+the fast path for subscribed CI.
+
+**Worst-case CI detection.** When the full 60 s sweep is not probing the PR
+(other product / shallow tier, or a throttled pass) and the adaptive Hot slot
+has been demoted, detection waits on `CiObservations`. If CI completes just
+after a poll that has already reached `MAX_CI_INTERVAL`, the next observation
+is 240 s later. The 85-PR representative load measures the best case of this
+path (PR 42 settling at t = 195 s, while 60 s full sweeps still probe it).
+`shallow_tier_ci_settles_within_max_interval_after_backoff_has_grown` asserts
+the 240 s bound. Compare production `merge_poller.*` GitHub metrics before and
+after deploy for a before/after view of call volume.
+
 Every pass logs one `merge poller: probe tiers` line at `info`:
 
 | Field                                                                                                              | Meaning                                                                       |

@@ -166,6 +166,49 @@ async fn long_running_checks_back_off_with_a_bound_and_progress_resets_cadence()
     assert_eq!(service.next_due().unwrap(), tokio::time::Instant::now());
 }
 
+/// Worst-case CI detection when the full sweep is not contributing (a
+/// shallow-tier PR, for example in a non-active product, or with a
+/// throttled sweep): `CiObservations` has already doubled to
+/// [`MAX_CI_INTERVAL`], then CI completes. The next poll must observe
+/// settlement within that bound.
+#[tokio::test(start_paused = true)]
+async fn shallow_tier_ci_settles_within_max_interval_after_backoff_has_grown() {
+    let (_dir, db) = open_db();
+    let archive = create_test_product_with_repo(&db, "Archive", Some("git@github.com:foo/archive.git"));
+    let url = "https://github.com/foo/archive/pull/7";
+    let _row = chore_in_review_for_product(&db, &archive.id, "Shallow CI", url);
+
+    let service = CiObservations::default();
+    let interest = service.subscribe(url);
+    let upstream = StubProbe::new();
+    upstream.set_probe(url, observed_at(url, "head", ""));
+    let probe = CiObservationProbe::new(upstream.clone(), service.clone());
+    for interval in [30, 60, 120] {
+        probe_full_batch(&probe, &[url.to_owned()]).await;
+        let wait = service.next_due().unwrap() - tokio::time::Instant::now();
+        assert_eq!(wait, Duration::from_secs(interval));
+        tokio::time::advance(wait).await;
+    }
+    probe_full_batch(&probe, &[url.to_owned()]).await;
+    let wait = service.next_due().unwrap() - tokio::time::Instant::now();
+    assert_eq!(wait, MAX_CI_INTERVAL);
+    assert!(!read(&interest, "head").result.as_ref().unwrap().settled());
+
+    // CI completes immediately after a MAX-interval poll. The next
+    // CiObservations poll is MAX_CI_INTERVAL later; that is the bound.
+    upstream.set_probe(url, observed_at(url, "head", "SUCCESS"));
+    let completed_at = tokio::time::Instant::now();
+    tokio::time::advance(MAX_CI_INTERVAL).await;
+    probe_full_batch(&probe, &[url.to_owned()]).await;
+    assert!(read(&interest, "head").result.as_ref().unwrap().settled());
+    let latency = tokio::time::Instant::now() - completed_at;
+    assert!(
+        latency <= MAX_CI_INTERVAL,
+        "worst-case shared-CI detection on a shallow-tier PR must stay within MAX_CI_INTERVAL, got {latency:?}"
+    );
+    assert_eq!(upstream.call_count(url), 5);
+}
+
 #[tokio::test(start_paused = true)]
 async fn freshness_errors_missing_data_and_cancelled_fetches_never_replay_green() {
     let service = CiObservations::default();
@@ -619,6 +662,77 @@ async fn stranded_blocked_terminal_prs_retire_to_done_instead_of_polling_forever
     );
 }
 
+struct RestoreErrorBackoff(bool);
+
+impl RestoreErrorBackoff {
+    fn off() -> Self {
+        let previous = crate::error_backoff_enabled();
+        crate::set_error_backoff_enabled(false);
+        Self(previous)
+    }
+}
+
+impl Drop for RestoreErrorBackoff {
+    fn drop(&mut self) {
+        crate::set_error_backoff_enabled(self.0);
+    }
+}
+
+#[tokio::test]
+async fn stranded_blocked_terminal_rows_stay_listed_when_error_backoff_is_off() {
+    let _restore = RestoreErrorBackoff::off();
+
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "Stranded terminal off", Some("git@github.com:foo/bar.git"));
+    let merged_url = "https://github.com/foo/bar/pull/911";
+    let merged_chore = chore_in_review_for_product(&db, &product.id, "Merged stranded off", merged_url);
+    db.update_work_item(
+        &merged_chore,
+        crate::work::WorkItemPatch {
+            status: Some("blocked".into()),
+            blocked_reason: Some(String::new()),
+            ..crate::work::WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute(
+            "INSERT INTO conflict_resolutions
+                 (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, status,
+                  revision_task_id, created_at)
+             VALUES ('cr-term-flag-off', ?1, ?2, ?3, 911, 'feature', 'main', 'pending', ?2, '0')",
+            rusqlite::params![&product.id, &merged_chore, merged_url],
+        )
+        .unwrap();
+    }
+
+    let probe = StubProbe::new();
+    probe.set_with_base_head(merged_url, PrLifecycleState::Merged, "base-1", "head-1");
+    let publisher = RecordingPublisher::default();
+    let state = PassState::default();
+    let (outcome, _) = run_one_pass_tracked(
+        &db,
+        probe.as_ref(),
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        Duration::MAX,
+    )
+    .await;
+    assert_eq!(outcome.merged, 0, "flag off: stranded-blocked terminal must not retire");
+    match db.get_work_item(&merged_chore).unwrap() {
+        WorkItem::Chore(task) => assert_eq!(task.status, TaskStatus::Blocked),
+        other => panic!("expected chore, got {other:?}"),
+    }
+}
+
 #[test]
 fn subscribed_ci_only_in_flight_prs_do_not_hold_duplicate_40s_adaptive_slots() {
     let service = CiObservations::default();
@@ -681,6 +795,66 @@ fn subscribed_ci_only_in_flight_prs_do_not_hold_duplicate_40s_adaptive_slots() {
     assert!(due.contains(&unsub_ci_url.to_owned()));
     assert!(due.contains(&conflict_sub_url.to_owned()));
     assert!(due.contains(&merging_sub_url.to_owned()));
+}
+
+#[test]
+fn unread_merge_state_does_not_demote_subscribed_ci_prs() {
+    let service = CiObservations::default();
+    let url = "https://github.com/foo/bar/pull/301";
+    let _sub = service.subscribe(url);
+    let probe = CiObservationProbe::new(StubProbe::new(), service);
+    let results = HashMap::from([(
+        url.to_owned(),
+        Ok(PrLifecycleProbe::builder()
+            .url(url)
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                mergeability: OpenPrMergeability::Clean,
+                ci: OpenPrCiStatus::InFlight,
+            }))
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build()),
+    )]);
+    let observations = crate::pass::poll_observations_with_ci(&[url.to_owned()], &results, &probe, None);
+    let mut schedule = crate::schedule::PrPollSchedule::default();
+    let now = Instant::now();
+    schedule.apply_sweep_observations(&observations, now, Duration::from_secs(60));
+    let due = schedule.drain_due_within(now + Duration::from_secs(45), Duration::ZERO);
+    assert!(
+        due.contains(&url.to_owned()),
+        "unreadable merge-in-flight must treat every PR as merging and keep the Hot slot"
+    );
+}
+
+#[test]
+fn error_backoff_flag_off_keeps_subscribed_ci_prs_on_hot() {
+    let _restore = RestoreErrorBackoff::off();
+    let service = CiObservations::default();
+    let url = "https://github.com/foo/bar/pull/302";
+    let _sub = service.subscribe(url);
+    let probe = CiObservationProbe::new(StubProbe::new(), service);
+    let results = HashMap::from([(
+        url.to_owned(),
+        Ok(PrLifecycleProbe::builder()
+            .url(url)
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                mergeability: OpenPrMergeability::Clean,
+                ci: OpenPrCiStatus::InFlight,
+            }))
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build()),
+    )]);
+    let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let observations = crate::pass::poll_observations_with_ci(&[url.to_owned()], &results, &probe, Some(&none));
+    let mut schedule = crate::schedule::PrPollSchedule::default();
+    let now = Instant::now();
+    schedule.apply_sweep_observations(&observations, now, Duration::from_secs(60));
+    let due = schedule.drain_due_within(now + Duration::from_secs(45), Duration::ZERO);
+    assert!(
+        due.contains(&url.to_owned()),
+        "flag off: CI-only Hot-to-Cold demotion must not apply"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1165,9 +1339,9 @@ async fn representative_85_pr_hour_load_records_cost_and_detection_latency() {
         })
         .await;
 
-    // The simulation below measures this PR's behaviour only. It deliberately has
-    // no pre-PR baseline: running the base implementation requires executing
-    // that revision, and hand-written arithmetic is not a measurement.
+    // Reports the current implementation's call volume, GraphQL cost and
+    // detection latency on this fixture; it is not a comparison against
+    // another implementation.
     let stats = after_stats.lock().unwrap().clone();
     let sweep = stats
         .get(&(boss_gh_telemetry::callers::MERGE_POLLER_SWEEP, "graphql"))
@@ -1203,7 +1377,7 @@ async fn representative_85_pr_hour_load_records_cost_and_detection_latency() {
 
     let total_units = sweep.units + adaptive.units + mq.units;
     eprintln!(
-        "\n=== 85-PR Representative 1-Hour Load (this PR only; no pre-PR baseline) ===\n\
+        "\n=== 85-PR Representative 1-Hour Load ===\n\
          - merge_poller.sweep (graphql): calls={}, units/hr={}, errors={} ({:.2}%)\n\
          - merge_poller.sweep (cli):     calls={}, units/hr=0, errors={} ({:.2}%)\n\
          - merge_poller.adaptive (gql):  calls={}, units/hr={}, errors={} ({:.2}%)\n\
