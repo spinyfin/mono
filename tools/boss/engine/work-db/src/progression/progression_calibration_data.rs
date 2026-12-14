@@ -1,7 +1,7 @@
 //! Calibration inputs measured over completed UTC days in the rolling window.
 //! Absent samples stay missing, never zero-filled.
-use super::progression_calibration::{DAY, empty_report};
-use super::*;
+use crate::progression_calibration::{DAY, empty_report};
+use crate::*;
 use boss_protocol::{ProgressionCalibration, StuckBucket, StuckReport};
 use std::collections::BTreeMap;
 
@@ -43,7 +43,7 @@ fn small_sample_p99(values: &mut [u64]) -> Option<u64> {
     percentile(values)
 }
 
-pub(super) fn measure(conn: &Connection, now: i64, create_window_secs: i64) -> Result<ProgressionCalibration> {
+pub(crate) fn measure(conn: &Connection, now: i64, create_window_secs: i64) -> Result<ProgressionCalibration> {
     let mut report = empty_report(now);
     let start = report.window_start;
     let end = now.div_euclid(DAY) * DAY;
@@ -98,7 +98,7 @@ pub(super) fn measure(conn: &Connection, now: i64, create_window_secs: i64) -> R
         AND CAST(changed_at AS INTEGER)>=?1 AND CAST(changed_at AS INTEGER)<?2),
         gaps AS (SELECT stamp-LAG(stamp) OVER (ORDER BY stamp) AS gap FROM writes)
         SELECT gap FROM gaps WHERE gap IS NOT NULL",
-            super::task_status_audit::REPORT_IGNORED_PROPERTIES
+            crate::task_status_audit::REPORT_IGNORED_PROPERTIES
         ),
         start,
         end,

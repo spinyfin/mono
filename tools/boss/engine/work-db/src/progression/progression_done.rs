@@ -30,7 +30,7 @@
 //!   said it needed something, so the run must act on that (a `redispatch`
 //!   carrying the evidence it is stale, a mechanical fix) or ask.
 
-use super::*;
+use crate::*;
 use boss_protocol::{ProgressionDisposition, RunDoneOutcome, RunDoneProposalPayload, run_done_question_criterion};
 
 /// Why a progression `done` declaration is refused, in words for the agent; `None`

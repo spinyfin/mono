@@ -44,10 +44,10 @@
 //! The budget counts retries since work on the item last **completed**, the
 //! same reset the redispatch bound and the ladder's episode use.
 
-use super::*;
+use crate::*;
 use boss_protocol::ProposalKind;
 
-pub(super) const MIGRATION_ID: &str = "20261130_2100_progression_network_verification";
+pub(crate) const MIGRATION_ID: &str = "20261130_2100_progression_network_verification";
 
 /// `created_via` of work the engine starts to retry a failure it verified as
 /// transient. It carries the progression prefix so the churn guard's window,
@@ -76,7 +76,7 @@ const GATED_STUCK_KINDS: &[&str] = &[
 const RETRY_NOTE_HEADING: &str = "## Progression note (network verification)";
 
 /// Create `network_probe_results` and `progression_network_items`.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS network_probe_results (
             host_id TEXT NOT NULL,

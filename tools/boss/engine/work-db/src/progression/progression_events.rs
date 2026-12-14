@@ -17,10 +17,10 @@
 //!
 //! Events are read from existing rows. Terminal actions filed by any run on
 //! the item release cooldowns evaluated before that event.
-use super::*;
+use crate::*;
 use boss_engine_storage_values::progression::METADATA_KEY_COOLDOWN_SECS;
 
-pub(super) const RESET_CALIBRATED_COOLDOWN_MIGRATION_ID: &str = "20261120_2240_progression_cooldown_reset";
+pub(crate) const RESET_CALIBRATED_COOLDOWN_MIGRATION_ID: &str = "20261120_2240_progression_cooldown_reset";
 
 /// SQL for "progression run `run` of item `item` has an event that ends its
 /// cooldown early". `run` and `item` are aliases of the caller's execution and
@@ -84,7 +84,7 @@ pub(crate) fn waive_grace_after_answer(
 /// hours), and the cached report that recorded it. Without the row the views
 /// use the 6-hour default; startup configuration republishes settings when the
 /// report is missing, including an explicitly configured cooldown.
-pub(super) fn migrate_reset_calibrated_cooldown(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_reset_calibrated_cooldown(conn: &Connection) -> Result<()> {
     conn.execute(
         "DELETE FROM metadata WHERE key IN (?1, ?2)",
         params![METADATA_KEY_COOLDOWN_SECS, crate::progression_calibration::REPORT_KEY],

@@ -1,17 +1,17 @@
 //! Daily, durable calibration. Readers consume the published values rather
 //! than scanning the ledger on each sweep. Overrides survive recalibration.
-use super::*;
+use crate::*;
 use boss_engine_storage_values::progression::*;
 use boss_protocol::{ProgressionCalibration, ProgressionLimit};
 use std::collections::BTreeMap;
 
 pub(crate) const REPORT_KEY: &str = "progression.calibration";
 const CONFIG_KEY: &str = "progression.calibration_config";
-pub(super) const DAY: i64 = 86400;
-pub(super) const WINDOW_DAYS: i64 = 28;
+pub(crate) const DAY: i64 = 86400;
+pub(crate) const WINDOW_DAYS: i64 = 28;
 const MINIMUM_DAYS: usize = 7;
 
-pub(super) fn read_report(conn: &Connection) -> Result<Option<ProgressionCalibration>> {
+pub(crate) fn read_report(conn: &Connection) -> Result<Option<ProgressionCalibration>> {
     let json: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key = ?1", [REPORT_KEY], |r| r.get(0))
         .optional()?;
@@ -78,7 +78,7 @@ impl WorkDb {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
-        let mut report = super::progression_calibration_data::measure(&tx, now, settings.max_creates_window_secs)?;
+        let mut report = crate::progression_calibration_data::measure(&tx, now, settings.max_creates_window_secs)?;
         let enough = report.snapshot_days >= MINIMUM_DAYS;
         let defaults = ProgressionSettings::default();
         let m = &report.inputs;
@@ -320,7 +320,7 @@ impl Descriptor {
     }
 }
 
-pub(super) fn empty_report(now: i64) -> ProgressionCalibration {
+pub(crate) fn empty_report(now: i64) -> ProgressionCalibration {
     ProgressionCalibration::builder()
         .computed_at(now)
         .window_start((now.div_euclid(DAY) - WINDOW_DAYS) * DAY)

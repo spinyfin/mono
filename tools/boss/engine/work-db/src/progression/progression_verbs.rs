@@ -35,8 +35,8 @@
 //! the same `created_via`, which is what the churn guard's window and the brief's
 //! "redispatch allowance" count by.
 
-use super::*;
 use crate::progression_scope::check_progression_scope_on;
+use crate::*;
 use boss_protocol::{
     ArchiveRevisionProposalPayload, CREATED_VIA_PROGRESSION_PREFIX, ClearSignalProposalPayload, DependProposalPayload,
     PrecursorProposalPayload, ProposalDecider, ProposalErrorCode, ProposalKind, ProposalState, ProposalSubmissionError,
@@ -52,7 +52,7 @@ pub(crate) use effects::{redispatch_bound, refuse_restart_holds, restart_item};
 #[path = "progression_verbs_tests.rs"]
 mod tests;
 
-pub(super) const ACTIONS_MIGRATION_ID: &str = "20261110_1600_progression_actions";
+pub(crate) const ACTIONS_MIGRATION_ID: &str = "20261110_1600_progression_actions";
 
 /// Execution statuses that mean someone or something is working an item, or is
 /// about to (the candidate predicate's clause 2).
@@ -66,7 +66,7 @@ pub(crate) const LIVE_OR_PENDING_SQL: &str =
 /// fingerprint cannot be recorded twice. It deliberately has no foreign key to
 /// `work_executions`: the record outlives a pruned execution, and a refusal
 /// still names the prior run.
-pub(super) fn migrate_actions(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_actions(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS progression_actions (
             id TEXT PRIMARY KEY,

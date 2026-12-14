@@ -4,8 +4,8 @@
 //! under the line cap. Every method is a Deferred-style read: `connect()` and
 //! query, no implicit transaction.
 
-use super::*;
 use crate::chain_helpers::collect_chain_revision_ids;
+use crate::*;
 use rusqlite::params;
 
 /// One `task_status_audit` row, newest first in listings.

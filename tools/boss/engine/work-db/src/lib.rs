@@ -928,16 +928,7 @@ mod prerequisite_wait;
 mod preserved_cleanup;
 mod preserved_work;
 mod products_design;
-mod progression_brief_reads;
-mod progression_calibration;
-mod progression_calibration_data;
-mod progression_candidates;
-mod progression_done;
-mod progression_events;
-mod progression_ladder;
-mod progression_network;
-mod progression_scope;
-mod progression_verbs;
+mod progression;
 pub mod project_plans;
 mod project_postmortem;
 mod prompt_confirmation;
@@ -1172,17 +1163,7 @@ pub use products_design::{
     attach_task_doc_link_state, attach_task_doc_link_states, attach_task_doc_link_states_for_groups,
     parse_pr_doc_artifact_id, project_for_work_item_updated,
 };
-pub use progression_brief_reads::{ExecutionDiagnosis, ProductPrCiSnapshot, ProgressionCreateBudget, StatusAuditRow};
-pub use progression_candidates::{ProgressionCandidate, ProgressionClauses, ProgressionLaunchBackoff, ProgressionMint};
-pub use progression_ladder::{
-    ARCHIVE_IT, KEEP_TRYING, LADDER_ATTEMPT_CAP, LadderQuestion, LadderReason, LadderRun, LadderState,
-    NO_ACTION_STREAK_CAP, PARK_IT, QUESTION_TEXT, compute_stuck_fingerprint,
-};
-pub use progression_network::{
-    CREATED_VIA_NETWORK_RETRY, NetworkCandidate, NetworkFailureEvidence, NetworkItemRecord, NetworkObservation,
-    NetworkRetryOutcome, NetworkSignal, NetworkSignalKind, NetworkVerdict, StoredNetworkProbe,
-};
-pub use progression_verbs::ProgressionVerbRefusal;
+pub use progression::*;
 pub use proposal_apply::*;
 pub use proposals::AppliedEffortEscalation;
 pub use proposals::ProposalApplyFlags;
