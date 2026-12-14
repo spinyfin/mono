@@ -2215,6 +2215,10 @@ fn deferred_scope_payload_roundtrips() {
 #[test]
 fn deferred_scope_marker_line_sanitizes_whitespace_and_quotes_and_preserves_finding() {
     let without_finding = DeferredScopeProposalPayload {
+        category: None,
+        blocker_kind: None,
+        question: None,
+        unblock_condition: None,
         finding: None,
         summary: "  wire\t\"third\"\n\ndata   source ".into(),
         reason: "needs \"new\"\ningestion\tpipeline".into(),
