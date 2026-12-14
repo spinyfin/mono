@@ -86,7 +86,9 @@ impl std::fmt::Debug for CommandMergeProbe {
 impl CommandMergeProbe {
     pub(super) async fn output(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
         if let Err(_paused) = boss_github::check_github_traffic_allowed() {
-            return Err(boss_github::github_paused_io_error());
+            let result = Err(boss_github::github_paused_io_error());
+            boss_github::availability::observe_output(&result);
+            return result;
         }
         #[cfg(test)]
         if let Some(runner) = &self.test_runner {

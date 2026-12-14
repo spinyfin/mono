@@ -501,7 +501,7 @@ fn service_endpoints(text: &str, urls: Urls) -> Vec<Endpoint> {
     endpoints
 }
 
-fn is_github_host(host: &str) -> bool {
+pub(crate) fn is_github_host(host: &str) -> bool {
     host == "github.com" || host.ends_with(".github.com")
 }
 

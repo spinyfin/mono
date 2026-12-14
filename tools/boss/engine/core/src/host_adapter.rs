@@ -1098,6 +1098,7 @@ impl HostAdapter for SshHostAdapter {
             evidence_arms,
             spawn_config,
             embedded_output_path,
+            review_deferral,
         } = compose_worker_spawn(
             &self.work_db,
             _worker_id,
@@ -1125,6 +1126,21 @@ impl HostAdapter for SshHostAdapter {
             spawn_opts.clone(),
         )
         .await?;
+        if let Some(reason) = review_deferral {
+            tracing::info!(
+                host_id = %host,
+                execution_id = %execution.id,
+                reason = %reason,
+                "remote pr_review execution deferred before spawn"
+            );
+            return Ok(RunOutcome {
+                wait_state: RunWaitState::WaitingDependency,
+                result_summary: Some(format!("Review deferred: {reason}")),
+                attention: None,
+                slot_id: None,
+                spawn_config: Some(spawn_config),
+            });
+        }
         let remote_socket = remote_events_socket_path(&run_id);
         let crate::hub_spawn::RemoteLaunch {
             prompt_text,

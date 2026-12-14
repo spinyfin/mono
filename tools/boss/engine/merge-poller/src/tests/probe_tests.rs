@@ -1,5 +1,28 @@
 use super::*;
 
+/// The merge probe wrapper must not bypass availability observation when
+/// the process-wide pause short-circuits it before `gh_output`.
+#[tokio::test]
+async fn paused_output_is_recorded_as_an_unobserved_github_call() {
+    let probe = CommandMergeProbe::new();
+    let observation = Arc::new(boss_github::availability::Observation::default());
+    boss_github::with_github_traffic_enabled_for_test(false, async {
+        boss_github::availability::observe(observation.clone(), async {
+            let err = probe
+                .output(&["pr", "view", "https://github.com/spinyfin/mono/pull/4837"])
+                .await
+                .expect_err("paused traffic must short-circuit the merge probe");
+            assert!(boss_github::is_github_paused_io(&err));
+        })
+        .await;
+    })
+    .await;
+    assert!(
+        observation.unreachable(),
+        "a pause observed through the merge-probe wrapper must interrupt the pass"
+    );
+}
+
 /// Mapping table for the parser's `(raw_state × mergeable ×
 /// mergeStateStatus)` rules. The truth table here mirrors the
 /// design doc's Q1 classification rules and guards against future

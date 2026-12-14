@@ -82,22 +82,30 @@ pub struct GeneralReachability {
 }
 
 impl GeneralReachability {
-    /// The host's network is healthy: at least one reference endpoint is
-    /// reachable without heavy connect loss. With no reference to consult
-    /// there is no evidence against the host, so this holds.
+    /// The host's network is healthy: at least one reference endpoint that
+    /// actually ran is reachable without heavy connect loss. With no
+    /// reference to consult there is no evidence against the host, so this
+    /// holds. A set containing only paused-skip probes has no observation at
+    /// all, and is not positive network evidence.
     pub fn reachable(&self) -> bool {
-        let references: Vec<&EndpointProbe> = self
-            .references
+        if self.references.is_empty() {
+            return true;
+        }
+        self.references
             .iter()
             .filter(|reference| !reference.is_skipped())
-            .collect();
-        references.is_empty()
-            || references.iter().any(|reference| {
+            .any(|reference| {
                 reference.reachable()
                     && reference
                         .connect_loss_percent()
                         .is_none_or(|loss| loss < DEGRADED_CONNECT_LOSS_PERCENT)
             })
+    }
+
+    /// Whether at least one reference probe actually ran. A paused skip is
+    /// absent evidence, distinct from a reference that ran and failed.
+    pub fn has_observations(&self) -> bool {
+        self.references.iter().any(|reference| !reference.is_skipped())
     }
 
     /// One line per reference, for the recorded evidence.
@@ -141,6 +149,7 @@ pub fn decide(endpoint: Option<&EndpointProbe>, class: FailureClass, general: &G
                 Verdict::Unverified
             }
         }
+        Some(_) | None if !general.references.is_empty() && !general.has_observations() => Verdict::Unverified,
         Some(_) if general.reachable() => Verdict::EndpointOutage,
         None if general.reachable() => Verdict::Unverified,
         Some(_) | None => Verdict::HostNetworkDegraded,
@@ -376,11 +385,20 @@ mod tests {
         let only_skip = GeneralReachability {
             references: vec![skipped.clone()],
         };
-        assert!(only_skip.reachable(), "a skip is no evidence against the host");
+        assert!(
+            !only_skip.reachable(),
+            "a skip-only set is not positive evidence of a healthy host"
+        );
+        assert!(!only_skip.has_observations());
         assert_eq!(
             decide(Some(&skipped), CLASS, &only_skip),
             Verdict::Unverified,
             "a skipped GitHub endpoint is not an outage"
+        );
+        assert_eq!(
+            decide(Some(&probe(false)), CLASS, &only_skip),
+            Verdict::Unverified,
+            "a skipped reference is no evidence for an endpoint outage"
         );
 
         let skip_and_up = GeneralReachability {

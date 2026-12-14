@@ -1215,6 +1215,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             evidence_arms,
             spawn_config,
             embedded_output_path: _,
+            review_deferral,
         } = prepare_worker_spawn(
             &self.work_db,
             worker_id,
@@ -1247,6 +1248,22 @@ impl ExecutionRunner for PaneSpawnRunner {
             )
         })?;
         pre_pane.compose = compose_began.elapsed();
+
+        if let Some(reason) = review_deferral {
+            tracing::info!(
+                execution_id = %execution.id,
+                work_item_id = %execution.work_item_id,
+                reason = %reason,
+                "pr_review execution deferred before spawn"
+            );
+            return Ok(RunOutcome {
+                wait_state: RunWaitState::WaitingDependency,
+                result_summary: Some(format!("Review deferred: {reason}")),
+                attention: None,
+                slot_id: None,
+                spawn_config: Some(spawn_config),
+            });
+        }
 
         // Resolve the driver once via the registry on the slug
         // `compose_worker_spawn` already validated. Every subsequent trait

@@ -72,6 +72,10 @@ pub struct ComposedWorkerSpawn {
     /// `designated_output_kind` alone — that alone can't tell a rendered
     /// path from a degraded fallback that never rendered one.
     pub embedded_output_path: Option<String>,
+    /// Set when the review's design-doc read was skipped because GitHub API
+    /// traffic is paused. Callers must not spawn the reviewer; they record a
+    /// non-failure wait so the review can resume later.
+    pub review_deferral: Option<String>,
 }
 
 /// Editorial + worker-proposal-seam knobs [`compose_worker_spawn`] threads
@@ -1342,6 +1346,7 @@ pub async fn compose_worker_spawn(
     let bookmark_recovery = work_db.bookmark_recovery(&execution.id)?;
     let restore_report = work_db.execution_restore_report(&execution.id)?;
     let mut ci_build = false;
+    let mut review_deferral = None;
     let prompt_text = if execution.kind == ExecutionKind::AutomationTriage {
         match work_db.get_automation(&execution.work_item_id) {
             Ok(Some(automation)) => {
@@ -1698,6 +1703,7 @@ pub async fn compose_worker_spawn(
             let brief_work_item = brief_work_item_owned.as_ref().unwrap_or(work_item);
             let mut review_brief =
                 super::review_brief::assemble_review_brief_packet(work_db, brief_work_item, execution).await;
+            review_deferral = review_brief.design_doc_deferred.clone();
             if let Some((id, err)) = producing_item_load_error {
                 review_brief
                     .unresolved
@@ -2079,6 +2085,7 @@ pub async fn compose_worker_spawn(
         .maybe_evidence_arms(evidence_arms)
         .spawn_config(spawn_config)
         .maybe_embedded_output_path(embedded_output_path)
+        .maybe_review_deferral(review_deferral)
         .build())
 }
 

@@ -28,16 +28,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tonic::codegen::http::uri::PathAndQuery;
 
-use crate::detect::{Endpoint, FailureClass, Scheme};
+use crate::detect::{Endpoint, FailureClass, Scheme, is_github_host};
 
 /// `resolve.detail` recorded when a GitHub host is not probed because
 /// engine-originated GitHub API traffic is paused. [`EndpointProbe::is_skipped`]
 /// matches this exact string so a skip is neither network-up nor network-down.
 pub const GITHUB_PAUSE_SKIP_DETAIL: &str = "skipped while GitHub API traffic is paused";
-
-fn is_github_host(host: &str) -> bool {
-    host == "github.com" || host.ends_with(".github.com")
-}
 
 /// Upper bounds for one probe. Every stage is cut off at its bound and
 /// reported as failed, so a probe cannot outlive [`ProbeLimits::worst_case`].

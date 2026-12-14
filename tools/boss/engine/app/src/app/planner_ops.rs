@@ -463,7 +463,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
         ),
         PopulateOutcome::Deferred => (
             outcome.tag().to_owned(),
-            "GitHub traffic is paused; run `boss project plan <project>` to populate manually after traffic resumes."
+            "No tasks were created because GitHub traffic is paused. Run `boss project plan <project>` to populate manually after traffic resumes."
                 .to_owned(),
         ),
         PopulateOutcome::PlannerFailed { detail } => (outcome.tag().to_owned(), detail.clone()),

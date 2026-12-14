@@ -54,7 +54,8 @@ use boss_protocol::{
     CreateAttentionInput, DocRef, FrontendEvent, PLANNER_OUTCOME_DOC_MISSING, PLANNER_OUTCOME_FETCH_FAILED,
     PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_PLANNER_FAILED, PLANNER_OUTCOME_REJECTED_CYCLE,
     PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN, PLANNER_OUTCOME_REJECTED_TOO_MANY, PLANNER_OUTCOME_SKIPPED_PRE_SEEDED,
-    PLANNER_OUTCOME_STAGED, PlannerInput, PlannerOutput, ProductContext, ProjectContext, TaskBrief, TaskKind, WorkItem,
+    PLANNER_OUTCOME_STAGED, PlannerInput, PlannerOutput, PlannerRun, ProductContext, ProjectContext, TaskBrief,
+    TaskKind, WorkItem,
 };
 
 use crate::materializer::Materializer;
@@ -210,8 +211,10 @@ pub enum PopulateOutcome {
     DocMissing,
     /// The doc fetch exhausted its retries (transient GitHub / transport).
     FetchFailed,
-    /// GitHub API traffic is paused. The claimed `planner_runs` row was
-    /// released without a terminal outcome so a later pass can retry.
+    /// GitHub traffic is paused. The claimed `planner_runs` row was
+    /// released without a terminal outcome. Automatic merge-triggered
+    /// populates surface a follow-up telling the operator to run
+    /// `boss project plan <project>` manually after traffic resumes.
     Deferred,
     /// The Planner failed (no API key, API error, transport, or schema-
     /// invalid output) after its own bounded retry.
@@ -265,7 +268,7 @@ enum PlanAttempt {
         body: String,
     },
     /// GitHub traffic is paused. Release the claim without a terminal
-    /// outcome or attention item so a later pass can retry.
+    /// outcome; the automatic caller surfaces the manual recovery command.
     Deferred { message: String },
     Valid {
         output: PlannerOutput,
@@ -375,12 +378,12 @@ impl Populator {
                 return PopulateOutcome::Errored;
             }
         };
-        let run_id = run.id;
+        let run_id = run.id.clone();
 
         // From here every early return records a terminal outcome on the
         // claimed row (releasing the idempotency gate for a later re-plan)
         // and surfaces an attention item.
-        match Self::run_claimed(db, steps, ctx, &run_id, max_tasks, force, publisher).await {
+        match Self::run_claimed(db, steps, ctx, &run, max_tasks, force, publisher).await {
             Ok(outcome) => outcome,
             Err(err) => {
                 // Internal DB error after the claim. Record it so the row is
@@ -497,11 +500,12 @@ impl Populator {
         db: &WorkDb,
         steps: &dyn PopulatorSteps,
         ctx: &PopulateContext,
-        run_id: &str,
+        run: &PlannerRun,
         max_tasks: usize,
         force: bool,
         publisher: &dyn ExecutionPublisher,
     ) -> anyhow::Result<PopulateOutcome> {
+        let run_id = run.id.as_str();
         // 2. Pre-seeded refusal. Belt-and-suspenders beyond the claim gate:
         //    if the operator already put implementation tasks here, the
         //    Planner cannot reason about *why*, so merging risks duplicate or
@@ -582,6 +586,9 @@ impl Populator {
                     );
                 }
                 Self::publish_planner_run_changed(publisher, ctx).await;
+                if run.caller == CALLER_MERGE_TRIGGER {
+                    Self::surface_deferred(db, ctx, publisher, &message).await;
+                }
                 Ok(PopulateOutcome::Deferred)
             }
             PlanAttempt::Valid { output, low_confidence } => {
@@ -719,7 +726,8 @@ impl Populator {
                     "populator: GitHub traffic is paused; deferring auto-populate"
                 );
                 return Ok(PlanAttempt::Deferred {
-                    message: "GitHub traffic is paused; auto-populate will retry when traffic resumes.".to_owned(),
+                    message: "GitHub traffic is paused; run `boss project plan <project>` to populate manually after traffic resumes."
+                        .to_owned(),
                 });
             }
         };
@@ -1217,6 +1225,45 @@ impl Populator {
         publisher
             .publish_work_item_changed(&ctx.product_id, &ctx.project_id, "planner_run_changed")
             .await;
+    }
+
+    /// Surface a merge-triggered populate that could not read its design doc
+    /// because GitHub traffic is paused. The claim row is already released;
+    /// this is the operator's only notification, so it carries the exact
+    /// manual recovery command rather than promising an automatic retry.
+    async fn surface_deferred(db: &WorkDb, ctx: &PopulateContext, publisher: &dyn ExecutionPublisher, message: &str) {
+        let body = format!(
+            "{message}\n\nProject id: `{}`. No tasks were created. Run `boss project plan <project>` \
+             after GitHub traffic resumes to populate it manually.",
+            ctx.project_id
+        );
+        match db.create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .group_key(format!("{ATTENTION_GROUP_KEY_PREFIX}|{}", ctx.design_task_id))
+                .association_task_id(ctx.design_task_id.clone())
+                .source_kind("manual")
+                .source_task_id(ctx.design_task_id.clone())
+                .proposed_name("Auto-populate deferred: GitHub traffic is paused")
+                .proposed_description(body)
+                .build(),
+        ) {
+            Ok((attention, group)) => {
+                publisher
+                    .publish_frontend_event_on_product(
+                        &ctx.product_id,
+                        FrontendEvent::AttentionCreated { attention, group },
+                    )
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    project_id = %ctx.project_id,
+                    ?err,
+                    "populator: failed to surface paused auto-populate"
+                );
+            }
+        }
     }
 
     /// Update the claimed `planner_runs` row with the terminal patch and raise
@@ -1870,7 +1917,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_doc_fetch_defers_without_attention_or_terminal_row() {
+    async fn paused_doc_fetch_defers_with_manual_command_and_no_terminal_row() {
         let db = open();
         let (product_id, project_id, design_id) = seed(&db);
         let steps = steps_with(DocFetchOutcomeKind::Paused, PlannerOutcomeKind::NoApiKey);
@@ -1885,9 +1932,23 @@ mod tests {
         .await;
         assert_eq!(outcome, PopulateOutcome::Deferred);
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 0);
         assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
-        assert_eq!(publisher.attentions_created().await, 0);
+
+        // The automatic path cannot retry itself: it must surface the manual
+        // recovery command and must not invent a later pass.
+        let attentions: Vec<_> = db
+            .list_attention_groups(&product_id, None, Some(&design_id), Some("followup"), None)
+            .unwrap()
+            .iter()
+            .flat_map(|group| db.list_attentions_for_group(&group.id).unwrap())
+            .collect();
+        assert_eq!(attentions.len(), 1, "{attentions:?}");
+        let body = attentions[0].proposed_description.as_deref().unwrap_or_default();
+        assert!(
+            body.contains("boss project plan <project>"),
+            "deferred attention must carry the manual command: {body}"
+        );
+        assert_eq!(publisher.attentions_created().await, 1);
     }
 
     #[tokio::test]

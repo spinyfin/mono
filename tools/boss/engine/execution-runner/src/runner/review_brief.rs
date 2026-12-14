@@ -55,6 +55,7 @@ where
             work_item_brief: None,
             revision_ask: None,
             design_section: None,
+            design_doc_deferred: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
             rejected_findings: Vec::new(),
@@ -169,6 +170,7 @@ where
         });
 
     let mut design_section = None;
+    let mut design_doc_deferred = None;
     if let Some(project_id) = task.project_id.as_deref() {
         // File/clear the design-doc attention on the chain root, not this
         // review's own item id — a revision-scoped id here means the
@@ -180,7 +182,10 @@ where
             DesignAttach::Section { section } => {
                 design_section = Some(section);
             }
-            DesignAttach::NoneExpected | DesignAttach::Deferred => {}
+            DesignAttach::NoneExpected => {}
+            DesignAttach::Deferred { reason } => {
+                design_doc_deferred = Some(reason);
+            }
             DesignAttach::Unresolved(reason) => {
                 unresolved.push(UnresolvedReviewInput::DesignSection { reason });
             }
@@ -194,6 +199,7 @@ where
         work_item_brief,
         revision_ask,
         design_section,
+        design_doc_deferred,
         deferred_scope_declarations,
         dropped_scope_findings,
         rejected_findings,
@@ -220,10 +226,11 @@ enum DesignAttach {
         section: DesignDocSection,
     },
     NoneExpected,
-    /// GitHub traffic is paused. Do not retry, file attention, or treat the
-    /// missing section as unresolved review input — the next review pass
-    /// retries once traffic resumes.
-    Deferred,
+    /// GitHub traffic is paused. Do not retry or file attention. The caller
+    /// defers the review rather than spawning with a false "no design doc".
+    Deferred {
+        reason: String,
+    },
     Unresolved(String),
 }
 
@@ -272,7 +279,13 @@ where
                         repo = %resolved.repo_remote_url,
                         "pr_review: GitHub traffic is paused; deferring design-doc attach"
                     );
-                    return DesignAttach::Deferred;
+                    return DesignAttach::Deferred {
+                        reason: format!(
+                            "the design-doc fetch for `{}` at ref `{}` was skipped because GitHub API \
+                             traffic is paused",
+                            resolved.path, resolved.branch
+                        ),
+                    };
                 }
                 DocFetchOutcome::FetchFailed { reason } => {
                     tracing::warn!(
@@ -329,7 +342,13 @@ where
                     file_design_doc_attention(work_db, work_item_id, &reason);
                     DesignAttach::Unresolved(reason)
                 }
-                DocFetchOutcome::Paused => DesignAttach::Deferred,
+                DocFetchOutcome::Paused => DesignAttach::Deferred {
+                    reason: format!(
+                        "the design-doc fetch for `{}` at ref `{}` was skipped because GitHub API traffic \
+                         is paused",
+                        resolved.path, resolved.branch
+                    ),
+                },
             }
         }
     }
@@ -798,6 +817,14 @@ mod tests {
         let packet = assemble_with_doc_fetch(&db, &item, &execution_for(&task.id), fetch).await;
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(packet.design_section.is_none());
+        assert!(
+            packet
+                .design_doc_deferred
+                .as_deref()
+                .is_some_and(|reason| reason.contains("GitHub API traffic is paused")),
+            "paused fetch must carry its deferred state: {:?}",
+            packet.design_doc_deferred
+        );
         assert!(
             packet
                 .unresolved
