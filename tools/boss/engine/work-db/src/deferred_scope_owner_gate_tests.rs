@@ -1241,11 +1241,14 @@ fn queued_major_deferral_reraise_preserves_canonical_marker_with_sanitized_field
     let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
     insert_unrelated_open_question(&db, &chore_id, &exec_id);
 
-    let payload = boss_protocol::DeferredScopeProposalPayload {
-        finding: Some("F-42 \"scope\"\ncheck".into()),
-        summary: "97 of 102 \"comparison\"\n\tslots remain unfilled".into(),
-        reason: "batch \"size\"\nlimit   reached".into(),
-    };
+    // Historical queued rows stored summary/reason/finding only. Decode that
+    // shape so later optional payload fields do not break this fixture.
+    let payload: boss_protocol::DeferredScopeProposalPayload = serde_json::from_value(serde_json::json!({
+        "finding": "F-42 \"scope\"\ncheck",
+        "summary": "97 of 102 \"comparison\"\n\tslots remain unfilled",
+        "reason": "batch \"size\"\nlimit   reached",
+    }))
+    .expect("historical summary/reason/finding JSON must decode");
     let expected_marker = payload.marker_line();
     let payload_json = serde_json::to_string(&payload).unwrap();
     let pending_ref = crate::deferred_scope_owner_gate::pending_major_deferral_ref(&chore_id);
