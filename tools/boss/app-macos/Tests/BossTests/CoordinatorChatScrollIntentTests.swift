@@ -70,26 +70,128 @@ final class CoordinatorChatScrollIntentTests: XCTestCase {
         print("BACKGROUND_STABILITY seconds=\(Date().timeIntervalSince(start)) updates=\(updates) offset=\(offsets.min()!)...\(offsets.max()!) height=\(heights.min()!)...\(heights.max()!) commands=\(probe.scrollCommands - commands)")
         try capture(host, name: "background-updated")
 
-        try CoordinatorChatFollowFixture.scroll(in: host, pixels: 100)
+        // Measure the real card while mounted, including its surrounding padding.
+        let card = try agentFrame(in: host, document: document, window: window)
+        XCTAssertTrue(card.intersects(scroll.documentVisibleRect))
+        try CoordinatorChatFollowFixture.scroll(in: host, pixels: 800)
         settle(host, probe: probe)
         XCTAssertFalse(following())
         let reading = scroll.documentVisibleRect.minY
         let readingCommands = probe.scrollCommands
+        XCTAssertGreaterThan(card.minY, scroll.documentVisibleRect.maxY)
+        try capture(host, name: "background-below-before-updates")
+        offsets = [reading]
         for index in updates..<(updates + 20) {
             updateAgent(activity: index.isMultiple(of: 2) ? nil : "Inspect another command")
             appendTool(index)
             settle(host, probe: probe)
             XCTAssertEqual(scroll.documentVisibleRect.minY, reading, accuracy: 1)
         }
+        XCTAssertEqual(offsets.min(), reading)
+        XCTAssertEqual(offsets.max(), reading)
         XCTAssertFalse(following())
         XCTAssertEqual(probe.scrollCommands, readingCommands)
         try capture(host, name: "background-reading-history")
+
+        // Add newer replies below the still-running card, then read those
+        // replies with the card completely above the viewport.
+        for index in 0..<20 {
+            sequence += 1
+            let message = CoordinatorChatMessageItem(role: .coordinator,
+                text: "Newer reply \(index)\n\nMore conversation after the running agent.",
+                clientMessageId: nil, messageId: nil, sender: nil)
+            fixture.model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
+                CoordinatorChatItem(id: "newer-\(index)", seq: sequence, updatedSeq: sequence,
+                    tsMs: started, kind: .message(message)))))
+        }
+        settle(host, probe: probe)
+        try CoordinatorChatFollowFixture.scroll(in: host, pixels: -100_000)
+        settle(host, probe: probe)
+        try CoordinatorChatFollowFixture.scroll(in: host, pixels: 100)
+        settle(host, probe: probe)
+        XCTAssertFalse(following())
+        XCTAssertLessThan(card.maxY, scroll.documentVisibleRect.minY)
+        let newerReading = scroll.documentVisibleRect.minY
+        let newerCommands = probe.scrollCommands
+        try capture(host, name: "background-above-before-updates")
+        offsets = [newerReading]
+        for index in (updates + 20)..<(updates + 40) {
+            updateAgent(activity: index.isMultiple(of: 2) ? nil : "Inspect another command")
+            appendTool(index)
+            settle(host, probe: probe)
+        }
+        XCTAssertEqual(offsets.min(), newerReading)
+        XCTAssertEqual(offsets.max(), newerReading)
+        XCTAssertEqual(probe.scrollCommands, newerCommands)
+        XCTAssertFalse(following())
+        try capture(host, name: "background-above-reading")
+    }
+
+    private func agentFrame(in host: NSView, document: NSView, window: NSWindow) throws -> NSRect {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let node = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("coordinator-chat-agent-background", in: host))
+            let selector = NSSelectorFromString("accessibilityFrame")
+            XCTAssertTrue(node.responds(to: selector))
+            typealias Frame = @convention(c) (AnyObject, Selector) -> CGRect
+            let frame = unsafeBitCast(node.method(for: selector), to: Frame.self)(node, selector)
+            XCTAssertGreaterThan(frame.height, 0)
+            return document.convert(window.convertFromScreen(frame), from: nil).insetBy(dx: -24, dy: -24)
+        }
     }
 
     private func geometry(_ offset: CGFloat, height: CGFloat = 1000) -> CoordinatorChatScrollGeometry {
         CoordinatorChatScrollGeometry(offsetY: offset,
             contentSize: CGSize(width: 420, height: height),
             containerSize: CGSize(width: 420, height: 400))
+    }
+
+    func testReturnToBottomWhileContentGrows() {
+        for (previous, next, height): (CGFloat, CGFloat, CGFloat) in [(400, 700, 1100), (590, 700, 1120)] {
+            let follow = CoordinatorChatFollowState()
+            follow.geometryChanged(geometry(600))
+            follow.phaseChanged(.interacting, geometry: geometry(previous))
+            follow.nativeLiveScrolled(geometry(next, height: height))
+            follow.phaseChanged(.idle, geometry: geometry(next, height: height))
+            XCTAssertTrue(follow.shouldFollowLayout)
+        }
+    }
+
+    func testPrePhaseLazyMeasurementPreservesDownwardMovement() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(600))
+        follow.phaseChanged(.interacting, geometry: geometry(400))
+        follow.phaseChanged(.idle, geometry: geometry(400))
+        follow.clipBoundsChanged(geometry(600))
+        follow.geometryChanged(geometry(700, height: 1100))
+        follow.phaseChanged(.interacting, geometry: geometry(700, height: 1100))
+        follow.phaseChanged(.idle, geometry: geometry(700, height: 1100))
+        XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
+    func testNativeReturnToBottomBeforePhaseCallbacks() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(600))
+        follow.setNativeLiveScrolling(true)
+        follow.nativeLiveScrolled(geometry(590))
+        XCTAssertFalse(follow.isFollowing)
+        follow.nativeLiveScrolled(geometry(600))
+        XCTAssertTrue(follow.isFollowing)
+        follow.phaseChanged(.interacting, geometry: geometry(600))
+        follow.phaseChanged(.idle, geometry: geometry(600))
+        XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
+    func testNativeGesturesWithoutPhaseCallbacksCommitRestingPosition() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(600))
+        follow.setNativeLiveScrolling(true)
+        follow.nativeLiveScrolled(geometry(400))
+        follow.setNativeLiveScrolling(false)
+        XCTAssertFalse(follow.shouldFollowLayout)
+        follow.setNativeLiveScrolling(true)
+        follow.nativeLiveScrolled(geometry(600))
+        follow.setNativeLiveScrolling(false)
+        XCTAssertTrue(follow.shouldFollowLayout)
     }
 
     func testSmallUpwardGestureCancelsQueuedCatchUp() {

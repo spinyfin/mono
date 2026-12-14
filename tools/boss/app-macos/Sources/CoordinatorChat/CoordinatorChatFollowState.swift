@@ -49,6 +49,11 @@ final class CoordinatorChatFollowState {
     func setNativeLiveScrolling(_ active: Bool) {
         let wasActive = isNativeLiveScrolling
         isNativeLiveScrolling = active
+        if wasActive, !active, !isUserScrolling {
+            nonUserBaseline = geometry
+            liveScrollGeometry = nil
+            sawPrePhaseClipJump = false
+        }
         // Growth that arrived during the gesture was dropped; catch up if the
         // user ended it still pinned.
         if wasActive, !active, shouldFollowLayout { layoutChanged?() }
@@ -129,7 +134,8 @@ final class CoordinatorChatFollowState {
                         nonUserBaseline = next
                         sawPrePhaseClipJump = false
                     }
-                } else if !next.hasSameViewport(as: baseline) || next.contentSize != baseline.contentSize {
+                } else if !next.hasSameViewport(as: baseline)
+                    || (liveScrollGeometry == nil && next.contentSize != baseline.contentSize) {
                     nonUserBaseline = next
                 }
             } else {
@@ -153,12 +159,13 @@ final class CoordinatorChatFollowState {
     ) {
         // Proximity alone is not intent. Layout can clamp an unpinned clip
         // view to the bottom during a gesture, and small upward wheel steps
-        // can remain inside the bottom tolerance. Only downward movement in
-        // an unchanged document resumes following; any upward reading
+        // can remain inside the bottom tolerance. Only downward movement to
+        // the bottom resumes following, including concurrent growth; upward reading
         // movement below the old bottom releases it first.
         if next.isAtBottom,
            next.offsetY > previous.offsetY,
-           next.contentSize == previous.contentSize {
+           (next.distanceFromBottom < previous.distanceFromBottom
+               || next.offsetY >= previous.bottomOffset - 20) {
             setFollowing(true)
             return
         }
@@ -179,7 +186,7 @@ final class CoordinatorChatFollowState {
     }
 
     func nativeLiveScrolled(_ next: CoordinatorChatScrollGeometry) {
-        let reference = isUserScrolling ? geometry : (nonUserBaseline ?? geometry)
+        let reference = isUserScrolling ? geometry : (liveScrollGeometry ?? nonUserBaseline ?? geometry)
         defer {
             geometry = next
             if !isUserScrolling { liveScrollGeometry = next }
