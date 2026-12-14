@@ -29,6 +29,88 @@ final class NavigatorReviewTests: XCTestCase {
         XCTAssertNil(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason)
     }
 
+    func testSpecificDisabledReasonWinsOverReadOnly() {
+        var task = NavigatorTestFixture.task(section: "ready")
+        let offline = WorkItemMergeAction.Value(task: task, connected: false, requesting: false)
+        XCTAssertEqual(offline.disabledReason(isReadOnly: true), "Reconnect to Boss to request a merge")
+        task.mergeQueueState = "queued"
+        let queued = WorkItemMergeAction.Value(task: task, connected: true, requesting: false)
+        XCTAssertEqual(queued.disabledReason(isReadOnly: true), "Merge already requested")
+        task.mergeQueueState = nil
+        let eligible = WorkItemMergeAction.Value(task: task, connected: true, requesting: false)
+        XCTAssertEqual(eligible.disabledReason(isReadOnly: true), "Item is read-only")
+        task.status = "archived"
+        XCTAssertEqual(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason(isReadOnly: true),
+                       "Item is archived")
+    }
+
+    func testRemovedTaskDisablesRetainedMergeControl() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let task = NavigatorTestFixture.task(section: "ready")
+            let model = NavigatorTestFixture.model([task])
+            model.engine.onEvent = nil
+            model.isConnected = true
+            let hosting = host(WorkItemMergeAction(model: model, task: task, surface: "test"))
+            let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = hosting
+            settle(hosting)
+            let enabled = try XCTUnwrap(AccessibilityTestHelpers.findButton(labeled: "Merge When Ready", in: hosting))
+            XCTAssertTrue(AccessibilityTestHelpers.isEnabled(enabled))
+            model.taskIndexByID = [:]
+            model.objectWillChange.send()
+            settle(hosting)
+            let disabled = try XCTUnwrap(AccessibilityTestHelpers.findButton(labeled: "Merge When Ready", in: hosting))
+            XCTAssertFalse(AccessibilityTestHelpers.isEnabled(disabled))
+            XCTAssertNotNil(AccessibilityTestHelpers.findFirst(in: hosting) {
+                AccessibilityTestHelpers.value(of: $0) as? String == "Item was removed"
+                    || AccessibilityTestHelpers.label(of: $0) == "Item was removed"
+            })
+            withExtendedLifetime(window) {}
+        }
+    }
+
+    func testRequestingMergeHasNoRepeatedCaption() {
+        let value = WorkItemMergeAction.Value(task: NavigatorTestFixture.task(section: "ready"), connected: true, requesting: true)
+        XCTAssertNotNil(value.disabledReason)
+        XCTAssertNil(value.caption(isReadOnly: false))
+    }
+
+    func testInlineGuideDoesNotRepeatNavigatorFeedbackOrNoGuideButton() {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            let task = NavigatorTestFixture.task(section: "ready")
+            let model = NavigatorTestFixture.model([task])
+            model.engine.onEvent = nil
+            model.isConnected = true
+            for hasGuide in [true, false] {
+                for isError in [true, false] {
+                    let message = isError ? "Merge could not be sent" : "Merge accepted"
+                    model.mergeFeedbackNotice = isError ? nil : .init(taskID: task.id, message: message)
+                    model.mergeErrorNoticesByTaskID = isError ? [task.id: message] : [:]
+                    let hosting = host(VStack {
+                        WorkItemMergeAction(model: model, task: task, surface: "test", showsFeedback: true)
+                        ReviewGuideViewerHeader(chatModel: model, rootTaskId: task.id, generatedAt: nil,
+                            inlineGuide: InlineReviewGuideHeader(versionID: hasGuide ? "guide" : nil,
+                                                                 comparisonID: nil, artifact: nil, openVersion: { _ in }))
+                    })
+                    let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                    window.contentView = hosting
+                    settle(hosting)
+                    var buttons = 0
+                    var messages = 0
+                    AccessibilityTestHelpers.walk(hosting) { node in
+                        if AccessibilityTestHelpers.role(of: node) == "AXButton",
+                           AccessibilityTestHelpers.label(of: node) == "Merge When Ready" { buttons += 1 }
+                        if (AccessibilityTestHelpers.value(of: node) as? String)?.contains(message) == true
+                            || AccessibilityTestHelpers.label(of: node)?.contains(message) == true { messages += 1 }
+                    }
+                    XCTAssertEqual(buttons, hasGuide ? 2 : 1)
+                    XCTAssertEqual(messages, 1)
+                    withExtendedLifetime(window) {}
+                }
+            }
+        }
+    }
+
     func testHeaderOffersMergeWithoutGuideOnActivityTab() throws {
         try AccessibilityTestHelpers.withAccessibilityTree {
             let task = NavigatorTestFixture.task(section: "ready")
@@ -528,9 +610,14 @@ final class NavigatorReviewTests: XCTestCase {
                      "revisions": ["open": 0, "total": 0],
                      "merge_evidence": ["pr_url": task.prURL!, "observed_at": "now"]]])
         XCTAssertNotNil(task.navigator?.root?.mergeEvidence)
-        XCTAssertEqual(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).disabledReason, "PR is merged")
+        XCTAssertFalse(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).isVisible)
+        assertMergeControlAbsent(task)
         XCTAssertEqual(WorkNavigatorReview.gateExplanation(task),
                        "Merged — review guide and evidence are retained for this completed attempt.")
+        task.navigator = nil
+        task.status = "done"
+        XCTAssertFalse(WorkItemMergeAction.Value(task: task, connected: true, requesting: false).isVisible)
+        assertMergeControlAbsent(task)
     }
 
     func testDisplayedSourceComparisonAndStalenessLabels() {
@@ -600,6 +687,19 @@ final class NavigatorReviewTests: XCTestCase {
         settle(hosting)
         RunLoop.current.run(until: Date().addingTimeInterval(5.2))
         XCTAssertEqual(polls, 1, "The hidden header must cancel the five-second polling task")
+    }
+
+    private func assertMergeControlAbsent(_ task: WorkTask, file: StaticString = #filePath, line: UInt = #line) {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            let model = NavigatorTestFixture.model([task])
+            model.isConnected = true
+            let hosting = host(WorkItemMergeAction(model: model, task: task, surface: "test"))
+            let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = hosting
+            settle(hosting)
+            XCTAssertNil(AccessibilityTestHelpers.findButton(labeled: "Merge When Ready", in: hosting), file: file, line: line)
+            withExtendedLifetime(window) {}
+        }
     }
 
     private func host<V: View>(_ view: V) -> NSHostingView<V> {

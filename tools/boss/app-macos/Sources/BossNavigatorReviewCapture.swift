@@ -10,6 +10,7 @@ enum BossNavigatorReviewCapture {
 
     static func start(path: String, state: String, updateModel: UpdateModel) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        if state == "navigator-review-merge-states" { BossMergeActionCapture.start(path: path); return }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let kind = String(state.dropFirst("navigator-review-".count))
         let product = WorkProduct(id: "review-capture", name: "Navigator review", slug: "navigator-review",

@@ -92,6 +92,15 @@ enum AccessibilityTestHelpers {
         return getter(node, selector)
     }
 
+    static func isEnabled(_ node: NSObject) -> Bool {
+        if let accessible = node as? any NSAccessibilityProtocol { return accessible.isAccessibilityEnabled() }
+        let selector = NSSelectorFromString("isAccessibilityEnabled")
+        guard node.responds(to: selector) else { return false }
+        typealias Getter = @convention(c) (AnyObject, Selector) -> Bool
+        let getter = unsafeBitCast(node.method(for: selector), to: Getter.self)
+        return getter(node, selector)
+    }
+
     @discardableResult
     static func performPress(_ node: NSObject) -> Bool {
         if let button = node as? NSButton {

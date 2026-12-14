@@ -85,13 +85,15 @@ struct ReviewGuideViewerHeader: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
-                    WorkItemMergeAction(
-                        model: chatModel, task: task,
-                        surface: inlineGuide == nil ? "review_guide_viewer" : "board_inline_guide",
-                        origin: inlineGuide == nil ? .reviewGuideViewer : .board,
-                        isReadOnly: isReadOnly
-                    )
-                    .id(task.id)
+                    if inlineGuide == nil || inlineGuide?.versionID != nil {
+                        WorkItemMergeAction(
+                            model: chatModel, task: task,
+                            surface: inlineGuide == nil ? "review_guide_viewer" : "board_inline_guide",
+                            origin: inlineGuide == nil ? .reviewGuideViewer : .board,
+                            isReadOnly: isReadOnly
+                        )
+                        .id(task.id)
+                    }
                 }
                 if inlineGuide != nil {
                     DisclosureGroup {
@@ -105,7 +107,7 @@ struct ReviewGuideViewerHeader: View {
                 } else {
                     metadata(for: task)
                 }
-                mergeFeedbackRow(for: task)
+                if inlineGuide == nil { mergeFeedbackRow(for: task) }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
