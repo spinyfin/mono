@@ -121,7 +121,7 @@
 
 mod kiro_credit_recovery;
 mod workers;
-pub use workers::{NoopWorkerNudger, RecoveryWorkers, TransientRecoveryReaper, WorkerNudger};
+pub use workers::{NoopWorkerNudger, RecoveryWorkers, ResumeTurnError, TransientRecoveryReaper, WorkerNudger};
 mod provider_requeue;
 
 pub use kiro_credit_recovery::CreditRecoveryThrottle;

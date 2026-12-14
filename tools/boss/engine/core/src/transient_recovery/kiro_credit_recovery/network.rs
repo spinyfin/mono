@@ -153,7 +153,7 @@ pub(super) async fn recover(
         }
         Err(error) => {
             tracing::warn!(execution_id = execution.id, attempt, %error, "Kiro network retry delivery failed");
-            recovery.delivery_error = Some(error);
+            recovery.delivery_error = Some(error.into_message());
         }
 
     }

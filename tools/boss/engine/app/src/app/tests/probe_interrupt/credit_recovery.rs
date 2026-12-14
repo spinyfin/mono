@@ -208,7 +208,8 @@ async fn unsubmitted_resume_is_cleared_and_reservation_released() {
     )
     .await
     .unwrap_err();
-    assert!(error.contains("text cleared"), "{error}");
+    assert!(!error.is_worker_lost(), "{error}");
+    assert!(error.message().contains("text cleared"), "{error}");
     assert_eq!(runner.recording.text_writes(), ["Continue the interrupted step"]);
     assert_eq!(runner.recording.return_presses(), 3);
     assert!(
@@ -474,6 +475,80 @@ async fn kill_switch_restores_unverified_delivery() {
         .await
         .unwrap();
     assert_eq!(runner.recording.return_presses(), 1);
+    assert!(
+        state
+            .work_db
+            .get_metadata(&format!("kiro_pending_resume.{run}"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_enter_clears_typed_prompt_from_composer() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
+    tmux_hosted(&state, &run, 1);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
+    fixture.append("turn_end", "first", None);
+    let runner = Arc::new(ResumeTerminal::new("> ask a question or describe a task", fixture, None).fail_enter());
+    install(&state, runner.clone());
+    let error = boss_engine_runtime::transient_recovery::WorkerNudger::resume_failed_turn_worker(
+        state.as_ref(),
+        &run,
+        "Continue the interrupted step".into(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(!error.is_worker_lost(), "{error}");
+    assert_eq!(runner.recording.text_writes(), ["Continue the interrupted step"]);
+    assert!(
+        runner.composer_text().is_empty(),
+        "composer must end empty after Enter failure, got: {:?}",
+        runner.composer_text()
+    );
+    assert!(
+        runner
+            .recording
+            .calls()
+            .iter()
+            .any(|call| call.last().is_some_and(|key| key == "C-u"))
+    );
+    assert!(state.boundary_control_for_run(&run).unwrap().input_ready().unwrap());
+    assert!(
+        state
+            .work_db
+            .get_metadata(&format!("kiro_pending_resume.{run}"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn driver_exited_during_resume_returns_worker_lost() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
+    tmux_hosted(&state, &run, 1);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
+    fixture.append("turn_end", "first", None);
+    let runner = Arc::new(
+        RecordingPaneRunner::pane_reported_dead("boss-probe-interrupt")
+            .capture_text("> ask a question or describe a task"),
+    );
+    *state.pane.delivery_tmux_override.write().unwrap() = Some(super::super::tmux_stub::tmux_with_runner(runner));
+    let error = boss_engine_runtime::transient_recovery::WorkerNudger::resume_failed_turn_worker(
+        state.as_ref(),
+        &run,
+        "Continue the interrupted step".into(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.is_worker_lost(),
+        "DriverExited must be classified as WorkerLost, got: {error:?}"
+    );
     assert!(
         state
             .work_db

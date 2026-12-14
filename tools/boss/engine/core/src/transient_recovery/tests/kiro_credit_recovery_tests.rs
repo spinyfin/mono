@@ -165,19 +165,22 @@ async fn pane_refusal_holds_dispatch_then_resumes_the_same_worker() {
 
 struct ResumeError {
     inner: KiroNudger,
-    error: &'static str,
+    error: ResumeTurnError,
 }
 
 #[async_trait]
 impl WorkerNudger for ResumeError {
     fn verified_kiro_resume_enabled(&self) -> bool {
-        true
+        self.inner.verified
     }
     async fn capture_worker(&self, id: &str) -> Result<String, String> {
         self.inner.capture_worker(id).await
     }
     async fn nudge_worker(&self, _: &str, _: String) -> Result<(), String> {
-        Err(self.error.into())
+        Err(self.error.message().to_owned())
+    }
+    async fn resume_failed_turn_worker(&self, _: &str, _: String, _: bool) -> Result<(), ResumeTurnError> {
+        Err(self.error.clone())
     }
 }
 
@@ -189,7 +192,7 @@ async fn owner_draft_keeps_the_worker_then_escalates_without_requeue() {
             pane: "> try again".into(),
             ..f.nudger(false)
         },
-        error: "Kiro composer is not empty and idle; no retry text written",
+        error: ResumeTurnError::Resumable("Kiro composer is not empty and idle; no retry text written".into()),
     };
     f.pass(&f.nudger(false), 0).await;
     assert_eq!(f.pass(&nudger, 300).await.resumed, 0);
@@ -212,6 +215,37 @@ async fn owner_draft_keeps_the_worker_then_escalates_without_requeue() {
             .body_markdown
             .contains("same worker and workspace are preserved")
     );
+    // Turning the kill switch off restores requeue even after credit retries
+    // were exhausted and escalated.
+    let flag_off = ResumeError {
+        inner: KiroNudger {
+            verified: false,
+            ..f.nudger(false)
+        },
+        error: ResumeTurnError::Resumable("Kiro composer is not empty and idle; no retry text written".into()),
+    };
+    assert_eq!(f.pass(&flag_off, 750).await.resumed, 1);
+    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
+}
+
+#[tokio::test]
+async fn flag_off_failed_credit_resume_requeues_without_retry_budget_charge() {
+    let f = Fixture::new(&[]).await;
+    let nudger = KiroNudger {
+        verified: false,
+        ..f.nudger(true)
+    };
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.pass(&nudger, 300).await.resumed, 1);
+    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+    let execution = f.db.get_execution(&f.exec).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Orphaned);
+    assert_eq!(execution.transient_failure_count, 2);
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 600
+    );
 }
 
 #[tokio::test]
@@ -219,7 +253,7 @@ async fn lost_worker_on_credit_resume_still_requeues() {
     let f = Fixture::new(&[]).await;
     let loss = ResumeError {
         inner: f.nudger(false),
-        error: "no worker pane mapped for that run id",
+        error: ResumeTurnError::WorkerLost("no worker pane mapped for that run id".into()),
     };
     f.pass(&loss, 0).await;
     assert_eq!(f.pass(&loss, 300).await.resumed, 1);
@@ -343,7 +377,7 @@ async fn requeue_retries_do_not_extend_the_refusal_hold_and_clean_up_after_reap(
     f.reaper = RecordingReaper::reporting(PaneReleaseOutcome::NoLiveWorker);
     let nudger = ResumeError {
         inner: f.nudger(false),
-        error: "no worker pane mapped for that run id",
+        error: ResumeTurnError::WorkerLost("no worker pane mapped for that run id".into()),
     };
     f.pass(&nudger, 0).await;
     f.pass(&nudger, 300).await;
@@ -508,7 +542,7 @@ async fn silent_retry_loop_requeues_when_in_place_resume_fails() {
             pane: "Kiro is working · 32m".into(),
             ..f.nudger(false)
         },
-        error: "no worker pane mapped for that run id",
+        error: ResumeTurnError::WorkerLost("no worker pane mapped for that run id".into()),
     };
     f.pass(&nudger, 300).await;
     std::fs::write(&log, silent_retry_rows("2026-12-11T09:20:00Z")).unwrap();

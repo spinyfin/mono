@@ -356,7 +356,7 @@ pub(super) async fn recover(
         return Ok(RecoveryResult::Handled);
     }
     if recovery.resume_at.is_none() {
-        if recovery.credit_attempts >= cx.policy.max_attempts() {
+        if cx.nudger.verified_kiro_resume_enabled() && recovery.credit_attempts >= cx.policy.max_attempts() {
             let last = recovery
                 .delivery_error
                 .clone()
@@ -384,10 +384,11 @@ pub(super) async fn recover(
                 return Ok(RecoveryResult::Handled);
             }
             Err(error) => {
-                if keep_worker_after_resume_error(&error) {
-                    return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &error, outcome).await;
+                if cx.nudger.verified_kiro_resume_enabled() && !error.is_worker_lost() {
+                    return hold_resumable_credit_failure(cx, execution, &key, recovery, now, error.message(), outcome)
+                        .await;
                 }
-                tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume lost the worker; requeueing provider limit");
+                tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume failed; requeueing provider limit");
             }
         }
     }
@@ -414,22 +415,6 @@ pub(super) async fn recover(
         cx.work_db.delete_metadata(&key)?;
     }
     Ok(RecoveryResult::Handled)
-}
-
-fn keep_worker_after_resume_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    ![
-        "no worker slot",
-        "no native boundary control",
-        "no local worker pane",
-        "no worker pane mapped",
-        "driver exited",
-        "no durable tmux identity",
-        "execution is terminal",
-        "worker session token changed",
-    ]
-    .iter()
-    .any(|lost| lower.contains(lost))
 }
 
 async fn hold_resumable_credit_failure(

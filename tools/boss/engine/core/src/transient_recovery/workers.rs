@@ -4,6 +4,44 @@ use super::{CubeClient, HostAdapterProvider, PaneReleaseOutcome};
 use async_trait::async_trait;
 use std::sync::Arc;
 
+/// Why an in-place failed-turn resume did not start a new turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTurnError {
+    /// The worker is still live (or its liveness could not be ruled out), so
+    /// credit-rate recovery should preserve the session for bounded retries
+    /// and human inspection instead of reaping and requeueing.
+    Resumable(String),
+    /// The worker, pane, or session identity is gone or terminal, so in-place
+    /// retries cannot succeed and credit-rate recovery should requeue.
+    WorkerLost(String),
+}
+
+impl ResumeTurnError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Resumable(message) | Self::WorkerLost(message) => message,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Resumable(message) | Self::WorkerLost(message) => message,
+        }
+    }
+
+    pub fn is_worker_lost(&self) -> bool {
+        matches!(self, Self::WorkerLost(_))
+    }
+}
+
+impl std::fmt::Display for ResumeTurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ResumeTurnError {}
+
 /// Inject text into a live worker's REPL without tearing it down.
 /// The recovery sweep uses this to nudge an idle-but-wedged worker
 /// before falling back to the heavier orphan+respawn path.
@@ -18,8 +56,15 @@ pub trait WorkerNudger: Send + Sync {
     /// Resume a corroborated turn failure through the driver's admission control.
     /// Skip interruption when cancellation was already sent or the failure must
     /// only be retried at its observed idle prompt.
-    async fn resume_failed_turn_worker(&self, run_id: &str, text: String, _skip_interrupt: bool) -> Result<(), String> {
-        self.nudge_worker(run_id, text).await
+    async fn resume_failed_turn_worker(
+        &self,
+        run_id: &str,
+        text: String,
+        _skip_interrupt: bool,
+    ) -> Result<(), ResumeTurnError> {
+        self.nudge_worker(run_id, text)
+            .await
+            .map_err(ResumeTurnError::Resumable)
     }
 
     /// Settle a persisted failed-turn delivery without starting another retry.

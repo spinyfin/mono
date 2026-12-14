@@ -3,12 +3,18 @@ use super::*;
 use std::ffi::OsString;
 use std::sync::Mutex;
 
+enum ReturnBehavior {
+    Ignore,
+    AcceptOn(usize),
+    Fail,
+}
+
 pub(super) struct ResumeTerminal {
     pub recording: RecordingPaneRunner,
     fixture: Arc<KiroNativeFixture>,
     initial: &'static str,
     input: Mutex<String>,
-    accept_return: Option<usize>,
+    return_behavior: ReturnBehavior,
 }
 
 impl ResumeTerminal {
@@ -18,8 +24,17 @@ impl ResumeTerminal {
             fixture,
             initial,
             input: Mutex::new(String::new()),
-            accept_return,
+            return_behavior: accept_return.map_or(ReturnBehavior::Ignore, ReturnBehavior::AcceptOn),
         }
+    }
+
+    pub fn fail_enter(mut self) -> Self {
+        self.return_behavior = ReturnBehavior::Fail;
+        self
+    }
+
+    pub fn composer_text(&self) -> String {
+        self.input.lock().unwrap().clone()
     }
 }
 
@@ -46,21 +61,33 @@ impl CommandRunner for ResumeTerminal {
                 self.input.lock().unwrap().push_str(args.last().unwrap());
             } else if args.last().is_some_and(|key| key == "C-u") {
                 self.input.lock().unwrap().clear();
-            } else if args.last().is_some_and(|key| key == "Enter")
-                && self.accept_return == Some(self.recording.return_presses())
-            {
-                let path = self.fixture.control.join("input-admission.json");
-                let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                let input = self.input.lock().unwrap().clone();
-                assert!(!input.is_empty());
-                assert!(state["permitted"].is_string(), "native hook must have a reservation");
-                let admitted = state["admitted"].as_u64().unwrap() + 1;
-                state["permitted"] = serde_json::Value::Null;
-                state["admitted"] = serde_json::json!(admitted);
-                std::fs::write(path, state.to_string()).unwrap();
-                self.fixture
-                    .append("turn_start", &format!("continued-{admitted}"), None);
-                self.input.lock().unwrap().clear();
+            } else if args.last().is_some_and(|key| key == "Enter") {
+                match self.return_behavior {
+                    ReturnBehavior::Fail => {
+                        return Ok(CommandOutput {
+                            success: false,
+                            code: Some(1),
+                            stdout: String::new(),
+                            stderr: "can't send Enter".into(),
+                        });
+                    }
+                    ReturnBehavior::AcceptOn(expected) if expected == self.recording.return_presses() => {
+                        let path = self.fixture.control.join("input-admission.json");
+                        let mut state: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                        let input = self.input.lock().unwrap().clone();
+                        assert!(!input.is_empty());
+                        assert!(state["permitted"].is_string(), "native hook must have a reservation");
+                        let admitted = state["admitted"].as_u64().unwrap() + 1;
+                        state["permitted"] = serde_json::Value::Null;
+                        state["admitted"] = serde_json::json!(admitted);
+                        std::fs::write(path, state.to_string()).unwrap();
+                        self.fixture
+                            .append("turn_start", &format!("continued-{admitted}"), None);
+                        self.input.lock().unwrap().clear();
+                    }
+                    ReturnBehavior::Ignore | ReturnBehavior::AcceptOn(_) => {}
+                }
             }
         }
         Ok(output)
