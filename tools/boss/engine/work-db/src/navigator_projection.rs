@@ -222,8 +222,12 @@ struct Inputs {
     cycle_decisions: HashSet<String>,
     live: HashMap<String, Vec<LiveExecution>>,
     /// Open typed question and follow-up groups by the task they are
-    /// associated with: `(group id, state, created_at)`.
-    questions: HashMap<String, Vec<(String, nav::AttentionState, i64)>>,
+    /// associated with: `(group id, kind, state, created_at)`.
+    questions: HashMap<String, Vec<(String, String, nav::AttentionState, i64)>>,
+    /// Family members whose chain has a queued or dispatched revision writer.
+    /// An owner question does not take that family away from the writer's
+    /// placement.
+    pending_writers: HashSet<String>,
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.
     evidence: HashMap<String, Vec<(String, String)>>,
 }
@@ -260,7 +264,7 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
                 (SELECT r.status FROM work_runs r WHERE r.execution_id = e.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
          FROM work_executions e
          WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
-           AND e.status IN ('running', 'waiting_human')
+           AND e.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')
          ORDER BY e.created_at ASC, e.id ASC",
     )?;
     let rows = stmt.query_map([&open_members], |row| {
@@ -286,6 +290,18 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
         let (Ok(kind), Ok(status)) = (kind.parse::<ExecutionKind>(), status.parse::<ExecutionStatus>()) else {
             continue;
         };
+        if matches!(
+            status,
+            ExecutionStatus::Queued
+                | ExecutionStatus::Ready
+                | ExecutionStatus::WaitingDependency
+                | ExecutionStatus::Claimed
+        ) {
+            if kind == ExecutionKind::RevisionImplementation {
+                inputs.pending_writers.insert(work_item_id);
+            }
+            continue;
+        }
         let created = epoch(&created_at);
         inputs.live.entry(work_item_id).or_default().push(
             LiveExecution::builder()
@@ -301,12 +317,12 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
     }
 
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(association_task_id, source_task_id), id, state, created_at FROM attention_groups
+        "SELECT COALESCE(association_task_id, source_task_id), id, kind, state, created_at FROM attention_groups
          WHERE kind IN ('question', 'followup') AND state IN ('open', 'partially_answered')
            AND (association_task_id IN (SELECT value FROM json_each(?1))
                 OR (source_kind = 'task_transcript' AND source_task_id IN (SELECT value FROM json_each(?1))))
          UNION ALL
-         SELECT work_item_id, id, 'cycle_decision', created_at FROM work_attention_items
+         SELECT work_item_id, id, 'cycle_decision', 'open', created_at FROM work_attention_items
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND kind = 'pr_review_cycle_bound' AND status = 'open'
          ORDER BY created_at ASC, id ASC",
@@ -317,11 +333,12 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
     for row in rows {
-        let (task_id, id, state, created_at) = row?;
-        if state == "cycle_decision" {
+        let (task_id, id, kind, state, created_at) = row?;
+        if kind == "cycle_decision" {
             inputs.cycle_decisions.insert(task_id);
             continue;
         }
@@ -334,7 +351,7 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
             .questions
             .entry(task_id)
             .or_default()
-            .push((id, state, epoch(&created_at)));
+            .push((id, kind, state, epoch(&created_at)));
     }
 
     let mut stmt = conn.prepare(
@@ -351,6 +368,23 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
     for row in rows {
         let (root, url, observed_at) = row?;
         inputs.evidence.entry(root).or_default().push((url, observed_at));
+    }
+
+    // Writer precedence is per family: a queued or dispatched revision writer
+    // on any member suppresses owner-question placement for every member,
+    // matching Kanban In Revision. A waiting_human writer is already the
+    // owner's turn, so its question stays visible.
+    let original_writers = inputs.pending_writers.clone();
+    for family in families.values() {
+        let has_writer = std::iter::once(family.root)
+            .chain(family.revisions.iter().copied())
+            .any(|task| original_writers.contains(&task.id));
+        if has_writer {
+            inputs.pending_writers.insert(family.root.id.clone());
+            for revision in &family.revisions {
+                inputs.pending_writers.insert(revision.id.clone());
+            }
+        }
     }
     Ok(inputs)
 }
@@ -609,7 +643,12 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
         return Vec::new();
     }
     let mut attentions = Vec::new();
-    if let Some(question) = &task.operator_question {
+    // A family's queued or dispatched revision writer owns placement until it
+    // finishes; only then does an owner question take the family to Needs
+    // Attention. Question-kind attention groups are the same surface;
+    // independent follow-up groups stay visible.
+    let writer_pending = inputs.pending_writers.contains(&task.id);
+    if !writer_pending && let Some(question) = task.operator_question.as_ref() {
         attentions.push(nav::Attention {
             id: question.id.clone(),
             kind: nav::HumanAction::Question,
@@ -617,7 +656,10 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
             actionable_since: epoch(&question.asked_at),
         });
     }
-    for (id, state, created_at) in inputs.questions.get(&task.id).into_iter().flatten() {
+    for (id, kind, state, created_at) in inputs.questions.get(&task.id).into_iter().flatten() {
+        if writer_pending && kind == "question" {
+            continue;
+        }
         attentions.push(nav::Attention {
             id: id.clone(),
             kind: nav::HumanAction::Question,
@@ -695,15 +737,15 @@ fn review_attention(root: &Task) -> Option<nav::Attention> {
             .merge_intent
             .as_ref()
             .is_some_and(|intent| intent.status == MERGE_INTENT_NEEDS_REVIEW);
-    let owner_review = root.review_section == Some(ReviewSection::Review) || needs_merge_review;
-    if !owner_review && root.review_section != Some(ReviewSection::Ready) {
+    if !needs_merge_review && root.review_section != Some(ReviewSection::Ready) {
         return None;
     }
-    if !owner_review && (root.conflict_resolution_deferred || root.pr_mergeable_state.as_deref() == Some("conflicting"))
+    if !needs_merge_review
+        && (root.conflict_resolution_deferred || root.pr_mergeable_state.as_deref() == Some("conflicting"))
     {
         return None;
     }
-    let (kind, label) = if !owner_review && root.review_required_state.as_deref() == Some("approved") {
+    let (kind, label) = if !needs_merge_review && root.review_required_state.as_deref() == Some("approved") {
         (nav::HumanAction::Merge, "merge")
     } else {
         (nav::HumanAction::Review, "review")

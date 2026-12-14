@@ -163,6 +163,22 @@ extension ChatViewModel {
         }
     }
 
+    /// Whether the engine applied an optimistic move. Open-question cards
+    /// always render in Review ▸ Needs Attention, even after the engine
+    /// applies a move that leaves the question open. The only cross-lane move
+    /// the engine accepts for such a card is Done, so a `done` status
+    /// confirms the gesture; comparing board columns alone would report a
+    /// false "engine did not apply that move".
+    private func engineAppliedOptimisticMove(
+        _ task: WorkTask,
+        targetColumn: WorkBoardColumnKey
+    ) -> Bool {
+        if task.boardColumn == targetColumn { return true }
+        return targetColumn == .done
+            && task.status == "done"
+            && task.operatorQuestion != nil
+    }
+
     func handleUpdatedWorkItem(_ item: WorkItemPayload) {
         switch item {
         case .product(let product):
@@ -192,8 +208,15 @@ extension ChatViewModel {
             // so a subsequent work_error from an unrelated operation won't bounce
             // a card that is already confirmed.
             if let targetColumn = optimisticColumnByTaskID[updatedTask.id],
-               updatedTask.boardColumn == targetColumn {
+               engineAppliedOptimisticMove(updatedTask, targetColumn: targetColumn) {
                 pendingMoveOriginByTaskID.removeValue(forKey: updatedTask.id)
+                if updatedTask.boardColumn != targetColumn {
+                    // The engine applied the move but an open question keeps
+                    // the card in Review ▸ Needs Attention. Drop the
+                    // optimistic placement so the real lane wins instead of
+                    // reporting a false "engine did not apply that move".
+                    optimisticColumnByTaskID.removeValue(forKey: updatedTask.id)
+                }
             } else if optimisticColumnByTaskID[updatedTask.id] != nil {
                 // Engine returned a different status without a refusal reply.
                 // Say so rather than snapping the card back with no word.

@@ -496,9 +496,15 @@ final class NavigatorPerformanceTests: XCTestCase {
         let model = largeBoard()
         for (projectID, var tasks) in model.tasksByProjectID {
             for index in tasks.indices where tasks[index].navigator?.root?.knownSection == .needsAttention {
-                // Keep these operator-decision cards in the shared Doing attention section.
+                // Match the engine projection for unanswered owner questions.
                 tasks[index].status = "blocked"
                 tasks[index].blockedReason = "awaiting_operator_answer"
+                tasks[index].reviewSection = .needsAttention
+                tasks[index].operatorQuestion = OperatorQuestion(
+                    id: "question_\(tasks[index].id)", text: "Proceed with this change?",
+                    answerType: .yesNo, explanation: "Review the proposed change.",
+                    askedAt: "1791158400", executionID: "exec_\(tasks[index].id)"
+                )
                 tasks[index].shortID = 1000 + index
                 switch index % 3 {
                 case 0:

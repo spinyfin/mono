@@ -733,10 +733,11 @@ final class WorkCardSnapshotTests: XCTestCase {
             ),
             Case(
                 name: "operatorQuestion",
-                context: doing,
+                context: review,
                 base: {
                     var t = Self.makeTask(id: "task_1", status: "blocked")
                     t.blockedReason = "awaiting_operator_answer"
+                    t.reviewSection = .needsAttention
                     t.operatorQuestion = OperatorQuestion(
                         id: "oq_1", text: "Approve the bypass?", answerType: .yesNo,
                         explanation: "why", askedAt: "1791158400", executionID: "exec_1"
@@ -1795,6 +1796,47 @@ final class WorkCardSnapshotTests: XCTestCase {
         XCTAssertEqual(snap.assignedSlotId, 2)
         XCTAssertTrue(snap.hasLiveStatus)
         XCTAssertEqual(snap.activityState, .active)
+    }
+
+    func testReviewQuestionCardKeepsLiveWorkerActivityAndSlot() {
+        var task = Self.makeTask(status: "active")
+        task.operatorQuestion = OperatorQuestion(
+            id: "oq_1",
+            text: "Proceed?",
+            answerType: .yesNo,
+            explanation: "",
+            askedAt: "2026-06-01T00:00:00Z",
+            executionID: "exec-1"
+        )
+        let live = WorkerLiveState(
+            slotId: 3,
+            runId: "exec-1",
+            model: "claude-opus-4-7",
+            shellPid: 1,
+            lastEventAt: "2026-06-01T00:00:00Z",
+            currentTool: nil,
+            lastToolEndedAt: nil,
+            activity: .working,
+            liveStatus: "Editing",
+            liveStatusAt: "2026-06-01T00:00:00Z",
+            recoveryStatus: nil,
+            tmuxHosted: nil
+        )
+        let snap = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(column: .review, liveState: live)
+        )
+        XCTAssertEqual(snap.assignedSlotId, 3)
+        XCTAssertEqual(snap.activityState, .active)
+
+        var plainReview = task
+        plainReview.operatorQuestion = nil
+        let plain = WorkCardSnapshot.build(
+            task: plainReview,
+            context: WorkCardSnapshotContext(column: .review, liveState: live)
+        )
+        XCTAssertNil(plain.assignedSlotId)
+        XCTAssertNil(plain.activityState)
     }
 
     func testDispatchPendingSuppressesLiveStatusActivity() {

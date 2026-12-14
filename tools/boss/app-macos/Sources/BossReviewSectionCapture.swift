@@ -6,7 +6,7 @@ import SwiftUI
 enum BossReviewSectionCapture {
     private static var window: NSWindow?
 
-    static func fixtures(previousProjection: Bool = false) -> [WorkTask] {
+    static func fixtures() -> [WorkTask] {
         let examples: [(String, ReviewSection, String?)] = [
             ("Conflict fix awaits owner review", .ready, "Review the conflict fix before merging"),
             ("Owner review and failing CI", .ready, "Review the conflict fix before merging\nCI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
@@ -14,7 +14,7 @@ enum BossReviewSectionCapture {
             ("Merge queue rejected the change", .blocked, "Merge queue rejected due to a merge conflict — resolve the conflict, then merge again"),
             ("Revision cannot continue", .blocked, "All open revisions are blocked — unblock the revision to continue"),
             ("Waiting without a known blocker", .pending, nil),
-            ("Worker needs a decision", .review, "Answer to continue: Proceed with the split?"),
+            ("Worker needs a decision", .needsAttention, "Answer to continue: Proceed with the split?"),
         ]
         return examples.enumerated().map { index, example in
             var task = WorkTask(
@@ -23,8 +23,7 @@ enum BossReviewSectionCapture {
                 ordinal: index, prURL: "https://github.com/example/repo/pull/\(index + 1)",
                 deletedAt: nil, createdAt: "", updatedAt: ""
             )
-            // Previous classifier: needs_review with no live writer sat in Review.
-            task.reviewSection = previousProjection && index < 2 ? .review : example.1
+            task.reviewSection = example.1
             task.reviewSectionReported = true
             task.reviewBlockedReason = example.2
             task.reviewCardSummary = [
@@ -67,8 +66,8 @@ enum BossReviewSectionCapture {
         }
     }
 
-    static func view(previousProjection: Bool = false) -> some View {
-        let sections = ChatViewModel.reviewSections(items: fixtures(previousProjection: previousProjection))
+    static func view() -> some View {
+        let sections = ChatViewModel.reviewSections(items: fixtures())
         return VStack(alignment: .leading, spacing: 16) {
             Text("Review lane").font(.title2.bold())
             HStack(alignment: .top, spacing: 20) {
@@ -201,6 +200,64 @@ enum BossReviewSectionCapture {
         }.frame(width: 340).padding(24)
     }
 
+    /// Exercise question placement alongside ordinary Doing cards, using the
+    /// same section builders and card views as the board.
+    static func questionView(phase: String) -> some View {
+        var questions: [WorkTask] = []
+        if phase != "Empty" {
+            var question = fixtures()[6]
+            question.status = "blocked"
+            question.blockedReason = "awaiting_operator_answer"
+            question.prURL = nil
+            questions.append(question)
+            if phase == "Multiple" {
+                var second = fixtures()[0]
+                second.operatorQuestion = question.operatorQuestion
+                second.reviewSection = question.reviewSection
+                second.reviewBlockedReason = question.reviewBlockedReason
+                second.mergeIntent = nil
+                second.name = "Active task needs a decision"
+                second.status = "active"
+                questions.append(second)
+            }
+        }
+        var failed = fixtures()[5]
+        failed.name = "Worker could not start"
+        failed.status = "active"
+        failed.reviewSection = nil
+        failed.reviewBlockedReason = nil
+        failed.blockedReason = nil
+        failed.dispatchFailedReason = "pane_spawn_failed"
+        failed.prURL = nil
+        let items = questions + [failed]
+        return HStack(alignment: .top, spacing: 20) {
+            ForEach([WorkBoardColumnKey.review, .doing], id: \.self) { column in
+                let rows = items.filter { $0.boardColumn == column }
+                let sections = column == .review
+                    ? ChatViewModel.reviewSections(items: rows)
+                    : ChatViewModel.doingSections(items: rows, membership: [:])
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(column == .review ? "Review" : "Doing").font(.title2.bold())
+                    ForEach(sections) { section in
+                        Text("\(section.title) (\(section.items.count))").font(.headline)
+                        ForEach(section.items) { task in
+                            WorkBoardCardView(
+                                snapshot: WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+                                    column: column,
+                                    operatorAnswerError: phase == "Answer error" ? "Answer could not be saved. Try again." : nil
+                                )),
+                                onFocusAgent: { _ in }, onOpenTerminal: {}
+                            )
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }.frame(width: 340, alignment: .topLeading)
+            }
+        }
+        .padding(24)
+        .frame(width: 748, height: 1000, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850),

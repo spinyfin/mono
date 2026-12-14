@@ -134,9 +134,12 @@ final class NavigatorSelectionTests: XCTestCase {
         func wire(_ section: String, detail: String) -> [String: Any] {
             ["id": "root", "product_id": "product", "kind": "task", "name": "Root", "description": "Brief",
              "status": section == "needs_attention" ? "blocked" : "active",
+             "review_section": section == "needs_attention" ? "needs_attention" as Any : NSNull(),
              "blocked_reason": "awaiting_operator_answer",
-             "operator_question": ["id": "question", "text": "Proceed?", "answer_type": ["kind": "yes_no"],
-                                   "explanation": "", "asked_at": "2026-12-09T12:00:00Z", "execution_id": "execution"],
+             "operator_question": section == "needs_attention"
+                 ? ["id": "question", "text": "Proceed?", "answer_type": ["kind": "yes_no"],
+                    "explanation": "", "asked_at": "2026-12-09T12:00:00Z", "execution_id": "execution"] as Any
+                 : NSNull(),
              "created_at": "", "updated_at": "", "navigator": [
                 "version": 1, "root_task_id": "root", "root": [
                     "section": section, "sort_key": "0", "default_detail": detail,
@@ -172,6 +175,106 @@ final class NavigatorSelectionTests: XCTestCase {
         try apply(XCTUnwrap(cache.apply(initial)))
         XCTAssertEqual(model.navigatorSelectedTask?.navigator?.root?.section, "working")
         XCTAssertEqual(model.navigator.tab, .history)
+    }
+
+    func testRevisionQuestionMovesFamilyToNeedsAttentionUntilAnswered() {
+        var root = NavigatorTestFixture.task("root", section: "ready")
+        root.status = "in_review"
+        root.reviewSection = .ready
+        root.reviewSectionReported = true
+        func project(section: String, actions: [[String: Any]]) {
+            let wire: [String: Any] = [
+                "version": 1,
+                "root_task_id": "root",
+                "root": [
+                    "section": section,
+                    "sort_key": "0",
+                    "default_detail": section == "needs_attention" ? "attention" : "review",
+                    "reason": ["type": "active", "activity": "revising"],
+                    "reason_label": "Revising",
+                    "revisions": ["open": 1, "total": 1, "current_task_id": "revision"],
+                    "actions": actions,
+                    "commands": [] as [[String: Any]],
+                ] as [String: Any],
+            ]
+            root.navigator = NavigatorProjection.parse(wire)
+        }
+        project(
+            section: "needs_attention",
+            actions: [["type": "attention", "kind": "question", "attention_id": "oq_1", "task_id": "revision"]]
+        )
+        var revision = NavigatorTestFixture.task("revision", rootID: root.id)
+        revision.status = "blocked"
+        revision.blockedReason = "awaiting_operator_answer"
+        revision.operatorQuestion = OperatorQuestion(
+            id: "oq_1",
+            text: "Proceed?",
+            answerType: .yesNo,
+            explanation: "",
+            askedAt: "2026-12-09T12:00:00Z",
+            executionID: "exec_1"
+        )
+
+        let model = NavigatorTestFixture.model([root, revision])
+        XCTAssertEqual(
+            model.navigatorSections.first { $0.section == .needsAttention }?.rows.map(\.id),
+            ["root"]
+        )
+
+        // Once the question is answered the engine returns the family to the
+        // root's own review placement.
+        project(section: "ready", actions: [])
+        var answered = revision
+        answered.operatorQuestion = nil
+        answered.status = "in_review"
+        answered.blockedReason = nil
+        NavigatorTestFixture.snapshot(model, [root, answered])
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .ready }?.rows.map(\.id), ["root"])
+        XCTAssertTrue(model.navigatorSections.first { $0.section == .needsAttention }?.rows.isEmpty == true)
+    }
+
+    func testFollowUpActionDoesNotMoveReadyRootToNeedsAttention() {
+        var root = NavigatorTestFixture.task("root", section: "ready")
+        root.status = "in_review"
+        root.reviewSection = .ready
+        root.reviewSectionReported = true
+        root.operatorQuestion = nil
+        root.navigator = NavigatorProjection.parse([
+            "version": 1,
+            "root_task_id": "root",
+            "root": [
+                "section": "needs_attention",
+                "sort_key": "0",
+                "default_detail": "attention",
+                "reason": ["type": "human", "action": "question"],
+                "reason_label": "Question",
+                "revisions": ["open": 0, "total": 0],
+                "actions": [[
+                    "type": "attention",
+                    "kind": "question",
+                    "attention_id": "ag_followup",
+                    "task_id": "root",
+                ]],
+                "commands": [] as [[String: Any]],
+            ] as [String: Any],
+        ] as [String: Any])
+
+        let model = NavigatorTestFixture.model([root])
+        XCTAssertEqual(model.navigatorSection(for: root), .ready)
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .ready }?.rows.map(\.id), ["root"])
+        XCTAssertTrue(model.navigatorSections.first { $0.section == .needsAttention }?.rows.isEmpty == true)
+    }
+
+    func testOwnerQuestionOnRootStillNeedsAttentionWhenActionNamesMissingRevision() {
+        let root = NavigatorTestFixture.task("root", section: "needs_attention")
+        XCTAssertEqual(root.navigator?.root?.actions.first?.taskId, "revision")
+        XCTAssertEqual(root.operatorQuestion?.id, "question")
+        let model = NavigatorTestFixture.model([root])
+        XCTAssertEqual(model.navigatorSection(for: root), .needsAttention)
+        XCTAssertEqual(
+            model.navigatorSections.first { $0.section == .needsAttention }?.rows.map(\.id),
+            ["root"]
+        )
     }
 
     func testEngineOrderCountsAndRevisionSearchIgnoreKanbanFilters() {

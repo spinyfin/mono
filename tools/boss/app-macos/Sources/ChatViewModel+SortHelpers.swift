@@ -51,7 +51,7 @@ func boardTaskSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
     return taskSort(lhs, rhs)
 }
 
-/// Shared ordering for Needs Attention (Doing ▸ Needs Attention and
+/// Shared ordering for Needs Attention (Review ▸ Needs Attention and
 /// Navigator ▸ Needs attention): oldest question first (`askedAt` ascending;
 /// missing or unparseable timestamps last, ties by id).
 func needsAttentionDateSort(lhsAsked: Date?, lhsID: String, rhsAsked: Date?, rhsID: String) -> Bool {
@@ -79,10 +79,48 @@ func doneDateSort(lhsDate: Date, lhsID: String, rhsDate: Date, rhsID: String) ->
 }
 
 extension ChatViewModel {
-    /// Placement consumes the same column and section builders as the board.
-    /// The navigator projection supplies family/detail data, never placement.
+    /// Placement starts from the same column and section builders as the
+    /// board. The navigator projection supplies family/detail data plus the
+    /// one fact board state cannot see: an owner question on a revision. The
+    /// engine's family projection puts such a row in Needs Attention, and the
+    /// app consumes that placement only when a question action names a task
+    /// whose `operatorQuestion` matches — follow-up groups share the question
+    /// action kind and must not move the row. A live/queued/dispatched writer
+    /// suppresses the question action there, keeping the family in its
+    /// writer-driven section.
     func navigatorSection(for task: WorkTask) -> NavigatorSection {
-        task.navigatorSection(column: effectiveBoardColumn(for: task), doingMembership: doingSectionsByID)
+        let boardSection = task.navigatorSection(
+            column: effectiveBoardColumn(for: task),
+            doingMembership: doingSectionsByID
+        )
+        if let root = task.navigator?.root,
+           root.knownSection == .needsAttention,
+           hasOpenOwnerQuestion(in: root, for: task) {
+            return .needsAttention
+        }
+        return boardSection
+    }
+
+    /// True when a navigator question action is a real owner question: some
+    /// loaded family member carries `operatorQuestion`, and its id matches the
+    /// action's attention id when one is present. The named task is tried
+    /// first; the row itself is always a candidate so a folded revision that
+    /// is not in the work tree cannot hide a matching question on the root.
+    func hasOpenOwnerQuestion(in root: NavigatorRoot, for task: WorkTask) -> Bool {
+        root.actions.contains { action in
+            guard action.kind == "question" else { return false }
+            var asked: [WorkTask] = [task]
+            if let askedID = action.taskId, askedID != task.id, let other = self.task(withID: askedID) {
+                asked.append(other)
+            }
+            return asked.contains { candidate in
+                guard let question = candidate.operatorQuestion else { return false }
+                if let attentionID = action.attentionId, !attentionID.isEmpty {
+                    return question.id == attentionID
+                }
+                return true
+            }
+        }
     }
 
     /// Use the board's section builders as well as its within-section order.

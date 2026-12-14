@@ -93,7 +93,7 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
             VALUES ('oq_nav','task_nav_revision','nav-repair','fixture-proposal',
               '{"text":"Keep the current keyboard shortcuts?","answer_type":{"kind":"yes_no"},"explanation":"The revision needs a choice."}','open','103');
             """)
-        try await refresh(model, section: .ready)
+        try await refresh(model, section: .needsAttention)
         let revision = try XCTUnwrap(model.task(withID: "task_nav_revision"))
         XCTAssertNotNil(revision.operatorQuestion)
         XCTAssertTrue(WorkNavigatorAttention.entries(model: model, root: try XCTUnwrap(model.navigatorSelectedTask))

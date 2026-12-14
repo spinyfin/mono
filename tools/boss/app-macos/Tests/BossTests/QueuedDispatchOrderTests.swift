@@ -2,7 +2,7 @@ import XCTest
 @testable import Boss
 
 /// Doing's Queued section renders the engine's dispatch order, decisions live
-/// in their own Needs Attention section, and only the first runnable
+/// in Review’s Needs Attention section, and only the first runnable
 /// main-pool card is marked next up.
 @MainActor
 final class QueuedDispatchOrderTests: XCTestCase {
@@ -18,6 +18,7 @@ final class QueuedDispatchOrderTests: XCTestCase {
         var task = card(id)
         task.status = "blocked"
         task.blockedReason = "awaiting_operator_answer"
+        task.reviewSection = .needsAttention
         task.operatorQuestion = OperatorQuestion(
             id: "oq_\(id)", text: "Proceed?", answerType: .yesNo, explanation: "",
             askedAt: askedAt, executionID: "exec_\(id)"
@@ -65,29 +66,30 @@ final class QueuedDispatchOrderTests: XCTestCase {
         XCTAssertEqual(ChatViewModel.queuedSection(items: items)?.items.map(\.id), ["a", "b", "c"])
     }
 
-    func testDecisionsLeaveQueuedForNeedsAttentionAboveIt() {
+    func testDecisionsLeaveDoingForReviewNeedsAttention() {
         let items = [
             card("queued_a"), decision("late_question", askedAt: "1790000300"),
             decision("early_question", askedAt: "1790000100"), card("coding"),
         ]
         let sections = ChatViewModel.doingSections(
-            items: items, membership: ["coding": .coding],
+            items: items.filter { $0.boardColumn == .doing }, membership: ["coding": .coding],
             dispatch: ["queued_a": QueuedDispatch(pool: .main, position: 0, nextUp: true)]
         )
 
-        XCTAssertEqual(sections.map(\.title), ["Needs Attention", "Coding", "Queued"])
-        XCTAssertEqual(sections.map(\.id), ["doing-needs-attention", "doing-coding", "doing-queued"])
-        XCTAssertEqual(sections[0].items.map(\.id), ["early_question", "late_question"])
-        XCTAssertEqual(sections[0].countLabel, "2 decisions waiting")
-        XCTAssertEqual(sections[2].items.map(\.id), ["queued_a"])
-        XCTAssertNil(sections[2].countLabel)
+        XCTAssertEqual(sections.map(\.title), ["Coding", "Queued"])
+        XCTAssertEqual(sections.map(\.id), ["doing-coding", "doing-queued"])
+        let questions = ChatViewModel.reviewSections(items: items.filter { $0.boardColumn == .review })
+        XCTAssertEqual(questions.first?.items.map(\.id), ["early_question", "late_question"])
+        XCTAssertEqual(questions.first?.countLabel, "2 decisions waiting")
+        XCTAssertEqual(sections[1].items.map(\.id), ["queued_a"])
+        XCTAssertNil(sections[1].countLabel)
     }
 
     func testNeedsAttentionIsHiddenWhenNoCardAwaitsAnAnswer() {
         let sections = ChatViewModel.doingSections(items: [card("a")], membership: [:])
         XCTAssertEqual(sections.map(\.title), ["Queued"])
-        let onlyDecision = ChatViewModel.doingSections(items: [decision("q", askedAt: "1790000100")], membership: [:])
-        XCTAssertEqual(onlyDecision.map(\.title), ["Needs Attention"], "an empty Queued section is omitted too")
+        let onlyDecision = ChatViewModel.reviewSections(items: [decision("q", askedAt: "1790000100")])
+        XCTAssertEqual(onlyDecision.map(\.title), ["Needs Attention"], "questions use the Review section builder")
     }
 
     func testSnapshotPushReordersQueuedAndOnlyPublishesChanges() {

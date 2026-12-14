@@ -589,12 +589,12 @@ extension WorkTask {
     ///     `ci_failure_exhausted`, `review_feedback`) → Review. The item
     ///     has an open PR; the block is transient and in-flight. The card
     ///     shows the reason badge so the state is legible.
-    ///   • `awaiting_operator_answer` with an open question
-    ///     (`isAwaitingOperatorAnswer`) → Doing's Queued
-    ///     section (no worker is live on it): the task is work in progress waiting on an answer.
     ///   • Everything else (dependency, nil, unknown) → Backlog: the item
     ///     can't start yet, so from the user's perspective it sits with
     ///     the not-yet-active pile.
+    ///
+    /// Open owner questions receive an engine Review section regardless of
+    /// their stored status, so they take precedence over this status fallback.
     ///
     /// Dispatch-pending rows (`status=todo AND autostart=true`) route to
     /// Doing rather than Backlog. From the user's perspective these rows
@@ -623,6 +623,7 @@ extension WorkTask {
     /// without merging, the next poll clears `mergeQueueState` and this
     /// same switch naturally routes the card back to Review.
     var boardColumn: WorkBoardColumnKey {
+        if reviewSection != nil { return .review }
         // Keep in sync with the engine BoardRow position used to resolve drops.
         if deferred { return .backlog }
         switch status {
@@ -638,8 +639,6 @@ extension WorkTask {
             return .doing
         case "blocked" where isReviewPhaseBlocked:
             return .review
-        case "blocked" where isAwaitingOperatorAnswer:
-            return .doing
         default:
             return .backlog
         }
@@ -663,34 +662,6 @@ extension WorkTask {
         }
     }
 
-    /// `true` when a worker ended its run by asking the user a question
-    /// and nobody has answered yet: the task is `blocked` for
-    /// `awaiting_operator_answer` *and* the engine projected an open question
-    /// onto it. Routes the card into Doing's Queued section
-    /// (`boardColumn`).
-    ///
-    /// Gated on `status`, for the same stale-scalar reason `WorkBlockedBadge`
-    /// is: a `blocked_reason` or question that outlives the status must not
-    /// route a card. Gated on the question too: a parked task with the
-    /// reason but nothing to answer (an answer type this build cannot render,
-    /// or a payload racing the question's withdrawal) stays a plain blocked
-    /// card in Backlog rather than a Queued card with no buttons.
-    var isAwaitingOperatorAnswer: Bool {
-        status == "blocked"
-            && blockedReason == "awaiting_operator_answer"
-            && operatorQuestion != nil
-    }
-
-    /// A candidate-raise or origin-gap decision on this origin. The origin is
-    /// not parked; the card still shows the decision on whatever column it
-    /// already occupies (including Done when an origin completes with an open
-    /// gap decision).
-    var showsOperatorQuestionWithoutHold: Bool {
-        operatorQuestion != nil
-            && !isAwaitingOperatorAnswer
-            && (operatorQuestion?.provenance?.origin == .raisedByCoordinator
-                || operatorQuestion?.questionKind == "origin_gap")
-    }
 
     /// `true` when the task's PR is either in GitHub's merge queue or has
     /// Merge When Ready armed (`mergeQueueState == "queued"` or

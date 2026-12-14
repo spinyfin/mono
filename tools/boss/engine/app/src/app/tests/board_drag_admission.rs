@@ -203,10 +203,11 @@ async fn confirmed_board_launch_bypasses_focus_and_interactive_cap() {
     }
 }
 
-/// The owner's start lifts what was holding the item — a deferral, the
-/// churn-guard stop, an open question — both when a slot is free and when
-/// the start has to queue for one. A churn-guarded item the owner restarts
-/// is therefore not held by the guard again once a slot frees.
+/// The owner's start lifts what was holding the item — a deferral and the
+/// churn-guard stop — both when a slot is free and when the start has to
+/// queue for one. A churn-guarded item the owner restarts is therefore not
+/// held by the guard again once a slot frees. An open question is different:
+/// it must be answered before a Doing drop.
 #[tokio::test]
 async fn board_launch_applies_start_effects_whether_it_starts_now_or_queues() {
     for full in [true, false] {
@@ -214,12 +215,10 @@ async fn board_launch_applies_start_effects_whether_it_starts_now_or_queues() {
         let mut seeded = seed(&state);
         let conn = state.work_db.connect().unwrap();
         conn.execute(
-        "UPDATE tasks SET deferred = 1, dispatch_failed_reason = 'churn_guard', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
-        [&seeded.task.id],
-    )
-    .unwrap();
-        let question = serde_json::json!({"text": "Retry?", "answer_type": {"kind": "yes_no"}, "explanation": "Choose whether to retry."});
-        conn.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at) VALUES ('question', ?1, ?2, 'proposal', ?3, 'open', '2026-01-01')", rusqlite::params![seeded.task.id, seeded.prior[0], question.to_string()]).unwrap();
+            "UPDATE tasks SET deferred = 1, dispatch_failed_reason = 'churn_guard' WHERE id = ?1",
+            [&seeded.task.id],
+        )
+        .unwrap();
         drop(conn);
         seeded.task = current_task(&state, &seeded.task.id);
         if full {
@@ -238,15 +237,6 @@ async fn board_launch_applies_start_effects_whether_it_starts_now_or_queues() {
             free_one_slot(&state, 0).await;
         }
         wait_until_started(&state, &execution).await;
-        let conn = state.work_db.connect().unwrap();
-        let status: String = conn
-            .query_row(
-                "SELECT status FROM operator_questions WHERE id = 'question'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(status, "withdrawn");
     }
 }
 
@@ -256,18 +246,8 @@ async fn board_launch_refuses_persistent_runtime_preflight_failure_without_mutat
     let mut seeded = seed(&state);
     let conn = state.work_db.connect().unwrap();
     conn.execute(
-        "UPDATE tasks SET deferred = 1, dispatch_failed_reason = 'churn_guard', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        "UPDATE tasks SET deferred = 1, dispatch_failed_reason = 'churn_guard' WHERE id = ?1",
         [&seeded.task.id],
-    )
-    .unwrap();
-    let question = serde_json::json!({
-        "text": "Retry?",
-        "answer_type": {"kind": "yes_no"},
-        "explanation": "Choose whether to retry."
-    });
-    conn.execute(
-        "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at) VALUES ('question', ?1, ?2, 'proposal', ?3, 'open', '2026-01-01')",
-        rusqlite::params![seeded.task.id, seeded.prior[0], question.to_string()],
     )
     .unwrap();
     drop(conn);
@@ -287,6 +267,59 @@ async fn board_launch_refuses_persistent_runtime_preflight_failure_without_mutat
             .inflight_dispatches()
             .is_work_item_dispatching(&seeded.task.id)
     );
+}
+
+/// An open owner question keeps the card in Review ▸ Needs Attention. A
+/// Doing or Backlog drop is refused before any launch/preflight work, and
+/// the question stays open for the owner to answer.
+#[tokio::test]
+async fn board_launch_refuses_open_question_moves_without_mutating_state() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let seeded = seed(&state);
+    let conn = state.work_db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        [&seeded.task.id],
+    )
+    .unwrap();
+    let question = serde_json::json!({
+        "text": "Retry?",
+        "answer_type": {"kind": "yes_no"},
+        "explanation": "Choose whether to retry."
+    });
+    conn.execute(
+        "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at) VALUES ('question', ?1, ?2, 'proposal', ?3, 'open', '2026-01-01')",
+        rusqlite::params![seeded.task.id, seeded.prior[0], question.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    for column in [BoardColumn::Doing, BoardColumn::Backlog] {
+        let sink = make_session_sink();
+        handle_move_work_item_on_board(
+            dispatch(&state, &sink),
+            FrontendRequest::MoveWorkItemOnBoard {
+                id: seeded.task.id.clone(),
+                target: BoardDropTarget::new(column, None),
+                bypass_dispatch_pause: false,
+                observed_pause_since_epoch_s: None,
+                explicit_status: None,
+            },
+        )
+        .await;
+        sink.close();
+        match sink.next().await.expect("handler must respond").payload {
+            FrontendEvent::WorkItemRefused { code, message, .. } => {
+                assert_eq!(code, BoardRefusalCode::DropRefused);
+                assert!(message.contains("open question"), "{message}");
+            }
+            other => panic!("expected the question move to be refused, got {other:?}"),
+        }
+    }
+
+    let task = current_task(&state, &seeded.task.id);
+    assert_eq!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
     let conn = state.work_db.connect().unwrap();
     let status: String = conn
         .query_row(

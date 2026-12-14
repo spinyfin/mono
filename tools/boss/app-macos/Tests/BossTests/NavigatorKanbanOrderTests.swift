@@ -38,6 +38,8 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         task.reviewSectionReported = reviewSection != nil
         task.blockedReason = blockedReason
         if let askedAt {
+            task.reviewSection = .needsAttention
+            task.reviewSectionReported = true
             task.operatorQuestion = OperatorQuestion(
                 id: "oq_\(id)",
                 text: "Proceed?",
@@ -75,16 +77,16 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         revising.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "Review the conflict fix before merging")
         revising.reviewBlockedReason = "Review the conflict fix before merging"
         let review = Self.makeTask(id: "owner", name: "Owner question", status: "in_review",
-                                   navigatorSection: "needs_attention", sortKey: "2", reviewSection: .review,
+                                   navigatorSection: "needs_attention", sortKey: "2", reviewSection: .needsAttention,
                                    askedAt: "2026-12-09T10:00:00Z")
         let model = NavigatorTestFixture.model([revising, review, ready])
         let sections = model.workSections(in: .review)
-        XCTAssertEqual(sections.map(\.title), ["Ready", "Review", "In Revision"])
-        XCTAssertEqual(sections.first?.items.map(\.id), [ready.id])
-        XCTAssertEqual(sections.first { $0.title == "Review" }?.items.map(\.id), [review.id])
+        XCTAssertEqual(sections.map(\.title), ["Needs Attention", "Ready", "In Revision"])
+        XCTAssertEqual(sections.first?.items.map(\.id), [review.id])
+        XCTAssertEqual(sections.first { $0.title == "Needs Attention" }?.items.map(\.id), [review.id])
         XCTAssertEqual(sections.first { $0.title == "In Revision" }?.items.map(\.id), [revising.id])
         XCTAssertEqual(model.navigatorSections.first { $0.section == .ready }?.rows.map(\.id),
-                       sections.flatMap { $0.items.map(\.id) })
+                       sections.filter { $0.title != "Needs Attention" }.flatMap { $0.items.map(\.id) })
         XCTAssertTrue(model.workItems(in: .doing).isEmpty)
     }
 
@@ -134,7 +136,7 @@ final class NavigatorKanbanOrderTests: XCTestCase {
             ordinal: 3, createdAt: "2026-12-09T09:00:00Z"
         )
 
-        // Needs attention (Doing ▸ Needs Attention): oldest askedAt first, ties by id, unparseable last.
+        // Needs attention (Review ▸ Needs Attention): oldest askedAt first, ties by id, unparseable last.
         let attnGarbage = Self.makeTask(
             id: "attn_0", name: "Unparseable", status: "blocked",
             navigatorSection: "needs_attention", sortKey: "0001",
@@ -209,10 +211,9 @@ final class NavigatorKanbanOrderTests: XCTestCase {
             model.workSections(in: .review).first { $0.id == "review-ready" }?.items.map(\.id)
         )
         let kanbanWorkingIDs = model.workSections(in: .doing)
-            .filter { $0.id != "doing-needs-attention" }
             .flatMap { $0.items.map(\.id) }
         let kanbanNeedsAttentionIDs = try XCTUnwrap(
-            model.workSections(in: .doing).first { $0.id == "doing-needs-attention" }?.items.map(\.id)
+            model.workSections(in: .review).first { $0.id == "review-needs_attention" }?.items.map(\.id)
         )
         let kanbanBacklogIDs = try XCTUnwrap(
             model.workSections(in: .backlog).first?.items.map(\.id)

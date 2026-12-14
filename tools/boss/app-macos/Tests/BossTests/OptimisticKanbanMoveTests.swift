@@ -61,6 +61,64 @@ final class OptimisticKanbanMoveTests: XCTestCase {
                        "card must not remain in Backlog after incremental update")
     }
 
+    func testQuestionCardDoneMoveDoesNotReportFalseFailure() {
+        let model = makeModel()
+        var task = makeTask(status: "active")
+        task.reviewSection = .needsAttention
+        task.reviewSectionReported = true
+        task.operatorQuestion = OperatorQuestion(
+            id: "oq_1",
+            text: "Proceed?",
+            answerType: .yesNo,
+            explanation: "",
+            askedAt: "2026-06-01T00:00:00Z",
+            executionID: "exec_1"
+        )
+        model.choresByProductID = ["prod_test": [task]]
+
+        XCTAssertTrue(model.attemptDrop(task.id, onColumn: .done, group: nil))
+        XCTAssertEqual(model.optimisticColumnByTaskID[task.id], .done)
+
+        // The engine completes the move; the question survives and the card
+        // stays in Needs Attention, which must not read as a refusal.
+        var confirmed = task
+        confirmed.status = "done"
+        model.applyEventForTest(.workItemUpdated(item: .chore(confirmed)))
+
+        XCTAssertNil(model.optimisticColumnByTaskID[task.id])
+        XCTAssertNil(model.pendingMoveOriginByTaskID[task.id])
+        XCTAssertNil(model.dragRefusalNotice)
+    }
+
+    func testQuestionCardDoingRefusalShowsAnswerFirstAndBounces() {
+        let model = makeModel()
+        var task = makeTask(status: "active")
+        task.reviewSection = .needsAttention
+        task.reviewSectionReported = true
+        task.operatorQuestion = OperatorQuestion(
+            id: "oq_1",
+            text: "Proceed?",
+            answerType: .yesNo,
+            explanation: "",
+            askedAt: "2026-06-01T00:00:00Z",
+            executionID: "exec_1"
+        )
+        model.choresByProductID = ["prod_test": [task]]
+        model.pendingMoveOriginByTaskID[task.id] = .review
+        model.optimisticColumnByTaskID[task.id] = .doing
+
+        model.handleWorkItemRefused(
+            id: task.id,
+            code: "drop_refused",
+            message: "answer the question first",
+            suggestedAction: nil
+        )
+
+        XCTAssertNil(model.optimisticColumnByTaskID[task.id])
+        XCTAssertNil(model.pendingMoveOriginByTaskID[task.id])
+        XCTAssertEqual(model.dragRefusalNotice?.message, "answer the question first")
+    }
+
     func testWorkItemUpdatedAppliesIncrementalUpdateForProjectTask() {
         let model = makeModel()
         let project = makeProject()
