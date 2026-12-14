@@ -452,9 +452,9 @@ async fn automation_triage_recovers_claude_shaped_fallback_dispatched_on_the_aut
     let (_dir, db, automation_id, execution_id) =
         automation_triage_fixture_dispatched_as(workspace.path(), "auto-worker-1");
 
-    // A non-Claude product default driver, so a regression that made the row
-    // side reachable (a widened join) would still resolve non-Claude without
-    // the pool override.
+    // A non-Claude product default driver, so a regression that honoured a
+    // product pin for taskless triage would resolve Codex instead of the
+    // driver stamped at insert (the default split is 100% Claude).
     let product_id = db.get_automation(&automation_id).unwrap().unwrap().product_id;
     db.update_work_item(
         &product_id,

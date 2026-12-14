@@ -382,19 +382,24 @@ fn spawn_driver_resolution_covers_guides_pools_and_ordinary_workers() {
             .unwrap(),
         db.get_execution_driver_slug(&ordinary.id).unwrap()
     );
-    for worker in ["review-1", "auto-worker-1"] {
-        assert_eq!(
-            coordinator
-                .resolve_spawn_driver_for_test(&ordinary, worker)
+    assert_eq!(
+        coordinator
+            .resolve_spawn_driver_for_test(&ordinary, "review-1")
+            .unwrap()
+            .as_deref(),
+        Some(
+            crate::coordinator::pool_dispatch_policy_for_worker_id("review-1")
                 .unwrap()
-                .as_deref(),
-            Some(
-                crate::coordinator::pool_dispatch_policy_for_worker_id(worker)
-                    .unwrap()
-                    .driver
-            )
-        );
-    }
+                .driver
+        )
+    );
+    assert_eq!(
+        coordinator
+            .resolve_spawn_driver_for_test(&ordinary, "auto-worker-1")
+            .unwrap(),
+        db.get_execution_driver_slug(&ordinary.id).unwrap(),
+        "an automation-pool slot does not override the row's own driver"
+    );
 }
 
 #[test]

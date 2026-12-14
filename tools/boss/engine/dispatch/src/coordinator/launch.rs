@@ -291,7 +291,9 @@ impl ExecutionCoordinator {
     /// THAT pool by one slot (bounded by its own hard cap) rather than
     /// falling back to a different pool — the same policy the main pool
     /// already used for `bossctl agents launch`, now applied uniformly so
-    /// the forced worker always keeps its pool's dispatch policy.
+    /// the forced worker still claims its home-pool slot. Review-pool
+    /// slots keep their pinned dispatch policy; automation-pool slots have
+    /// none and use the row's own allocated driver.
     ///
     /// Errors when the execution is not in `ready` (already claimed by
     /// the auto-dispatcher in a race, terminal, or unknown), when the

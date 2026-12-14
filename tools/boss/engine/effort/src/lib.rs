@@ -142,6 +142,19 @@ pub mod sol {
 /// `products.default_driver` is set (agent-driver design §Mix-and-match).
 pub const ENGINE_DEFAULT_DRIVER: &str = "claude";
 
+/// Effort and reasoning used for automation triage so auto-model selection
+/// picks the cheap tier on whichever driver traffic allocation chose.
+/// Spawn applies these for [`ExecutionKind::AutomationTriage`]; they are
+/// not a literal model string.
+pub const AUTOMATION_TRIAGE_EFFORT: EffortLevel = EffortLevel::Small;
+pub const AUTOMATION_TRIAGE_REASONING: ReasoningMode = ReasoningMode::Standard;
+
+/// Cheap-tier defaults for automation triage. The only place these values
+/// are defined; spawn and tests both read them from here.
+pub fn automation_triage_model_defaults() -> (EffortLevel, ReasoningMode) {
+    (AUTOMATION_TRIAGE_EFFORT, AUTOMATION_TRIAGE_REASONING)
+}
+
 /// A resolved driver slug names a driver the current binary's
 /// [`DriverRegistry`] does not recognise. Returned by `menu_for_driver_in` /
 /// [`resolve_spawn_config`] instead of silently falling back to the Claude
@@ -592,8 +605,8 @@ pub fn is_design_or_investigation_tier(kind: Option<&TaskKind>, reasoning: Optio
 /// 1. `tasks.model_override` (when non-empty after trim).
 /// 2. `pool_model_override` — the owning pool's override, expressed as a
 ///    driver-relative [`PoolModelTier`] rather than a literal model slug.
-///    Both the automation pool and the review pool set this to
-///    [`PoolModelTier::Strong`] unconditionally. For drivers with a
+///    The review pool sets this to [`PoolModelTier::Strong`] unconditionally.
+///    For drivers with a
 ///    `work_type_policy`, [`PoolModelTier::Strong`] resolves to
 ///    `policy.pool_fallback_model` (e.g. Hydrogen on Antigravity) while named
 ///    review and design execution roles are already selected by
@@ -602,11 +615,12 @@ pub fn is_design_or_investigation_tier(kind: Option<&TaskKind>, reasoning: Optio
 ///    [`boss_engine_driver::ModelMenu::model_for_reasoning`]) — so a Claude
 ///    reviewer still lands on Opus and a Codex reviewer lands on Codex's own
 ///    strong-tier model, never on a literal `"opus"` a non-Claude CLI
-///    rejects. Reviewer/automation agents get the strong tier regardless of
-///    the row's effort level. [`PoolModelTier::Standard`] is the cheap
-///    counterpart (progression runs): `model_for_reasoning(Standard)` on the
-///    selected driver, never the design/investigation tier. Pass `None` for
-///    main-pool executions.
+///    rejects. Reviewer agents get the strong tier regardless of the row's
+///    effort level. [`PoolModelTier::Standard`] is the cheap counterpart
+///    (progression runs): `model_for_reasoning(Standard)` on the selected
+///    driver, never the design/investigation tier. Pass `None` for main-pool
+///    and automation-pool executions (triage uses small effort and standard
+///    reasoning instead of a pool tier).
 /// 3. `tasks.reasoning` — the capability signal, from the selected driver's
 ///    [`boss_engine_driver::ModelMenu::model_for_reasoning`]. **This is the
 ///    lever that decides the model for every classified row**, and it does not
@@ -653,9 +667,8 @@ pub fn resolve_spawn_config(input: &SpawnResolutionInput) -> Result<SpawnConfig,
 /// from one driver's vocabulary (e.g. Claude's `"opus"`) is not a model any
 /// other driver's CLI accepts, so applying it before the resolved driver's
 /// [`boss_engine_driver::ModelMenu`] is consulted reaches the wrong CLI
-/// verbatim — the bug this type exists to prevent (every review-pool and
-/// automation-pool execution on a non-Claude driver 400ing before the model
-/// emits a token).
+/// verbatim — the bug this type exists to prevent (every review-pool
+/// execution on a non-Claude driver 400ing before the model emits a token).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolModelTier {
     /// The strong/high-capability tier for the resolved driver. Drivers with a
@@ -663,8 +676,7 @@ pub enum PoolModelTier {
     /// `work_type_policy.execution_model` has already selected named review and
     /// design roles). Other drivers reach it via
     /// [`boss_engine_driver::ModelMenu::model_for_reasoning`]`(`[`ReasoningMode::Investigation`]`)`.
-    /// Both the automation pool and the review pool request this tier
-    /// unconditionally.
+    /// The review pool requests this tier unconditionally.
     Strong,
     /// The cheap standard tier for the resolved driver, reached via
     /// [`boss_engine_driver::ModelMenu::model_for_reasoning`]`(`[`ReasoningMode::Standard`]`)`
@@ -2033,7 +2045,7 @@ mod tests {
 
     #[test]
     fn pool_override_beats_effort_default_but_yields_to_task_override() {
-        // Review/automation pool sets pool_model_override = Strong. A low-effort
+        // Review pool sets pool_model_override = Strong. A low-effort
         // row (Sonnet by default) in the review pool should still get Opus from
         // the pool override, but a task-level model_override still wins.
 
@@ -2085,7 +2097,7 @@ mod tests {
 
     #[test]
     fn pool_override_resolves_against_the_selected_drivers_menu_not_claudes() {
-        // Regression guard: the review/automation pool override used to be a
+        // Regression guard: the review-pool override used to be a
         // hardcoded `"opus"` string applied before the driver's menu was
         // consulted, so a codex-driver reviewer got a literal `"opus"` its
         // CLI rejected with an HTTP 400 before emitting a token. The override
@@ -2257,9 +2269,39 @@ mod tests {
     }
 
     #[test]
-    fn design_xhigh_override_yields_to_review_and_automation_pool_policy() {
+    fn automation_triage_defaults_pick_the_cheap_tier_on_every_driver() {
+        let registry = DriverRegistry::default();
+        let (effort, reasoning) = automation_triage_model_defaults();
+        assert_eq!(effort, EffortLevel::Small);
+        assert_eq!(reasoning, ReasoningMode::Standard);
+        for slug in registry.slugs() {
+            let menu = registry.get(slug).unwrap().descriptor().model_menu;
+            let cheap = menu
+                .work_type_policy
+                .and_then(|policy| policy.execution_model(Some(&ExecutionKind::AutomationTriage), None))
+                .unwrap_or_else(|| (menu.model_for_reasoning)(ReasoningMode::Standard));
+            let cfg = resolve_spawn_config(
+                &SpawnResolutionInput::builder()
+                    .execution_kind(&ExecutionKind::AutomationTriage)
+                    .allocated_driver(slug)
+                    .effort_level(effort)
+                    .reasoning(reasoning)
+                    .build(),
+            )
+            .unwrap();
+            assert_eq!(cfg.driver, slug, "{slug} must keep the allocated driver");
+            assert!(
+                cfg.model == cheap || cfg.model.starts_with(cheap),
+                "{slug}: {} should be the cheap tier ({cheap})",
+                cfg.model
+            );
+        }
+    }
+
+    #[test]
+    fn design_xhigh_override_yields_to_review_pool_policy() {
         for (driver, tier_model, pool_model) in [("claude", "fable", "opus"), ("codex", "gpt-6-astra", "gpt-6-astra")] {
-            // Both pools select Strong, which must keep the ordinary effort mapping.
+            // The review pool selects Strong, which must keep the ordinary effort mapping.
             for pool in [None, Some(PoolModelTier::Strong)] {
                 let cfg = resolve_spawn_config(
                     &SpawnResolutionInput::builder()

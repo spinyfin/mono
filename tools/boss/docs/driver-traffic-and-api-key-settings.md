@@ -20,12 +20,15 @@ the model requirements. Kiro is registered with zero default allocation and can 
 such as `agy excluded: 0% share` when a driver holds no share, including when
 allocation is refused because every eligible driver is at 0%.
 
-- **PR reviews and automation sit outside the traffic split.** Pre-merge
-  two-reviewer batches use the configured **Code Review Drivers** pair (see
-  below), while Light single-reviewer batches and automation keep their own
-  pinned driver. This explains why a driver with a large configured traffic
-  share can still appear to receive no review traffic — the split only governs
-  allocated work items.
+- **PR reviews sit outside the traffic split.** Pre-merge two-reviewer
+  batches use the configured **Code Review Drivers** pair (see below), and
+  Light single-reviewer batches keep the review pool's pinned Claude/Opus
+  driver. This explains why a driver with a large configured traffic share
+  can still appear to receive no review traffic — the split only governs
+  allocated work items. Automation triage is allocated from the traffic
+  split like other unpinned work, on a cheap model (small effort, standard
+  reasoning). Quota exhaustion reroutes it the same way as ordinary
+  allocated work.
 - **An explicit per-row driver, or a product's default driver, overrides
   the split** for that row.
 - **Changing the split only affects work dispatched afterwards.** Nothing
@@ -151,8 +154,9 @@ exhaustion does not spill over automatically; allocation snapshots record
   `--driver agy-3p --reasoning investigation` without `--model` is refused
   fail-closed at spawn; select Claude Opus 5.5 explicitly with
   `--driver agy-3p --model opus` (or an exact `claude-opus-5-5-{low,medium,high}`
-  id). PR reviews, automation triage, conflict resolution, and CI remediation
-  remain on their existing drivers regardless of share.
+  id). PR reviews, conflict resolution, and CI remediation remain on their
+  existing drivers regardless of share. Automation triage is allocated from
+  the traffic split like other unpinned work.
 - **Enabling (funding a share).** Raise the **Antigravity (Claude)**
   stepper in **Settings → Engine → Driver Traffic** (the Settings stepper
   drains `claude`, then `codex`, then `grok`, then `agy` down to zero so all
@@ -206,8 +210,9 @@ Sol (`gpt-6.1-sol`, verified against `codex debug models --bundled`) is
 eligible for standard reasoning with trivial or small effort, and standard
 engine-created CI-fix, merge-conflict, and PR-review-finding revisions at any
 effort. Investigation reasoning, design/investigation kinds, and other
-medium/large/max work retain Astra. Reviewer/automation pool policies and
-existing explicit model overrides keep their own models.
+medium/large/max work retain Astra. Reviewer pool policy and
+existing explicit model overrides keep their own models. Automation
+triage is not pool-pinned: it uses the allocated driver's cheap tier.
 
 The draw is SHA-256 of `codex-sol:<execution id>`, using the first eight
 bytes as an unsigned big-endian integer modulo 100. Sol wins when that

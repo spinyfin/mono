@@ -77,7 +77,11 @@ impl Policy {
                     W::ReviewSupervisor => (T::ReviewSupervisor, fixed("claude")),
                     W::ReviewPostMerge => (T::ReviewPostMerge, fixed("claude")),
                     W::ReviewGuide => (T::ReviewGuide, fixed("codex")),
-                    W::AutomationTriage => (T::Strong, fixed("claude")),
+                    // Triage is not a pinned pool role: the traffic split
+                    // places it among ordinary drivers, and spawn applies
+                    // `automation_triage_model_defaults` (small / standard)
+                    // so auto-model selection picks the cheap tier.
+                    W::AutomationTriage => (T::Row, ordinary.clone()),
                     W::AnswerAgent => (T::Row, fixed(answer_driver)),
                 };
                 (class, Fit { tier, groups })

@@ -59,22 +59,20 @@ pub fn guide_launch_config(work_db: &WorkDb, execution: &WorkExecution) -> Optio
 }
 
 /// The [`AgentDriver`] governing `execution_id`, resolved through the same
-/// precedence used at spawn time: a pool-dispatched run (review/automation
-/// pool worker) always resolves to
+/// precedence used at spawn time: a review-pool run always resolves to
 /// [`boss_execution_contracts::pool_dispatch_policy_for_worker_id`]'s fixed driver,
-/// ahead of and overriding the reviewed/automated row's own
+/// ahead of and overriding the reviewed row's own
 /// `tasks.driver` → `products.default_driver` → engine-default chain
 /// ([`WorkDb::get_execution_driver_slug`]) — exactly the precedence
-/// `SpawnResolutionInput::pool_policy_driver` applies at spawn. The
-/// resolved slug is looked up in the same [`DriverRegistry`] every other call
-/// site uses.
+/// `SpawnResolutionInput::pool_policy_driver` applies at spawn. Automation
+/// triage and other automation-pool work resolve the driver stamped at
+/// insert (traffic allocation) or spawn. The resolved slug is looked up in
+/// the same [`DriverRegistry`] every other call site uses.
 ///
-/// Without this override, a `pr_review` or `automation_triage` execution
-/// (both always dispatched on the review/automation pool, which forces
-/// Claude regardless of the row's own driver) would resolve the *reviewed
-/// row's* driver instead of the driver the run actually used — parsing a
-/// Claude reviewer's transcript with a non-Claude producer, which silently
-/// discards a valid prose-recovered result.
+/// Without the review-pool override, a `pr_review` execution would resolve
+/// the *reviewed row's* driver instead of the driver the run actually used
+/// — parsing a Claude reviewer's transcript with a non-Claude producer,
+/// which silently discards a valid prose-recovered result.
 ///
 /// `None` (with a WARN) when the execution has no resolvable slug or the slug
 /// is not registered in this binary. Callers fall back to an un-normalized
@@ -198,8 +196,9 @@ pub fn driver_or_default(driver: Option<&dyn AgentDriver>) -> &dyn AgentDriver {
 /// `WorkDb::get_execution_driver_slug`: a review-batch member's persisted
 /// `requested_driver` first (so a Codex or Antigravity leaf on a `review-N`
 /// slot is not relabelled Claude), then the pool's fixed driver for a
-/// review/automation-pool worker, else the reviewed row's own `tasks.driver` →
-/// `products.default_driver` → engine-default chain.
+/// review-pool worker, else the reviewed row's own `tasks.driver` →
+/// `products.default_driver` → engine-default chain. Automation-pool slots
+/// have no pin.
 pub fn resolve_execution_driver_slug(work_db: &WorkDb, execution_id: &str) -> Option<String> {
     match work_db.get_execution_driver_slug(execution_id) {
         Ok(Some(slug)) => Some(slug),

@@ -962,8 +962,8 @@ pub fn automation_triage_fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>
 
 /// Like [`automation_triage_fixture`], but lets the caller pick the run's
 /// `agent_id` — so a test can dispatch the triage run on the automation pool
-/// (`auto-worker-N`) instead of the main pool, to exercise
-/// `driver_transcript`'s pool-dispatch override for `finalize_automation_triage`.
+/// (`auto-worker-N`) instead of the main pool, to exercise lookup of the
+/// allocated driver on an automation-pool slot.
 pub fn automation_triage_fixture_dispatched_as(
     workspace_path: &Path,
     worker_id: &str,

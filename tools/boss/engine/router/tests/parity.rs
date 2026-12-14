@@ -314,11 +314,7 @@ fn antigravity_third_party_clamps_only_to_qualified_claude_ids() {
 #[test]
 fn fixed_roles_preserve_current_profiles() {
     let registry = DriverRegistry::default();
-    for kind in [
-        ExecutionKind::PrReviewGuide,
-        ExecutionKind::AutomationTriage,
-        ExecutionKind::AnswerAgent,
-    ] {
+    for kind in [ExecutionKind::PrReviewGuide, ExecutionKind::AnswerAgent] {
         let mut request = request(
             kind.clone(),
             if kind == ExecutionKind::PrReviewGuide {
@@ -341,14 +337,6 @@ fn fixed_roles_preserve_current_profiles() {
                     .effort_level(EffortLevel::Small)
                     .build(),
             ),
-            ExecutionKind::AutomationTriage => (
-                "claude",
-                SpawnResolutionInput::builder()
-                    .task_driver("claude")
-                    .pool_model_override(PoolModelTier::Strong)
-                    .effort_level(EffortLevel::Large)
-                    .build(),
-            ),
             _ => (
                 "claude",
                 SpawnResolutionInput::builder()
@@ -365,5 +353,60 @@ fn fixed_roles_preserve_current_profiles() {
         assert_eq!(actual.effort.as_deref(), expected.effort_value);
         assert_eq!(actual.effort_source.as_deref(), Some(expected.effort_source.as_str()));
         assert_eq!(actual.verdict, Verdict::Chosen);
+    }
+}
+
+#[test]
+fn automation_triage_uses_the_cheap_tier_across_ordinary_drivers() {
+    let registry = DriverRegistry::default();
+    let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
+    let mut request = request(ExecutionKind::AutomationTriage, TaskKind::Chore);
+    request.signals = Signals::builder()
+        .effort_level(EffortLevel::Large)
+        .reasoning(ReasoningMode::Investigation)
+        .build();
+    let decision = route(&request, &fleet(), &Policy::default());
+    assert_eq!(decision.work_class, WorkClass::AutomationTriage);
+    assert_ne!(
+        decision.basis,
+        Basis::OnlyCandidate,
+        "triage must not be a single-driver pin"
+    );
+    let mut admissible = 0;
+    for driver in DRIVERS {
+        let actual = candidate(&decision, driver);
+        let capability = registry
+            .resolver(driver)
+            .unwrap()
+            .check_dispatch(&TaskKind::Chore, Some(&ExecutionKind::AutomationTriage));
+        if capability.is_err() {
+            assert_eq!(actual.rejection, Some(Rejection::MissingCapability), "{driver}");
+            continue;
+        }
+        let input = SpawnResolutionInput::builder()
+            .task_driver(driver)
+            .execution_kind(&ExecutionKind::AutomationTriage)
+            .effort_level(effort)
+            .reasoning(reasoning)
+            .build();
+        let expected = resolve_spawn_config_in(&registry, &input).unwrap();
+        assert_eq!(actual.rejection, None, "{driver}");
+        assert_eq!(actual.model.as_deref(), Some(expected.model.as_str()), "{driver}");
+        assert_eq!(actual.effort.as_deref(), expected.effort_value, "{driver}");
+        admissible += 1;
+    }
+    assert!(
+        admissible > 1,
+        "triage must be allocated among ordinary drivers, got {admissible} admissible"
+    );
+    match decision.outcome {
+        RouteOutcome::Route { route } => {
+            assert!(
+                DRIVERS.contains(&route.driver.as_str()),
+                "chosen driver {} must be in the ordinary roster",
+                route.driver
+            );
+        }
+        other => panic!("triage must route, got {other:?}"),
     }
 }

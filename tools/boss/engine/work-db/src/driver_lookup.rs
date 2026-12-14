@@ -166,14 +166,16 @@ fn resolve_taskless_driver(
         // dispatch at all — see `resolve_review_guide_spawn_config`.
         ExecutionKind::PrReviewGuide => ResolvedDriverSlug::Slug(Some(REVIEW_GUIDE_DRIVER.to_owned())),
         // A triage execution has no task row to supply a pin/allocation
-        // ladder. If it spilled into an ordinary worker, its frozen launch
-        // configuration is the only truthful driver source; do not reassert
-        // the automation pool's driver from provenance.
-        ExecutionKind::AutomationTriage if claimed_worker_id.is_some() => ResolvedDriverSlug::Slug(launched_driver),
-        // `automation_triage` binds to an `automations.id`, so the tasks join
-        // never matches. Its driver is still the automation pool's fixed pin
-        // — return that rather than `None`, which would drop every hook event
+        // ladder. Its frozen launch configuration (stamped from traffic
+        // allocation at insert, then from spawn) is the only truthful
+        // driver source, whether it ran on `auto-worker-N` or spilled into
+        // an ordinary worker. Returning `None` would drop every hook event
         // the triage worker sends.
+        ExecutionKind::AutomationTriage => ResolvedDriverSlug::Slug(launched_driver),
+        // Unclaimed review-pool kinds still resolve to the home pool's
+        // fixed driver so hook events before a slot exists use the same
+        // dialect spawn will. Claimed slots already took the pool-policy
+        // short-circuit above.
         kind if claimed_worker_id.is_none()
             && boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver(&kind) =>
         {
@@ -206,13 +208,14 @@ impl WorkDb {
     ///    after the review was delivered. The member row is written in the
     ///    same transaction as the leaf's execution row, so it is present
     ///    before any hook can arrive.
-    /// 2. A claimed review/automation worker slot resolves to that pool's
+    /// 2. A claimed review-pool worker slot resolves to that pool's
     ///    fixed driver via [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`].
-    ///    A claimed ordinary `worker-N` slot deliberately has no pool policy,
-    ///    including work that spilled from automation, and therefore falls
-    ///    through to its own driver resolution.
-    /// 3. Before a worker slot is claimed, `pr_review` and
-    ///    `automation_triage` resolve to their home pool's fixed driver.
+    ///    A claimed ordinary `worker-N` or `auto-worker-N` slot has no pool
+    ///    policy, including work that spilled from automation, and therefore
+    ///    falls through to its own driver resolution.
+    /// 3. Before a worker slot is claimed, `pr_review` resolves to the
+    ///    review pool's fixed driver. `automation_triage` uses the driver
+    ///    stamped at insert (traffic allocation).
     /// 4. A live pin (`tasks.driver`, then `products.default_driver`) that
     ///    clears the capability gate for this execution kind.
     /// 5. A recorded traffic-allocation decision.
@@ -231,7 +234,7 @@ impl WorkDb {
     /// `tasks` join can never match it; see
     /// [`Self::answer_agent_driver_slug`] for how it resolves instead.
     /// An `automation_triage` execution binds to an automation id; the
-    /// non-task path still returns the pool driver.
+    /// non-task path returns the driver stamped at insert or spawn.
     pub fn get_execution_driver_slug(&self, execution_id: &str) -> Result<Option<String>> {
         // Resolve inside a single connection hold so inbound hook connections
         // do not acquire and release the shared `WorkDb` mutex three separate

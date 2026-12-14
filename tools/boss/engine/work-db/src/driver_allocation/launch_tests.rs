@@ -240,8 +240,9 @@ fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
         ));
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
         let (expected_reason, expected_driver) = match kind {
-            ExecutionKind::PrReview | ExecutionKind::AutomationTriage => (REASON_POOL, "claude"),
+            ExecutionKind::PrReview => (REASON_POOL, "claude"),
             ExecutionKind::PrReviewGuide => (REASON_POOL, "codex"),
+            ExecutionKind::AutomationTriage => (REASON_ALLOCATION, "codex"),
             ExecutionKind::CiRemediation | ExecutionKind::ConflictResolution => (REASON_CAPABILITY, "claude"),
             ExecutionKind::AnswerAgent
             | ExecutionKind::ChoreImplementation
