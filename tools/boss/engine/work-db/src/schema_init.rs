@@ -660,6 +660,25 @@ mod tests {
             "expected turn_timing_since metadata stamp on fresh DB"
         );
 
+        assert!(
+            table_exists(&conn, "route_decisions").unwrap(),
+            "expected route_decisions table on fresh DB"
+        );
+        for idx in [
+            "idx_route_decisions_execution_id",
+            "idx_route_decisions_decided_at",
+            "idx_route_decisions_snapshot_retention",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    [idx],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "expected {idx} index on fresh DB");
+        }
+
         let run_cost_columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('work_runs')
