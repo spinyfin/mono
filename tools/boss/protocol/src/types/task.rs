@@ -88,6 +88,15 @@ pub struct MergePopoverStatus {
     /// `"human"`, so a status that waits on a person names what to do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// True when pressing `request_merge` retries a failed or paused conflict
+    /// fix, so clients label the button accordingly without matching on prose.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[builder(default)]
+    pub retry_conflict_fix: bool,
+    /// Work-item id of the running conflict-fix revision while Boss is
+    /// resolving conflicts, so clients can link directly to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_revision_id: Option<String>,
 }
 
 /// Admit an AI review of the current pull request head.
@@ -177,6 +186,15 @@ pub struct MergeBlockingState {
     /// Optional popover headline override (e.g. `"Merge paused: fixing review findings"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popover_title: Option<String>,
+    /// True when an automatic conflict-fix attempt failed or stopped and
+    /// requesting merge again will retry it. Distinguishes a failed fix from a
+    /// fresh queue conflict eviction without matching on prose.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[builder(default)]
+    pub conflict_fix_failed: bool,
+    /// Work-item id of the active conflict-fix revision when `kind == "resolving_conflict"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_revision_id: Option<String>,
 }
 
 impl MergeBlockingState {

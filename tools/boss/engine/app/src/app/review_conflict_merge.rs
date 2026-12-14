@@ -30,6 +30,15 @@ pub(super) async fn start_conflict_resolution_for_merge(
     (product_id, work_item_id, pr_url): (&str, &str, &str),
     evidence: ConflictEvidence<'_>,
 ) -> bool {
+    if let Err(err) = retry_conflict_fix(work_db, work_item_id, pr_url) {
+        tracing::warn!(
+            %work_item_id,
+            %pr_url,
+            %err,
+            "merge_when_ready: could not retry conflict fix"
+        );
+        return false;
+    }
     let Some(handoff) = boss_engine_runtime::merge_conflict_handoff::start_resolution_with_intent(
         work_db,
         work_item_id,
@@ -45,7 +54,6 @@ pub(super) async fn start_conflict_resolution_for_merge(
         resolution_already_running = handoff.resolution_already_running,
         "merge_when_ready: conflict on a merge request; resolution handed to the conflict watcher",
     );
-    redispatch_parked_conflict_fix(work_db, work_item_id);
     publisher
         .publish_work_item_changed(product_id, work_item_id, "merge_conflict_resolution_requested")
         .await;
@@ -55,44 +63,91 @@ pub(super) async fn start_conflict_resolution_for_merge(
     true
 }
 
-/// Re-open a parked conflict-fix revision so merge press retries the same
-/// attempt instead of waiting for the watcher to insert a colliding row.
-fn redispatch_parked_conflict_fix(work_db: &WorkDb, work_item_id: &str) {
-    let ids = match work_db.open_conflict_revisions_of_ended_attempts(work_item_id) {
-        Ok(ids) => ids,
-        Err(err) => {
-            tracing::warn!(
-                %work_item_id,
-                ?err,
-                "merge_when_ready: could not list parked conflict-fix revisions"
-            );
-            return;
-        }
+/// Return the open `merge-conflict:` revision owned by the latest failed or
+/// abandoned conflict-resolution attempt for `work_item_id`, when one exists.
+/// Used both to exclude that revision from the "Merge anyway?" confirmation
+/// prompt and to re-dispatch it directly on retry.
+pub(super) fn parked_conflict_revision_to_retry(
+    work_db: &WorkDb,
+    work_item_id: &str,
+) -> Result<Option<String>, String> {
+    let latest = work_db
+        .latest_actionable_conflict_resolution(work_item_id)
+        .map_err(|err| format!("could not read latest conflict attempt: {err}"))?;
+    let Some(latest) = latest else {
+        return Ok(None);
     };
-    let Some(revision_id) = ids.into_iter().next() else {
-        return;
+    if !matches!(latest.status.as_str(), "failed" | "abandoned") {
+        return Ok(None);
+    }
+    let Some(revision_id) = latest.revision_task_id else {
+        return Ok(None);
     };
-    match work_db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&revision_id)
-            .explicit_start(true)
-            .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
-            .audit_basis("handle_merge_when_ready:retry_conflict_fix")
-            .build(),
-    ) {
-        Ok(execution) => tracing::info!(
+    let task = match work_db.get_work_item(&revision_id) {
+        Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => task,
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    let is_open_conflict_revision = task.kind == boss_protocol::TaskKind::Revision
+        && task
+            .created_via
+            .starts_with(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)
+        && matches!(task.status, TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked)
+        && task.deleted_at.is_none()
+        && task.archived_at.is_none();
+    Ok(is_open_conflict_revision.then_some(revision_id))
+}
+
+/// Re-open the latest failed/abandoned conflict-fix revision, or reset the
+/// human churn-guard watermark when the latest terminal attempt has no open
+/// revision (e.g. churn-stopped, lockfile regeneration failed, or closed
+/// revision) so the conflict watcher starts a fresh attempt.
+fn retry_conflict_fix(work_db: &WorkDb, work_item_id: &str, pr_url: &str) -> Result<(), String> {
+    if work_db.has_live_conflict_revision_for_pr(pr_url).unwrap_or(false) {
+        return Ok(());
+    }
+    if let Ok(Some(active)) = work_db.active_conflict_resolution_for_work_item(work_item_id)
+        && work_db.conflict_attempt_holds_live_worker(&active).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let latest = work_db
+        .latest_actionable_conflict_resolution(work_item_id)
+        .map_err(|err| format!("could not read latest conflict attempt: {err}"))?;
+    let Some(latest) = latest else {
+        return Ok(());
+    };
+    if !matches!(latest.status.as_str(), "failed" | "abandoned") {
+        return Ok(());
+    }
+    if let Some(revision_id) = parked_conflict_revision_to_retry(work_db, work_item_id)? {
+        let execution = work_db
+            .request_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(&revision_id)
+                    .explicit_start(true)
+                    .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+                    .audit_basis("handle_merge_when_ready:retry_conflict_fix")
+                    .build(),
+            )
+            .map_err(|err| format!("could not redispatch parked conflict-fix revision {revision_id}: {err}"))?;
+        tracing::info!(
             %work_item_id,
             %revision_id,
             execution_id = %execution.id,
             "merge_when_ready: redispatched parked conflict-fix revision"
-        ),
-        Err(err) => tracing::warn!(
-            %work_item_id,
-            %revision_id,
-            ?err,
-            "merge_when_ready: could not redispatch parked conflict-fix revision"
-        ),
+        );
+        return Ok(());
     }
+    work_db
+        .record_human_conflict_churn_reset(work_item_id)
+        .map_err(|err| format!("could not reset conflict churn guard: {err}"))?;
+    tracing::info!(
+        %work_item_id,
+        attempt_id = %latest.id,
+        status = %latest.status,
+        "merge_when_ready: recorded human conflict retry reset for terminal attempt without an open revision"
+    );
+    Ok(())
 }
 
 /// A Merge press on a PR whose Trunk intent is parked (`superseded by
@@ -133,6 +188,27 @@ pub(super) async fn resume_trunk_conflict_resolution(
             (None, None)
         }
     };
+    if let Err(err) = retry_conflict_fix(work_db, &work_item_id, &pr_url) {
+        if let Some(claim) = claim {
+            let _ = work_db.release_merge_intent_claim(&claim);
+        }
+        if !reply_already_sent {
+            super::review::refuse_merge_when_ready(
+                sink,
+                request_id,
+                &work_item_id,
+                super::review::merge_error(
+                    &work_item_id,
+                    Some(&pr_url),
+                    "Could not start conflict resolution; try again.",
+                    &err,
+                ),
+            );
+        } else {
+            tracing::warn!(%work_item_id, %pr_url, %err, "merge_when_ready: could not retry conflict fix");
+        }
+        return;
+    }
     if !reply_already_sent {
         send_response(
             sink,
@@ -144,7 +220,6 @@ pub(super) async fn resume_trunk_conflict_resolution(
             },
         );
     }
-    redispatch_parked_conflict_fix(work_db, &work_item_id);
     if claim.is_some() {
         server_state
             .publisher

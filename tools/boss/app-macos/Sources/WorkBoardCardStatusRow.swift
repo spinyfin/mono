@@ -224,6 +224,20 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     }
 }
 
+extension WorkCardStatusPopoverContent {
+    /// Action for the "Show running revision" control. Uses the engine-named
+    /// conflict-fix revision, not the most-recent open descendant.
+    static func showRunningRevisionAction(
+        status: WorkCardStatus,
+        handlers: WorkMergeActionHandlers
+    ) -> (() -> Void)? {
+        guard status.id == .merge, status.runningRevisionID != nil, status.mergeAction != .openRevision else {
+            return nil
+        }
+        return handlers.openRunningRevision
+    }
+}
+
 struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
     var onRequestMerge: (() -> Void)? = nil
@@ -260,6 +274,9 @@ struct WorkCardStatusPopoverContent: View {
                 WorkCardMergeNextStep(
                     status: status, handlers: mergeActions, confirmingMergeRequest: confirmingMergeRequest
                 )
+            }
+            if let showRunning = Self.showRunningRevisionAction(status: status, handlers: mergeActions) {
+                Button("Show running revision", action: showRunning)
             }
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
@@ -364,7 +381,7 @@ struct WorkCardMergeNextStep: View {
     static func offeredButton(
         status: WorkCardStatus, handlers: WorkMergeActionHandlers
     ) -> (action: WorkMergePopoverAction, title: String, handler: () -> Void)? {
-        guard let action = status.mergeAction, let title = action.buttonTitle(summary: status.summary),
+        guard let action = status.mergeAction, let title = action.buttonTitle(retryConflictFix: status.retryConflictFix),
               let handler = handlers.handler(for: action) else { return nil }
         return (action, title, handler)
     }

@@ -238,7 +238,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 &sink,
                 &request_id,
                 &work_item_id,
-                "This PR needs an update before merging; rebase it manually and try again.".to_owned(),
+                "This PR needs an update before merging, and automatic rebasing is disabled; enable automatic rebasing or push an updated branch, then request merge again.".to_owned(),
             );
             return;
         }
@@ -516,7 +516,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 let detail = merge_error(
                     &work_item_id,
                     Some(&pr_url),
-                    "This PR's lockfile could not be updated; resolve it manually and try merging again.",
+                    "This PR's lockfile could not be updated automatically; request merge to retry the conflict fix.",
                     &diagnostic,
                 );
                 if work_db

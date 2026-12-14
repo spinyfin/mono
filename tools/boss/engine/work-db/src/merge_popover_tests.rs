@@ -37,8 +37,10 @@ fn repaired_queue_conflict_shows_current_review_wait_instead_of_manual_resolutio
         status_line: "Rejected".into(),
         tooltip: "The merge queue found a conflict".into(),
         next_actor: Some("human".into()),
-        next_step: Some("Your action: request merge to retry the conflict fix.".into()),
+        next_step: Some("Your action: request merge so Boss can resolve the conflict.".into()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }));
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: waiting for AI review");
@@ -82,6 +84,8 @@ fn current_conflict_wins_over_historical_resolution_and_review() {
         next_actor: Some("human".into()),
         next_step: None,
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }));
     let actual = resolve(&task, None);
     assert_eq!(actual.summary, "Merge: conflict needs attention");
@@ -190,6 +194,8 @@ fn block(task: &mut Task, kind: &str, actor: &str, cause: &str, action: &str) {
         next_actor: Some(actor.into()),
         next_step: Some(action.into()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }));
 }
 
@@ -1002,6 +1008,7 @@ fn unrelated_revision_does_not_hide_stopped_conflict() {
         "Conflict resolution stopped",
         "Your action: request merge to retry the conflict fix.",
     );
+    task.merge_blocking_state.as_mut().unwrap().conflict_fix_failed = true;
     let result = resolve(&task, None);
     assert_eq!(result.tone, "attention");
     assert_eq!(result.summary, "Merge: conflict fix failed");
@@ -1888,4 +1895,83 @@ fn temporary_github_failure_shows_reason_deadline_and_no_manual_retry_action() {
     assert!(result.detail.contains(detail));
     assert_eq!(result.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert_ne!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
+}
+
+#[test]
+fn resolving_conflict_emits_running_revision_id() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("conflicting".into());
+    task.merge_queue_state = Some("resolving_conflicts".into());
+    task.merge_revision_work = Some("Resolve merge conflict against main is running".into());
+    task.merge_blocking_state = Some(Box::new(MergeBlockingState {
+        kind: "resolving_conflict".into(),
+        badge_label: "Resolving conflict".into(),
+        status_line: "Resolving merge conflict".into(),
+        tooltip: "Boss is handling this merge conflict automatically.".into(),
+        next_actor: Some("boss".into()),
+        next_step: Some("Boss is resolving the conflict automatically.".into()),
+        popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: Some("rev-conflict-1".into()),
+    }));
+    let status = resolve(&task, None);
+    assert_eq!(status.summary, "Merge: resolving conflicts");
+    assert_eq!(status.next_actor.as_deref(), Some("boss"));
+    assert_eq!(status.action, None);
+    assert_eq!(status.running_revision_id.as_deref(), Some("rev-conflict-1"));
+}
+
+#[test]
+fn fresh_queue_conflict_eviction_is_not_labelled_as_failed_fix_and_paused_conflict_sets_retry_flag() {
+    let mut evicted = card();
+    evicted.pr_mergeable_state = Some("conflicting".into());
+    evicted.merge_blocking_state = Some(Box::new(MergeBlockingState {
+        kind: "queue_rejected_conflict".into(),
+        badge_label: "Queue rejected: conflict".into(),
+        status_line: "Merge queue rejected due to a merge conflict".into(),
+        tooltip: "The merge queue rejected this pull request because of a merge conflict.".into(),
+        next_actor: Some("human".into()),
+        next_step: Some("Your action: request merge so Boss can resolve the conflict.".into()),
+        popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
+    }));
+    let evicted_status = resolve(&evicted, None);
+    assert_eq!(evicted_status.summary, "Merge: conflict needs attention");
+    assert!(!evicted_status.retry_conflict_fix);
+
+    let mut failed = card();
+    failed.status = TaskStatus::Blocked;
+    failed.blocked_reason = Some("merge_conflict".into());
+    failed.pr_mergeable_state = Some("conflicting".into());
+    failed.merge_blocking_state = Some(Box::new(MergeBlockingState {
+        kind: "conflict".into(),
+        badge_label: "Conflict — fix failed".into(),
+        status_line: "Automatic conflict fix failed".into(),
+        tooltip: "Automatic conflict fix failed (failed: blocked) on “Resolve conflict”.".into(),
+        next_actor: Some("human".into()),
+        next_step: Some("Your action: request merge to retry the conflict fix.".into()),
+        popover_title: None,
+        conflict_fix_failed: true,
+        active_revision_id: None,
+    }));
+    let failed_status = resolve(&failed, None);
+    assert_eq!(failed_status.summary, "Merge: conflict fix failed");
+    assert!(failed_status.retry_conflict_fix);
+    assert_eq!(
+        failed_status.action.as_deref(),
+        Some(MERGE_POPOVER_ACTION_REQUEST_MERGE)
+    );
+
+    let mut paused = card();
+    paused.pr_mergeable_state = Some("conflicting".into());
+    paused.merge_queue_detail =
+        Some(r#"{"source":"conflict_resolution","paused_label":"Automatic conflict resolution paused."}"#.into());
+    let paused_status = resolve(&paused, None);
+    assert_eq!(paused_status.summary, "Merge: paused");
+    assert!(paused_status.retry_conflict_fix);
+    assert_eq!(
+        paused_status.action.as_deref(),
+        Some(MERGE_POPOVER_ACTION_REQUEST_MERGE)
+    );
 }

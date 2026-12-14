@@ -87,26 +87,45 @@ pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
             .as_ref()
             .filter(|summary| !summary.reason_unknown)
             .and_then(|summary| nonempty(Some(&summary.summary)));
-        let reason = match task.blocked_reason.as_deref() {
-            Some("ci_failure" | "ci_failure_exhausted") if !reasons.is_empty() => None,
-            Some("ci_failure") => Some("CI failure — retry or fix the failing checks"),
-            Some("ci_failure_exhausted") => {
-                Some("CI-fix budget used — grant another attempt or fix the failing checks")
+        if task.blocked_reason.as_deref() == Some("merge_conflict") {
+            reasons.push(merge_conflict_review_reason(task, summary));
+        } else {
+            let reason = match task.blocked_reason.as_deref() {
+                Some("ci_failure" | "ci_failure_exhausted") if !reasons.is_empty() => None,
+                Some("ci_failure") => Some("CI failure — retry or fix the failing checks"),
+                Some("ci_failure_exhausted") => {
+                    Some("CI-fix budget used — grant another attempt or fix the failing checks")
+                }
+                Some("review_feedback") => {
+                    Some("Reviewer requested changes — address the feedback, then request review")
+                }
+                Some("dependency") => Some("Waiting on dependency — complete the prerequisite to continue"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                reasons.push(summary.map_or_else(|| reason.to_owned(), |summary| format!("{summary} — {reason}")));
+            } else if reasons.is_empty()
+                && let Some(summary) = summary.or_else(|| nonempty(task.blocked_detail.as_deref()))
+            {
+                reasons.push(format!("{summary} — resolve this block, then resume"));
             }
-            Some("merge_conflict") => Some("Merge conflict — request merge so Boss can retry the conflict fix"),
-            Some("review_feedback") => Some("Reviewer requested changes — address the feedback, then request review"),
-            Some("dependency") => Some("Waiting on dependency — complete the prerequisite to continue"),
-            _ => None,
-        };
-        if let Some(reason) = reason {
-            reasons.push(summary.map_or_else(|| reason.to_owned(), |summary| format!("{summary} — {reason}")));
-        } else if reasons.is_empty()
-            && let Some(summary) = summary.or_else(|| nonempty(task.blocked_detail.as_deref()))
-        {
-            reasons.push(format!("{summary} — resolve this block, then resume"));
         }
     }
     (!reasons.is_empty()).then(|| reasons.join("\n"))
+}
+
+fn merge_conflict_review_reason(task: &Task, summary: Option<&str>) -> String {
+    match crate::status_reason::merge_conflict_attempt_copy(task) {
+        crate::status_reason::MergeConflictAttemptCopy::Resolving => "Boss is resolving a merge conflict".to_owned(),
+        crate::status_reason::MergeConflictAttemptCopy::Failed => summary.map_or_else(
+            || "Merge conflict — request merge to retry the conflict fix".to_owned(),
+            |summary| format!("{summary} — request merge to retry the conflict fix"),
+        ),
+        crate::status_reason::MergeConflictAttemptCopy::Neutral => summary.map_or_else(
+            || "Merge conflict — request merge so Boss can resolve the conflict".to_owned(),
+            |summary| format!("{summary} — request merge so Boss can resolve the conflict"),
+        ),
+    }
 }
 
 pub(crate) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {

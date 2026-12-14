@@ -683,14 +683,16 @@ extension WorkTask {
     /// `true` when the Merge When Ready control should be offered for this
     /// task: it is sitting in the Review column, it has a non-empty PR URL,
     /// it is not already in the merge queue (`mergeQueueState == nil`), and
-    /// it is either genuinely `"in_review"` or `blocked` on `ci_failure` /
-    /// `ci_failure_exhausted`. The engine treats that CI-blocked click as
-    /// a behind-base rebase then arms merge; other review-phase blocks
-    /// (`merge_conflict`, `review_feedback`) still hide the control. This
-    /// is the single source of truth for that eligibility — both the board
-    /// card's snapshot builder (`ChatViewModel+BoardHelpers.swift`) and the
-    /// review-guide viewer header (`ReviewGuideViewerHeader.swift`) call
-    /// this so they cannot drift.
+    /// it is either genuinely `"in_review"`, `blocked` on `ci_failure` /
+    /// `ci_failure_exhausted`, or `blocked` on `merge_conflict` while the PR
+    /// is not already mergeable (matching the engine's `can_request_merge`).
+    /// The engine treats a CI-blocked click as a behind-base rebase then arms
+    /// merge, and a merge-conflict-blocked click as retrying conflict repair
+    /// while keeping the merge request standing; other review-phase blocks
+    /// (`review_feedback`) still hide the control. This is the single source
+    /// of truth for that eligibility — both the board card's snapshot builder
+    /// (`ChatViewModel+BoardHelpers.swift`) and the review-guide viewer header
+    /// (`ReviewGuideViewerHeader.swift`) call this so they cannot drift.
     var isMergeWhenReadyEligible: Bool {
         boardColumn == .review
             && prURL.map { !$0.isEmpty } == true
@@ -698,7 +700,9 @@ extension WorkTask {
             && (status == "in_review"
                 || (status == "blocked"
                     && (blockedReason == "ci_failure"
-                        || blockedReason == "ci_failure_exhausted")))
+                        || blockedReason == "ci_failure_exhausted"
+                        || (blockedReason == "merge_conflict"
+                            && prMergeableState != "mergeable"))))
     }
 
     /// Mirrors `Task::is_parked`: the row carries its own park stamp and is
@@ -1098,6 +1102,10 @@ struct WorkMergePopoverStatus: Hashable {
     var nextStep: String? = nil
     /// The step offered to the person; see `WorkMergePopoverAction`.
     var action: String? = nil
+    /// True when pressing `request_merge` retries a failed or paused conflict fix.
+    var retryConflictFix: Bool = false
+    /// Work-item id of the running conflict-fix revision while Boss is resolving conflicts.
+    var runningRevisionID: String? = nil
 
     static func parse(_ payload: Any?) -> Self? {
         guard let object = payload as? [String: Any],
@@ -1110,7 +1118,9 @@ struct WorkMergePopoverStatus: Hashable {
             summary: summary, detail: detail, tone: tone,
             nextActor: object["next_actor"] as? String,
             nextStep: object["next_step"] as? String,
-            action: object["action"] as? String
+            action: object["action"] as? String,
+            retryConflictFix: object["retry_conflict_fix"] as? Bool ?? false,
+            runningRevisionID: object["running_revision_id"] as? String
         )
     }
 }

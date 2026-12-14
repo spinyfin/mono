@@ -252,6 +252,7 @@ pub(crate) struct MergeBlockingSignals {
     pub trunk_intent: Option<TrunkIntentSummary>,
     #[builder(default)]
     pub has_active_conflict_resolution: bool,
+    pub active_conflict_revision_id: Option<String>,
     #[builder(default)]
     pub has_finished_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
@@ -322,6 +323,7 @@ pub(crate) fn project(task: &mut Task, sig: Option<&MergeBlockingSignals>) {
         detail.push_str(&format!(" The revision that ended this request was “{name}”."));
     }
     task.merge_blocking_state = resolve(task, sig).map(Box::new);
+    crate::status_reason::refine_merge_conflict_blocked_summary(task);
     apply_stale_head_on_intent(task, sig);
 }
 
@@ -461,7 +463,7 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     //    remediation (`failed` or non-superseded `abandoned`) on the latest
     //    actionable attempt for the PR.
     let conflict_sql = format!(
-        "SELECT cr.work_item_id, cr.pr_url
+        "SELECT cr.work_item_id, cr.pr_url, cr.revision_task_id
          FROM conflict_resolutions cr
          LEFT JOIN tasks rt ON rt.id = cr.revision_task_id
          WHERE cr.work_item_id IN ({placeholders})
@@ -479,15 +481,24 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                   AND newer.deferral_end_reason IS NULL
                   AND (CAST(newer.created_at AS INTEGER) > CAST(cr.created_at AS INTEGER)
                        OR (newer.created_at = cr.created_at AND newer.rowid > cr.rowid))
-           )"
+           )
+         ORDER BY CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC"
     );
     let mut stmt = conn.prepare(&conflict_sql)?;
     let resolving_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
     })?)?;
-    for (work_item_id, pr_url) in resolving_rows {
+    for (work_item_id, pr_url, revision_task_id) in resolving_rows {
         if pr_by_id.get(work_item_id.as_str()).copied() == Some(pr_url.as_str()) {
-            result.entry(work_item_id).or_default().has_active_conflict_resolution = true;
+            let entry = result.entry(work_item_id).or_default();
+            entry.has_active_conflict_resolution = true;
+            if entry.active_conflict_revision_id.is_none() {
+                entry.active_conflict_revision_id = revision_task_id;
+            }
         }
     }
 
@@ -932,7 +943,12 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 .as_ref()
                 .is_some_and(|i| i.status == MERGE_INTENT_ACTIVE)
             || task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT);
-        return Some(resolving_conflict(standing_request));
+        let active_revision_id = signals.and_then(|s| {
+            s.active_conflict_revision_id
+                .clone()
+                .or_else(|| s.active_revisions.first().map(|r| r.id.clone()))
+        });
+        return Some(resolving_conflict(standing_request, active_revision_id));
     }
 
     // 2. Trunk merge queue rejection / eviction states.
@@ -1050,6 +1066,8 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
                 next_step: Some(next_step),
                 popover_title: None,
+                conflict_fix_failed: false,
+                active_revision_id: None,
             });
         }
         let head_scoped_needs_review = intent.status == MERGE_INTENT_NEEDS_REVIEW
@@ -1140,6 +1158,8 @@ fn resolve_ended_merge_intent(
             next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
             next_step: Some(next_step),
             popover_title: Some("Merge paused: re-review pending".to_owned()),
+            conflict_fix_failed: false,
+            active_revision_id: None,
         };
     }
 
@@ -1170,6 +1190,8 @@ fn resolve_ended_merge_intent(
             next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
             next_step: Some(next_step),
             popover_title: Some("Merge paused: revision in progress".to_owned()),
+            conflict_fix_failed: false,
+            active_revision_id: None,
         };
     }
 
@@ -1185,6 +1207,8 @@ fn resolve_ended_merge_intent(
             next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
             next_step: Some("Your action: request the merge again when ready.".to_owned()),
             popover_title: Some(status.summary),
+            conflict_fix_failed: false,
+            active_revision_id: None,
         };
     }
 
@@ -1269,12 +1293,10 @@ fn resolve_ended_merge_intent(
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some(next_step),
         popover_title: Some(popover_title.to_owned()),
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }
 }
-
-/// Prefix of the next step [`stopped_conflict_fix`] writes, so the merge
-/// popover can present the same single action.
-pub(crate) const START_CONFLICT_FIX_ACTION_PREFIX: &str = "Your action: request merge to retry the conflict fix";
 
 /// A stopped conflict whose conflict-fix revision is parked: requesting merge
 /// again re-dispatches that revision.
@@ -1288,8 +1310,10 @@ fn stopped_conflict_fix(fix: &StoppedConflictFix) -> MergeBlockingState {
             fix.outcome, fix.revision_name
         ),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some(format!("{START_CONFLICT_FIX_ACTION_PREFIX}.")),
+        next_step: Some("Your action: request merge to retry the conflict fix.".to_owned()),
         popover_title: None,
+        conflict_fix_failed: true,
+        active_revision_id: None,
     }
 }
 
@@ -1309,6 +1333,8 @@ fn stopped_conflict(task: &Task) -> MergeBlockingState {
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: request merge to retry the conflict fix.".to_owned()),
         popover_title: None,
+        conflict_fix_failed: true,
+        active_revision_id: None,
     }
 }
 
@@ -1496,6 +1522,8 @@ fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
             next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
             next_step: Some(format!("Your action: {action}")),
             popover_title: None,
+            conflict_fix_failed: false,
+            active_revision_id: None,
         };
     }
     let status = if repair_in_flight {
@@ -1513,10 +1541,12 @@ fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
         next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
         next_step: Some("Boss will request the merge again when the repaired pull request is ready.".to_owned()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }
 }
 
-fn resolving_conflict(standing_request: bool) -> MergeBlockingState {
+fn resolving_conflict(standing_request: bool, active_revision_id: Option<String>) -> MergeBlockingState {
     MergeBlockingState {
         kind: MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned(),
         badge_label: "Resolving conflict".to_owned(),
@@ -1529,6 +1559,8 @@ fn resolving_conflict(standing_request: bool) -> MergeBlockingState {
             "Boss is resolving the conflict automatically."
         }.to_owned()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id,
     }
 }
 
@@ -1541,6 +1573,8 @@ fn conflict() -> MergeBlockingState {
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: request merge so Boss can resolve the conflict.".to_owned()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }
 }
 
@@ -1555,6 +1589,8 @@ fn deferred_conflict() -> MergeBlockingState {
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: request a merge when you are ready for Boss to resolve conflicts.".to_owned()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }
 }
 
@@ -1567,6 +1603,8 @@ fn queue_rejected(status_line: &str, tooltip: &str, next_step: &str) -> MergeBlo
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some(next_step.to_owned()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }
 }
 
@@ -1577,8 +1615,10 @@ fn queue_rejected_conflict() -> MergeBlockingState {
         status_line: "Merge queue rejected due to a merge conflict".to_owned(),
         tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
-        next_step: Some("Your action: request merge to retry the conflict fix.".to_owned()),
+        next_step: Some("Your action: request merge so Boss can resolve the conflict.".to_owned()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }
 }
 
@@ -1591,6 +1631,8 @@ fn queue_rejected_ci() -> MergeBlockingState {
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: fix the failing checks and merge again.".to_owned()),
         popover_title: None,
+        conflict_fix_failed: false,
+        active_revision_id: None,
     }
 }
 

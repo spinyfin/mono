@@ -22,7 +22,8 @@ use boss_github::pr_url::repo_pr_label;
 use boss_metrics::population_timing::{PopulationTrace, elapsed_ms, segment};
 use boss_protocol::{
     BLOCKED_REASON_AWAITING_GATEKEEPER, BLOCKED_REASON_CI_FLAKY_RETRIGGERED, BLOCKED_REASON_EXECUTION_RECOVERY_FAILED,
-    DispatchWaitBlocker, ExecutionStatus, StatusReasonSummary, Task, TaskKind, TaskRuntime, TaskStatus, WaitBlockerRef,
+    DispatchWaitBlocker, ExecutionStatus, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, StatusReasonSummary, Task, TaskKind,
+    TaskRuntime, TaskStatus, WaitBlockerRef,
 };
 
 use super::wait_root::{WaitRoot, resolve_among};
@@ -278,7 +279,7 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         "dependency" => Some(("pending", "waiting on dependency")),
         "human" => Some(("attention", "needs human action")),
         "review_feedback" => Some(("attention", "reviewer requested changes")),
-        "merge_conflict" => Some(("attention", "conflict fix failed — request merge to retry")),
+        "merge_conflict" => Some(("attention", "merge conflict needs attention")),
         "ci_failure" => Some(("pending", "CI failure repair in progress")),
         "ci_failure_exhausted" => Some(("attention", "CI auto-fix exhausted")),
         BLOCKED_REASON_CI_FLAKY_RETRIGGERED => Some(("pending", "CI re-run after flaky failure")),
@@ -516,6 +517,72 @@ fn log_unknown_block_reason(task: &Task, runtime: Option<&TaskRuntime>, context:
         dispatch_wait_reason = runtime.and_then(|r| r.dispatch_wait_reason.as_deref()).unwrap_or("(none)"),
         "blocked work item has missing or unrecognized blocked_reason"
     );
+}
+
+/// Durable conflict-attempt state used by the card subtitle and the Review
+/// section reason. `known_blocked_reason` stays a code-only fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeConflictAttemptCopy {
+    /// A pending or running attempt, or a live conflict-fix revision.
+    Resolving,
+    /// Latest actionable attempt failed or was abandoned, and no fix is live.
+    Failed,
+    /// Blocked on a merge conflict with no failed attempt and no live fix.
+    Neutral,
+}
+
+pub(crate) fn merge_conflict_attempt_copy(task: &Task) -> MergeConflictAttemptCopy {
+    match task.merge_blocking_state.as_deref() {
+        Some(state) if state.kind == MERGE_BLOCKING_KIND_RESOLVING_CONFLICT => MergeConflictAttemptCopy::Resolving,
+        Some(state) if state.conflict_fix_failed => MergeConflictAttemptCopy::Failed,
+        _ => MergeConflictAttemptCopy::Neutral,
+    }
+}
+
+/// Rewrite a `merge_conflict` blocked summary from attempt state after
+/// `merge_blocking` has been projected. Until then the fallback phrase is
+/// the neutral `known_blocked_reason` mapping.
+pub(crate) fn refine_merge_conflict_blocked_summary(task: &mut Task) {
+    if task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("merge_conflict") {
+        return;
+    }
+    if task.blocked_status_summary.is_none() {
+        return;
+    }
+    let for_revision_surface = task.kind == TaskKind::Revision;
+    let detail = task.blocked_status_summary.as_ref().and_then(|s| s.detail.clone());
+    let summary = merge_conflict_blocked_summary(task, detail, for_revision_surface);
+    task.blocked_status_summary = Some(Box::new(summary));
+}
+
+fn merge_conflict_blocked_summary(
+    task: &Task,
+    detail: Option<String>,
+    for_revision_surface: bool,
+) -> StatusReasonSummary {
+    let copy = merge_conflict_attempt_copy(task);
+    let (tone, phrase, actor) = match copy {
+        MergeConflictAttemptCopy::Resolving => ("pending", "Boss is resolving a merge conflict", NEXT_ACTOR_BOSS),
+        MergeConflictAttemptCopy::Failed => ("attention", "conflict fix failed", NEXT_ACTOR_HUMAN),
+        MergeConflictAttemptCopy::Neutral => ("attention", "merge conflict needs attention", NEXT_ACTOR_HUMAN),
+    };
+    let summary = if for_revision_surface {
+        if tone == "attention" {
+            format!("needs attention — {phrase}")
+        } else {
+            phrase.to_owned()
+        }
+    } else if copy == MergeConflictAttemptCopy::Resolving {
+        phrase.to_owned()
+    } else {
+        format!("Blocked: {phrase}")
+    };
+    StatusReasonSummary::builder()
+        .tone(tone)
+        .summary(summary)
+        .maybe_detail(detail)
+        .next_actor(actor)
+        .build()
 }
 
 fn classify_blocked_task(
@@ -1426,5 +1493,120 @@ mod tests {
             "Waiting on 'Needs a decision': awaiting gatekeeper decision (your move)"
         );
         assert!(!blocked.blockers[0].state_label.as_deref().unwrap().contains("unknown"));
+    }
+
+    const MERGE_CONFLICT_PR: &str = "https://github.com/brianduff/isse/pull/4797";
+
+    fn blocked_merge_conflict_chore(db: &WorkDb, name: &str) -> (Product, Task) {
+        let product = make_product(db, name);
+        let item = make_chore(db, &product.id, name);
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_mergeable_state = 'conflicting',
+                        ci_required_state = 'success' WHERE id = ?1",
+                params![&item.id, MERGE_CONFLICT_PR],
+            )
+            .unwrap();
+        }
+        db.mark_chore_blocked_merge_conflict(&item.id, MERGE_CONFLICT_PR)
+            .unwrap();
+        (product, item)
+    }
+
+    fn insert_conflict_attempt(
+        db: &WorkDb,
+        product_id: &str,
+        work_item_id: &str,
+        id: &str,
+        status: &str,
+        revision_task_id: Option<&str>,
+    ) {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO conflict_resolutions
+                     (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch,
+                      status, revision_task_id, created_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, 4797, 'feature', 'main', ?5, ?6, '100',
+                         CASE WHEN ?5 IN ('failed', 'abandoned') THEN '110' ELSE NULL END)",
+                rusqlite::params![
+                    id,
+                    product_id,
+                    work_item_id,
+                    MERGE_CONFLICT_PR,
+                    status,
+                    revision_task_id
+                ],
+            )
+            .unwrap();
+    }
+
+    fn parent_card(db: &WorkDb, product_id: &str, chore_id: &str) -> Task {
+        db.get_work_tree(product_id)
+            .unwrap()
+            .chores
+            .into_iter()
+            .find(|c| c.id == chore_id)
+            .unwrap()
+    }
+
+    #[test]
+    fn merge_conflict_subtitle_and_review_reason_follow_attempt_state() {
+        // Pending attempt, no revision task: Boss is still resolving.
+        let db = WorkDb::open_in_memory().unwrap();
+        let (product, item) = blocked_merge_conflict_chore(&db, "Pending without revision");
+        insert_conflict_attempt(&db, &product.id, &item.id, "crz_pending", "pending", None);
+        let card = parent_card(&db, &product.id, &item.id);
+        assert_eq!(
+            card.blocked_status_summary.as_ref().map(|s| s.summary.as_str()),
+            Some("Boss is resolving a merge conflict")
+        );
+        assert_eq!(
+            card.review_blocked_reason.as_deref(),
+            Some("Boss is resolving a merge conflict")
+        );
+        assert!(
+            !card
+                .review_blocked_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("retry"),
+            "{}",
+            card.review_blocked_reason.clone().unwrap_or_default()
+        );
+
+        // Running attempt with a live revision: still resolving.
+        let db = WorkDb::open_in_memory().unwrap();
+        let (product, item) = blocked_merge_conflict_chore(&db, "Running conflict fix");
+        let revision = make_revision(&db, &item.id, "Resolve merge conflict against main");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
+                .unwrap();
+        }
+        insert_conflict_attempt(&db, &product.id, &item.id, "crz_running", "running", Some(&revision.id));
+        let card = parent_card(&db, &product.id, &item.id);
+        assert_eq!(
+            card.blocked_status_summary.as_ref().map(|s| s.summary.as_str()),
+            Some("Boss is resolving a merge conflict")
+        );
+        assert_eq!(
+            card.review_blocked_reason.as_deref(),
+            Some("Boss is resolving a merge conflict")
+        );
+
+        // Failed attempt with no live fix: failed copy and retry.
+        let db = WorkDb::open_in_memory().unwrap();
+        let (product, item) = blocked_merge_conflict_chore(&db, "Failed conflict fix");
+        insert_conflict_attempt(&db, &product.id, &item.id, "crz_failed", "failed", None);
+        let card = parent_card(&db, &product.id, &item.id);
+        assert_eq!(
+            card.blocked_status_summary.as_ref().map(|s| s.summary.as_str()),
+            Some("Blocked: conflict fix failed")
+        );
+        let reason = card.review_blocked_reason.as_deref().unwrap();
+        assert!(reason.contains("conflict fix failed"), "{reason}");
+        assert!(reason.contains("request merge to retry the conflict fix"), "{reason}");
     }
 }

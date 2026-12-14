@@ -1518,7 +1518,60 @@ final class WorkCardSnapshotTests: XCTestCase {
 
         var blockedOnMergeConflict = Self.makeTask(status: "blocked", prURL: "https://github.com/x/y/pull/3")
         blockedOnMergeConflict.blockedReason = "merge_conflict"
-        XCTAssertFalse(blockedOnMergeConflict.isMergeWhenReadyEligible)
+        blockedOnMergeConflict.prMergeableState = "conflicting"
+        XCTAssertTrue(
+            blockedOnMergeConflict.isMergeWhenReadyEligible,
+            "Merge-conflict-blocked Review cards must offer Merge so the owner can retry conflict repair"
+        )
+
+        var blockedOnMergeConflictAlreadyMergeable = blockedOnMergeConflict
+        blockedOnMergeConflictAlreadyMergeable.prMergeableState = "mergeable"
+        XCTAssertFalse(blockedOnMergeConflictAlreadyMergeable.isMergeWhenReadyEligible)
+
+        // Paused conflict resolution uses the explicit retry_conflict_fix flag,
+        // and resolving conflicts preserves running_revision_id for popover linking.
+        let handlers = WorkMergeActionHandlers(requestMerge: {})
+        var pausedCard = Self.makeTask(status: "in_review", prURL: "https://github.com/x/y/pull/3")
+        pausedCard.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: paused",
+            "detail": "Automatic conflict resolution paused.\nRequest merge to retry the conflict fix.",
+            "tone": "attention", "next_actor": "human", "next_step": "Waiting on you.", "action": "request_merge",
+            "retry_conflict_fix": true,
+        ])
+        let pausedStatus = WorkCardStatus.build(task: pausedCard, context: WorkCardSnapshotContext(column: .review))
+            .first { $0.id == .merge }!
+        XCTAssertTrue(pausedStatus.retryConflictFix)
+        XCTAssertEqual(
+            WorkCardMergeNextStep.offeredButton(status: pausedStatus, handlers: handlers)?.title,
+            "Merge (retries the conflict fix)"
+        )
+
+        var resolvingCard = Self.makeTask(status: "in_review", prURL: "https://github.com/x/y/pull/3")
+        resolvingCard.hasInProgressRevision = false
+        resolvingCard.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: resolving conflicts",
+            "detail": "Boss is fixing the merge conflict (Resolve conflict is running). You do not need to do anything yet.",
+            "tone": "progress", "next_actor": "boss", "next_step": "Waiting on Boss. Nothing is needed from you.",
+            "running_revision_id": "rev-conflict-42",
+        ])
+        let resolvingStatus = WorkCardStatus.build(task: resolvingCard, context: WorkCardSnapshotContext(column: .review))
+            .first { $0.id == .merge }!
+        XCTAssertEqual(resolvingStatus.runningRevisionID, "rev-conflict-42")
+        XCTAssertNil(resolvingStatus.mergeAction)
+        var opened: String?
+        let runningHandlers = WorkMergeActionHandlers(
+            openRevision: { opened = "most-recent" },
+            openRunningRevision: { opened = "rev-conflict-42" }
+        )
+        let showRunning = WorkCardStatusPopoverContent.showRunningRevisionAction(
+            status: resolvingStatus, handlers: runningHandlers
+        )
+        XCTAssertNotNil(showRunning)
+        showRunning?()
+        XCTAssertEqual(opened, "rev-conflict-42")
+        XCTAssertNil(WorkCardStatusPopoverContent.showRunningRevisionAction(
+            status: resolvingStatus, handlers: WorkMergeActionHandlers(openRevision: {})
+        ))
 
         var blockedOnReviewFeedback = Self.makeTask(status: "blocked", prURL: "https://github.com/x/y/pull/3")
         blockedOnReviewFeedback.blockedReason = "review_feedback"

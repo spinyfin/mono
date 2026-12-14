@@ -1084,9 +1084,8 @@ pub(crate) async fn halt_attempt_for_lockfile_failure(
         "Lockfile conflict could not be regenerated automatically",
         &format!(
             "PR {} conflicts only in generated lockfiles, but regenerating them failed:\n\n{files}\n\n\
-             Reason: {reason}\n\nThe attempt is marked failed and will not retry until a new commit \
-             is pushed to the PR head or the attempt is retried manually. Fix the resolver environment and \
-             retry the attempt, or resolve the lockfile by hand.",
+             Reason: {reason}\n\nThe attempt is marked failed and will not retry automatically until a new commit \
+             is pushed to the PR head. Fix the resolver environment, then request merge to retry the conflict fix.",
             candidate.pr_url
         ),
     ) {

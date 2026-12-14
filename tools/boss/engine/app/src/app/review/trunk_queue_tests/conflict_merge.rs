@@ -94,29 +94,6 @@ async fn press_merge(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEv
         .payload
 }
 
-/// Merge press that answers an open-revision confirmation when the engine asks.
-async fn press_merge_confirming(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEvent {
-    match press_merge(state, work_item_id).await {
-        FrontendEvent::MergeConfirmationRequired { revisions, .. } => {
-            let sink = make_session_sink();
-            handle_merge_when_ready(
-                dispatch_ctx(state, &sink),
-                FrontendRequest::MergeWhenReady {
-                    confirmed_revisions: revisions,
-                    work_item_id: work_item_id.to_owned(),
-                },
-            )
-            .await;
-            tokio::time::timeout(Duration::from_secs(2), sink.next())
-                .await
-                .expect("the confirmed press must be answered")
-                .expect("a response should be enqueued")
-                .payload
-        }
-        other => other,
-    }
-}
-
 fn chore(state: &ServerState, id: &str) -> boss_protocol::Task {
     let WorkItem::Chore(task) = state.work_db.get_work_item(id).unwrap() else {
         panic!("expected a chore");
@@ -586,7 +563,9 @@ async fn a_press_after_a_failed_conflict_fix_redispatches_the_parked_revision() 
         vec![revision_id.clone()]
     );
 
-    assert_accepted(press_merge_confirming(&state, &id).await);
+    // Retrying the parked conflict-fix revision must not raise a spurious
+    // "Merge anyway?" confirmation naming that very revision.
+    assert_accepted(press_merge(&state, &id).await);
 
     let attempts_after = state
         .work_db
@@ -1285,6 +1264,270 @@ async fn merge_click_with_genuine_block_surfaces_specific_reason_instead_of_conf
         other => panic!("expected WorkError naming requested changes for non-conflicting PR, got {other:?}"),
     }
     assert!(chore(&state, &changes_clean_id).merge_intent.is_none());
+}
+
+/// Pressing Merge on an ineligible status (e.g. `active` or `blocked: review_feedback`)
+/// must be refused as not ready for review even when `pr_mergeable_state == "conflicting"`.
+#[tokio::test]
+async fn conflicting_pr_in_ineligible_status_is_refused() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "ineligible-conflict-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/4280";
+    let id = in_review_chore(&state.work_db, &product.id, "active-conflicting", pr);
+    state
+        .work_db
+        .update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("active".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &id,
+            boss_work_db::PrPollStateInput {
+                caller: "ineligible_conflict_test",
+                pr_mergeable_state: "conflicting",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    match press_merge(&state, &id).await {
+        FrontendEvent::WorkError { message } => {
+            assert!(
+                message.contains("not ready for review"),
+                "expected not-ready refusal, got: {message}"
+            );
+        }
+        other => panic!("active card with conflicting PR must be refused, got {other:?}"),
+    }
+
+    state
+        .work_db
+        .update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("blocked".into()),
+                blocked_reason: Some("review_feedback".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    match press_merge(&state, &id).await {
+        FrontendEvent::WorkError { message } => {
+            assert!(
+                message.contains("open review findings") || message.contains("not ready for review"),
+                "expected refusal for review_feedback block, got: {message}"
+            );
+        }
+        other => panic!("review_feedback-blocked card with conflicting PR must be refused, got {other:?}"),
+    }
+}
+
+/// Another open non-conflict revision still requires merge confirmation even
+/// when the parked conflict-fix revision itself is excluded.
+#[tokio::test]
+async fn retry_excludes_parked_conflict_revision_but_still_confirms_other_open_revisions() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "confirm-other-rev-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/4281";
+    let id = in_review_chore(&state.work_db, &product.id, "confirm-other-rev", pr);
+    let conflict_rev = parked_failed_conflict_revision(&state, &product.id, &id, pr);
+    let other_rev = state
+        .work_db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&id)
+                .description("Address review feedback")
+                .force_duplicate(true)
+                .build(),
+            &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
+        )
+        .unwrap();
+
+    match press_merge(&state, &id).await {
+        FrontendEvent::MergeConfirmationRequired { revisions, .. } => {
+            assert_eq!(revisions.len(), 1, "only the non-conflict revision should be listed");
+            assert_eq!(revisions[0].id, other_rev.id);
+            assert!(
+                revisions.iter().all(|r| r.id != conflict_rev),
+                "the retried conflict-fix revision must be excluded"
+            );
+        }
+        other => panic!("expected MergeConfirmationRequired for other open revision, got {other:?}"),
+    }
+}
+
+/// Churn-stopped (no revision), closed-revision failed, and lockfile-regeneration-failed
+/// attempts all waive the terminal attempt via human churn reset on merge press so the
+/// watcher inserts a fresh attempt on the same head.
+#[tokio::test]
+async fn retry_resets_churn_guard_for_churn_stopped_and_no_open_revision_attempts() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "churn-retry-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+
+    // 1. Churn-stopped attempt (abandoned with CHURN_GUARD_REASON, no revision).
+    let pr_churn = "https://github.com/brianduff/flunge/pull/4282";
+    let id_churn = in_review_chore(&state.work_db, &product.id, "churn-stopped", pr_churn);
+    state
+        .work_db
+        .mark_chore_blocked_merge_conflict(&id_churn, pr_churn)
+        .unwrap();
+    let churn_attempt = state
+        .work_db
+        .insert_conflict_resolution(
+            boss_work_db::ConflictResolutionInsertInput::builder()
+                .product_id(product.id.clone())
+                .work_item_id(id_churn.clone())
+                .pr_url(pr_churn)
+                .pr_number(4282)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger("base-sha")
+                .head_sha_before("head-after-fix")
+                .build(),
+        )
+        .unwrap()
+        .expect("churn-stopped attempt");
+    state
+        .work_db
+        .mark_conflict_resolution_abandoned(&churn_attempt.id, boss_work_db::CHURN_GUARD_REASON)
+        .unwrap();
+    assert!(
+        !state
+            .work_db
+            .is_conflict_attempt_waived_by_human_resume(&churn_attempt.id)
+            .unwrap()
+    );
+
+    assert_accepted(press_merge(&state, &id_churn).await);
+    assert!(
+        state
+            .work_db
+            .is_conflict_attempt_waived_by_human_resume(&churn_attempt.id)
+            .unwrap(),
+        "merge press must record human churn reset for churn-stopped attempt"
+    );
+    let probe = conflicting_probe().unwrap().probe(pr_churn).await.unwrap();
+    let candidate = boss_work_db::PendingMergeCheck {
+        work_item_id: id_churn.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_churn.to_owned(),
+    };
+    assert!(
+        boss_engine_runtime::conflict_watch::on_conflict_detected(
+            &state.work_db,
+            state.publisher.as_ref(),
+            None,
+            &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
+            &candidate,
+            &probe,
+        )
+        .await,
+        "watcher must start a fresh attempt after human retry of churn-stopped conflict"
+    );
+
+    // 2. Lockfile regeneration failed (no revision, same head).
+    let pr_lock = "https://github.com/brianduff/flunge/pull/4283";
+    let id_lock = in_review_chore(&state.work_db, &product.id, "lockfile-failed", pr_lock);
+    state
+        .work_db
+        .mark_chore_blocked_merge_conflict(&id_lock, pr_lock)
+        .unwrap();
+    let lock_attempt = state
+        .work_db
+        .insert_conflict_resolution(
+            boss_work_db::ConflictResolutionInsertInput::builder()
+                .product_id(product.id.clone())
+                .work_item_id(id_lock.clone())
+                .pr_url(pr_lock)
+                .pr_number(4283)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger("base-sha")
+                .head_sha_before("head-after-fix")
+                .build(),
+        )
+        .unwrap()
+        .expect("lockfile attempt");
+    state
+        .work_db
+        .mark_conflict_resolution_failed(&lock_attempt.id, "lockfile_regeneration_failed: Cargo.lock")
+        .unwrap();
+
+    assert_accepted(press_merge(&state, &id_lock).await);
+    assert!(
+        state
+            .work_db
+            .is_conflict_attempt_waived_by_human_resume(&lock_attempt.id)
+            .unwrap(),
+        "merge press must waive lockfile_regeneration_failed attempt"
+    );
+    let probe_lock = conflicting_probe().unwrap().probe(pr_lock).await.unwrap();
+    let candidate_lock = boss_work_db::PendingMergeCheck {
+        work_item_id: id_lock.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_lock.to_owned(),
+    };
+    assert!(
+        boss_engine_runtime::conflict_watch::on_conflict_detected(
+            &state.work_db,
+            state.publisher.as_ref(),
+            None,
+            &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
+            &candidate_lock,
+            &probe_lock,
+        )
+        .await,
+        "watcher must start a fresh attempt after human retry of lockfile_regeneration_failed on the same head"
+    );
+
+    // 3. Failed attempt whose revision was closed (no open revision).
+    let pr_closed = "https://github.com/brianduff/flunge/pull/4284";
+    let id_closed = in_review_chore(&state.work_db, &product.id, "closed-rev-failed", pr_closed);
+    let closed_rev = parked_failed_conflict_revision(&state, &product.id, &id_closed, pr_closed);
+    state
+        .work_db
+        .update_work_item(
+            &closed_rev,
+            WorkItemPatch {
+                status: Some("done".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    let closed_attempt = state
+        .work_db
+        .latest_actionable_conflict_resolution(&id_closed)
+        .unwrap()
+        .expect("failed attempt");
+    assert_accepted(press_merge(&state, &id_closed).await);
+    assert!(
+        state
+            .work_db
+            .is_conflict_attempt_waived_by_human_resume(&closed_attempt.id)
+            .unwrap(),
+        "merge press must waive failed attempt whose revision was closed"
+    );
 }
 
 mod continuation;

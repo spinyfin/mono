@@ -601,7 +601,10 @@ pub async fn on_conflict_detected_with(
             (probe.effective_base_oid(), stored_base.as_deref()),
             (Some(cur), Some(prev)) if cur != prev
         );
-        if !(head_moved || base_moved) {
+        let human_waived = work_db
+            .is_conflict_attempt_waived_by_human_resume(&latest.id)
+            .unwrap_or(false);
+        if !(head_moved || base_moved || human_waived) {
             tracing::debug!(
                 work_item_id = %candidate.work_item_id,
                 attempt_id = %latest.id,
@@ -614,7 +617,8 @@ pub async fn on_conflict_detected_with(
             attempt_id = %latest.id,
             head_moved,
             base_moved,
-            "conflict_watch: base or PR head advanced since repeated declared blocker; freeing slot for fresh attempt",
+            human_waived,
+            "conflict_watch: base/head advanced or human retried since repeated declared blocker; freeing slot for fresh attempt",
         );
         if let Err(err) = work_db.release_repeated_blocker_key_for_moved_base(&latest.id) {
             tracing::warn!(
@@ -1043,7 +1047,27 @@ pub async fn on_conflict_detected_with(
                                 // here is what made conflict minting look like
                                 // it worked (in_review parent, first spawn ok)
                                 // except when the first spawn had already failed.
-                                if other == "abandoned"
+                                if let Some(latest_row) = latest.as_ref()
+                                    && work_db
+                                        .is_conflict_attempt_waived_by_human_resume(&latest_row.id)
+                                        .unwrap_or(false)
+                                {
+                                    tracing::info!(
+                                        work_item_id = %candidate.work_item_id,
+                                        pr_url = %candidate.pr_url,
+                                        attempt_id = %latest_row.id,
+                                        terminal_status = other,
+                                        "conflict_watch: latest terminal conflict attempt was waived by human resume; freeing slot for fresh attempt",
+                                    );
+                                    if let Err(err) = work_db.release_conflict_resolution_key(&latest_row.id) {
+                                        tracing::warn!(
+                                            work_item_id = %candidate.work_item_id,
+                                            attempt_id = %latest_row.id,
+                                            ?err,
+                                            "conflict_watch: failed to release human-waived conflict attempt UNIQUE key",
+                                        );
+                                    }
+                                } else if other == "abandoned"
                                     && latest.as_ref().and_then(|c| c.failure_reason.as_deref())
                                         != Some(crate::work::CHURN_GUARD_REASON)
                                 {
@@ -1114,26 +1138,6 @@ pub async fn on_conflict_detected_with(
                                         attempt_id = ?latest.as_ref().map(|c| c.id.as_str()),
                                         "conflict_watch: base or PR head advanced after repeated declared blocker; inserting a fresh attempt",
                                     );
-                                } else if let Some(latest_row) = latest.as_ref()
-                                    && work_db
-                                        .is_conflict_attempt_waived_by_human_resume(&latest_row.id)
-                                        .unwrap_or(false)
-                                {
-                                    tracing::info!(
-                                        work_item_id = %candidate.work_item_id,
-                                        pr_url = %candidate.pr_url,
-                                        attempt_id = %latest_row.id,
-                                        terminal_status = other,
-                                        "conflict_watch: latest terminal conflict attempt was waived by human resume; freeing slot for fresh attempt",
-                                    );
-                                    if let Err(err) = work_db.release_conflict_resolution_key(&latest_row.id) {
-                                        tracing::warn!(
-                                            work_item_id = %candidate.work_item_id,
-                                            attempt_id = %latest_row.id,
-                                            ?err,
-                                            "conflict_watch: failed to release human-waived conflict attempt UNIQUE key",
-                                        );
-                                    }
                                 } else {
                                     tracing::debug!(
                                         work_item_id = %candidate.work_item_id,

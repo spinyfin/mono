@@ -140,17 +140,24 @@ struct WorkBoardCardItem: View {
             showsMergeWhenReady: snapshot.showsMergeWhenReady, isRequestingMerge: isRequestingMerge
         )
 
-        let revealActiveRevision = {
-            guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
-                model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
-                return
-            }
-            switch model.revealWorkCard(revision.id, productID: revision.productID) {
+        let revealNamedRevision = { (revisionID: String) in
+            switch model.revealWorkCard(revisionID, productID: task.productID) {
             case .revealed, .deferred:
                 break
             case .unreachable(let reason):
                 model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
             }
+        }
+        let revealActiveRevision = {
+            guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
+                model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
+                return
+            }
+            revealNamedRevision(revision.id)
+        }
+        let runningRevisionID = snapshot.statuses.first(where: { $0.id == .merge })?.runningRevisionID
+        let revealRunningRevision: (() -> Void)? = runningRevisionID.map { revisionID in
+            { revealNamedRevision(revisionID) }
         }
         // Each step the merge popover can offer is served by the action the
         // card already has for it; a step this card cannot serve has none.
@@ -161,6 +168,7 @@ struct WorkBoardCardItem: View {
             requestMerge: onMergeWhenReady,
             willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
             openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,
+            openRunningRevision: revealRunningRevision,
             readReviewFindings: popover.onRevealFindings,
             unpark: task.hasOwnParkStamp && !task.isParkedViaProject ? { model.unpark(id: task.id) } : nil,
             unparkProject: parkedProjectID.map { projectID in { model.unpark(id: projectID) } },

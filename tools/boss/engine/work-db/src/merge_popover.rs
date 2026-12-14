@@ -596,7 +596,9 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
             Some(work) => format!("Boss is fixing the merge conflict ({work}). You do not need to do anything yet."),
             None => "Boss is fixing the merge conflict. You do not need to do anything yet.".to_owned(),
         };
-        return status("Merge: resolving conflicts", &detail, "progress", MergeStep::Boss);
+        let mut s = status("Merge: resolving conflicts", &detail, "progress", MergeStep::Boss);
+        s.running_revision_id = blocking.and_then(|b| b.active_revision_id.clone());
+        return s;
     }
     let revision_in_flight =
         task.merge_revision_work.is_some() || (task.has_in_progress_revision && !task.in_revision_blocked_only);
@@ -633,7 +635,8 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
         && !task.has_in_progress_revision
         && ended_intent.is_none()
     {
-        let detail = if field("source") == Some("ci_merge_rebase") {
+        let is_conflict_pause = field("source") == Some("conflict_resolution");
+        let detail = if !is_conflict_pause {
             "Boss updated the branch, but required checks still failed. Review the failing checks, then request the merge again.".to_owned()
         } else {
             with_action(
@@ -645,7 +648,11 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
                 "Request merge to retry the conflict fix.",
             )
         };
-        return status("Merge: paused", &detail, "attention", ASK_AGAIN);
+        let mut s = status("Merge: paused", &detail, "attention", ASK_AGAIN);
+        if is_conflict_pause && s.action.as_deref() == Some(MERGE_POPOVER_ACTION_REQUEST_MERGE) {
+            s.retry_conflict_fix = true;
+        }
+        return s;
     }
     // Queue eviction records outlive conflict repair. A confirmed clean PR
     // needs review/readmission, rather than another manual conflict resolution.
@@ -671,19 +678,19 @@ fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_hea
                 "neutral",
             );
         }
-        if let Some(fix) = blocking.filter(|b| {
-            b.next_step
-                .as_deref()
-                .is_some_and(|step| step.starts_with(crate::merge_blocking::START_CONFLICT_FIX_ACTION_PREFIX))
-        }) {
-            // The parked conflict-fix revision resumes when merge is requested
-            // again; the engine re-dispatches it.
-            return status(
+        if let Some(fix) = blocking.filter(|b| b.conflict_fix_failed) {
+            // The failed conflict-fix attempt resumes or restarts when merge is
+            // requested again.
+            let mut s = status(
                 "Merge: conflict fix failed",
                 &with_action(&fix.tooltip, fix.next_step.as_deref().unwrap_or_default()),
                 "attention",
                 ASK_AGAIN,
             );
+            if s.action.as_deref() == Some(MERGE_POPOVER_ACTION_REQUEST_MERGE) {
+                s.retry_conflict_fix = true;
+            }
+            return s;
         }
         return status(
             "Merge: conflict needs attention",
