@@ -11,6 +11,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/merge-intent-review:__pkg__",
+        "//tools/boss/engine/pr-diff:__pkg__",
     ],
 )
 

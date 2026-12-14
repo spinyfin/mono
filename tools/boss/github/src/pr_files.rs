@@ -45,6 +45,8 @@ pub struct PrFileInventoryEntry {
     pub additions: u64,
     pub deletions: u64,
     pub patch: Option<String>,
+    /// Commit ref carried by the Contents URL (merge-base ref for removed files).
+    pub contents_ref: Option<String>,
 }
 
 /// One commit from GitHub's paginated `pulls/{number}/commits` REST endpoint.
@@ -90,6 +92,86 @@ pub async fn fetch_pr_changed_files(pr_url: &str) -> Result<Vec<String>> {
     Ok(parse_changed_file_paths(&root))
 }
 
+/// Transport failures preserve I/O errors (including the traffic gate) and
+/// stderr so callers can classify retryable, authorization and quota failures.
+#[derive(Debug, thiserror::Error)]
+pub enum PrFetchError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("GitHub request failed: {0}")]
+    Stderr(String),
+    #[error("invalid GitHub response: {0}")]
+    InvalidResponse(String),
+}
+
+async fn fetch_pr_api_json(args: &[&str]) -> std::result::Result<Value, PrFetchError> {
+    let output = gh_output(args).await?;
+    if !output.status.success() {
+        return Err(PrFetchError::Stderr(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|err| PrFetchError::InvalidResponse(err.to_string()))
+}
+
+/// Fetch current PR metadata, requesting revalidation rather than cached metadata.
+pub async fn fetch_pr_metadata_json(pr_url: &str) -> std::result::Result<Value, PrFetchError> {
+    let (owner, repo, number) = parse_pr_url_parts(pr_url)
+        .ok_or_else(|| PrFetchError::InvalidResponse(format!("invalid PR URL `{pr_url}`")))?;
+    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
+    fetch_pr_api_json(&["api", "-H", "Cache-Control: no-cache", &endpoint]).await
+}
+
+/// Fetch every page without checking coverage; callers choose when to validate
+/// the count against comparison metadata.
+pub async fn fetch_pr_files_json(repository: &str, number: u64) -> std::result::Result<Value, PrFetchError> {
+    if !repository
+        .split_once('/')
+        .is_some_and(|(owner, repo)| !owner.is_empty() && !repo.is_empty())
+    {
+        return Err(PrFetchError::InvalidResponse(format!(
+            "invalid PR repository identity `{repository}`"
+        )));
+    }
+    let endpoint = format!("repos/{repository}/pulls/{number}/files?per_page=100");
+    fetch_pr_api_json(&["api", "--paginate", "--slurp", &endpoint]).await
+}
+
+/// Comparison fields needed even when a historical source fork was deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrComparisonRevision {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub changed_files: u64,
+}
+
+/// Parse only the immutable endpoints and count, without requiring a live fork.
+pub fn parse_pr_comparison_revision(value: &Value) -> Result<PrComparisonRevision> {
+    let sha = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .with_context(|| format!("PR metadata is missing required `{pointer}`"))
+    };
+    Ok(PrComparisonRevision {
+        base_sha: sha("/base/sha")?,
+        head_sha: sha("/head/sha")?,
+        changed_files: value
+            .get("changed_files")
+            .and_then(Value::as_u64)
+            .context("PR metadata is missing required `changed_files`")?,
+    })
+}
+
+fn into_anyhow(err: PrFetchError) -> anyhow::Error {
+    match err {
+        PrFetchError::Io(io_err) => anyhow::Error::new(io_err),
+        other => anyhow::Error::new(other),
+    }
+}
+
 /// Fetch canonical comparison metadata for a PR through the same `gh`
 /// transport used elsewhere in Boss. A missing fork head repository or any
 /// missing SHA is an error: source collection must not fall back to the
@@ -99,19 +181,7 @@ pub async fn fetch_pr_changed_files(pr_url: &str) -> Result<Vec<String>> {
 /// Completion capture cross-checks `head.sha` against the delivered revision
 /// head or the live head from the head-ref fetch before pinning a packet.
 pub async fn fetch_pr_comparison_metadata(pr_url: &str) -> Result<PrComparisonMetadata> {
-    let (owner, repo, number) = parse_pr_url_parts(pr_url)
-        .with_context(|| format!("PR source capture requires a canonical GitHub PR URL, got `{pr_url}`"))?;
-    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
-    let output = gh_output(&["api", "-H", "Cache-Control: no-cache", &endpoint]).await?;
-    if !output.status.success() {
-        bail!(
-            "`gh api {endpoint}` failed (exit {:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim(),
-        );
-    }
-    let value: Value =
-        serde_json::from_slice(&output.stdout).with_context(|| format!("failed to parse `gh api {endpoint}` JSON"))?;
+    let value = fetch_pr_metadata_json(pr_url).await.map_err(into_anyhow)?;
     parse_pr_comparison_metadata(&value)
 }
 
@@ -124,21 +194,7 @@ pub async fn fetch_complete_pr_file_inventory(
     number: u64,
     expected_changed_files: u64,
 ) -> Result<Vec<PrFileInventoryEntry>> {
-    let (owner, repo) = repository
-        .split_once('/')
-        .filter(|(owner, repo)| !owner.is_empty() && !repo.is_empty())
-        .with_context(|| format!("invalid PR repository identity `{repository}`"))?;
-    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}/files?per_page=100");
-    let output = gh_output(&["api", "--paginate", "--slurp", &endpoint]).await?;
-    if !output.status.success() {
-        bail!(
-            "`gh api --paginate {endpoint}` failed (exit {:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim(),
-        );
-    }
-    let value: Value = serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("failed to parse paginated `gh api {endpoint}` JSON"))?;
+    let value = fetch_pr_files_json(repository, number).await.map_err(into_anyhow)?;
     let entries = parse_paginated_pr_file_inventory(&value)?;
     if entries.len() as u64 != expected_changed_files {
         bail!(
@@ -182,6 +238,7 @@ pub fn parse_pr_comparison_metadata(value: &Value) -> Result<PrComparisonMetadat
             .map(str::to_owned)
             .with_context(|| format!("PR metadata is missing required `{pointer}`"))
     };
+    let revision = parse_pr_comparison_revision(value)?;
     Ok(PrComparisonMetadata {
         number: value
             .get("number")
@@ -192,12 +249,9 @@ pub fn parse_pr_comparison_metadata(value: &Value) -> Result<PrComparisonMetadat
         base_repository: string("/base/repo/full_name")?,
         head_repository: string("/head/repo/full_name")?,
         head_ref_name: string("/head/ref")?,
-        base_sha: string("/base/sha")?,
-        head_sha: string("/head/sha")?,
-        changed_files: value
-            .get("changed_files")
-            .and_then(Value::as_u64)
-            .context("PR metadata is missing required `changed_files`")?,
+        base_sha: revision.base_sha,
+        head_sha: revision.head_sha,
+        changed_files: revision.changed_files,
     })
 }
 
@@ -237,6 +291,13 @@ pub fn parse_paginated_pr_file_inventory(value: &Value) -> Result<Vec<PrFileInve
                     format!("PR file inventory page {page_index} entry {entry_index} is missing `deletions`")
                 })?,
                 patch: entry.get("patch").and_then(Value::as_str).map(str::to_owned),
+                contents_ref: entry
+                    .get("contents_url")
+                    .and_then(Value::as_str)
+                    .and_then(|url| url.split_once('?'))
+                    .and_then(|(_, query)| query.split('&').find_map(|part| part.strip_prefix("ref=")))
+                    .filter(|sha| !sha.is_empty())
+                    .map(str::to_owned),
             });
         }
     }
@@ -339,6 +400,14 @@ mod tests {
             "head": {"repo": null, "sha": "b"},
         });
         assert!(parse_pr_comparison_metadata(&no_head_repo).is_err());
+        assert_eq!(
+            parse_pr_comparison_revision(&no_head_repo).unwrap(),
+            PrComparisonRevision {
+                base_sha: "a".into(),
+                head_sha: "b".into(),
+                changed_files: 0,
+            }
+        );
     }
 
     #[test]
@@ -357,6 +426,7 @@ mod tests {
                     additions: 1,
                     deletions: 1,
                     patch: None,
+                    contents_ref: None,
                 },
                 PrFileInventoryEntry {
                     filename: "image.png".to_owned(),
@@ -365,6 +435,7 @@ mod tests {
                     additions: 0,
                     deletions: 0,
                     patch: None,
+                    contents_ref: None,
                 },
             ]
         );
@@ -405,5 +476,42 @@ mod tests {
         assert!(parse_paginated_pr_commit_inventory(&no_message).is_err());
         let not_pages = serde_json::json!({"sha": "abc"});
         assert!(parse_paginated_pr_commit_inventory(&not_pages).is_err());
+    }
+
+    #[test]
+    fn inventory_retains_contents_ref_for_live_and_removed_files() {
+        let entries = parse_paginated_pr_file_inventory(&serde_json::json!([[
+            {"filename":"live.rs", "status":"modified", "additions":1, "deletions":0,
+             "contents_url":"https://api.github.com/repos/acme/repo/contents/live.rs?ref=head"},
+            {"filename":"gone.rs", "status":"removed", "additions":0, "deletions":1,
+             "contents_url":"https://api.github.com/repos/acme/repo/contents/gone.rs?ref=merge_base"}
+        ]]))
+        .unwrap();
+        assert_eq!(entries[0].contents_ref.as_deref(), Some("head"));
+        assert_eq!(entries[1].contents_ref.as_deref(), Some("merge_base"));
+    }
+
+    #[tokio::test]
+    async fn anyhow_wrappers_preserve_typed_io_error_when_github_traffic_is_paused() {
+        crate::with_github_traffic_enabled_for_test(false, async {
+            let meta_err = fetch_pr_comparison_metadata("https://github.com/acme/repo/pull/1")
+                .await
+                .expect_err("metadata fetch must fail fast while paused");
+            assert!(
+                crate::is_github_paused(&meta_err),
+                "metadata error must be recognized as paused: {meta_err:#}"
+            );
+            assert!(meta_err.downcast_ref::<std::io::Error>().is_some());
+
+            let files_err = fetch_complete_pr_file_inventory("acme/repo", 1, 1)
+                .await
+                .expect_err("file inventory fetch must fail fast while paused");
+            assert!(
+                crate::is_github_paused(&files_err),
+                "inventory error must be recognized as paused: {files_err:#}"
+            );
+            assert!(files_err.downcast_ref::<std::io::Error>().is_some());
+        })
+        .await;
     }
 }

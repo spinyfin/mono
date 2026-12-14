@@ -152,6 +152,7 @@ fn background_read(request: &FrontendRequest) -> bool {
                 timeout_secs: None,
                 ..
             }
+            | R::GetPrDiff { .. }
             | R::GetProductDesignDoc { .. }
             | R::GetRun { .. }
             | R::GetWorkItem { .. }

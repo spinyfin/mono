@@ -149,6 +149,7 @@ mod panic_hook;
 mod parked_delivery;
 mod pid_file;
 mod planner_ops;
+mod pr_diff;
 mod pr_status;
 mod probe_deadline;
 mod probe_dispatch;
@@ -588,6 +589,7 @@ struct ServerStateOverrides {
     /// production database startup at the configured path.
     work_db: Option<WorkDb>,
     design_docs: Option<Arc<boss_engine_design_docs::DesignDocsService>>,
+    pr_diff: Option<Arc<boss_engine_pr_diff::PrDiffService>>,
     read_admission: Option<Arc<read_admission::ReadAdmission>>,
     live_read_admission: Option<Arc<read_admission::ReadAdmission>>,
     /// Run-cost capture override; `None` uses `transcript_persist::run_cost_capture_for_app`.
@@ -882,6 +884,8 @@ struct ServerState {
     /// the revalidating body cache, so it lives on `ServerState`
     /// (process lifetime) rather than being constructed per request.
     design_docs: Arc<boss_engine_design_docs::DesignDocsService>,
+    /// Bounded in-memory cached PR diff fetcher backed by GitHub.
+    pr_diff: Arc<boss_engine_pr_diff::PrDiffService>,
     /// In-flight auto-retry ladders for design-doc revalidation, keyed
     /// by `(repo, path, ref)`. One ladder per triple — a later open or
     /// Retry restarts the existing schedule instead of stacking another.
@@ -1246,6 +1250,7 @@ impl ServerState {
         let ServerStateOverrides {
             work_db: work_db_override,
             design_docs: design_docs_override,
+            pr_diff: pr_diff_override,
             read_admission: read_admission_override,
             live_read_admission: live_read_admission_override,
             run_cost_capture: run_cost_capture_override,
@@ -1588,6 +1593,7 @@ impl ServerState {
                 state_root.join(boss_engine_design_docs::BODY_CACHE_DIR_NAME),
             ))
         });
+        let pr_diff = pr_diff_override.unwrap_or_else(|| Arc::new(boss_engine_pr_diff::PrDiffService::new()));
         let dispatch_events: Arc<dyn boss_dispatch_events::DispatchEventSink> =
             Arc::new(boss_dispatch_events::JsonlFileSink::new(dispatch_event_root.clone()));
         let metrics_for_state = metrics_registry.clone();
@@ -1928,6 +1934,7 @@ impl ServerState {
                 .maybe_guidance_fetches(guidance_fetches_override)
                 .maybe_org_recheck(org_recheck_override)
                 .design_docs(design_docs_for_state)
+                .pr_diff(pr_diff)
                 .editorial_deny_tracker(Arc::new(boss_engine_runtime::editorial_hook::DenyTracker::new()))
                 .maybe_anthropic_api_key(anthropic_api_key)
                 .cube_resolution_error(std::sync::RwLock::new(cube_resolution_error))

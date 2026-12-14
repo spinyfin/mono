@@ -551,6 +551,10 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             ProgressionAccess::Allow,
             CoordinatorAccess::Allow,
         ),
+        // Read-only cached GitHub PR diff for the app / coordinator viewer.
+        // Takes an arbitrary PR URL (not peer-attributed to a worker's own
+        // execution), so workers and progression sessions stay denied.
+        R::GetPrDiff { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Payload-dependent: a refresh probe must not hold a bulk slot.
         // Own-PR reads use peer pid → execution → work item, with a run_id
         // cross-check, just like GetWorkerContext/GetPrBody. Refresh stays on

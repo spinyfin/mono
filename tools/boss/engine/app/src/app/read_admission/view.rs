@@ -27,6 +27,10 @@ pub(in crate::app) fn key(request: &FrontendRequest) -> String {
                 refresh: false,
             })
         }
+        FrontendRequest::GetPrDiff { pr_url, .. } => serde_json::to_string(&FrontendRequest::GetPrDiff {
+            pr_url: pr_url.clone(),
+            refresh: false,
+        }),
         // Sequence ids and snapshot/delta encoding do not change the product view,
         // but Done-section selection and boundaries do.
         FrontendRequest::GetWorkTree {

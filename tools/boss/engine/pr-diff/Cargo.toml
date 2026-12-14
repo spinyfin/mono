@@ -1,0 +1,21 @@
+[package]
+name = "boss-engine-pr-diff"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+async-trait = { workspace = true }
+boss-engine-unified-patch = { path = "../unified-patch" }
+boss-engine-utils = { path = "../utils" }
+boss-github = { path = "../../github" }
+boss-http-retry = { path = "../../http_retry" }
+boss-protocol = { path = "../../protocol" }
+git-utils = { path = "../../../../lib/rust/git_utils" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
