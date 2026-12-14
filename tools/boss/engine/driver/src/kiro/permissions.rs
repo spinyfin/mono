@@ -203,7 +203,7 @@ fn protected_paths(
     out
 }
 
-fn write_protected_paths(workspace_abs: &Path, process_home: &Path) -> Vec<String> {
+fn write_protected_paths(workspace_abs: &Path, process_home: &Path) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     let mut push_unique = |p: &Path| {
         let s = p.display().to_string();
@@ -212,7 +212,7 @@ fn write_protected_paths(workspace_abs: &Path, process_home: &Path) -> Vec<Strin
         }
     };
     push_unique(&workspace_abs.join(".kiro"));
-    push_unique(&super::workspace::ownership_root());
+    push_unique(&super::workspace::ownership_root()?);
     push_unique(&workspace_abs.join(".agents"));
     push_unique(&workspace_abs.join(".amazonq"));
     push_unique(&process_home.join(".kiro"));
@@ -225,7 +225,7 @@ fn write_protected_paths(workspace_abs: &Path, process_home: &Path) -> Vec<Strin
         push_unique(parent);
     }
     push_unique(Path::new(SYSTEM_MANAGED_PREFS_DIR));
-    out
+    Ok(out)
 }
 
 fn reject_self_fencing(
@@ -303,7 +303,7 @@ pub fn expected_authorization_policy(
         &tmp_abs,
         &interception,
     );
-    let write_protected = write_protected_paths(&workspace_abs, &process_home_abs);
+    let write_protected = write_protected_paths(&workspace_abs, &process_home_abs)?;
     reject_self_fencing(input.worker_kind, &workspace_abs, &protected, &write_protected)?;
 
     let command_grants = crate::agy::permissions::command_grants(input.worker_kind)

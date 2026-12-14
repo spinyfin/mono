@@ -80,6 +80,9 @@ pub struct KiroRuntimeState {
     pub runtime_dir: PathBuf,
     pub tmp_dir: PathBuf,
     pub workspace_path: PathBuf,
+    /// Durable receipt location, retained independently of temporary homes.
+    #[serde(default)]
+    pub workspace_ownership_root: Option<PathBuf>,
     pub binary_identity: KiroBinaryIdentity,
 }
 
@@ -524,11 +527,12 @@ pub(super) fn provision_with_workspace_reclamation(
     )?;
 
     let workspace_abs = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    if reclaim_workspace {
-        super::workspace::prepare(&workspace_abs, run_id)?;
+    let workspace_ownership_root = if reclaim_workspace {
+        Some(super::workspace::prepare(&workspace_abs, run_id)?)
     } else {
         super::integrity::verify_workspace_scopes_with_ownership(&workspace_abs, None)?;
-    }
+        None
+    };
     // Fail early before spawning a pane if the workspace itself carries foreign Kiro configuration.
     super::integrity::verify_workspace_scopes(&workspace_abs)?;
 
@@ -590,6 +594,7 @@ pub(super) fn provision_with_workspace_reclamation(
         .runtime_dir(runtime_dir)
         .tmp_dir(tmp_dir)
         .workspace_path(workspace_abs)
+        .maybe_workspace_ownership_root(workspace_ownership_root)
         .binary_identity(binary_identity)
         .build())
 }
@@ -646,12 +651,8 @@ pub fn reclaim_kiro_run(state: &KiroRuntimeState) -> anyhow::Result<()> {
 
 pub(super) fn reclaim_with_workspace(state: &KiroRuntimeState, reclaim_workspace: bool) -> anyhow::Result<()> {
     assert_kiro_home_safe_to_delete(&state.container_dir)?;
-    let workspace_result = if reclaim_workspace {
-        super::workspace::reclaim(
-            &state.workspace_path,
-            Some(&state.run_id),
-            state.container_dir.parent().context("Kiro container parent")?,
-        )
+    let workspace_result = if reclaim_workspace && let Some(root) = &state.workspace_ownership_root {
+        super::workspace::reclaim(&state.workspace_path, Some(&state.run_id), root)
     } else {
         Ok(())
     };

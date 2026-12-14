@@ -523,7 +523,7 @@ impl KiroTestFixture {
             (KIRO_SKIP_BINARY_ASSERT_ENV, None),
             (KIRO_SKIP_AUTH_PROBE_ENV, None),
         ]);
-        let transcript_store = crate::test_support::transcript_store_override(&homes_root.join("transcripts"));
+        let transcript_store = crate::test_support::transcript_store_override(&temp.path().join("transcripts"));
 
         Self {
             _temp: temp,

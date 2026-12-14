@@ -49,18 +49,19 @@ struct Ownership {
     gitignore_identity: Option<(u64, u64)>,
 }
 
-fn receipt_path(workspace: &Path, homes_root: &Path) -> PathBuf {
+fn receipt_path(workspace: &Path, ownership_root: &Path) -> PathBuf {
     let key = super::integrity::workspace_root_key(&[workspace.to_path_buf()]);
-    homes_root.join("workspace-ownership").join(format!("{key}.json"))
+    ownership_root.join(format!("{key}.json"))
 }
 
-pub(super) fn ownership_root() -> PathBuf {
-    super::home::kiro_homes_root().join("workspace-ownership")
+pub(super) fn ownership_root() -> anyhow::Result<PathBuf> {
+    // Workspace residue outlives temporary Kiro homes, including a reboot or
+    // temporary-directory cleanup. Reuse Boss's durable artifact storage.
+    Ok(crate::transcript_store::transcript_store_root()?.join("kiro-workspace-ownership"))
 }
 
-fn read(workspace: &Path, homes_root: &Path) -> anyhow::Result<Option<Ownership>> {
-    let path = receipt_path(workspace, homes_root);
-    super::home::check_private_entry(homes_root)?;
+fn read(workspace: &Path, ownership_root: &Path) -> anyhow::Result<Option<Ownership>> {
+    let path = receipt_path(workspace, ownership_root);
     super::home::check_private_entry(path.parent().context("workspace ownership parent")?)?;
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -79,7 +80,7 @@ fn read(workspace: &Path, homes_root: &Path) -> anyhow::Result<Option<Ownership>
 
 /// Only the exact directory we created, still empty, can pass scope checks.
 pub(super) fn owned_agents(workspace: &Path) -> anyhow::Result<Option<WorkspaceDirectories>> {
-    let Some(ownership) = read(workspace, &super::home::kiro_homes_root())? else {
+    let Some(ownership) = read(workspace, &ownership_root()?)? else {
         return Ok(None);
     };
     let root = workspace.join(".kiro");
@@ -92,14 +93,15 @@ pub(super) fn owned_agents(workspace: &Path) -> anyhow::Result<Option<WorkspaceD
 
 /// Reserve the scope before Kiro runs. Never adopt an existing agents directory:
 /// even an empty one needs an earlier Boss receipt to be reclaimed first.
-pub(super) fn prepare(workspace: &Path, run_id: &str) -> anyhow::Result<()> {
+pub(super) fn prepare(workspace: &Path, run_id: &str) -> anyhow::Result<PathBuf> {
     super::integrity::verify_workspace_scopes(workspace)?;
-    let homes_root = super::home::kiro_homes_root();
-    reclaim(workspace, None, &homes_root)?;
+    let ownership_root = ownership_root()?;
+    crate::runtime_location::outside_workspace(&ownership_root, workspace)?;
+    reclaim(workspace, None, &ownership_root)?;
     super::integrity::verify_workspace_scopes(workspace)?;
     let root = workspace.join(".kiro");
     let created_root = !root.exists();
-    let receipt = receipt_path(workspace, &homes_root);
+    let receipt = receipt_path(workspace, &ownership_root);
     let receipt_parent = receipt.parent().context("workspace ownership parent")?;
     fs::create_dir_all(receipt_parent)?;
     super::home::check_private_entry(receipt_parent)?;
@@ -139,13 +141,13 @@ pub(super) fn prepare(workspace: &Path, run_id: &str) -> anyhow::Result<()> {
             fs::hard_link(staged_root.join(".gitignore"), ignore)?;
         }
     }
-    Ok(())
+    Ok(ownership_root)
 }
 
 /// Remove only empty owned directories. A replaced directory, a symlink or any
 /// foreign file makes cleanup fail closed, retaining both content and receipt.
-pub(super) fn reclaim(workspace: &Path, run_id: Option<&str>, homes_root: &Path) -> anyhow::Result<()> {
-    let Some(ownership) = read(workspace, homes_root)? else {
+pub(super) fn reclaim(workspace: &Path, run_id: Option<&str>, ownership_root: &Path) -> anyhow::Result<()> {
+    let Some(ownership) = read(workspace, ownership_root)? else {
         return Ok(());
     };
     if run_id.is_some_and(|run| run != ownership.run_id) {
@@ -154,7 +156,7 @@ pub(super) fn reclaim(workspace: &Path, run_id: Option<&str>, homes_root: &Path)
     let root = workspace.join(".kiro");
     let agents = root.join("agents");
     if fs::symlink_metadata(&root).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
-        fs::remove_file(receipt_path(workspace, homes_root))?;
+        fs::remove_file(receipt_path(workspace, ownership_root))?;
         return Ok(());
     }
     ensure!(
@@ -188,6 +190,6 @@ pub(super) fn reclaim(workspace: &Path, run_id: Option<&str>, homes_root: &Path)
     if ownership.created_root {
         fs::remove_dir(&root)?;
     }
-    fs::remove_file(receipt_path(workspace, homes_root))?;
+    fs::remove_file(receipt_path(workspace, ownership_root))?;
     Ok(())
 }

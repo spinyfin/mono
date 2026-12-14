@@ -54,6 +54,19 @@ async fn crashed_run_empty_directories_are_reclaimed_by_the_next_run() {
 }
 
 #[tokio::test]
+async fn ownership_survives_removal_of_all_temporary_kiro_homes() {
+    let fx = KiroTestFixture::new(None, true);
+    let crashed = provision(&fx, "workspace-before-reboot").await;
+    fs::remove_dir_all(super::home::kiro_homes_root()).unwrap();
+    assert!(!crashed.container_dir.exists());
+    assert!(fx.workspace.join(".kiro/agents").is_dir());
+    let next = provision(&fx, "workspace-after-reboot").await;
+    verify_workspace_scopes(&fx.workspace).unwrap();
+    reclaim_kiro_run(&next).unwrap();
+    assert!(!fx.workspace.join(".kiro").exists());
+}
+
+#[tokio::test]
 async fn foreign_agent_in_owned_directory_refuses_spawn_and_reclamation() {
     let fx = KiroTestFixture::new(None, true);
     let runtime = provision(&fx, "workspace-foreign").await;
