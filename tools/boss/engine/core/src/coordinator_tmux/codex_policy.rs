@@ -488,10 +488,10 @@ fn evaluate_spawn_agent_guard_with_path(
             if reason.trim().is_empty() {
                 bail!("spawn_agent guard blocked without a reason: {trimmed}");
             }
-            if let Err(error) = write_result {
-                if error.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(error).context("writing spawn_agent guard payload");
-                }
+            if let Err(error) = write_result
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(error).context("writing spawn_agent guard payload");
             }
             Ok(SpawnAgentGuardVerdict::Deny { reason })
         }
