@@ -73,25 +73,29 @@ impl BoundedAdmissionLedger {
                 consumed_at_epoch_s: None,
             };
         } else {
-            // Preserve existing consumption baselines so a downward dip or
-            // non-qualifying reading cannot lower the baseline and trigger a
-            // spurious renewal on rebound. Seed a missing window, and replace
-            // a baseline that is not comparable (credits presence differs)
-            // with the first Fresh comparable reading. A new period is a
-            // renewal, not a silent rebase.
+            // Keep consumption high-water marks across dips and metadata changes.
+            // Missing reset metadata can be seeded without renewing admission.
             for window in readable {
                 if window.status != SampleStatus::Fresh {
                     continue;
                 }
                 let current = fingerprint(window);
-                match entry.baselines.get(&window.id) {
+                match entry.baselines.get_mut(&window.id) {
                     None => {
                         entry.baselines.insert(window.id.clone(), current);
                     }
-                    Some(previous) if !credits_comparable(previous, &current) => {
-                        entry.baselines.insert(window.id.clone(), current);
+                    Some(previous) => {
+                        if !credits_comparable(previous, &current) {
+                            previous.credits_used_milli = current.credits_used_milli;
+                            previous.used_bps = previous.used_bps.max(current.used_bps);
+                        }
+                        if previous.resets_at_epoch_s.is_none() {
+                            previous.resets_at_epoch_s = current.resets_at_epoch_s;
+                        }
+                        if previous.resets_at_date.is_none() {
+                            previous.resets_at_date = current.resets_at_date;
+                        }
                     }
-                    Some(_) => {}
                 }
             }
         }
@@ -134,7 +138,15 @@ fn fingerprint(window: &QuotaWindow) -> SampleFingerprint {
 }
 
 fn period_changed(previous: &SampleFingerprint, current: &SampleFingerprint) -> bool {
-    previous.resets_at_epoch_s != current.resets_at_epoch_s || previous.resets_at_date != current.resets_at_date
+    let epoch_advanced = match (previous.resets_at_epoch_s, current.resets_at_epoch_s) {
+        (Some(then), Some(now)) => now > then && then <= current.observed_at_epoch_s,
+        _ => false,
+    };
+    let date_advanced = match (&previous.resets_at_date, &current.resets_at_date) {
+        (Some(then), Some(now)) => now > then,
+        _ => false,
+    };
+    epoch_advanced || date_advanced
 }
 
 fn credits_comparable(previous: &SampleFingerprint, current: &SampleFingerprint) -> bool {
