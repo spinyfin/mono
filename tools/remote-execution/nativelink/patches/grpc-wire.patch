@@ -1046,7 +1046,7 @@ diff --git a/nativelink-store/tests/grpc_wire_test.rs b/nativelink-store/tests/g
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/grpc_wire_test.rs
-@@ -0,0 +1,774 @@
+@@ -0,0 +1,783 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -1521,42 +1521,48 @@ new file mode 100644
 +
 +#[nativelink_test]
 +async fn grpc_without_advertised_compression_uses_identity() -> Result<(), Error> {
-+    for advertised in [None, Some(false)] {
-+        let remote = Remote::new(advertised);
-+        let (endpoint, task) = remote.start().await;
-+        let store = GrpcStore::new(&spec(&endpoint))?;
-+        store.clone().post_init().await?;
-+        assert!(store.clone().wire_compression_store().is_none());
-+        tokio::time::pause();
-+        tokio::time::advance(Duration::from_secs(61)).await;
-+        tokio::time::resume();
-+        assert!(store.clone().wire_compression_store().is_none());
-+        assert_eq!(remote.capability_calls.load(Ordering::Relaxed), 1);
-+        store
-+            .update_oneshot(remote.digest(), remote.raw.clone())
-+            .await?;
-+        assert_eq!(
-+            store.get_part_unchunked(remote.digest(), 0, None).await?,
-+            remote.raw
-+        );
-+        assert!(
-+            remote
-+                .reads
-+                .lock()
-+                .await
-+                .iter()
-+                .all(|name| name.contains("/blobs/"))
-+        );
-+        assert!(
-+            remote
-+                .writes
-+                .lock()
-+                .await
-+                .iter()
-+                .all(|request| request.resource_name.contains("/blobs/"))
-+        );
-+        drop(task);
-+    }
++    futures::future::try_join_all(
++        [None, Some(false)]
++            .into_iter()
++            .map(|advertised| async move {
++                let remote = Remote::new(advertised);
++                let (endpoint, task) = remote.start().await;
++                let store = GrpcStore::new(&spec(&endpoint))?;
++                store.clone().post_init().await?;
++                assert!(store.clone().wire_compression_store().is_none());
++                // Live HTTP/2 transports use real-time keepalive bookkeeping.
++                // Let their I/O run while the capability retry interval elapses.
++                tokio::time::sleep(Duration::from_secs(61)).await;
++                assert!(store.clone().wire_compression_store().is_none());
++                assert_eq!(remote.capability_calls.load(Ordering::Relaxed), 1);
++                store
++                    .update_oneshot(remote.digest(), remote.raw.clone())
++                    .await?;
++                assert_eq!(
++                    store.get_part_unchunked(remote.digest(), 0, None).await?,
++                    remote.raw
++                );
++                assert!(
++                    remote
++                        .reads
++                        .lock()
++                        .await
++                        .iter()
++                        .all(|name| name.contains("/blobs/"))
++                );
++                assert!(
++                    remote
++                        .writes
++                        .lock()
++                        .await
++                        .iter()
++                        .all(|request| request.resource_name.contains("/blobs/"))
++                );
++                drop(task);
++                Ok::<(), Error>(())
++            }),
++    )
++    .await?;
 +    Ok(())
 +}
 +
@@ -1758,12 +1764,13 @@ new file mode 100644
 +
 +#[nativelink_test]
 +async fn grpc_capability_reprobe_recovers_and_is_rate_limited() -> Result<(), Error> {
-+    for code in [
++    let codes = [
 +        tonic::Code::Unavailable,
 +        tonic::Code::DeadlineExceeded,
 +        tonic::Code::Unknown,
 +        tonic::Code::Internal,
-+    ] {
++    ];
++    futures::future::try_join_all(codes.into_iter().map(|code| async move {
 +        let remote = Remote::new(Some(true));
 +        remote.capability_failures.lock().await.push(code);
 +        let (endpoint, task) = remote.start().await;
@@ -1773,9 +1780,9 @@ new file mode 100644
 +            assert!(store.clone().wire_compression_store().is_none());
 +        }
 +        assert_eq!(remote.capability_calls.load(Ordering::Relaxed), 1);
-+        tokio::time::pause();
-+        tokio::time::advance(Duration::from_secs(61)).await;
-+        tokio::time::resume();
++        // Live HTTP/2 transports use real-time keepalive bookkeeping.
++        // Let their I/O run while the capability retry interval elapses.
++        tokio::time::sleep(Duration::from_secs(61)).await;
 +        tokio::time::timeout(Duration::from_secs(5), async {
 +            loop {
 +                if store.clone().wire_compression_store().is_some() {
@@ -1797,7 +1804,9 @@ new file mode 100644
 +            remote.frames
 +        );
 +        drop(task);
-+    }
++        Ok::<(), Error>(())
++    }))
++    .await?;
 +    Ok(())
 +}
 +
@@ -2035,7 +2044,7 @@ diff --git a/nativelink-service/tests/bytestream_server_test.rs b/nativelink-ser
 diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/tests/cas_server_test.rs
 --- a/nativelink-service/tests/cas_server_test.rs
 +++ b/nativelink-service/tests/cas_server_test.rs
-@@ -2320,3 +2320,283 @@
+@@ -2320,3 +2320,285 @@
      assert_eq!(inner.has(stall_di).await?, None);
      Ok(())
  }
@@ -2299,7 +2308,9 @@ diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/te
 +        }
 +        assert_eq!(reads.load(Ordering::Relaxed), 1);
 +        let proxy = proxy_bytestream(&proxy_manager, &enabled)?;
-+        for (encoding, expected_size) in [("blobs", 123), ("compressed-blobs/zstd", -1)] {
++        for (encoding, expected_size) in
++            [("blobs", 123), ("compressed-blobs/zstd", digest.size_bytes)]
++        {
 +            let response = proxy
 +                .query_write_status(Request::new(
 +                    nativelink_proto::google::bytestream::QueryWriteStatusRequest {
