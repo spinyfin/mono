@@ -168,7 +168,7 @@ pub(super) fn migrate_periodic_sweep(conn: &Connection) -> Result<()> {
     apply_with_stat1_guard(conn, PERIODIC_SWEEP_INDEXES_SQL, PERIODIC_SWEEP_ANALYZE_SQL)
 }
 
-fn apply_with_stat1_guard(conn: &Connection, indexes_sql: &str, analyze_sql: &str) -> Result<()> {
+pub(crate) fn apply_with_stat1_guard(conn: &Connection, indexes_sql: &str, analyze_sql: &str) -> Result<()> {
     conn.execute_batch(indexes_sql)?;
     // Only analyze the new indexes if `sqlite_stat1` already exists. Running
     // `ANALYZE <index>` on a never-analyzed database would create `sqlite_stat1`

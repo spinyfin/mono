@@ -429,6 +429,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_blocking::migrate_ci_remediations_board_journal,
         },
         Migration {
+            id: ci_repair_outcomes::REVISION_TASK_INDEX_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: ci_repair_outcomes::migrate_revision_task_index,
+        },
+        Migration {
             id: ci_repair_outcomes::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_repair_outcomes::migrate,
@@ -1766,6 +1771,49 @@ mod tests {
             .query_row(
                 "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261206_0515_ci_failure_classifications'",
                 [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn ci_remediations_revision_task_index_migration_creates_index_on_upgrade() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'ci_remediations_revision_task_idx'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1);
+            conn.execute_batch(&format!(
+                "DROP INDEX ci_remediations_revision_task_idx;
+                 DELETE FROM schema_migrations WHERE id = '{}';",
+                super::super::ci_repair_outcomes::REVISION_TASK_INDEX_MIGRATION_ID,
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let upgraded = crate::WorkDb::open(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'ci_remediations_revision_task_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1);
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                [super::super::ci_repair_outcomes::REVISION_TASK_INDEX_MIGRATION_ID],
                 |row| row.get(0),
             )
             .unwrap();
