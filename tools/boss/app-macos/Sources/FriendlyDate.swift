@@ -1,0 +1,305 @@
+import Foundation
+
+/// Sole user-facing date and time formatter for the Boss macOS app.
+///
+/// Every user-visible timestamp renders in the user's local calendar and time
+/// zone, omits the current year, and pairs with ``absolute(_:calendar:)`` in a
+/// `.help(...)` tooltip so the exact local instant (seconds + UTC offset) is
+/// always one hover away. See `tools/boss/app-macos/AGENTS.md`.
+enum FriendlyDate {
+    // MARK: - Parsing
+
+    static func parse(epochSeconds: Int) -> Date? {
+        guard epochSeconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(epochSeconds))
+    }
+
+    static func parse(epochSeconds: Int64) -> Date? {
+        guard epochSeconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(epochSeconds))
+    }
+
+    /// Parses decimal epoch seconds (integer or fractional) or ISO-8601 / RFC 3339
+    /// strings (with or without fractional seconds), as well as SQLite UTC
+    /// `"YYYY-MM-DD HH:MM:SS"` strings.
+    static func parse(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if isDecimalEpochString(trimmed),
+           let seconds = TimeInterval(trimmed),
+           seconds.isFinite,
+           seconds > 0
+        {
+            return Date(timeIntervalSince1970: seconds)
+        }
+
+        let normalized = normalizeFractionalSeconds(trimmed)
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: normalized) {
+            return date
+        }
+
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        if let date = plain.date(from: trimmed) {
+            return date
+        }
+
+        if let date = parseSQLiteUTC(trimmed) {
+            return date
+        }
+
+        return nil
+    }
+
+    // MARK: - Friendly date + time
+
+    /// Formats a local instant into friendly buckets relative to `now`:
+    /// - Today: `"7:16 PM"` (or `"Today 7:16 PM"` when `includeTodayLabel` is true)
+    /// - Yesterday / Tomorrow (same year): `"Yesterday 7:16 PM"` / `"Tomorrow 2 PM"`
+    /// - Within ±6 calendar days (same year): `"Thursday 2 PM"`
+    /// - Beyond ±6 calendar days (same year): `"Dec 28, 2 PM"`
+    /// - Different calendar year: `"Jan 2, 2027, 2 PM"`
+    ///
+    /// Calendar-day buckets remain stable across daylight-saving transitions.
+    static func format(
+        _ date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        includeTodayLabel: Bool = false
+    ) -> String {
+        let dayDelta = calendar.dateComponents(
+            [.day],
+            from: calendar.startOfDay(for: now),
+            to: calendar.startOfDay(for: date)
+        ).day ?? 0
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        let formatter = makeFormatter(calendar: calendar)
+
+        if dayDelta == 0 {
+            formatter.dateFormat = includeTodayLabel ? "'Today' h:mm a" : "h:mm a"
+            return formatter.string(from: date)
+        }
+
+        let time = calendar.component(.minute, from: date) == 0 ? "h a" : "h:mm a"
+        if !sameYear {
+            formatter.dateFormat = "MMM d, yyyy, " + time
+        } else if dayDelta == -1 {
+            formatter.dateFormat = "'Yesterday' " + time
+        } else if dayDelta == 1 {
+            formatter.dateFormat = "'Tomorrow' " + time
+        } else if (-6 ... -2).contains(dayDelta) || (2 ... 6).contains(dayDelta) {
+            formatter.dateFormat = "EEEE " + time
+        } else {
+            formatter.dateFormat = "MMM d, " + time
+        }
+        return formatter.string(from: date)
+    }
+
+    static func format(
+        epochSeconds: Int?,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        includeTodayLabel: Bool = false
+    ) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return format(date, now: now, calendar: calendar, includeTodayLabel: includeTodayLabel)
+    }
+
+    static func format(
+        epochSeconds: Int64?,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        includeTodayLabel: Bool = false
+    ) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return format(date, now: now, calendar: calendar, includeTodayLabel: includeTodayLabel)
+    }
+
+    static func format(
+        _ raw: String?,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        includeTodayLabel: Bool = false
+    ) -> String? {
+        guard let raw, let date = parse(raw) else { return nil }
+        return format(date, now: now, calendar: calendar, includeTodayLabel: includeTodayLabel)
+    }
+
+    /// Formats a raw timestamp string for display, falling back to `raw` only if
+    /// the input cannot be parsed as an instant.
+    static func display(
+        _ raw: String,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        includeTodayLabel: Bool = false
+    ) -> String {
+        format(raw, now: now, calendar: calendar, includeTodayLabel: includeTodayLabel) ?? raw
+    }
+
+    // MARK: - Date-only
+
+    /// Short local date omitting the current year (`"Dec 28"`), adding the year
+    /// only when it differs from `now`'s year (`"Jan 2, 2027"`).
+    static func dateOnly(
+        _ date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = sameYear ? "MMM d" : "MMM d, yyyy"
+        return formatter.string(from: date)
+    }
+
+    static func dateOnly(
+        epochSeconds: Int?,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return dateOnly(date, now: now, calendar: calendar)
+    }
+
+    static func dateOnly(
+        epochSeconds: Int64?,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return dateOnly(date, now: now, calendar: calendar)
+    }
+
+    static func dateOnly(
+        _ raw: String?,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        guard let raw, let date = parse(raw) else { return nil }
+        return dateOnly(date, now: now, calendar: calendar)
+    }
+
+    // MARK: - Relative (past and future)
+
+    /// Relative phrasing for recency (`"just now"`, `"4 min ago"`, `"2h ago"`,
+    /// `"3d ago"`) and countdowns (`"in 30s"`, `"in 15 min"`, `"in 3 hours"`,
+    /// `"in 2 days"`).
+    static func relative(_ date: Date, now: Date = Date()) -> String {
+        relative(elapsedSeconds: Int(now.timeIntervalSince(date)))
+    }
+
+    /// Formats an elapsed-seconds delta (`now - date`): positive for past
+    /// instants, negative for future instants.
+    static func relative(elapsedSeconds seconds: Int) -> String {
+        if abs(seconds) < 5 { return "just now" }
+        if seconds > 0 {
+            if seconds < 90 { return "\(seconds)s ago" }
+            let minutes = seconds / 60
+            if minutes < 60 { return "\(minutes) min ago" }
+            let hours = minutes / 60
+            if hours < 24 { return "\(hours)h ago" }
+            return "\(hours / 24)d ago"
+        }
+        let ahead = -seconds
+        if ahead < 90 { return "in \(ahead)s" }
+        let minutes = ahead / 60
+        if minutes < 60 { return "in \(minutes) min" }
+        let hours = minutes / 60
+        if hours < 24 {
+            return hours == 1 ? "in 1 hour" : "in \(hours) hours"
+        }
+        let days = hours / 24
+        return days == 1 ? "in 1 day" : "in \(days) days"
+    }
+
+    static func relative(epochSeconds: Int?, now: Date = Date()) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return relative(date, now: now)
+    }
+
+    static func relative(epochSeconds: Int64?, now: Date = Date()) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return relative(date, now: now)
+    }
+
+    static func relative(_ raw: String?, now: Date = Date()) -> String? {
+        guard let raw, let date = parse(raw) else { return nil }
+        return relative(date, now: now)
+    }
+
+    // MARK: - Exact local hover tooltip
+
+    /// Exact local timestamp for `.help(...)` tooltips, including year, seconds,
+    /// and UTC offset: `"Dec 17, 2026 at 2:05:37 PM GMT-06:00"`.
+    static func absolute(_ date: Date, calendar: Calendar = .current) -> String {
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = "MMM d, yyyy 'at' h:mm:ss a OOOO"
+        return formatter.string(from: date)
+    }
+
+    static func absolute(epochSeconds: Int?, calendar: Calendar = .current) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return absolute(date, calendar: calendar)
+    }
+
+    static func absolute(epochSeconds: Int64?, calendar: Calendar = .current) -> String? {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
+        return absolute(date, calendar: calendar)
+    }
+
+    static func absolute(_ raw: String?, calendar: Calendar = .current) -> String? {
+        guard let raw, let date = parse(raw) else { return nil }
+        return absolute(date, calendar: calendar)
+    }
+
+    // MARK: - Helpers
+
+    private static func makeFormatter(calendar: Calendar) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        return formatter
+    }
+
+    private static func isDecimalEpochString(_ value: String) -> Bool {
+        var sawDigit = false
+        var sawDot = false
+        for scalar in value.unicodeScalars {
+            if scalar >= "0" && scalar <= "9" {
+                sawDigit = true
+            } else if scalar == ".", !sawDot, sawDigit {
+                sawDot = true
+            } else {
+                return false
+            }
+        }
+        return sawDigit && !value.hasSuffix(".")
+    }
+
+    /// Truncates sub-millisecond fractional digits (e.g. Rust chrono nanosecond
+    /// RFC 3339 strings) to 3 digits so `ISO8601DateFormatter` parses them reliably.
+    private static func normalizeFractionalSeconds(_ raw: String) -> String {
+        guard let dotIndex = raw.firstIndex(of: ".") else { return raw }
+        let afterDot = raw.index(after: dotIndex)
+        var endDigits = afterDot
+        while endDigits < raw.endIndex, raw[endDigits].isASCII, raw[endDigits].isNumber {
+            endDigits = raw.index(after: endDigits)
+        }
+        let digitCount = raw.distance(from: afterDot, to: endDigits)
+        guard digitCount > 3 else { return raw }
+        let truncatedEnd = raw.index(afterDot, offsetBy: 3)
+        return String(raw[..<truncatedEnd]) + String(raw[endDigits...])
+    }
+
+    private static func parseSQLiteUTC(_ raw: String) -> Date? {
+        guard raw.count == 19 || raw.count == 23 else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = raw.count == 23 ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: raw)
+    }
+}

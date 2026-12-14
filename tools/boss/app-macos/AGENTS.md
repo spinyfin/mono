@@ -16,3 +16,22 @@ Surfaces to use, in order of preference:
 - **Log only** — for a condition the user can neither act on nor benefit from seeing (transport retries already go through `appendSystemMessage`).
 
 Enforcement: `ReportOnlyAlertScanTests` (via `Tests/BossTests/scan_for_report_only_alerts.sh`, run as a Bazel build action over `Sources/`) fails on any SwiftUI `.alert(isPresented:)` or `NSAlert` with fewer than two buttons, and on any `.alert` bound to `workErrorMessage`. A one-button alert is a report, not a decision. The scan does not live in `checkleft`: its line-scoped `text/forbidden-pattern` check cannot see an alert's action block, and an alert's title does not reliably say whether it is a decision, so a regex lint would flag confirmations or miss reports. Do not work around the scan by adding a second throwaway button to a report; move the message to one of the surfaces above.
+
+## Friendly local dates and times
+
+**Every user-visible date and time in the Boss macOS app must be friendly and in the user's local time zone — never UTC, raw ISO-8601, epoch seconds, or showing the current year.**
+
+Format rules:
+
+- **Today** — time only (`"7:16 PM"`, or `"Today 7:16 PM"` where surrounding context needs the day label).
+- **Yesterday / Tomorrow** — `"Yesterday 7:16 PM"` / `"Tomorrow 2 PM"`.
+- **Within ±6 days** — weekday and local time (`"Thursday 2 PM"`, `"Friday 4:04 PM"`).
+- **Beyond ±6 days (same year)** — short date and local time without the year (`"Dec 28, 2 PM"`).
+- **Different year** — include the year only when it differs from the current year (`"Jan 2, 2027, 2 PM"`).
+- **Date-only** — short month and day without the current year (`"Dec 28"`), adding the year only when it differs (`"Jan 2, 2027"`).
+- **Recency and countdowns** — relative phrasing (`"just now"`, `"4 min ago"`, `"2h ago"`, `"in 3 hours"`).
+- **Hover detail** — attach `.help(...)` with the exact local timestamp including seconds and UTC offset (`"Dec 17, 2026 at 2:05:37 PM GMT-06:00"`) so precision is always one hover away without cluttering the UI.
+
+**`FriendlyDate` (`Sources/FriendlyDate.swift`) is the sole UI date/time formatter.** Do not write ad-hoc `DateFormatter` / `ISO8601DateFormatter` instances or slice ISO-8601 strings in views; route every user-visible timestamp through `FriendlyDate` and extend it if a new display shape is needed.
+
+**Engine-composed display text must carry structured timestamps** (epoch seconds or ISO-8601/RFC 3339 fields) rather than baking UTC strings, raw ISO timestamps, or pre-formatted dates into engine-authored prose, so the macOS app always formats instants in the user's local calendar and time zone.

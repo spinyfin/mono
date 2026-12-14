@@ -342,7 +342,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         let resets = dateFrom("2026-08-21T16:04:00-05:00")
         var r = reading(percent: 3)
         r.resetsAtEpochS = Int(resets.timeIntervalSince1970)
-        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Friday 4:04pm")
+        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Friday 4:04 PM")
     }
 
     /// Beyond the coming week: a plain date, in one consistent style —
@@ -354,7 +354,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         let resets = dateFrom("2026-08-25T18:59:00-05:00")
         var r = reading(percent: 3)
         r.resetsAtEpochS = Int(resets.timeIntervalSince1970)
-        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Aug 25, 6:59pm")
+        XCTAssertEqual(r.resetsText(now: now, calendar: calendar), "resets Aug 25, 6:59 PM")
     }
 
     func testFriendlyResetDateBuckets() {
@@ -363,13 +363,13 @@ final class DriverQuotaSectionTests: XCTestCase {
         let now = dateFrom("2026-12-14T09:00:00-06:00")
         let cases = [
             ("2026-12-14T10:55:00-06:00", "10:55 AM"),
-            ("2026-12-15T14:00:00-06:00", "Tomorrow 2pm"),
-            ("2026-12-17T14:00:00-06:00", "Thursday 2pm"),
-            ("2026-12-21T14:00:00-06:00", "Monday 2pm"),
-            ("2026-12-22T14:05:00-06:00", "Dec 22, 2:05pm"),
-            ("2026-12-28T14:00:00-06:00", "Dec 28, 2pm"),
-            ("2027-01-02T14:00:00-06:00", "Jan 2, 2027, 2pm"),
-            ("2026-12-13T14:00:00-06:00", "Dec 13, 2pm"),
+            ("2026-12-15T14:00:00-06:00", "Tomorrow 2 PM"),
+            ("2026-12-17T14:00:00-06:00", "Thursday 2 PM"),
+            ("2026-12-21T14:00:00-06:00", "Dec 21, 2 PM"),
+            ("2026-12-22T14:05:00-06:00", "Dec 22, 2:05 PM"),
+            ("2026-12-28T14:00:00-06:00", "Dec 28, 2 PM"),
+            ("2027-01-02T14:00:00-06:00", "Jan 2, 2027, 2 PM"),
+            ("2026-12-13T14:00:00-06:00", "Yesterday 2 PM"),
         ]
         for (instant, expected) in cases {
             XCTAssertEqual(DriverQuotaReading.formattedResetInstant(dateFrom(instant),
@@ -382,9 +382,9 @@ final class DriverQuotaSectionTests: XCTestCase {
         calendar.timeZone = TimeZone(identifier: "America/Chicago")!
         // A 23-hour day still counts as tomorrow, and UTC dates are not local dates.
         XCTAssertEqual(DriverQuotaReading.formattedResetInstant(dateFrom("2026-03-09T04:30:00Z"),
-            now: dateFrom("2026-03-07T23:30:00-06:00"), calendar: calendar), "Tomorrow 11:30pm")
+            now: dateFrom("2026-03-07T23:30:00-06:00"), calendar: calendar), "Tomorrow 11:30 PM")
         XCTAssertEqual(DriverQuotaReading.formattedResetInstant(dateFrom("2027-01-01T14:00:00-06:00"),
-            now: dateFrom("2026-12-31T09:00:00-06:00"), calendar: calendar), "Jan 1, 2027, 2pm")
+            now: dateFrom("2026-12-31T09:00:00-06:00"), calendar: calendar), "Jan 1, 2027, 2 PM")
     }
 
     func testRowResetAndPauseUseTheSameFriendlyText() {
@@ -438,6 +438,13 @@ final class DriverQuotaSectionTests: XCTestCase {
             snap.checkedText(now: Date(timeIntervalSince1970: 1_787_000_600)),
             "Checked 10 min ago"
         )
+    }
+
+    func testRefreshAheadOfPaneClockShowsJustNow() {
+        let snap = snapshot(["generated_at_epoch_s": 1_787_000_030])
+        XCTAssertEqual(snap.footerText(now: Date(timeIntervalSince1970: 1_787_000_000)),
+            "Checked just now")
+        XCTAssertEqual(DriverQuotaSnapshot.ageText(seconds: -30), "just now")
     }
 
     func testDecodeReadsPendingDrivers() {

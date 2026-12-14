@@ -123,7 +123,10 @@ struct WorkNavigatorActivity: View {
     private var reasonBanner: some View {
         if let wait = projection?.reason.wait {
             if let at = wait.at {
-                Text("Not before \(at)").font(.caption).foregroundStyle(.secondary)
+                Text("Not before \(FriendlyDate.display(at))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help(FriendlyDate.absolute(at) ?? "")
             }
             if let blocker = wait.blocker, let task = model.task(withID: blocker) {
                 Button("Blocked by \(task.name)") {
@@ -156,8 +159,11 @@ struct WorkNavigatorActivity: View {
     @ViewBuilder
     private var landedBody: some View {
         if let evidence = projection?.mergeEvidence {
-            Text(evidence.mergedAt.map { "Merged \($0)" } ?? "Merge observed \(evidence.observedAt)")
+            let timestamp = evidence.mergedAt ?? evidence.observedAt
+            let label = evidence.mergedAt != nil ? "Merged" : "Merge observed"
+            Text("\(label) \(FriendlyDate.display(timestamp))")
                 .font(.callout)
+                .help(FriendlyDate.absolute(timestamp) ?? "")
         }
         Text("This attempt is complete. File a follow-up for new work.")
             .font(.caption)

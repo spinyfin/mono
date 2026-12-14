@@ -20,6 +20,8 @@ enum BossDriverQuotaCapture {
             Form {
                 if CommandLine.arguments.contains("--capture-quota-dates") {
                     dateRows
+                } else if CommandLine.arguments.contains("--capture-quota-recency") {
+                    recencyRows
                 } else {
                     DriverQuotaSection()
                 }
@@ -52,6 +54,31 @@ enum BossDriverQuotaCapture {
                     outcome: .reading(DriverQuotaReading(usedPercent: 100, window: .weekly,
                         resetsAtEpochS: Int(reset.timeIntervalSince1970), source: "capture fixture"))),
                     now: now, checking: false)
+            }
+        }
+    }
+
+    private static var recencyRows: some View {
+        let now = Date(timeIntervalSince1970: 1_787_000_000)
+        let snapshot = DriverQuotaSnapshot.decode(["generated_at_epoch_s": 1_787_000_030])
+        let boundaries: [Int] = [3540, 3600, 5340, 5400, 82800, 86400, 126000, 129600]
+        return Group {
+            Section("Quota refreshed between clock ticks") {
+                Text(snapshot.footerText(now: now))
+                DriverQuotaRow(entry: DriverQuotaEntry(driver: "claude",
+                    observedAtEpochS: 1_787_000_030,
+                    outcome: .reading(DriverQuotaReading(usedPercent: 7, window: .weekly,
+                        source: "capture fixture"))), now: now, checking: false)
+                DriverQuotaRow(entry: DriverQuotaEntry(driver: "codex",
+                    observedAtEpochS: 1_787_000_030,
+                    outcome: .unavailable(kind: .timeout, reason: "No response")),
+                    now: now, checking: false)
+            }
+            Section("Relative time boundaries · past / future") {
+                ForEach(boundaries, id: \.self) { seconds in
+                    LabeledContent("\(seconds / 60) minutes",
+                        value: "\(FriendlyDate.relative(elapsedSeconds: seconds)) / \(FriendlyDate.relative(elapsedSeconds: -seconds))")
+                }
             }
         }
     }

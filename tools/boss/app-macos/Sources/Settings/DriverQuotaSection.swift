@@ -337,43 +337,15 @@ extension DriverQuotaReading {
     }
 
     /// Friendly local dates shared by resets, pause badges and explanations.
-    /// Calendar-day buckets remain stable across daylight-saving transitions.
+    /// Delegates to `FriendlyDate` so Driver Quota stays aligned with every
+    /// other macOS timestamp surface.
     static func formattedResetInstant(_ date: Date, now: Date, calendar: Calendar = .current) -> String {
-        let daysAhead = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
-            to: calendar.startOfDay(for: date)).day ?? 0
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        if daysAhead == 0 {
-            formatter.dateFormat = "h:mm a"
-            return formatter.string(from: date)
-        }
-        formatter.amSymbol = "am"
-        formatter.pmSymbol = "pm"
-        let time = calendar.component(.minute, from: date) == 0 ? "ha" : "h:mma"
-        if !sameYear {
-            formatter.dateFormat = "MMM d, yyyy, " + time
-        } else if daysAhead == 1 {
-            formatter.dateFormat = "'Tomorrow' " + time
-        } else if (2...7).contains(daysAhead) {
-            formatter.dateFormat = "EEEE " + time
-        } else {
-            formatter.dateFormat = "MMM d, " + time
-        }
-        return formatter.string(from: date)
+        FriendlyDate.format(date, now: now, calendar: calendar)
     }
 
     /// Exact local timestamp for hover details, including seconds and UTC offset.
     static func absoluteResetInstant(_ epoch: Int?, calendar: Calendar = .current) -> String? {
-        guard let epoch, epoch > 0 else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "MMM d, yyyy 'at' h:mm:ss a OOOO"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+        FriendlyDate.absolute(epochSeconds: epoch, calendar: calendar)
     }
 
 }
@@ -394,13 +366,8 @@ extension DriverQuotaSnapshot {
     }
 
     static func ageText(seconds: Int) -> String {
-        if seconds < 5 { return "just now" }
-        if seconds < 90 { return "\(seconds)s ago" }
-        let minutes = seconds / 60
-        if minutes < 90 { return "\(minutes) min ago" }
-        let hours = minutes / 60
-        if hours < 36 { return "\(hours)h ago" }
-        return "\(hours / 24)d ago"
+        // Observations can arrive after the pane’s last clock tick.
+        FriendlyDate.relative(elapsedSeconds: max(0, seconds))
     }
 }
 
@@ -464,6 +431,7 @@ struct DriverQuotaSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(FriendlyDate.absolute(epochSeconds: chatModel.driverQuota.generatedAtEpochS) ?? "")
                 if chatModel.driverQuota.refreshThrottled && chatModel.driverQuota.refreshResult == nil {
                     Text("· refresh declined, checked very recently")
                         .font(.caption)
@@ -668,6 +636,7 @@ struct DriverQuotaRow: View {
             if case .unavailable(_, let reason) = entry.outcome {
                 Text("\(reason) · tried \(observedText)")
                     .font(.caption).foregroundStyle(.orange)
+                    .help(FriendlyDate.absolute(epochSeconds: entry.observedAtEpochS) ?? "")
             }
             if case .notTracked = entry.outcome {
                 Text("Budget is enforced on AWS; no quota probe is available.")
@@ -695,6 +664,7 @@ struct DriverQuotaRow: View {
                     }
                     if case .reading(let reading) = entry.outcome {
                         Text("Read \(observedText) · \(reading.source)")
+                            .help(FriendlyDate.absolute(epochSeconds: entry.observedAtEpochS) ?? "")
                         if let reason = reading.displayOnlyReason {
                             Text(reason)
                         }
