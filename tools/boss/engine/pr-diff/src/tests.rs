@@ -4,30 +4,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use boss_github::pr_files::{PrComparisonMetadata, PrFileInventoryEntry};
+use boss_github::pr_files::{PrComparisonRevision, PrFileInventoryEntry};
 use boss_http_retry::RetryPolicy;
 use boss_protocol::{PrDiffFileStatus, PrDiffPatchOmissionReason};
 use tokio::sync::{Barrier, Notify};
 
 use super::*;
 
-const PR_URL: &str = "https://github.com/spinyfin/mono/pull/42";
-const SAMPLE_PATCH: &str = "@@ -1,2 +1,3 @@\n line1\n-old\n+new\n+added";
+pub(super) const PR_URL: &str = "https://github.com/spinyfin/mono/pull/42";
+pub(super) const SAMPLE_PATCH: &str = "@@ -1,2 +1,3 @@\n line1\n-old\n+new\n+added";
 
-fn sample_meta(base_sha: &str, head_sha: &str, changed_files: u64) -> PrComparisonMetadata {
-    PrComparisonMetadata::builder()
-        .number(42)
-        .title("Sample PR")
-        .base_repository("spinyfin/mono")
-        .head_repository("spinyfin/mono")
-        .head_ref_name("feature")
-        .base_sha(base_sha)
-        .head_sha(head_sha)
-        .changed_files(changed_files)
-        .build()
+pub(super) fn sample_meta(base_sha: &str, head_sha: &str, changed_files: u64) -> PrComparisonRevision {
+    PrComparisonRevision {
+        base_sha: base_sha.to_owned(),
+        head_sha: head_sha.to_owned(),
+        changed_files,
+    }
 }
 
-fn sample_file(path: &str, patch: Option<&str>, additions: u64, deletions: u64) -> PrFileInventoryEntry {
+pub(super) fn sample_file(path: &str, patch: Option<&str>, additions: u64, deletions: u64) -> PrFileInventoryEntry {
     PrFileInventoryEntry::builder()
         .filename(path)
         .status("modified")
@@ -38,13 +33,13 @@ fn sample_file(path: &str, patch: Option<&str>, additions: u64, deletions: u64) 
 }
 
 struct FakeState {
-    metadata_script: VecDeque<Result<PrComparisonMetadata, PrDiffApiError>>,
+    metadata_script: VecDeque<Result<PrComparisonRevision, PrDiffApiError>>,
     files_script: VecDeque<Result<Vec<PrFileInventoryEntry>, PrDiffApiError>>,
-    default_metadata: PrComparisonMetadata,
+    default_metadata: PrComparisonRevision,
     default_files: Vec<PrFileInventoryEntry>,
 }
 
-struct FakeSource {
+pub(super) struct FakeSource {
     state: Mutex<FakeState>,
     metadata_calls: AtomicUsize,
     files_calls: AtomicUsize,
@@ -52,7 +47,7 @@ struct FakeSource {
 }
 
 impl FakeSource {
-    fn new(meta: PrComparisonMetadata, files: Vec<PrFileInventoryEntry>) -> Arc<Self> {
+    pub(super) fn new(meta: PrComparisonRevision, files: Vec<PrFileInventoryEntry>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(FakeState {
                 metadata_script: VecDeque::new(),
@@ -66,17 +61,17 @@ impl FakeSource {
         })
     }
 
-    fn set_state(&self, meta: PrComparisonMetadata, files: Vec<PrFileInventoryEntry>) {
+    fn set_state(&self, meta: PrComparisonRevision, files: Vec<PrFileInventoryEntry>) {
         let mut state = self.state.lock().unwrap();
         state.default_metadata = meta;
         state.default_files = files;
     }
 
-    fn push_metadata(&self, item: Result<PrComparisonMetadata, PrDiffApiError>) {
+    fn push_metadata(&self, item: Result<PrComparisonRevision, PrDiffApiError>) {
         self.state.lock().unwrap().metadata_script.push_back(item);
     }
 
-    fn push_files(&self, item: Result<Vec<PrFileInventoryEntry>, PrDiffApiError>) {
+    pub(super) fn push_files(&self, item: Result<Vec<PrFileInventoryEntry>, PrDiffApiError>) {
         self.state.lock().unwrap().files_script.push_back(item);
     }
 
@@ -84,14 +79,14 @@ impl FakeSource {
         self.metadata_calls.load(Ordering::SeqCst)
     }
 
-    fn files_calls(&self) -> usize {
+    pub(super) fn files_calls(&self) -> usize {
         self.files_calls.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
 impl PrDiffSource for FakeSource {
-    async fn fetch_metadata(&self, _pr: &CanonicalPrId) -> Result<PrComparisonMetadata, PrDiffApiError> {
+    async fn fetch_metadata(&self, _pr: &CanonicalPrId) -> Result<PrComparisonRevision, PrDiffApiError> {
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
         let mut state = self.state.lock().unwrap();
         if let Some(next) = state.metadata_script.pop_front() {
@@ -100,7 +95,11 @@ impl PrDiffSource for FakeSource {
         Ok(state.default_metadata.clone())
     }
 
-    async fn fetch_files(&self, _pr: &CanonicalPrId) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError> {
+    async fn fetch_files(
+        &self,
+        _pr: &CanonicalPrId,
+        revision: &PrComparisonRevision,
+    ) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError> {
         self.files_calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.files_gate.lock().unwrap().clone();
         if let Some((entered, release)) = gate {
@@ -109,9 +108,9 @@ impl PrDiffSource for FakeSource {
         }
         let mut state = self.state.lock().unwrap();
         if let Some(next) = state.files_script.pop_front() {
-            return next;
+            return next.map(|files| bind_fixture(files, &revision.head_sha));
         }
-        Ok(state.default_files.clone())
+        Ok(bind_fixture(state.default_files.clone(), &revision.head_sha))
     }
 }
 
@@ -379,7 +378,7 @@ async fn classifies_binary_oversized_truncated_and_renamed_files() {
             .deletions(1)
             .patch("@@ -1,1 +1,1 @@\n-a\n+b")
             .build(),
-        // Pure rename (0/0, no patch -> no omission reason)
+        // Patchless rename: content type cannot be inferred from line counts.
         PrFileInventoryEntry::builder()
             .filename("src/moved.rs")
             .previous_filename("src/orig.rs")
@@ -411,7 +410,10 @@ async fn classifies_binary_oversized_truncated_and_renamed_files() {
 
     assert_eq!(diff.files[0].status, PrDiffFileStatus::Added);
     assert_eq!(diff.files[0].patch, None);
-    assert_eq!(diff.files[0].omission_reason, Some(PrDiffPatchOmissionReason::Binary));
+    assert_eq!(
+        diff.files[0].omission_reason,
+        Some(PrDiffPatchOmissionReason::NoTextPatch)
+    );
 
     assert_eq!(diff.files[1].status, PrDiffFileStatus::Modified);
     assert_eq!(diff.files[1].patch, None);
@@ -440,7 +442,10 @@ async fn classifies_binary_oversized_truncated_and_renamed_files() {
     assert_eq!(diff.files[5].status, PrDiffFileStatus::Renamed);
     assert_eq!(diff.files[5].previous_path.as_deref(), Some("src/orig.rs"));
     assert_eq!(diff.files[5].patch, None);
-    assert_eq!(diff.files[5].omission_reason, None);
+    assert_eq!(
+        diff.files[5].omission_reason,
+        Some(PrDiffPatchOmissionReason::NoTextPatch)
+    );
 
     assert_eq!(diff.files[6].status, PrDiffFileStatus::Deleted);
     assert_eq!(diff.files[6].patch.as_deref(), Some("@@ -1,1 +0,0 @@\n-gone"));
@@ -539,4 +544,13 @@ fn cache_evicts_lru_entries_by_count_and_bytes() {
     tiny_cache.insert(mk(1));
     assert_eq!(tiny_cache.len(), 0);
     assert_eq!(tiny_cache.total_bytes(), 0);
+}
+
+fn bind_fixture(mut files: Vec<PrFileInventoryEntry>, head: &str) -> Vec<PrFileInventoryEntry> {
+    for file in &mut files {
+        if file.contents_ref.is_none() {
+            file.contents_ref = Some(head.to_owned());
+        }
+    }
+    files
 }

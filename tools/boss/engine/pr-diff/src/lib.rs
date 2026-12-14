@@ -19,6 +19,10 @@
 //!      with at most 100 changed files, with pagination only when a PR exceeds
 //!      100 files so complete file coverage is preserved (unlike the compare
 //!      endpoint, which caps `files[]` at 300).
+//!      Contents URL refs bind non-deleted entries to the head. Removed entries
+//!      instead carry a base ref: verify that ref, then walk SHA-pinned head
+//!      directories to prove each path absent (one extra read per distinct
+//!      ancestor directory, shared across deletions in the fetch).
 //!   3. 1 post-fetch metadata verification request (`pulls/{number}`) to verify
 //!      that `head_sha`, `base_sha`, and `changed_files` did not shift while
 //!      reading the PR-number-addressed `/files` endpoint. If a concurrent push
@@ -27,6 +31,7 @@
 //!      [`PrDiffError::ConcurrentChange`] rather than mislabeling content with
 //!      the wrong comparison.
 
+mod binding;
 mod cache;
 
 use std::collections::HashMap;
@@ -36,9 +41,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use boss_engine_unified_patch::ExpectedCounts;
 use boss_engine_utils::epoch_time::now_epoch_secs;
-use boss_github::gh_runner::gh_output;
+use boss_engine_utils::iso8601::format_epoch_iso8601;
 use boss_github::pr_files::{
-    PrComparisonMetadata, PrFileInventoryEntry, parse_paginated_pr_file_inventory, parse_pr_comparison_metadata,
+    PrComparisonRevision, PrFetchError, PrFileInventoryEntry, fetch_pr_files_json, fetch_pr_metadata_json,
+    parse_paginated_pr_file_inventory, parse_pr_comparison_revision,
 };
 use boss_github::pr_url::parse_pr_url_parts;
 use boss_http_retry::{RetryPolicy, backoff_delay, jitter};
@@ -173,10 +179,15 @@ impl From<PrDiffApiError> for PrDiffError {
 #[async_trait]
 pub trait PrDiffSource: Send + Sync {
     /// Fetch current PR comparison metadata (`base_sha`, `head_sha`, `changed_files`).
-    async fn fetch_metadata(&self, pr: &CanonicalPrId) -> Result<PrComparisonMetadata, PrDiffApiError>;
+    async fn fetch_metadata(&self, pr: &CanonicalPrId) -> Result<PrComparisonRevision, PrDiffApiError>;
 
-    /// Fetch the complete paginated changed-file inventory for the PR.
-    async fn fetch_files(&self, pr: &CanonicalPrId) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError>;
+    /// Fetch the complete paginated inventory. Bind each entry to the requested
+    /// head through its Contents URL or an immutable deletion-absence check.
+    async fn fetch_files(
+        &self,
+        pr: &CanonicalPrId,
+        revision: &PrComparisonRevision,
+    ) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError>;
 }
 
 /// Production [`PrDiffSource`] backed by `gh api` via [`boss_github::gh_runner::gh_output`].
@@ -184,40 +195,34 @@ pub struct GhPrDiffSource;
 
 #[async_trait]
 impl PrDiffSource for GhPrDiffSource {
-    async fn fetch_metadata(&self, pr: &CanonicalPrId) -> Result<PrComparisonMetadata, PrDiffApiError> {
-        let endpoint = format!("repos/{}/{}/pulls/{}", pr.owner, pr.repo, pr.number);
-        let output = gh_output(&["api", "-H", "Cache-Control: no-cache", &endpoint])
+    async fn fetch_metadata(&self, pr: &CanonicalPrId) -> Result<PrComparisonRevision, PrDiffApiError> {
+        let value = fetch_pr_metadata_json(&pr.canonical_url)
             .await
-            .map_err(classify_io_error)?;
-        if !output.status.success() {
-            return Err(classify_stderr(&String::from_utf8_lossy(&output.stderr)));
-        }
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|err| {
-            PrDiffApiError::new(
-                PrDiffApiErrorKind::InvalidResponse,
-                format!("failed to parse `gh api {endpoint}` JSON: {err}"),
-            )
-        })?;
-        parse_pr_comparison_metadata(&value)
+            .map_err(classify_fetch_error)?;
+        parse_pr_comparison_revision(&value)
             .map_err(|err| PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, err.to_string()))
     }
 
-    async fn fetch_files(&self, pr: &CanonicalPrId) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError> {
-        let endpoint = format!("repos/{}/{}/pulls/{}/files?per_page=100", pr.owner, pr.repo, pr.number);
-        let output = gh_output(&["api", "--paginate", "--slurp", &endpoint])
+    async fn fetch_files(
+        &self,
+        pr: &CanonicalPrId,
+        revision: &PrComparisonRevision,
+    ) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError> {
+        let value = fetch_pr_files_json(&format!("{}/{}", pr.owner, pr.repo), pr.number)
             .await
-            .map_err(classify_io_error)?;
-        if !output.status.success() {
-            return Err(classify_stderr(&String::from_utf8_lossy(&output.stderr)));
-        }
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|err| {
-            PrDiffApiError::new(
-                PrDiffApiErrorKind::InvalidResponse,
-                format!("failed to parse paginated `gh api {endpoint}` JSON: {err}"),
-            )
-        })?;
-        parse_paginated_pr_file_inventory(&value)
-            .map_err(|err| PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, err.to_string()))
+            .map_err(classify_fetch_error)?;
+        let mut files = parse_paginated_pr_file_inventory(&value)
+            .map_err(|err| PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, err.to_string()))?;
+        binding::bind_deletions(pr, revision, &mut files).await?;
+        Ok(files)
+    }
+}
+
+fn classify_fetch_error(err: PrFetchError) -> PrDiffApiError {
+    match err {
+        PrFetchError::Io(err) => classify_io_error(err),
+        PrFetchError::Stderr(stderr) => classify_stderr(&stderr),
+        PrFetchError::InvalidResponse(message) => PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, message),
     }
 }
 
@@ -428,7 +433,7 @@ impl PrDiffService {
                     .pr_url(pr.canonical_url.clone())
                     .base_sha(current_meta.base_sha)
                     .head_sha(current_meta.head_sha)
-                    .fetched_at(now_epoch_secs().to_string())
+                    .fetched_at(format_epoch_iso8601(now_epoch_secs()))
                     .files(Vec::new())
                     .build();
                 self.cache
@@ -438,10 +443,13 @@ impl PrDiffService {
                 return Ok(diff);
             }
 
-            let raw_files = self.fetch_files_with_retry(pr).await?;
+            let raw_files = self.fetch_files_with_retry(pr, &current_meta).await?;
             let after_meta = self.fetch_metadata_with_retry(pr).await?;
 
-            if after_meta.head_sha != current_meta.head_sha
+            if raw_files
+                .iter()
+                .any(|file| file.contents_ref.as_deref() != Some(current_meta.head_sha.as_str()))
+                || after_meta.head_sha != current_meta.head_sha
                 || after_meta.base_sha != current_meta.base_sha
                 || after_meta.changed_files != current_meta.changed_files
             {
@@ -484,7 +492,7 @@ impl PrDiffService {
                 .pr_url(pr.canonical_url.clone())
                 .base_sha(current_meta.base_sha)
                 .head_sha(current_meta.head_sha)
-                .fetched_at(now_epoch_secs().to_string())
+                .fetched_at(format_epoch_iso8601(now_epoch_secs()))
                 .files(files)
                 .build();
 
@@ -501,12 +509,16 @@ impl PrDiffService {
         })
     }
 
-    async fn fetch_metadata_with_retry(&self, pr: &CanonicalPrId) -> Result<PrComparisonMetadata, PrDiffError> {
+    async fn fetch_metadata_with_retry(&self, pr: &CanonicalPrId) -> Result<PrComparisonRevision, PrDiffError> {
         self.run_with_retry(|| self.source.fetch_metadata(pr)).await
     }
 
-    async fn fetch_files_with_retry(&self, pr: &CanonicalPrId) -> Result<Vec<PrFileInventoryEntry>, PrDiffError> {
-        self.run_with_retry(|| self.source.fetch_files(pr)).await
+    async fn fetch_files_with_retry(
+        &self,
+        pr: &CanonicalPrId,
+        revision: &PrComparisonRevision,
+    ) -> Result<Vec<PrFileInventoryEntry>, PrDiffError> {
+        self.run_with_retry(|| self.source.fetch_files(pr, revision)).await
     }
 
     async fn run_with_retry<T, F, Fut>(&self, mut op: F) -> Result<T, PrDiffError>
@@ -570,12 +582,10 @@ fn convert_file_entry(entry: PrFileInventoryEntry, max_patch_bytes: usize) -> Pr
                 // GitHub reports line additions/deletions for large text files
                 // even when it omits the inline `patch` payload.
                 (None, Some(PrDiffPatchOmissionReason::Oversized))
-            } else if status == PrDiffFileStatus::Renamed {
-                // Pure rename with 0 additions and 0 deletions has no text hunks.
-                (None, None)
             } else {
-                // GitHub omits `patch` with 0/0 counts for binary files.
-                (None, Some(PrDiffPatchOmissionReason::Binary))
+                // Zero line counts cannot distinguish binary edits, pure renames,
+                // empty text files, and mode-only changes.
+                (None, Some(PrDiffPatchOmissionReason::NoTextPatch))
             }
         }
     };
@@ -593,3 +603,6 @@ fn convert_file_entry(entry: PrFileInventoryEntry, max_patch_bytes: usize) -> Pr
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod regression_tests;

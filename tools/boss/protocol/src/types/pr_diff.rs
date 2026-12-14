@@ -21,6 +21,9 @@ pub enum PrDiffFileStatus {
 pub enum PrDiffPatchOmissionReason {
     /// File is binary or non-UTF-8; GitHub provides no text patch.
     Binary,
+    /// GitHub provided no text patch; the content type is unknown (also used
+    /// for empty text files, pure renames, and mode-only changes).
+    NoTextPatch,
     /// Patch exceeded GitHub's inline patch size limit or Boss's per-file
     /// size cap.
     Oversized,
@@ -51,6 +54,7 @@ pub struct PrDiffFile {
 pub struct PrDiffView {
     pub pr_url: String,
     pub base_sha: String,
+    /// Fetch time in ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
     pub fetched_at: String,
     #[serde(default)]
     #[builder(default)]

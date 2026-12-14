@@ -37,6 +37,7 @@ fn inventory_entry(
         additions: 1,
         deletions: 1,
         patch: patch.map(str::to_owned),
+        contents_ref: None,
     }
 }
 

@@ -33,7 +33,12 @@ pub(super) async fn handle_get_pr_diff(ctx: Dispatch, req: FrontendRequest) {
         return;
     }
 
-    match server_state.pr_diff.get_pr_diff(&pr_url, refresh).await {
+    match boss_gh_telemetry::scope(
+        boss_gh_telemetry::callers::REQUEST_HANDLER,
+        server_state.pr_diff.get_pr_diff(&pr_url, refresh),
+    )
+    .await
+    {
         Ok(diff) => send_response(&sink, &request_id, FrontendEvent::PrDiffResult { diff }),
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
@@ -46,7 +51,7 @@ mod tests {
 
     use async_trait::async_trait;
     use boss_engine_pr_diff::{CanonicalPrId, PrDiffApiError, PrDiffApiErrorKind, PrDiffService, PrDiffSource};
-    use boss_github::pr_files::{PrComparisonMetadata, PrFileInventoryEntry};
+    use boss_github::pr_files::{PrComparisonRevision, PrFileInventoryEntry};
     use tokio::sync::oneshot;
 
     use super::*;
@@ -72,24 +77,27 @@ mod tests {
 
     #[async_trait]
     impl PrDiffSource for FakePrDiffSource {
-        async fn fetch_metadata(&self, _pr: &CanonicalPrId) -> Result<PrComparisonMetadata, PrDiffApiError> {
+        async fn fetch_metadata(&self, _pr: &CanonicalPrId) -> Result<PrComparisonRevision, PrDiffApiError> {
+            assert_eq!(
+                boss_gh_telemetry::current_caller(),
+                boss_gh_telemetry::callers::REQUEST_HANDLER
+            );
             self.metadata_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(err) = self.error.lock().unwrap().clone() {
                 return Err(err);
             }
-            Ok(PrComparisonMetadata::builder()
-                .number(42)
-                .title("Test PR")
-                .base_repository("spinyfin/mono")
-                .head_repository("spinyfin/mono")
-                .head_ref_name("feature")
-                .base_sha("base1")
-                .head_sha("head1")
-                .changed_files(1)
-                .build())
+            Ok(PrComparisonRevision {
+                base_sha: "base1".to_owned(),
+                head_sha: "head1".to_owned(),
+                changed_files: 1,
+            })
         }
 
-        async fn fetch_files(&self, _pr: &CanonicalPrId) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError> {
+        async fn fetch_files(
+            &self,
+            _pr: &CanonicalPrId,
+            _revision: &PrComparisonRevision,
+        ) -> Result<Vec<PrFileInventoryEntry>, PrDiffApiError> {
             self.files_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(err) = self.error.lock().unwrap().clone() {
                 return Err(err);
@@ -97,6 +105,7 @@ mod tests {
             Ok(vec![
                 PrFileInventoryEntry::builder()
                     .filename("src/lib.rs")
+                    .contents_ref("head1")
                     .status("modified")
                     .additions(1)
                     .deletions(0)
