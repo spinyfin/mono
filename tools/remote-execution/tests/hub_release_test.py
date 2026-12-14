@@ -216,21 +216,41 @@ class HubReleaseTests(unittest.TestCase):
         scheduler.workers.return_value = rows
         return scheduler
 
-    def test_hub_json_and_rendered_hub_env_match_declared_production_values(self):
+    def test_render_hub_env_with_fixture_and_production_invariants(self):
+        # Test render_hub_env format using synthetic fixture values (not mirroring production).
+        fixture = copy.deepcopy(self.hub_cfg)
+        fixture.update(
+            data_dir="/tmp/fixture-hub-data",
+            cas_large_max_bytes=123_456_789,
+            client_listen="127.0.0.1:51051",
+            worker_listen="127.0.0.1:51061",
+            admin_listen="127.0.0.1:51071",
+            expected_workers=7,
+        )
+        fixture_bytes = config.render_hub_env(fixture, hub_json5_text=self.hub_json5_text)
+        self.assertEqual(
+            fixture_bytes,
+            (
+                "NL_HUB_DATA=/tmp/fixture-hub-data\n"
+                "NL_HUB_CAS_LARGE_MAX_BYTES=123456789\n"
+                "NL_HUB_CLIENT_LISTEN=127.0.0.1:51051\n"
+                "NL_HUB_WORKER_LISTEN=127.0.0.1:51061\n"
+                "NL_HUB_ADMIN_LISTEN=127.0.0.1:51071\n"
+                "NL_HEALTH_EXPECTED_WORKERS=7\n"
+            ).encode(),
+        )
+        self.assertNotIn(b"NL_HUB_CAS_MAX_BYTES", fixture_bytes)
+
+        # Verify production hub.json + hub.json5 only through invariants.
         env_bytes = config.render_hub_env(self.hub_cfg, hub_json5_text=self.hub_json5_text)
-        expected = (
-            "NL_HUB_DATA=/mnt/cache/nativelink\n"
-            "NL_HUB_CAS_LARGE_MAX_BYTES=3400000000000\n"
-            "NL_HUB_CLIENT_LISTEN=0.0.0.0:50051\n"
-            "NL_HUB_WORKER_LISTEN=0.0.0.0:50061\n"
-            "NL_HUB_ADMIN_LISTEN=127.0.0.1:50071\n"
-            "NL_HEALTH_EXPECTED_WORKERS=13\n"
-        ).encode()
-        self.assertEqual(env_bytes, expected)
         self.assertNotIn(b"NL_HUB_CAS_MAX_BYTES", env_bytes)
         env_map = config.parse_hub_env(env_bytes.decode())
         for var in config.hub_config_env_refs(self.hub_json5_text):
             self.assertIn(var, env_map)
+        layout = config.hub_store_layout(self.hub_json5_text)
+        self.assertEqual(self.hub_cfg["cas_small_max_bytes"], layout["small_cap"])
+        self.assertEqual(self.hub_cfg["ac_max_bytes"], layout["ac_cap"])
+        self.assertEqual(int(env_map["NL_HUB_CAS_LARGE_MAX_BYTES"]), self.hub_cfg["cas_large_max_bytes"])
 
     def test_hub_config_rejects_unsafe_retirements_and_bad_settings(self):
         cases = [
@@ -332,28 +352,54 @@ class HubReleaseTests(unittest.TestCase):
         )
         self.assertFalse(bad["ok"])
 
-        # Colocated worker sharing the same st_dev reserves remaining worker cap growth.
+        # Colocated worker sharing the same st_dev budgets max(store_cap, existing_worker)
+        # across empty, partly full, full, and over-cap worker caches without dropping existing bytes.
         worker_dir = self.root / "shared-worker"
         worker_dir.mkdir()
-        shared = hub_install.check_disk_budget(
-            data_dir, self.hub_cfg, layout, [],
-            worker_host={"data": str(worker_dir), "store_cap": 150_000_000_000},
-            statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_723_000_000_000),
-            du_fn=lambda p: warm_sizes.get(str(p), 0),
-        )
-        self.assertTrue(shared["same_fs_worker"])
-        self.assertEqual(shared["worker_reserve"], 150_000_000_000)
-        self.assertFalse(shared["ok"])
+        worker_cap = 150_000_000_000
+        for label, existing_worker, expected_budget, expected_reserve in (
+            ("empty", 0, worker_cap, worker_cap),
+            ("partly-full", 60_000_000_000, worker_cap, 90_000_000_000),
+            ("full", worker_cap, worker_cap, 0),
+            ("over-cap", 200_000_000_000, 200_000_000_000, 0),
+        ):
+            with self.subTest(shared_worker=label):
+                sizes_with_worker = dict(warm_sizes, **{str(worker_dir): existing_worker})
+                shared = hub_install.check_disk_budget(
+                    data_dir, self.hub_cfg, layout, [],
+                    worker_host={"data": str(worker_dir), "store_cap": worker_cap},
+                    statvfs_fn=lambda _, ew=existing_worker: _fake_statvfs(fs_total, 3_723_000_000_000 + ew),
+                    du_fn=lambda p, m=sizes_with_worker: m.get(str(p), 0),
+                )
+                self.assertTrue(shared["same_fs_worker"])
+                self.assertEqual(shared["existing_worker"], existing_worker)
+                self.assertEqual(shared["worker_budget"], expected_budget)
+                self.assertEqual(shared["worker_reserve"], expected_reserve)
+                self.assertEqual(
+                    shared["other_usage"],
+                    shared["fs_used"] - 3_720_000_000_000 - existing_worker,
+                )
+                self.assertEqual(
+                    shared["projected"],
+                    shared["small_budget"]
+                    + shared["large_budget"]
+                    + shared["ac_budget"]
+                    + shared["staging_reserve"]
+                    + expected_budget
+                    + shared["other_usage"],
+                )
+                self.assertFalse(shared["ok"])
 
-        # Worker on a separate filesystem (/mnt/ssd vs /mnt/cache) adds 0 reserve.
+        # Worker on a separate filesystem (/mnt/ssd vs /mnt/cache) adds 0 budget.
         separate = hub_install.check_disk_budget(
             data_dir, self.hub_cfg, layout, [],
-            worker_host={"data": str(worker_dir), "store_cap": 150_000_000_000},
+            worker_host={"data": str(worker_dir), "store_cap": worker_cap},
             statvfs_fn=lambda _: _fake_statvfs(fs_total, 3_723_000_000_000),
             du_fn=lambda p: warm_sizes.get(str(p), 0),
             st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
         )
         self.assertFalse(separate["same_fs_worker"])
+        self.assertEqual(separate["worker_budget"], 0)
         self.assertEqual(separate["worker_reserve"], 0)
         self.assertTrue(separate["ok"])
 
@@ -651,6 +697,13 @@ class HubReleaseTests(unittest.TestCase):
             controller.rollout_hub(self.hub_cfg, release, transport, hub_state, worker_state)
         self.assertFalse(hub_state.exists())
 
+        # HubAlertsSyncFailed also clears hub-pending.json (hub is committed and healthy)
+        # while still failing the step loudly.
+        transport.hub_install.side_effect = [None, controller.HubAlertsSyncFailed("alerts failed")]
+        with self.assertRaises(controller.HubAlertsSyncFailed):
+            controller.rollout_hub(self.hub_cfg, release, transport, hub_state, worker_state)
+        self.assertFalse(hub_state.exists())
+
         # Unrecovered failure keeps hub-pending.json and rollback_hub recovers it.
         transport.hub_install.side_effect = [None, RuntimeError("ssh dropped")]
         with self.assertRaisesRegex(RuntimeError, "ssh dropped"):
@@ -683,10 +736,177 @@ class HubReleaseTests(unittest.TestCase):
         same = bundle.record_latest(d, "built", "36610-" + "a" * 40, now=3000)
         self.assertEqual(same["recorded_at"], 1000)
 
-        # Newer build advances both version and timestamp.
+        # Newer build advances version/timestamp while preserving earlier entries in history.
         newer = bundle.record_latest(d, "built", "36620-" + "c" * 40, now=4000)
         self.assertEqual(newer["build_number"], 36620)
         self.assertEqual(newer["recorded_at"], 4000)
+        newest = bundle.record_latest(d, "built", "36630-" + "d" * 40, now=5000)
+        self.assertEqual(newest["build_number"], 36630)
+        self.assertEqual(newest["recorded_at"], 5000)
+        self.assertEqual(
+            newest["history"],
+            [
+                {"build_number": 36610, "recorded_at": 1000},
+                {"build_number": 36620, "recorded_at": 4000},
+                {"build_number": 36630, "recorded_at": 5000},
+            ],
+        )
+
+    def test_alert_sync_failure_on_changed_hub_and_noop_commits_and_allows_clean_retry(self):
+        # 1) Changed hub: deploy commits hub state, raises AlertsSyncFailed (not rollback),
+        #    and retry takes clean no-op without restarting the hub.
+        install_dir, data_dir, cfg, runtime, alerts_file = self._setup_installed_hub(binary_content="hub-bin-v1")
+        _, release = self._pack_linux(version="36660-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg)
+        scheduler = self._mock_scheduler()
+        runtime.alerts_sync_error = RuntimeError("grafana /api/health returned 503")
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+v2",
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaisesRegex(hub_install.AlertsSyncFailed, "grafana /api/health"):
+            inst.deploy()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v2")
+        saved = json.loads(inst.state_path.read_text())
+        self.assertEqual(saved["version"], "36660-" + "a" * 40)
+        self.assertNotIn("pending", saved)
+
+        # Retry after fixing Grafana: skips hub restart and syncs alerts cleanly.
+        runtime.events.clear()
+        runtime.alerts_sync_error = None
+        hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+v2",
+            sleep_fn=lambda _: None,
+        ).deploy()
+        self.assertNotIn("stop", runtime.events)
+        self.assertNotIn("start", runtime.events)
+        self.assertIn("sync_alerts", runtime.events)
+
+        # 2) Clean no-op path: alert sync failure still raises AlertsSyncFailed and retries cleanly.
+        alerts_file.write_text("apiVersion: 1\nstale: true\n")
+        runtime.events.clear()
+        runtime.alerts_sync_error = RuntimeError("sudo install failed")
+        with self.assertRaisesRegex(hub_install.AlertsSyncFailed, "sudo install failed"):
+            hub_install.HubInstallation(
+                release, cfg, self.fleet, runtime, scheduler=scheduler,
+                run_probe=False,
+                status_get_fn=lambda *_, **__: (200, "ok"),
+                statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+                st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+                version_fn=lambda _: "nativelink 1.8.6+v2",
+                sleep_fn=lambda _: None,
+            ).deploy()
+        self.assertNotIn("stop", runtime.events)
+        runtime.alerts_sync_error = None
+        hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=scheduler,
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+v2",
+            sleep_fn=lambda _: None,
+        ).deploy()
+        self.assertNotIn("stop", runtime.events)
+
+    def test_systemd_runtime_read_alerts_fails_closed_and_preflight_checks_grafana_sudo(self):
+        runtime = hub_install.SystemdHubRuntime(self.hub_cfg)
+        with patch.object(
+            hub_install.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["sudo"], 1, "", "cat: /etc/grafana/x.yaml: No such file or directory\n"),
+        ):
+            self.assertIsNone(runtime.read_alerts("/etc/grafana/x.yaml"))
+        with patch.object(
+            hub_install.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["sudo"], 1, "", "sudo: a password is required\n"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Failed to read Grafana alerts"):
+                runtime.read_alerts("/etc/grafana/x.yaml")
+
+        calls = []
+        def fake_run(*args):
+            calls.append(args)
+            return ""
+        with patch.object(hub_install, "run", side_effect=fake_run), patch.object(
+            hub_install.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["journalctl"], 0, "{}", ""),
+        ):
+            runtime.preflight()
+        self.assertIn(("sudo", "-n", "systemctl", "show", "grafana-server.service", "-p", "LoadState"), calls)
+        self.assertIn(("sudo", "-n", "install", "--version"), calls)
+
+    def test_preflight_checks_admin_connectivity_and_workers_before_deploy(self):
+        _, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        _, release = self._pack_linux(version="36670-" + "b" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg)
+
+        empty_scheduler = self._mock_scheduler(hosts=())
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=empty_scheduler,
+            run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+        )
+        with self.assertRaisesRegex(RuntimeError, "No workers connected"):
+            inst.preflight()
+
+        broken_scheduler = Mock()
+        broken_scheduler.workers.side_effect = OSError("connection refused")
+        inst_err = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=broken_scheduler,
+            run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+        )
+        with self.assertRaisesRegex(OSError, "connection refused"):
+            inst_err.preflight()
+
+    def test_noop_requires_live_proc_observations_and_exact_nl_env(self):
+        _, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-same")
+        _, release = self._pack_linux(version="36680-" + "c" * 40, hub_bin_content="hub-bin-same", hub_cfg_override=cfg)
+        cand_dir = release / "hub"
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            run_probe=False,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+        )
+
+        # Missing /proc/<pid>/exe observation must NOT take the no-op path.
+        with patch.object(runtime, "running_binary_digest", return_value=None):
+            self.assertFalse(inst._core_already_running_candidate(cand_dir, []))
+
+        # Missing /proc/<pid>/environ observation must NOT take the no-op path.
+        with patch.object(runtime, "running_env", return_value=None):
+            self.assertFalse(inst._core_already_running_candidate(cand_dir, []))
+
+        # Extra stale NL_* variable in live env must NOT take the no-op path.
+        stale_env = dict(runtime.running_env(), NL_HUB_CAS_MAX_BYTES="999")
+        with patch.object(runtime, "running_env", return_value=stale_env):
+            self.assertFalse(inst._core_already_running_candidate(cand_dir, []))
+
+        # Unit-owned NL_LOG=json is allowed and matches the clean no-op path.
+        unit_env = dict(runtime.running_env(), NL_LOG="json", PATH="/usr/bin")
+        with patch.object(runtime, "running_env", return_value=unit_env):
+            self.assertTrue(inst._core_already_running_candidate(cand_dir, []))
+
+    def test_hub_install_has_no_record_latest_subcommand(self):
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stderr(io.StringIO()):
+                hub_install.main(["record_latest"])
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_pipeline_has_independent_hub_approval_and_deploy_steps(self):
         yml = (REPO / ".buildkite/pipeline-nativelink-release.yml").read_text()

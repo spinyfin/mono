@@ -629,10 +629,10 @@ groups:
             datasourceUid: PBFA97CFB590B2093
             model:
               expr: >-
-                (((max(nativelink_hub_latest_approved_release_build_number) > bool max(nativelink_hub_running_release_build_number))
-                * ((time() - max(nativelink_hub_latest_approved_release_timestamp_seconds)) > bool 21600)) == 1)
-                or (((max(nativelink_hub_latest_built_release_build_number) > bool max(nativelink_hub_running_release_build_number))
-                * ((time() - max(nativelink_hub_latest_built_release_timestamp_seconds)) > bool 86400)) == 1)
+                (((max(nativelink_hub_version_behind_approved_since_timestamp_seconds) > bool 0)
+                * ((time() - max(nativelink_hub_version_behind_approved_since_timestamp_seconds)) > bool 21600)) == 1)
+                or (((max(nativelink_hub_version_behind_built_since_timestamp_seconds) > bool 0)
+                * ((time() - max(nativelink_hub_version_behind_built_since_timestamp_seconds)) > bool 86400)) == 1)
                 or vector(0)
               instant: true
               intervalMs: 1000

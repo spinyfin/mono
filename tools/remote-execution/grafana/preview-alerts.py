@@ -34,11 +34,8 @@ values = {
     "nativelink_hub_journal_watch_up": 0,
     "nativelink_hub_status_last_probe_timestamp_seconds": "time() - 120",
     "node_textfile_mtime_seconds": "time()",
-    "nativelink_hub_running_release_build_number": 36603,
-    "nativelink_hub_latest_approved_release_build_number": 36700,
-    "nativelink_hub_latest_approved_release_timestamp_seconds": "time() - 25200",
-    "nativelink_hub_latest_built_release_build_number": 36700,
-    "nativelink_hub_latest_built_release_timestamp_seconds": "time() - 25200",
+    "nativelink_hub_version_behind_approved_since_timestamp_seconds": "time() - 25200",
+    "nativelink_hub_version_behind_built_since_timestamp_seconds": "time() - 25200",
 }
 _TEXTFILE_MTIME = 'node_textfile_mtime_seconds{file=~".*nativelink_hub.prom"}'
 
@@ -92,13 +89,12 @@ for rule in rules:
         preview(rule, healthy, scrape_up=1, omit=("nativelink_hub_expected_workers",))
         preview(rule, dict(healthy, node_textfile_mtime_seconds="time() - 180"), scrape_up=1)
     if rule["uid"] == "nl-hub-version-drift":
-        preview(rule, dict(values, nativelink_hub_running_release_build_number=36700), expected=0)
         preview(
             rule,
             dict(
                 values,
-                nativelink_hub_latest_approved_release_timestamp_seconds="time() - 3600",
-                nativelink_hub_latest_built_release_timestamp_seconds="time() - 3600",
+                nativelink_hub_version_behind_approved_since_timestamp_seconds=0,
+                nativelink_hub_version_behind_built_since_timestamp_seconds=0,
             ),
             expected=0,
         )
@@ -106,9 +102,17 @@ for rule in rules:
             rule,
             dict(
                 values,
-                nativelink_hub_latest_approved_release_build_number=36603,
-                nativelink_hub_latest_built_release_build_number=36750,
-                nativelink_hub_latest_built_release_timestamp_seconds="time() - 90000",
+                nativelink_hub_version_behind_approved_since_timestamp_seconds="time() - 3600",
+                nativelink_hub_version_behind_built_since_timestamp_seconds="time() - 3600",
+            ),
+            expected=0,
+        )
+        preview(
+            rule,
+            dict(
+                values,
+                nativelink_hub_version_behind_approved_since_timestamp_seconds=0,
+                nativelink_hub_version_behind_built_since_timestamp_seconds="time() - 90000",
             ),
             expected=1,
         )
@@ -116,12 +120,8 @@ for rule in rules:
             rule,
             dict(
                 values,
-                nativelink_hub_running_release_build_number=0,
-                nativelink_hub_latest_built_release_timestamp_seconds="time() - 90000",
+                nativelink_hub_version_behind_built_since_timestamp_seconds="time() - 90000",
             ),
-            omit=(
-                "nativelink_hub_latest_approved_release_build_number",
-                "nativelink_hub_latest_approved_release_timestamp_seconds",
-            ),
+            omit=("nativelink_hub_version_behind_approved_since_timestamp_seconds",),
             expected=1,
         )

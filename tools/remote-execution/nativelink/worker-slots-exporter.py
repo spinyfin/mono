@@ -645,19 +645,24 @@ def _running_hub_binary_info():
             return _version_cache["binary_version"], _version_cache["binary_sha256"]
     binary_ver = "unknown"
     binary_sha = ""
+    ver_ok = False
+    sha_ok = False
     try:
         proc = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5)
         if proc.returncode == 0 and proc.stdout.strip():
             raw = proc.stdout.strip().splitlines()[0].strip()
             binary_ver = raw[len("nativelink "):] if raw.startswith("nativelink ") else raw
+            ver_ok = True
     except Exception:
         pass
     try:
         binary_sha = _file_sha256(exe)
+        sha_ok = bool(binary_sha)
     except Exception:
         pass
-    with _version_lock:
-        _version_cache.update(key=cache_key, binary_version=binary_ver, binary_sha256=binary_sha)
+    if ver_ok and sha_ok:
+        with _version_lock:
+            _version_cache.update(key=cache_key, binary_version=binary_ver, binary_sha256=binary_sha)
     return binary_ver, binary_sha
 
 
@@ -708,6 +713,24 @@ def version_metrics():
         meta_build = int(meta.get("build_number") or 0)
         meta_ts = int(meta.get("recorded_at") or 0)
         behind = 1 if meta_build > running_build else 0
+        behind_since = 0
+        if behind:
+            history = meta.get("history") if isinstance(meta.get("history"), list) else []
+            newer_timestamps = []
+            for entry in history:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    entry_build = int(entry.get("build_number") or 0)
+                    entry_ts = int(entry.get("recorded_at") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if entry_build > running_build and entry_ts > 0:
+                    newer_timestamps.append(entry_ts)
+            if newer_timestamps:
+                behind_since = min(newer_timestamps)
+            elif meta_ts > 0:
+                behind_since = meta_ts
         out += [
             f"# HELP nativelink_hub_latest_{kind}_release_info Metadata for the {label_desc}.",
             f"# TYPE nativelink_hub_latest_{kind}_release_info gauge",
@@ -721,6 +744,9 @@ def version_metrics():
             f"# HELP nativelink_hub_version_behind_{kind} 1 if the running hub build is older than the {label_desc}.",
             f"# TYPE nativelink_hub_version_behind_{kind} gauge",
             f"nativelink_hub_version_behind_{kind} {behind}",
+            f"# HELP nativelink_hub_version_behind_{kind}_since_timestamp_seconds Unix time the running hub first fell behind the {label_desc} (0 if up to date).",
+            f"# TYPE nativelink_hub_version_behind_{kind}_since_timestamp_seconds gauge",
+            f"nativelink_hub_version_behind_{kind}_since_timestamp_seconds {behind_since}",
         ]
     return out
 

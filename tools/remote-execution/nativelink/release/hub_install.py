@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.request
 
-from bundle import digest, record_latest, verify
+from bundle import digest, verify
 from config import (
     hub_config,
     hub_store_layout,
@@ -34,9 +34,20 @@ from config import (
 from health import Scheduler
 from install import RESTORED_EXIT_CODE, RestoredAfterFailure, atomic, run, save
 
+# The hub deploy committed and is healthy, but post-commit Grafana alert sync
+# failed. Distinct from RESTORED_EXIT_CODE: nothing is rolled back, and the
+# controller clears hub-pending.json while still failing the step loudly.
+ALERTS_SYNC_EXIT_CODE = 77
+
+
+class AlertsSyncFailed(RuntimeError):
+    """Hub deploy committed and is healthy, but Grafana alert sync failed."""
+
+
 HUB_MANAGED_FILES = ("nativelink", "hub.json5", "hub.env", "worker-slots-exporter.py")
 HUB_CORE_FILES = ("nativelink", "hub.json5", "hub.env")
 HUB_EXECUTABLE_FILES = frozenset(("nativelink", "worker-slots-exporter.py"))
+_UNIT_OWNED_NL_ENV_VARS = frozenset(("NL_LOG",))
 
 INTERRUPTION_NOTICE = (
     "NOTICE: Restarting the NativeLink hub interrupts in-flight remote actions "
@@ -209,6 +220,7 @@ def check_disk_budget(data_dir, hub_cfg, layout, pending_retirements, worker_hos
     same_fs_worker = False
     existing_worker = 0
     worker_reserve = 0
+    worker_budget = 0
     if worker_host and worker_host.get("data"):
         worker_path = Path(worker_host["data"])
         probe = worker_path
@@ -217,7 +229,9 @@ def check_disk_budget(data_dir, hub_cfg, layout, pending_retirements, worker_hos
         if probe.exists() and dev_of(probe) == dev_of(data_root):
             same_fs_worker = True
             existing_worker = du_fn(worker_path) if worker_path.exists() else 0
-            worker_reserve = max(0, int(worker_host["store_cap"]) - existing_worker)
+            worker_cap = int(worker_host["store_cap"])
+            worker_reserve = max(0, worker_cap - existing_worker)
+            worker_budget = max(worker_cap, existing_worker)
 
     vfs = statvfs_fn(data_root)
     fs_total = vfs.f_blocks * vfs.f_frsize
@@ -233,7 +247,7 @@ def check_disk_budget(data_dir, hub_cfg, layout, pending_retirements, worker_hos
     large_budget = max(int(hub_cfg["cas_large_max_bytes"]), existing_large)
     ac_budget = max(int(hub_cfg["ac_max_bytes"]), existing_ac)
     staging_reserve = int(hub_cfg["staging_reserve_bytes"])
-    projected = small_budget + large_budget + ac_budget + staging_reserve + worker_reserve + other_usage
+    projected = small_budget + large_budget + ac_budget + staging_reserve + worker_budget + other_usage
     limit = (fs_total * int(hub_cfg["disk_max_percent"])) // 100
     result = {
         "data_dir": str(data_root),
@@ -247,6 +261,7 @@ def check_disk_budget(data_dir, hub_cfg, layout, pending_retirements, worker_hos
         "same_fs_worker": same_fs_worker,
         "existing_worker": existing_worker,
         "worker_reserve": worker_reserve,
+        "worker_budget": worker_budget,
         "other_usage": other_usage,
         "small_budget": small_budget,
         "large_budget": large_budget,
@@ -275,7 +290,7 @@ def format_disk_budget(report):
         f"  existing large CAS: {fmt(report['existing_large'])} (budget {fmt(report['large_budget'])})",
         f"  existing AC:        {fmt(report['existing_ac'])} (budget {fmt(report['ac_budget'])})",
         f"  staging reserve:    {fmt(report['staging_reserve'])}",
-        f"  worker reserve:     {fmt(report['worker_reserve'])} (shared_fs={report['same_fs_worker']})",
+        f"  existing worker:    {fmt(report['existing_worker'])} (budget {fmt(report['worker_budget'])}, shared_fs={report['same_fs_worker']})",
         f"  other fs usage:     {fmt(report['other_usage'])}",
         f"  projected total:    {fmt(report['projected'])} ({report['projected_percent']:.2f}%)",
     ]
@@ -330,11 +345,15 @@ class SystemdHubRuntime:
     def __init__(self, hub_cfg, grafana_health_url="http://127.0.0.1:3000/api/health"):
         self.service = hub_cfg["service"]
         self.exporter_service = hub_cfg["exporter_service"]
+        self.alerts_dest = hub_cfg.get("alerts_dest")
         self.grafana_health_url = grafana_health_url
 
     def preflight(self):
         run("sudo", "-n", "systemctl", "show", self.service, "-p", "ActiveState,MainPID")
         run("systemctl", "--user", "show", self.exporter_service, "-p", "LoadState")
+        if self.alerts_dest:
+            run("sudo", "-n", "systemctl", "show", "grafana-server.service", "-p", "LoadState")
+            run("sudo", "-n", "install", "--version")
         check = subprocess.run(
             ["journalctl", "--unit", self.service, "--output", "json", "--all", "--no-pager", "--lines=1"],
             capture_output=True, text=True, timeout=10,
@@ -453,9 +472,14 @@ class SystemdHubRuntime:
             ["sudo", "-n", "cat", str(dest_path)],
             capture_output=True, text=True,
         )
-        if proc.returncode != 0:
+        if proc.returncode == 0:
+            return proc.stdout
+        detail = (proc.stderr or proc.stdout).strip()
+        if "No such file or directory" in detail and "sudo:" not in detail.lower():
             return None
-        return proc.stdout
+        raise RuntimeError(
+            f"Failed to read Grafana alerts at {dest_path} (exit {proc.returncode}): {detail}"
+        )
 
     def sync_alerts(self, candidate_path, dest_path):
         desired = Path(candidate_path).read_text()
@@ -815,7 +839,8 @@ class HubInstallation:
                 f"({budget['projected_percent']:.2f}%) > {budget['disk_max_percent']}% ceiling "
                 f"{budget['limit']:,} B on {budget['data_dir']}"
             )
-        return manifest, cand_ver, retirements
+        expected_hosts = self._capture_expected_hosts()
+        return manifest, cand_ver, retirements, expected_hosts
 
     def snapshot(self):
         directory = self.root / "release-snapshots" / str(time.time_ns())
@@ -1068,14 +1093,18 @@ class HubInstallation:
             if digest(installed) != digest(cand_dir / name):
                 return False
         running_sha = self.runtime.running_binary_digest()
-        if running_sha is not None and running_sha != digest(cand_dir / "nativelink"):
+        if running_sha is None or running_sha != digest(cand_dir / "nativelink"):
             return False
         running_env = self.runtime.running_env()
-        if running_env is not None:
-            expected_env = parse_hub_env((cand_dir / "hub.env").read_text())
-            for key, value in expected_env.items():
-                if running_env.get(key) != value:
-                    return False
+        if running_env is None:
+            return False
+        expected_env = parse_hub_env((cand_dir / "hub.env").read_text())
+        live_nl_env = {
+            k: v for k, v in running_env.items()
+            if k.startswith("NL_") and k not in _UNIT_OWNED_NL_ENV_VARS
+        }
+        if live_nl_env != expected_env:
+            return False
         return True
 
     def _record_owned(self, state, snapshot=None, release=None):
@@ -1108,9 +1137,8 @@ class HubInstallation:
         self._verify_hub_up_and_workers(hosts_to_check, pid)
 
     def deploy(self):
-        manifest, cand_ver, retirements = self.preflight()
+        manifest, cand_ver, retirements, expected_hosts = self.preflight()
         cand_dir = self._candidate_dir()
-        expected_hosts = self._capture_expected_hosts()
 
         if self._core_already_running_candidate(cand_dir, retirements):
             exporter_src = cand_dir / "worker-slots-exporter.py"
@@ -1139,7 +1167,6 @@ class HubInstallation:
                 self.runtime.restart_exporter()
             pid = self.runtime.main_pid()
             self._verify_hub_up_and_workers(expected_hosts, pid)
-            self._sync_alerts_if_present()
             build_number, commit = _parse_build_number(manifest["version"])
             applied = sorted(
                 set(self.state.get("applied_retirements", [])) | {r["id"] for r in retirements}
@@ -1166,6 +1193,10 @@ class HubInstallation:
                 "data directories to retire; skipped hub restart.",
                 flush=True,
             )
+            try:
+                self._sync_alerts_if_present()
+            except Exception as error:
+                raise AlertsSyncFailed(str(error)) from error
             return
 
         previous = self.snapshot()
@@ -1221,8 +1252,6 @@ class HubInstallation:
         self._record_owned(self.state, snapshot=previous, release=self.release)
         save(self.state_path, self.state)
 
-        self._sync_alerts_if_present()
-
         try:
             self.cleanup()
         except Exception as error:
@@ -1231,6 +1260,11 @@ class HubInstallation:
                 file=sys.stderr,
                 flush=True,
             )
+
+        try:
+            self._sync_alerts_if_present()
+        except Exception as error:
+            raise AlertsSyncFailed(str(error)) from error
 
     def rollback(self):
         verify(self.release)
@@ -1334,37 +1368,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("preflight", "deploy", "rollback", "recover_pending", "record_latest"),
+        choices=("preflight", "deploy", "rollback", "recover_pending"),
     )
-    parser.add_argument("release", type=Path, nargs="?")
+    parser.add_argument("release", type=Path)
     parser.add_argument("--pending-release", type=Path, default=None)
     parser.add_argument("--watch-seconds", type=int, default=None)
-    parser.add_argument("--kind", choices=("built", "approved"))
-    parser.add_argument("--version")
-    parser.add_argument("--binary-version", default="")
-    parser.add_argument("--binary-sha256", default="")
-    parser.add_argument("--source", default="")
-    parser.add_argument("--install-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    if args.command == "record_latest":
-        if not args.kind or not args.version or not args.install_dir:
-            raise ValueError("record_latest requires --kind, --version, and --install-dir")
-        if os.getuid() == 0:
-            raise RuntimeError("Do not run record_latest as root")
-        payload = record_latest(
-            args.install_dir,
-            args.kind,
-            args.version,
-            binary_version=args.binary_version,
-            binary_sha256=args.binary_sha256,
-            source=args.source,
-        )
-        print(f"recorded latest {args.kind} release: {payload['version']}", flush=True)
-        return
-
-    if not args.release:
-        raise ValueError(f"{args.command} requires a release directory")
     release = args.release.resolve()
     hub_cfg = hub_config(release / "hub.json", hub_json5_text=(release / "hub/hub.json5").read_text())
     fleet = inventory(release / "hosts.json")
@@ -1407,6 +1417,13 @@ def main(argv=None):
                 flush=True,
             )
             sys.exit(RESTORED_EXIT_CODE)
+        except AlertsSyncFailed as error:
+            print(
+                f"hub {args.command} committed on {hub_cfg['host']}, but Grafana alert sync failed: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(ALERTS_SYNC_EXIT_CODE)
         print(f"hub {args.command} succeeded: {hub_cfg['host']}", flush=True)
 
 

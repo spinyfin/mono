@@ -121,6 +121,41 @@ def pack(repo, binaries, output, version, platform):
         archive.with_suffix(".gz.sha256").write_text(f"{digest(archive)}  {archive.name}\n")
 
 
+_MAX_LATEST_HISTORY = 500
+
+
+def _merge_latest_history(existing, build_number, recorded_at):
+    """Return sorted history of {build_number, recorded_at} entries without resetting old timestamps."""
+    by_build = {}
+    raw_history = existing.get("history") if isinstance(existing.get("history"), list) else []
+    for entry in raw_history:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            b = int(entry.get("build_number") or 0)
+            t = int(entry.get("recorded_at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if b > 0 and t > 0:
+            by_build[b] = min(by_build[b], t) if b in by_build else t
+    existing_build = int(existing.get("build_number") or 0)
+    existing_ts = int(existing.get("recorded_at") or 0)
+    if existing_build > 0 and existing_ts > 0:
+        by_build[existing_build] = (
+            min(by_build[existing_build], existing_ts) if existing_build in by_build else existing_ts
+        )
+    if build_number > 0 and recorded_at > 0 and build_number not in by_build:
+        by_build[build_number] = recorded_at
+    ordered = [
+        {"build_number": b, "recorded_at": by_build[b]}
+        for b in sorted(by_build)
+    ]
+    if len(ordered) > _MAX_LATEST_HISTORY:
+        # Preserve the earliest recorded entry so long-behind drift age is never lost.
+        ordered = [ordered[0], *ordered[-(_MAX_LATEST_HISTORY - 1):]]
+    return ordered
+
+
 def record_latest(install_dir, kind, version, binary_version="", binary_sha256="",
                   source="", now=None):
     """Monotonically record the latest built or approved release metadata for drift alerting."""
@@ -140,11 +175,13 @@ def record_latest(install_dir, kind, version, binary_version="", binary_sha256="
         return existing
     if existing_build == build_number and existing.get("version") == version:
         ts = int(existing.get("recorded_at") or ts)
+    history = _merge_latest_history(existing, build_number, ts)
     payload = {
         "version": version,
         "build_number": build_number,
         "commit": commit,
         "recorded_at": ts,
+        "history": history,
     }
     if binary_version:
         payload["binary_version"] = binary_version

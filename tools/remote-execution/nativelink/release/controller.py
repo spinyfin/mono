@@ -16,6 +16,7 @@ import tempfile
 from bundle import digest, unpack, verify
 from config import capacity, hub_config, inventory
 from health import Scheduler, registration_slots
+from hub_install import ALERTS_SYNC_EXIT_CODE
 from developer_tools import FIX as DEVELOPER_TOOLS_FIX
 from install import DEVELOPER_TOOLS_EXIT_CODE, RESTORED_EXIT_CODE, save
 
@@ -26,6 +27,10 @@ class DeployRestoredError(RuntimeError):
 
 class DeveloperToolsFailed(RuntimeError):
     """Deployed and healthy, but the Developer Tools grant was not shown to be held."""
+
+
+class HubAlertsSyncFailed(RuntimeError):
+    """Hub deploy committed and is healthy, but post-commit Grafana alert sync failed."""
 
 
 class Transport:
@@ -130,6 +135,10 @@ class Transport:
             if command == "deploy" and error.returncode == RESTORED_EXIT_CODE:
                 raise DeployRestoredError(
                     f"Hub deploy failed on {hub_cfg['host']} and restored the previous hub"
+                ) from error
+            if command == "deploy" and error.returncode == ALERTS_SYNC_EXIT_CODE:
+                raise HubAlertsSyncFailed(
+                    f"Hub deploy committed on {hub_cfg['host']}, but Grafana alert sync failed"
                 ) from error
             raise
 
@@ -305,7 +314,7 @@ def rollout_hub(hub_cfg, release, transport, hub_state_path, worker_state_path=N
     print(f"--- Deploying NativeLink hub on {hub_cfg['host']} from {release}", flush=True)
     try:
         transport.hub_install(hub_cfg, "deploy", release, watch_seconds=watch_seconds)
-    except DeployRestoredError:
+    except (DeployRestoredError, HubAlertsSyncFailed):
         hub_state_path.unlink(missing_ok=True)
         raise
     hub_state_path.unlink()
