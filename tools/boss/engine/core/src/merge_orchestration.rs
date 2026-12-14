@@ -53,7 +53,6 @@ fn fill_unanswered_head(err: anyhow::Error, head: &str) -> anyhow::Error {
         return MergeNotAnswered {
             message: unanswered.to_string(),
             head_sha: Some(head.to_owned()),
-            not_before: unanswered.not_before,
         }
         .into();
     }
@@ -61,7 +60,6 @@ fn fill_unanswered_head(err: anyhow::Error, head: &str) -> anyhow::Error {
         return MergeNotAnswered {
             message: message.clone(),
             head_sha: (!head.is_empty()).then(|| head.to_owned()),
-            not_before: None,
         }
         .into();
     }

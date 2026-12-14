@@ -1198,6 +1198,65 @@ async fn exhausted_github_retries_pause_with_the_rate_limit_reason() {
 }
 
 #[tokio::test]
+async fn due_retry_clears_stale_retry_detail_while_ci_is_pending() {
+    let (_dir, db, candidate, executor) = fixture();
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.schedule_github_merge_retry(&intent.id, 0, 0, "GitHub rate limit")
+            .unwrap()
+    );
+    assert!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .unwrap()
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("Boss will retry at")
+    );
+    let pending = probe(
+        &candidate,
+        OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::InFlight,
+        },
+    );
+    let publisher = boss_execution_contracts::test_doubles::RecordingPublisher::default();
+    resume_waiting_merge(&db, &publisher, &candidate, &pending, &executor).await;
+    assert!(
+        executor.heads.lock().unwrap().is_empty(),
+        "pending CI must not attempt GitHub while the retry is already due"
+    );
+    let standing = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert_eq!(standing.id, intent.id);
+    assert!(
+        !standing
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Boss will retry at"),
+        "due retry waiting on CI must drop the past retry time: {:?}",
+        standing.detail
+    );
+    assert!(
+        db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .unwrap(),
+        "failure count must remain so a later GitHub attempt continues the bound"
+    );
+    let events = publisher.events.lock().await.clone();
+    assert!(
+        events.iter().any(|(_, _, reason)| reason == "waiting_merge_progress"),
+        "clearing the stale retry sentence must refresh the card: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn waiting_resume_does_not_schedule_retry_when_kill_switch_is_off() {
     let (_dir, db, candidate, mut executor) = fixture();
     let intent = db

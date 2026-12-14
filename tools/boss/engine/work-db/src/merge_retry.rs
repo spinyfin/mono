@@ -47,6 +47,22 @@ impl WorkDb {
         tx.commit()?;
         Ok(kept)
     }
+
+    /// Drop the "Boss will retry at HH:MM" sentence once that time has passed
+    /// and the request is held for another reason (CI, mergeability). Keeps
+    /// the failure count so a later GitHub attempt continues the same bound.
+    pub fn clear_due_merge_retry_detail(&self, intent_id: &str, now: i64) -> Result<bool> {
+        if !self.merge_retry_due(intent_id, now)? {
+            return Ok(false);
+        }
+        let changed = self.connect()?.execute(
+            "UPDATE merge_intents SET detail = NULL
+             WHERE id = ?1 AND status = 'active'
+               AND detail LIKE '%; Boss will retry at %'",
+            [intent_id],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 pub(crate) fn schedule_github_merge_retry_in_tx(
@@ -221,5 +237,51 @@ mod tests {
         );
         assert!(!db.merge_retry_due(&intent.id, 399).unwrap());
         assert!(db.merge_retry_due(&intent.id, 400).unwrap());
+    }
+
+    #[test]
+    fn due_retry_clears_the_retry_sentence_and_keeps_the_failure_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let product = crate::test_support::create_test_product_named(&db, "Retry");
+        let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
+        let url = "https://github.com/example/repo/pull/1";
+        db.update_work_item(
+            &task.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let intent = db.record_waiting_merge_intent(&task.id, url, "head").unwrap();
+        assert!(
+            db.schedule_github_merge_retry(&intent.id, 100, 200, "GitHub rate limit")
+                .unwrap()
+        );
+        assert!(
+            !db.clear_due_merge_retry_detail(&intent.id, 199).unwrap(),
+            "must not clear while the retry is still in the future"
+        );
+        assert!(
+            db.active_merge_intent(&task.id, url)
+                .unwrap()
+                .unwrap()
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("Boss will retry at")
+        );
+        assert!(db.clear_due_merge_retry_detail(&intent.id, 200).unwrap());
+        let standing = db.active_merge_intent(&task.id, url).unwrap().unwrap();
+        assert_eq!(standing.detail, None);
+        assert!(db.merge_retry_due(&intent.id, 200).unwrap());
+        assert!(
+            db.schedule_github_merge_retry(&intent.id, 200, 0, "GitHub rate limit")
+                .unwrap()
+        );
+        assert!(!db.merge_retry_due(&intent.id, 319).unwrap());
+        assert!(db.merge_retry_due(&intent.id, 320).unwrap());
     }
 }

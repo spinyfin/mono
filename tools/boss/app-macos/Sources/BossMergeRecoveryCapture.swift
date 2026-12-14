@@ -17,13 +17,25 @@ enum BossMergeRecoveryCapture {
         task.ciRequiredState = "success"
         let retryState = CommandLine.arguments.first { $0.hasPrefix("--capture-merge-retry=") }
             .map { String($0.dropFirst("--capture-merge-retry=".count)) }
-        if retryState == "after" || retryState == "network" {
+        if retryState == "after" || retryState == "network" || retryState == "stale-retry" {
             let reason = retryState == "network" ? "GitHub temporarily unavailable" : "GitHub rate limit"
             let detail = "\(reason); Boss will retry at 21:02 UTC"
+            if retryState == "stale-retry" {
+                task.ciRequiredState = "in_progress"
+            }
             task.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "abcdef123456",
                                                reason: "waiting_for_checks", detail: detail)
             task.mergePopoverStatus = WorkMergePopoverStatus(summary: retryState == "network" ? "Merge: GitHub unavailable" : "Merge: GitHub rate limit",
                                                             detail: detail, tone: "progress")
+        }
+        if retryState == "waiting-ci" {
+            task.ciRequiredState = "in_progress"
+            task.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "abcdef123456",
+                                               reason: "waiting_for_checks", detail: nil)
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: "Merge: waiting for checks",
+                detail: "Required checks are running. The merge will continue when its requirements are met.",
+                tone: "progress")
         }
         if retryState == "exhausted" {
             let detail = "GitHub rate limit after six attempts. Merge again to retry."
@@ -34,6 +46,8 @@ enum BossMergeRecoveryCapture {
         model.choresByProductID = ["product": [task]]
         if retryState == "before" {
             model.mergeErrorNoticesByTaskID[task.id] = "This PR could not be merged; check it on GitHub and try again."
+        } else if retryState == "unanswered" {
+            model.mergeErrorNoticesByTaskID[task.id] = "GitHub is rate-limiting this merge; try again shortly."
         } else if retryState == nil {
             model.mergeWhenReady(for: task) // Disconnected send exercises the real error path.
         }
@@ -41,9 +55,12 @@ enum BossMergeRecoveryCapture {
             column: .review, showsMergeWhenReady: true
         ))
         let view = VStack(alignment: .leading, spacing: 20) {
-            Text(retryState == nil ? "Ready review card after a failed send" : "Merge after a temporary GitHub failure").font(.headline)
+            Text((retryState == nil || retryState == "before" || retryState == "unanswered")
+                 ? "Ready review card after a failed send"
+                 : "Merge after a temporary GitHub failure").font(.headline)
             WorkBoardObservedCard(id: task.id, column: .review, style: .classic, model: model)
-            if retryState == "after" || retryState == "network" || retryState == "exhausted",
+            if retryState == "after" || retryState == "network" || retryState == "exhausted"
+                || retryState == "stale-retry" || retryState == "waiting-ci",
                let status = snapshot.statuses.first(where: { $0.id == .merge }) {
                 WorkCardStatusPopoverContent(status: status)
             }

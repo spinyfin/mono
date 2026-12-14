@@ -1794,10 +1794,12 @@ async fn direct_merge_rate_limit_refuses_immediately_when_transient_retry_kill_s
         },
     )
     .await;
-    assert!(matches!(
-        sink.next().await.unwrap().payload,
-        FrontendEvent::WorkError { .. }
-    ));
+    match sink.next().await.unwrap().payload {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, "GitHub is rate-limiting this merge; try again shortly.");
+        }
+        other => panic!("expected WorkError, got {other:?}"),
+    }
     assert!(state.work_db.active_merge_intent(&chore.id, url).unwrap().is_none());
 }
 
