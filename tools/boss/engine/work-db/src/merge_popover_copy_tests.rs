@@ -94,9 +94,11 @@ fn review_needed_copy_keeps_owner_responsibility() {
 #[test]
 fn conflict_copy_keeps_owner_responsibility() {
     let mut task = requested_card();
+    task.merge_queue_state = None;
     task.pr_mergeable_state = Some("conflicting".into());
     let status = rendered_copy(&task, "Merge: conflict needs attention", "Waiting on you.");
-    assert!(status.detail.contains("Resolve the conflicts"));
+    assert!(status.detail.contains("Request merge so Boss can resolve the conflict"));
+    assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
 }
 
 #[test]
