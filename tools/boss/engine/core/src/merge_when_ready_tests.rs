@@ -380,6 +380,7 @@ async fn an_unrecorded_continuation_retries_disarm_after_a_failure() {
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
     assert!(db.merge_disarm_pending(&task.id, &candidate.pr_url).unwrap());
     assert_eq!(retry.disarms.load(Ordering::SeqCst), 1);
+    boss_engine_merge_poller::expire_merge_disarm_backoff(&candidate.work_item_id);
     let card = db
         .get_work_tree(&product.id)
         .unwrap()
@@ -683,6 +684,144 @@ async fn auto_merge_that_is_already_off_completes_the_disarm() {
     assert!(db.list_pending_merge_disarms().unwrap().is_empty());
 }
 
+struct RateLimitedDisarm {
+    disarms: AtomicUsize,
+}
+
+#[async_trait]
+impl DirectMergeExecutor for RateLimitedDisarm {
+    async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+        anyhow::bail!("unused")
+    }
+    async fn disarm(&self, _: &str) -> Result<()> {
+        self.disarms.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("GraphQL: API rate limit already exceeded for user ID 1")
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_disarm_does_not_retry_until_backoff_ends() {
+    boss_engine_merge_poller::with_isolated_merge_disarm_cooldown(async {
+        let (db, _, candidate) = pending_disarm_fixture();
+        let executor = RateLimitedDisarm {
+            disarms: AtomicUsize::new(0),
+        };
+        disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor).await;
+        disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor).await;
+        assert_eq!(executor.disarms.load(Ordering::SeqCst), 1);
+        assert!(
+            db.merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+        );
+        boss_engine_merge_poller::expire_merge_disarm_cooldown();
+        boss_engine_merge_poller::expire_merge_disarm_backoff(&candidate.work_item_id);
+        disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor).await;
+        assert_eq!(executor.disarms.load(Ordering::SeqCst), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_disarm_does_not_delay_another_prs_withdrawal() {
+    let (db, product_id, cooling) = pending_disarm_fixture();
+    let other_task = boss_work_db::test_support::create_test_chore_manual(&db, product_id, "Other");
+    let other_url = "https://github.com/example/repo/pull/43".to_owned();
+    db.update_work_item(
+        &other_task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(other_url.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_github_merge_intent(
+        boss_work_db::GithubMergeIntentInsertInput::builder()
+            .work_item_id(&other_task.id)
+            .pr_url(&other_url)
+            .head_sha("head")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    db.mark_chore_blocked_merge_conflict(&other_task.id, &other_url)
+        .unwrap();
+    db.stop_merge_conflict_resolution(&other_task.id, "manual_abandon")
+        .unwrap();
+    let ready = PendingMergeCheck {
+        work_item_id: other_task.id.clone(),
+        product_id: cooling.product_id.clone(),
+        pr_url: other_url,
+    };
+    // A PR-specific (non-rate-limit) failure backs off only that PR; another PR
+    // still withdraws immediately.
+    let failing = ResumeExecutor::new(false);
+    failing.fail_disarms.store(1, Ordering::SeqCst);
+    disarm_stopped_merge(&db, &NoopExecutionPublisher, &cooling, &failing).await;
+    assert_eq!(failing.disarms.load(Ordering::SeqCst), 1);
+    let ready_executor = ResumeExecutor::new(false);
+    disarm_stopped_merge(&db, &NoopExecutionPublisher, &ready, &ready_executor).await;
+    assert_eq!(ready_executor.disarms.load(Ordering::SeqCst), 1);
+    assert!(!db.merge_disarm_pending(&ready.work_item_id, &ready.pr_url).unwrap());
+    assert!(db.merge_disarm_pending(&cooling.work_item_id, &cooling.pr_url).unwrap());
+}
+
+#[tokio::test]
+async fn a_rate_limited_disarm_pauses_other_prs_until_cooldown_ends() {
+    boss_engine_merge_poller::with_isolated_merge_disarm_cooldown(async {
+        let (db, product_id, limited_item) = pending_disarm_fixture();
+        let other_task = boss_work_db::test_support::create_test_chore_manual(&db, product_id, "Other");
+        let other_url = "https://github.com/example/repo/pull/44".to_owned();
+        db.update_work_item(
+            &other_task.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(other_url.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.record_github_merge_intent(
+            boss_work_db::GithubMergeIntentInsertInput::builder()
+                .work_item_id(&other_task.id)
+                .pr_url(&other_url)
+                .head_sha("head")
+                .build(),
+            "{}",
+        )
+        .unwrap();
+        db.mark_chore_blocked_merge_conflict(&other_task.id, &other_url)
+            .unwrap();
+        db.stop_merge_conflict_resolution(&other_task.id, "manual_abandon")
+            .unwrap();
+        let other = PendingMergeCheck {
+            work_item_id: other_task.id.clone(),
+            product_id: limited_item.product_id.clone(),
+            pr_url: other_url,
+        };
+        let limited = RateLimitedDisarm {
+            disarms: AtomicUsize::new(0),
+        };
+        disarm_stopped_merge(&db, &NoopExecutionPublisher, &limited_item, &limited).await;
+        assert_eq!(limited.disarms.load(Ordering::SeqCst), 1);
+
+        let other_executor = ResumeExecutor::new(false);
+        disarm_stopped_merge(&db, &NoopExecutionPublisher, &other, &other_executor).await;
+        assert_eq!(
+            other_executor.disarms.load(Ordering::SeqCst),
+            0,
+            "account-wide rate limit pauses withdrawals on other PRs too"
+        );
+        assert!(db.merge_disarm_pending(&other.work_item_id, &other.pr_url).unwrap());
+
+        boss_engine_merge_poller::expire_merge_disarm_cooldown();
+        disarm_stopped_merge(&db, &NoopExecutionPublisher, &other, &other_executor).await;
+        assert_eq!(other_executor.disarms.load(Ordering::SeqCst), 1);
+        assert!(!db.merge_disarm_pending(&other.work_item_id, &other.pr_url).unwrap());
+    })
+    .await;
+}
+
 fn pending_disarm_fixture() -> (WorkDb, String, PendingMergeCheck) {
     let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Disarm");
@@ -722,7 +861,9 @@ async fn identical_disarm_failures_do_not_grow_the_history() {
     let retry = ResumeExecutor::new(false);
     retry.fail_disarms.store(3, Ordering::SeqCst);
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
+    boss_engine_merge_poller::expire_merge_disarm_backoff(&candidate.work_item_id);
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
+    assert_eq!(retry.disarms.load(Ordering::SeqCst), 2);
     assert!(
         db.merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)
             .unwrap()

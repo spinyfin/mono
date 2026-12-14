@@ -257,13 +257,14 @@ pub async fn disarm_stopped_merge(
         {
             return Ok(None);
         }
-        // GitHub recently rate limited or did not answer a withdrawal: keep
-        // the obligation pending and retry once the cooldown ends.
-        if boss_engine_merge_poller::merge_disarm_cooling_down() {
+        // This PR's last withdrawal failed: keep the obligation pending
+        // and retry once its backoff ends. Other PRs are unaffected.
+        if boss_engine_merge_poller::merge_disarm_cooling_down(&candidate.work_item_id) {
             return Ok(None);
         }
         match executor.disarm(&candidate.pr_url).await {
             Ok(()) => {
+                boss_engine_merge_poller::clear_merge_disarm_backoff(&candidate.work_item_id);
                 // The newer request this disarm raced with, captured before
                 // the re-arm so a failure retires exactly that request.
                 if let Some(rearmed) =
@@ -315,20 +316,22 @@ pub async fn disarm_stopped_merge(
                 if db.note_merge_disarm_empty_probe(&candidate.work_item_id)? {
                     Ok(None)
                 } else {
+                    boss_engine_merge_poller::clear_merge_disarm_backoff(&candidate.work_item_id);
                     trace_auto_merge_turned_off(db, candidate, true);
                     Ok(db
                         .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
                         .then_some("merge_disarm_completed"))
                 }
             }
-            // GitHub rate limited or did not answer: back off engine-wide
-            // instead of probing again and retrying on every pass. The
-            // obligation stays pending and is retried after the cooldown.
+            // GitHub rate limited or did not answer: pause pending disarms
+            // engine-wide and back off this PR instead of retrying on every
+            // pass. The obligation stays pending and is retried after the
+            // cooldown.
             Err(err)
                 if boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled()
                     && is_transient_gh_failure(&format!("{err:#}")) =>
             {
-                boss_engine_merge_poller::note_merge_disarm_unanswered();
+                boss_engine_merge_poller::note_merge_disarm_unanswered(&candidate.work_item_id);
                 tracing::warn!(
                     work_item_id = %candidate.work_item_id,
                     pr_url = %candidate.pr_url,
@@ -349,6 +352,7 @@ pub async fn disarm_stopped_merge(
                         ?err,
                         "merge withdrawal failed because nothing was armed"
                     );
+                    boss_engine_merge_poller::clear_merge_disarm_backoff(&candidate.work_item_id);
                     trace_auto_merge_turned_off(db, candidate, true);
                     Ok(db
                         .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
@@ -368,6 +372,9 @@ pub async fn disarm_stopped_merge(
                         ?err,
                         "could not withdraw the merge after conflict resolution stopped"
                     );
+                    if boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled() {
+                        boss_engine_merge_poller::note_merge_disarm_failure(&candidate.work_item_id);
+                    }
                     Ok(db
                         .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?
                         .then_some("merge_disarm_failed"))

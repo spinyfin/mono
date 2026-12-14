@@ -35,12 +35,23 @@ pub(crate) async fn drain_pending_merge_disarms(
         return;
     }
     // GitHub rate limited or did not answer a recent withdrawal: stand down
-    // until the cooldown ends. The pending disarms stay recorded and are
-    // retried on the first pass after it.
-    if crate::mutation_guard::merge_disarm_cooling_down() {
+    // engine-wide until the cooldown ends. Pending disarms stay recorded and
+    // are retried on the first pass after it.
+    if crate::mutation_guard::merge_disarm_global_cooling_down() {
         tracing::debug!(
             pending = pending.len(),
             "merge poller: pending merge disarms deferred while GitHub merge mutations cool down"
+        );
+        return;
+    }
+    // Skip probing when every pending disarm is still in per-PR backoff.
+    if pending
+        .iter()
+        .all(|candidate| crate::mutation_guard::merge_disarm_cooling_down(&candidate.work_item_id))
+    {
+        tracing::debug!(
+            pending = pending.len(),
+            "merge poller: skipping probe while every pending merge disarm is cooling down"
         );
         return;
     }
@@ -58,14 +69,20 @@ pub(crate) async fn drain_pending_merge_disarms(
             _ => (None, None),
         };
         let Some(terminal) = terminal else {
-            // An earlier withdrawal in this pass was rate limited or
-            // unanswered: leave the rest pending for after the cooldown.
-            if crate::mutation_guard::merge_disarm_cooling_down() {
+            // This PR's last withdrawal failed: skip the mutation until
+            // its backoff ends. Other pending disarms still run.
+            if crate::mutation_guard::merge_disarm_cooling_down(&candidate.work_item_id) {
+                tracing::debug!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    "merge poller: pending merge disarm deferred while this withdrawal cools down"
+                );
                 continue;
             }
             host.disarm_stopped_merge(work_db, publisher, candidate).await;
             continue;
         };
+        crate::mutation_guard::clear_merge_disarm_backoff(&candidate.work_item_id);
         match work_db.retire_pending_merge_disarm(&candidate.work_item_id, &candidate.pr_url, terminal) {
             Ok(true) => {
                 tracing::info!(
