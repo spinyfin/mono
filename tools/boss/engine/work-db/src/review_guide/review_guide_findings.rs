@@ -29,6 +29,7 @@ impl WorkDb {
                     label: boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| id.clone()),
                     id,
                     status: task.status.to_string(),
+                    status_label: task.status.display_label().to_owned(),
                 });
             }
         }
@@ -46,7 +47,7 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
     reviewed_ids.push(root_id.to_owned());
     let placeholders = vec!["?"; reviewed_ids.len()].join(", ");
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.payload_json, t.id, t.short_id, t.status, t.deleted_at, t.description, v.id
+        "SELECT p.payload_json, t.id, t.short_id, t.status, t.deleted_at, t.description, v.id, t.kind
          FROM pr_review_verdicts v
          LEFT JOIN worker_proposals p ON p.id = v.proposal_id
          LEFT JOIN pr_review_batches b ON b.id = v.batch_id
@@ -65,14 +66,22 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
             row.get::<_, Option<String>>(4)?,
             row.get::<_, Option<String>>(5)?,
             row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     })?;
     let mut text = FindingsText::default();
     for row in rows {
-        let (payload, id, short_id, status, deleted_at, description, verdict_id) = row?;
+        let (payload, id, short_id, status, deleted_at, description, verdict_id, kind) = row?;
         let findings: Vec<_> = if let Some(payload) = payload {
-            let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(&payload)?;
-            let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
+            let verdict = serde_json::from_str::<boss_protocol::ReviewVerdictProposalPayload>(&payload)
+                .and_then(|payload| serde_json::from_value::<boss_pr_review::SupervisorVerdict>(payload.verdict));
+            let verdict = match verdict {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    tracing::warn!(tracker_id = ?id, %error, "skipping unparseable review findings payload");
+                    continue;
+                }
+            };
             text.rejected.extend(
                 rejected_finding_lines(&verdict)
                     .into_iter()
@@ -103,14 +112,28 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
             }
             _ => false,
         };
-        let status = if deleted_at.is_some() { None } else { status.as_deref() };
+        let status = if deleted_at.is_some() {
+            None
+        } else if status.as_deref() == Some("in_review") && kind.as_deref() != Some("revision") {
+            // Follow-ups have their own PR and still need to finish before the finding is fixed.
+            Some("active")
+        } else {
+            status.as_deref()
+        };
         let outcomes = crate::review_outcomes::outcomes_on_pr(conn, &verdict_id, pr_url)?;
+        let is_followup = kind.as_deref() == Some("followup");
         for (severity, title, finding_id) in findings {
             if let Some(finding_id) = finding_id {
                 let outcome = outcomes.iter().find(|outcome| outcome.finding_id == finding_id);
+                // Follow-ups carry their own PR, so a remediation outcome is
+                // recorded against that PR and is not visible to the origin
+                // PR's guide. A completed follow-up is the origin PR's signal
+                // that the finding is fixed; all other tracked work uses the
+                // structured outcome.
                 let fixed = outcome
                     .as_ref()
-                    .is_some_and(|outcome| outcome.outcome == boss_protocol::ReviewFindingDisposition::Fixed);
+                    .is_some_and(|outcome| outcome.outcome == boss_protocol::ReviewFindingDisposition::Fixed)
+                    || (outcome.is_none() && is_followup && status == Some("done"));
                 let tracked_status = if fixed {
                     Some("in_review")
                 } else {

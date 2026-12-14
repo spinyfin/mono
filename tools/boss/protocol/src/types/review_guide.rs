@@ -101,6 +101,8 @@ pub struct OpenMergeRevision {
     pub id: String,
     pub label: String,
     pub status: String,
+    #[serde(default)]
+    pub status_label: String,
 }
 
 #[cfg(test)]

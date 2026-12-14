@@ -280,6 +280,7 @@ async fn a_confirmed_open_revision_does_not_stop_the_continuation() {
                 id: revision.id.clone(),
                 label: "r1".into(),
                 status: "active".into(),
+                status_label: "doing".into(),
             }],
         )
         .unwrap();

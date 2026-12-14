@@ -1615,6 +1615,7 @@ mod tests {
                     id: confirmed.clone(),
                     label: "r1".into(),
                     status: "active".into(),
+                    status_label: "doing".into(),
                 }],
             )
             .unwrap();
@@ -1638,6 +1639,7 @@ mod tests {
                     id: confirmed.clone(),
                     label: "r1".into(),
                     status: "active".into(),
+                    status_label: "doing".into(),
                 }],
             )
             .unwrap();
@@ -1781,11 +1783,13 @@ mod tests {
                         id: confirmed_a,
                         label: "r1".into(),
                         status: "active".into(),
+                        status_label: "doing".into(),
                     },
                     OpenMergeRevision {
                         id: confirmed_b,
                         label: "r2".into(),
                         status: "active".into(),
+                        status_label: "doing".into(),
                     },
                 ],
             )
