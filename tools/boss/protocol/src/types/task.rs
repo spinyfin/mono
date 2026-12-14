@@ -65,6 +65,8 @@ pub struct AiReviewBadge {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct MergePopoverStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_request: Option<super::MergeRequestEnded>,
     /// Offer a manual merge request after the earlier blocker cleared.
     #[serde(default, skip_serializing_if = "is_false")]
     pub request_merge: bool,

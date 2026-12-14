@@ -19,8 +19,18 @@ pub(super) async fn assess(
     head: &str,
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
+    repair_return_to_ready: bool,
 ) -> anyhow::Result<Assessment> {
-    assess_comparison(db, intent, head, review, delta_review, ReviewKind::Repair).await
+    assess_comparison(
+        db,
+        intent,
+        head,
+        review,
+        delta_review,
+        ReviewKind::Repair,
+        repair_return_to_ready,
+    )
+    .await
 }
 
 /// Assess whether an automatic PR review-finding revision's cumulative diff
@@ -33,7 +43,7 @@ pub(super) async fn assess_review_fix(
     head: &str,
     review: &dyn RepairReview,
 ) -> anyhow::Result<Assessment> {
-    assess_comparison(db, intent, head, review, None, ReviewKind::ReviewFix).await
+    assess_comparison(db, intent, head, review, None, ReviewKind::ReviewFix, false).await
 }
 
 /// Hold `intent` in `awaiting_delta_review` and dispatch the normal AI reviewer
@@ -131,6 +141,7 @@ async fn assess_comparison(
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     kind: ReviewKind,
+    repair_return_to_ready: bool,
 ) -> anyhow::Result<Assessment> {
     if intent.decided_head_sha.as_deref() == Some(head)
         && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
@@ -163,7 +174,7 @@ async fn assess_comparison(
                 .recorded_owner_decisions_for_work_item(&intent.work_item_id)
                 .unwrap_or_default();
             let ctx = RepairReviewContext { owner_decisions };
-            let result = if delta_review.is_some() {
+            let result = if delta_review.is_some() || repair_return_to_ready {
                 review
                     .assess_for_merge_intent(&intent.pr_url, approved, head, &ctx)
                     .await
@@ -205,6 +216,17 @@ async fn assess_comparison(
         Ok(Decision::NeedsOwnerJudgement(escalation)) => {
             match kind {
                 ReviewKind::Repair => {
+                    if repair_return_to_ready {
+                        let note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
+                            boss_work_db::merge_request_ended::legacy_explanation(
+                                approved,
+                                head,
+                                &format!("{}\n{}", escalation.reason, escalation.detail),
+                            )
+                        });
+                        db.end_merge_request_after_repair(&intent.id, &note)?;
+                        return Ok(Assessment::Progress);
+                    }
                     if delta_review.is_none() {
                         let fallback = escalation
                             .review

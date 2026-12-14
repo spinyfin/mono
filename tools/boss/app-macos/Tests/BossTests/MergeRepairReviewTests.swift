@@ -5,6 +5,38 @@ import XCTest
 
 @MainActor
 final class MergeRepairReviewTests: XCTestCase {
+    func testEndedRequestKeepsPinnedComparisonAndEngineSummary() throws {
+        let payload: [String: Any] = [
+            "summary": "Merge request ended: an automatic fix changed an unrelated file — review and merge again",
+            "detail": "Review the request handling change.", "tone": "neutral", "request_merge": true,
+            "ended_request": [
+                "reason": "outside_scope", "files": ["src/extra.rs"],
+                "approved_head": "aaaa", "repaired_head": "bbbb", "detail": "Review the request handling change.",
+                "comparison": ["approved_base": "1111", "repaired_base": "2222", "files": [
+                    ["file": "src/extra.rs", "approved_patch": "No contribution", "repaired_patch": "+allow();"],
+                ]],
+            ],
+        ]
+        let status = try XCTUnwrap(WorkMergePopoverStatus.parse(payload))
+        let note = try XCTUnwrap(status.endedRequest)
+        XCTAssertEqual(note.files, ["src/extra.rs"])
+        XCTAssertEqual(note.comparison?.files.first?.repairedPatch, "+allow();")
+        XCTAssertEqual(note.contributionURL(prURL: URL(string: "https://github.com/example/repo/pull/1"),
+            base: "2222", head: note.repairedHead)?.absoluteString, "https://github.com/example/repo/compare/2222...bbbb")
+        XCTAssertNil(note.contributionURL(prURL: URL(string: "https://github.com/example/repo/pull/1"), base: "main", head: "bbbb"))
+        var task = WorkTask(id: "ending", productID: "fixture", projectID: nil, kind: "chore", name: "Repair",
+                            description: "", status: "in_review", priority: "medium", ordinal: nil,
+                            prURL: "https://github.com/example/repo/pull/1", deletedAt: nil, createdAt: "", updatedAt: "")
+        task.mergePopoverStatus = status
+        let card = try XCTUnwrap(WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge })
+        XCTAssertEqual(card.summary, status.summary)
+        XCTAssertEqual(card.endedRequest, note)
+        XCTAssertTrue(card.requestMerge)
+        var legacy = payload
+        legacy.removeValue(forKey: "ended_request")
+        XCTAssertNil(WorkMergePopoverStatus.parse(legacy)?.endedRequest)
+    }
+
     func testDetailWindowIsIndependentOfTransientBoardPopover() throws {
         let popover = NSPopover()
         popover.behavior = .transient

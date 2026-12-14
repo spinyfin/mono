@@ -167,6 +167,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     var shaComparison: WorkMergeIntent.ShaComparison? = nil
     var findingSummary: String? = nil
     var findingDetails: [String] = []
+    var endedRequest: WorkMergeRequestEnded? = nil
     var repairReview: WorkMergeRepairReview? = nil
     var link: URL? = nil
     struct BuildLink: Equatable { let name: String; let url: URL }
@@ -857,6 +858,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             var result = Self(id: .merge, tone: tone, symbol: symbol,
                               summary: status.summary, detail: sanitizedDetail,
                               repairReview: status.repairReview, link: pr)
+            result.endedRequest = status.endedRequest
             result.requestMerge = status.requestMerge
             result.nextStep = status.nextStep
             result.waitsOnPerson = status.nextActor == "human"

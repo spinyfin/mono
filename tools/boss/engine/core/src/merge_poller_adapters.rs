@@ -501,6 +501,32 @@ impl ConflictHandling for CoreSweepHost {
         publisher: &dyn ExecutionPublisher,
         candidate: &PendingMergeCheck,
     ) {
+        if self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG))
+        {
+            match work_db.claim_merge_ending_comparison(&candidate.work_item_id) {
+                Ok(Some((id, pr, note))) if !note.approved_head.is_empty() => {
+                    match self
+                        .merge
+                        .review
+                        .ending_comparison(&pr, &note.approved_head, &note.repaired_head)
+                        .await
+                    {
+                        Ok(Some(comparison)) => {
+                            if let Err(err) = work_db.record_merge_ending_comparison(&id, &comparison) {
+                                tracing::warn!(?err, "could not store automatic-fix comparison");
+                            }
+                        }
+                        Err(err) => tracing::warn!(?err, "could not recover automatic-fix comparison"),
+                        _ => {}
+                    }
+                }
+                Err(err) => tracing::warn!(?err, "could not read automatic-fix comparison"),
+                _ => {}
+            }
+        }
         crate::merge_when_ready::resume_after_conflict(work_db, publisher, candidate, self.merge.executor.as_ref())
             .await;
         // The same clean probe is when a merge request that outlived its
@@ -523,6 +549,10 @@ impl ConflictHandling for CoreSweepHost {
             self.merge.review.as_ref(),
             Some(self.merge.delta_review.as_ref()),
             crate::merge_intent::SettleOptions {
+                repair_return_to_ready: self
+                    .feature_flags
+                    .as_deref()
+                    .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
                 keep_minor_review_fix,
                 delta_ai_review,
             },
@@ -626,6 +656,14 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     }
 
     fn emit_merge_intent_audit(&self, work_db: &WorkDb) {
+        if self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG))
+            && let Err(err) = work_db.migrate_merge_repair_questions()
+        {
+            tracing::warn!(?err, "could not return merge repair questions to Ready");
+        }
         if let Err(err) = work_db.emit_merge_intent_audit(crate::audit::record_merge_intent_event) {
             tracing::warn!(?err, "could not emit merge intent audit");
         }

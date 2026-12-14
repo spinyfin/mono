@@ -532,6 +532,9 @@ struct WorkCardStatusDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             popoverHeader
+            if let note = status.endedRequest {
+                Button("Details") { MergeRequestEndedWindow.show(summary: status.summary, note: note, prURL: status.link, actions: repairReviewActions) }.buttonStyle(.link)
+            }
             if let review = status.repairReview {
                 MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions)
             }
@@ -565,7 +568,7 @@ struct WorkCardStatusDetail: View {
             } else if case .failed(let message) = status.prCheck {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
-            let showsDetailText = status.repairReview == nil && !status.detail.isEmpty && status.detail != status.summary
+            let showsDetailText = status.endedRequest == nil && status.repairReview == nil && !status.detail.isEmpty && status.detail != status.summary
             if !status.checks.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(status.checks) { check in
