@@ -596,10 +596,9 @@ mod tests {
     fn qualified_codex_cli() -> Option<PathBuf> {
         let raw = std::env::var("BOSS_TEST_CODEX_ACP_CLI").unwrap_or_default();
         if raw.is_empty() {
-            assert!(
-                !cfg!(target_os = "macos"),
-                "Bazel must provide BOSS_TEST_CODEX_ACP_CLI on macOS"
-            );
+            #[cfg(target_os = "macos")]
+            panic!("Bazel must provide BOSS_TEST_CODEX_ACP_CLI on macOS");
+            #[cfg(not(target_os = "macos"))]
             return None;
         }
         let path = PathBuf::from(raw);
