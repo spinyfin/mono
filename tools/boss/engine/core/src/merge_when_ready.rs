@@ -866,7 +866,7 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
     .await
     .map_err(|err| {
         if boss_github::is_github_paused_io(&err) {
-            return MergeFailure::Paused;
+            return MergeFailure::Paused.into();
         }
         tracing::warn!(?err, "could not read PR before merge");
         error_from_probe_spawn(err)
