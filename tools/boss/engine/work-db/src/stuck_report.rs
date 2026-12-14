@@ -11,6 +11,10 @@ use boss_engine_storage_values::dispatch_wait::{
 use boss_protocol::{StuckBucket, StuckReport, StuckRow};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Default window over which `questions_filed` and `questions_filed_by_stuck_kind`
+/// are counted when neither `--since` nor `--min-age` is supplied (7 days).
+pub const DEFAULT_QUESTION_WINDOW_SECS: i64 = 7 * 86_400;
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn stuck_report(
@@ -19,7 +23,28 @@ impl WorkDb {
         now: i64,
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
     ) -> Result<StuckReport> {
+        self.stuck_report_filtered(minimum_age_secs, None, now, pid_is_alive)
+    }
+
+    /// Build a stuck report optionally narrowed by recency (`entered_since_epoch_s`:
+    /// keep only items that entered their current stuck/parked state at or after
+    /// this Unix epoch second) and/or minimum age (`minimum_age_secs`).
+    pub fn stuck_report_filtered(
+        &self,
+        minimum_age_secs: i64,
+        entered_since_epoch_s: Option<i64>,
+        now: i64,
+        pid_is_alive: &dyn Fn(Option<i64>) -> bool,
+    ) -> Result<StuckReport> {
         anyhow::ensure!(minimum_age_secs >= 0, "minimum age must be nonnegative");
+        let question_since = entered_since_epoch_s.unwrap_or_else(|| {
+            let window = if minimum_age_secs > 0 {
+                minimum_age_secs
+            } else {
+                DEFAULT_QUESTION_WINDOW_SECS
+            };
+            now.saturating_sub(window)
+        });
         // Read everything durable inside the transaction, then release the
         // connection guard before the host observer runs: the observer may
         // probe the OS or read `WorkDb`, and the connection mutex is not
@@ -27,7 +52,8 @@ impl WorkDb {
         let (mut report, probes) = {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let (mut report, probes) = build(&tx, minimum_age_secs, now.saturating_sub(minimum_age_secs), now)?;
+            let (mut report, probes) =
+                build_filtered(&tx, minimum_age_secs, entered_since_epoch_s, question_since, now)?;
             report.progression_calibration = super::progression_calibration::read_report(&tx)?;
             (report, probes)
         };
@@ -55,10 +81,22 @@ pub(super) fn apply_probes(
 /// once the connection lock is released.
 pub(super) type PendingProbe = (String, Option<i64>);
 
-/// `question_since` is the start of the window for the questions-filed counts.
 pub(super) fn build(
     conn: &Connection,
     minimum_age_secs: i64,
+    question_since: i64,
+    now: i64,
+) -> Result<(StuckReport, Vec<PendingProbe>)> {
+    build_filtered(conn, minimum_age_secs, None, question_since, now)
+}
+
+/// `entered_since_epoch_s` narrows rows to items that entered their current
+/// stuck/parked state at or after the cutoff (`changed_at >= since`).
+/// `question_since` is the start of the window for the questions-filed counts.
+fn build_filtered(
+    conn: &Connection,
+    minimum_age_secs: i64,
+    entered_since_epoch_s: Option<i64>,
     question_since: i64,
     now: i64,
 ) -> Result<(StuckReport, Vec<PendingProbe>)> {
@@ -133,7 +171,10 @@ pub(super) fn build(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .unwrap_or((task.updated_at.parse().unwrap_or(now), true));
+            .unwrap_or((
+                boss_engine_utils::iso8601::parse_stored_timestamp(&task.updated_at).unwrap_or(now),
+                true,
+            ));
         let execution = query_latest_execution_for_work_item(conn, &id)?;
         let wait = super::queued_wait::for_execution(conn, execution.as_ref(), now)?.reason;
         // The reason the board shows for the item, which also covers an item
@@ -165,6 +206,11 @@ pub(super) fn build(
         }
         let age = now.saturating_sub(changed_at).max(0);
         if age < minimum_age_secs {
+            continue;
+        }
+        if let Some(since) = entered_since_epoch_s
+            && changed_at < since
+        {
             continue;
         }
         // A progression run is not an attempt at the item's work, so the latest
@@ -264,6 +310,7 @@ pub(super) fn build(
                 .maybe_wait_reason(item_wait.reason)
                 .maybe_wait_label(item_wait.label)
                 .maybe_progression_note(progression_note)
+                .entered_state_at_epoch_s(changed_at)
                 .build(),
         );
     }
@@ -281,6 +328,8 @@ pub(super) fn build(
     let report = StuckReport::builder()
         .generated_at_epoch_s(now)
         .minimum_age_secs(minimum_age_secs)
+        .maybe_since_epoch_s(entered_since_epoch_s)
+        .question_since_epoch_s(question_since)
         .rows(rows)
         .questions_filed(questions)
         .questions_filed_by_stuck_kind(questions_by_kind(conn, question_since, now)?)

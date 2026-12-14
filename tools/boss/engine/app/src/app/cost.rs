@@ -152,11 +152,16 @@ fn bg_coordinator_live_record(
 }
 
 pub(super) async fn handle_stuck_report(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GetStuckReport { minimum_age_secs } = req else {
+    let FrontendRequest::GetStuckReport {
+        minimum_age_secs,
+        entered_since_epoch_s,
+    } = req
+    else {
         unreachable!()
     };
-    match ctx.work_db.stuck_report(
+    match ctx.work_db.stuck_report_filtered(
         minimum_age_secs,
+        entered_since_epoch_s,
         boss_engine_utils::epoch_time::now_epoch_secs(),
         &|pid| boss_engine_runtime::durable_liveness::probe_recorded_pid(pid).is_alive(),
     ) {

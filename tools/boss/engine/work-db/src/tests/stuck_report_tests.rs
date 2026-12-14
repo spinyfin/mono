@@ -231,6 +231,72 @@ fn minimum_age_filters_young_rows_and_negative_age_is_rejected() {
 }
 
 #[test]
+fn entered_since_filters_old_stuck_and_parked_items_at_boundary() {
+    let db = WorkDb::open(temp_db_path("stuck-entered-since")).unwrap();
+    let product = create_test_product_named(&db, "Recency");
+    let timestamp = now();
+    let cutoff = timestamp - 86_400; // 1d ago
+
+    let old_parked = create_test_chore_manual(&db, &product.id, "Parked for weeks");
+    db.park_work_item_as_actor(&old_parked.id, true, Some("waiting"), "human")
+        .unwrap();
+    let before_cutoff = create_test_chore_manual(&db, &product.id, "Stuck just before cutoff");
+    let at_cutoff = create_test_chore_manual(&db, &product.id, "Stuck at exact cutoff");
+    let recent = create_test_chore_manual(&db, &product.id, "Stuck recently");
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET parked_at = ?2 WHERE id = ?1",
+        params![old_parked.id, (timestamp - 14 * 86_400).to_string()],
+    )
+    .unwrap();
+    for (id, changed_at) in [
+        (&before_cutoff.id, cutoff - 1),
+        (&at_cutoff.id, cutoff),
+        (&recent.id, timestamp - 3_600),
+    ] {
+        conn.execute(
+            "UPDATE task_status_audit SET changed_at = ?2 WHERE work_item_id = ?1",
+            params![id, changed_at.to_string()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // Without recency cutoff, every item appears.
+    let all = db
+        .stuck_report_filtered(0, None, timestamp, &observed_live_pid)
+        .unwrap();
+    assert_eq!(all.since_epoch_s, None);
+    for id in [&old_parked.id, &before_cutoff.id, &at_cutoff.id, &recent.id] {
+        assert!(
+            all.rows.iter().any(|r| r.work_item_id == *id),
+            "unfiltered report missing {id}"
+        );
+    }
+
+    // With recency cutoff, items parked weeks ago or stuck 1s before cutoff are excluded;
+    // exact boundary and recent items are included.
+    let filtered = db
+        .stuck_report_filtered(0, Some(cutoff), timestamp, &observed_live_pid)
+        .unwrap();
+    assert_eq!(filtered.since_epoch_s, Some(cutoff));
+    let ids: Vec<&str> = filtered.rows.iter().map(|r| r.work_item_id.as_str()).collect();
+    assert!(
+        !ids.contains(&old_parked.id.as_str()),
+        "old parked item leaked: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&before_cutoff.id.as_str()),
+        "pre-cutoff item leaked: {ids:?}"
+    );
+    assert!(ids.contains(&at_cutoff.id.as_str()), "boundary item missing: {ids:?}");
+    assert!(ids.contains(&recent.id.as_str()), "recent item missing: {ids:?}");
+    let recent_row = filtered.rows.iter().find(|r| r.work_item_id == recent.id).unwrap();
+    assert_eq!(recent_row.entered_state_at_epoch_s, Some(timestamp - 3_600));
+}
+
+#[test]
 fn questions_keep_their_filed_classification_after_answer_and_state_changes() {
     let db = WorkDb::open(temp_db_path("stuck-question-counts")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Question counts");
@@ -245,6 +311,48 @@ fn questions_keep_their_filed_classification_after_answer_and_state_changes() {
     assert_eq!(report.questions_filed, 1);
     assert_eq!(report.questions_filed_by_stuck_kind["S8_operator_question"], 1);
     assert_eq!(report.unconverted_declared_blockers, 0);
+}
+
+#[test]
+fn bare_stuck_report_without_time_flags_counts_recent_week_questions() {
+    let db = WorkDb::open(temp_db_path("stuck-bare-question-window")).unwrap();
+    let timestamp = now();
+    let (_, recent_id, recent_exec) = make_waiting_human_chore(&db, "Recent question");
+    let (_, old_id, old_exec) = make_waiting_human_chore(&db, "Old question");
+    let q = question();
+    crate::pr_flow::insert_question(&db.connect().unwrap(), &recent_exec, "proposal", &q).unwrap();
+    db.record_worker_awaiting_operator_answer(&recent_exec, "decision", &q)
+        .unwrap();
+    crate::pr_flow::insert_question(&db.connect().unwrap(), &old_exec, "proposal", &q).unwrap();
+    db.record_worker_awaiting_operator_answer(&old_exec, "decision", &q)
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET created_at = ?2 WHERE work_item_id = ?1",
+        params![recent_id, (timestamp - 3_600).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET created_at = ?2 WHERE work_item_id = ?1",
+        params![old_id, (timestamp - 8 * 86_400).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Bare report (`minimum_age_secs = 0`, `entered_since_epoch_s = None`):
+    // rows remain unfiltered while questions use the default 7-day window
+    // rather than a 0-second window.
+    let report = db
+        .stuck_report_filtered(0, None, timestamp, &observed_live_pid)
+        .unwrap();
+    assert_eq!(report.minimum_age_secs, 0);
+    assert_eq!(report.since_epoch_s, None);
+    assert_eq!(
+        report.question_since_epoch_s,
+        Some(timestamp - crate::stuck_report::DEFAULT_QUESTION_WINDOW_SECS)
+    );
+    assert_eq!(report.questions_filed, 1);
+    assert_eq!(report.questions_filed_by_stuck_kind["S8_operator_question"], 1);
 }
 
 #[test]

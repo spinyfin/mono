@@ -14,10 +14,16 @@ struct TaskList<'a> {
 }
 
 pub(crate) async fn run(client: &mut BossClient, ctx: &RunContext, args: TaskListArgs) -> Result<(), CliError> {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let created_since = args
         .created_since
         .as_deref()
-        .map(|raw| cost_cmds::parse_epoch_bound(raw, boss_engine_utils::epoch_time::now_epoch_secs()))
+        .map(|raw| cost_cmds::parse_epoch_bound(raw, now))
+        .transpose()?;
+    let updated_since = args
+        .updated_since
+        .as_deref()
+        .map(|raw| cost_cmds::parse_epoch_bound(raw, now))
         .transpose()?;
     let repo = args.repo.as_deref().map(RepoSelector::parse).transpose()?;
     let products = list_products(client).await?;
@@ -94,6 +100,7 @@ pub(crate) async fn run(client: &mut BossClient, ctx: &RunContext, args: TaskLis
                     match_term: args.match_term.clone(),
                     kinds: args.kind.clone(),
                     created_since,
+                    updated_since,
                 },
             )
             .await?
@@ -108,6 +115,7 @@ pub(crate) async fn run(client: &mut BossClient, ctx: &RunContext, args: TaskLis
                 .priorities(&args.priority)
                 .kinds(&args.kind)
                 .maybe_created_since(created_since)
+                .maybe_updated_since(updated_since)
                 .maybe_match_term(args.match_term.as_deref())
                 .include_archived(args.include_archived)
                 .parked(args.parked.filter())

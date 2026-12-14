@@ -643,20 +643,20 @@ pub(crate) async fn run_runs_command(command: RunsCommand, ctx: &RunContext) -> 
 
 // ── Time-window parsing ──────────────────────────────────────────────
 
-/// Parse a `--since`/`--until` bound: an RFC3339 timestamp, or a
-/// relative duration ago (`24h`, `7d`, `2w`) resolved against `now`.
+/// Parse a `--since`/`--updated-since`/`--created-since` bound:
+/// relative duration (`30m`, `6h`, `2d`, `2w`, `1h30m`), RFC3339 timestamp,
+/// `YYYY-MM-DD` (UTC start of day), or Unix epoch integer, resolved against `now`.
 pub(crate) fn parse_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> {
-    let trimmed = input.trim();
-    if let Some(epoch) = boss_engine_utils::iso8601::parse_iso8601_lenient(trimmed) {
-        return Ok(epoch);
-    }
-    let secs = boss_engine_utils::duration::parse_compact_duration_secs(trimmed).map_err(|_| {
-        CliError::usage(format!(
-            "could not parse {input:?} as a time bound: expected RFC3339 (e.g. 2026-07-01T00:00:00Z) \
-             or a relative duration like 24h / 7d / 2w"
-        ))
-    })?;
-    Ok(now.saturating_sub(i64::try_from(secs).unwrap_or(i64::MAX)))
+    boss_client::stuck_report::parse_time_spec_secs(input, now, true, false)
+        .map_err(|err| CliError::usage(format!("could not parse {input:?}: {err}")))
+}
+
+/// Parse an exclusive `--until` bound, using UTC end-of-day (exclusive next
+/// midnight) semantics for date-only `YYYY-MM-DD` inputs so `--since D --until D`
+/// covers the full UTC day `D`.
+pub(crate) fn parse_until_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> {
+    boss_client::stuck_report::parse_time_spec_secs(input, now, true, true)
+        .map_err(|err| CliError::usage(format!("could not parse {input:?}: {err}")))
 }
 
 fn resolve_window_bounds(
@@ -667,7 +667,7 @@ fn resolve_window_bounds(
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let since_epoch_s = since.map(|s| parse_epoch_bound(s, now)).transpose()?;
     let until_epoch_s = match until {
-        Some(u) => Some(parse_epoch_bound(u, now)?),
+        Some(u) => Some(parse_until_epoch_bound(u, now)?),
         None if default_until_now => Some(now),
         None => None,
     };
@@ -707,14 +707,14 @@ fn resolve_runs_list_window(
         (None, u) if !has_work_item => {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
             let until_s = match u {
-                Some(u) => parse_epoch_bound(u, now)?,
+                Some(u) => parse_until_epoch_bound(u, now)?,
                 None => now,
             };
             Ok((Some(until_s.saturating_sub(86_400)), Some(until_s)))
         }
         (None, Some(u)) => {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            Ok((None, Some(parse_epoch_bound(u, now)?)))
+            Ok((None, Some(parse_until_epoch_bound(u, now)?)))
         }
         (None, None) => Ok((None, None)),
     }
@@ -2259,5 +2259,13 @@ mod review_yield_tests {
             Cli::try_parse_from(["boss", "cost", "review-yield"]).is_err(),
             "--since is required"
         );
+    }
+
+    #[test]
+    fn resolve_window_date_only_until_includes_named_day() {
+        let (since, until) = resolve_window("2026-07-01", Some("2026-07-01")).unwrap();
+        assert_eq!(since, 1_782_864_000);
+        assert_eq!(until, 1_782_950_400);
+        assert_eq!(until - since, 86_400);
     }
 }

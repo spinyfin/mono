@@ -1535,6 +1535,13 @@ pub struct Task {
     #[builder(default)]
     pub ci_failure_classifications: Vec<CiFailureClassification>,
 
+    /// Engine's current structured view of this work item's PR CI state
+    /// (overall state, per-check breakdown, observed head SHA, and
+    /// observation timestamp). Derived on single-item reads from existing
+    /// stored merge-poller observations; never triggers new GitHub calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_state: Option<super::TaskCiState>,
+
     /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
     /// rejection/eviction, or blocked merge intent). `None` when no
     /// merge-blocking condition applies. Derived during board/item projection;

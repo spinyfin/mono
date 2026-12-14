@@ -4,9 +4,16 @@ use crate::*;
 pub(crate) enum ReportCommand {
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
-        /// Minimum age in state and question-count window.
-        #[arg(long, default_value = "7d")]
-        since: String,
+        /// Only include items that entered their current stuck or parked state
+        /// (or last changed state) at or after this time, and scope question
+        /// counts to the same window. Accepts relative durations (30m/6h/2d/7d),
+        /// RFC3339, YYYY-MM-DD, or Unix epoch. Omit for all stuck/parked items.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only include items that have been in their current stuck or parked
+        /// state for at least this duration (e.g. 1h, 7d).
+        #[arg(long = "min-age")]
+        min_age: Option<String>,
     },
     /// Review findings that revision workers rejected with evidence: rejection
     /// counts and rates per product, severity, disposition and reviewer source,
@@ -40,13 +47,18 @@ pub(crate) struct FindingsArgs {
 }
 
 pub(crate) async fn run(command: ReportCommand, ctx: &RunContext) -> Result<(), CliError> {
-    let since = match command {
-        ReportCommand::Stuck { since } => since,
+    let (since, min_age) = match command {
+        ReportCommand::Stuck { since, min_age } => (since, min_age),
         ReportCommand::Findings(args) => return run_findings(args, ctx).await,
     };
-    boss_client::stuck_report::minimum_age(&since).map_err(|error| CliError::usage(error.to_string()))?;
+    if let Some(raw) = since.as_deref() {
+        boss_client::stuck_report::entered_since(raw).map_err(|error| CliError::usage(error.to_string()))?;
+    }
+    if let Some(raw) = min_age.as_deref() {
+        boss_client::stuck_report::minimum_age(raw).map_err(|error| CliError::usage(error.to_string()))?;
+    }
     let mut client = connect_for_work(ctx).await?;
-    let report = boss_client::stuck_report::fetch(&mut client, &since)
+    let report = boss_client::stuck_report::fetch(&mut client, since.as_deref(), min_age.as_deref())
         .await
         .map_err(CliError::internal)?;
     print_entity(ctx, &report, || {
@@ -90,11 +102,26 @@ mod tests {
     #[test]
     fn stuck_accepts_default_window_and_global_json_after_subcommand() {
         let default = Cli::try_parse_from(["boss", "report", "stuck"]).unwrap();
-        assert!(
-            matches!(default.command, Commands::Report { command: ReportCommand::Stuck { since } } if since == "7d")
-        );
-        let json = Cli::try_parse_from(["boss", "report", "stuck", "--since", "2d", "--json"]).unwrap();
-        assert!(matches!(json.command, Commands::Report { command: ReportCommand::Stuck { since } } if since == "2d"));
+        assert!(matches!(
+            default.command,
+            Commands::Report {
+                command: ReportCommand::Stuck {
+                    since: None,
+                    min_age: None,
+                }
+            }
+        ));
+        let json =
+            Cli::try_parse_from(["boss", "report", "stuck", "--since", "2d", "--min-age", "1h", "--json"]).unwrap();
+        assert!(matches!(
+            json.command,
+            Commands::Report {
+                command: ReportCommand::Stuck {
+                    since: Some(ref s),
+                    min_age: Some(ref m),
+                }
+            } if s == "2d" && m == "1h"
+        ));
     }
 
     #[test]

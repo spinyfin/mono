@@ -108,6 +108,7 @@ pub(crate) struct TaskListCriteria<'a> {
     #[builder(default)]
     pub(crate) kinds: &'a [boss_protocol::TaskKind],
     pub(crate) created_since: Option<i64>,
+    pub(crate) updated_since: Option<i64>,
     pub(crate) match_term: Option<&'a str>,
     #[builder(default)]
     pub(crate) ids: &'a [String],
@@ -155,6 +156,12 @@ pub(crate) fn apply_task_list_filters(
             if let Some(since) = criteria.created_since {
                 let created = boss_engine_utils::iso8601::parse_stored_timestamp(&task.created_at);
                 if !created.is_some_and(|created| created >= since) {
+                    return false;
+                }
+            }
+            if let Some(since) = criteria.updated_since {
+                let updated = boss_engine_utils::iso8601::parse_stored_timestamp(&task.updated_at);
+                if !updated.is_some_and(|updated| updated >= since) {
                     return false;
                 }
             }
@@ -1275,7 +1282,37 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
     for line in task_reference_detail_lines(task) {
         println!("{line}");
     }
-    if let Some(ci_state) = task.ci_required_state.as_deref() {
+    if let Some(ci) = &task.ci_state {
+        let mut meta = Vec::new();
+        if let Some(sha) = ci.head_sha.as_deref() {
+            meta.push(format!("head={sha}"));
+        }
+        if let Some(observed_at) = ci.observed_at.as_deref() {
+            meta.push(format!("observed_at={observed_at}"));
+        }
+        if meta.is_empty() {
+            println!("CI state: {}", ci.state.as_str());
+        } else {
+            println!("CI state: {} ({})", ci.state.as_str(), meta.join(", "));
+        }
+        for check in &ci.checks {
+            let mut parts = Vec::new();
+            if let Some(status) = check.status.as_deref() {
+                parts.push(status.to_owned());
+            }
+            if let Some(conclusion) = check.conclusion.as_deref() {
+                parts.push(format!("conclusion={conclusion}"));
+            }
+            if let Some(required) = check.required {
+                parts.push(if required { "required" } else { "optional" }.to_owned());
+            }
+            if parts.is_empty() {
+                println!("  - {}", check.name);
+            } else {
+                println!("  - {} ({})", check.name, parts.join(", "));
+            }
+        }
+    } else if let Some(ci_state) = task.ci_required_state.as_deref() {
         println!("CI state: {ci_state}");
     }
     if !task.ci_failure_classifications.is_empty() {

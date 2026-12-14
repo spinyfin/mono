@@ -68,6 +68,11 @@ pub struct StuckRow {
     /// it waits out the longer cooldown. `None` for any other item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progression_note: Option<String>,
+    /// Unix epoch seconds when the item entered its current stuck/parked
+    /// state (from the status/wait ledger, `parked_at`, or fallback
+    /// `tasks.updated_at`). Used by `--since` recency filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_state_at_epoch_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
@@ -77,6 +82,16 @@ pub struct StuckReport {
     pub progression_calibration: Option<ProgressionCalibration>,
     pub generated_at_epoch_s: i64,
     pub minimum_age_secs: i64,
+    /// Recency cutoff (`--since`) in Unix epoch seconds when the report was
+    /// filtered to items that entered their current stuck/parked state at or
+    /// after this timestamp. `None` when no recency cutoff was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_epoch_s: Option<i64>,
+    /// Start of the window (Unix epoch seconds) over which `questions_filed`
+    /// and `questions_filed_by_stuck_kind` were counted. Always populated by
+    /// the engine; `None` only on legacy serialized reports predating this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_since_epoch_s: Option<i64>,
     pub rows: Vec<StuckRow>,
     /// Operator questions filed within the report window.
     pub questions_filed: u64,

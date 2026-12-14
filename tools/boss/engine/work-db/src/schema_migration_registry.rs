@@ -407,6 +407,23 @@ pub(super) fn all() -> Vec<Migration> {
             apply: ci_merge_rebase::migrate,
         },
         Migration {
+            id: "20261214_0125_ci_observed_head_sha".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "tasks", "ci_observed_head_sha")? {
+                    conn.execute_batch("ALTER TABLE tasks ADD COLUMN ci_observed_head_sha TEXT")?;
+                }
+                conn.execute_batch(
+                    "UPDATE tasks
+                        SET ci_observed_head_sha = pr_head_sha
+                      WHERE ci_observed_head_sha IS NULL
+                        AND NULLIF(TRIM(pr_head_sha), '') IS NOT NULL
+                        AND ci_required_state IS NOT NULL;",
+                )?;
+                Ok(())
+            },
+        },
+        Migration {
             id: merge_blocking::CI_REMEDIATIONS_BOARD_JOURNAL_MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_blocking::migrate_ci_remediations_board_journal,

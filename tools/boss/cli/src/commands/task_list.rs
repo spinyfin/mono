@@ -22,9 +22,13 @@ pub(crate) struct TaskListArgs {
     #[arg(long, value_delimiter = ',')]
     pub(crate) kind: Vec<boss_protocol::TaskKind>,
 
-    /// Created at or after an RFC3339 timestamp or a relative age (24h, 7d, 2w).
+    /// Created at or after this time (relative 30m/6h/2d/2w, RFC3339, YYYY-MM-DD, or Unix epoch).
     #[arg(long)]
     pub(crate) created_since: Option<String>,
+
+    /// Last updated at or after this time (relative 30m/6h/2d/2w, RFC3339, YYYY-MM-DD, or Unix epoch).
+    #[arg(long = "updated-since")]
+    pub(crate) updated_since: Option<String>,
 
     #[arg(long, value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     pub(crate) project: Option<String>,

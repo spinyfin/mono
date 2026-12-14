@@ -1,16 +1,44 @@
 //! Shared CLI request and presentation for the stuck report.
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use boss_protocol::{FrontendEvent, FrontendRequest, StuckReport};
 
-pub fn minimum_age(since: &str) -> Result<i64> {
-    let seconds = boss_engine_utils::duration::parse_compact_duration_secs(since).map_err(anyhow::Error::msg)?;
+/// Parse a `--since` / `--until` / `--updated-since` / `--created-since` bound
+/// into whole Unix epoch seconds, delegating to
+/// [`boss_log_files::parse_time_spec`] with a checked conversion.
+///
+/// When `date_end_of_day` is `true`, a date-only `YYYY-MM-DD` resolves to the
+/// exclusive next-UTC-midnight second (`YYYY-MM-(DD+1)T00:00:00Z`), so
+/// second-resolution `[since, until)` windows include the entire named day.
+pub fn parse_time_spec_secs(value: &str, now_secs: i64, relative_is_past: bool, date_end_of_day: bool) -> Result<i64> {
+    let now_ms = u128::try_from(now_secs)
+        .context("reference timestamp must be non-negative")?
+        .saturating_mul(1_000);
+    let ms = boss_log_files::parse_time_spec(value, now_ms, relative_is_past, date_end_of_day)?;
+    let secs = if date_end_of_day {
+        ms.div_ceil(1_000)
+    } else {
+        ms / 1_000
+    };
+    i64::try_from(secs).with_context(|| format!("timestamp `{value}` out of range"))
+}
+
+pub fn minimum_age(raw: &str) -> Result<i64> {
+    let seconds = boss_engine_utils::duration::parse_compact_duration_secs(raw).map_err(anyhow::Error::msg)?;
     Ok(i64::try_from(seconds)?)
 }
 
-pub async fn fetch(client: &mut crate::BossClient, since: &str) -> Result<StuckReport> {
+pub fn entered_since(raw: &str) -> Result<i64> {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    parse_time_spec_secs(raw, now, true, false)
+}
+
+pub async fn fetch(client: &mut crate::BossClient, since: Option<&str>, min_age: Option<&str>) -> Result<StuckReport> {
+    let entered_since_epoch_s = since.map(entered_since).transpose()?;
+    let minimum_age_secs = min_age.map(minimum_age).transpose()?.unwrap_or(0);
     match client
         .send_request(&FrontendRequest::GetStuckReport {
-            minimum_age_secs: minimum_age(since)?,
+            minimum_age_secs,
+            entered_since_epoch_s,
         })
         .await?
     {
@@ -61,12 +89,26 @@ pub fn render(report: &StuckReport) -> String {
             .unwrap();
         }
     }
-    writeln!(
-        out,
-        "Questions filed (last {}s): {}",
-        report.minimum_age_secs, report.questions_filed
-    )
-    .unwrap();
+    if let Some(since_epoch_s) = report.since_epoch_s {
+        writeln!(
+            out,
+            "Questions filed (since {}): {}",
+            boss_engine_utils::iso8601::format_epoch_iso8601(since_epoch_s),
+            report.questions_filed
+        )
+        .unwrap();
+    } else {
+        let window_secs = report
+            .question_since_epoch_s
+            .map(|since| report.generated_at_epoch_s.saturating_sub(since).max(0))
+            .unwrap_or(report.minimum_age_secs);
+        writeln!(
+            out,
+            "Questions filed (last {}s): {}",
+            window_secs, report.questions_filed
+        )
+        .unwrap();
+    }
     writeln!(
         out,
         "Unconverted declared blockers: {}",
@@ -191,6 +233,8 @@ mod tests {
     fn validates_window_and_prints_zero_buckets_and_question_count() {
         assert_eq!(minimum_age("7d").unwrap(), 604800);
         assert!(minimum_age("bad").is_err());
+        assert_eq!(entered_since("2026-07-01").unwrap(), 1_782_864_000);
+        assert!(entered_since("bad").is_err());
         let report = StuckReport::builder()
             .generated_at_epoch_s(1)
             .minimum_age_secs(604800)
@@ -205,6 +249,31 @@ mod tests {
         }
         assert!(rendered.contains("Questions filed (last 604800s): 2"));
         assert!(rendered.contains("Unconverted declared blockers: 3"));
+        let since_report = StuckReport::builder()
+            .generated_at_epoch_s(1_782_950_400)
+            .minimum_age_secs(0)
+            .since_epoch_s(1_782_864_000)
+            .question_since_epoch_s(1_782_864_000)
+            .rows(vec![])
+            .questions_filed(1)
+            .unconverted_declared_blockers(0)
+            .build();
+        assert!(render(&since_report).contains("Questions filed (since 2026-07-01T00:00:00Z): 1"));
+        let bare_default_report = StuckReport::builder()
+            .generated_at_epoch_s(2_000_000_000)
+            .minimum_age_secs(0)
+            .question_since_epoch_s(2_000_000_000 - 604_800)
+            .rows(vec![])
+            .questions_filed(3)
+            .unconverted_declared_blockers(0)
+            .build();
+        assert!(render(&bare_default_report).contains("Questions filed (last 604800s): 3"));
+        // Verify checked conversion and end-of-day semantics on the shared parser.
+        let since = parse_time_spec_secs("2026-07-01", 2_000_000_000, true, false).unwrap();
+        let until = parse_time_spec_secs("2026-07-01", 2_000_000_000, true, true).unwrap();
+        assert_eq!(since, 1_782_864_000);
+        assert_eq!(until, 1_782_950_400);
+        assert!(parse_time_spec_secs("999999999999999999999999", 2_000_000_000, true, false).is_err());
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(
             serde_json::from_str::<StuckReport>(&json)

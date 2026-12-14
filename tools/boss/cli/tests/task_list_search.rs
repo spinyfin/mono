@@ -368,3 +368,147 @@ async fn engine_filters_before_transfer_and_limits_newest_across_products() -> R
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_and_chore_list_updated_since_filters_at_boundary_and_accepts_all_time_formats() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "UpdatedSince").await?;
+    let project = create_project(&mut client, &product.id, "Project").await?;
+
+    let before_task = create_task(&mut client, &product.id, &project.id, "Before cutoff task").await?;
+    let exact_chore = create_chore(&mut client, &product.id, "Exact boundary chore").await?;
+    let after_chore = create_chore(&mut client, &product.id, "After cutoff chore").await?;
+
+    // Pin deterministic UTC date boundary: 2026-07-01T00:00:00Z == 1_782_864_000.
+    let cutoff: i64 = 1_782_864_000;
+    let db = engine.db()?;
+    let conn = db.connect()?;
+    // Pin every pre-existing row (including the project's auto-created design task)
+    // before the cutoff so only our explicit fixtures control boundary membership.
+    conn.execute(
+        "UPDATE tasks SET updated_at = ?1 WHERE product_id = ?2",
+        [(cutoff - 10).to_string(), product.id.clone()],
+    )?;
+    conn.execute(
+        "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+        [(cutoff - 1).to_string(), before_task.id.clone()],
+    )?;
+    conn.execute(
+        "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+        [cutoff.to_string(), exact_chore.id.clone()],
+    )?;
+    conn.execute(
+        "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+        [(cutoff + 60).to_string(), after_chore.id.clone()],
+    )?;
+    drop(conn);
+
+    // Test every documented format against the exact boundary on `boss task list`:
+    // epoch seconds, epoch ms, RFC3339, and date-only YYYY-MM-DD.
+    for spec in [
+        cutoff.to_string(),
+        (cutoff * 1_000).to_string(),
+        "2026-07-01T00:00:00Z".to_owned(),
+        "2026-07-01".to_owned(),
+    ] {
+        let listed = run_boss(
+            engine.socket_str(),
+            &["task", "list", "--product", &product.slug, "--updated-since", &spec],
+        )?;
+        let rows = listed["tasks"].as_array().expect("tasks array");
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert!(
+            !ids.contains(&before_task.id.as_str()),
+            "spec={spec}: before-cutoff row leaked: {ids:?}"
+        );
+        assert!(
+            ids.contains(&exact_chore.id.as_str()),
+            "spec={spec}: exact-boundary row missing: {ids:?}"
+        );
+        assert!(
+            ids.contains(&after_chore.id.as_str()),
+            "spec={spec}: after-cutoff row missing: {ids:?}"
+        );
+        for row in rows {
+            assert!(
+                row["updated_at"].as_str().is_some_and(|s| !s.is_empty()),
+                "updated_at must be present in task list JSON: {row}"
+            );
+        }
+    }
+
+    // Same boundary check on `boss chore list --updated-since` (with an older chore excluded).
+    let old_chore = create_chore(&mut client, &product.id, "Old chore").await?;
+    let conn = db.connect()?;
+    conn.execute(
+        "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+        [(cutoff - 1).to_string(), old_chore.id.clone()],
+    )?;
+    drop(conn);
+
+    let chores_listed = run_boss(
+        engine.socket_str(),
+        &[
+            "chore",
+            "list",
+            "--product",
+            &product.slug,
+            "--updated-since",
+            "2026-07-01",
+        ],
+    )?;
+    let chore_rows = chores_listed["chores"].as_array().expect("chores array");
+    let chore_ids: Vec<&str> = chore_rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(!chore_ids.contains(&old_chore.id.as_str()), "{chore_ids:?}");
+    assert!(chore_ids.contains(&exact_chore.id.as_str()), "{chore_ids:?}");
+    assert!(chore_ids.contains(&after_chore.id.as_str()), "{chore_ids:?}");
+    for row in chore_rows {
+        assert!(
+            row["updated_at"].as_str().is_some_and(|s| !s.is_empty()),
+            "updated_at must be present in chore list JSON: {row}"
+        );
+    }
+
+    // Relative duration formats (`30m`, `6h`, `2d`) against real current wall clock.
+    let fresh = create_chore(&mut client, &product.id, "Just updated chore").await?;
+    let rel_task = run_boss(
+        engine.socket_str(),
+        &["task", "list", "--product", &product.slug, "--updated-since", "30m"],
+    )?;
+    let rel_task_ids: Vec<&str> = rel_task["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rel_task_ids, vec![fresh.id.as_str()]);
+
+    let rel_chore = run_boss(
+        engine.socket_str(),
+        &["chore", "list", "--product", &product.slug, "--updated-since", "6h"],
+    )?;
+    let rel_chore_ids: Vec<&str> = rel_chore["chores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rel_chore_ids, vec![fresh.id.as_str()]);
+
+    // Invalid time bound fails with a usage error on both task and chore list.
+    for verb in ["task", "chore"] {
+        run_boss_expect_failure(
+            engine.socket_str(),
+            &[
+                verb,
+                "list",
+                "--product",
+                &product.slug,
+                "--updated-since",
+                "not-a-time",
+            ],
+        )?;
+    }
+    Ok(())
+}

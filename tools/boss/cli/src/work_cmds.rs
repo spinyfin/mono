@@ -979,6 +979,11 @@ pub(crate) async fn run_chore_command(command: ChoreCommand, ctx: &RunContext) -
             })
         }
         ChoreCommand::List(args) => {
+            let updated_since = args
+                .updated_since
+                .as_deref()
+                .map(|raw| cost_cmds::parse_epoch_bound(raw, boss_engine_utils::epoch_time::now_epoch_secs()))
+                .transpose()?;
             let product = resolve_product(&mut client, args.product, ctx).await?;
             let dep_filter = args.dep.resolve(&mut client, &product.id).await?;
             let repo_selector = args.repo.as_deref().map(RepoSelector::parse).transpose()?;
@@ -1005,6 +1010,7 @@ pub(crate) async fn run_chore_command(command: ChoreCommand, ctx: &RunContext) -
                 TaskListCriteria::builder()
                     .statuses(&args.status)
                     .priorities(&args.priority)
+                    .maybe_updated_since(updated_since)
                     .maybe_match_term(args.match_term.as_deref())
                     .ids(&resolved_ids)
                     .maybe_limit(args.limit)
