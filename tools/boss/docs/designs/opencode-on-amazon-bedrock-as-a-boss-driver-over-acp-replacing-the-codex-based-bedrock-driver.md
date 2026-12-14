@@ -16,7 +16,7 @@ Replace `CodexDriver::new(CodexProvider::Bedrock)` behind the existing `"bedrock
 1. **ACP over `boss-agent-host`, never terminal paste or scraping.** Each Bedrock worker slot runs `boss-agent-host --socket <sock> --journal <acp-journal.jsonl> -- opencode acp` inside its detached worker tmux session. A new `tools/boss/engine/acp-worker` crate drives `initialize`, `session/new`, initial `session/prompt`, follow-up probes, `session/cancel`, and `session/close` over the Unix socket, while `acp-journal.jsonl` feeds the existing `ProgressIngress::AgentJsonlFile` pipeline and survives engine restarts via `boss-agent-host`'s takeover replay fence.
 2. **Subagents stay enabled, protected by a 1-worker default cap and a local Bedrock plugin.** Per the repo owner's 2026-12-14 decision, `opencode` `task` subagents remain enabled (`"task"` is not denied). A Boss-owned local `opencode` plugin (`boss-bedrock-plugin.mjs`) scrubs `AWS_BEARER_TOKEN_BEDROCK` from every tool subshell (`shell.env`), enforces Boss's `PreToolUse` safety guards across both root and subagent tool calls, emits deduplicated 4-class token usage (`usage.jsonl`) and per-attempt HTTP `429` telemetry (`throttle-events.jsonl`), and adds full-jitter transport `429` retries (`auth.loader`) underneath `opencode`'s 5-retry `SessionProcessor` loop.
 3. **Capacity limiting lands in today's `work-db` routing and projects into the in-flight router.** Generalize Kiro's adaptive per-driver concurrency limiter (`tools/boss/engine/work-db/src/kiro_concurrency.rs`, `mono#4735`) so `"bedrock"` defaults to a configurable hard cap of **`1` concurrent worker**, overflowing excess unpinned launches onto remaining eligible drivers (`REASON_ALLOCATION_OVERFLOW`) rather than queueing, and stepping up above `1` (when `max_limit > 1` is configured) **only** after sustained active low-`429` execution—never from idle wall-clock silence.
-4. **Atomic cutover on `"bedrock"` after a measured 5% route trial.** Reuse the existing `DriverTrafficSplit.bedrock` share (default `0%`), `bedrock_traffic_allocation` kill switch, and `APIKeyStore` bearer-token file (`~/Library/Application Support/Boss/bedrock-bearer-token`), retire `CodexProvider::Bedrock` in the driver cutover PR with backward-compatible teardown and transcript reading for pre-cutover rows, and gate steady-state share funding on a default-off `RouteTrialSpec` (`bedrock_opencode_trial_5pct`) with explicit quantitative pass criteria.
+4. **Reversible cutover on `"bedrock"`, followed by post-trial retirement of `CodexProvider::Bedrock`.** Reuse the existing `DriverTrafficSplit.bedrock` share (default `0%`), `bedrock_traffic_allocation` kill switch, and `APIKeyStore` bearer-token file (`~/Library/Application Support/Boss/bedrock-bearer-token`). Gate `OpencodeBedrockDriver` on the `"bedrock"` slug behind a default-on `bedrock_opencode_acp` kill switch that restores `CodexDriver(CodexProvider::Bedrock)` immediately at runtime if turned off during rollout, validate on a default-off 5% `RouteTrialSpec` (`bedrock_opencode_trial_5pct`) with explicit quantitative pass criteria, and delete `CodexProvider::Bedrock` in a dedicated post-trial cleanup PR once those criteria pass.
 
 ## Goals
 
@@ -111,16 +111,16 @@ flowchart LR
   OC <-->|"Bearer token + full-jitter 429 retry"| BR
 ```
 
-### 1. Driver identity and atomic replacement of the Codex Bedrock variant
+### 1. Driver identity, kill-switch fallback, and post-trial retirement of the Codex Bedrock variant
 
 `OpencodeBedrockDriver` takes ownership of `DRIVER_SLUG_BEDROCK` (`"bedrock"`, display label `DRIVER_LABEL_BEDROCK = "Bedrock"`) with a new harness constant `HARNESS_OPENCODE = "opencode"` in `tools/boss/engine/driver/src/lib.rs`:
 
-- **Credential helper extraction.** Move `BOSS_BEDROCK_TOKEN_FILE_ENV`, `AWS_BEARER_TOKEN_BEDROCK_ENV`, `BEDROCK_AWS_REGION`, `bedrock_token_store_path()`, `read_bedrock_bearer_token()`, and `probe_bedrock_credentials()` out of `tools/boss/engine/driver/src/codex.rs:381-505` into `tools/boss/engine/driver/src/bedrock_credentials.rs` so `grok_quota_refresh.rs` and `OpencodeBedrockDriver` share them with zero Codex dependency.
-- **Single-PR cutover removing `CodexProvider::Bedrock`.** Once `tools/boss/opencode-acp` (Task 1) and `tools/boss/engine/acp-worker` (Task 2) are on `main`, Task 3 registers `Arc::new(OpencodeBedrockDriver::default())` under `"bedrock"` in `DriverRegistry::default()` (`tools/boss/engine/driver/src/registry.rs:56`) and deletes `CodexProvider::Bedrock`, `BEDROCK_DESCRIPTOR`, and the `[model_providers.bedrock-runtime]` TOML branches from `codex.rs` (`:380-438`, `:1083-1108`, `:2069-2142`, `:2324-2338`).
-- **Migration of stored settings, split shares, and historical rows.**
-  - _Bearer token:_ `~/Library/Application Support/Boss/bedrock-bearer-token` (`APIKeyStore.bedrockBearerTokenAccount`) is read unchanged on every launch; no re-entry in Settings is required.
-  - _Traffic split & kill switches:_ `DriverTrafficSplit.bedrock` remains the seventh bucket in `metadata['driver_traffic_split']` (default `0%`). `bedrock_traffic_allocation` (default `true`) continues to gate percentage allocation, joined by a new default-on engine feature flag `bedrock_opencode_acp` (`tools/boss/engine/feature-flags/src/flags/bedrock_opencode_acp.rs`) that fails admission closed and excludes `"bedrock"` from automatic routing if turned off at runtime (`bossctl flags set bedrock_opencode_acp false`) without restarting the engine or mutating saved split shares.
-  - _Pre-cutover execution rows:_ Any historical `work_executions` row recorded with `driver = "bedrock"` before cutover carries a `CodexRuntimeState` JSON payload (`codex_home`) or a Codex rollout transcript. `OpencodeBedrockDriver::teardown_workspace` recognizes legacy `codex_home` payloads and delegates cleanup to `codex::reclaim_codex_home`, and `OpencodeTranscriptSession` falls back to Codex rollout normalization when reading a non-ACP legacy transcript line so `bossctl agents transcript` and orphan sweeps never fail across the upgrade boundary.
+- **Credential helper extraction.** Move `BOSS_BEDROCK_TOKEN_FILE_ENV`, `AWS_BEARER_TOKEN_BEDROCK_ENV`, `BEDROCK_AWS_REGION`, `bedrock_token_store_path()`, `read_bedrock_bearer_token()`, and `probe_bedrock_credentials()` out of `tools/boss/engine/driver/src/codex.rs:381-505` into `tools/boss/engine/driver/src/bedrock_credentials.rs` so `grok_quota_refresh.rs`, `CodexDriver(CodexProvider::Bedrock)`, and `OpencodeBedrockDriver` share them from one source.
+- **Reversible driver cutover behind `bedrock_opencode_acp` (no parallel second Bedrock driver).** Once `tools/boss/opencode-acp` (Task 1), `tools/boss/engine/acp-worker` (Task 2), and engine ACP `ControlVerbs` wiring (Task 3) are on `main`, Task 4 implements `OpencodeBedrockDriver` and adds the default-on `bedrock_opencode_acp` engine feature flag (`tools/boss/engine/feature-flags/src/flags/bedrock_opencode_acp.rs`). When `bedrock_opencode_acp` is **on** (default), `"bedrock"` resolves to `OpencodeBedrockDriver`; turning `bedrock_opencode_acp` **off** at runtime (`bossctl flags set bedrock_opencode_acp false`) immediately restores `"bedrock"` to `CodexDriver::new(CodexProvider::Bedrock)` for subsequent launches with no engine restart, code change, or database edit, while runs already in flight keep their recorded harness in `DriverRuntimeState` for teardown and transcript reading.
+- **Post-trial removal of `CodexProvider::Bedrock` and migration of settings, split shares, and historical rows (Task 10).**
+  - _Ordered after the trial:_ `CodexProvider::Bedrock`, `BEDROCK_DESCRIPTOR`, and the `[model_providers.bedrock-runtime]` TOML branches (`codex.rs:380-438`, `:1083-1108`, `:2069-2142`, `:2324-2338`) stay intact in `codex.rs` throughout Phase 0 and the Phase 1 5% route trial, and are deleted in Task 10 only after `OpencodeBedrockDriver` passes the trial graduation criteria (retiring the temporary Codex fallback branch on `bedrock_opencode_acp` while keeping `bedrock_traffic_allocation` as the runtime allocation off-switch).
+  - _Bearer token & traffic split:_ `~/Library/Application Support/Boss/bedrock-bearer-token` (`APIKeyStore.bedrockBearerTokenAccount`) and `DriverTrafficSplit.bedrock` (seventh bucket in `metadata['driver_traffic_split']`, default `0%`) carry forward unchanged onto `OpencodeBedrockDriver` with zero re-entry or bucket shift.
+  - _Pre-cutover execution rows:_ Any historical `work_executions` row recorded with `driver = "bedrock"` under the Codex harness carries a `CodexRuntimeState` JSON payload (`codex_home`) or a Codex rollout transcript. `OpencodeBedrockDriver::teardown_workspace` recognizes legacy `codex_home` payloads and delegates cleanup to `codex::reclaim_codex_home`, and `OpencodeTranscriptSession` falls back to Codex rollout normalization when reading a non-ACP legacy transcript line so `bossctl agents transcript` and orphan sweeps never fail after `CodexProvider::Bedrock` is deleted.
 
 ### 2. Hermetic Bazel packaging of pinned `opencode` 1.19.6 and local Bedrock plugin
 
@@ -318,30 +318,31 @@ All automated CI and pre-push verification runs hermetically with **zero real AW
 #### Quota/health display and staged rollout
 
 1. **Settings Quota & Traffic display:** Because AWS Service Quotas publishes zero self-service RPM metrics for `Amazon Ergo 1.0`, **Settings → Engine → Driver Quota** retains `DriverQuotaOutcome::NotTracked` ("Not tracked") as its quota headline while displaying Bedrock's active concurrency limit and occupancy (`1 / 1 active — overflow routed to eligible drivers`) in `DriverEffectiveRouting`, `bossctl dispatch traffic-split`, and Settings alongside active `DriverThrottlingStorm` or `DriverCredentialFailure` health conditions.
-2. **Phase 0 — Ship at `0%` split share with `CodexProvider::Bedrock` retired:** Land Tasks 1–7 on `main`. `DriverTrafficSplit.bedrock` defaults to `0%` and `bedrock_opencode_trial_5pct` defaults **off**, so zero automatic production work hits Bedrock until the owner opts in. Run 2–3 explicit `--driver bedrock` canary tasks against real AWS ConverseStream to confirm live bearer-token auth and CloudWatch / Token Usage parity.
+2. **Phase 0 — Ship at `0%` split share with `bedrock_opencode_acp` fallback active:** Land Tasks 1–9 on `main`. `DriverTrafficSplit.bedrock` defaults to `0%` and `bedrock_opencode_trial_5pct` defaults **off**, so zero automatic production work hits Bedrock until the owner opts in, and flipping `bedrock_opencode_acp` to `false` restores `CodexDriver(CodexProvider::Bedrock)` immediately if needed. Run 2–3 explicit `--driver bedrock` canary tasks against real AWS ConverseStream to confirm live bearer-token auth and CloudWatch / Token Usage parity.
 3. **Phase 1 — Controlled 5% route trial (`bedrock_opencode_trial_5pct`):** Declare a `RouteTrialSpec` (`tools/boss/engine/feature-flags/src/flags/bedrock_opencode_trial_5pct.rs`, `TrialCandidate::Driver("bedrock")`, `treatment_buckets: 5`, eligible `Standard`-reasoning `implementation` and `revision` classes, `TrialGuardrails::DEFAULT`). When enabled by the repo owner (`bossctl flags set bedrock_opencode_trial_5pct true`), ~5% of eligible families route to `"bedrock"` while capped at `1` concurrent worker (any second concurrent treatment launch overflows cleanly via `REASON_ALLOCATION_OVERFLOW` rather than queueing).
-   - **Explicit trial graduation criteria (evaluated at `>= 20` completed Bedrock families / `40`-family `TrialGuardrails::DEFAULT` readout before raising `DriverTrafficSplit.bedrock` above `0%`):**
+   - **Explicit trial graduation criteria (evaluated at `>= 20` completed Bedrock families / `40`-family `TrialGuardrails::DEFAULT` readout before raising `DriverTrafficSplit.bedrock` above `0%` or retiring `CodexProvider::Bedrock`):**
      1. **Throttling resilience:** `0%` of launched Bedrock runs abort due to HTTP `429` throttling.
      2. **Outcome quality:** Merged-PR rate within `5` percentage points of control (`>= 85%`), first-attempt CI pass rate `>= 80%`, and revisions per merged PR within standing experiment guardrails.
      3. **Accounting completeness:** `100%` of completed Bedrock runs record all four token classes and a USD estimate in **Token Usage** (`0` unmeasured completed runs), with aggregate prompt-cache read share `>= 90%` on multi-turn runs.
      4. **Boundary & secret integrity:** `0` credential leaks and `0` bypassed `PreToolUse` guard checks across root and `task` subagent transcripts.
-4. **Phase 2 — Steady-state allocation & instant rollback:** Once Phase 1 passes, turn off `bedrock_opencode_trial_5pct` and fund a steady-state `DriverTrafficSplit.bedrock` share (e.g. `5%–10%`, bounded by the `1`-worker concurrency cap, or higher if AWS loosens the RPM limit and `max_limit` is raised). At any point, `bossctl flags set bedrock_opencode_acp false` (or `bedrock_traffic_allocation false` / setting `bedrock=0` in Settings) halts new Bedrock allocations immediately with no engine restart.
+4. **Phase 2 — Steady-state allocation, post-trial retirement of `CodexProvider::Bedrock` (Task 10), & instant rollback:** Once Phase 1 passes, turn off `bedrock_opencode_trial_5pct`, merge Task 10 to delete `CodexProvider::Bedrock` and migrate legacy state cleanly, and fund a steady-state `DriverTrafficSplit.bedrock` share (e.g. `5%–10%`, bounded by the `1`-worker concurrency cap, or higher if AWS loosens the RPM limit and `max_limit` is raised). During rollout, `bossctl flags set bedrock_opencode_acp false` restores the previous Codex variant; at steady state, `bossctl flags set bedrock_traffic_allocation false` (or setting `bedrock=0` in Settings) halts new Bedrock allocations immediately with no engine restart.
 
 #### Implementation dependency graph and parallel execution
 
-- **Depth 0 (parallel, zero file overlap):** `Package pinned opencode 1.19.6 ACP runtime and verify wire contract` and `Add engine ACP worker controller for brief delivery and control verbs` touch disjoint build/runtime and Rust engine trees and may dispatch concurrently.
-- **Depth 1–3 (two parallel lanes):** Once Task 1 lands, `Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views` runs in parallel with the driver-and-capacity chain (`Implement OpencodeBedrockDriver and retire Codex Bedrock variant` → `Enforce configurable 1-worker Bedrock concurrency cap with overflow and route trial` → `Detect Bedrock 429 retry storms and surface live retry status and conditions`). Task 3 and Task 4 share only `tools/boss/engine/feature-flags` (an isolated new flag file vs `experiments.rs`), noted in merge-order hints so whichever lands second preserves both tests. Task 6 is ordered after Task 5 because both edit `protocol`, `work-db/src/kiro_concurrency.rs`, and `app-macos/Sources/Settings/`.
-- **Depth 4 (convergence gate):** `Run isolated-engine Bedrock ACP end-to-end acceptance tests and update runbooks` depends on both lanes completing.
+- **Depth 0 (parallel, zero file overlap):** Task 1 (`Package pinned opencode 1.19.6 ACP runtime and verify wire contract`) and Task 2 (`Add tools/boss/engine/acp-worker crate for ACP worker session control`) touch disjoint build/runtime and standalone crate paths and may dispatch concurrently.
+- **Depth 1 (parallel, zero file overlap):** Task 3 (`Wire ACP worker spawn, ControlVerbs, restart readoption, and max_tokens continuation`, depending on Task 2) and Task 5 (`Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views`, depending on Task 1) touch disjoint engine-control vs cost/UI trees and run concurrently.
+- **Depth 2–5 (single-owner driver, throttle, limiter, and UI-exposure spine):** Task 4 (`Implement OpencodeBedrockDriver behind bedrock_opencode_acp flag`, depending on Tasks 1 and 3; merge-order hint with Task 5 on `tools/boss/engine/feature-flags`) feeds Task 6 (`Ingest Bedrock 429 throttle telemetry and surface live retry status and storm conditions`), which produces the rolling `429` and storm signals consumed by Task 7 (`Enforce adaptive 1-worker Bedrock concurrency cap and overflow in work-db and router` — sole owner of `kiro_concurrency.rs`), which in turn feeds Task 8 (`Expose Bedrock concurrency cap and occupancy in protocol, bossctl, and Engine Settings`).
+- **Depth 6–7 (trial acceptance gate, then post-trial legacy removal):** Task 9 (`Declare 5% Bedrock route trial and run isolated-engine end-to-end acceptance suite`, depending on Tasks 5 and 8) verifies the complete stack end-to-end and ships the route trial, gating Task 10 (`Retire CodexProvider::Bedrock and migrate legacy Bedrock state after trial graduation`).
 
 ## Risks / open questions
 
 - **`task` subagent bursts inside a single worker can still reach 6+ consecutive `429`s at today's ~11–14 RPM account cap.** Keeping subagents enabled per the 2026-12-14 owner decision means a single worker fanning out parallel `task` subagents can temporarily demand `20–25+` RPM (`mono#4882` `us_cap100k_solo`). `boss-bedrock-plugin.mjs` mitigates this with `6` full-jitter transport retries underneath `SessionProcessor`'s `5` retries and `1`-worker global concurrency, while `DriverThrottlingStorm` makes any resulting storm visible. If live Phase 1 trial runs show excessive wall-clock stalls from subagent fan-out before AWS raises the account RPM limit, `boss-bedrock-plugin.mjs` can optionally enable the `4,000–4,500 ms` per-worker `auth.loader` inter-request pacer verified in `mono#4857` behind an engine metadata knob without disabling subagents.
-- **Unverified `opencode acp` title-request and exit-code behaviors are gated on Task 1.** Because the three Bedrock spikes used `opencode run --format json` rather than `opencode acp`, Task 1's hermetic `boss-acp-probe` contract test must verify before Task 3 merges: (a) that `session/new` over ACP does not fire an unentitled `claude-haiku-5-5` or `agent=title` startup request, (b) whether `tool.execute.before` in `boss-bedrock-plugin.mjs` intercepts `task` subagent tool calls identically to root calls, and (c) whether completed `bash` `tool_call_update` frames carry untruncated integer exit codes sufficient to declare `Capability::CommandOutcomeObservation`. If (c) is absent on truncated output, `OpencodeBedrockDriver` leaves `CommandOutcomeObservation` undeclared (`Degrade`, never `Synthesize`).
+- **Unverified `opencode acp` title-request and exit-code behaviors are gated on Task 1.** Because the three Bedrock spikes used `opencode run --format json` rather than `opencode acp`, Task 1's hermetic `boss-acp-probe` contract test must verify before Task 4 merges: (a) that `session/new` over ACP does not fire an unentitled `claude-haiku-5-5` or `agent=title` startup request, (b) whether `tool.execute.before` in `boss-bedrock-plugin.mjs` intercepts `task` subagent tool calls identically to root calls, and (c) whether completed `bash` `tool_call_update` frames carry untruncated integer exit codes sufficient to declare `Capability::CommandOutcomeObservation`. If (c) is absent on truncated output, `OpencodeBedrockDriver` leaves `CommandOutcomeObservation` undeclared (`Degrade`, never `Synthesize`).
 - **AWS account credits vs list-price USD estimates.** Cost Explorer currently offsets 100% of Bedrock usage against AWS account credits (`$0.00` net `UnblendedCost` in `mono#4857` and `mono#4906`). `boss cost --usd` and the **Token Usage** window intentionally display `global-standard` list-price spend (`~$0.70–$1.50` per heavy coding run) with `caveat::ESTIMATE_ONLY` so workload heaviness is visible before credits deplete; when the router's budget-share valuation basis (`router-automatic-driver-model-and-effort-allocation-for-all-work.md` §4) lands, the owner can record the account's credit/metered valuation basis separately.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 7 entries (7 in-scope, 0 deferred) — The work spans six distinct capability seams—hermetic opencode 1.19.6 Bazel packaging with mock-ConverseStream ACP wire verification, an engine ACP worker controller crate for brief/probe/cancel lifecycle, the OpencodeBedrockDriver cutover retiring CodexProvider::Bedrock, 4-class Bedrock token/cost accounting wired through the macOS Token Usage window, generalized 1-worker adaptive concurrency overflow with a route trial, and 429 retry-storm live status and condition reporting—followed by one isolated-engine end-to-end acceptance suite.
+Breakdown size: 10 entries (10 in-scope, 0 deferred) — Ten PR-sized entries follow repository crate-first and exposed-field seams: (1) hermetic opencode 1.19.6 Bazel packaging with mock-ConverseStream ACP wire verification, (2) standalone tools/boss/engine/acp-worker crate, (3) engine ACP spawn/ControlVerbs/readoption/max_tokens wiring, (4) OpencodeBedrockDriver behind bedrock_opencode_acp (falling back to CodexProvider::Bedrock until trial graduation), (5) 4-class Bedrock token/cost accounting and Token Usage UI, (6) 429 throttle telemetry ingestion plus live retry status and DriverThrottlingStorm conditions, (7) work-db and router adaptive 1-worker concurrency limiter consuming those throttle signals, (8) protocol/bossctl/Settings concurrency cap and occupancy exposure, (9) 5% route-trial declaration and isolated-engine E2E acceptance suite, and (10) post-trial removal of CodexProvider::Bedrock and legacy state migration.
 
 ### Package pinned opencode 1.19.6 ACP runtime and verify wire contract
 
@@ -374,7 +375,7 @@ Likely changed files:
 
 Estimated size: ~15 files / ~1050 changed lines
 
-Reasoning: Self-contained Bazel runtime packaging, local plugin, and mock-ConverseStream ACP wire contract test with zero overlap against engine Rust crates; parallelizable immediately with the ACP worker controller crate.
+Reasoning: Self-contained Bazel runtime packaging, local plugin, and mock-ConverseStream ACP wire contract test with zero overlap against engine Rust crates; runs in parallel at depth 0 with the standalone acp-worker crate.
 
 Scope: in-scope
 
@@ -382,17 +383,17 @@ Effort: medium
 
 Dependencies: none
 
-### Add engine ACP worker controller for brief delivery and control verbs
+### Add tools/boss/engine/acp-worker crate for ACP worker session control
 
-Introduce the engine-owned ACP worker session controller over pane-hosted boss-agent-host Unix sockets so an ACP worker receives its startup handshake, initial brief, turn-boundary and interrupting probes, session/cancel interrupts, max_tokens truncation continuation prompts, and post-restart takeover without terminal paste or screen scraping.
+Introduce the standalone tools/boss/engine/acp-worker library crate encapsulating ACP v1 worker session initialization, brief delivery, single-flight prompt queueing, cancellation, orderly close, and takeover journal replay over boss-agent-host Unix sockets, verified in isolation against a mock ACP agent process before wiring engine consumers.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Create the tools/boss/engine/acp-worker crate reusing boss_acp_client and boss_agent_host to run ACP v1 worker setup (initialize, session/new, model verification), initial brief delivery via session/prompt, single-flight follow-up prompt queueing, and takeover replay across engine restarts.
-2. Extend driver ControlVerbs with ProbeDelivery::AcpPrompt, InterruptDelivery::AcpCancel (sending ACP session/cancel with TurnEndEvidence::TurnBoundarySignal), and StopDelivery::AcpClose (sending session/close before process-group reap), and wire them through engine/core and engine/app.
-3. Handle stopReason == max_tokens on unfinished ACP worker turns by logging a structured truncation event and queueing an in-session continuation prompt, covered by hermetic unit and boss-agent-host integration tests.
+1. Create the standalone tools/boss/engine/acp-worker crate with build plumbing (Cargo.toml, BUILD.bazel, minimal visibility) depending one-way on boss_acp_client, boss_agent_host, and boss_protocol before any engine crate consumes it.
+2. Implement ACP v1 worker session setup (connect with takeover fence, initialize, session/new with explicit title, optional model verification), initial brief delivery via session/prompt, single-flight follow-up prompt queueing, session/cancel, session/close, and replay recovery from boss-agent-host journals.
+3. Cover handshake validation, single-flight prompt ordering, mid-turn cancel, graceful close, and client-restart takeover replay with hermetic unit and boss-agent-host mock-agent tests.
 
 Likely changed files:
 
@@ -402,9 +403,36 @@ Likely changed files:
 - `tools/boss/engine/acp-worker/Cargo.toml`
 - `tools/boss/engine/acp-worker/src/lib.rs`
 - `tools/boss/engine/acp-worker/src/session.rs`
+- `tools/boss/engine/acp-worker/src/queue.rs`
 - `tools/boss/engine/acp-worker/src/tests.rs`
+
+Estimated size: ~8 files / ~750 changed lines
+
+Reasoning: Lands the new crate on its own first with build plumbing, minimal public surface, and hermetic boss-agent-host tests per BOSS_COORDINATOR.md crate-split rules; parallelizable at depth 0 with opencode Bazel packaging.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: none
+
+### Wire ACP worker spawn, ControlVerbs, restart readoption, and max_tokens continuation
+
+Connect tools/boss/engine/acp-worker to Boss's worker spawn, readoption, and ControlVerbs dispatch paths so any ACP-backed worker driver gets deterministic brief delivery, single-flight turn-boundary and interrupting probes, session/cancel interruption, max_tokens truncation continuation, and post-restart socket takeover.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Extend driver ControlVerbs with ProbeDelivery::AcpPrompt, InterruptDelivery::AcpCancel (sending ACP session/cancel with TurnEndEvidence::TurnBoundarySignal), and StopDelivery::AcpClose (sending session/close before process-group reap), updating DriverRegistry interrupt-plan invariants.
+2. Integrate tools/boss/engine/acp-worker into engine/core (spawn_flow.rs and worker_readoption.rs) and engine/app (probes.rs, probe_interrupt.rs, and worker_events.rs) so ACP workers deliver initial briefs, turn-boundary and interrupting probes, cancels, and engine-restart takeover without terminal keystrokes.
+3. Detect stopReason == max_tokens on unfinished ACP worker turns, log a structured truncation event, and automatically queue an in-session continuation prompt, covered by engine integration tests.
+
+Likely changed files:
+
 - `tools/boss/engine/driver/src/lib.rs`
 - `tools/boss/engine/driver/src/registry.rs`
+- `tools/boss/engine/driver/src/tests.rs`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/src/spawn_flow.rs`
 - `tools/boss/engine/core/src/worker_readoption.rs`
@@ -415,27 +443,27 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/worker_events.rs`
 - `tools/boss/engine/app/src/app/tests/probe_interrupt.rs`
 
-Estimated size: ~20 files / ~1200 changed lines
+Estimated size: ~14 files / ~850 changed lines
 
-Reasoning: New engine subsystem crate plus cross-engine ControlVerbs transport arms for ACP prompt delivery, cancellation, restart readoption, and graceful teardown; parallelizable at depth 0 alongside opencode Bazel packaging.
+Reasoning: Focused engine integration of the already-landed acp-worker crate across driver ControlVerbs, spawn/readoption, probes/interrupts, and max_tokens continuation; runs in parallel with Bedrock cost/UI work.
 
 Scope: in-scope
 
-Effort: large
+Effort: medium
 
-Dependencies: none
+Dependencies: Add tools/boss/engine/acp-worker crate for ACP worker session control
 
-### Implement OpencodeBedrockDriver and retire Codex Bedrock variant
+### Implement OpencodeBedrockDriver behind bedrock_opencode_acp flag
 
-Build OpencodeBedrockDriver on top of the packaged opencode 1.19.6 binary and engine ACP worker controller, reusing the existing Bedrock bearer-token reader (BOSS_BEDROCK_TOKEN_FILE / APIKeyStore contract) and DriverTrafficSplit.bedrock share while deleting CodexProvider::Bedrock and preserving backward-compatible teardown and transcript reading for any historical pre-cutover bedrock rows.
+Implement OpencodeBedrockDriver over the packaged opencode 1.19.6 ACP runtime and engine ACP worker controller, sharing the Bedrock bearer-token reader (BOSS_BEDROCK_TOKEN_FILE / APIKeyStore contract) and gating selection on the bedrock slug behind the default-on bedrock_opencode_acp flag so turning the flag off restores CodexDriver(CodexProvider::Bedrock) for new launches until post-trial retirement.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Extract shared Bedrock bearer-token secret-store and recovery-probe helpers into driver/src/bedrock_credentials.rs, and implement OpencodeBedrockDriver (HARNESS_OPENCODE) targeting global.amazon.ergo-1.0 in us-east-2 (1,048,568 context, 32,000 effective wire maxTokens, small_model pinned, task subagents enabled, standard-reasoning v1 menu) with isolated per-run XDG/plugin/0600-token provisioning and driver-home-retention cleanup.
-2. Implement OpencodeProgressNormalizer and OpencodeTranscriptSession over boss-agent-host's acp-journal.jsonl (mapping tool calls, subagent attribution, PR-URL capture feeds, and Bedrock 401/403 vs 429 error classification) while retaining pre-cutover CodexRuntimeState teardown and Codex rollout transcript read fallback.
-3. Add the default-on bedrock_opencode_acp runtime kill switch, cut the bedrock slug in DriverRegistry over to OpencodeBedrockDriver with no parallel second Bedrock driver, and remove CodexProvider::Bedrock and its [model_providers.bedrock-runtime] TOML rendering and tests from driver/src/codex.rs.
+1. Extract shared Bedrock bearer-token secret-store and credential-recovery probe helpers from driver/src/codex.rs into driver/src/bedrock_credentials.rs so both OpencodeBedrockDriver and CodexDriver(CodexProvider::Bedrock) share one reader.
+2. Implement OpencodeBedrockDriver (HARNESS_OPENCODE) targeting global.amazon.ergo-1.0 in us-east-2 (1,048,568 context, 32,000 effective wire maxTokens, small_model pinned, task subagents enabled, standard-reasoning v1 menu) with isolated per-run XDG/plugin/0600-token provisioning, driver-home-retention cleanup, and acp-journal.jsonl ProgressSessionNormalizer and TranscriptSessionNormalizer.
+3. Add the default-on bedrock_opencode_acp engine feature flag selecting OpencodeBedrockDriver for the bedrock slug when enabled and restoring CodexDriver(CodexProvider::Bedrock) immediately at runtime when turned off (preserving per-run recorded harness identity for in-flight teardown and transcripts, with no parallel second Bedrock driver).
 
 Likely changed files:
 
@@ -452,21 +480,19 @@ Likely changed files:
 - `tools/boss/engine/driver/src/opencode/classify_error.rs`
 - `tools/boss/engine/driver/src/opencode/tests.rs`
 - `tools/boss/engine/driver/src/codex.rs`
-- `tools/boss/engine/driver/src/codex_tests.rs`
-- `tools/boss/engine/driver/src/codex/config_compatibility_tests.rs`
 - `tools/boss/engine/core/src/grok_quota_refresh.rs`
 - `tools/boss/engine/core/src/codex_home_retention_sweep.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 
-Estimated size: ~20 files / ~1300 changed lines
+Estimated size: ~18 files / ~1200 changed lines
 
-Reasoning: Full AgentDriver implementation, ACP journal progress/transcript normalizers, kill-switch gating, and atomic cutover of the bedrock slug removing CodexProvider::Bedrock in one coherent driver PR.
+Reasoning: Coherent AgentDriver implementation and kill-switch wiring on the existing bedrock slug while keeping CodexProvider::Bedrock intact as the live runtime kill-switch fallback until trial graduation.
 
 Scope: in-scope
 
 Effort: large
 
-Dependencies: Add engine ACP worker controller for brief delivery and control verbs, Package pinned opencode 1.19.6 ACP runtime and verify wire contract
+Dependencies: Package pinned opencode 1.19.6 ACP runtime and verify wire contract, Wire ACP worker spawn, ControlVerbs, restart readoption, and max_tokens continuation
 
 ### Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views
 
@@ -498,7 +524,7 @@ Likely changed files:
 
 Estimated size: ~15 files / ~750 changed lines
 
-Reasoning: End-to-end cost accounting slice from native usage ingestion and pricing table through boss cost and the macOS Token Usage window (per repository cost-visibility rules); parallelizable once the usage sidecar contract is fixed in packaging.
+Reasoning: End-to-end cost accounting slice from native usage ingestion and pricing table through boss cost and the macOS Token Usage window (per BOSS_COORDINATOR.md cost-visibility rules); parallelizable once packaging fixes usage.jsonl.
 
 Scope: in-scope
 
@@ -506,60 +532,17 @@ Effort: medium
 
 Dependencies: Package pinned opencode 1.19.6 ACP runtime and verify wire contract
 
-### Enforce configurable 1-worker Bedrock concurrency cap with overflow and route trial
+### Ingest Bedrock 429 throttle telemetry and surface live retry status and storm conditions
 
-Extend the adaptive per-driver concurrency limiter in today's live work-db routing (and mirror it into engine/router FleetSnapshot) so Bedrock defaults to a hard 1-worker concurrency cap that overflows excess allocated/trial launches onto other eligible drivers without queueing, steps up only after sustained active low-429 execution when configured with max_limit > 1, and exposes occupancy and the default-off 5% route trial in CLI and Settings.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Generalize work-db's Kiro adaptive concurrency limiter to support Bedrock with a default hard cap of 1 concurrent worker (min 1, configurable max_limit, activity-gated < 5% 429 step-up when max_limit > 1, storm step-down, and default-on bedrock_adaptive_concurrency kill switch while preserving Kiro's unlimited-until-signal behavior).
-2. Route unpinned allocated and route-trial Bedrock overflow to remaining eligible drivers via REASON_ALLOCATION_OVERFLOW in driver_allocation.rs (holding explicit --driver bedrock pins until the slot frees) and project per-driver concurrency caps into engine/router FleetSnapshot.
-3. Declare the default-off bedrock_opencode_trial_5pct RouteTrialSpec and expose Bedrock's active concurrency cap and live occupancy in DriverEffectiveRouting, bossctl dispatch traffic-split, and Settings Driver Quota/Traffic views with before/after screenshots via boss attach.
-
-Likely changed files:
-
-- `tools/boss/engine/feature-flags/src/flags/bedrock_adaptive_concurrency.rs`
-- `tools/boss/engine/feature-flags/src/flags/bedrock_opencode_trial_5pct.rs`
-- `tools/boss/protocol/src/types/driver_split.rs`
-- `tools/boss/engine/work-db/src/kiro_concurrency.rs`
-- `tools/boss/engine/work-db/src/kiro_concurrency_tests.rs`
-- `tools/boss/engine/work-db/src/driver_allocation.rs`
-- `tools/boss/engine/work-db/src/driver_allocation/tests.rs`
-- `tools/boss/engine/work-db/src/queued_wait.rs`
-- `tools/boss/engine/work-db/src/status_reason.rs`
-- `tools/boss/engine/router/src/request.rs`
-- `tools/boss/engine/router/src/candidates.rs`
-- `tools/boss/bossctl/src/traffic_split.rs`
-- `tools/boss/app-macos/Sources/DriverTrafficSplit.swift`
-- `tools/boss/app-macos/Sources/Settings/DriverQuotaSection.swift`
-- `tools/boss/app-macos/Tests/BossTests/DriverTrafficSplitTests.swift`
-- `tools/boss/app-macos/Tests/BossTests/DriverQuotaSectionTests.swift`
-- `tools/boss/app-macos/Sources/BossSettingsCapture.swift`
-- `tools/boss/docs/dispatch-wait-reasons.md`
-
-Estimated size: ~20 files / ~1050 changed lines
-
-Reasoning: Cross-layer routing and capacity slice spanning work-db allocation overflow, engine/router fleet projection, RouteTrialSpec declaration, bossctl, and Settings concurrency UI within a bounded ~20-file footprint.
-
-Scope: in-scope
-
-Effort: large
-
-Dependencies: Implement OpencodeBedrockDriver and retire Codex Bedrock variant
-
-### Detect Bedrock 429 retry storms and surface live retry status and conditions
-
-Make Bedrock 429 throttling visible rather than silent while avoiding false alarms on normal 9-15% solo 1-2 retry turns: surface active retry backoffs in LiveWorkerState, detect genuine 429 storms (streak >= 5 or >= 50% 429s over 120s), feed storm signals into adaptive concurrency step-down, and project DriverThrottlingStorm through the engine conditions feed, bossctl, and Settings Health UI.
+Make Bedrock 429 throttling observable ahead of concurrency limiting: ingest throttle-events.jsonl into rolling per-driver 429 and active-duration metrics, show active retry backoffs in LiveWorkerState without false-alarming on normal 1-3 retry solo turns, and surface genuine 429 storms (streak >= 5 or >= 50% 429s over 120s) as ConditionKind::DriverThrottlingStorm across engine conditions, bossctl, and Settings Health.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Tail per-run opencode throttle-events.jsonl records into LiveWorkerState so active HTTP 429 backoff attempts (attempt >= 2) display live retry count and delay in the Agents view without tripping cadence staleness.
-2. Evaluate rolling Bedrock throttle metrics against measured spike baselines (consecutive 429 streak >= 5 or rolling 120s 429 share >= 50% across >= 12 attempts, with 5-minute quiet auto-clear) to trigger adaptive concurrency step-down and emit ConditionKind::DriverThrottlingStorm.
-3. Surface DriverThrottlingStorm in GetConditions, bossctl conditions, bossctl state, and the macOS Settings Health / Conditions view (no modal alerts), verified with unit tests and before/after Settings screenshots via boss attach.
+1. Tail per-run opencode throttle-events.jsonl records in engine/core/src/worker_throttle.rs to update LiveWorkerState with active HTTP 429 retry attempt and backoff (attempt >= 2) and maintain rolling per-driver Bedrock 429 rate, active execution duration, and storm episodes.
+2. Evaluate rolling Bedrock throttle metrics against measured spike baselines (consecutive 429 streak >= 5 or rolling 120s 429 share >= 50% across >= 12 attempts, auto-clearing after 5 quiet minutes) to emit ConditionKind::DriverThrottlingStorm without touching work-db concurrency state.
+3. Project DriverThrottlingStorm through GetConditions, bossctl conditions, bossctl state, and the macOS Settings Health / Conditions view (never modal dialogs), verified with unit tests and before/after Settings screenshots via boss attach.
 
 Likely changed files:
 
@@ -576,32 +559,112 @@ Likely changed files:
 - `tools/boss/app-macos/Tests/BossTests/EngineHealthBannerTests.swift`
 - `tools/boss/app-macos/Tests/BossTests/SettingsWindowConfiguratorTests.swift`
 - `tools/boss/app-macos/Sources/BossSettingsCapture.swift`
-- `tools/boss/engine/work-db/src/kiro_concurrency.rs`
 
-Estimated size: ~16 files / ~850 changed lines
+Estimated size: ~15 files / ~800 changed lines
 
-Reasoning: Dedicated observability and health-condition slice kept separate from the 20-file concurrency/overflow routing PR so both stay comfortably below the 25-file planner cap and avoid co-editing protocol/Settings surfaces concurrently.
+Reasoning: Lands throttle-events.jsonl ingestion, rolling 429 metrics, LiveWorkerState retry display, and DriverThrottlingStorm conditions first as the sole producer of Bedrock throttle signals before the work-db concurrency limiter consumes them.
 
 Scope: in-scope
 
 Effort: medium
 
-Dependencies: Enforce configurable 1-worker Bedrock concurrency cap with overflow and route trial, Implement OpencodeBedrockDriver and retire Codex Bedrock variant
+Dependencies: Implement OpencodeBedrockDriver behind bedrock_opencode_acp flag
 
-### Run isolated-engine Bedrock ACP end-to-end acceptance tests and update runbooks
+### Enforce adaptive 1-worker Bedrock concurrency cap and overflow in work-db and router
 
-Verify the complete opencode-on-Bedrock ACP worker path through a real isolated Boss engine and packaged opencode 1.19.6 binary against scripted mock ConverseStream scenarios—covering happy-path delivery, subagent PreToolUse guards, secret scrubbing, restart readoption, failure recovery, concurrency overflow, and cost/condition reporting without consuming real Bedrock quota—and update operator documentation.
+Generalize work-db's per-driver concurrency limiter as the sole editor of kiro_concurrency.rs, consuming worker_throttle.rs signals to enforce Bedrock's default 1-worker cap, overflow unpinned launches onto remaining eligible drivers, support activity-gated upward probing when max_limit > 1, mirror concurrency caps into engine/router FleetSnapshot, and guard adaptive stepping behind bedrock_adaptive_concurrency.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Add an isolated-engine end-to-end integration test suite (tools/boss/engine/core/tests/bedrock_opencode_acp_e2e.rs) driving real PaneSpawnRunner, boss-agent-host, and packaged opencode 1.19.6 against the local mock Bedrock ConverseStream server across brief delivery, multi-turn tool calls, task subagent guard enforcement, token redaction, mid-turn cancel/probe, engine-restart takeover, and propose done.
-2. Exercise failure and capacity paths end-to-end without burning AWS quota: missing/expired bearer-token credential holds and automatic recovery on token save, max_tokens truncation continuation, 429 retry-storm condition reporting, 1-worker concurrency overflow to a second driver, and exact 4-class token plus USD reporting.
-3. Update tools/boss/docs/driver-traffic-and-api-key-settings.md and tools/boss/docs/operational-docs.md to replace the retired Codex Bedrock harness instructions with the opencode ACP architecture, concurrency cap configuration, 5% route-trial graduation gates, and kill-switch rollback runbook.
+1. Generalize work-db/src/kiro_concurrency.rs for Bedrock with a configurable default hard cap of 1 concurrent worker (min 1, default max_limit 1, activity-gated < 5% 429 step-up over >= 30 active minutes when max_limit > 1, and storm or terminal-429 step-down fed by worker_throttle.rs) while keeping Kiro's unlimited-until-signal behavior byte-identical.
+2. Route unpinned Bedrock overflow to remaining eligible drivers with REASON_ALLOCATION_OVERFLOW in work-db/src/driver_allocation.rs (holding explicit --driver bedrock pins until the active Bedrock slot frees) and project per-driver concurrency caps into engine/router FleetSnapshot.
+3. Gate adaptive concurrency transitions behind the default-on bedrock_adaptive_concurrency engine feature flag, falling back to a static 1-worker Bedrock cap when disabled.
 
 Likely changed files:
 
+- `tools/boss/engine/feature-flags/src/flags/bedrock_adaptive_concurrency.rs`
+- `tools/boss/engine/storage-values/src/dispatch_wait.rs`
+- `tools/boss/engine/work-db/src/kiro_concurrency.rs`
+- `tools/boss/engine/work-db/src/kiro_concurrency_tests.rs`
+- `tools/boss/engine/work-db/src/driver_allocation.rs`
+- `tools/boss/engine/work-db/src/driver_allocation/tests.rs`
+- `tools/boss/engine/work-db/src/queued_wait.rs`
+- `tools/boss/engine/work-db/src/status_reason.rs`
+- `tools/boss/engine/work-db/src/wait_root.rs`
+- `tools/boss/engine/router/src/request.rs`
+- `tools/boss/engine/router/src/candidates.rs`
+- `tools/boss/engine/core/src/worker_throttle.rs`
+- `tools/boss/engine/core/src/transient_recovery/provider_requeue.rs`
+- `tools/boss/docs/dispatch-wait-reasons.md`
+
+Estimated size: ~15 files / ~900 changed lines
+
+Reasoning: Single owner of work-db concurrency state (kiro_concurrency.rs), overflow routing, and engine/router FleetSnapshot projection, consuming the throttle/storm signals landed in the preceding row without bundling protocol/CLI/Settings UI exposure.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Ingest Bedrock 429 throttle telemetry and surface live retry status and storm conditions
+
+### Expose Bedrock concurrency cap and occupancy in protocol, bossctl, and Engine Settings
+
+Plumb Bedrock's live concurrency cap, occupancy, and overflow state from work-db through DriverEffectiveRouting into bossctl dispatch traffic-split and the macOS Engine Settings Driver Traffic and Driver Quota sections, capturing visual verification screenshots for every rendered state.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Extend DriverEffectiveRouting (and driver-quota/traffic-split snapshots) in boss-protocol and engine/app to carry Bedrock's configured/effective concurrency cap, live occupancy, and last throttle step-down metadata.
+2. Render Bedrock's active concurrency limit and overflow status in bossctl dispatch traffic-split (text and --json) alongside existing Kiro concurrency output.
+3. Display Bedrock's active concurrency cap and live occupancy alongside its Not tracked quota headline in macOS Settings -> Engine -> Driver Traffic and Driver Quota, verified with unit tests and before/after screenshots attached via boss attach.
+
+Likely changed files:
+
+- `tools/boss/protocol/src/types/driver_split.rs`
+- `tools/boss/protocol/src/wire/frontend_event_field_tests.rs`
+- `tools/boss/protocol/src/request_contract_tests.rs`
+- `tools/boss/engine/work-db/src/driver_exhaustion.rs`
+- `tools/boss/engine/work-db/src/driver_exhaustion_tests.rs`
+- `tools/boss/engine/app/src/app/tests/driver_traffic_split.rs`
+- `tools/boss/bossctl/src/traffic_split.rs`
+- `tools/boss/app-macos/Sources/DriverTrafficSplit.swift`
+- `tools/boss/app-macos/Sources/Settings/DriverQuotaSection.swift`
+- `tools/boss/app-macos/Sources/Settings/SettingsView.swift`
+- `tools/boss/app-macos/Sources/BossSettingsCapture.swift`
+- `tools/boss/app-macos/Tests/BossTests/DriverTrafficSplitTests.swift`
+- `tools/boss/app-macos/Tests/BossTests/DriverQuotaSectionTests.swift`
+
+Estimated size: ~16 files / ~700 changed lines
+
+Reasoning: Dedicated protocol, bossctl, and macOS Settings exposed-field slice (~16 files, matching BOSS_COORDINATOR.md per-field fan-out costs) cleanly separated from the work-db limiter implementation.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Enforce adaptive 1-worker Bedrock concurrency cap and overflow in work-db and router
+
+### Declare 5% Bedrock route trial and run isolated-engine end-to-end acceptance suite
+
+Ship the default-off bedrock_opencode_trial_5pct route trial alongside a full isolated-engine end-to-end test suite exercising the real packaged opencode 1.19.6 binary against scripted mock ConverseStream scenarios (zero real AWS quota burned), and document the quantitative graduation criteria required before retiring CodexProvider::Bedrock.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Declare the default-off bedrock_opencode_trial_5pct RouteTrialSpec (TrialCandidate::Driver("bedrock"), treatment_buckets: 5, Standard-reasoning implementation and revision eligibility, TrialGuardrails::DEFAULT) and wire trial-allocated Bedrock overflow through the 1-worker concurrency limiter.
+2. Add an isolated-engine end-to-end test suite (tools/boss/engine/core/tests/bedrock_opencode_acp_e2e.rs) driving real PaneSpawnRunner, boss-agent-host, and packaged opencode 1.19.6 against the local mock Bedrock ConverseStream server across brief delivery, task subagent guards, token scrubbing, mid-turn cancel/probe, restart takeover, credential holds, max_tokens continuation, 429 storm conditions, 1-worker trial/split overflow, and 4-class token plus USD reporting.
+3. Document the 5% route-trial procedure, explicit quantitative graduation gates, and bedrock_opencode_acp fallback runbook in tools/boss/docs/driver-traffic-and-api-key-settings.md and tools/boss/docs/operational-docs.md.
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/bedrock_opencode_trial_5pct.rs`
+- `tools/boss/engine/feature-flags/src/tests.rs`
+- `tools/boss/engine/work-db/src/driver_allocation.rs`
+- `tools/boss/engine/work-db/src/driver_allocation/launch_tests.rs`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/tests/bedrock_opencode_acp_e2e.rs`
 - `tools/boss/opencode-acp/BUILD.bazel`
@@ -610,16 +673,51 @@ Likely changed files:
 - `tools/boss/docs/operational-docs.md`
 - `tools/boss/docs/forensic-surfaces.md`
 
-Estimated size: ~8 files / ~800 changed lines
+Estimated size: ~12 files / ~950 changed lines
 
-Reasoning: Genuine end-to-end isolated-engine acceptance gate across all integrated subsystems plus operational runbook refresh prior to enabling the live route trial.
+Reasoning: Groups the 5% RouteTrialSpec declaration with the genuine isolated-engine end-to-end acceptance gate and trial graduation runbook so the trial ships fully verified and ready for owner enablement.
 
 Scope: in-scope
 
 Effort: medium
 
-Dependencies: Detect Bedrock 429 retry storms and surface live retry status and conditions, Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views
+Dependencies: Expose Bedrock concurrency cap and occupancy in protocol, bossctl, and Engine Settings, Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views
+
+### Retire CodexProvider::Bedrock and migrate legacy Bedrock state after trial graduation
+
+After OpencodeBedrockDriver passes the 5% route trial graduation criteria, remove the obsolete CodexProvider::Bedrock provider variant from CodexDriver while preserving saved DriverTrafficSplit.bedrock shares, APIKeyStore bearer-token settings, and backward-compatible teardown and transcript reading for historical pre-cutover bedrock executions.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Delete CodexProvider::Bedrock, BEDROCK_DESCRIPTOR, [model_providers.bedrock-runtime] TOML rendering, and Codex-Bedrock unit tests from tools/boss/engine/driver/src/codex.rs once OpencodeBedrockDriver graduates from the 5% route trial.
+2. Retire the temporary Codex fallback branch on bedrock_opencode_acp (making OpencodeBedrockDriver the sole implementation of DRIVER_SLUG_BEDROCK while keeping bedrock_traffic_allocation as the runtime allocation off-switch) and preserve legacy CodexRuntimeState home cleanup plus Codex rollout transcript read fallback for pre-cutover execution rows.
+3. Remove the retired Codex Bedrock harness documentation from tools/boss/docs/driver-traffic-and-api-key-settings.md, leaving the single opencode ACP Bedrock driver contract.
+
+Likely changed files:
+
+- `tools/boss/engine/driver/src/codex.rs`
+- `tools/boss/engine/driver/src/codex_tests.rs`
+- `tools/boss/engine/driver/src/codex/config_compatibility_tests.rs`
+- `tools/boss/engine/driver/src/registry.rs`
+- `tools/boss/engine/driver/src/opencode/home.rs`
+- `tools/boss/engine/driver/src/opencode/transcript.rs`
+- `tools/boss/engine/driver/src/opencode/tests.rs`
+- `tools/boss/engine/feature-flags/src/flags/bedrock_opencode_acp.rs`
+- `tools/boss/engine/feature-flags/src/retired.rs`
+- `tools/boss/docs/driver-traffic-and-api-key-settings.md`
+
+Estimated size: ~11 files / ~600 changed lines
+
+Reasoning: Post-trial cleanup PR ordered strictly after the route trial and isolated-engine acceptance row so CodexProvider::Bedrock remains available as the bedrock_opencode_acp fallback until the new driver is proven live.
+
+Scope: in-scope
+
+Effort: small
+
+Dependencies: Declare 5% Bedrock route trial and run isolated-engine end-to-end acceptance suite
 
 Non-blocking merge-order hints:
 
-- Implement OpencodeBedrockDriver and retire Codex Bedrock variant / Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views: Both entries touch tools/boss/engine/feature-flags (adding bedrock_opencode_acp.rs vs updating ApplicableDrivers::includes in experiments.rs); whichever lands second should preserve both registry tests cleanly.
+- Implement OpencodeBedrockDriver behind bedrock_opencode_acp flag / Wire Bedrock token capture, Ergo 1.0 pricing, and Token Usage app views: Both entries touch tools/boss/engine/feature-flags (adding bedrock_opencode_acp.rs vs updating ApplicableDrivers::includes in experiments.rs); whichever lands second should preserve both registry tests cleanly.
