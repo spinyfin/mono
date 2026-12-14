@@ -253,7 +253,13 @@ impl ServerState {
     }
 
     pub(super) fn note_github_traffic_enabled(&self, enabled: bool) {
-        boss_github::set_github_traffic_enabled(enabled);
+        // `app_test` runs many cases in one process. Flipping the process-wide
+        // gate here races sibling tests that spawn `gh` (review-guide start,
+        // reviewer dispatch). Production always updates the atomic; the
+        // store, health, conditions, and merge paths still pause via the flag.
+        if !cfg!(test) {
+            boss_github::set_github_traffic_enabled(enabled);
+        }
         if enabled {
             let prev = self
                 .github_traffic_paused_since_epoch_s
@@ -3034,13 +3040,6 @@ mod github_traffic_pause_tests {
         TOPIC_ENGINE_HEALTH, WorkItemPatch,
     };
 
-    struct ResetGlobalGitHubGate;
-    impl Drop for ResetGlobalGitHubGate {
-        fn drop(&mut self) {
-            boss_github::set_github_traffic_enabled(true);
-        }
-    }
-
     fn make_dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
         Dispatch::builder()
             .server_state(state.clone())
@@ -3063,7 +3062,6 @@ mod github_traffic_pause_tests {
 
     #[tokio::test]
     async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while_taxonomy_works() {
-        let _reset = ResetGlobalGitHubGate;
         let (state, _dir) = test_server_state();
         state
             .feature_flags
@@ -3096,7 +3094,7 @@ mod github_traffic_pause_tests {
             recv_payload(&rpc_sink).await,
             FrontendEvent::FeatureFlagSet { enabled: false, .. }
         ));
-        assert!(boss_github::is_github_traffic_paused());
+        assert!(state.is_github_traffic_paused());
 
         // Subscribed app receives an immediate EngineHealthResult carrying `github_traffic_paused`.
         let FrontendEvent::EngineHealthResult { report } = recv_payload(&health_sink).await else {
@@ -3182,7 +3180,7 @@ mod github_traffic_pause_tests {
             recv_payload(&rpc_sink).await,
             FrontendEvent::FeatureFlagSet { enabled: true, .. }
         ));
-        assert!(boss_github::is_github_traffic_enabled());
+        assert!(!state.is_github_traffic_paused());
 
         let FrontendEvent::EngineHealthResult { report: resumed_report } = recv_payload(&health_sink).await else {
             panic!("expected resumed EngineHealthResult");
