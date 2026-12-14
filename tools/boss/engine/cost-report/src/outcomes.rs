@@ -186,10 +186,10 @@ impl<'a> StageScope<'a> {
     }
 
     fn primary_metric(&self) -> boss_feature_flags::ExperimentPrimaryMetric {
-        boss_feature_flags::experiment_spec(self.experiment).map_or_else(
-            || boss_feature_flags::primary_metric_for_stage(self.primary_stage),
-            |spec| spec.focus.primary_metric(),
-        )
+        // Callers of ExperimentOutcomesOptions may pair any experiment key
+        // with any primary_stage. The headline follows the stage actually
+        // being measured, not the registry entry's own focus stage.
+        boss_feature_flags::primary_metric_for_stage(self.primary_stage)
     }
 }
 
@@ -837,7 +837,7 @@ fn metrics_scoped(
         if let Some(MeasuredFamily {
             measurement: one,
             stage_tokens,
-        }) = measure_family(family).measured
+        }) = measure_family(family)
         {
             measured_tokens += one.total_tokens as u64;
             measured_families += 1;
@@ -1025,8 +1025,8 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
     for family in qualifying {
         for run in scope.matching_runs(family) {
             runs += 1;
-            if let Some((tokens, _partial)) = measured_run_tokens(run) {
-                measured_tokens.push(tokens);
+            if let Some(measured) = measurement::measure_run(run) {
+                measured_tokens.push(measured.tokens);
             } else {
                 runs_unmeasured += 1;
             }
@@ -1055,16 +1055,6 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .maybe_mean_estimated_usd_per_run(cost::mean(&priced_usd))
         .maybe_median_estimated_usd_per_run(cost::median_f64(&priced_usd))
         .build()
-}
-
-/// The table and verdict share the same measured-run population. Partial
-/// token classes remain visible in the table but cannot support a verdict.
-fn measured_run_tokens(run: &CostRunRecord) -> Option<(i64, bool)> {
-    let mut one = RunFold::default();
-    fold_record(&mut one, run, false, &mut BTreeSet::new());
-    let measured = one.finish();
-    (measured.runs_measured > 0 && measured.runs_unmeasured == 0 && measured.runs_excluded_credit_billed == 0)
-        .then_some((measured.total_tokens, measured.tokens_partial))
 }
 
 fn notes(
@@ -1102,6 +1092,7 @@ fn notes(
     }
     if let Some(scope) = stage_scope {
         let stage = scope.primary_stage;
+        notes.push("Stage table rows include only merged families with measured, non-credit-billed runs in every stage, so their totals partition the whole-family total. Stage verdicts use coverage only in the headline stage and can include additional families whose other stages are unmeasured or credit-billed; their means and family counts can therefore differ from the table.".into());
         notes.push(format!(
             "The experiment's primary stage is `{stage}`; its tokens delta is listed first. A whole-family total is dominated by stages the experiment does not touch, so read the primary stage and the median before the mean."
         ));
