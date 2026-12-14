@@ -30,6 +30,7 @@ mod dispatch_concurrency;
 mod dispatch_stats;
 mod doctor;
 mod doctor_spawn;
+mod duration_fmt;
 mod enrollment;
 mod flags;
 mod focus;

@@ -853,3 +853,53 @@ fn failed_sidecar_writes_cannot_resurrect_an_old_exact_timestamp() {
     assert!(!flag.state_since_exact);
     assert_eq!(flag.state_since_epoch_s, Some(1_700_002_000));
 }
+
+#[cfg(unix)]
+#[test]
+fn transient_sidecar_read_error_preserves_exact_timestamps_on_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, store, clock) = clocked_store(vec![test_support::flag(LOCAL_FLAG, true)], vec![], 1_700_000_000);
+    store.load().unwrap();
+
+    // Record an exact transition at t1.
+    clock.store(1_700_001_000, Ordering::SeqCst);
+    store.set(LOCAL_FLAG, false).unwrap();
+    let sidecar = store.state_path().unwrap();
+    let snap = store.snapshot_all(None);
+    let flag = snapshot_for(&snap, LOCAL_FLAG);
+    assert_eq!(flag.state_since_epoch_s, Some(1_700_001_000));
+    assert!(flag.state_since_exact);
+
+    // Make the sidecar unreadable (simulating a transient EACCES/EIO at boot) and reload.
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+    clock.store(1_700_002_000, Ordering::SeqCst);
+    let during_error = reopened(&store);
+    // Restore permissions before assertions so cleanup always sees a normal file.
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let during_snap = during_error.snapshot_all(None);
+    let during_flag = snapshot_for(&during_snap, LOCAL_FLAG);
+    assert!(
+        !during_flag.enabled,
+        "override must still load when sidecar is unreadable"
+    );
+    assert_eq!(during_flag.state_since_epoch_s, Some(1_700_002_000));
+    assert!(
+        !during_flag.state_since_exact,
+        "unreadable sidecar should use an in-memory lower bound for that run"
+    );
+
+    // Reloading once the sidecar is readable again must still report the original exact timestamp.
+    clock.store(1_700_003_000, Ordering::SeqCst);
+    let after_recovery = reopened(&store);
+    let recovered_snap = after_recovery.snapshot_all(None);
+    let recovered_flag = snapshot_for(&recovered_snap, LOCAL_FLAG);
+    assert!(!recovered_flag.enabled);
+    assert_eq!(recovered_flag.state_since_epoch_s, Some(1_700_001_000));
+    assert!(
+        recovered_flag.state_since_exact,
+        "transient read error must not overwrite the on-disk exact timestamp"
+    );
+}
