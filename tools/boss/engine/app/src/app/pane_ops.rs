@@ -495,7 +495,14 @@ impl ServerState {
         let slug = self.work_db.launched_driver_slug(run_id).ok().flatten()?;
         boss_engine_driver::DriverRegistry::shared()
             .get_for_guard(&slug)?
-            .boundary_control(run_id)
+            .boundary_control_with_options(run_id, self.boundary_control_options())
+    }
+
+    /// Runtime switches for every native boundary control the engine builds.
+    pub(super) fn boundary_control_options(&self) -> boss_engine_driver::BoundaryControlOptions {
+        boss_engine_driver::BoundaryControlOptions {
+            attribute_native_turns: self.feature_flags.is_enabled("kiro_native_turn_attribution"),
+        }
     }
 
     /// Shared by explicit interruption and interrupting probes. No pane-text

@@ -187,7 +187,7 @@ async fn cancellation_pause_settles_native_controls_and_emits_one_stop_across_re
     child["sessionId"] = json!("child");
     fx.append(&child);
     assert!(reader.normalize_progress_events(&child).unwrap().is_empty());
-    assert!(!KiroControl(fx.run.clone()).input_ready().unwrap());
+    assert!(!KiroControl::new(fx.run.clone()).input_ready().unwrap());
     fx.append(&pause);
     assert!(matches!(
         reader.normalize_progress_events(&pause).unwrap().as_slice(),
@@ -196,7 +196,7 @@ async fn cancellation_pause_settles_native_controls_and_emits_one_stop_across_re
             ..
         }]
     ));
-    assert!(KiroControl(fx.run.clone()).input_ready().unwrap());
+    assert!(KiroControl::new(fx.run.clone()).input_ready().unwrap());
     let snapshot = reader.resume_state().unwrap();
     let mut reader = fx.reader();
     reader.restore_resume_state(&snapshot).unwrap();
@@ -331,7 +331,7 @@ mod control_tests {
         fx.append(&record("turn_start", "first"));
         fx.append(&record("turn_end", "first"));
         fx.append(&user);
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         assert!(control.input_ready().unwrap(), "replayed prompt is already consumed");
         fx.append(&json!({"id": "queued", "payload": {"type": "user", "content": "pending"}}));
         fx.append(&record("turn_start", "first"));
@@ -352,7 +352,7 @@ mod control_tests {
             Ok(())
         })
         .unwrap();
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         assert!(!control.input_ready().unwrap());
         assert!(control.authorize_input("follow-up").is_err());
         control.begin_interrupt().unwrap();
@@ -410,7 +410,7 @@ mod control_tests {
     async fn actual_prompt_hook_discards_native_queue_and_consumes_one_exact_permit() {
         let fx = NativeFixture::new("control-hook").await;
         fx.append(&record("turn_start", "first"));
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         control.begin_interrupt().unwrap();
         assert_eq!(hook(&fx, "native queued text").status.code(), Some(2));
         fx.append(&record("turn_end", "first"));
@@ -451,7 +451,7 @@ mod control_tests {
         let output = hook(&fx, "please continue");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(pending_input::inspect(&fx.control, |s| Ok(s.admitted)).unwrap(), 2);
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         fx.append(&record("turn_end", "first"));
         assert!(!control.input_ready().unwrap());
         fx.append(&record("turn_start", "steering"));
@@ -488,7 +488,7 @@ mod control_tests {
         let fx = NativeFixture::new("retyped-engine-input").await;
         fx.append(&record("turn_start", "first"));
         fx.append(&record("turn_end", "first"));
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         control.authorize_input("please continue").unwrap();
         assert!(hook(&fx, "please continue").status.success());
         fx.append(&record("turn_start", "engine"));
@@ -507,7 +507,7 @@ mod control_tests {
         let fx = NativeFixture::new("revoked-engine-input").await;
         fx.append(&record("turn_start", "first"));
         fx.append(&record("turn_end", "first"));
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         control.authorize_input("[nudge] revoked engine text").unwrap();
         control.begin_interrupt().unwrap();
         control.abort_interrupt().unwrap();
@@ -521,7 +521,7 @@ mod control_tests {
     async fn integrity_drift_and_partial_boundary_fail_closed() {
         let fx = NativeFixture::new("control-integrity").await;
         fx.append(&record("turn_start", "first"));
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         let end = record("turn_end", "first").to_string();
         fs::OpenOptions::new()
             .append(true)
@@ -561,7 +561,7 @@ mod control_tests {
                 .run_id(fx.run.as_str())
                 .build()
         };
-        let control = KiroControl(fx.run.clone());
+        let control = KiroControl::new(fx.run.clone());
         control.stop_delivery().unwrap();
         let admission_before = fs::read(fx.control.join(pending_input::INPUT_STATE)).unwrap();
         let plan = driver.spawn_invocation(request());
@@ -598,7 +598,7 @@ async fn measured_native_approval_deadline_survives_restart_and_respects_resolut
     for (i, row) in rows.iter().take(3).enumerate() {
         fx.append(&json!({"id":i.to_string(), "timestamp":row["timestamp"], "payload":row}));
     }
-    let control = KiroControl(fx.run.clone());
+    let control = KiroControl::new(fx.run.clone());
     let error = control.check_health().unwrap_err();
     let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
     assert_eq!(failure.tool, "read_file");
@@ -609,14 +609,14 @@ async fn measured_native_approval_deadline_survives_restart_and_respects_resolut
     drop(control);
     native_records::forget(&fx.run);
     assert!(
-        KiroControl(fx.run.clone())
+        KiroControl::new(fx.run.clone())
             .check_health()
             .unwrap_err()
             .is::<PermissionRelayFailure>()
     );
     let resolution = &rows[3];
     fx.append(&json!({"id":"resolved", "timestamp":resolution["timestamp"], "payload":resolution}));
-    assert!(KiroControl(fx.run.clone()).check_health().is_ok());
+    assert!(KiroControl::new(fx.run.clone()).check_health().is_ok());
     native_records::read(&fx.run, |records, _| records.approvals.check(i64::MAX)).unwrap();
 }
 
@@ -635,10 +635,10 @@ async fn native_approval_ignores_children_and_fails_even_if_resolution_arrives_l
     let mut child = native("pending_interaction", "2026-12-01T00:00:00Z");
     child["sessionId"] = json!("child");
     fx.append(&child);
-    assert!(KiroControl(fx.run.clone()).check_health().is_ok());
+    assert!(KiroControl::new(fx.run.clone()).check_health().is_ok());
     fx.append(&native("pending_interaction", "2026-12-01T00:00:00Z"));
     fx.append(&native("interaction_resolved", "2026-12-01T00:00:46Z"));
-    let failure = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    let failure = KiroControl::new(fx.run.clone()).check_health().unwrap_err();
     assert_eq!(
         failure.downcast_ref::<PermissionRelayFailure>().unwrap().capability,
         "shell"
@@ -652,7 +652,7 @@ async fn admission_timeout_and_transport_revocation_are_durable_and_digest_speci
     let fx = NativeFixture::new("admission-timeout").await;
     fx.append(&record("turn_start", "first"));
     fx.append(&record("turn_end", "first"));
-    let control = KiroControl(fx.run.clone());
+    let control = KiroControl::new(fx.run.clone());
     assert!(control.authorize_input("invalid\0text").is_err());
     assert!(control.input_ready().unwrap());
     control.authorize_input("retry").unwrap();
@@ -667,7 +667,7 @@ async fn admission_timeout_and_transport_revocation_are_durable_and_digest_speci
     })
     .unwrap();
     drop(control);
-    let error = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    let error = KiroControl::new(fx.run.clone()).check_health().unwrap_err();
     assert!(
         error
             .to_string()

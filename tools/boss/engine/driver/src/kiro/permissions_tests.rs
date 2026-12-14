@@ -1604,7 +1604,7 @@ mod.report_relay_failure(long_exc, payload, policy)
     );
     let _ = fs::remove_file(runtime.control_dir.join(RELAY_FAILURE_FILENAME));
 
-    let error = KiroControl(run_id.to_owned()).check_health().unwrap_err();
+    let error = KiroControl::new(run_id.to_owned()).check_health().unwrap_err();
     let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
     assert_eq!(failure.cause, PermissionRelayCause::AdapterReported);
     assert_eq!(failure.tool, "read_file");

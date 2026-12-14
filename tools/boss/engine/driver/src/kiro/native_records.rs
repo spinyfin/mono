@@ -2,6 +2,7 @@
 
 use super::{
     approval_watch::{ApprovalWatch, PermissionRelayFailure},
+    native_admission::NativeAdmission,
     progress::KiroBinding,
     turn_boundary::{TurnLedger, is_parent_record, record_key},
 };
@@ -18,7 +19,9 @@ use std::{
 #[builder(on(String, into))]
 pub(super) struct NativeRecords {
     pub ledger: TurnLedger,
+    /// Any `user` record since the last new turn, including blank residue.
     pub pending_user: bool,
+    pub admission: NativeAdmission,
     pub approvals: ApprovalWatch,
     identity: Option<(u64, u64)>,
     offset: u64,
@@ -75,6 +78,8 @@ impl NativeRecords {
                     self.ledger.apply_refused_turns(&refused);
                     self.approvals.observe(&raw, self.ledger.active.as_deref())?;
                     let boundary = self.ledger.observe(payload)?;
+                    self.admission
+                        .observe(payload, boundary && payload["type"] == "turn_start");
                     match payload["type"].as_str() {
                         Some("user") => self.pending_user = true,
                         Some("turn_start") if boundary => self.pending_user = false,

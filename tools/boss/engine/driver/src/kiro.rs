@@ -54,6 +54,7 @@ pub mod environment;
 pub mod home;
 pub mod integrity;
 mod model_menu;
+mod native_admission;
 mod native_records;
 pub mod pane_command;
 mod pending_input;
@@ -85,6 +86,8 @@ mod progress_tests;
 mod shell_guard_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_attribution_tests;
 
 pub use classify_error::{
     FALSE_POSITIVE_BUILDER_TOKEN_LOG, KIRO_LOGIN_REMEDY, KiroPreflightError, KiroPreflightFailureKind,
@@ -405,7 +408,7 @@ impl KiroDriver {
         }
 
         if resume_session_id.is_some()
-            && let Err(error) = turn_end_recovery::KiroControl(run_id.to_owned()).validate_resume()
+            && let Err(error) = turn_end_recovery::KiroControl::new(run_id.to_owned()).validate_resume()
         {
             return refuse_kiro_plan(env, &format!("kiro resume refused: {error:#}"));
         }
@@ -573,7 +576,7 @@ impl AgentDriver for KiroDriver {
             return Ok(());
         };
         let runtime = KiroRuntimeState::from_driver_runtime_state(state)?;
-        crate::BoundaryControl::stop_delivery(&turn_end_recovery::KiroControl(run_id.to_owned()))?;
+        crate::BoundaryControl::stop_delivery(&turn_end_recovery::KiroControl::new(run_id.to_owned()))?;
         home::reclaim_kiro_run(&runtime)
     }
 
@@ -643,7 +646,15 @@ impl AgentDriver for KiroDriver {
     }
 
     fn boundary_control(&self, run_id: &str) -> Option<Box<dyn crate::BoundaryControl>> {
-        Some(Box::new(turn_end_recovery::KiroControl(run_id.to_owned())))
+        self.boundary_control_with_options(run_id, crate::BoundaryControlOptions::default())
+    }
+
+    fn boundary_control_with_options(
+        &self,
+        run_id: &str,
+        options: crate::BoundaryControlOptions,
+    ) -> Option<Box<dyn crate::BoundaryControl>> {
+        Some(Box::new(turn_end_recovery::KiroControl::with_options(run_id, options)))
     }
 
     fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
