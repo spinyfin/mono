@@ -170,17 +170,20 @@ impl LiveWorkerStateRegistry {
     /// Every other late event describes a state the worker has already left
     /// and is refused.
     pub fn apply_hook_event(&self, slot_id: u8, origin: HookOrigin, event: &WorkerEvent) -> HookApplied {
-        self.apply_tool_hook_event(slot_id, origin, event, None)
+        self.apply_tool_hook_event(slot_id, origin, event, None, None)
     }
 
     /// Apply a boundary with its provider call identity. A completion only
     /// closes that call, even when sibling tools finish out of order.
+    /// `agent_id` is the native agent that emitted the hook, carried beside
+    /// the call id so batch close can match one agent's calls.
     pub fn apply_tool_hook_event(
         &self,
         slot_id: u8,
         origin: HookOrigin,
         event: &WorkerEvent,
         call_id: Option<&str>,
+        agent_id: Option<&str>,
     ) -> HookApplied {
         let ingress_seq = origin.ingress_seq;
         // Resolved before `inner` is locked: the source has its own lock and
@@ -246,13 +249,22 @@ impl LiveWorkerStateRegistry {
                 }
                 // Parallel boundaries are deltas, not snapshots. A newer sibling
                 // hook does not supersede this call's start or completion.
-                if (call_id.is_some() || matches!(event, WorkerEvent::PostToolUse { .. }))
+                if (call_id.is_some()
+                    || matches!(
+                        event,
+                        WorkerEvent::PostToolUse { .. } | WorkerEvent::PostToolBatch { .. }
+                    ))
                     && meta.last_stop_seq.is_none_or(|stop| ingress_seq > stop)
-                    && matches!(event, WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. })
+                    && matches!(
+                        event,
+                        WorkerEvent::PreToolUse { .. }
+                            | WorkerEvent::PostToolUse { .. }
+                            | WorkerEvent::PostToolBatch { .. }
+                    )
                 {
                     let before_tool = state.current_tool.clone();
                     let before_condition = meta.semantic_tool_condition;
-                    meta.open_tools.apply(event, call_id, origin.ingress_seq);
+                    meta.open_tools.apply(event, call_id, origin.ingress_seq, agent_id);
                     state.current_tool = meta.open_tools.current_tool();
                     meta.semantic_tool_condition = meta
                         .open_tools
@@ -304,9 +316,12 @@ impl LiveWorkerStateRegistry {
         {
             meta.semantic_progress_at = Some(event_time);
         }
-        meta.open_tools.apply(event, call_id, origin.ingress_seq);
+        meta.open_tools.apply(event, call_id, origin.ingress_seq, agent_id);
         meta.semantic_tool_condition = meta.open_tools.condition().unwrap_or_else(|| {
-            if matches!(event, WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. }) {
+            if matches!(
+                event,
+                WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. } | WorkerEvent::PostToolBatch { .. }
+            ) {
                 super::semantic_progress::SemanticToolCondition::Idle
             } else {
                 next_tool_condition(event, meta.semantic_tool_condition)
@@ -315,8 +330,11 @@ impl LiveWorkerStateRegistry {
         // A subagent's tool hooks say nothing about the main session's turn:
         // they can land after the main session's `Stop`, and counting them
         // would reopen a turn that has genuinely ended.
-        let subagent_tool_event =
-            origin.from_subagent && matches!(event, WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. });
+        let subagent_tool_event = origin.from_subagent
+            && matches!(
+                event,
+                WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. } | WorkerEvent::PostToolBatch { .. }
+            );
         if !subagent_tool_event {
             meta.semantic_turn_condition = next_turn_condition(event, meta.semantic_turn_condition);
         }
@@ -375,7 +393,7 @@ impl LiveWorkerStateRegistry {
                 meta.notification_pending_seq = None;
                 meta.blocking_prompt_pending = false;
             }
-            WorkerEvent::PostToolUse { .. } => {
+            WorkerEvent::PostToolUse { .. } | WorkerEvent::PostToolBatch { .. } => {
                 state.current_tool = meta.open_tools.current_tool();
                 state.last_tool_ended_at = state.last_event_at.clone();
                 if !origin.from_subagent {
@@ -499,7 +517,10 @@ fn record_turn_progress(
             None
         }
         WorkerEvent::ToolPoll { .. } | WorkerEvent::ModelProgress { .. } | WorkerEvent::SessionEnd { .. } => None,
-        WorkerEvent::UserPromptSubmit { .. } | WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. } => {
+        WorkerEvent::UserPromptSubmit { .. }
+        | WorkerEvent::PreToolUse { .. }
+        | WorkerEvent::PostToolUse { .. }
+        | WorkerEvent::PostToolBatch { .. } => {
             if origin.from_subagent {
                 return None;
             }
@@ -584,7 +605,10 @@ fn reconcile_late_event(
                 }
             }
         }
-        WorkerEvent::UserPromptSubmit { .. } | WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. }
+        WorkerEvent::UserPromptSubmit { .. }
+        | WorkerEvent::PreToolUse { .. }
+        | WorkerEvent::PostToolUse { .. }
+        | WorkerEvent::PostToolBatch { .. }
             if !origin.from_subagent =>
         {
             let mut repaired =
@@ -660,6 +684,7 @@ fn worker_event_name(event: &WorkerEvent) -> &'static str {
         WorkerEvent::UserPromptSubmit { .. } => "UserPromptSubmit",
         WorkerEvent::PreToolUse { .. } => "PreToolUse",
         WorkerEvent::PostToolUse { .. } => "PostToolUse",
+        WorkerEvent::PostToolBatch { .. } => "PostToolBatch",
         WorkerEvent::Stop { .. } => "Stop",
         WorkerEvent::Notification { .. } => "Notification",
         WorkerEvent::ToolPoll { .. } => "ToolPoll",

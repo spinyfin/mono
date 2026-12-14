@@ -431,6 +431,7 @@ fn dialog_closed_by(event: &WorkerEvent) -> bool {
         event,
         WorkerEvent::PreToolUse { .. }
             | WorkerEvent::PostToolUse { .. }
+            | WorkerEvent::PostToolBatch { .. }
             | WorkerEvent::Stop { .. }
             | WorkerEvent::SessionEnd { .. }
     )

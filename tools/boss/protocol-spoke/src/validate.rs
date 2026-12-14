@@ -584,7 +584,8 @@ impl Validate for v1::WorkerEvent {
             worker_event::Event::ToolPoll(_)
             | worker_event::Event::ModelProgress(_)
             | worker_event::Event::SessionStart(_)
-            | worker_event::Event::Stop(_) => Ok(()),
+            | worker_event::Event::Stop(_)
+            | worker_event::Event::PostToolBatch(_) => Ok(()),
         }
     }
 }

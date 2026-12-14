@@ -224,10 +224,12 @@ fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload
     let fx = Fixture::new("run-batched-adapter");
     let forwarded = fx.tmp.path().join("forwarded.jsonl");
     // Verify every main() still invokes the forwarder, including denied calls.
-    let quoted = boss_ssh_transport::shell_quote(&forwarded.display().to_string());
+    let quoted = serde_json::to_string(&forwarded.display().to_string()).unwrap();
     write_exec(
         &fx.forwarder(),
-        &format!("#!/bin/sh\ncat >> {quoted}\nprintf '\\n' >> {quoted}\n"),
+        &format!(
+            "#!/usr/bin/env python3\nimport os,sys\npayload=sys.stdin.buffer.read()+b'\\n'\nfd=os.open({quoted},os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\nos.write(fd,payload)\nos.close(fd)\n"
+        ),
     );
     fx.install(WorkerKind::Standard);
     let payloads: Vec<_> = ["pwd", "sudo -n true", "pwd"]
@@ -239,12 +241,66 @@ fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload
         batch.iter().map(|(_, body, _)| decision(body)).collect::<Vec<_>>(),
         ["auto_approve", "deny", "auto_approve"]
     );
-    let observed: Vec<Value> = fs::read_to_string(&forwarded)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let observed = loop {
+        let observed: Vec<Value> = fs::read_to_string(&forwarded)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if observed
+            .iter()
+            .any(|event| event.get("hookEventName") == Some(&Value::String("PostToolUseFailure".into())))
+        {
+            break observed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "denied call did not forward a call-scoped close in time: {:?}",
+            fs::read_to_string(&forwarded)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let pres: Vec<_> = observed
+        .iter()
+        .filter(|event| event.get("hookEventName") != Some(&Value::String("PostToolUseFailure".into())))
+        .cloned()
         .collect();
-    assert_eq!(observed, payloads);
+    assert_eq!(pres, payloads);
+    use crate::ProgressSessionNormalizer;
+    let mut normalizer = super::super::progress::AgyProgressSession::new(None, None);
+    normalizer
+        .normalize_progress_events(&json!({"hookEventName": "SessionStart", "conversationId": "parent"}))
+        .unwrap();
+    for conversation in ["parent", "child"] {
+        let mut pre = payloads[1].clone();
+        pre["conversationId"] = json!(conversation);
+        pre["hookEventName"] = json!("PreToolUse");
+        pre["toolCall"]["id"] = json!("refused");
+        normalizer.normalize_progress_events(&pre).unwrap();
+        let mut close = observed
+            .iter()
+            .find(|event| event["hookEventName"] == "PostToolUseFailure")
+            .unwrap()
+            .clone();
+        close["conversationId"] = json!(conversation);
+        close["toolCall"]["id"] = json!("refused");
+        let events = normalizer.normalize_progress_events(&close).unwrap();
+        assert!(
+            matches!(&events[..], [boss_protocol::WorkerEvent::PostToolUse { session_id, .. }] if session_id == conversation)
+        );
+        assert_eq!(normalizer.last_event_from_subagent(), conversation == "child");
+        assert_eq!(boss_protocol::hook_tool_call_id(&close).as_deref(), Some("refused"));
+    }
+    let events = normalizer
+        .normalize_progress_events(&json!({
+            "hookEventName": "Stop", "conversationId": "parent", "fullyIdle": true,
+        }))
+        .unwrap();
+    for conversation in ["parent", "child"] {
+        assert!(events.iter().any(|event| matches!(event,
+            boss_protocol::WorkerEvent::Notification { message, .. } if message.contains(conversation))));
+    }
     for (payload, result) in payloads.iter().zip(batch) {
         assert_eq!(result, authorize(&fx.process_home, payload));
     }

@@ -577,7 +577,8 @@ pub(super) enum ProbeOrigin {
     Requested,
     /// An auto-nudge from the completion ladder.
     AutoNudge,
-    /// A non-interrupting diagnostic asking a silent worker to declare a wait.
+    /// A diagnostic asking a silent worker to declare a wait. Interrupt is
+    /// reserved for drivers that reject mid-turn pane input.
     HungWait,
     /// A `[task-update]` notice. Carries the edit it describes so a later
     /// edit can be folded into it while it is still queued.
@@ -713,6 +714,11 @@ pub(super) struct ProbeRecord {
     /// probe, the displacing probe id. Distinguishes engine-initiated
     /// displacement from an unreachable pane in [`ServerStateProbeQueuer::nudge_delivery`].
     pub(super) displaced_by_probe: Option<String>,
+    /// Copied from the queued probe so hung-wait terminal transitions can emit
+    /// a durable dispatch event after the in-memory record would otherwise be
+    /// the only place that knew the outcome.
+    #[builder(default = ProbeOrigin::Requested)]
+    pub(super) origin: ProbeOrigin,
     /// A settle path recorded `Unconfirmed` as this probe's final outcome and
     /// gave up its claim, so the delivery deadline has nothing left to expire.
     /// An `Unconfirmed` probe without this is still awaiting receipt.
@@ -1417,7 +1423,7 @@ impl ServerState {
         let probe = PendingProbe::builder()
             .probe_id(probe_id.clone())
             .text(text)
-            .origin(origin)
+            .origin(origin.clone())
             .interrupt(interrupt)
             .deadline(deadline)
             .requires_turn_boundary(requires_turn_boundary)
@@ -1437,6 +1443,7 @@ impl ServerState {
                     .run_id(run_id.clone())
                     .urgent(urgent)
                     .state(ProbeDeliveryState::Queued)
+                    .origin(origin)
                     .deadline(deadline)
                     .max_deadline(max_deadline)
                     .deadline_budget(budget)
@@ -2626,6 +2633,12 @@ impl ServerState {
         for id in &ids {
             resolutions.remove(id);
         }
+        drop(resolutions);
+        for id in &ids {
+            if let Some(record) = self.probe_record(id) {
+                self.after_probe_lifecycle_change(id, record.state);
+            }
+        }
         ids
     }
 
@@ -2751,7 +2764,7 @@ impl ServerState {
     }
 
     /// What a probe reaching `state` settles beyond its own record.
-    fn after_probe_lifecycle_change(&self, probe_id: &str, state: ProbeDeliveryState) {
+    pub(super) fn after_probe_lifecycle_change(&self, probe_id: &str, state: ProbeDeliveryState) {
         if state.is_delivered() {
             self.resolve_worker_signal_attentions_if_pending(probe_id);
         } else if state.is_undeliverable() {
@@ -2767,6 +2780,41 @@ impl ServerState {
                 .expect("probe_worker_signal_resolution mutex poisoned")
                 .remove(probe_id);
         }
+        if let Some(record) = self.probe_record(probe_id)
+            && matches!(record.origin, ProbeOrigin::HungWait)
+            && state != ProbeDeliveryState::Queued
+        {
+            self.emit_hung_wait_probe_lifecycle(probe_id, &record);
+        }
+    }
+
+    fn emit_hung_wait_probe_lifecycle(&self, probe_id: &str, record: &ProbeRecord) {
+        use boss_dispatch_events::{DispatchEvent, Outcome, Stage};
+        let outcome = if record.state.is_delivered() || record.state.is_in_progress() {
+            Outcome::Ok
+        } else if record
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("suppressed"))
+        {
+            Outcome::Skipped
+        } else {
+            Outcome::Error
+        };
+        let reason = format!(
+            "lifecycle: {}; {}",
+            record.state.as_str(),
+            record.detail.as_deref().unwrap_or("hung-wait probe transition"),
+        );
+        let mut event = DispatchEvent::new(Stage::ExecutionLivenessReconcile, outcome, &record.run_id);
+        if let Ok(execution) = self.work_db.get_execution(&record.run_id) {
+            event = event.with_work_item(&execution.work_item_id);
+        }
+        self.dispatch_events.emit_sync(event.with_details(serde_json::json!({
+            "action": "hung_wait_probe",
+            "probe_id": probe_id,
+            "reason": reason,
+        })));
     }
 
     /// Tag `probe_id` (targeting `run_id`) so that once its lifecycle first

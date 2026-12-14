@@ -431,7 +431,12 @@ message WorkerEvent {
     bool model_progress = 17;
     // True when a poll yielded to the model, false when a continuation starts.
     bool tool_poll = 18;
+    // Claude's end-of-batch hook: close outstanding calls for one agent.
+    PostToolBatch post_tool_batch = 19;
   }
+}
+message PostToolBatch {
+  optional string agent_id = 1;
 }
 enum StartSource {
   START_UNSPECIFIED = 0;

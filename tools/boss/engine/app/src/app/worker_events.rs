@@ -56,6 +56,7 @@ fn worker_event_kind(event: &boss_protocol::WorkerEvent) -> &'static str {
         WorkerEvent::UserPromptSubmit { .. } => "user_prompt_submit",
         WorkerEvent::PreToolUse { .. } => "pre_tool_use",
         WorkerEvent::PostToolUse { .. } => "post_tool_use",
+        WorkerEvent::PostToolBatch { .. } => "post_tool_batch",
         WorkerEvent::Stop { .. } => "stop",
         WorkerEvent::Notification { .. } => "notification",
         WorkerEvent::ToolPoll { .. } => "tool_poll",
@@ -544,7 +545,9 @@ fn persist_semantic_progress(
         _ if origin.from_subagent
             && matches!(
                 event,
-                boss_protocol::WorkerEvent::PreToolUse { .. } | boss_protocol::WorkerEvent::PostToolUse { .. }
+                boss_protocol::WorkerEvent::PreToolUse { .. }
+                    | boss_protocol::WorkerEvent::PostToolUse { .. }
+                    | boss_protocol::WorkerEvent::PostToolBatch { .. }
             ) =>
         {
             server_state
@@ -849,6 +852,7 @@ async fn dispatch_live_worker_state_outcome(
         },
         &incoming.event,
         incoming.tool_call_id.as_deref(),
+        incoming.agent_id.as_deref(),
     );
     // A late boundary can repair the aggregate condition without advancing
     // event order. Persist that aggregate under the same capture/write lock
@@ -1953,9 +1957,12 @@ pub(super) async fn dispatch_probe_on_post_tool_use(
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) -> ProbeDispatchOutcome {
     use boss_protocol::WorkerEvent;
-    let WorkerEvent::PostToolUse { .. } = incoming.event else {
+    if !matches!(
+        incoming.event,
+        WorkerEvent::PostToolUse { .. } | WorkerEvent::PostToolBatch { .. }
+    ) {
         return ProbeDispatchOutcome::NotADeliveryBoundary;
-    };
+    }
     let Some(run_id) = incoming.run_id.as_deref() else {
         tracing::debug!("probe on PostToolUse: hook event carried no run_id");
         return ProbeDispatchOutcome::NoRunId;

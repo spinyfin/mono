@@ -27,6 +27,11 @@ impl ServerState {
             "Boss has observed no recent progress and flagged a suspected hang. If you are deliberately waiting, declare that wait so Boss can distinguish it from a stuck driver.{}",
             boss_engine_completion::WORKER_WAIT_NUDGE_DIRECTIVE,
         );
+        // Buffers drivers take a non-interrupting write at the next tool
+        // boundary. Rejects drivers (Grok) drop mid-turn pane input, so the
+        // only in-turn delivery path is the driver's interrupt plan.
+        let interrupt = self.feature_flags.is_enabled("hung_wait_probe_interrupt")
+            && self.run_mid_turn_pane_input(run) == boss_engine_driver::MidTurnPaneInput::Rejects;
         let probe_id = self.queue_probe_inner(
             run.to_owned(),
             text,
@@ -34,7 +39,7 @@ impl ServerState {
             false,
             QueueOptions {
                 origin: ProbeOrigin::HungWait,
-                interrupt: false,
+                interrupt,
                 requires_turn_boundary: false,
             },
         );
@@ -43,7 +48,11 @@ impl ServerState {
             item,
             Some(&probe_id),
             Outcome::Ok,
-            "queued: non-interrupting wait declaration probe",
+            if interrupt {
+                "queued: interrupting wait declaration probe"
+            } else {
+                "queued: non-interrupting wait declaration probe"
+            },
         )
         .await;
         let state = Arc::clone(self);
@@ -61,6 +70,20 @@ impl ServerState {
         let record = self
             .probe_record(probe_id)
             .expect("queued probe has a lifecycle record");
+        if record.state == ProbeDeliveryState::Queued
+            && self.in_flight_probe_id(run).as_deref() == Some(probe_id)
+            && self.probe_claimed_ahead_of_its_write(run)
+        {
+            self.record_hung_probe(
+                run,
+                item,
+                Some(probe_id),
+                Outcome::Ok,
+                "interrupt in progress; text has not been written",
+            )
+            .await;
+            return;
+        }
         let status = if record.state.is_undeliverable() || outcome == ProbeDispatchOutcome::RequeuedAfterFailure {
             Outcome::Error
         } else if record.state == ProbeDeliveryState::Queued {
@@ -126,6 +149,7 @@ mod tests {
                 boss_engine_live_worker_state::HookOrigin::default(),
                 &event,
                 id,
+                None,
             );
         }
         let snapshot = state.live_worker_states.get(1).unwrap();
@@ -209,7 +233,10 @@ mod tests {
         assert_eq!(state.pending_probe_count("run"), 1);
         let probe = state.pop_pending_probe("run").unwrap();
         assert!(probe.text.contains("propose wait"));
-        assert!(!probe.interrupt);
+        assert!(
+            probe.interrupt,
+            "Grok rejects mid-turn pane input, so a hung-wait probe must interrupt"
+        );
         assert_eq!(
             state.probe_record(&probe.probe_id).unwrap().state,
             ProbeDeliveryState::Queued
@@ -231,5 +258,194 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hung_wait_probe_interrupts_a_working_grok_worker() {
+        let (state, _dir) = test_server_state();
+        let run_id = crate::app::tests::register_working_worker_with_driver(&state, 1, Some("grok"));
+        let runner = crate::app::tests::install_live_tmux_delivery(&state, &run_id, 1, "boss-hung-wait");
+        assert_eq!(
+            state.run_mid_turn_pane_input(&run_id),
+            boss_engine_driver::MidTurnPaneInput::Rejects
+        );
+        let probe_id = state.queue_probe_inner(
+            run_id.clone(),
+            "declare that wait".into(),
+            false,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::HungWait,
+                interrupt: true,
+                requires_turn_boundary: false,
+            },
+        );
+        assert!(state.next_probe_interrupts(&run_id));
+        let outcome = dispatch_probe_now(&state, &run_id).await;
+        assert_eq!(
+            outcome,
+            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected),
+            "a Rejects driver must take a hung-wait probe mid-turn via interrupt"
+        );
+        assert_eq!(state.probe_record(&probe_id).unwrap().state, ProbeDeliveryState::Queued);
+        assert!(state.probe_claimed_ahead_of_its_write(&run_id));
+        assert!(!runner.wrote_text());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if runner.escape_presses() > 0 {
+                    state.live_worker_states.apply_event(
+                        1,
+                        &boss_protocol::WorkerEvent::Stop {
+                            session_id: "test-sess".into(),
+                            stop_hook_active: false,
+                            stop_reason: boss_protocol::StopReason::Completed,
+                        },
+                    );
+                }
+                if runner.return_presses() > 0 {
+                    super::super::worker_events::dispatch_live_worker_state(
+                        &state,
+                        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                            boss_protocol::WorkerEvent::UserPromptSubmit {
+                                session_id: "test-sess".into(),
+                                prompt: runner.last_paste(),
+                            },
+                            Some(run_id.clone()),
+                            None,
+                        ),
+                    )
+                    .await;
+                }
+                if state.probe_record(&probe_id).unwrap().state == ProbeDeliveryState::Consumed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            runner
+                .text_writes()
+                .iter()
+                .any(|text| text.contains("declare that wait"))
+        );
+        let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+            .unwrap()
+            .events;
+        assert!(
+            events.iter().any(|event| {
+                event.details["action"] == "hung_wait_probe"
+                    && event.details["probe_id"] == probe_id
+                    && event.details["reason"].as_str().unwrap().contains("lifecycle")
+            }),
+            "hung-wait probe delivery must be recorded: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_and_displaced_hung_probes_record_their_outcomes() {
+        let (state, _dir) = test_server_state();
+        let run = crate::app::tests::register_working_worker_with_driver(&state, 1, Some("grok"));
+        let expired = state.queue_engine_probe(run.clone(), "expire".into(), ProbeOrigin::HungWait);
+        state
+            .pane
+            .probe_lifecycle
+            .lock()
+            .unwrap()
+            .get_mut(&expired)
+            .unwrap()
+            .deadline = Some(tokio::time::Instant::now());
+        assert!(state.expire_probe_delivery(&run, &expired).await);
+        for initial in [ProbeDeliveryState::Consumed, ProbeDeliveryState::Buffered] {
+            let first = state.queue_engine_probe(run.clone(), "displace".into(), ProbeOrigin::HungWait);
+            state.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+            state.set_probe_lifecycle(&first, initial);
+            let second = state.queue_probe_resolving_worker_signal(run.clone(), "replacement".into(), false, true);
+            state
+                .try_reserve_specific_probe_for_delivery(&run, &second, None, 0)
+                .unwrap();
+            assert_eq!(state.settle_interrupted_probe_reply(&run, &second), vec![first.clone()]);
+            let expected = if initial == ProbeDeliveryState::Buffered {
+                "unconfirmed"
+            } else {
+                "orphaned"
+            };
+            assert_lifecycle_event(&state, &first, expected);
+            state.take_in_flight_probe(&run);
+        }
+        assert_lifecycle_event(&state, &expired, "undeliverable");
+    }
+
+    fn assert_lifecycle_event(state: &ServerState, probe: &str, expected: &str) {
+        let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+            .unwrap()
+            .events;
+        assert!(
+            events.iter().any(|event| event.details["probe_id"] == probe
+                && event.details["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains(expected))
+                && event.work_item_id.is_some()),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn remote_batches_close_only_their_agents_calls() {
+        use boss_protocol::WorkerEvent;
+        use boss_protocol_spoke::{
+            v1,
+            worker_event::{from_wire, to_wire},
+        };
+        use prost::Message;
+        let live = boss_engine_live_worker_state::LiveWorkerStateRegistry::new();
+        live.register_spawn(1, "run", "claude", 0, None);
+        for child_first in [false, true] {
+            for (name, agent, id) in [
+                ("PreToolUse", None, Some("main-call")),
+                ("PreToolUse", Some("child"), Some("child-call")),
+                ("PostToolBatch", if child_first { Some("child") } else { None }, None),
+            ] {
+                let event = boss_protocol::normalize_hook_event(&serde_json::json!({
+                    "session_id": "session", "hook_event_name": name, "agent_id": agent,
+                    "tool_name": "Bash", "tool_input": {},
+                }))
+                .unwrap();
+                let mut wire = to_wire(&event);
+                wire.agent_id = agent.map(str::to_owned);
+                wire.tool_call_id = id.map(str::to_owned);
+                wire.from_subagent = agent.is_some();
+                let decoded = from_wire(v1::WorkerEvent::decode(wire.encode_to_vec().as_slice()).unwrap()).unwrap();
+                live.apply_tool_hook_event(
+                    1,
+                    boss_engine_live_worker_state::HookOrigin {
+                        from_subagent: decoded.from_subagent,
+                        ..Default::default()
+                    },
+                    &decoded.event,
+                    decoded.tool_call_id.as_deref(),
+                    decoded.agent_id.as_deref(),
+                );
+            }
+            assert_eq!(
+                live.semantic_progress_for_slot(1).unwrap().tool_condition,
+                SemanticToolCondition::InFlight
+            );
+            live.apply_tool_hook_event(
+                1,
+                Default::default(),
+                &WorkerEvent::PostToolBatch {
+                    session_id: "session".into(),
+                    agent_id: if child_first { None } else { Some("child".into()) },
+                },
+                None,
+                None,
+            );
+            assert_eq!(
+                live.semantic_progress_for_slot(1).unwrap().tool_condition,
+                SemanticToolCondition::Idle
+            );
+        }
     }
 }

@@ -95,7 +95,7 @@ fn spoke_replaces_hub_forwarders_without_removing_policy() {
             .iter()
             .flat_map(|entry| entry["hooks"].as_array().unwrap())
             .filter_map(|hook| hook["command"].as_str())
-            .filter(|command| command.contains("boss-event"))
+            .filter(|command| hook_settings::is_forwarder(command, "/spoke/bin/boss-event"))
             .collect();
         assert_eq!(forwarders.len(), 1);
         assert!(forwarders[0].contains("spoke-run"));
@@ -148,7 +148,7 @@ fn spoke_replaces_bare_hub_forwarder_for_bare_and_absolute_spoke_binaries() {
                 .iter()
                 .flat_map(|entry| entry["hooks"].as_array().unwrap())
                 .filter_map(|hook| hook["command"].as_str())
-                .filter(|c| c.contains("BOSS_RUN_ID="))
+                .filter(|c| hook_settings::is_forwarder(c, binary))
                 .collect::<Vec<_>>();
             assert_eq!(forwarders.len(), 1, "{binary} {event}: {forwarders:?}");
             assert!(forwarders[0].contains("spoke-run"), "{binary} {event}");

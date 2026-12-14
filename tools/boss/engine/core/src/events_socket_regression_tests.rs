@@ -3,6 +3,131 @@ use super::*;
 use tempfile::TempDir;
 
 #[tokio::test]
+async fn agy_refusal_close_releases_the_live_call_before_idle_stop() {
+    use crate::live_worker_state::{HookOrigin, LiveWorkerStateRegistry};
+    let (_dir, db, run_id) = db_with_started_execution(Some("agy"));
+    let drivers = DriverRegistry::default();
+    let live = LiveWorkerStateRegistry::new();
+    live.register_spawn(1, &run_id, "agy", 42, None);
+    let denied_close = actual_agy_denied_close(&run_id).await;
+    for conversation in ["parent", "child"] {
+        for (name, id) in [
+            ("SessionStart", ""),
+            ("PreToolUse", "A"),
+            ("PostToolUseFailure", "A"),
+            ("PreToolUse", "B"),
+            ("PostToolUse", "B"),
+        ] {
+            if conversation == "child" && name == "SessionStart" {
+                continue;
+            }
+            let mut raw = serde_json::json!({
+                "hookEventName": name, "conversationId": conversation, "_boss_run_id": run_id,
+                "toolCall": {"id": id, "name": "run_command", "args": {"CommandLine": "true"}},
+                "error": if name == "PostToolUseFailure" { "Boss guard denied execution" } else { "" },
+            });
+            if name == "PostToolUseFailure" {
+                raw = denied_close.clone();
+                raw["conversationId"] = serde_json::json!(conversation);
+            }
+            let incoming = handle_payload(&db, &drivers, &raw.to_string()).await.unwrap().unwrap();
+            assert_eq!(incoming.connection.from_subagent, conversation == "child");
+            live.apply_tool_hook_event(
+                1,
+                HookOrigin {
+                    from_subagent: incoming.connection.from_subagent,
+                    ..HookOrigin::default()
+                },
+                &incoming.event,
+                incoming.tool_call_id.as_deref(),
+                incoming.agent_id.as_deref(),
+            );
+        }
+        assert!(live.get(1).unwrap().current_tool.is_none());
+        assert_eq!(
+            live.semantic_progress_for_slot(1).unwrap().tool_condition,
+            crate::semantic_progress::SemanticToolCondition::Idle
+        );
+    }
+}
+
+async fn actual_agy_denied_close(run: &str) -> serde_json::Value {
+    use crate::driver::{AgentDriver, PermissionInput, WorkerKind};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let dir = TempDir::new().unwrap();
+    let homes = dir.path().join("homes");
+    let _env = boss_engine_driver::agy::test_environment::env_for_provision(&homes);
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let forwarder = dir.path().join("boss-event");
+    let captured = dir.path().join("captured.jsonl");
+    let path = serde_json::to_string(&captured).unwrap();
+    std::fs::write(&forwarder, format!("#!/usr/bin/env python3\nimport os,sys\ndata=sys.stdin.buffer.read()+b'\\n'\nfd=os.open({path},os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\nos.write(fd,data)\nos.close(fd)\n")).unwrap();
+    std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let driver = boss_engine_driver::agy::AgyDriver::default();
+    driver.provision_workspace(&workspace, "fixture", run).await.unwrap();
+    let input = PermissionInput::builder()
+        .worker_kind(WorkerKind::Standard)
+        .workspace_path(workspace)
+        .events_socket_path(dir.path().join("boss-data/events.sock"))
+        .boss_event_path(forwarder)
+        .run_id(run)
+        .lease_id("fixture")
+        .execution_kind("task_implementation")
+        .is_remote(false)
+        .build();
+    let artifacts = driver.write_permission_config(&input, dir.path()).await.unwrap();
+    let hooks = artifacts
+        .config_files
+        .iter()
+        .find(|path| path.file_name().is_some_and(|name| name == "hooks.json"))
+        .unwrap();
+    let hooks: serde_json::Value = serde_json::from_slice(&std::fs::read(hooks).unwrap()).unwrap();
+    let command = hooks["boss"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "hookEventName": "PreToolUse", "conversationId": "parent", "_boss_run_id": run,
+                "toolCall": {"id": "A", "name": "run_command", "args": {"CommandLine": "open -a Boss"}},
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["decision"],
+        "deny"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            for line in std::fs::read_to_string(&captured).unwrap_or_default().lines() {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(line)
+                    && event["hookEventName"] == "PostToolUseFailure"
+                {
+                    return event;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
 async fn agy_tool_origin_tracks_claimed_parent() {
     let (_dir, db, run_id) = db_with_started_execution(Some("agy"));
     let registry = DriverRegistry::default();
@@ -218,6 +343,7 @@ async fn grok_parallel_hook_ids_reach_the_reducer_and_prevent_a_false_hang() {
             },
             &incoming.event,
             incoming.tool_call_id.as_deref(),
+            incoming.agent_id.as_deref(),
         );
     }
     let state = live.get(1).unwrap();
@@ -245,6 +371,7 @@ async fn grok_parallel_hook_ids_reach_the_reducer_and_prevent_a_false_hang() {
             tool_response: serde_json::json!({}),
         },
         Some("B"),
+        None,
     );
     assert!(
         hung_since(
@@ -275,7 +402,7 @@ async fn guard_denial_forwards_a_terminal_call_through_the_real_shim() {
     let command =
         boss_engine_driver::guard_with_call_completion(boss_engine_driver::claude::BOSS_LAUNCH_GUARD_COMMAND, &config);
     assert!(command.len() < 128 * 1024, "guard must fit Linux's per-argument limit");
-    let mut client = tokio::task::spawn_blocking(move || {
+    let client = tokio::task::spawn_blocking(move || {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let mut child = Command::new("/bin/sh")
@@ -300,16 +427,70 @@ async fn guard_denial_forwards_a_terminal_call_through_the_real_shim() {
             .unwrap();
         child.wait_with_output().unwrap()
     });
-    let (stream, _) = tokio::select! {
-        connection = listener.accept() => connection.unwrap(),
-        result = &mut client => panic!("guard exited without forwarding: {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("guard did not connect"),
-    };
+    let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
+        .await
+        .expect("detached close event did not connect")
+        .unwrap();
     let incoming = handle_connection(stream, &registry, &db).await.unwrap().unwrap();
     assert_eq!(incoming.run_id.as_deref(), Some(run.as_str()));
     assert_eq!(incoming.tool_call_id.as_deref(), Some("denied-call"));
     assert!(matches!(incoming.event, WorkerEvent::PostToolUse { ref session_id, .. } if session_id == "session"));
     let result = client.await.unwrap();
+    assert!(result.status.success());
+    let decision: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(decision["decision"], "block");
+}
+
+#[tokio::test]
+async fn guard_denial_returns_before_an_unreachable_events_socket_connects() {
+    let (_dir, _db, run) = db_with_started_execution(Some("claude"));
+    let workspace = TempDir::new().unwrap();
+    let config = boss_engine_driver::ProgressObservationConfig {
+        events_socket_path: workspace.path().join("missing.sock"),
+        lease_id: "fixture".into(),
+        run_id: run,
+        workspace_path: workspace.path().into(),
+        forwarder_binary: std::env::var("BOSS_TEST_EVENT_SHIM").unwrap().into(),
+    };
+    let command =
+        boss_engine_driver::guard_with_call_completion(boss_engine_driver::claude::BOSS_LAUNCH_GUARD_COMMAND, &config);
+    assert!(
+        command.contains("BOSS_RUN_ID="),
+        "plaintext run identity must remain visible to leaked-hook detectors"
+    );
+    let started = std::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env_remove("BOSS_EVENT_SPOOL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                serde_json::json!({
+                    "hook_event_name": "PreToolUse", "session_id": "session", "tool_use_id": "denied-call",
+                    "tool_name": "Bash", "tool_input": {"command": "open -a Boss"}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "deny must not wait on events-socket connect retries: {:?}",
+        started.elapsed()
+    );
     assert!(result.status.success());
     let decision: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(decision["decision"], "block");

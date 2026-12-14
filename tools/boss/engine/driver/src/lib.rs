@@ -1460,12 +1460,14 @@ pub trait ProgressIdentityStore: Send + Sync {
 
 /// Wrap a PreToolUse guard so a deny/block still forwards a call-scoped close.
 ///
-/// Env keys and the shim path are hex-encoded so this wrapper is not itself
-/// counted as a `boss-event` / `BOSS_RUN_ID=` forwarder. The original command
-/// is passed once as a quoted argument, retaining readable guard source
-/// without doubling its size beyond Linux's per-argument limit.
+/// The wrapper writes and flushes the guard's stdout before launching the
+/// close event, so a slow or unreachable events socket cannot delay the deny
+/// past a driver's hook timeout. Delivery is a detached process (`Popen` with
+/// a new session); the wrapper never waits on it. Env keys stay in plain text
+/// so leaked-hook detectors still see `BOSS_RUN_ID=`. The original command is
+/// the last shell token, so [`hook_settings::is_forwarder`] does not treat
+/// this wrapper as a `boss-event` forwarder.
 pub fn guard_with_call_completion(command: &str, config: &ProgressObservationConfig) -> String {
-    let hex_encode = |value: &str| value.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
     let json_string = |value: &str| serde_json::to_string(value).expect("string JSON encoding is infallible");
     // Preserve the guard's decision verbatim; only add a terminal observation
     // when it refuses execution, since the provider may never emit a result.
@@ -1480,32 +1482,20 @@ try:
 except (ValueError,UnicodeError):
     decision={{}}
 denied=result.returncode==2 or decision.get('decision') in ('deny','block') or (decision.get('hookSpecificOutput') or {{}}).get('permissionDecision')=='deny'
+sys.stdout.buffer.write(result.stdout)
+sys.stdout.flush()
 if denied:
     try:
         event=json.loads(raw)
         event.update(hook_event_name='PostToolUseFailure',hookEventName='post_tool_use_failure',error='Boss guard denied execution')
-        env=os.environ.copy()
-        def h(x):
-            return bytes.fromhex(x).decode()
-        env[h('{sock_key}')]={sock}
-        env[h('{lease_key}')]={lease}
-        env[h('{run_key}')]={run}
-        env[h('{ws_key}')]={ws}
-        subprocess.run([h('{shim}')],input=json.dumps(event).encode(),stdout=subprocess.DEVNULL,env=env)
+        child=subprocess.Popen([{shim}],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        child.stdin.write(json.dumps(event).encode())
+        child.stdin.close()
     except (ValueError,OSError) as error:
         print('Boss guard terminal observation failed: '+str(error),file=sys.stderr)
-sys.stdout.buffer.write(result.stdout)
 sys.exit(result.returncode)
 "#,
-        sock_key = hex_encode("BOSS_EVENTS_SOCKET"),
-        sock = json_string(&config.events_socket_path.display().to_string()),
-        lease_key = hex_encode("BOSS_LEASE_ID"),
-        lease = json_string(&config.lease_id),
-        run_key = hex_encode("BOSS_RUN_ID"),
-        run = json_string(&config.run_id),
-        ws_key = hex_encode("BOSS_WORKSPACE"),
-        ws = json_string(&config.workspace_path.display().to_string()),
-        shim = hex_encode(&config.forwarder_binary.display().to_string()),
+        shim = json_string(&config.forwarder_binary.display().to_string()),
     );
     let command = command
         .replace('\\', "\\\\")
@@ -1513,7 +1503,11 @@ sys.exit(result.returncode)
         .replace('$', "\\$")
         .replace('`', "\\`");
     format!(
-        "python3 -c {script} \"{command}\"",
+        "BOSS_EVENTS_SOCKET={socket} BOSS_LEASE_ID={lease} BOSS_RUN_ID={run_id} BOSS_WORKSPACE={workspace} python3 -c {script} \"{command}\"",
+        socket = boss_ssh_transport::shell_quote(&config.events_socket_path.display().to_string()),
+        lease = boss_ssh_transport::shell_quote(&config.lease_id),
+        run_id = boss_ssh_transport::shell_quote(&config.run_id),
+        workspace = boss_ssh_transport::shell_quote(&config.workspace_path.display().to_string()),
         script = boss_ssh_transport::shell_quote(&script),
     )
 }

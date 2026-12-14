@@ -138,6 +138,7 @@ impl ServerState {
             .lock()
             .expect("probe_worker_signal_resolution mutex poisoned")
             .remove(probe_id);
+        self.after_probe_lifecycle_change(probe_id, ProbeDeliveryState::Undeliverable);
         self.surface_undelivered_probe(run_id, probe_id, ProbeDeliveryState::Undeliverable, &detail)
             .await;
         if let Some(server) = self._self_weak.upgrade() {

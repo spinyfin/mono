@@ -57,6 +57,28 @@ impl ServerState {
                 })
                 .map(|(run, (item, _))| (run.clone(), item.clone()))
                 .collect::<Vec<_>>();
+            for (run, (item, since)) in previous.iter() {
+                if since.is_none() || before.get(run).is_some_and(|(_, old)| old.is_some()) {
+                    continue;
+                }
+                let owner = server.work_db.owning_work_item_id(item);
+                if !warned_owners
+                    .iter()
+                    .any(|warning| warning.work_item_id.as_ref() == Some(&owner))
+                {
+                    continue;
+                }
+                use boss_dispatch_events::{DispatchEvent, Outcome, Stage};
+                server.dispatch_events.emit_sync(
+                    DispatchEvent::new(Stage::ExecutionLivenessReconcile, Outcome::Skipped, run)
+                        .with_work_item(item)
+                        .with_details(serde_json::json!({
+                            "action": "hung_wait_probe",
+                            "probe_id": serde_json::Value::Null,
+                            "reason": "suppressed: open hung warning already owns this episode",
+                        })),
+                );
+            }
             (changed, newly_hung)
         })
         .await;
