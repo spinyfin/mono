@@ -472,6 +472,20 @@ async fn forwarded_question_rewrites_set_and_unset_toggle_projected_cards() {
     );
 }
 
+#[test]
+fn stub_flag_registry_without_github_traffic_does_not_pause_the_process_gate() {
+    assert!(
+        boss_github::is_github_traffic_enabled(),
+        "precondition: the process-wide GitHub gate starts enabled"
+    );
+    let (_state, _dir) = local_plain_state();
+    assert!(
+        boss_github::is_github_traffic_enabled(),
+        "a stub registry that omits github_api_traffic must not pause engine GitHub traffic"
+    );
+}
+
+
 fn local_plain_state() -> (TestServer, tempfile::TempDir) {
     test_server_state_with_flag_registries(vec![test_support::flag(LOCAL_FLAG, false)], vec![])
 }

@@ -1702,15 +1702,22 @@ impl ServerState {
         boss_engine_merge_poller::set_sweep_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_SWEEP_FLAG),
         );
-        let initial_github_traffic_enabled = feature_flags.is_enabled(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG);
-        let initial_github_paused_since_epoch_s = if !initial_github_traffic_enabled {
-            boss_github::set_github_traffic_enabled(false);
-            boss_engine_utils::epoch_time::now_epoch_secs()
-        } else {
-            if feature_flags.is_overridden(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) == Some(true) {
-                boss_github::set_github_traffic_enabled(true);
+        // `is_enabled` treats an unregistered name as false. Stub test
+        // registries omit `github_api_traffic`; pausing the process-wide
+        // gate in that case holds every review dispatch in this process.
+        // Apply the gate only when the flag is actually in the store.
+        let initial_github_paused_since_epoch_s = match feature_flags.get(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) {
+            Some(false) => {
+                boss_github::set_github_traffic_enabled(false);
+                boss_engine_utils::epoch_time::now_epoch_secs()
             }
-            0
+            Some(true) => {
+                if feature_flags.is_overridden(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) == Some(true) {
+                    boss_github::set_github_traffic_enabled(true);
+                }
+                0
+            }
+            None => 0,
         };
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
