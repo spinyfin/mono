@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::{approval_watch, home, native_records, pending_input, progress::KiroBinding};
-use crate::{BoundaryControl, InterruptGesture, InterruptPlan, TurnEndEvidence};
+use crate::{BoundaryControl, BoundaryControlOptions, InterruptGesture, InterruptPlan, TurnEndEvidence};
 use anyhow::ensure;
 
 pub(super) const PLAN: InterruptPlan = InterruptPlan {
@@ -19,11 +19,29 @@ pub(super) const PLAN: InterruptPlan = InterruptPlan {
     turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
 };
 
-pub(super) struct KiroControl(pub String);
+pub(super) struct KiroControl {
+    run: String,
+    options: BoundaryControlOptions,
+}
 
 impl KiroControl {
+    pub fn new(run: impl Into<String>) -> Self {
+        Self::with_options(run, BoundaryControlOptions::default())
+    }
+
+    pub fn with_options(run: impl Into<String>, options: BoundaryControlOptions) -> Self {
+        Self {
+            run: run.into(),
+            options,
+        }
+    }
+
+    fn binding(&self) -> KiroBinding {
+        KiroBinding(self.run.clone())
+    }
+
     pub fn validate_resume(&self) -> anyhow::Result<()> {
-        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
             ensure!(
                 !state.interrupting && state.permitted.is_none() && self.settled(state.admitted)?,
                 "Kiro resume requires all admitted turns to have recorded boundaries"
@@ -31,20 +49,37 @@ impl KiroControl {
             Ok(())
         })
     }
+
     fn settled(&self, admitted: u64) -> anyhow::Result<bool> {
-        native_records::read(&self.0, |records, complete| {
-            // Count hook admissions even before their turn_start has flushed.
-            Ok(complete
-                && records.ledger.settled()
-                && records.ledger.turns.len() as u64 == admitted
-                && !records.pending_user)
+        native_records::read(&self.run, |records, complete| {
+            Ok(complete && records.ledger.settled() && self.admissions_consumed(records, admitted))
         })
+    }
+
+    fn admitted_turns(&self, records: &native_records::NativeRecords) -> u64 {
+        let turns = records.ledger.turns.len() as u64;
+        if self.options.attribute_native_turns {
+            records.admission.admitted_turns(turns)
+        } else {
+            turns
+        }
+    }
+
+    /// Every hook admission has its native turn and no native prompt is
+    /// waiting for one. Hook admissions count before their turn_start flushes.
+    fn admissions_consumed(&self, records: &native_records::NativeRecords, admitted: u64) -> bool {
+        self.admitted_turns(records) == admitted
+            && if self.options.attribute_native_turns {
+                !records.admission.pending_prompt
+            } else {
+                !records.pending_user
+            }
     }
 }
 
 impl BoundaryControl for KiroControl {
     fn verify_boundary(&self) -> anyhow::Result<()> {
-        KiroBinding(self.0.clone()).verify_boundary()
+        self.binding().verify_boundary()
     }
 
     fn prepare_failed_turn_retry(&self, pane: &str) -> anyhow::Result<()> {
@@ -52,16 +87,16 @@ impl BoundaryControl for KiroControl {
             super::turn_failure::from_pane(pane).is_some(),
             "Kiro failed-turn retry requires refusal and idle prompt"
         );
-        let control = home::control_dir_for_run(&self.0)?;
+        let control = home::control_dir_for_run(&self.run)?;
         pending_input::inspect(&control, |state| {
             ensure!(
                 !state.stopped && !state.interrupting && state.permitted.is_none(),
                 "Kiro admission fence is closed"
             );
-            KiroBinding(self.0.clone()).verify_boundary()?;
-            let active = native_records::read(&self.0, |records, complete| {
+            self.binding().verify_boundary()?;
+            let active = native_records::read(&self.run, |records, complete| {
                 ensure!(
-                    complete && !records.pending_user && records.ledger.turns.len() as u64 == state.admitted,
+                    complete && self.admissions_consumed(records, state.admitted),
                     "Kiro failed-turn retry has pending admission or incomplete native records"
                 );
                 Ok(records.ledger.active.clone())
@@ -86,7 +121,7 @@ impl BoundaryControl for KiroControl {
     }
 
     fn input_ready(&self) -> anyhow::Result<bool> {
-        let control = home::control_dir_for_run(&self.0)?;
+        let control = home::control_dir_for_run(&self.run)?;
         pending_input::inspect(&control, |state| {
             if state.stopped || state.interrupting || state.permitted.is_some() {
                 return Ok(false);
@@ -94,14 +129,14 @@ impl BoundaryControl for KiroControl {
             if !self.settled(state.admitted)? {
                 return Ok(false);
             }
-            KiroBinding(self.0.clone()).verify_boundary()?;
+            self.binding().verify_boundary()?;
             Ok(true)
         })
     }
 
     fn authorize_input(&self, text: &str) -> anyhow::Result<()> {
         ensure!(!text.contains('\0'), "Kiro prompt contains a NUL byte");
-        let control = home::control_dir_for_run(&self.0)?;
+        let control = home::control_dir_for_run(&self.run)?;
         pending_input::update(&control, |state| {
             ensure!(
                 !state.stopped && !state.interrupting && state.permitted.is_none(),
@@ -111,14 +146,14 @@ impl BoundaryControl for KiroControl {
                 self.settled(state.admitted)?,
                 "Kiro input requires a recorded boundary and no pending admission"
             );
-            KiroBinding(self.0.clone()).verify_boundary()?;
+            self.binding().verify_boundary()?;
             pending_input::reserve(state, text);
             Ok(())
         })
     }
 
     fn revoke_input(&self, text: &str) -> anyhow::Result<()> {
-        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             if state.permitted.as_deref() == Some(pending_input::prompt_digest(text).as_str()) {
                 state.permitted = None;
                 state.deadline_ms = None;
@@ -129,15 +164,15 @@ impl BoundaryControl for KiroControl {
     }
 
     fn check_health(&self) -> anyhow::Result<()> {
-        let control = home::control_dir_for_run(&self.0)?;
-        if let Some(failure) = approval_watch::load_recorded_failure(&control, &self.0)? {
+        let control = home::control_dir_for_run(&self.run)?;
+        if let Some(failure) = approval_watch::load_recorded_failure(&control, &self.run)? {
             return Err(failure.into());
         }
-        let turns = native_records::read(&self.0, |records, _| {
+        let turns = native_records::read(&self.run, |records, _| {
             records
                 .approvals
                 .check(boss_engine_utils::epoch_time::now_epoch_ms() as i64)?;
-            Ok(records.ledger.turns.len() as u64)
+            Ok(self.admitted_turns(records))
         })?;
         let failure = pending_input::update(&control, |state| {
             if state.stopped || state.interrupting {
@@ -168,17 +203,17 @@ impl BoundaryControl for KiroControl {
     }
 
     fn completion_generation(&self) -> anyhow::Result<Option<u64>> {
-        native_records::read(&self.0, |records, _| Ok(Some(records.ledger.turns.len() as u64)))
+        native_records::read(&self.run, |records, _| Ok(Some(records.ledger.turns.len() as u64)))
     }
 
     fn completion_ready(&self) -> anyhow::Result<bool> {
-        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
             Ok(!state.stopped && state.permitted.is_none() && self.settled(state.admitted)?)
         })
     }
 
     fn begin_interrupt(&self) -> anyhow::Result<()> {
-        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             ensure!(!state.stopped, "Kiro delivery stopped for teardown");
             state.permitted = None;
             state.interrupting = true;
@@ -187,14 +222,14 @@ impl BoundaryControl for KiroControl {
     }
 
     fn abort_interrupt(&self) -> anyhow::Result<()> {
-        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             state.interrupting = false;
             Ok(())
         })
     }
 
     fn interrupt_settled(&self) -> anyhow::Result<bool> {
-        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
             ensure!(
                 state.interrupting && !state.stopped,
                 "Kiro interrupt is no longer active"
@@ -202,21 +237,21 @@ impl BoundaryControl for KiroControl {
             if !self.settled(state.admitted)? {
                 return Ok(false);
             }
-            KiroBinding(self.0.clone()).verify_boundary()?;
+            self.binding().verify_boundary()?;
             Ok(true)
         })
     }
 
     fn finish_interrupt(&self) -> anyhow::Result<()> {
         ensure!(self.interrupt_settled()?, "Kiro cancellation has not settled");
-        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             state.interrupting = false;
             Ok(())
         })
     }
 
     fn interrupt_generation(&self) -> anyhow::Result<Option<u64>> {
-        native_records::read(&self.0, |records, _| {
+        native_records::read(&self.run, |records, _| {
             Ok(records
                 .ledger
                 .active
@@ -227,28 +262,38 @@ impl BoundaryControl for KiroControl {
     }
 
     fn unsettled_detail(&self) -> anyhow::Result<String> {
-        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
-            native_records::read(&self.0, |records, complete| {
+        pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
+            native_records::read(&self.run, |records, complete| {
+                let turns = records.ledger.turns.len() as u64;
+                // Enough to explain any mismatch between the hook's admission
+                // count and the native turns without reading the transcript.
                 Ok(format!(
-                    "active turn: {:?}; native turns: {}; ended turns: {}; admitted prompts: {}; pending user record: {}; transcript complete: {}",
+                    "active turn: {:?}; native turns: {}; ended turns: {}; admitted prompts: {}; admitted native turns: {}; {}; pending user record: {}; transcript complete: {}; turn attribution: {}",
                     records.ledger.active,
-                    records.ledger.turns.len(),
+                    turns,
                     records.ledger.ended.len(),
                     state.admitted,
+                    records.admission.admitted_turns(turns),
+                    records.admission.detail(),
                     records.pending_user,
-                    complete
+                    complete,
+                    if self.options.attribute_native_turns {
+                        "on"
+                    } else {
+                        "off"
+                    },
                 ))
             })
         })
     }
 
     fn stop_delivery(&self) -> anyhow::Result<()> {
-        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             state.stopped = true;
             state.permitted = None;
             Ok(())
         })?;
-        native_records::forget(&self.0);
+        native_records::forget(&self.run);
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ use boss_protocol::{
 };
 
 mod boundary_control;
-pub use boundary_control::BoundaryControl;
+pub use boundary_control::{BoundaryControl, BoundaryControlOptions};
 
 mod bounded_command;
 mod credentials;
@@ -2681,6 +2681,16 @@ pub trait AgentDriver: Send + Sync {
     /// Opt in to native-boundary-only input and synchronous interrupt confirmation.
     fn boundary_control(&self, _run_id: &str) -> Option<Box<dyn BoundaryControl>> {
         None
+    }
+
+    /// [`Self::boundary_control`] with the engine's runtime switches applied.
+    /// Drivers without switchable control behaviour ignore `options`.
+    fn boundary_control_with_options(
+        &self,
+        run_id: &str,
+        _options: BoundaryControlOptions,
+    ) -> Option<Box<dyn BoundaryControl>> {
+        self.boundary_control(run_id)
     }
 
     /// The recipe for interrupting one in-flight turn on this driver: which

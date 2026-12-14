@@ -26,9 +26,9 @@ impl ServerState {
     }
 
     pub(super) fn start_native_control_watch(&self, run_id: &str) {
-        let Some(control) = self.boundary_control_for_run(run_id) else {
+        if self.boundary_control_for_run(run_id).is_none() {
             return;
-        };
+        }
         let weak = self._self_weak.clone();
         let run_id = run_id.to_owned();
         tokio::spawn(async move {
@@ -46,6 +46,9 @@ impl ServerState {
                         .remove(&run_id);
                     return;
                 }
+                let Some(control) = state.boundary_control_for_run(&run_id) else {
+                    return;
+                };
                 if let Err(error) = control.check_health() {
                     state.fail_native_control(&run_id, &format!("{error:#}")).await;
                     return;

@@ -66,7 +66,7 @@ async fn missing_adapter_evidence_fails_as_unanswered_permission_relay() {
     let fx = NativeFixture::new("approval-missing").await;
     append_native_evidence(&fx, contents);
     assert_unanswered_read(
-        KiroControl(fx.run.clone()).check_health().unwrap_err(),
+        KiroControl::new(fx.run.clone()).check_health().unwrap_err(),
         PermissionRelayCause::UnansweredDeadline,
     );
 }
@@ -78,7 +78,7 @@ async fn adapter_past_deadline_evidence_fails_as_unanswered_permission_relay() {
     let fx = NativeFixture::new("approval-timeout").await;
     append_native_evidence(&fx, contents);
     assert_unanswered_read(
-        KiroControl(fx.run.clone()).check_health().unwrap_err(),
+        KiroControl::new(fx.run.clone()).check_health().unwrap_err(),
         PermissionRelayCause::UnansweredDeadline,
     );
 }
@@ -88,7 +88,7 @@ async fn pane_text_alone_does_not_fail_health() {
     let fx = NativeFixture::new("approval-pane-only").await;
     fx.append(&record("turn_start", "first"));
     fx.append(&record("turn_end", "first"));
-    assert!(KiroControl(fx.run.clone()).check_health().is_ok());
+    assert!(KiroControl::new(fx.run.clone()).check_health().is_ok());
     assert!(pane_text_corroborates_approval_prompt(
         "Read File requires approval\n❯ Allow once\n  Deny once"
     ));
@@ -121,7 +121,7 @@ async fn adapter_reported_sidecar_fails_immediately_before_native_deadline() {
         }
     }));
     assert!(
-        KiroControl(fx.run.clone()).check_health().is_ok(),
+        KiroControl::new(fx.run.clone()).check_health().is_ok(),
         "a pending approval whose deadline has not elapsed must not fail yet"
     );
     record_adapter_failure(
@@ -135,7 +135,7 @@ async fn adapter_reported_sidecar_fails_immediately_before_native_deadline() {
         ),
     )
     .unwrap();
-    let error = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    let error = KiroControl::new(fx.run.clone()).check_health().unwrap_err();
     let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
     assert_eq!(failure.cause, PermissionRelayCause::AdapterReported);
     assert_eq!(failure.tool, "execute_bash");
@@ -277,7 +277,7 @@ async fn hook_callback_permission_relay_failure_fails_health_without_sidecar() {
             "toolCallId": "call-1",
         }
     }));
-    assert!(KiroControl(fx.run.clone()).check_health().is_ok());
+    assert!(KiroControl::new(fx.run.clone()).check_health().is_ok());
 
     let mut progress = KiroProgress::new(&ProgressSessionConfig {
         run_id: Some(fx.run.clone()),
@@ -299,7 +299,7 @@ async fn hook_callback_permission_relay_failure_fails_health_without_sidecar() {
     // Remove the durable sidecar to prove the in-memory ApprovalWatch hook path
     // alone fails health immediately.
     let _ = std::fs::remove_file(fx.control.join(RELAY_FAILURE_FILENAME));
-    let error = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    let error = KiroControl::new(fx.run.clone()).check_health().unwrap_err();
     let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
     assert_eq!(failure.cause, PermissionRelayCause::AdapterReported);
     assert_eq!(failure.tool, "read_file");
@@ -312,7 +312,7 @@ async fn malformed_sidecar_fails_as_typed_permanent_permission_relay_error() {
     for bad in ["", "{truncated", "[]", r#"{"unexpected": true}"#] {
         let fx = NativeFixture::new("approval-bad-sidecar").await;
         std::fs::write(fx.control.join(RELAY_FAILURE_FILENAME), bad).unwrap();
-        let error = KiroControl(fx.run.clone()).check_health().unwrap_err();
+        let error = KiroControl::new(fx.run.clone()).check_health().unwrap_err();
         let failure = error
             .downcast_ref::<PermissionRelayFailure>()
             .unwrap_or_else(|| panic!("malformed sidecar {bad:?} must yield PermissionRelayFailure, got {error:#}"));
@@ -434,7 +434,7 @@ async fn non_default_prompt_class_pending_interaction_fails_as_unanswered_deadli
             "toolCallId": "call-protected",
         }
     }));
-    let err = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    let err = KiroControl::new(fx.run.clone()).check_health().unwrap_err();
     let failure = err.downcast_ref::<PermissionRelayFailure>().unwrap();
     assert_eq!(failure.cause, PermissionRelayCause::UnansweredDeadline);
     assert_eq!(failure.tool, "fs_write");

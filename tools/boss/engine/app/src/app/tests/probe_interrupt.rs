@@ -22,6 +22,7 @@
 use super::*;
 
 mod credit_recovery;
+mod kiro_turn_attribution;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -130,9 +131,14 @@ impl KiroNativeFixture {
     }
 
     fn append(&self, kind: &str, turn: &str, session: Option<&str>) {
+        self.append_row(
+            &serde_json::json!({"id":format!("{kind}-{turn}-{session:?}"), "sessionId": session,
+            "payload":{"type":kind, "turnId":turn, "name":"Stop", "stopReason":"cancelled"}}),
+        );
+    }
+
+    fn append_row(&self, row: &serde_json::Value) {
         use std::io::Write;
-        let row = serde_json::json!({"id":format!("{kind}-{turn}-{session:?}"), "sessionId": session,
-            "payload":{"type":kind, "turnId":turn, "name":"Stop", "stopReason":"cancelled"}});
         writeln!(
             std::fs::OpenOptions::new().append(true).open(&self.messages).unwrap(),
             "{row}"

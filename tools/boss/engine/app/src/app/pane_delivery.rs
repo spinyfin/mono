@@ -809,14 +809,15 @@ impl ServerState {
         // reads a Return landing right behind typed text as part of a paste
         // would keep the text and never submit it.
         let submit_settle = driver.pane_submit_settle();
-        if let Some(control) = driver.boundary_control(run_id) {
+        let control_options = self.boundary_control_options();
+        if let Some(control) = driver.boundary_control_with_options(run_id, control_options) {
             control.authorize_input(text).map_err(PaneSendFailure::Tmux)?;
         }
         let result = tmux
             .send_keys_with_submit_settle(&session_name, text, submit_settle)
             .await;
         if result.is_err()
-            && let Some(control) = driver.boundary_control(run_id)
+            && let Some(control) = driver.boundary_control_with_options(run_id, control_options)
         {
             control.revoke_input(text).map_err(PaneSendFailure::Tmux)?;
         }
