@@ -294,6 +294,8 @@ async fn reconcile_batch_unlocked(
     let stranded_blocked = &lists.stranded_blocked;
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
+    let merge_lists: [&[PendingMergeCheck]; 5] =
+        [in_review, blocked_conflict, blocked_ci, blocked_other, stranded_blocked];
 
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
@@ -328,13 +330,9 @@ async fn reconcile_batch_unlocked(
         for url in &probe_urls {
             tiering.memory.ensure_tracked(url, now);
         }
-        let merging_urls = crate::probe_tier::merging_pr_urls(
-            in_review
-                .iter()
-                .chain(blocked_conflict.iter())
-                .chain(blocked_ci.iter())
-                .chain(blocked_other.iter())
-                .chain(stranded_blocked.iter()),
+        let merging_urls = crate::probe_tier::merging_pr_urls_for_reconcile(
+            &merge_lists,
+            &probe_urls,
             merge_in_flight.as_ref(),
             Some(&tiering.memory),
         );
@@ -351,16 +349,7 @@ async fn reconcile_batch_unlocked(
         lifecycle_urls.retain(|url| !skipped_backed_off.contains(url));
         merging_urls
     } else {
-        crate::probe_tier::merging_pr_urls(
-            in_review
-                .iter()
-                .chain(blocked_conflict.iter())
-                .chain(blocked_ci.iter())
-                .chain(blocked_other.iter())
-                .chain(stranded_blocked.iter()),
-            merge_in_flight.as_ref(),
-            None,
-        )
+        crate::probe_tier::merging_pr_urls_for_reconcile(&merge_lists, &probe_urls, merge_in_flight.as_ref(), None)
     };
     if probe_urls.is_empty() {
         tracing::debug!(

@@ -141,7 +141,7 @@ impl ProbeMemory {
         };
         if matches!(probe.state, PrLifecycleState::Open(_)) {
             entry.non_retiring = false;
-        } else if probe.base_branch_error.is_some() {
+        } else if matches!(probe.state, PrLifecycleState::Merged) && probe.base_branch_error.is_some() {
             entry.non_retiring = true;
         }
     }
@@ -555,6 +555,30 @@ pub(crate) fn merging_pr_urls<'a>(
         .collect()
 }
 
+/// [`merging_pr_urls`] for the targeted reconcile path, which must also
+/// honour queue memory for URLs outside the candidate lists (held-active,
+/// orphaned-chain and subscription-only entries). An unreadable merge-in-flight
+/// set conservatively treats every requested URL as merging.
+pub(crate) fn merging_pr_urls_for_reconcile(
+    candidate_lists: &[&[PendingMergeCheck]],
+    probe_urls: &[String],
+    merge_in_flight: Option<&HashSet<String>>,
+    memory: Option<&ProbeMemory>,
+) -> HashSet<String> {
+    let mut merging = merging_pr_urls(
+        candidate_lists.iter().flat_map(|rows| rows.iter()),
+        merge_in_flight,
+        memory,
+    );
+    if let Some(memory) = memory {
+        merging.extend(probe_urls.iter().filter(|url| memory.is_queued(url)).cloned());
+    }
+    if merge_in_flight.is_none() {
+        merging.extend(probe_urls.iter().cloned());
+    }
+    merging
+}
+
 /// After a pass has tried to retire terminal rows, mark those that are still
 /// tracked on purpose so the next pass can demote them. A merged/closed row
 /// whose retirement merely failed is left unmarked and stays on the full tier.
@@ -574,16 +598,24 @@ pub(crate) fn record_intentionally_non_retiring<'a>(
         if matches!(probe.state, PrLifecycleState::Open(_)) {
             continue;
         }
-        if probe.base_branch_error.is_some() {
+        if matches!(probe.state, PrLifecycleState::Merged) && probe.base_branch_error.is_some() {
+            // A merge into a non-default branch is intentionally retained:
+            // `complete_merged_transition` refuses it until a human lands
+            // the work in the default branch.
             memory.mark_non_retiring(&candidate.pr_url);
             continue;
         }
-        let human_driven = match work_db.get_work_item(&candidate.work_item_id) {
-            Ok(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) => task.human_driven,
-            _ => false,
-        };
-        if human_driven {
-            memory.mark_non_retiring(&candidate.pr_url);
+        if matches!(probe.state, PrLifecycleState::ClosedUnmerged) {
+            // A closed-unmerged row is retained only when the close path
+            // deliberately skips it. A non-human row whose retirement merely
+            // failed must stay on the full tier and be retried next pass.
+            let human_driven = match work_db.get_work_item(&candidate.work_item_id) {
+                Ok(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) => task.human_driven,
+                _ => false,
+            };
+            if human_driven {
+                memory.mark_non_retiring(&candidate.pr_url);
+            }
         }
     }
 }
@@ -859,7 +891,7 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
                         terminal_kind,
                         observation.observed_at(&url),
                     );
-                    if terminal.base_branch_error.is_some() && terminal_kind.is_some() {
+                    if terminal_kind == Some(ObservedTerminal::Merged) && terminal.base_branch_error.is_some() {
                         memory.mark_non_retiring(&url);
                     }
                     shallow_observed += 1;
