@@ -18,7 +18,7 @@ fn snapshot(db: &WorkDb) -> anyhow::Result<Vec<OperatorDecisionNotification>> {
          WHERE q.status = 'open' AND t.deleted_at IS NULL
            AND (
              (t.status = 'blocked' AND t.blocked_reason = 'awaiting_operator_answer')
-             OR COALESCE(q.question_kind, 'worker') = 'candidate_review'
+             OR COALESCE(q.question_kind, 'worker') IN ('candidate_review', 'origin_gap')
            )
          ORDER BY q.id",
     )?;

@@ -2529,6 +2529,10 @@ pub struct OperatorQuestionView {
     #[serde(default)]
     #[builder(default)]
     pub preparing: bool,
+    /// Storage question kind (`worker`, `candidate_review`, `origin_gap`), when
+    /// projected by the open-question view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

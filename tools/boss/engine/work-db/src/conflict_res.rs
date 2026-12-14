@@ -1971,8 +1971,13 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
         && ((blocked_reason.as_deref() == Some("dependency") && queued)
             || super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
             || conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
-                     OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM operator_questions
+                                    WHERE work_item_id = ?1 AND status = 'open'
+                                      AND {worker})
+                         OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+                    worker = crate::review_retry::WORKER_QUESTION_PREDICATE_SQL,
+                ),
                 [revision_task_id],
                 |row| row.get(0),
             )?)

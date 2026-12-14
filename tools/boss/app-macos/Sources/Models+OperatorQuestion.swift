@@ -65,6 +65,9 @@ struct OperatorQuestion: Hashable {
     /// True while the engine is still generating the plain-language explanation.
     /// The original wording stays visible and remains answerable.
     var preparing: Bool = false
+    /// Storage question kind (`"worker"`, `"candidate_review"`, `"origin_gap"`),
+    /// when projected by the engine's open-question view.
+    var questionKind: String? = nil
 
     /// How many options the engine accepts on a multiple-choice question
     /// (`OperatorAnswerType::MIN_CHOICES` / `MAX_CHOICES`).
@@ -178,7 +181,8 @@ struct OperatorQuestion: Hashable {
             subject: OperatorQuestionSubject.parse(answerTypeDict["subject"]),
             scopeDeferral: ScopeDeferralStatus.parse(answerTypeDict["scope_deferral"]),
             provenance: OperatorQuestionProvenance.parse(dict["provenance"]),
-            preparing: (dict["preparing"] as? Bool) ?? false
+            preparing: (dict["preparing"] as? Bool) ?? false,
+            questionKind: Self.nonEmpty(dict["question_kind"])
         )
     }
 

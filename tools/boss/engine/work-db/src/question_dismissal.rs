@@ -25,12 +25,13 @@ impl WorkDb {
     ) -> Result<OperatorAnswerOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let order = select_open_question_by_item_order_sql();
         let question = tx
             .query_row(
                 &format!(
                     "{OPERATOR_QUESTION_RECORD_SELECT}
                 WHERE (id = ?1 OR work_item_id = ?1) AND (?2 IS NULL OR id = ?2)
-                ORDER BY {SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL} LIMIT 1"
+                ORDER BY {order} LIMIT 1"
                 ),
                 params![id, question_id],
                 map_question,
@@ -57,7 +58,9 @@ impl WorkDb {
             .into());
         }
         let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
+        let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
         if !candidate_raise
+            && !origin_gap
             && (task.status != TaskStatus::Blocked
                 || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
         {
@@ -81,6 +84,8 @@ impl WorkDb {
         anyhow::ensure!(changed == 1, "question dismissal lost inside its transaction");
         if candidate_raise {
             crate::candidate_review::dismiss_raise_in_tx(&tx, &question.question.id, &task.id)?;
+        } else if origin_gap {
+            crate::origin_gaps::dismiss_question_in_tx(&tx, &question.question.id, note, actor, &now)?;
         } else {
             let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
             crate::task_status_audit::execute(

@@ -124,13 +124,19 @@ CREATE VIEW open_operator_questions AS
 /// Recreate `open_operator_questions`. `extra_and` is AND-ed onto the open-row
 /// filter so a later migration can prefer the worker card without copying the view.
 pub(crate) fn install_open_operator_questions_view(conn: &Connection, extra_and: Option<&str>) -> Result<()> {
-    let sql = match extra_and {
-        None => OPEN_OPERATOR_QUESTIONS_VIEW_SQL.to_owned(),
-        Some(clause) => OPEN_OPERATOR_QUESTIONS_VIEW_SQL.replace(
+    let mut sql = OPEN_OPERATOR_QUESTIONS_VIEW_SQL.to_owned();
+    if table_has_column(conn, "operator_questions", "question_kind")? {
+        sql = sql.replace(
+            "'id', oq.id,",
+            "'id', oq.id,\n                'question_kind', COALESCE(oq.question_kind, 'worker'),",
+        );
+    }
+    if let Some(clause) = extra_and {
+        sql = sql.replace(
             "WHERE oq.status = 'open';",
             &format!("WHERE oq.status = 'open'\n               AND {clause};"),
-        ),
-    };
+        );
+    }
     conn.execute_batch(&sql)?;
     Ok(())
 }
@@ -295,7 +301,8 @@ fn rebuild_operator_questions(conn: &Connection) -> Result<()> {
         "DROP VIEW IF EXISTS open_operator_questions;
          DROP TRIGGER IF EXISTS operator_questions_task_override;
          DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
-         DROP TRIGGER IF EXISTS candidate_raise_origin_deleted;",
+         DROP TRIGGER IF EXISTS candidate_raise_origin_deleted;
+         DROP TRIGGER IF EXISTS origin_gaps_origin_deleted;",
     )?;
 
     conn.execute_batch(&format!(

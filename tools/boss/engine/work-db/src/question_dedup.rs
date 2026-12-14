@@ -596,6 +596,7 @@ fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Ve
          FROM operator_questions oq
          JOIN tasks t ON t.id = oq.work_item_id
          WHERE oq.status = 'open'
+           AND COALESCE(oq.question_kind, 'worker') = 'worker'
            AND oq.complete_item_on_yes = 0
            AND oq.work_item_id <> ?1
            AND oq.conflict_resolution_id IS NULL
@@ -861,6 +862,20 @@ pub(super) fn apply_item_answer_in_tx(
         question,
         proposal_id,
     } = target;
+    // An origin-gap decision is durable storage only: it never restarts,
+    // dispatches, archives, or runs bound actions on the origin.
+    if ctx.is_canonical
+        && crate::origin_gaps::answer_question_in_tx(
+            pending,
+            tx,
+            &question.question.id,
+            ctx.chosen,
+            ctx.actor,
+            ctx.now,
+        )?
+    {
+        return Ok(ItemAnswerEffect::default());
+    }
     let forwarded_followup_card: bool = ctx.is_canonical
         && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM followup_materializations m

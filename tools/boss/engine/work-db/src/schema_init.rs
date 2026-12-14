@@ -1765,6 +1765,10 @@ mod floor_tests {
             Box::new(|c| super::super::candidate_review::migrate(c).unwrap()),
         ));
         steps.push((
+            super::super::origin_gaps::MIGRATION_ID,
+            Box::new(|c| super::super::origin_gaps::migrate(c).unwrap()),
+        ));
+        steps.push((
             candidate_tasks::MIGRATION_ID,
             Box::new(|c| candidate_tasks::migrate(c).unwrap()),
         ));
