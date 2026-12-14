@@ -1,5 +1,116 @@
 use super::*;
 
+const PAUSED_PR_BASE: &str = "https://github.com/foo/bar/pull";
+
+fn paused_urls(count: usize) -> Vec<String> {
+    (1..=count).map(|n| format!("{PAUSED_PR_BASE}/{n}")).collect()
+}
+
+fn paused_output(success: bool, stdout: serde_json::Value, stderr: &str) -> std::io::Result<std::process::Output> {
+    use std::os::unix::process::ExitStatusExt;
+    Ok(std::process::Output {
+        status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
+        stdout: stdout.to_string().into_bytes(),
+        stderr: stderr.as_bytes().to_vec(),
+    })
+}
+
+fn paused_probe_with(runner: crate::probe::TestProbeRunner) -> CommandMergeProbe {
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(runner);
+    probe
+}
+
+fn paused_graphql_query(args: &[String]) -> Option<&String> {
+    (args.get(1).map(String::as_str) == Some("graphql")).then(|| args.last().unwrap())
+}
+
+fn paused_queried(query: &str) -> Vec<(String, u64)> {
+    query
+        .match_indices("pullRequest(number: ")
+        .map(|(at, matched)| {
+            let number: String = query[at + matched.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            let alias_end = query[..at].rfind(':').unwrap();
+            let alias_start = query[..alias_end].rfind(' ').unwrap() + 1;
+            (query[alias_start..alias_end].to_owned(), number.parse().unwrap())
+        })
+        .collect()
+}
+
+fn paused_answer(query: &str, node: impl Fn(u64) -> serde_json::Value) -> serde_json::Value {
+    let nodes: serde_json::Map<String, serde_json::Value> = paused_queried(query)
+        .into_iter()
+        .map(|(alias, number)| (alias, node(number)))
+        .collect();
+    serde_json::json!({"data": {"repo0": nodes}})
+}
+
+fn paused_open_node(number: u64) -> serde_json::Value {
+    serde_json::json!({
+        "state": "OPEN",
+        "headRefOid": format!("head-{number}"),
+        "updatedAt": "2026-11-21T00:00:00Z",
+        "commits": {"nodes": [{"commit": {
+            "oid": format!("head-{number}"),
+            "statusCheckRollup": {"contexts": {"totalCount": 1, "pageInfo": {"hasNextPage": false}, "nodes": [
+                {"__typename": "StatusContext", "context": "ci", "state": "SUCCESS"}
+            ]}},
+        }}]},
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pausing_between_graphql_and_commit_status_leaves_the_probe_unanswered() {
+    struct RestoreThreadOverride;
+    impl Drop for RestoreThreadOverride {
+        fn drop(&mut self) {
+            boss_github::set_github_traffic_enabled_for_thread_for_test(None);
+        }
+    }
+    let _restore = RestoreThreadOverride;
+
+    let rest_calls = Arc::new(AtomicUsize::new(0));
+    let probe = paused_probe_with(Arc::new({
+        let rest_calls = rest_calls.clone();
+        move |args| {
+            let result = if let Some(query) = paused_graphql_query(&args) {
+                let query = query.clone();
+                boss_github::set_github_traffic_enabled_for_thread_for_test(Some(false));
+                paused_output(
+                    true,
+                    paused_answer(&query, |n| {
+                        let mut node = paused_open_node(n);
+                        node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] =
+                            serde_json::json!([]);
+                        node
+                    }),
+                    "",
+                )
+            } else {
+                rest_calls.fetch_add(1, Ordering::SeqCst);
+                paused_output(true, serde_json::json!({"state": "success", "total_count": 1}), "")
+            };
+            Box::pin(async move { result })
+        }
+    }));
+    let results = probe.probe_batch(&paused_urls(1)).await;
+    let result = results.values().next().expect("one PR");
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|err| boss_github::is_github_paused_message(err)),
+        "paused commit-status lookup must fail as unanswered, got {result:?}"
+    );
+    assert_eq!(
+        rest_calls.load(Ordering::SeqCst),
+        0,
+        "output() must fail the REST spawn at the pause gate before the test runner"
+    );
+}
+
 /// The merge probe wrapper must not bypass availability observation when
 /// the process-wide pause short-circuits it before `gh_output`.
 #[tokio::test]

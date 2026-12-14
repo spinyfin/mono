@@ -1257,6 +1257,16 @@ impl ExecutionRunner for PaneSpawnRunner {
         pre_pane.compose = compose_began.elapsed();
 
         if let Some(reason) = review_deferral {
+            if let Err(err) = self
+                .work_db
+                .set_dispatch_wait_reason(&execution.id, boss_github::GITHUB_PAUSED_MESSAGE)
+            {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "could not record the paused-review hold before deferring"
+                );
+            }
             tracing::info!(
                 execution_id = %execution.id,
                 work_item_id = %execution.work_item_id,
@@ -1264,7 +1274,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 "pr_review execution deferred before spawn"
             );
             return Ok(RunOutcome {
-                wait_state: RunWaitState::WaitingDependency,
+                wait_state: RunWaitState::Deferred,
                 result_summary: Some(format!("Review deferred: {reason}")),
                 attention: None,
                 slot_id: None,
