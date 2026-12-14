@@ -28,7 +28,8 @@ use std::sync::LazyLock;
 use boss_ssh_transport::shell_quote;
 
 /// Environment variable naming the engine's `feature-flags.toml` file so the
-/// guard honors runtime toggles of [`GITHUB_REPO_ADMIN_GUARD_FLAG`].
+/// guard honors runtime toggles of
+/// [`boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`].
 pub const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
 
 /// Spawn.env payload carrying the current override TOML so a remote host can
@@ -45,17 +46,21 @@ pub const FEATURE_FLAGS_GENERATION_ENV: &str = "BOSS_FEATURE_FLAGS_GENERATION";
 /// Feature-flag key checked in `feature-flags.toml`. Matches
 /// `boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`.
 pub const GITHUB_REPO_ADMIN_GUARD_FLAG: &str = "github_repo_admin_guard";
-
 /// Stable marker in the rendered guard script so hook-list inspection and
 /// remote launch filtering can recognize this guard unambiguously.
-pub const GUARD_MARKER: &str = "github_repo_admin_guard";
+pub const GUARD_MARKER: &str = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
 
 const TEMPLATE: &str = include_str!("github_repo_admin_guard.py");
 const REVIEW_GUIDE_GUARD_PY: &str = crate::render_review_guide_guard!("", "");
 
 static RENDERED_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     crate::guard_python::with_command_tokenizer(
-        &TEMPLATE.replace("# REVIEW_GUIDE_GUARD_FRAGMENT", REVIEW_GUIDE_GUARD_PY),
+        &TEMPLATE
+            .replace("# REVIEW_GUIDE_GUARD_FRAGMENT", REVIEW_GUIDE_GUARD_PY)
+            .replace(
+                "__GITHUB_REPO_ADMIN_GUARD_FLAG__",
+                boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG,
+            ),
     )
 });
 
@@ -478,6 +483,10 @@ pub(crate) mod tests {
                 "graphql via pipe stdin",
                 "echo '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
             ),
+            (
+                "graphql via jq JSON stdin",
+                "jq -n '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
+            ),
             // Mutating `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             ("gh repo edit", "gh repo edit spinyfin/mono --allow-update-branch"),
             (
@@ -620,6 +629,22 @@ pub(crate) mod tests {
             (
                 "graphql JSON stdin comment mentioning blocked mutation",
                 "echo '{\"query\":\"mutation { addComment(input: {subjectId: \\\"PR_1\\\", body: \\\"updateRepository\\\"}) { clientMutationId } }\",\"variables\":{\"note\":\"updateBranchProtectionRule\"}}' | gh api graphql --input -",
+            ),
+            (
+                "graphql PR comment mutation with variable mentioning mutation and blocked name",
+                "gh api graphql -f query='mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}' -f b='This mutation no longer calls updateRepository'",
+            ),
+            (
+                "graphql PR comment mutation with --field variable mentioning blocked mutation",
+                "gh api graphql --raw-field=query='mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}' --field=b='mutation { updateBranchProtectionRule(input: {}) { clientMutationId } }'",
+            ),
+            (
+                "graphql PR comment piped from jq -n --arg body mentioning mutation and blocked name",
+                "jq -n --arg body 'This mutation no longer calls updateRepository' '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: $body}}' | gh api graphql --input -",
+            ),
+            (
+                "graphql PR comment piped from jq -n --arg query and --arg body",
+                "jq -n --arg q 'mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}' --arg body 'This mutation no longer calls updateBranchProtectionRule' '{query: $q, variables: {b: $body}}' | gh api graphql --input -",
             ),
             // Read-only `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             (
@@ -783,7 +808,8 @@ pub(crate) mod tests {
         assert_eq!(decision, "block");
 
         // Flag explicitly false -> allows every previously blocked form.
-        std::fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
+        let flag = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
+        std::fs::write(&flags_path, format!("{flag} = false\n")).unwrap();
         for (label, cmd) in blocked_cases() {
             let (decision, reason) = run_guard_with_flags(cmd, Some(&flags_path), None);
             assert_eq!(
@@ -793,7 +819,7 @@ pub(crate) mod tests {
         }
 
         // Flip back to true -> immediately blocks again.
-        std::fs::write(&flags_path, "github_repo_admin_guard = true\n").unwrap();
+        std::fs::write(&flags_path, format!("{flag} = true\n")).unwrap();
         let (decision, _) = run_guard_with_flags(
             "gh repo edit spinyfin/mono --allow-update-branch",
             Some(&flags_path),
@@ -895,11 +921,14 @@ pub(crate) mod tests {
         let (decision, reason) = decide("gh api repos/spinyfin/mono/branches/main/protection");
         assert_eq!(decision, "approve", "{reason}");
 
-        std::fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
+        std::fs::write(
+            &flags_path,
+            format!("{} = false\n", boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG),
+        )
+        .unwrap();
         let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
         assert_eq!(decision, "approve", "{reason}");
     }
-
     #[test]
     fn replica_path_replaces_the_events_socket_extension() {
         let socket = Path::new("/spoke/run/events.sock");
@@ -962,6 +991,22 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "github_repo_admin_guard = true\n"
+        );
+    }
+
+    #[test]
+    fn rendered_script_binds_flag_name_from_boss_feature_flags() {
+        let rendered = script();
+        assert!(
+            !rendered.contains("__GITHUB_REPO_ADMIN_GUARD_FLAG__"),
+            "rendered script must expand the flag-name placeholder"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "FLAG_NAME = {:?}",
+                boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG
+            )),
+            "rendered script must bind FLAG_NAME from boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG"
         );
     }
 }

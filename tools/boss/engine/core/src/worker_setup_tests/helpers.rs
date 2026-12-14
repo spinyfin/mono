@@ -71,6 +71,9 @@ pub(crate) fn sample_input() -> WorkerSetupInput {
         .events_socket_path(PathBuf::from(
             "/Users/brianduff/Library/Application Support/Boss/events.sock",
         ))
+        .feature_flags_path(PathBuf::from(
+            "/Users/brianduff/Library/Application Support/Boss/feature-flags.toml",
+        ))
         .boss_event_path(PathBuf::from(
             "/Users/brianduff/Library/Application Support/Boss/bin/boss-event",
         ))

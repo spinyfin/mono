@@ -520,3 +520,52 @@ fn github_repo_admin_guard_is_always_wired_and_remote_points_at_the_replica() {
         "remote settings must not bake a hub-configured replica path: {remote}"
     );
 }
+
+#[test]
+fn github_repo_admin_guard_uses_resolved_feature_flags_path_not_events_socket_parent() {
+    let custom_flags = PathBuf::from("/custom/flags-dir/my-flags.toml");
+    let mut input = sample_input();
+    input.feature_flags_path = Some(custom_flags.clone());
+
+    let guard_cmd = |rendered: &str| -> String {
+        let parsed: serde_json::Value = serde_json::from_str(rendered).unwrap();
+        parsed["hooks"]["PreToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["hooks"][0]["command"].as_str())
+            .find(|c| c.contains(boss_engine_driver::github_repo_admin_guard::GUARD_MARKER))
+            .expect("github_repo_admin_guard hook must be present")
+            .to_owned()
+    };
+
+    let env_prefix = format!(
+        "{}=",
+        boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV
+    );
+    let local = guard_cmd(&render_settings_json(&input, &ClaudeDriver));
+    assert!(
+        local.contains(&format!(
+            "{env_prefix}{}",
+            boss_ssh_transport::shell_quote(&custom_flags.display().to_string()),
+        )),
+        "expected custom feature_flags_path in local hook command, got: {local}"
+    );
+    assert!(
+        !local.contains("/Users/brianduff/Library/Application Support/Boss/feature-flags.toml"),
+        "must not re-derive feature-flags.toml from events_socket_path: {local}"
+    );
+
+    let remote = guard_cmd(&render_remote_settings_json(&input, &ClaudeDriver));
+    assert!(
+        !remote.contains(&env_prefix),
+        "remote settings must not inject a host feature_flags_path: {remote}"
+    );
+
+    input.feature_flags_path = None;
+    let local_none = guard_cmd(&render_settings_json(&input, &ClaudeDriver));
+    assert!(
+        !local_none.contains(&env_prefix),
+        "local settings with feature_flags_path=None must not inject BOSS_FEATURE_FLAGS_PATH: {local_none}"
+    );
+}

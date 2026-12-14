@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlparse
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 
-FLAG_NAME = "github_repo_admin_guard"
+FLAG_NAME = "__GITHUB_REPO_ADMIN_GUARD_FLAG__"
 FEATURE_FLAGS_PATH_ENV = "BOSS_FEATURE_FLAGS_PATH"
 MAX_DEPTH = 4
 MAX_PAYLOAD_FILE_BYTES = 256 * 1024
@@ -437,10 +437,20 @@ def collect_stdin_texts(group, cwd, written_files, shell_vars=None):
             if len(up_rest) > 1:
                 chunks.append(" ".join(up_rest[1:]))
         else:
+            # Arbitrary upstream programs (e.g. `jq -n --arg body ...`) carry
+            # flags, variable values, and filter expressions in their argv;
+            # never treat arbitrary argv tokens as raw GraphQL documents. Only
+            # inspect tokens that parse as a JSON object with a string `query`.
             for arg in up_rest[1:]:
-                if arg:
-                    chunks.append(arg)
-            chunks.append(" ".join(up_rest))
+                stripped = arg.strip()
+                if not stripped.startswith("{"):
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("query"), str):
+                    chunks.append(stripped)
     return chunks
 
 
@@ -635,11 +645,13 @@ def check_gh_api(args, group, cwd, written_files, shell_vars=None):
             return None
         candidate_texts = []
         for flag, raw_val in parsed["field_values"]:
-            # Split `key=value` if present.
-            if "=" in raw_val:
-                _, val = raw_val.split("=", 1)
-            else:
-                val = raw_val
+            # Only the `query` field carries the GraphQL document; other
+            # `-f`/`-F`/`--field`/`--raw-field` entries are GraphQL variables.
+            if "=" not in raw_val:
+                continue
+            key, val = raw_val.split("=", 1)
+            if key != "query":
+                continue
             # `-F` / `--field` supports `@file` and `@-`.
             if flag in ("-F", "--field") and val.startswith("@"):
                 source = val[1:]
