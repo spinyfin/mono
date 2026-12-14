@@ -1303,7 +1303,13 @@ pub(super) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: Frontend
     let FrontendRequest::SetDriverTrafficSplit { split } = req else {
         unreachable!()
     };
-    let result = ctx.work_db.set_driver_traffic_split(split);
+    let reset_streaks = ctx
+        .server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::ZERO_SHARE_FAILURE_STREAK_RESET_FLAG);
+    let result = ctx
+        .work_db
+        .set_driver_traffic_split_with_streak_reset(split, reset_streaks);
     reply_driver_traffic_split(ctx, split, result).await;
 }
 

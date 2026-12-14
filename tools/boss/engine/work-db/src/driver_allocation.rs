@@ -456,8 +456,29 @@ impl WorkDb {
     /// zero-share drivers from launching. Running workers are unaffected.
     /// Written as one metadata row, so dispatch never reads a partial edit.
     pub fn set_driver_traffic_split(&self, split: DriverTrafficSplit) -> Result<DriverTrafficSplit> {
-        let conn = self.connect()?;
-        store_driver_traffic_split_conn(&conn, split)
+        self.set_driver_traffic_split_with_streak_reset(split, true)
+    }
+
+    /// Persist the split atomically with ending every current post-start
+    /// streak for zero-share drivers. Historical failures and their progression
+    /// classification remain intact. `reset_streaks` is the runtime kill switch.
+    pub fn set_driver_traffic_split_with_streak_reset(
+        &self,
+        split: DriverTrafficSplit,
+        reset_streaks: bool,
+    ) -> Result<DriverTrafficSplit> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let split = store_driver_traffic_split_conn(&tx, split)?;
+        if reset_streaks {
+            for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+                if split.share_for(driver) == Some(0) {
+                    tx.execute("DELETE FROM post_start_pairs WHERE driver = ?1", [driver])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(split)
     }
 
     /// Look up the recorded routing decision for `execution_id`, or `None`
