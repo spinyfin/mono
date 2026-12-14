@@ -70,6 +70,18 @@ fn command_hook_hash_matches_known_live_capture() {
     let with_matcher = command_hook_trusted_hash(HookEvent::PreToolUse, cmd.to_str().unwrap(), Some(".*"), 600, false);
     let without = command_hook_trusted_hash(HookEvent::PreToolUse, cmd.to_str().unwrap(), None, 600, false);
     assert_ne!(with_matcher, without);
+
+    // Coordinator spawn_agent defense-in-depth uses a dedicated matcher; it
+    // must not collide with a catch-all `.*` identity.
+    let spawn_agent = command_hook_trusted_hash(
+        HookEvent::PreToolUse,
+        cmd.to_str().unwrap(),
+        Some("spawn_agent"),
+        600,
+        false,
+    );
+    assert_ne!(spawn_agent, with_matcher);
+    assert_ne!(spawn_agent, without);
 }
 
 #[test]

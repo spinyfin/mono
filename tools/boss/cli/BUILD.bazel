@@ -84,7 +84,7 @@ rust_test(
     size = "small",
     # Prompt sources are consumed only by `#[cfg(test)]` in src/handoff.rs.
     # Keeping them off the production binary means an edit to
-    # BossPaneModel.swift does not rebuild `boss` or the installer/app
+    # CoordinatorInstructions.swift does not rebuild `boss` or the installer/app
     # bundles that embed it.
     compile_data = [
         "//tools/boss/app-macos:handoff_prompt_source",

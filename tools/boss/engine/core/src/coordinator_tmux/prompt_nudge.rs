@@ -16,7 +16,7 @@ use crate::work::{CoordinatorTmuxRecord, WorkDb};
 
 /// Filename of the coordinator's rendered instructions, written into
 /// `working_directory` by the app on every launch (see `bossSystemPrompt`
-/// in `BossPaneModel.swift`). The re-read nudge hashes this file's
+/// in `CoordinatorInstructions.swift`). The re-read nudge hashes this file's
 /// *content* — never its mtime or size, since the app unconditionally
 /// rewrites it on every launch regardless of whether the content changed.
 pub(super) const RENDERED_PROMPT_FILENAME: &str = "CLAUDE.md";

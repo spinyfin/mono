@@ -710,7 +710,7 @@ macos_application(
 
 filegroup(
     name = "handoff_prompt_source",
-    srcs = ["Sources/Ghostty/BossPaneModel.swift"],
+    srcs = ["Sources/Ghostty/CoordinatorInstructions.swift"],
     visibility = ["//tools/boss/cli:__pkg__"],
 )
 

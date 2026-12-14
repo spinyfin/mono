@@ -1,0 +1,155 @@
+import XCTest
+@testable import Boss
+
+final class CoordinatorInstructionsTests: XCTestCase {
+    private func withScratchSession(_ body: (URL) throws -> Void) rethrows {
+        let dir = URL(
+            fileURLWithPath: ProcessInfo.processInfo.environment["TEST_TMPDIR"]
+                ?? NSTemporaryDirectory(),
+            isDirectory: true
+        )
+        .appendingPathComponent("CoordinatorInstructionsTests-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try body(dir)
+    }
+
+    func testClaudePromptKeepsProviderWordingAndOmitsCodexTools() {
+        let prompt = coordinatorInstructions(
+            driver: .claude,
+            directDeveloperMode: false,
+            memoryDirectory: nil
+        )
+        XCTAssertEqual(prompt, bossSystemPrompt(directDeveloperMode: false))
+        XCTAssertTrue(prompt.contains("single coordinating Claude Code session"))
+        XCTAssertTrue(prompt.contains("run_in_background: false"))
+        XCTAssertTrue(prompt.contains("auto-mode classifier"))
+        XCTAssertTrue(prompt.contains("runtime `CLAUDE.md`"))
+        XCTAssertFalse(prompt.contains("spawn_agent"))
+        XCTAssertFalse(prompt.contains("fork_turns"))
+        XCTAssertFalse(prompt.contains("wait_agent"))
+        XCTAssertFalse(prompt.contains("## Existing coordinator memory"))
+        XCTAssertTrue(prompt.contains("not in recall.\n\n## Session handoff"))
+    }
+
+    func testCodexPromptRequiresFreshBackgroundChildrenAndMemoryIndex() {
+        let memory = URL(fileURLWithPath: "/tmp/claude-home/projects/-tmp-session/memory", isDirectory: true)
+        let prompt = coordinatorInstructions(
+            driver: .codex,
+            directDeveloperMode: false,
+            memoryDirectory: memory
+        )
+        XCTAssertTrue(prompt.contains("single coordinating Codex session"))
+        XCTAssertTrue(prompt.contains("runtime `AGENTS.md`"))
+        XCTAssertTrue(prompt.contains("fork_turns: \"none\""))
+        XCTAssertTrue(prompt.contains("never `\"all\"` and never omit `fork_turns`"))
+        XCTAssertTrue(prompt.contains("Do not call `wait_agent` synchronously"))
+        XCTAssertTrue(prompt.contains("Never put the credential in `AGENTS.md`"))
+        XCTAssertTrue(prompt.contains("## Existing coordinator memory"))
+        XCTAssertTrue(prompt.contains(memory.path))
+        XCTAssertTrue(prompt.contains("Do not create a competing Codex memory store"))
+        XCTAssertFalse(prompt.contains("run_in_background: false"))
+        XCTAssertFalse(prompt.contains("auto-mode classifier"))
+        XCTAssertFalse(prompt.contains("untrusted"))
+    }
+
+    func testSharedGuidanceAndHandoffStayInBothDrivers() {
+        for driver in [CoordinatorInstructionDriver.claude, .codex] {
+            let prompt = coordinatorInstructions(
+                driver: driver,
+                directDeveloperMode: false,
+                memoryDirectory: URL(fileURLWithPath: "/tmp/memory", isDirectory: true)
+            )
+            XCTAssertTrue(prompt.hasPrefix("# The Boss\n"))
+            XCTAssertTrue(prompt.contains("## Session handoff (what survives your own restart)"))
+            XCTAssertTrue(prompt.contains("boss handoff write --authorization AUTHORIZATION -"))
+            XCTAssertTrue(prompt.contains("boss handoff verify --authorization <id>"))
+            XCTAssertTrue(prompt.contains("## Take-the-conn (break-glass, per-ask)"))
+            XCTAssertTrue(prompt.contains("## Product-specific guidance lives in each repo's `BOSS_COORDINATOR.md`"))
+            XCTAssertTrue(prompt.contains("## Reasoning classification"))
+            XCTAssertTrue(prompt.contains("## Parity and port tasks"))
+            XCTAssertTrue(prompt.contains("(PR #973 merged an iOS recommendations port"))
+        }
+    }
+
+    func testDirectDeveloperModeSelectsFilingGuidanceOnBothDrivers() {
+        for driver in [CoordinatorInstructionDriver.claude, .codex] {
+            let standard = coordinatorInstructions(
+                driver: driver,
+                directDeveloperMode: false,
+                memoryDirectory: nil
+            )
+            let direct = coordinatorInstructions(
+                driver: driver,
+                directDeveloperMode: true,
+                memoryDirectory: nil
+            )
+            XCTAssertTrue(standard.contains("file it upstream with `boss shake`"))
+            XCTAssertFalse(standard.contains("Direct Boss developer mode is active"))
+            XCTAssertTrue(direct.contains("Direct Boss developer mode is active"))
+            XCTAssertTrue(direct.contains("file it as a chore against the Boss product"))
+        }
+    }
+
+    func testMemoryDirectoryEncodingMatchesClaudeProjectLayout() {
+        let home = URL(fileURLWithPath: "/tmp/claude-config", isDirectory: true)
+        let working = URL(fileURLWithPath: "/tmp/boss-test abc.boss-session", isDirectory: true)
+        XCTAssertEqual(
+            claudeEncodedProjectDirectoryName(workingDirectory: working),
+            "-tmp-boss-test-abc-boss-session"
+        )
+        XCTAssertEqual(
+            coordinatorMemoryDirectory(claudeHome: home, workingDirectory: working).path,
+            "/tmp/claude-config/projects/-tmp-boss-test-abc-boss-session/memory"
+        )
+    }
+
+    func testRenderSessionDirectoryWritesClaudeCodexAndSettings() throws {
+        try withScratchSession { session in
+            let claudeHome = session.appendingPathComponent("claude-home", isDirectory: true)
+            renderCoordinatorSessionDirectory(
+                at: session,
+                directDeveloperMode: false,
+                claudeHome: claudeHome
+            )
+
+            let claudeMd = try String(
+                contentsOf: session.appendingPathComponent("CLAUDE.md"),
+                encoding: .utf8
+            )
+            let agentsMd = try String(
+                contentsOf: session.appendingPathComponent("AGENTS.md"),
+                encoding: .utf8
+            )
+            XCTAssertEqual(
+                claudeMd,
+                coordinatorInstructions(driver: .claude, directDeveloperMode: false, memoryDirectory: nil)
+            )
+            let expectedMemoryDir = coordinatorMemoryDirectory(
+                claudeHome: claudeHome,
+                workingDirectory: session
+            )
+            XCTAssertEqual(
+                agentsMd,
+                coordinatorInstructions(
+                    driver: .codex,
+                    directDeveloperMode: false,
+                    memoryDirectory: expectedMemoryDir
+                )
+            )
+            XCTAssertTrue(claudeMd.hasPrefix("# The Boss\n"))
+            XCTAssertTrue(claudeMd.contains("## Parity and port tasks"))
+            XCTAssertTrue(agentsMd.hasPrefix("# The Boss\n"))
+            XCTAssertTrue(agentsMd.contains("## Parity and port tasks"))
+            XCTAssertTrue(agentsMd.contains("fork_turns: \"none\""))
+            let expectedMemory = expectedMemoryDir.path
+            XCTAssertTrue(agentsMd.contains(expectedMemory))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: expectedMemory))
+
+            let settings = session
+                .appendingPathComponent(".claude")
+                .appendingPathComponent("settings.local.json")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: settings.path))
+        }
+    }
+}

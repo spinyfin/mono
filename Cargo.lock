@@ -1431,6 +1431,7 @@ dependencies = [
  "boss-engine-agy-home-retention",
  "boss-engine-attachments",
  "boss-engine-automation-schedule",
+ "boss-engine-codex-hook-trust",
  "boss-engine-codex-rollout",
  "boss-engine-codex-rollout-retention",
  "boss-engine-comment-classifier",
