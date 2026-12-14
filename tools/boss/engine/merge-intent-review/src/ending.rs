@@ -1,0 +1,95 @@
+//! Preserve the same pinned comparison used by the repair gate for human review.
+
+use crate::source::{FilePatch, RangeDiff};
+use boss_protocol::{MergeRepairComparison, MergeRepairFileComparison, MergeRequestEndReason, MergeRequestEnded};
+
+pub(super) fn explanation(
+    reason: MergeRequestEndReason,
+    files: Vec<String>,
+    comparison: &RangeDiff,
+    detail: String,
+) -> MergeRequestEnded {
+    let detail = if reason == MergeRequestEndReason::MissingMainSnapshot {
+        "The automatic fix was rebased, but main's comparison snapshot was unavailable. These files were not in the originally approved PR; review whether the changes are needed for conflict reconciliation.".to_owned()
+    } else {
+        detail
+    };
+    let files = files
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // Keep the complete contribution on both sides, including removed files,
+    // renames, binary identity, and verified generated files. Neither side
+    // includes changes inherited from its merge base.
+    let paths: std::collections::BTreeSet<_> = comparison
+        .before
+        .files
+        .iter()
+        .chain(&comparison.after.files)
+        .chain(&comparison.verified_patches.before)
+        .chain(&comparison.verified_patches.after)
+        .map(|file| file.path.clone())
+        .collect();
+    let diffs = paths
+        .into_iter()
+        .filter_map(|path| {
+            let before = comparison
+                .before
+                .files
+                .iter()
+                .chain(&comparison.verified_patches.before)
+                .find(|file| file.path == path);
+            let after = comparison
+                .after
+                .files
+                .iter()
+                .chain(&comparison.verified_patches.after)
+                .find(|file| file.path == path);
+            let approved_patch = render_patch(before);
+            let repaired_patch = render_patch(after);
+            if approved_patch == repaired_patch {
+                return None;
+            }
+            Some(MergeRepairFileComparison {
+                file: path,
+                approved_patch,
+                repaired_patch,
+            })
+        })
+        .collect();
+    MergeRequestEnded::builder()
+        .reason(reason)
+        .files(files)
+        .approved_head(&comparison.before.head)
+        .repaired_head(&comparison.after.head)
+        .detail(detail)
+        .comparison(MergeRepairComparison {
+            approved_base: comparison.before.merge_base.clone(),
+            repaired_base: comparison.after.merge_base.clone(),
+            files: diffs,
+        })
+        .build()
+}
+
+fn render_patch(file: Option<&FilePatch>) -> String {
+    let Some(file) = file else {
+        return "No PR contribution in this file.\n".into();
+    };
+    let mut rendered = format!("{}: {}\n", file.status, file.path);
+    if let Some(previous) = &file.previous_path {
+        rendered.push_str(&format!("Previous path: {previous}\n"));
+    }
+    if file.patch.is_empty() {
+        rendered.push_str(&format!(
+            "Content identity: {}\n",
+            file.evidence.blob_sha.as_deref().unwrap_or("not recorded")
+        ));
+        if let Some(binary) = &file.evidence.binary {
+            rendered.push_str(&format!("Binary file (bytes: {:?})\n", binary.size_bytes));
+        }
+    } else {
+        rendered.push_str(&file.patch);
+    }
+    rendered
+}

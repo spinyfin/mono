@@ -117,6 +117,19 @@ async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
     };
     assert!(escalation.reason.contains("src/unrelated.rs"));
     assert!(escalation.summary.contains("src/unrelated.rs"));
+    let note = escalation.ending.unwrap();
+    assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::OutsideScope);
+    assert_eq!(note.files, vec!["src/unrelated.rs"]);
+    assert_eq!(note.approved_head, "approved");
+    assert_eq!(note.repaired_head, "repaired");
+    let comparison = note.comparison.unwrap();
+    assert_eq!(comparison.approved_base, "base");
+    assert!(
+        comparison
+            .files
+            .iter()
+            .any(|file| file.file == "src/unrelated.rs" && file.repaired_patch.contains("+y"))
+    );
 }
 
 #[tokio::test]
@@ -203,6 +216,11 @@ async fn rebased_repair_without_current_main_flags_unrelated_files() {
         panic!("expected owner judgement escalation when current_main is missing, got {decision:?}");
     };
     assert!(escalation.reason.contains("src/unrelated.rs"));
+    let note = escalation.ending.unwrap();
+    assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
+    let comparison = note.comparison.unwrap();
+    assert_eq!(comparison.approved_base, "base-old");
+    assert_eq!(comparison.repaired_base, "base-new");
 }
 
 #[tokio::test]
@@ -239,6 +257,10 @@ async fn reversed_owner_decision_escalates_to_owner_judgement() {
         panic!("expected owner judgement escalation, got {decision:?}");
     };
     assert!(escalation.reason.contains("exponential backoff"));
+    assert_eq!(
+        escalation.ending.unwrap().reason,
+        boss_protocol::MergeRequestEndReason::ReversedOwnerDecision
+    );
     assert!(
         model.prompts.lock().unwrap()[0].contains("RECORDED OWNER DECISIONS"),
         "prompt must include recorded owner decisions"

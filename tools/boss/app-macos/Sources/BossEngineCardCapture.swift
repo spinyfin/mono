@@ -21,19 +21,40 @@ enum BossEngineCardCapture {
             let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
                 column: .review, inReviewRevisions: revisions, showsMergeWhenReady: true
             ))
+            let questions = (payload?["questions"] as? [[String: Any]] ?? []).compactMap(parser.parseTask)
+            let size = BossCaptureArgs.shared.captureSize ?? CGSize(width: 960, height: 720)
             let view = VStack(alignment: .leading, spacing: 16) {
                 Text(payload?["caption"] as? String ?? "Engine card").font(.headline)
-                HStack(alignment: .top, spacing: 20) {
-                    WorkBoardCardView(snapshot: snapshot, onOpenTerminal: {}, onMergeWhenReady: {})
-                        .frame(width: 340)
-                    if let merge = snapshot.statuses.first(where: { $0.id == .merge }) {
-                        WorkCardStatusPopoverContent(status: merge,
-                            mergeActions: WorkMergeActionHandlers(startReview: {}, requestMerge: {}))
+                if CommandLine.arguments.contains("--capture-ended-details"),
+                   let status = task.mergePopoverStatus, let note = status.endedRequest {
+                    MergeRequestEndedDetails(summary: status.summary, note: note,
+                        prURL: task.prURL.flatMap(URL.init(string:)),
+                        showComparison: CommandLine.arguments.contains("--capture-ended-diff"))
+                } else {
+                    HStack(alignment: .top, spacing: 20) {
+                        VStack(alignment: .leading) {
+                            Text("Review · Ready").font(.caption.bold())
+                            WorkBoardCardView(snapshot: snapshot, onOpenTerminal: {}, onMergeWhenReady: {})
+                                .frame(width: 340)
+                        }
+                        if !questions.isEmpty {
+                            VStack(alignment: .leading) {
+                                Text("Needs Attention").font(.caption.bold())
+                                ForEach(questions) { question in
+                                    WorkBoardCardView(snapshot: WorkCardSnapshot.build(task: question,
+                                        context: WorkCardSnapshotContext(column: .review)), onOpenTerminal: {})
+                                        .frame(width: 390)
+                                }
+                            }
+                        } else if let merge = snapshot.statuses.first(where: { $0.id == .merge }) {
+                            WorkCardStatusPopoverContent(status: merge,
+                                mergeActions: WorkMergeActionHandlers(startReview: {}, requestMerge: {}))
+                        }
                     }
                 }
                 Spacer(minLength: 0)
-            }.padding(24).frame(width: 780, height: 540, alignment: .topLeading)
-            let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 540),
+            }.padding(24).frame(width: size.width, height: size.height, alignment: .topLeading)
+            let captureWindow = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                          styleMask: [.titled], backing: .buffered, defer: false)
             captureWindow.contentView = NSHostingView(rootView: view)
             window = captureWindow

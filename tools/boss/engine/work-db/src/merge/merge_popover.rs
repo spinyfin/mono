@@ -339,6 +339,9 @@ pub(crate) fn attach(
             }
         }
     }
+    if let Err(error) = crate::merge_request_ended::project(conn, tasks, chores) {
+        tracing::warn!(?error, "could not load ended merge request explanations");
+    }
 }
 
 // Keep this head source identical to merge_blocking::load_signals:
