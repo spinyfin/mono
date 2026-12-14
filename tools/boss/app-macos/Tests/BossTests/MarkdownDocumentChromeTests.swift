@@ -785,40 +785,35 @@ final class MarkdownDocumentChromeTests: XCTestCase {
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
     }
 
-    /// A task routed into Review only because it is `blocked` on a
-    /// non-eligible review-phase reason (`review_feedback`) must not render
-    /// the Merge When Ready control — `WorkTask.isMergeWhenReadyEligible` is
-    /// `false` here even though `boardColumn == .review`, and the header
-    /// must be narrower than the same task made eligible, since the
-    /// control is the only thing in the header's trailing `HStack` slot.
-    func testReviewGuideViewerHeaderHidesMergeControlWhenReviewPhaseBlocked() {
-        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
-        var blocked = Self.makeReviewGuideTestTask(id: "task_1")
-        blocked.status = "blocked"
-        blocked.blockedReason = "review_feedback"
-        XCTAssertEqual(blocked.boardColumn, .review)
-        XCTAssertFalse(blocked.isMergeWhenReadyEligible)
-        model.taskIndexByID = [blocked.id: blocked]
-
-        let blockedView = ReviewGuideViewerHeader(chatModel: model, rootTaskId: blocked.id, generatedAt: nil)
-        let blockedHosting = NSHostingView(rootView: blockedView)
-        blockedHosting.frame = NSRect(x: 0, y: 0, width: 760, height: 100)
-        blockedHosting.layoutSubtreeIfNeeded()
-
-        var eligible = blocked
-        eligible.status = "in_review"
-        eligible.blockedReason = nil
-        model.taskIndexByID = [eligible.id: eligible]
-
-        let eligibleView = ReviewGuideViewerHeader(chatModel: model, rootTaskId: eligible.id, generatedAt: nil)
-        let eligibleHosting = NSHostingView(rootView: eligibleView)
-        eligibleHosting.frame = NSRect(x: 0, y: 0, width: 760, height: 100)
-        eligibleHosting.layoutSubtreeIfNeeded()
-
-        XCTAssertLessThan(
-            blockedHosting.fittingSize.width, eligibleHosting.fittingSize.width,
-            "the merge control must not render for a review-phase-blocked task"
-        )
+    func testReviewGuideViewerHeaderDisablesMergeControlWhenReviewPhaseBlocked() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+            model.engine.onEvent = nil
+            model.isConnected = true
+            var task = Self.makeReviewGuideTestTask(id: "task_1")
+            for blocked in [true, false] {
+                task.status = blocked ? "blocked" : "in_review"
+                task.blockedReason = blocked ? "review_feedback" : nil
+                model.taskIndexByID = [task.id: task]
+                let hosting = NSHostingView(rootView: ReviewGuideViewerHeader(
+                    chatModel: model, rootTaskId: task.id, generatedAt: nil))
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 120),
+                                      styleMask: [.borderless], backing: .buffered, defer: false)
+                window.contentView = hosting
+                hosting.frame = window.contentView!.bounds
+                hosting.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                let button = try XCTUnwrap(AccessibilityTestHelpers.findButton(labeled: "Merge When Ready", in: hosting))
+                let enabled = AccessibilityTestHelpers.isEnabled(button)
+                XCTAssertEqual(enabled, !blocked)
+                let reason = AccessibilityTestHelpers.findFirst(in: hosting) {
+                    AccessibilityTestHelpers.value(of: $0) as? String == "Resolve review feedback before requesting a merge"
+                        || AccessibilityTestHelpers.label(of: $0) == "Resolve review feedback before requesting a merge"
+                }
+                XCTAssertEqual(reason != nil, blocked)
+                withExtendedLifetime(window) {}
+            }
+        }
     }
 
     /// The findings addendum must size to its content: two findings take a
