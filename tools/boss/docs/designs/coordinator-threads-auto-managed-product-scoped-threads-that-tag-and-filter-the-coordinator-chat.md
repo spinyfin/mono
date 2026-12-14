@@ -1,4 +1,4 @@
-# Coordinator Threads: engine-inferred, product-scoped thread tags over a single coordinator chat
+# Coordinator Threads: engine-inferred, product-scoped thread tags and perpetual history over a single coordinator chat
 
 - Date: 2026-12-14
 - Status: proposed — design for review
@@ -6,118 +6,212 @@
 - Related designs: [Native SwiftUI coordinator chat panel](native-swiftui-coordinator-chat-panel.md), [Optional Codex coordinator](codex-as-an-optional-coordinator-driver.md), [Background coordinator gatekeeper](background-coordinator-gatekeeper-for-worker-questions.md), [Cut per-change file fan-out](cut-per-change-file-fan-out-in-the-boss-codebase.md), [Worker screenshot evidence attachments](worker-screenshot-evidence-attachments.md)
 - Related operational contracts: [Coordinator session handoff](../coordinator-session-handoff.md), [Attention lifecycle](../attention-lifecycle.md), [BOSS_COORDINATOR.md](../../../../BOSS_COORDINATOR.md)
 
-The central bet is that non-linear lines of inquiry in the coordinator chat are best managed as an **engine-inferred relational tagging overlay on one continuous coordinator session** — never as separate forked conversations by default, and never as manual or prompt-dependent thread bookkeeping. The engine creates, tags, updates, and resolves threads automatically from deterministic runtime signals first, using a narrow asynchronous utility-model pass only for unlinked semantic follow-ups and title polish.
+The central bet is that non-linear lines of inquiry in the coordinator chat are best managed as an **engine-inferred relational tagging overlay on one perpetual, engine-owned coordinator conversation history** — never as separate forked conversations by default, never tied to a single ephemeral ACP session transcript, and never dependent on manual or model-authored thread bookkeeping. The engine archives conversation turns durably across coordinator restarts, resets, rotations, driver switches, and compactions; imports existing session transcripts; and creates, backfills, updates, and resolves threads automatically from deterministic runtime signals first, using a narrow asynchronous utility-model pass only for unlinked semantic follow-ups, pre-project ongoing efforts, and seed title polish.
 
 ## Verdict
 
-Keep one interactive coordinator session (`boss-coordinator`) and add an engine-owned **Threads** layer stored in `WorkDb` (`state.db`), projected to the thin SwiftUI chat client over the existing `CoordinatorChat` RPC and `coordinator.chat` topic:
+Keep one interactive coordinator session (`boss-coordinator`), persist a **perpetual per-product conversation history** in `WorkDb` (`state.db`), and layer an engine-owned **Threads** overlay projected to the thin SwiftUI chat client over the existing `CoordinatorChat` RPC and `coordinator.chat` topic:
 
-1. **Tagging and filtering, with an explicit future fork seam.** Every chat turn and engine notice can belong to zero, one, or multiple threads (`M:N`). A product-scoped **Threads pane** sits at the top of `CoordinatorChatPanel`; message cards render clickable thread badges; clicking a thread row or badge filters the chat timeline to that thread while preserving unfiltered scroll position. `coordinator_threads` reserves `session_mode = 'tagged' | 'forked'` and `fork_generation_id` so optional fork-backed threads can be added later without schema or UI churn.
-2. **Engine-first creation and attribution (zero routine model bookkeeping).** Tier 1 deterministic signals synchronously create or attach threads whenever a root turn spawns a background subagent, kicks off an active project/task/chore (`CreateProject`, `RequestExecution`, or single `autostart = true` `CreateTask`), mentions an unambiguous work-item selector, or is sent while a thread filter is active in the UI. Multi-item batch filings and unstarted (`autostart = false`) chores record latent turn anchors without cluttering the pane, promoting into a thread only if followed up on or blocked. Tier 2 runs a detached `UtilityTask::CoordinatorThread` (Haiku) classifier only on unlinked human turns to detect semantic follow-ups on earlier one-shot turns (retroactively tagging the prior messages) and polish generic titles. Tier 3 exposes `boss coordinator thread` for coordinator read awareness and explicit overrides.
-3. **Cross-generation durability and zero-token work-item completions.** Because chat transcripts live in per-generation `<state_root>/coordinator-chat/<generation_id>/` JSONL files while tracked work outlives coordinator restarts and Claude/Codex switches, thread state lives in `WorkDb` and references chat items by `(generation_id, item_id)`. When a tracked work item finishes (`done` / `cancelled`) or opens a human `OperatorQuestion`, the engine appends a concise, linkified `ChatService::append_notice` item tagged to the thread — burning zero interactive coordinator tokens.
-4. **Two-step resolution and configurable inactivity expiry.** Asynchronous completions enter `reported` (`"Result ready"` / `"Done"`) rather than vanishing mid-turn while the repo owner is looking elsewhere; they auto-resolve to `resolved` once viewed and the owner moves on (or 15 minutes after viewing), while stalled threads expire after a configurable inactivity window (`coordinator.thread_inactivity_hours`, default `72` hours). Closed and expired threads remain searchable and filterable from a `"Closed"` affordance in the pane.
-5. **Runtime kill switches.** Ships live behind default-on `coordinator_threads` (master emergency off switch) and default-on `coordinator_thread_followup_classifier` (isolating Tier 2 utility-model calls). Seven PR-sized tasks deliver a compact deterministic v1 slice in the first four PRs, followed by the CLI/brief surface, semantic follow-up detection, and automatic resolution/expiry tuning.
+1. **Perpetual cross-session coordinator history (prerequisite foundation).** Today `CoordinatorChatOperation::Fetch` serves only the single live `ChatService` generation (wiping the GUI chat on every reset, crash, 150k-token rotation, or Claude/Codex switch), while `GenerationStore` prunes non-live `wire.jsonl` directories at 14 days or 256 MiB. Keep `GenerationStore` as the 14-day raw ACP wire flight recorder, and archive reduced, fail-closed credential-redacted turns and items into `WorkDb` (`coordinator_history_sessions`, `coordinator_history_turns`, `coordinator_history_turn_products`, `coordinator_history_items`, `coordinator_history_fts`) with **perpetual retention by default** (`coordinator.history_retention_days = 0`). An idempotent startup importer backfills surviving `coordinator-chat/<generation_id>/` directories plus existing Claude (`~/.claude/projects/<encoded-cwd>/*.jsonl`) and Codex (`rollout-*.jsonl`) transcripts. `coordinator.handoff` stays strictly the 16 KiB single-writer proactive brief for incoming model sessions, while `CoordinatorChatOperation::FetchHistory` lets the GUI scroll back continuously across earlier sessions with compact session/compaction dividers.
+2. **Tagging and filtering, with an explicit future fork seam.** Every durable chat item and engine notice can belong to zero, one, or multiple threads (`M:N`). A product-scoped **Threads pane** sits at the top of `CoordinatorChatPanel`; message cards render clickable thread badges; clicking a thread row or badge filters the chat timeline (across all sessions) to that thread while preserving unfiltered scroll position. `coordinator_threads` reserves `session_mode = 'tagged' | 'forked'` and `fork_generation_id` so optional fork-backed threads can be added later without schema or UI churn.
+3. **Three automatic creation triggers — async kickoffs, one-shot follow-ups, and ongoing-effort threads (zero routine model bookkeeping).**
+   - **Trigger 1 (`subagent` / `work_item`, deterministic Tier 1):** Synchronously creates or attaches a thread whenever a root turn spawns a background subagent or kicks off an active project/task/chore (`CreateProject`, `RequestExecution`, or single `autostart = true` `CreateTask`). Multi-item batch filings and unstarted (`autostart = false`) chores record latent turn anchors without cluttering the pane.
+   - **Trigger 2 (`followup`, deterministic selector + Tier 2 Haiku classifier):** Promotes earlier one-shot Q&A or latent batch/queued chores into a thread when the owner follows up, retroactively attaching the earlier turn(s).
+   - **Trigger 3 (`ongoing_effort`, sustained coordination + cross-session backfill):** Forms when the engine observes sustained back-and-forth on one effort (for example, migrating the NativeLink remote cache to two CAS backends) — deterministically when a `Project` lineage cluster (the project, its design task, child tasks, PRs, or design doc) accumulates $\ge 3$ substantive coordination turns spanning $\ge 30$ minutes or $\ge 2$ coordinator sessions (excluding passing mentions in multi-project status roundups), or via Tier 2 semantic clustering ($\ge 3$ substantive turns at `confidence >= 0.80`) for pre-project efforts. Modeled as a separate `coordinator_threads` object with `M:N` `coordinator_thread_links` (`0`, `1`, or multiple projects/chores, coalescing onto one canonical thread per primary `project_id`), it backfills all earlier relevant turns across perpetual history (`tag_source = 'engine_backfill'`).
+4. **Zero-token work-item completion notices.** When a tracked work item finishes (`done` / `cancelled`) or opens a human `OperatorQuestion`, the engine appends a concise, linkified `ChatService::append_notice` item recorded in perpetual history and tagged to the thread — burning zero interactive coordinator tokens.
+5. **Per-trigger resolution, effort-following lifecycle, and configurable inactivity expiry.** Single-deliverable `subagent` and `work_item` threads enter `reported` on completion and auto-resolve once viewed and moved on from (1 unrelated turn or 15 minutes post-view); conversational `followup` threads resolve after 2 unrelated turns or 2 hours; **`ongoing_effort` threads follow the underlying effort**, remaining `active` for as long as any linked `Project` or child task is open/non-terminal (resolving only after all linked projects and tasks finish and are viewed, and using a longer `coordinator.ongoing_effort_inactivity_days` [default `14` days] dormancy threshold when unlinked), while conversational threads expire after `coordinator.thread_inactivity_hours` (default `72` hours). Closed and expired threads remain searchable and filterable via `"Closed"`.
+6. **Runtime kill switches and staged rollout.** Ships live behind default-on `coordinator_persistent_history`, `coordinator_threads`, and `coordinator_thread_followup_classifier`. Ten PR-sized entries (10–21 files each) land perpetual history and GUI scroll-back first (entries 1–2), deliver the first shippable deterministic threads slice (entries 3–6), and follow with the CLI/brief surface, Trigger-2 follow-up classifier, Trigger-3 ongoing-effort promotion/backfill, and per-trigger lifecycle/settings (entries 7–10).
 
 ## Codebase baseline and findings
 
-Inspecting the repository at HEAD surfaced five structural facts — including two places where no prior decision existed — that directly constrain the design:
+Inspecting the repository at HEAD surfaced six structural facts — including how every coordinator history surface reads and stores data today — that directly constrain the design:
 
-1. **Chat messages live in generation-scoped JSONL files, whereas work items live in SQLite `WorkDb`.** `ConversationReducer` (`tools/boss/engine/coordinator-chat/src/reducer.rs`) deterministically reduces `<state_root>/coordinator-chat/<generation_id>/wire.jsonl` and `intent.jsonl` (`retention.rs`) into `CoordinatorChatItem` records (`id`s such as `user-<seq>`, `msg-<seq>`, `tool-<seq>`, `agent-<seq>`, `peer-<seq>`, `turn-<seq>`, `notice-<seq>`). Non-live generations are pruned at 14 days or 256 MiB (`DEFAULT_MAX_AGE`, `DEFAULT_MAX_TOTAL_BYTES`). Meanwhile, tasks, chores, and projects live in `WorkDb` (`state.db`) and routinely span multiple coordinator generations across auto-upgrades, size rotations, crashes, and Claude-to-Codex switches. No prior design bridged generation-local chat item IDs with cross-generation work lifecycles.
-2. **`PeerClass::Coordinator` RPCs have no turn correlation today, and OS PID ancestry alone cannot separate root turns from background subagents.** `ServerState::classify_peer` (`tools/boss/engine/app/src/app/trust.rs`) identifies calls descending from `current_boss_pid()` as `PeerClass::Coordinator`. However, both Claude Code (`claude-agent-acp`) and Codex (`codex-acp`) host background subagents inside the same runtime process tree, so a `Bash` subprocess launched by a background research subagent shares OS ancestry with `current_boss_pid()`. By contrast, in the ACP wire stream (`tools/boss/engine/coordinator-chat/src/reducer/agents.rs`), every subagent tool call is explicitly attributed (`tool.agent_session_id == Some(subagent_session_id)`), whereas root-turn tool calls have `tool.agent_session_id == None` and `tool.parent_tool_call_id == None`. Joining `PeerClass::Coordinator` RPC observations against active root-session `Execute` tool calls cleanly separates root-turn filings/queries from concurrent background-subagent reads on both drivers.
-3. **Work-item completions do not currently emit anything into coordinator chat.** Background subagent completions already open an autonomous turn (`CoordinatorChatTurnOrigin::TaskNotification` or `Peer` in `reducer.rs` and `CoordinatorChatTurnSource.swift`), which the coordinator summarizes in chat. By contrast, when a `task`, `chore`, or `project` finishes in `WorkDb` (`handler_helpers.rs:publish_work_invalidation` and `broker_publisher.rs:publish_classified_work_item_changed`), nothing is posted to `ChatService`. Notably, `ChatService::append_notice` (`tools/boss/engine/coordinator-chat/src/service.rs`) already exists to write durable `IntentRecordKind::Notice` items into `intent.jsonl` and push them on `TOPIC_COORDINATOR_CHAT` without invoking the model.
-4. **The engine already tracks the app's active product chooser in memory.** `ServerState::selected_product_state` (`tools/boss/engine/app/src/app/selected_product.rs`) receives `ReportSelectedProduct` from `ChatViewModel` on every product switch and reconnect, tagged by `session_id` so stale selections never outlive a disconnected app.
-5. **Top-level RPC fan-out is expensive, whereas `CoordinatorChatOperation` and `CoordinatorChatTopicUpdate` are multiplexed.** Per `BOSS_COORDINATOR.md`, adding a new top-level `FrontendRequest` or `FrontendEvent` touches ~12–15 files across exhaustive match tables. Extending the existing app-only `FrontendRequest::CoordinatorChat` (`tools/boss/protocol/src/wire/coordinator_chat.rs`) and `TOPIC_COORDINATOR_CHAT` avoids that fan-out completely for app operations; only the CLI needs one consolidated `FrontendRequest::CoordinatorThreads` verb under `boss coordinator` (`tools/boss/cli/src/coordinator.rs`).
+1. **Current coordinator history surfaces are split across an ephemeral 1-generation GUI RPC, 14-day pruned raw ACP wire journals, unindexed driver transcripts, and a 16 KiB rolling handoff:**
+   - **GUI chat (`tools/boss/engine/app/src/app/coordinator_chat.rs` and `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatModel.swift`):** `CoordinatorChatOperation::Fetch { after_seq }` queries only `server_state.coordinator_chat()` (the single live `ChatService`). Whenever the coordinator restarts, resets, rotates at 150k context tokens (`coordinator_size_rotation`), crashes, or switches driver (`claude` ↔ `codex`), `CoordinatorChatFetchOutcome.generation` changes and `CoordinatorChatModel` replaces `items`, wiping all prior sessions from the chat UI. Within a single generation, ACP context compaction shrinks the agent's prompt window while `wire.jsonl` retains pre-compaction items.
+   - **Per-generation ACP journals (`tools/boss/engine/coordinator-chat/src/retention.rs`):** `GenerationStore` writes `<state_root>/coordinator-chat/<generation_id>/{wire.jsonl, intent.jsonl, snapshot.json, images/}` and `create_and_prune` deletes non-live directories older than `DEFAULT_MAX_AGE = 14 days` or exceeding `DEFAULT_MAX_TOTAL_BYTES = 256 MiB`. In `retention_tests::measure_generation_disk_cost`, 250 turns of raw `wire.jsonl` consume 2.60 MB (~10.4 KB/turn) largely from ~15-char streaming deltas and repeated 27.6 KB `available_commands_update` frames; once reduced into completed `CoordinatorChatItem`s with bounded tool excerpts (`DEFAULT_TOOL_TEXT_LIMIT`), the same turn costs ~1.2 KB (~10× smaller).
+   - **Background coordinator conversation reader (`tools/boss/engine/app/src/app/coordinator_conversation.rs` and `coordinator-chat/src/conversation.rs`):** `GetCoordinatorConversation` calls `load_archived_generations_since` + `fetch_live_generation` and scrubs text fail-closed through `DefaultConversationRedactor` and `CredentialRedactor`, but only sees non-pruned `<14d` ACP generations.
+   - **Legacy / driver-native session transcripts (`tools/boss/engine/core/src/coordinator_handoff.rs` and `driver/src/transcript_store.rs`):** Claude Code writes raw session JSONL files under `~/.claude/projects/<encoded-session-cwd>/*.jsonl` (read for token-usage accounting and cited only as a last-resort grep fallback in `session_start.rs`), and Codex writes rollout JSONL files under `sessions/**/rollout-*.jsonl`. Neither is imported into an engine record today.
+   - **Session handoff (`tools/boss/docs/coordinator-session-handoff.md`):** `metadata["coordinator.handoff"]` in `WorkDb` is a single-writer, 16 KiB model-authored summary of active world facts and prohibitions verified by `writer_spawn_token` and per-session write credentials — designed for proactive first-turn prompt injection, not historical conversation storage.
+2. **Work items and multi-week projects outlive many coordinator sessions in SQLite `WorkDb`.** Tasks, chores, and projects live in `WorkDb` (`state.db`) and routinely span weeks of coordinator resets, context rotations, auto-upgrades, and Claude/Codex switches. Tagging thread membership onto 14-day pruned `GenerationStore` files would orphan ongoing-effort threads mid-project; threads require a durable `WorkDb` history substrate.
+3. **`PeerClass::Coordinator` RPCs have no turn correlation today, and OS PID ancestry alone cannot separate root turns from background subagents.** `ServerState::classify_peer` (`tools/boss/engine/app/src/app/trust.rs`) classifies calls descending from `current_boss_pid()` as `PeerClass::Coordinator`. Because both `claude-agent-acp` and `codex-acp` host background subagents inside the same runtime process tree, subagent `Bash` calls share OS ancestry with `current_boss_pid()`. However, in `ConversationReducer` (`tools/boss/engine/coordinator-chat/src/reducer/agents.rs`), subagent tool calls carry `tool.agent_session_id == Some(subagent_session_id)` whereas root-turn tool calls have `tool.agent_session_id == None && tool.parent_tool_call_id == None`. Correlating `PeerClass::Coordinator` RPCs against root `Execute` tool calls cleanly separates foreground filings from background-subagent reads.
+4. **Work-item completions do not currently emit anything into coordinator chat.** Background subagent completions open an autonomous turn (`CoordinatorChatTurnOrigin::TaskNotification` or `Peer`), whereas `WorkDb` task/chore/project completions (`handler_helpers.rs:publish_work_invalidation`, `broker_publisher.rs:publish_classified_work_item_changed`) emit nothing to chat. `ChatService::append_notice` (`tools/boss/engine/coordinator-chat/src/service.rs`) already appends durable `Notice` items and pushes them on `TOPIC_COORDINATOR_CHAT` at zero model-token cost.
+5. **The engine already tracks the app's active product chooser and single-file feature flags.** `ServerState::selected_product_state` (`tools/boss/engine/app/src/app/selected_product.rs`) tracks `ReportSelectedProduct` per live app `session_id`, and `tools/boss/engine/feature-flags/src/flags/<name>.rs` registers new runtime flags with zero shared-file edits.
+6. **Top-level RPC fan-out is expensive, whereas `CoordinatorChatOperation` and `CoordinatorChatTopicUpdate` are multiplexed.** Extending app-only `FrontendRequest::CoordinatorChat` (`tools/boss/protocol/src/wire/coordinator_chat.rs`) and `TOPIC_COORDINATOR_CHAT` adds zero top-level RPC fan-out for history pagination and UI thread actions; only the CLI needs one multiplexed `FrontendRequest::CoordinatorThreads` verb (`tools/boss/cli/src/coordinator.rs`).
 
 ## Goals
 
-- Help the repo owner track and reorient on interleaved lines of inquiry in the linear coordinator chat without manual thread creation, naming, or cleanup.
-- Render an active-product-scoped **Threads pane** at the top of the coordinator chat panel (`ContentView.workBossPanel` / `CoordinatorChatPanel`), switching automatically when `ChatViewModel.selectedProduct` changes and collapsing cleanly when no threads exist.
-- Tag owner messages, coordinator replies, background-agent activity/reports, and engine completion notices with zero, one, or multiple threads (`M:N`), and allow one-click filtering of the chat timeline to a single thread and back to the full timeline.
-- Create threads automatically and conservatively on two triggers — (1) turns that spawn a background subagent or kick off an active task/chore/project, and (2) follow-ups on earlier one-shot Q&A or batch/queued filings (retroactively attaching the earlier messages) — while leaving standalone one-off Q&A untagged.
-- Link threads durably to work items (normalized to task revision-chain roots and parent projects) and background subagents so asynchronous completions and `Needs Attention` transitions land tagged in their thread and update its live status line.
-- Manage thread lifecycle automatically: transition finished-and-reported threads out of the active pane once seen and moved on from, support manual one-click close, expire inactive threads after a configurable timeout (`coordinator.thread_inactivity_hours`), and keep closed/expired threads searchable and filterable.
-- Keep all thread state, inference, and reconciliation in the engine (`WorkDb` + `engine/app`), leaving the macOS app a pure presentation client and giving the interactive coordinator session read/override visibility via `boss coordinator thread` and its session-start brief.
+- Persist a durable, engine-owned, per-product record of coordinator conversations in `WorkDb` across restarts, resets, 150k-token size rotations, driver switches, and compactions — importing existing ACP generations and Claude/Codex transcripts and allowing smooth scroll-back through earlier sessions in `CoordinatorChatPanel`.
+- Render an active-product-scoped **Threads pane** at the top of `CoordinatorChatPanel`, switching instantaneously when `ChatViewModel.selectedProduct` changes and collapsing to zero height when empty.
+- Tag owner messages, coordinator replies, background-agent activity/reports, and engine completion notices with zero, one, or multiple threads (`M:N`), supporting one-click filtering of the cross-session chat timeline to a single thread and back.
+- Create threads automatically and conservatively across three triggers — (1) background subagent spawns and active work-item kickoffs, (2) follow-ups on earlier one-shot Q&A or batch/queued filings, and (3) sustained multi-turn coordination on an ongoing effort or project (backfilling earlier correspondence across sessions) — while leaving standalone one-off Q&A untagged.
+- Link threads durably (`M:N`) to projects, tasks/chores (normalized to revision-chain roots), and background subagents so asynchronous completions and `Needs Attention` transitions land tagged in their thread and update its live status line.
+- Manage thread lifecycle per trigger: transition finished single-deliverable threads out of the active pane once viewed and moved on from, keep ongoing-effort threads open while their underlying project/effort remains open, support one-click manual close, expire inactive threads after configurable timeouts, and keep closed/expired threads searchable and filterable.
+- Keep all history storage, thread inference, backfill, and reconciliation in the engine (`WorkDb` + `engine/app`), leaving `app-macos` a thin presentation client and giving the coordinator session read/override visibility via `boss coordinator thread` and its session-start brief.
 - Keep the data model and wire contract open to an optional per-thread forked conversation mode in the future without implementing session forking now.
 
 ## Non-goals
 
-- **Forked per-thread coordinator sessions in v1.** Clicking a thread filters the single coordinator conversation; it does not switch ACP sessions or fork model context.
-- **Terminal-backend (`Ghostty`) threads UI.** Like permission cards, collapsible tool rows, and clickable work-item links, the Threads pane and inline message badges belong to the native SwiftUI coordinator chat panel (`CoordinatorChatPanel`). Engine-side thread tracking and `boss coordinator thread` CLI remain functional regardless of UI attachment.
-- **Manual thread-management workflows as a required user habit.** No "New Thread" modal is required to talk to the coordinator; every common path works without human or model ceremony.
-- **Routing `boss-bg-coordinator` (gatekeeper) traffic into interactive threads.** Per the [background coordinator design](background-coordinator-gatekeeper-for-worker-questions.md), unattended worker-question triage never posts messages into the interactive coordinator chat. Threads only reflect human-facing `Needs Attention` states (`operator_questions.status = 'open'`) on work items already tracked by an interactive thread.
-- **Replacing Kanban or the Notifications window.** Threads reorient the owner inside the coordinator conversation and link out to Kanban cards via `RevealWorkItem`; board columns and `Needs Attention` cards remain the system of record for work execution and human decisions.
-- **Waking the interactive coordinator LLM on every worker PR merge.** Work-item completion notices use `ChatService::append_notice` (zero model tokens); the model takes a turn only if the owner replies.
+- **Forked per-thread coordinator sessions in v1.** Clicking a thread filters the perpetual single-coordinator conversation; it does not switch ACP sessions or fork model context.
+- **Replacing `coordinator.handoff` with raw transcript replay in the LLM prompt.** Incoming coordinator sessions continue to receive the concise 16 KiB `coordinator.handoff` brief (plus an active-threads summary), never megabytes of raw historical turns injected into context.
+- **Terminal-backend (`Ghostty`) scroll-back or threads UI.** Cross-session GUI scroll-back, the Threads pane, and inline message pills belong to `CoordinatorChatPanel`; engine-side history/thread archival and `boss coordinator thread` CLI remain active regardless of UI attachment.
+- **Manual thread-management ceremony.** No "New Thread" dialog is required; common paths work with zero human or model upkeep.
+- **Routing `boss-bg-coordinator` (gatekeeper) traffic into interactive chat or threads.** Unattended gatekeeper triage remains isolated; threads reflect only human-facing `Needs Attention` cards (`operator_questions.status = 'open'`) on tracked work items.
+- **Waking the interactive coordinator LLM on every worker PR merge.** Work-item completion notices use `ChatService::append_notice` (zero model tokens); the model takes a turn only when the owner replies.
 
 ## Alternatives considered
 
 ### 1. Conversation topology: separate forked ACP sessions per thread vs. single-session relational tagging
 
-- **Alternative 1A — Fork a separate ACP coordinator session per thread.** Clicking a thread switches the composer and transcript to that thread's dedicated `claude` / `codex` session (via ACP `session/resume` or fork).
-- **Why not chosen:**
-  1. Explicitly rejected as the default by the repo owner, who wants one linear chat rather than switching between separate conversations.
-  2. Breaks cross-thread situational awareness: an operational constraint stated while discussing one thread (for example, _"greyarea CI host is down; do not attribute failures to it"_) would be absent from sibling forked sessions unless synchronized via a multi-writer `coordinator.handoff`, which Boss already rejected in the background-coordinator design due to whole-document clobber races.
-  3. Multiplies live adapter/CLI subprocesses and ~30k–35k-token prompt-cache writes per open thread, and structurally cannot represent a single message that compares or updates two threads (`M:N`).
-  - _Precedent check:_ Cube workers and `boss-bg-coordinator` run isolated sessions because workers mutate separate checkouts and `boss-bg-coordinator` ingests untrusted worker prose that must be isolated from human chat. Interactive threads are one trusted human conversing with one coordinator.
-  - _Preserving future fork optionality:_ `coordinator_threads` includes `session_mode TEXT NOT NULL DEFAULT 'tagged'` and nullable `fork_generation_id TEXT`, and `coordinator_thread_items` already keys items by `(generation_id, item_id)`. A future opt-in forked thread can bind its own `Generation` directory and `ChatService` without changing the table keys, Threads pane, or filter model.
+- **Alternative 1A — Fork a separate ACP coordinator session per thread.**
+  - **Why not chosen:** Explicitly rejected as the default by the repo owner; fractures cross-thread world-state awareness (an operational constraint stated in one thread would be invisible in sibling sessions without multi-writer handoff races); multiplies live adapter subprocesses and prompt-cache costs; and cannot express `M:N` messages bridging two efforts.
+  - _Preserving future fork optionality:_ `coordinator_threads` includes `session_mode TEXT NOT NULL DEFAULT 'tagged'` and nullable `fork_generation_id TEXT`, while `coordinator_history_sessions` keys items by `session_id` so a future opt-in forked thread can bind its own `ChatService` generation cleanly.
 
-### 2. Attribution authority: coordinator-model CLI bookkeeping vs. LLM-only classifier vs. deterministic engine signals + narrow `UtilityModel` follow-up pass + CLI escape hatch
+### 2. Attribution authority: coordinator-model CLI bookkeeping vs. LLM-only classifier vs. deterministic engine signals + narrow `UtilityModel` pass + CLI escape hatch
 
-- **Alternative 2A — Model-only CLI bookkeeping (`boss coordinator thread tag` called by the coordinator on turns).**
-  - **Why not chosen:** Prompt-enforced bookkeeping drifts under context pressure and compaction (the same failure mode that required replacing text completion markers with typed `boss propose` gates and tracking handoff staleness by spawn token). Adding a mandatory `Bash` tool call to routine turns also adds ~1–3 seconds of latency and extra tool rows to chat, and cannot tag asynchronous work-item completions that happen while the coordinator is idle.
-  - _Precedent check:_ `boss handoff write` is model-authored because distilling operator-stated world prohibitions requires semantic judgment over prose; observing that a turn spawned `subagentSessionId` or called `CreateTask` is a structural fact the engine already witnesses directly.
-- **Alternative 2B — Pure `UtilityModel` LLM classification on every turn (no deterministic engine signals).**
-  - **Why not chosen:** Interactive Claude Code runs on the owner's subscription login even when no separate `UtilityModel` API key (`ANTHROPIC_API_KEY`) is configured; making every thread creation depend on an external Haiku call would break thread creation whenever utility credentials are absent or rate-limited, while paying API latency to rediscover IDs (`subagentSessionId`, `task_...`) the engine already holds in memory.
-- **Chosen — Three-tier engine-owned attribution (deterministic primary, `UtilityModel` for unlinked semantic follow-ups, CLI for coordinator visibility and explicit overrides).** Deterministic signals handle subagent spawns/reports, work-item kickoffs, explicit short-id references, and sends inside an active UI filter synchronously at zero token cost; detached `UtilityTask::CoordinatorThread` runs only on unlinked human turns to catch natural-language Trigger-2 follow-ups and polish generic titles; `boss coordinator thread` lets the coordinator read active threads and apply explicit user-requested edits.
+- **Alternative 2A — Model-only CLI bookkeeping (`boss coordinator thread tag` on every turn).**
+  - **Why not chosen:** Drifts under context pressure and compaction, adds ~1–3 s tool-call latency to routine turns, and cannot tag asynchronous work-item completions or backfill imported transcripts while idle.
+- **Alternative 2B — Pure `UtilityModel` LLM classification on every turn.**
+  - **Why not chosen:** Fails whenever `ANTHROPIC_API_KEY` is unconfigured (interactive Claude runs on subscription login) and pays external API latency to rediscover IDs (`subagentSessionId`, `task_...`, `proj_...`) the engine already holds.
+- **Chosen — Three-tier engine-owned attribution.** Deterministic signals handle subagent spawns/reports, work-item kickoffs, project-lineage sustained-coordination thresholds, explicit short-id mentions, and active UI filters synchronously at zero token cost; detached `UtilityTask::CoordinatorThread` runs only on unlinked human turns for Trigger-2 semantic follow-ups, pre-project Trigger-3 topic clusters, and one-time seed title polish; `boss coordinator thread` provides coordinator read visibility and explicit user-requested overrides.
 
-### 3. Thread storage: per-generation `intent.jsonl` vs. Swift app state vs. engine `WorkDb`
+### 3. History and thread storage: 14-day `GenerationStore` JSONL vs. Swift client storage vs. perpetual `WorkDb` history + 14-day raw wire flight recorder
 
-- **Alternative 3A — Persist thread events in `<generation_id>/intent.jsonl` inside `engine/coordinator-chat`.**
-  - **Why not chosen:** Each coordinator restart, auto-upgrade, size rotation, or driver switch creates a new `generation_id`, and old generations are deleted after 14 days or 256 MiB (`retention.rs`). Storing thread state inside one generation's log would split or orphan threads tracking multi-day projects across restarts and would couple the pure `ConversationReducer` crate to `WorkDb` work-item state.
-  - _Precedent check:_ `intent.jsonl` rightly owns prompt-queue state and `append_notice` records because those bind to one ACP generation's wire sequence; threads bind to product work items across generations.
-- **Alternative 3B — Infer and store threads in `app-macos` (`UserDefaults` or local Swift storage).**
-  - **Why not chosen:** Violates the thin-client architecture, blinds `boss coordinator thread` CLI and session-start briefs to thread state, and misses RPC/turn correlations whenever the macOS app window is closed while `tmux` sessions continue running.
-- **Chosen — Persist threads, product memberships, entity links, item tags, and recent turn anchors in `WorkDb` (`state.db`), referencing chat items by `(generation_id, item_id)`.** `ConversationReducer` remains pure and SQLite-free; `WorkDb` joins threads cleanly to `products`, `tasks`, `projects`, and `operator_questions`.
+- **Alternative 3A — Keep history only in `<generation_id>/wire.jsonl` (`GenerationStore`) and prune thread tags after 14 days / 256 MiB.**
+  - **Why not chosen:** Fails Addendum 2 and breaks ongoing-effort threads: multi-week projects (such as a multi-PR CAS migration) routinely outlive 14 days and dozens of coordinator resets/rotations, and raw `wire.jsonl` files neither index per-product history nor include pre-chat-backend Claude/Codex transcripts. Conversely, keeping raw uncompacted `wire.jsonl` forever would store 10× redundant streaming deltas on disk.
+- **Alternative 3B — Store perpetual history and threads in `app-macos` local storage.**
+  - **Why not chosen:** Violates the thin-client boundary, misses turns/notices while the app window is closed, and blinds `boss coordinator thread` CLI and server-side backfill.
+- **Chosen — Store reduced, fail-closed-redacted conversation sessions, turns, per-product memberships, items, FTS5 index, and thread tables in `WorkDb` (`state.db`) with perpetual default retention, while keeping `GenerationStore` (`wire.jsonl`) at 14 days / 256 MiB as the raw ACP wire flight recorder.** Collapsing streaming deltas and bounding raw tool stdout shrinks storage ~10× (~1.2 KB/turn, ~440 MB/year at 1,000 turns/day) while making cross-session scroll-back, FTS backfill, and `WorkDb` joins instantaneous.
 
 ### 4. Work-item completion delivery: waking the coordinator via `session/prompt` vs. tagged `ChatService::append_notice`
 
-- **Alternative 4A — Enqueue an engine `session/prompt` (`ChatDelivery`) whenever a tracked work item finishes so the coordinator announces it in prose.**
-  - **Why not chosen:** Every merged chore or finished task would burn a full interactive coordinator turn (~30k–200k cached input tokens on Opus or GPT) and occupy the single-flight `TurnQueue` ahead of live owner messages just to paraphrase structured facts (`PR #N merged`, `doc_path`) already stored in `WorkDb`.
-  - _Precedent check:_ Handoff reset prompts and authorization redeliveries use `ChatDelivery` because the model _must_ run `boss handoff write` or ingest a session secret; background subagents wake the model via `TaskNotification` because only the model can synthesize raw subagent research. A completed `WorkDb` item needs no model synthesis until the owner asks a follow-up.
-- **Chosen — Emit a concise, linkified `CoordinatorChatNoticeItem` via `ChatService::append_notice` and tag it to the thread.** Zero model tokens, zero `TurnQueue` blocking, durable in `intent.jsonl`, and clickable via `CoordinatorChatLinks`.
+- **Alternative 4A — Enqueue an engine `session/prompt` on every tracked work-item completion.**
+  - **Why not chosen:** Burns ~30k–200k cached tokens per merged chore/task and blocks the single-flight `TurnQueue` ahead of live owner input just to restate structured `WorkDb` facts.
+- **Chosen — Emit a concise, linkified `ChatService::append_notice` item archived in `WorkDb` history and tagged to the thread.** Zero model tokens and zero `TurnQueue` blocking.
+
+### 5. Ongoing-effort thread model: pure view onto a `Project` row vs. separate `coordinator_threads` object with `M:N` links and primary-project coalescing
+
+- **Alternative 5A — Model an ongoing-effort thread strictly as a view/projection onto `projects` (`thread == project`).**
+  - **Why not chosen:** Ongoing coordination frequently begins _before_ a project is filed (3–5 architectural turns debating options), often spans a primary project _plus_ side diagnostic chores or a follow-up project in another product, and sometimes tracks an operational/infrastructure effort with chores only and no `Project` row. A `projects`-only view cannot represent zero-project or multi-project/chore correspondence.
+- **Alternative 5B — Separate `coordinator_threads` objects with unconstrained duplicate creation per child task.**
+  - **Why not chosen:** Would fragment one project's correspondence across half a dozen child-task threads instead of showing the whole effort in one place.
+- **Chosen — Separate `coordinator_threads` object linked `M:N` via `coordinator_thread_links` (`0`, `1`, or multiple projects/tasks/chores), paired with canonical primary-project coalescing.** At most one auto-managed open thread owns a given primary `project_id`: turns referencing that project, its design doc, any of its child tasks, or their PRs resolve through `WorkDb` lineage onto that single thread (upgrading an initial `CreateProject` thread to `ongoing_effort` once sustained coordination occurs), while still allowing a thread to start with zero projects (linking the project later when filed) or link companion chores and sibling projects across products.
 
 ## Chosen approach
 
 ### Architecture and invariants
 
-```text
-SwiftUI CoordinatorChatPanel (app-macos: thin view + filter state)
-  ├─ CoordinatorThreadsPane (scoped to selectedProduct; active + Closed search)
-  └─ Tagged transcript rows + sticky filter bar + composer (sends active_thread_id)
-          │  FrontendRequest::CoordinatorChat + TOPIC_COORDINATOR_CHAT
-          ▼
-Engine Thread Reconciler (engine/app/src/app/coordinator_threads.rs)
-  ├─ Tier 1 (sync): subagent spawn/report, root-turn Coordinator RPCs,
-  │                 short-id mentions, active UI filter, WorkDb item transitions
-  ├─ Tier 2 (detached async): UtilityTask::CoordinatorThread (Haiku)
-  │                 on unlinked human turns → Trigger-2 promotion & title polish
-  └─ Tier 3 (CLI): `boss coordinator thread` + session-start brief section
-          │
-          ├──► WorkDb (`state.db`): coordinator_threads, _products, _links, _items, _turn_anchors
-          └──► ChatService (`intent.jsonl` / `wire.jsonl`): pure turn spans + `append_notice`
+```mermaid
+flowchart TD
+    UI["SwiftUI CoordinatorChatPanel (app-macos thin client)<br/>CoordinatorThreadsPane + perpetual scroll-back + thread filter"]
+    RPC["FrontendRequest::CoordinatorChat & TOPIC_COORDINATOR_CHAT"]
+    Hist["Engine History Archiver & Importer<br/>(live ChatService turns + Claude/Codex/generation import + DefaultConversationRedactor)"]
+    Rec["Engine Thread Reconciler<br/>(Tier 1 deterministic + Tier 2 UtilityTask::CoordinatorThread + Tier 3 CLI)"]
+    DB[("WorkDb (state.db)<br/>coordinator_history_* (perpetual) + coordinator_threads_*")]
+    Wire[("GenerationStore (14d / 256 MiB)<br/>raw ACP wire.jsonl flight recorder")]
+
+    UI <--> RPC
+    RPC <--> Hist
+    RPC <--> Rec
+    Hist --> DB
+    Rec <--> DB
+    Hist <--> Wire
 ```
 
-Load-bearing invariants (stated on the properties that matter downstream):
+Load-bearing invariants:
 
-1. **Single-conversation continuity with zero hidden messages.** Every item ever produced in the interactive coordinator remains in the unfiltered chat timeline in chronological order; thread assignment only attaches metadata badges and enables subset filtering, never mutating or hiding messages from the unfiltered view.
-2. **A message sent while viewing a thread filter never disappears from that filter.** Whenever the owner submits a prompt while `active_thread_id` is selected in the UI, the resulting turn (its pending outgoing row, operator message, streaming delta, tool calls, and coordinator reply) is deterministically tagged with `active_thread_id` before any asynchronous classifier runs.
-3. **Subagent background CLI reads never cross-contaminate foreground turns.** Only RPCs matched to a root-turn `Execute` tool call (`agent_session_id == None && parent_tool_call_id == None`) or carrying explicit turn attribution can tag the active foreground turn; background-subagent tool traffic remains confined to that subagent's own session ID.
-4. **Work-item tracking follows lineage roots, not transient child executions.** Linking a task or chore normalizes through `parent_task_id` to its revision-chain root so automated review/CI revisions update the existing thread rather than opening new threads; linking a project aggregates its design task and auto-populated child tasks onto the project's thread unless the owner explicitly initiates a separate inquiry on a specific child task.
-5. **Asynchronous results never auto-close before the owner has a chance to reorient.** No thread created to await asynchronous work (background subagent or tracked work item) may transition automatically from `active` to `resolved` in the same step that delivers its completion report; it enters `reported` first and resolves only after the report is seen and the owner moves on (or after the post-view settle window or inactivity expiry).
-6. **Hidden permission stalls are impossible under an active filter.** Because the underlying `ChatService` turn queue is single-flight across the whole session, if a turn outside the active thread filter enters `WaitingForPermission`, the chat panel renders an explicit jump-to-permission banner above the composer so the session cannot stall invisibly.
+1. **Perpetual single-conversation continuity with zero hidden or pruned messages.** Every conversational turn across coordinator restarts, resets, size rotations, driver switches, and compactions is archived in `WorkDb` (redacted of session secrets and internal handoff control prompts) and remains reachable by scrolling back in the unfiltered chat timeline; thread tags attach metadata badges and enable cross-session subset filtering without mutating the timeline.
+2. **A message sent while viewing a thread filter never disappears from that filter.** Submitting a prompt while `active_thread_id` is selected synchronously tags the outgoing prompt, tool/agent rows, and coordinator reply with `active_thread_id`.
+3. **Subagent background CLI reads never cross-contaminate foreground turns.** Only `PeerClass::Coordinator` RPCs matched to a root-turn `Execute` tool call (`agent_session_id == None && parent_tool_call_id == None`) can attribute work items to the active foreground turn.
+4. **Work-item tracking normalizes through lineage roots and coalesces onto open project efforts.** Linking a task or chore normalizes through `parent_task_id` to its revision-chain root; turns touching a child task or PR of a `Project` that owns an open thread coalesce onto that project's thread unless the owner explicitly creates a separate thread.
+5. **Asynchronous results never auto-close before the owner reorients, and ongoing-effort threads never auto-close while their effort is active.** Single-deliverable async threads transition `active -> reported -> resolved` only after the owner views the report and moves on; `ongoing_effort` threads remain `active` while any linked `Project` or child task is non-terminal.
+6. **Hidden permission stalls are impossible under an active filter.** If a turn outside `activeFilterThreadID` enters `WaitingForPermission`, `CoordinatorChatPanel` renders a sticky jump-to-permission banner above the composer.
 
-### Data model in `WorkDb`
+### Prerequisite capability: perpetual coordinator history across sessions
 
-One independent UTC migration (`YYYYMMDD_HHMM_coordinator_threads` in `tools/boss/engine/work-db/src/schema_migration_registry.rs`, `legacy_version: None`) adds five tables:
+#### Storage in `WorkDb` and separation from raw `GenerationStore`
+
+An early independent UTC migration (`YYYYMMDD_HHMM_coordinator_history` in `tools/boss/engine/work-db/src/schema_migration_registry.rs`, `legacy_version: None`) adds the durable conversation archive:
+
+```sql
+CREATE TABLE coordinator_history_sessions (
+    session_id          TEXT PRIMARY KEY,              -- 'chs_<hex>' (or deterministic 'gen:<generation_id>')
+    source_kind         TEXT NOT NULL,                 -- 'chat_generation' | 'claude_transcript' | 'codex_transcript'
+    generation_id       TEXT UNIQUE,                   -- set for native chat generations
+    driver              TEXT NOT NULL,                 -- 'claude' | 'codex'
+    spawn_token         TEXT,                          -- matches CoordinatorTmuxRecord.spawn_token when known
+    start_reason        TEXT,                          -- CoordinatorStartReason slug ('operator_reset', 'context_size_rotation', ...)
+    handoff_write_id    TEXT,                          -- handoff write_id active at session start, if any
+    source_key          TEXT NOT NULL UNIQUE,          -- idempotent import key ('gen:<id>' or canonical transcript path + first-record uuid)
+    started_at          INTEGER NOT NULL,              -- Unix epoch ms
+    ended_at            INTEGER
+);
+
+CREATE TABLE coordinator_history_turns (
+    turn_uid                TEXT PRIMARY KEY,          -- '<session_id>:turn:<turn_seq>'
+    session_id              TEXT NOT NULL REFERENCES coordinator_history_sessions(session_id) ON DELETE CASCADE,
+    turn_seq                INTEGER NOT NULL,
+    primary_product_id      TEXT REFERENCES products(id),
+    product_source          TEXT NOT NULL,             -- 'explicit' | 'selected_product' | 'work_item' | 'unscoped'
+    compaction_before       INTEGER NOT NULL DEFAULT 0,-- 1 if context compaction occurred immediately before this turn
+    latent_work_items_json  TEXT NOT NULL DEFAULT '[]',-- unpromoted batch/queued root work_item_ids from this turn
+    referenced_entities_json TEXT NOT NULL DEFAULT '[]',-- normalized project_ids, root task_ids, PR numbers, design_doc_paths
+    owner_excerpt           TEXT NOT NULL DEFAULT '',  -- fail-closed redacted (<= 400 chars)
+    reply_excerpt           TEXT NOT NULL DEFAULT '',  -- fail-closed redacted (<= 400 chars)
+    started_at              INTEGER NOT NULL,          -- Unix epoch ms
+    ended_at                INTEGER NOT NULL
+);
+CREATE INDEX idx_coord_hist_turns_time ON coordinator_history_turns(started_at DESC, turn_uid DESC);
+CREATE INDEX idx_coord_hist_turns_session ON coordinator_history_turns(session_id, turn_seq);
+
+CREATE TABLE coordinator_history_turn_products (
+    turn_uid    TEXT NOT NULL REFERENCES coordinator_history_turns(turn_uid) ON DELETE CASCADE,
+    product_id  TEXT NOT NULL REFERENCES products(id),
+    PRIMARY KEY (turn_uid, product_id)
+);
+CREATE INDEX idx_coord_hist_turn_products_by_product
+    ON coordinator_history_turn_products(product_id, turn_uid);
+
+CREATE TABLE coordinator_history_items (
+    item_uid        TEXT PRIMARY KEY,                  -- '<session_id>:<item_id>'
+    session_id      TEXT NOT NULL REFERENCES coordinator_history_sessions(session_id) ON DELETE CASCADE,
+    turn_uid        TEXT NOT NULL REFERENCES coordinator_history_turns(turn_uid) ON DELETE CASCADE,
+    item_id         TEXT NOT NULL,                     -- generation-local CoordinatorChatItem.id ('user-1', 'msg-4', ...)
+    item_seq        INTEGER NOT NULL,
+    created_at      INTEGER NOT NULL,                  -- Unix epoch ms
+    item_kind       TEXT NOT NULL,                     -- 'message' | 'thought' | 'tool_call' | 'agent' | 'notice' | 'turn_boundary'
+    item_json       TEXT NOT NULL                      -- redacted CoordinatorChatItem JSON (deltas collapsed, tool text bounded)
+);
+CREATE INDEX idx_coord_hist_items_session_seq ON coordinator_history_items(session_id, item_seq);
+CREATE INDEX idx_coord_hist_items_turn_seq ON coordinator_history_items(turn_uid, item_seq);
+CREATE INDEX idx_coord_hist_items_created ON coordinator_history_items(created_at DESC, item_seq DESC);
+
+CREATE VIRTUAL TABLE coordinator_history_fts USING fts5(
+    item_uid UNINDEXED,
+    turn_uid UNINDEXED,
+    searchable_text
+);
+```
+
+- **Fail-closed redaction and media durability:** Before any turn or item is written to `WorkDb` (whether live from `ChatService` or imported from disk), engine control prompts (`[Boss handoff authorization id=...]`, `[Boss reset request id=...]`) are excluded, and message/tool text passes through `CredentialRedactor` and `DefaultConversationRedactor` (`tools/boss/engine/coordinator-chat/src/conversation.rs`) so handoff credentials and secret-shaped tokens never enter perpetual SQLite or FTS5 storage. Prompt attachment images are content-addressed under `<state_root>/coordinator-chat-media/<sha256>.<ext>` (`0700` dir) so images in historical turns survive `GenerationStore` pruning.
+- **Per-product attribution:** At turn creation, `primary_product_id` and `coordinator_history_turn_products` record the active product from `ServerState::selected_product_state()` (`product_source = 'selected_product'`) and add any explicit product(s) resolved from short-id selectors (`slug/T<n>`, `slug/P<n>`), product slugs, or root-turn `PeerClass::Coordinator` RPCs (`'explicit'` / `'work_item'`).
+- **Retention policy:** Default is **perpetual** (`coordinator.history_retention_days = 0`, exposed in Coordinator settings with `0 = Keep forever`). Because streaming deltas and `available_commands_update` wire frames are already collapsed, perpetual SQLite storage costs ~1.2 KB/turn (~440 MB/year at 1,000 turns/day), while `GenerationStore` continues pruning raw `wire.jsonl` directories at 14 days / 256 MiB with zero effect on `WorkDb` chat history or thread tags.
+
+#### Importing existing session transcripts
+
+On engine startup (once behind `coordinator_persistent_history`, idempotent via `coordinator_history_sessions.source_key`), a background importer (`coordinator_history_import` in `tools/boss/engine/coordinator-chat/src/history_import.rs`) imports pre-existing conversations in chronological order:
+
+1. **Surviving ACP chat generations (`<state_root>/coordinator-chat/<generation_id>/`):** Recovers each non-live generation via `recover_from_files`, scrubs items through `DefaultConversationRedactor`, extracts turn spans and work-item/product references, and inserts `source_kind = 'chat_generation'`.
+2. **Existing Claude Code coordinator transcripts (`~/.claude/projects/<encoded-coordinator-cwd>/*.jsonl`):** Resolves the coordinator's working directory encoding (the same path helper used by `coordinator_handoff.rs`), parses `user`, `assistant`, `tool_use`/`tool_result`, and `compact_boundary` JSONL entries into `CoordinatorChatItem`s (`compaction_before = 1` on post-compaction turns), infers product memberships from `slug/T<n>`, `slug/P<n>`, `task_...`, `proj_...`, and repo-path references against `WorkDb`, scrubs fail-closed via `DefaultConversationRedactor`, and inserts `source_kind = 'claude_transcript'`.
+3. **Existing Codex coordinator rollout transcripts (`rollout-*.jsonl` under the coordinator's Codex sessions root):** Parses user/assistant/tool items with the same redaction and product-inference pass as `source_kind = 'codex_transcript'`.
+
+#### Interaction with `coordinator.handoff` and GUI cross-session scroll-back
+
+- **Complementary separation from `coordinator.handoff`:** `coordinator.handoff` (`metadata["coordinator.handoff"]`) remains unchanged as the **proactive, model-authored 16 KiB operational brief** delivered on a fresh session's first turn (holding active world facts, timestamps, and prohibitions). Perpetual history never dumps old transcripts into the model's context window (which would defeat context-size rotations and resets); instead, it powers **human GUI scroll-back, thread filtering, retroactive thread backfill, and on-demand CLI search (`boss coordinator thread show`)**, replacing slow last-resort grepping of `~/.claude/projects/*.jsonl`. At each session start, `coordinator_history_sessions` stamps `spawn_token`, `start_reason`, and `handoff_write_id` so every session transition in chat is linked to the exact handoff boundary that bridged it.
+- **GUI scroll-back across sessions (`CoordinatorChatOperation::FetchHistory`):** `CoordinatorChatOperation` adds `FetchHistory { before_cursor: Option<String>, product_id: Option<String>, thread_id: Option<String>, limit: u32 }` returning `CoordinatorChatHistoryPage { items: Vec<CoordinatorChatHistoricalItem>, session_dividers: Vec<CoordinatorChatSessionDivider>, item_threads: Vec<CoordinatorChatItemThreadTags>, next_cursor: Option<String> }`. When `CoordinatorChatFetchOutcome.generation` advances across a reset or rotation, `CoordinatorChatModel` keeps the prior generation's items in the timeline above a compact `"New coordinator session · <driver> · <reason> · handoff saved"` divider (and renders `"Context compacted"` on `compaction_before` boundaries), fetching older pages transparently as the owner scrolls near the top while `CoordinatorChatScrollFollowing` preserves viewport anchor height.
+
+### Thread data model in `WorkDb`
+
+A second independent UTC migration (`YYYYMMDD_HHMM_coordinator_threads`, `legacy_version: None`) adds the four thread tables referencing durable `coordinator_history_items(item_uid)` and `coordinator_history_turns(turn_uid)`:
 
 ```sql
 CREATE TABLE coordinator_threads (
@@ -128,7 +222,8 @@ CREATE TABLE coordinator_threads (
     title_source        TEXT NOT NULL,                 -- 'seed' | 'work_item' | 'utility_refined' | 'manual'
     status_line         TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL,                 -- 'active' | 'reported' | 'resolved' | 'closed' | 'expired'
-    creation_trigger    TEXT NOT NULL,                 -- 'subagent' | 'work_item' | 'followup' | 'manual'
+    creation_trigger    TEXT NOT NULL,                 -- 'subagent' | 'work_item' | 'followup' | 'ongoing_effort' | 'manual'
+    primary_project_id  TEXT REFERENCES projects(id),  -- canonical primary project for ongoing-effort coalescing, if project-backed
     session_mode        TEXT NOT NULL DEFAULT 'tagged',-- reserved: 'tagged' | 'forked'
     fork_generation_id  TEXT,                          -- NULL in v1; reserved for optional fork mode
     pending_notice_text TEXT,                          -- queued notice if ChatService was detached at completion
@@ -141,6 +236,8 @@ CREATE TABLE coordinator_threads (
     closed_at           INTEGER,
     close_reason        TEXT                           -- 'work_completed' | 'question_answered' | 'manual' | 'inactivity_expired'
 );
+CREATE INDEX idx_coord_threads_primary_project
+    ON coordinator_threads(primary_project_id) WHERE primary_project_id IS NOT NULL;
 
 CREATE TABLE coordinator_thread_products (
     thread_id   TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
@@ -153,8 +250,8 @@ CREATE INDEX idx_coord_thread_products_by_product
 
 CREATE TABLE coordinator_thread_links (
     thread_id    TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
-    target_kind  TEXT NOT NULL,                        -- 'work_item' | 'subagent'
-    target_id    TEXT NOT NULL,                        -- canonical task_/proj_ id, or '<gen_id>:<subagent_session_id>'
+    target_kind  TEXT NOT NULL,                        -- 'project' | 'work_item' | 'subagent'
+    target_id    TEXT NOT NULL,                        -- canonical proj_ / task_ id, or '<gen_id>:<subagent_session_id>'
     product_id   TEXT,
     created_at   INTEGER NOT NULL,
     PRIMARY KEY (thread_id, target_kind, target_id)
@@ -164,192 +261,210 @@ CREATE INDEX idx_coord_thread_links_by_target
 
 CREATE TABLE coordinator_thread_items (
     thread_id      TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
-    generation_id  TEXT NOT NULL,
-    item_id        TEXT NOT NULL,                      -- matches CoordinatorChatItem.id
-    turn_id        TEXT,                               -- '<gen_id>:turn:<start_seq>'
-    item_seq       INTEGER NOT NULL,
-    tag_source     TEXT NOT NULL,                      -- 'engine_subagent' | 'engine_work_item' | 'engine_selector' | 'active_filter' | 'utility_followup' | 'cli_manual'
+    item_uid       TEXT NOT NULL REFERENCES coordinator_history_items(item_uid) ON DELETE CASCADE,
+    turn_uid       TEXT REFERENCES coordinator_history_turns(turn_uid) ON DELETE CASCADE,
+    tag_source     TEXT NOT NULL,                      -- 'engine_subagent' | 'engine_work_item' | 'engine_selector' | 'engine_backfill' | 'active_filter' | 'utility_followup' | 'utility_ongoing_effort' | 'cli_manual'
     created_at     INTEGER NOT NULL,
-    PRIMARY KEY (thread_id, generation_id, item_id)
+    PRIMARY KEY (thread_id, item_uid)
 );
-CREATE INDEX idx_coord_thread_items_by_gen_item
-    ON coordinator_thread_items(generation_id, item_id);
-CREATE INDEX idx_coord_thread_items_by_thread_seq
-    ON coordinator_thread_items(thread_id, generation_id, item_seq);
-
-CREATE TABLE coordinator_turn_anchors (
-    generation_id          TEXT NOT NULL,
-    turn_id                TEXT NOT NULL,
-    start_seq              INTEGER NOT NULL,
-    end_seq                INTEGER NOT NULL,
-    product_id             TEXT,
-    item_ids_json          TEXT NOT NULL,              -- JSON array of CoordinatorChatItem.id in this turn
-    latent_work_items_json TEXT NOT NULL DEFAULT '[]', -- unpromoted batch/queued work_item_ids from this turn
-    owner_excerpt          TEXT NOT NULL DEFAULT '',   -- redacted, bounded (<= 400 chars)
-    reply_excerpt          TEXT NOT NULL DEFAULT '',   -- redacted, bounded (<= 400 chars)
-    created_at             INTEGER NOT NULL,
-    PRIMARY KEY (generation_id, turn_id)
-);
-CREATE INDEX idx_coord_turn_anchors_created ON coordinator_turn_anchors(created_at);
+CREATE INDEX idx_coord_thread_items_by_item
+    ON coordinator_thread_items(item_uid);
+CREATE INDEX idx_coord_thread_items_by_thread
+    ON coordinator_thread_items(thread_id, turn_uid, item_uid);
 ```
 
-When `GenerationStore::prune` (`tools/boss/engine/coordinator-chat/src/retention.rs`) removes an aged-out non-live generation directory, a companion `WorkDb::prune_coordinator_thread_generation(&generation_id)` deletes matching `coordinator_turn_anchors` and `coordinator_thread_items` rows for that generation while retaining `coordinator_threads` and `coordinator_thread_links`.
-
-### Thread creation and membership rules (three-tier pipeline)
+### Thread creation and membership rules (Triggers 1, 2, and 3)
 
 #### Turn spans in `engine/coordinator-chat`
 
-`ConversationReducer` stays free of SQLite dependencies and exposes a pure `TurnSpan` projection over its items:
-
-- **Operator turn (`<gen>:turn:<prompt_seq>`):** opens on `CoordinatorChatMessageItem { role: Operator }` (carrying any `active_thread_id` recorded in `IntentLog` at `Send` time), collects every root item (`Thought`, `ToolCall` with `agent_session_id == None`, `Agent` spawn card, `PermissionRequest`, `Coordinator` `Message`) up to and including its closing `TurnBoundary`.
-- **Autonomous subagent turn (`<gen>:turn:<boundary_or_peer_seq>`):** opens on an incoming root `Peer` message or `TurnBoundary { origin: TaskNotification | Peer }`, carrying the resolved `subagent_session_id` (matched from `senderSessionId`, `agentId`, `<task-id>`, or `<tool-use-id>`), and collects all root items through turn end.
-- **Standalone notice (`<gen>:notice:<seq>`):** single `CoordinatorChatItemKind::Notice` appended via `ChatService::append_notice`.
-
-Tagging a `TurnSpan` with `thread_id` inserts `coordinator_thread_items` rows for every visible root item in that span so filtering to `thread_id` displays a complete, coherent exchange (prompt, tool/agent rows, and answer). A turn that bridges two threads receives rows for both `thread_id`s (`M:N`).
+`ConversationReducer` stays free of SQLite dependencies and exposes a pure `TurnSpan` projection over its items (`Operator` turns carrying any `active_thread_id` from `Send`, autonomous `TaskNotification` / `Peer` subagent turns carrying `subagent_session_id`, and standalone `append_notice` items). Tagging a `TurnSpan` inserts `coordinator_thread_items` rows for every durable `item_uid` in that span so filtering to `thread_id` displays the complete exchange (`M:N` across threads when one turn bridges multiple efforts).
 
 #### Tier 1: Deterministic engine signals (synchronous, zero LLM cost)
 
-1. **Active UI filter (`tag_source = 'active_filter'`):** If `CoordinatorChatOperation::Send` carried `active_thread_id: Some(tid)`, the turn attaches immediately to `tid` (reopening `tid` to `active` if the owner replied while viewing a closed/reported thread).
-2. **Subagent spawn & completion (`tag_source = 'engine_subagent'`):**
-   - When a root turn spawns one or more background subagents (`CoordinatorChatItemKind::Agent` with `launch_mode != Foreground`, or a background `Agent` / `Task` / `spawn_agent` tool call), if the turn already belongs to thread(s) `T`, each `<gen>:<subagent_session_id>` is linked to `T` in `coordinator_thread_links`. Otherwise, **Trigger 1a fires**: the engine creates a new `active` thread (`creation_trigger = 'subagent'`), links the subagent(s), and tags the turn.
-   - Multiple subagents spawned in **one** root turn to investigate facets of one question link to **one** thread (preventing 3-agent parallel research fan-outs from cluttering the pane with 3 duplicate threads).
-   - When an autonomous turn arrives for `<gen>:<subagent_session_id>`, `coordinator_thread_links` resolves its `thread_id` deterministically and tags the entire reporting turn.
-3. **Explicit work-item selector mentions (`tag_source = 'engine_selector'`):**
-   - Using the same markdown-aware short-id scanner as `CoordinatorChatLinks` (`slug/T<n>`, `slug/P<n>`, bare `T<n>`/`P<n>`, and `task_...`/`proj_...`), the engine resolves unambiguous selectors in the operator prompt and coordinator reply against `WorkDb` (normalizing revisions to chain roots).
-   - Matching an existing thread attaches (and if `resolved`/`expired`, reopens) that thread. Matching a `work_item_id` recorded in `coordinator_turn_anchors.latent_work_items_json` from an earlier unthreaded turn **promotes that latent anchor into a thread (Trigger 2)** and retroactively tags the earlier filing turn plus the current turn.
-4. **Root-turn `PeerClass::Coordinator` RPC correlation (`tag_source = 'engine_work_item'`):**
-   - `ServerState` records a bounded in-memory ring of `PeerClass::Coordinator` work-item RPCs (`CreateProject`, `CreateTask`, `UpdateWorkItem`, `SetProjectDesignDoc`, `RequestExecution`, `GetTask`, `GetProject`, `RevealWorkItem`, `SendProbe`, `StopAgent`).
-   - As root `Execute` tool calls (`agent_session_id == None`) settle, RPCs executed within the root turn whose target ID or short ID appears in the root tool call's command/output are attributed to the turn:
-     - **Single active kickoff (`CreateProject`, `RequestExecution` / `bossctl work start`, or a single root `CreateTask` with `autostart = true`):** links to the turn's existing thread if one is already attached (seamlessly connecting a finished subagent investigation to the chore filed from its findings!), or **creates a new `active` thread immediately (Trigger 1b)**.
-     - **Batch filing (`>= 2` distinct root tasks/chores created in one turn with no shared project) or queued-only filing (`autostart = false` with no `RequestExecution` in the turn):** records the created IDs in `coordinator_turn_anchors.latent_work_items_json` **without** creating visible threads yet. If the owner later follows up on one of them (or if one is later started and hits an open human `OperatorQuestion`), only that item promotes into a thread with the original filing turn attached — directly satisfying the batch-chore requirement without over-creating threads.
+1. **Active UI filter (`tag_source = 'active_filter'`):** If `CoordinatorChatOperation::Send` carried `active_thread_id: Some(tid)`, the turn attaches immediately to `tid` (reopening `tid` to `active` if `reported`, `resolved`, or `expired`).
+2. **Subagent spawn & completion (`tag_source = 'engine_subagent'`, Trigger 1a):** Root turns spawning one or more background subagents (`launch_mode != Foreground`) attach `<gen>:<subagent_session_id>` to the turn's existing thread(s), or create one `active` thread (`creation_trigger = 'subagent'`) shared across parallel research agents spawned in that turn. Autonomous reporting turns for `<gen>:<subagent_session_id>` attach deterministically via `coordinator_thread_links`.
+3. **Explicit work-item and project selector mentions (`tag_source = 'engine_selector'`):** Resolves unambiguous selectors (`slug/T<n>`, `slug/P<n>`, bare `T<n>`/`P<n>`, `task_...`, `proj_...`, PR `#<n>`, and `design_doc_path`) against `WorkDb` (normalizing task revisions to chain roots and mapping project child tasks to any open project thread). Matching an existing thread attaches (and if `resolved`/`expired`, reactivates) it; matching a `work_item_id` stored in an earlier unthreaded turn's `latent_work_items_json` promotes that latent anchor into a **Trigger 2 (`followup`)** thread with the original filing turn retroactively tagged.
+4. **Root-turn `PeerClass::Coordinator` RPC correlation (`tag_source = 'engine_work_item'`, Trigger 1b):** Joins `PeerClass::Coordinator` work-item RPCs against completed root `Execute` tool calls (`agent_session_id == None`) containing the target canonical or short ID:
+   - **Single active kickoff (`CreateProject`, `RequestExecution`, or single root `CreateTask` with `autostart = true`):** Links to the turn's existing thread if one is already attached, or creates a new `active` thread immediately (`creation_trigger = 'work_item'`, or `'ongoing_effort'` once sustained multi-turn coordination occurs on a project).
+   - **Batch filing (`>= 2` distinct root tasks/chores with no shared project) or queued-only filing (`autostart = false` without `RequestExecution`):** Records the created IDs in `coordinator_history_turns.latent_work_items_json` without creating threads yet, promoting an individual item later only if followed up on or if it opens a human `OperatorQuestion`.
 
-#### Tier 2: Detached `UtilityModel` follow-up classifier (`UtilityTask::CoordinatorThread`)
+#### Tier 2: Detached `UtilityModel` follow-up and topic classifier (`UtilityTask::CoordinatorThread`)
 
-When a human-initiated root turn completes with **no thread attached by Tier 1** (and `coordinator_thread_followup_classifier` is enabled), the engine spawns a detached background task calling `UtilityTask::CoordinatorThread` (default model `claude-haiku-4-5-20251001`, override `BOSS_UTILITY_MODEL_COORDINATOR_THREAD`, 250 max output tokens, dedicated `tools/boss/engine/coordinator-thread-classifier` crate):
+When a human-initiated root turn completes with no thread attached by Tier 1 (and `coordinator_thread_followup_classifier` is enabled), a detached task calls `UtilityTask::CoordinatorThread` (default `claude-haiku-4-5-20251001`, override `BOSS_UTILITY_MODEL_COORDINATOR_THREAD`, dedicated `tools/boss/engine/coordinator-thread-classifier` crate) with nonce-fenced redacted excerpts from open/recent threads and recent unthreaded `coordinator_history_turns` in the active product:
 
-- **Prompt inputs (nonce-fenced as untrusted data):**
-  1. Current turn's redacted owner prompt, tool titles, and coordinator reply excerpt.
-  2. Open (`active`, `reported`) and recently closed (last 7 days) threads (`id`, `products`, `title`, `status_line`, linked item titles).
-  3. Last 15 unthreaded `coordinator_turn_anchors` from the current 14-day window (`turn_id`, `product_id`, `owner_excerpt`, `reply_excerpt`, `latent_work_items` with titles).
-- **Allowed structured outcomes (requiring `confidence >= 0.75` to act; defaults to `none`):**
-  - `none` — standalone one-off Q&A; remains unthreaded in `coordinator_turn_anchors` in case a later turn follows up on it.
-  - `attach_existing { thread_ids }` — tags the completed turn onto existing thread(s) (e.g., _"Yes, go ahead with option B"_ answering an open thread without repeating a task ID) and pushes a `CoordinatorChatTopicUpdate::Threads` tag update.
-  - `promote_prior_turns { prior_turn_ids, linked_work_item_ids, product_id, title, status_line }` — **Trigger 2**: creates a new thread (`creation_trigger = 'followup'`), retroactively tags `prior_turn_ids` plus the current turn (`tag_source = 'utility_followup'`), links any matched latent work item, and pushes the new thread and retroactive tags live to the app.
-- **One-time title refinement:** When Tier 1 creates a `subagent` thread whose deterministic seed title came from a generic label (`"Agent"`, `"Explore"`, or a truncated raw question), the same utility helper runs once to refine `title` into a 3–6 word noun phrase (`title_source = 'utility_refined'`). If `UtilityModel` credentials are absent or the call fails, the deterministic seed title stands and Tier 1 behavior is unaffected.
+- `none` — standalone one-off Q&A; remains unthreaded in `coordinator_history_turns`.
+- `attach_existing { thread_ids }` (`confidence >= 0.75`) — attaches natural-language continuations without explicit IDs (for instance, _"Yes, go with option B"_).
+- `promote_followup { prior_turn_uids, linked_work_item_ids, product_id, title, status_line }` (`confidence >= 0.75`, **Trigger 2**) — promotes a follow-up on an earlier one-shot question or batch-filed chore (`creation_trigger = 'followup'`), retroactively tagging `prior_turn_uids` + the current turn.
+- `promote_ongoing_effort { prior_turn_uids, product_id, title, status_line }` (`confidence >= 0.80`, **Trigger 3b**, sequenced in the ongoing-effort slice) — promotes a sustained pre-project or unlinked technical effort when the current turn + $\ge 2$ prior substantive turns ($\ge 3$ turns total spanning $\ge 30$ minutes or $\ge 2$ sessions) coordinate on the same specific topic.
+- **One-time title refinement:** Polishes generic `'seed'` subagent labels (`"Agent"`, `"Explore"`) once into a 3–6 word noun phrase (`title_source = 'utility_refined'`), never renaming settled titles and degrading cleanly if API credentials are absent.
+
+### Ongoing-effort threads (Trigger 3): project relationship, promotion threshold, and cross-session backfill
+
+1. **Relationship between threads and projects:**
+   - Every thread is a first-class `coordinator_threads` row linked `M:N` through `coordinator_thread_links` (`target_kind IN ('project', 'work_item', 'subagent')`). A thread can therefore link **zero projects** (an architectural or operational effort before any project exists, or a chore-only effort), **one primary project** (`primary_project_id = proj_...`, plus any companion diagnostic chores), or **multiple projects/chores** across products (e.g., an engine project paired with a rollout project in a sibling repo).
+   - **Canonical primary-project coalescing:** Overlap with projects is handled by enforcing at most one auto-managed open thread per `primary_project_id`. Whenever a turn references `proj_X`, its `design_doc_path`, any child task (`task.project_id == proj_X`), or a PR bound to those tasks, entity resolution maps the turn to `proj_X`'s existing thread rather than opening per-task threads — giving the owner one unified correspondence view for the entire project while preserving the flexibility to link side chores or start before `proj_X` existed.
+2. **Concrete promotion signal and threshold ("we keep coming back to this" without promoting passing mentions):**
+   - **Substantive-mention filter (anti-noise rule):** Every root turn records `referenced_entities_json` normalized to effort clusters (`project:<proj_id>` via `task -> chain_root -> project_id`, or standalone `task:<root_id>`). To prevent morning board roundups or passing comparisons from spawning threads, a turn counts as a **substantive coordination hit** for cluster `C` only if: (a) `C` is referenced in the operator's prompt and the turn mentions $\le 2$ distinct project clusters total, OR (b) a root-turn `PeerClass::Coordinator` write or targeted inspection RPC (`CreateProject`, `CreateTask` in `C`, `UpdateWorkItem`, `RequestExecution`, `SetProjectDesignDoc`, `GetProject`) acted on `C`. Turns mentioning $\ge 3$ unrelated project clusters with no targeted mutation are treated as digest/passing mentions and do **not** increment promotion counts.
+   - **Deterministic promotion threshold (Trigger 3a):** When cluster `C` accumulates **$\ge 3$ substantive coordination turns** in perpetual `coordinator_history_turns` whose earliest and latest turns span **$\ge 30$ minutes OR $\ge 2$ coordinator sessions** (`session_id`s), the engine promotes `C` into an `ongoing_effort` thread (`creation_trigger = 'ongoing_effort'`, `primary_project_id = proj_id`). If an open `work_item` thread already exists for `proj_id` (from `CreateProject`), it upgrades `creation_trigger` in place to `'ongoing_effort'` so its lifecycle tracks the whole project.
+   - **Semantic topic-cluster threshold (Trigger 3b):** For sustained discussions with no `WorkDb` project/task IDs yet, `UtilityTask::CoordinatorThread` promotes `creation_trigger = 'ongoing_effort'` only when **$\ge 3$ substantive unlinked turns** in the same product (current turn + $\ge 2$ prior turns within a 30-day lookback, spanning **$\ge 30$ minutes or $\ge 2$ sessions**) address the same concrete engineering effort at `confidence >= 0.80` under an explicit `"reject passing mentions, status summaries, and loose theme similarity"` rubric. If a `CreateProject` RPC later runs in a turn on that thread, `primary_project_id` and `coordinator_thread_links` attach to the existing thread automatically.
+3. **Cross-session backfill (`tag_source = 'engine_backfill'`):**
+   - Whenever an `ongoing_effort` thread forms late (or links a `project_id` / `work_item_id`), the engine backfills prior correspondence across **all perpetual `coordinator_history_sessions`** (including imported Claude/Codex transcripts and earlier ACP generations):
+     1. Queries `coordinator_history_turns` for every earlier turn whose `referenced_entities_json` contains the linked `project_id`, any child `task_id` of that project, any PR number `#<n>` bound to those tasks, or the project's `design_doc_path`.
+     2. Queries `coordinator_history_fts` for exact project slug / `slug/P<n>` / `design_doc_path` matches in imported legacy transcripts that predated live RPC correlation, plus any `prior_turn_uids` identified by the semantic classifier.
+     3. Inserts `coordinator_thread_items` (`tag_source = 'engine_backfill'`) for every item in those earlier turns so filtering the thread immediately shows the full chronological correspondence from before the thread existed.
 
 ### Thread naming, live status line, and product scoping
 
-- **Title stability (`title`, <= 48 chars):**
-  - Seeded synchronously at creation: work item `name` (`title_source = 'work_item'`), subagent `name` or first clause of prompt (`title_source = 'seed'`), classifier noun phrase (`'utility_refined'`), or CLI argument (`'manual'`).
-  - Once `title_source` is `'work_item'`, `'utility_refined'`, or `'manual'`, automatic turns **never rename the thread**, preserving stable spatial and lexical recognition (`"the Bedrock thread"`). Only `boss coordinator thread rename` overwrites a settled title.
+- **Title stability (`title`, <= 48 chars):** Seeded synchronously from project/work-item `name` (`title_source = 'work_item'`), subagent name/prompt (`'seed'`), classifier noun phrase (`'utility_refined'`), or CLI (`'manual'`). Once `title_source` is `'work_item'`, `'utility_refined'`, or `'manual'`, automatic turns never rename the thread.
 - **Live status line (`status_line`, <= 80 chars):**
-  - **Precedence 1 — Open human blocker:** `"Needs attention · <short-id> question open"`.
-  - **Precedence 2 — Running subagents:** `"Agent running · <agent.name>"` (or `"N agents running"`).
-  - **Precedence 3 — Live linked work items (derived deterministically from `WorkDb` on board invalidation):**
-    - Task/chore: `"Queued"`, `"Running · <live_status or driver>"`, `"In review · PR #<n>"`, `"Merging · PR #<n>"`, `"Done · PR #<n> merged"` (or `"Done · <doc_path>"`), `"Cancelled"`.
-    - Project: `"Design running"`, `"Design in review · PR #<n>"`, `"Active · <done>/<total> tasks done (<active> running)"`, `"Done · <total>/<total> tasks complete"`.
-    - Multiple linked root items: `"<open_count> active · <done_count> done"` (naming the sole active item when `open_count == 1`).
-  - **Precedence 4 — Conversational / post-subagent report:** concise 1-line outcome summary from the latest coordinator reply on the thread (e.g., `"Result reported in chat"`, `"Answered"`).
-- **Product scoping and cross-product threads:**
-  - Every work item linked to a thread inserts its `product_id` into `coordinator_thread_products`. A cross-repo line of inquiry (for instance, a `Boss` / `checkleft` change paired with a `flunge` rollout chore) therefore carries **both** products in `coordinator_thread_products`, renders in the Threads pane under **either** active product with a secondary `+ <other-slug>` badge, and shares one unified lifecycle.
-  - Subagent or pure Q&A threads with no work item yet take an explicit product mentioned in the turn (`product_source = 'explicit'`), falling back to `ServerState::selected_product_state()` at turn start (`product_source = 'ambient_selection'`). If an `'ambient_selection'` thread later links its first work item in product `P2` (with zero items in `P1`), it re-homes `primary_product_id` and `coordinator_thread_products` to `P2` so an incidental board selection at question time does not strand the thread in the wrong product.
-  - **Product switch behavior in the app:** Switching `ChatViewModel.selectedProduct` immediately swaps the Threads pane to `coordinator_thread_products` matching the newly selected product. If `activeFilterThreadID` is currently set to a thread that also belongs to the new product, the filter stays active; otherwise `activeFilterThreadID` clears automatically so the chat is never stranded filtering on a thread hidden from the current product's pane.
+  1. Open human blocker: `"Needs attention · <short-id> question open"`.
+  2. Running subagents: `"Agent running · <agent.name>"` (or `"N agents running"`).
+  3. Live linked projects / work items: Project `"Design running"`, `"Design in review · PR #<n>"`, `"Active · <done>/<total> tasks done (<active> running)"`, `"Done · <total>/<total> tasks complete"`; Task/chore `"Queued"`, `"Running · <driver>"`, `"In review · PR #<n>"`, `"Merging · PR #<n>"`, `"Done · PR #<n> merged"`.
+  4. Conversational / subagent report: concise 1-line outcome summary (`"Result reported in chat"`, `"Answered"`).
+- **Product scoping and cross-product threads:** Every linked project or work item inserts its `product_id` into `coordinator_thread_products`. Cross-product efforts appear in the Threads pane under either product with a `+ <other-slug>` pill. Switching `ChatViewModel.selectedProduct` swaps the Threads pane instantaneously and clears `activeFilterThreadID` only if the filtered thread does not belong to the newly selected product.
 
 ### Managed lifecycle, concrete resolution rules, and inactivity expiry
 
-Thread `status` follows a five-state machine: `active`, `reported`, `resolved`, `closed`, `expired`. Only `active` and `reported` threads appear in the primary Threads pane; `resolved`, `closed`, and `expired` threads move out of the primary pane into the searchable `"Closed"` drawer.
+Thread `status` follows `active`, `reported`, `resolved`, `closed`, `expired`. Only `active` and `reported` threads appear in the primary Threads pane; `resolved`, `closed`, and `expired` threads remain searchable and filterable in `"Closed"`.
 
-| Creation trigger                          | Stays `active` while…                                                                                                                                                          | Enters `reported` when…                                                                                                                                                                                                            | Auto-closes to `resolved` when…                                                                                                                                                                                                                                                                             |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1a. Background subagent (`subagent`)**  | Any linked subagent is `Running`, its completion turn is still in flight, or a work item subsequently linked to this thread is non-terminal.                                   | All linked subagents are terminal (`Completed` / `Failed` / `Stopped`), the coordinator's reporting turn has completed, and no non-terminal work item is linked (`reported_at = now`).                                             | The app has reported `last_seen_at >= reported_at` (owner viewed the chat or filtered the thread after the report landed) **and** either (a) the owner sends 1 subsequent turn not tagged to this thread ("moved on") or (b) **15 minutes** elapse after `last_seen_at` with no new activity on the thread. |
-| **1b. Tracked work item (`work_item`)**   | Any linked task/chore (via chain root) or project has non-terminal `WorkDb` status (`todo`, `active`, `blocked`, `in_review`).                                                 | Every linked work item reaches terminal status (`done`, `cancelled`, `archived`, `deleted`) and its tagged `ChatService::append_notice` completion line (or coordinator turn reporting it) has been emitted (`reported_at = now`). | Same "seen + moved on" rule: `last_seen_at >= reported_at` **and** either 1 subsequent unrelated owner turn or **15 minutes** post-view quiet time.                                                                                                                                                         |
-| **2. Follow-up on one-shot (`followup`)** | If linked to a non-terminal work item or running subagent, follows **1a / 1b**. If purely conversational Q&A: during the open turn (or while a permission request is pending). | At the end of the coordinator's answer turn when no subagent is running and no non-terminal work item is linked (`reported_at = now`, `last_seen_at = now` since the owner just asked synchronously).                              | Owner sends **2 consecutive subsequent turns** not tagged to this thread ("question answered and owner moved on"), **or** **2 hours** of quiet time elapse on the thread without follow-up.                                                                                                                 |
+| Creation trigger                               | Stays `active` while…                                                                                                                                                                                                                                                                                                                                       | Enters `reported` when…                                                                                                                                                                                                                                                       | Auto-closes to `resolved` when…                                                                                                       |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| **1a. Background subagent (`subagent`)**       | Any linked subagent is `Running`, its completion turn is in flight, or a linked work item is non-terminal.                                                                                                                                                                                                                                                  | All linked subagents are terminal, the reporting turn completed, and no non-terminal work item is linked (`reported_at = now`).                                                                                                                                               | `last_seen_at >= reported_at` **and** either 1 subsequent unrelated owner turn is sent or **15 minutes** elapse after `last_seen_at`. |
+| **1b. Single tracked work item (`work_item`)** | Any linked task/chore (via chain root) has non-terminal `WorkDb` status (`todo`, `active`, `blocked`, `in_review`).                                                                                                                                                                                                                                         | Every linked work item reaches terminal status (`done`, `cancelled`, `archived`, `deleted`) and its tagged `append_notice` line is emitted (`reported_at = now`).                                                                                                             | `last_seen_at >= reported_at` **and** either 1 subsequent unrelated owner turn is sent or **15 minutes** elapse after `last_seen_at`. |
+| **2. Follow-up on one-shot (`followup`)**      | If linked to a non-terminal work item or subagent, follows **1a / 1b**; if conversational Q&A, while the turn or a permission request is open.                                                                                                                                                                                                              | End of the coordinator's answer turn when no subagent or non-terminal work item is active (`reported_at = now`, `last_seen_at = now`).                                                                                                                                        | **2 consecutive unrelated owner turns** are sent, **or** **2 hours** of quiet time elapse without follow-up.                          |
+| **3. Ongoing effort (`ongoing_effort`)**       | **Follows the effort:** stays `active` while any linked `Project` is open (`planned` / `active`) or has any non-terminal child task/chore (`todo`, `active`, `blocked`, `in_review`), or while unlinked ongoing coordination continues within its dormancy window. Child-task PR merges update `status_line` and post notices **without** leaving `active`. | Every linked `Project` and linked standalone work item reaches terminal completion (`completed`/`done`/`cancelled`/`archived`) and the final completion notice is emitted (`reported_at = now`). (Purely unlinked topic efforts resolve via dormancy expiry or manual close.) | `last_seen_at >= reported_at` **and** either 1 subsequent unrelated owner turn is sent or **15 minutes** elapse after `last_seen_at`. |
 
-Additional lifecycle rules:
+Additional lifecycle and expiry rules:
 
-- **Manual close and reopen:** Clicking `×` on a thread row (or `boss coordinator thread close <id>`) immediately sets `status = 'closed'`, `close_reason = 'manual'`, `closed_at = now` (and clears `activeFilterThreadID` if that thread was being filtered). A manually closed thread is **not** automatically reopened by passive background work-item status churn; it reopens only on explicit `"Reopen"` in UI/CLI or if the owner explicitly sends a new turn while filtering/referencing it.
-- **Reply reactivation:** Any new owner turn tagged to a `reported`, `resolved`, or `expired` thread transitions it back to `active`, clears `reported_at` / `closed_at`, and resets `unrelated_turns_since_report = 0`.
-- **Configurable inactivity expiry (`expired`):** Registered integer setting `coordinator.thread_inactivity_hours` (`IntSettingSpec` in `tools/boss/engine/settings/src/lib.rs`, default `72` [3 days], `min: 1`, `max: 720` [30 days], exposed in `SettingsView.swift` under Coordinator settings). `last_activity_at` updates on both tagged chat turns **and** execution/PR progress of linked work items (so an actively executing multi-day project never expires mid-build while workers are landing PRs). A lightweight periodic sweep (`thread_lifecycle_sweep`, running every 60 seconds on `spawn_sweep_loop`) transitions any `active` or `reported` thread with `now - last_activity_at >= thread_inactivity_hours` (and post-view settle deadlines) to `expired` (`close_reason = 'inactivity_expired'`) or `resolved`, publishing a `CoordinatorChatTopicUpdate::Threads` update.
+- **Manual close and reopen:** Clicking `×` (or `boss coordinator thread close <id>`) sets `status = 'closed'`, `close_reason = 'manual'`. Manually closed threads are never reopened by background status churn — only by explicit `"Reopen"` or a new owner turn sent while filtering/referencing the thread.
+- **Reply reactivation:** Any new owner turn tagged to a `reported`, `resolved`, or `expired` thread returns it to `active` and resets `unrelated_turns_since_report = 0`.
+- **Configurable inactivity expiry (`expired`):**
+  - `coordinator.thread_inactivity_hours` (`IntSettingSpec`, default `72` hours [3 days], `min: 1`, `max: 720`) governs `subagent`, `work_item`, and `followup` threads with no chat or linked-work-item execution progress.
+  - `coordinator.ongoing_effort_inactivity_days` (`IntSettingSpec`, default `14` days, `min: 1`, `max: 90`) governs unlinked or stalled `ongoing_effort` threads (and `ongoing_effort` threads linked to an open `Project` with active worker/PR progress never expire mid-build because execution/PR updates refresh `last_activity_at`).
+  - `thread_lifecycle_sweep` runs every 60 seconds on `spawn_sweep_loop` to apply post-view `resolved` transitions, inactivity `expired` transitions, and optional non-zero `coordinator.history_retention_days` archival.
 
 ### Coordinator CLI surface and session awareness
 
-To keep app-only `CoordinatorChat` strictly isolated while letting the interactive coordinator inspect and reference threads (`"this is on the Bedrock thread"`), add one multiplexed RPC `FrontendRequest::CoordinatorThreads { operation }` / `FrontendEvent::CoordinatorThreadsResult` (allowed for `PeerClass::Coordinator` and human terminal `PeerClass::Other`; refused to `Worker`, `Progression`, and `BackgroundCoordinator`) backing `boss coordinator thread` in `tools/boss/cli/src/coordinator.rs`:
+One multiplexed RPC `FrontendRequest::CoordinatorThreads { operation }` / `FrontendEvent::CoordinatorThreadsResult` (admitted to `PeerClass::Coordinator` and human terminal `PeerClass::Other`; denied to `Worker`, `Progression`, and `BackgroundCoordinator`) backs `boss coordinator thread` in `tools/boss/cli/src/coordinator.rs`:
 
-- `boss coordinator thread list [--product <selector>] [--all-products] [--include-closed] [--search <text>] [--json]` — defaults to `GetSelectedProduct` when `--product` and `--all-products` are omitted; lists `id`, `title`, `status`, `status_line`, `products`, and linked `slug/T<n>` / `slug/P<n>` items.
-- `boss coordinator thread show <id-or-title> [--limit <n>] [--json]` — shows thread details, linked items/subagents, and redacted message excerpts across all surviving generations in `<state_root>/coordinator-chat/` (so a freshly restarted coordinator can inspect what the previous generation discussed on an open thread).
-- `boss coordinator thread tag [--thread <id> | --new "<title>"] [--product <selector>] [--turn current|<turn-id>] [--link <work-item-id>] [--json]` and `untag` — explicit turn tagging override.
+- `boss coordinator thread list [--product <selector>] [--all-products] [--include-closed] [--search <text>] [--json]` — defaults to `GetSelectedProduct`.
+- `boss coordinator thread show <id-or-title> [--limit <n>] [--json]` — displays thread metadata, linked projects/tasks/subagents, and redacted message excerpts across **all perpetual `WorkDb` history sessions**.
+- `boss coordinator thread tag [--thread <id> | --new "<title>"] [--product <selector>] [--turn current|<turn-uid>] [--link <work-item-or-project-id>] [--json]` and `untag`
 - `boss coordinator thread rename <id> --title "<title>" [--status "<status-line>"] [--json]`
 - `boss coordinator thread close <id> [--json]` and `reopen <id> [--json]`
 
-Passive awareness without CLI polling:
+Passive session awareness:
 
-1. **Session-start brief (`tools/boss/engine/core/src/coordinator_tmux/session_start.rs`):** Appends an engine-rendered `## Active coordinator threads` summary (open `active` and `reported` threads grouped by product with linked short IDs and status lines) so a restarted or switched (`claude` ↔ `codex`) session starts already oriented.
-2. **Active UI filter context on `Send`:** When the owner sends a message while filtering the UI to thread `T`, `ChatService` stores the clean operator text on `CoordinatorChatMessageItem` (what the UI displays) while prepending a one-line `[Active UI thread filter: "<title>" (<id>, linked: ...)]` context header to the `session/prompt` wire payload so pronouns like _"Did that PR merge?"_ resolve unambiguously without extra round trips.
-3. **Coordinator prompt guidance (`CoordinatorInstructions.swift`):** Instructs both Claude (`CLAUDE.md`) and Codex (`AGENTS.md`) that the engine creates and tags threads automatically — never run `boss coordinator thread tag` as routine turn ceremony; use `list`/`show` to answer questions about open threads and mutation verbs only when explicitly organizing threads at the owner's request.
+1. **Session-start brief (`tools/boss/engine/core/src/coordinator_tmux/session_start.rs`):** Appends an engine-rendered `## Active coordinator threads` summary alongside `coordinator.handoff` so a restarted or switched (`claude` ↔ `codex`) session starts oriented on open lines of inquiry without bloating `coordinator.handoff`.
+2. **Active UI filter header on `Send`:** Prepends `[Active UI thread filter: "<title>" (<id>, linked: ...)]` on the wire prompt when the owner sends a message inside an active UI filter while storing clean operator text on `CoordinatorChatMessageItem`.
+3. **Coordinator prompt guidance (`CoordinatorInstructions.swift`):** Instructs Claude and Codex that thread creation, backfill, and tagging are automatic — never run `boss coordinator thread tag` as routine turn ceremony.
 
 ### Wire contract and macOS UI interaction details
 
-#### App wire extensions (inside existing `CoordinatorChat` and `TOPIC_COORDINATOR_CHAT`)
-
-- `CoordinatorChatOperation` (`tools/boss/protocol/src/wire/coordinator_chat.rs`) extends `Send` with `#[serde(default)] active_thread_id: Option<String>` and adds:
+- **Multiplexed `CoordinatorChat` operations (`tools/boss/protocol/src/wire/coordinator_chat.rs`):**
+  - `FetchHistory { before_cursor: Option<String>, product_id: Option<String>, thread_id: Option<String>, limit: u32 }`
+  - `Send` extended with `#[serde(default)] active_thread_id: Option<String>`
   - `ListThreads { product_id: Option<String>, include_closed: bool, search: Option<String> }`
-  - `CloseThread { thread_id: String }`
-  - `ReopenThread { thread_id: String }`
-  - `MarkThreadSeen { thread_id: Option<String>, seen_ts_ms: u64 }`
-- `CoordinatorChatFetchOutcome` adds `#[serde(default)] pub threads: Vec<CoordinatorThreadSummary>` (all non-closed threads across products so product switching in the UI is instantaneous with zero round-trip flicker!) and `#[serde(default)] pub item_threads: Vec<CoordinatorChatItemThreadTags>` (`item_id` -> `Vec<String>` thread IDs for the active generation, plus cross-generation historical items when filtering a multi-generation thread).
-- `CoordinatorChatTopicUpdate` adds `Threads { upserted: Vec<CoordinatorThreadSummary>, removed_ids: Vec<String>, item_threads: Vec<CoordinatorChatItemThreadTags>, threads_enabled: bool }`.
-
-#### Presentation and interaction with existing chat features
-
-1. **Top Threads pane (`CoordinatorThreadsPane.swift` inside `CoordinatorChatPanel`):**
-   - Sits directly below `CoordinatorPaneTitlebar` and above the transcript `ScrollView` (hidden when `workBossPanel` is collapsed to 88 pt or when `coordinator_threads` flag is disabled).
-   - **Zero-height empty state:** When the selected product has zero open (`active`/`reported`) threads and zero closed threads, the pane renders nothing (`EmptyView`). When zero open threads exist but closed threads exist for the product, it collapses to a quiet 24 pt bar (`"No active threads"` + `"Closed (N)"` button).
-   - **Bounded vertical footprint:** Caps visible rows at 3.5 items (~132 pt max height, scrolling internally when more than 3 threads are open) so active threads never starve the chat viewport on a 14-inch MacBook display.
-   - **Row anatomy:** Leading status glyph (spinning/accent when turn or subagent running; orange exclamation when a linked work item has an open human `OperatorQuestion`; green check + unread dot when `reported` and `last_seen_at < reported_at`; neutral dot otherwise), bold 1-line `title`, optional secondary product pill (`+ flunge`), 1-line secondary `status_line`, linked work-item chip (clicking calls `RevealWorkItem` on the Kanban board), and hover/trailing `×` manual close button. Clicking the row toggles `activeFilterThreadID`.
-   - **Closed & Expired search popover:** Trailing `"Closed"` button in the pane header opens a popover listing `resolved`, `closed`, and `expired` threads for the selected product with instant search by title or short ID; clicking a closed thread filters the chat to inspect its messages (showing a `"Viewing closed thread · Reopen · Clear filter"` banner), and clicking `"Reopen"` restores it to `active`.
-2. **Inline message badges and multi-thread (`M:N`) pills:**
-   - `CoordinatorChatMessageCard` (`Operator`, `Coordinator`, `Engine`), `CoordinatorChatTurnSourceView` (background subagent reports), and `CoordinatorChatNoticeView` render compact clickable thread pills in their header strip for each thread in `itemThreadIDs[item.id]`. Clicking any pill toggles `activeFilterThreadID` to that thread; right-clicking (or clicking `"Show in full chat"` while filtered) clears the filter anchored at `item.id`.
-   - If a thread spans coordinator generations (prior generation within 14-day retention + live generation), filtering to that thread fetches and prepends the prior generation's tagged items above a subtle `"Earlier coordinator session"` divider so the entire line of inquiry reads continuously across restarts.
-3. **Scroll behaviour (`CoordinatorChatScrollFollowing` / `CoordinatorChatFollowState`):**
-   - Entering a filter snapshots the unfiltered viewport state (`wasFollowingBottom` or anchor `item.id`), filters `transcriptItems`, and pins the filtered view to `bottomAnchorID`.
-   - Clearing the filter restores `wasFollowingBottom` (pinning to latest) or scrolls directly to the requested `"Show in full chat"` `item.id`.
-   - While `activeFilterThreadID != nil`, incoming `Item` or `Delta` pushes for _other_ threads update `CoordinatorChatModel.items` and `rawStreaming` silently **without** incrementing `scrollVersion` or `streamingDisplay`, preventing background chatter from jittering a filtered reading view.
-4. **Background-agent cards and status row:**
-   - Inline `CoordinatorChatAgentRow` cards and their nested tool calls inherit the spawning turn's thread tag and remain interactive inside the filtered view.
-   - `CoordinatorChatBackgroundAgentsPopover` (`"N background agents running"` in `CoordinatorChatStatusRow`) displays each agent's linked thread badge so clicking it jumps straight to that thread's filtered view; the status bar's running-agent count and activity state remain truthful to the global session.
-5. **Attention surfaces and permission safety:**
-   - Open human `OperatorQuestion`s on linked work items badge the thread row orange and append one linkified `Info` notice in the thread, routing clicks via `RevealWorkItem` to the Kanban `Needs Attention` card rather than duplicating answer buttons in chat.
-   - If the coordinator enters `WaitingForPermission` on a turn not matching `activeFilterThreadID`, a sticky orange banner above the composer (`"Coordinator is waiting for permission outside this thread · Show in full chat"`) ensures one click reveals the permission card.
+  - `CloseThread { thread_id: String }`, `ReopenThread { thread_id: String }`, `MarkThreadSeen { thread_id: Option<String>, seen_ts_ms: u64 }`
+  - `CoordinatorChatFetchOutcome` adds `threads: Vec<CoordinatorThreadSummary>` and `item_threads: Vec<CoordinatorChatItemThreadTags>`; `CoordinatorChatTopicUpdate` adds `Threads { upserted, removed_ids, item_threads, threads_enabled }`.
+- **Top Threads pane (`CoordinatorThreadsPane.swift`):** Zero-height `EmptyView` when empty (24 pt `"No active threads · Closed (N)"` bar when only closed threads exist); capped at 3.5 visible rows (~132 pt) with internal scroll; status glyph (running spinner, orange `Needs attention`, green `reported` unread check, ongoing-effort project glyph), `title`, optional `+ <other-slug>` pill, `status_line`, clickable Kanban `RevealWorkItem` chip, `×` close button, and `"Closed"` search/reopen popover.
+- **Cross-session scroll-back, inline `M:N` pills, and scroll/permission safety:** Clicking a thread row or message pill filters `transcriptItems` across perpetual cross-session history (`FetchHistory { thread_id }`) and live items with session-boundary dividers; `"Show in full chat"` clears the filter anchored at `item_uid`; off-filter incoming items/deltas do not bump `scrollVersion`; and off-filter `WaitingForPermission` renders a sticky orange jump banner above the composer.
 
 ### Kill switches
 
-Per `BOSS_COORDINATOR.md`, two runtime flags registered in `tools/boss/engine/feature-flags/` (toggled live via `bossctl flags` with no restart or DB edit) govern the feature:
+Three runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
 
-- `coordinator_threads` (`default_enabled: true`): master kill switch. Turning it off disables all thread creation, turn tagging, work-item completion notices, `thread_lifecycle_sweep`, and `boss coordinator thread` mutations, and pushes `threads_enabled: false` on `TOPIC_COORDINATOR_CHAT` so the macOS app immediately hides `CoordinatorThreadsPane`, hides message thread badges, and clears any active filter.
-- `coordinator_thread_followup_classifier` (`default_enabled: true`): narrow kill switch for Tier 2 `UtilityTask::CoordinatorThread` LLM calls. Turning it off stops all utility-model HTTP calls immediately while leaving Tier 1 deterministic threads, UI filtering, lifecycle management, and CLI commands fully operational.
+- `coordinator_persistent_history`: gates live `WorkDb` turn archival, startup transcript import, and `FetchHistory` cross-session scroll-back (falling back cleanly to single-generation `Fetch`).
+- `coordinator_threads`: master threads kill switch; turning it off disables thread creation, tagging, backfill, completion notices, `thread_lifecycle_sweep`, and `boss coordinator thread` mutations, and pushes `threads_enabled: false` so `app-macos` hides `CoordinatorThreadsPane`, hides badges, and clears any active filter.
+- `coordinator_thread_followup_classifier`: isolates Tier 2 `UtilityTask::CoordinatorThread` LLM calls while keeping deterministic Tier 1 threads, project-cluster ongoing-effort promotion, cross-session history, UI filtering, and CLI commands operational.
 
 ## Risks / open questions
 
-- **Over-eager semantic follow-up creation on loose topic overlap.** If `UtilityTask::CoordinatorThread` links two tangentially related one-off questions into a Trigger-2 thread, the Threads pane loses signal-to-noise. Mitigation: require high classifier confidence (`>= 0.75`) with an explicit `"prefer none when uncertain"` rubric, bound candidate lookback to the last 15 unthreaded turns in the same product, never run the classifier on turns already handled by Tier 1, and isolate it behind `coordinator_thread_followup_classifier` plus one-click `×` close.
-- **Root-turn vs. background-subagent CLI attribution race at turn boundaries.** If a root `Execute` tool call and a background subagent `Execute` tool call invoke `boss` on the same millisecond for different items, timestamp windowing alone would be ambiguous. Mitigation: match `PeerClass::Coordinator` RPC observations by verifying that the target work item's canonical ID or `slug/T<n>` short ID appears in the completed root `ToolCall` (`agent_session_id == None`) input or output before attributing the RPC to the root turn.
-- **Cross-generation filter continuity after 14-day journal pruning.** Once `GenerationStore::prune` deletes a >14-day-old generation directory, its raw message bodies are gone even if an ancient thread is still inspected in `"Closed"`. Mitigation: `coordinator_threads` and `coordinator_thread_links` remain intact in `WorkDb` (showing title, final status line, and clickable work-item links), and the filtered chat view renders a clear `"Messages from an archived coordinator session (>14 days old) were pruned"` notice when a thread's `coordinator_thread_items` were pruned.
-- **Post-report auto-resolve timing (`15m` post-view settle and `72h` inactivity default).** These defaults balance clearing finished work quickly after the owner reads it against never yanking an unseen asynchronous result out of the pane. Because every auto-resolved or expired thread remains searchable and filterable in `"Closed"` (with zero data loss) and `coordinator.thread_inactivity_hours` is runtime-configurable in Settings, tuning those windows from real daily use carries low risk.
+- **Over-eager ongoing-effort or semantic follow-up creation on passing mentions.** Mitigation: deterministic ongoing-effort promotion ignores status-roundup turns referencing $> 2$ unrelated project clusters without targeted mutation and requires $\ge 3$ substantive turns spanning $\ge 30$ minutes or $\ge 2$ sessions; semantic promotion requires `confidence >= 0.75` (`followup`) / `>= 0.80` (`ongoing_effort`) with an explicit `"prefer none when uncertain"` rubric and its own `coordinator_thread_followup_classifier` kill switch.
+- **Legacy Claude/Codex transcript import redaction and product attribution.** Raw `~/.claude/projects/*.jsonl` files may contain historical handoff credentials, pasted secrets, or turns with no explicit product slug. Mitigation: run `DefaultConversationRedactor` fail-closed on every imported record (skipping control blocks and aborting unredactable records), record `product_source = 'unscoped'` when no product selector/path is present so unscoped historical turns still appear in full-timeline scroll-back and FTS search without polluting unrelated product filters, and key imports idempotently by `source_key`.
+- **Root-turn vs. background-subagent CLI attribution race at turn boundaries.** Mitigation: attribute `PeerClass::Coordinator` RPC observations to a root turn only when the target canonical ID or `slug/T<n>` / `slug/P<n>` short ID appears in a completed root `Execute` tool call (`agent_session_id == None`).
+- **Auto-resolve and dormancy defaults (`15m` post-view settle, `72h` conversational inactivity, `14d` ongoing-effort dormancy, perpetual `0d` history retention).** Every closed or expired thread remains searchable and filterable in `"Closed"` with full perpetual history intact, and all three thresholds are runtime-configurable in Coordinator settings.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 7 entries (7 in-scope, 0 deferred) — Four entries deliver the first shippable deterministic slice across WorkDb/protocol storage, engine turn-and-work-item thread reconciliation, the product-scoped macOS Threads pane, and chat message badges with timeline filtering, followed by three focused entries for the coordinator CLI and session-start brief, detached UtilityModel semantic follow-up detection, and per-trigger resolution settle rules with configurable inactivity expiry. Each entry owns one cohesive capability boundary at 12-21 files (well within the 25-file planner cap and 30-file PR limit) and 800-1,250 changed lines.
+Breakdown size: 10 entries (10 in-scope, 0 deferred) — Ten entries (10 in-scope, 0 deferred) ordered around two prerequisite perpetual-history rows (`Persist perpetual coordinator chat history and import existing session transcripts` and `Add cross-session scroll-back and session dividers to the macOS coordinator chat`), four core thread rows forming the first shippable deterministic slice (thread storage, Tier 1 reconciler, product-scoped macOS Threads pane, and inline badges with cross-session timeline filtering), and four post-slice rows covering the coordinator CLI/session-start brief, Tier 2 one-shot follow-up classification, Trigger-3 ongoing-effort thread promotion with project linkage and cross-session backfill, and per-trigger lifecycle/effort-following resolution with settings. Every entry owns one reviewable capability boundary at 10-21 files (within the 25-file planner cap and 30-file PR limit) and 750-1,250 changed lines.
 
-### Persist coordinator thread model, protocol types, and WorkDb storage
+### Persist perpetual coordinator chat history and import existing session transcripts
 
-Define the shared `boss-protocol` thread types, extend the existing app-only `CoordinatorChatOperation` / `CoordinatorChatOutcome` / `CoordinatorChatFetchOutcome` / `CoordinatorChatTopicUpdate` wire types without adding new top-level `FrontendRequest` fan-out, register the default-on `coordinator_threads` runtime kill switch, and land the independent UTC SQLite migration (`YYYYMMDD_HHMM_coordinator_threads`) in `boss-work-db`. Implement explicit `Deferred` / `Immediate` transactional storage APIs for `coordinator_threads`, `coordinator_thread_products`, `coordinator_thread_links`, `coordinator_thread_items`, and `coordinator_turn_anchors`, including task revision-chain-root normalization (`parent_task_id`), deterministic work-item and project `status_line` derivation, multi-product queries, and pruned-generation cleanup.
+Land the prerequisite engine-owned perpetual coordinator history capability in `WorkDb` (`state.db`) while leaving `GenerationStore` (`wire.jsonl` / `intent.jsonl`) as a 14-day / 256 MiB raw ACP wire flight recorder. Archive reduced, credential-redacted `CoordinatorChatItem` records (`item_uid`), turn spans (`turn_uid`), per-product memberships (`selected_product_state` at `Send` time plus explicit work-item/product mentions), and session/reset/compaction provenance (`spawn_token`, `CoordinatorStartReason`, `handoff_write_id`, keeping `coordinator.handoff` strictly as the proactive model-facing rolling brief). Serve cursor-paginated `CoordinatorChatOperation::FetchHistory` (filterable by `product_id` or full timeline) and run an idempotent background startup import of surviving `coordinator-chat/<generation_id>/` directories plus existing Claude (`~/.claude/projects/<encoded-cwd>/*.jsonl`) and Codex (`rollout-*.jsonl`) coordinator session transcripts behind `coordinator_persistent_history`.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Protocol types (`CoordinatorThreadSummary`, `CoordinatorThreadStatus`, `CoordinatorThreadCreationTrigger`, `CoordinatorThreadLink`, `CoordinatorChatItemThreadTags`), multiplexed `CoordinatorChat` wire extensions, and the default-on `coordinator_threads` feature flag.
-2. Independent UTC `WorkDb` migration creating `coordinator_threads`, `coordinator_thread_products`, `coordinator_thread_links`, `coordinator_thread_items`, and `coordinator_turn_anchors` (including reserved `session_mode` and `fork_generation_id` columns).
-3. `WorkDb` CRUD, lineage-root normalization, multi-product and closed-search queries, deterministic work-item `status_line` projection, and migration/upgrade unit tests.
+1. Independent UTC `WorkDb` migration creating `coordinator_history_sessions`, `coordinator_history_turns`, `coordinator_history_turn_products`, `coordinator_history_items`, and `coordinator_history_fts`, plus the default-on `coordinator_persistent_history` feature flag and durable media directory `<state_root>/coordinator-chat-media/`.
+2. Live turn archival from `ChatService` into `WorkDb` (fail-closed `CredentialRedactor` and `DefaultConversationRedactor` scrubbing, omission of handoff authorization/reset control prompts, session/reset/compaction boundary metadata with `handoff_write_id`, per-product turn tagging, and perpetual default retention while `GenerationStore` keeps 14-day/256 MiB raw wire pruning) plus cursor-paginated `CoordinatorChatOperation::FetchHistory`.
+3. Idempotent startup importer (`coordinator_history_import`) backfilling surviving `<state_root>/coordinator-chat/<generation_id>/` directories, Claude Code coordinator transcripts (`~/.claude/projects/<encoded-cwd>/*.jsonl`), and Codex rollout transcripts (`rollout-*.jsonl`) into `WorkDb`, with redaction and pagination tests.
+   Likely changed files:
+
+- `tools/boss/protocol/src/types/coordinator_chat.rs`
+- `tools/boss/protocol/src/wire/coordinator_chat.rs`
+- `tools/boss/protocol/src/wire/coordinator_chat_tests.rs`
+- `tools/boss/engine/feature-flags/src/flags/coordinator_persistent_history.rs` (new)
+- `tools/boss/engine/work-db/src/schema_coordinator_history.rs` (new)
+- `tools/boss/engine/work-db/src/coordinator_history.rs` (new)
+- `tools/boss/engine/work-db/src/schema_init.rs`
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/coordinator-chat/src/history_import.rs` (new)
+- `tools/boss/engine/coordinator-chat/src/lib.rs`
+- `tools/boss/engine/app/src/app/coordinator_chat.rs`
+- `tools/boss/engine/app/src/app/coordinator_history.rs` (new)
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/src/app/tests/coordinator_history.rs` (new)
+  Estimated size: ~17 files / ~1200 changed lines
+
+Reasoning: Establishes the durable cross-session, per-product coordinator history substrate as an early prerequisite ahead of thread storage and UI scroll-back so thread item tags, retroactive backfill, and ongoing-effort threads reference perpetual WorkDb items rather than 14-day pruned wire journals.
+Scope: in-scope
+Effort: large
+Dependencies: none
+
+### Add cross-session scroll-back and session dividers to the macOS coordinator chat
+
+Entry condition: `Persist perpetual coordinator chat history and import existing session transcripts` has merged (may run in parallel with `Persist coordinator thread model, protocol types, and WorkDb storage` and `Auto-create and tag threads from work items, background agents, and chat RPCs`). Stop discarding earlier chat items when `CoordinatorChatFetchOutcome.generation` advances across a coordinator restart, reset, 150k-token rotation, or Claude/Codex switch; load the initial recent cross-session page alongside live generation items and fetch older pages via `FetchHistory` as the owner scrolls near the top of `CoordinatorChatPanel`, preserving scroll anchor offset and rendering subtle session-boundary and compaction dividers.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Wire request senders and parsers for cursor-paginated `CoordinatorChatOperation::FetchHistory` in `app-macos` (`EngineClient+Requests.swift`, `EngineClient+Parsers.swift`) supporting full-timeline and active-product history pages.
+2. Cross-session transcript hydration and top-of-scroll pagination in `CoordinatorChatModel` and `CoordinatorChatScrollFollowing` so coordinator resets, restarts, size rotations, driver switches, and compactions preserve prior history without viewport jumps.
+3. Compact session-boundary (`New coordinator session`, driver, start reason, handoff status) and context-compaction dividers in `CoordinatorChatPanel`, verified with unit tests and quiet `--capture-to` before/after screenshots (`boss attach --caption`).
+   Likely changed files:
+
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatModel.swift`
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatPanel.swift`
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatMessageViews.swift`
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatScrollFollowing.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
+- `tools/boss/app-macos/Sources/BossCoordinatorChatCapture.swift`
+- `tools/boss/app-macos/Tests/BossTests/CoordinatorChatHistoryScrollbackTests.swift` (new)
+- `tools/boss/app-macos/BUILD.bazel`
+  Estimated size: ~10 files / ~750 changed lines
+
+Reasoning: Delivers user-visible cross-session chat scroll-back immediately on top of durable engine history in parallel with engine thread storage and reconciliation, and establishes the multi-session transcript model that thread filtering builds on.
+Scope: in-scope
+Effort: medium
+Dependencies: Persist perpetual coordinator chat history and import existing session transcripts
+
+### Persist coordinator thread model, protocol types, and WorkDb storage
+
+Entry condition: `Persist perpetual coordinator chat history and import existing session transcripts` has merged. Define the shared `boss-protocol` thread types, extend `CoordinatorChatOperation` / `CoordinatorChatOutcome` / `CoordinatorChatFetchOutcome` / `CoordinatorChatTopicUpdate` without adding new top-level `FrontendRequest` fan-out, register the default-on `coordinator_threads` runtime kill switch, and land the UTC SQLite migration (`YYYYMMDD_HHMM_coordinator_threads`) in `boss-work-db`. Reference durable `item_uid` and `turn_uid` records in `coordinator_history_items` / `coordinator_history_turns` so tagged thread correspondence survives raw `GenerationStore` pruning indefinitely.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Protocol types (`CoordinatorThreadSummary`, `CoordinatorThreadStatus`, `CoordinatorThreadCreationTrigger` covering `subagent`, `work_item`, `followup`, `ongoing_effort`, and `manual`, `CoordinatorThreadLink`, `CoordinatorChatItemThreadTags`), multiplexed `CoordinatorChat` thread wire extensions, and the default-on `coordinator_threads` feature flag.
+2. Independent UTC `WorkDb` migration creating `coordinator_threads`, `coordinator_thread_products`, `coordinator_thread_links`, and `coordinator_thread_items` keyed to durable `coordinator_history_items(item_uid)` and `coordinator_history_turns(turn_uid)` (including reserved `session_mode` and `fork_generation_id` columns).
+3. `WorkDb` CRUD, task revision-chain-root (`parent_task_id`) and project lineage normalization, multi-product and closed-search queries, deterministic work-item and project `status_line` projection, and migration/upgrade unit tests.
    Likely changed files:
 
 - `tools/boss/protocol/src/types/coordinator_threads.rs` (new)
@@ -367,22 +482,22 @@ Major deliverables:
 - `tools/boss/engine/work-db/src/tests/coordinator_threads_tests.rs` (new)
   Estimated size: ~14 files / ~950 changed lines
 
-Reasoning: Separates the durable WorkDb schema migration, lineage-root query layer, and multiplexed CoordinatorChat wire types from runtime reconciliation (~14 files / ~950 lines vs ~31 files / ~2,200 lines combined, which would exceed both the 25-file and 1,500-line limits) while delivering a self-contained, migration-tested storage contract.
+Reasoning: Separates the durable WorkDb thread schema, durable history item foreign keys, lineage-root query layer, and multiplexed CoordinatorChat thread wire types from runtime reconciliation (~14 files / ~950 lines vs ~31 files / ~2,200 lines combined, which would exceed both the 25-file and 1,500-line limits).
 Scope: in-scope
 Effort: medium
-Dependencies: none
+Dependencies: Persist perpetual coordinator chat history and import existing session transcripts
 
 ### Auto-create and tag threads from work items, background agents, and chat RPCs
 
-Entry condition: `Persist coordinator thread model, protocol types, and WorkDb storage` has merged. Expose pure `TurnSpan` and subagent/root-tool attribution snapshots from `engine/coordinator-chat` (keeping `ConversationReducer` free of SQLite dependencies, while recording `active_thread_id` on `Send` in `IntentLog` and injecting the one-line active-filter prompt context header on wire dispatch). Build the deterministic Tier 1 thread reconciler in `engine/app`: auto-create and tag threads on background subagent spawns and `TaskNotification`/`Peer` completion turns, correlate root-turn `PeerClass::Coordinator` RPCs (`CreateProject`, `RequestExecution`, single started `CreateTask` vs. latent anchors for batch/queued filings) without background-subagent cross-contamination, match explicit short-id mentions and promote matched latent anchors, handle multi-product membership and `'ambient_selection'` re-homing, emit zero-token tagged `ChatService::append_notice` lines on tracked work-item completion or open human `OperatorQuestion` transitions, and serve `Fetch` hydration plus `ListThreads` / `CloseThread` / `ReopenThread` / `MarkThreadSeen` on `handle_coordinator_chat` behind `coordinator_threads`.
+Entry condition: `Persist coordinator thread model, protocol types, and WorkDb storage` has merged. Expose pure `TurnSpan` and subagent/root-tool attribution snapshots from `engine/coordinator-chat` (keeping `ConversationReducer` free of SQLite dependencies, recording `active_thread_id` on `Send` in `IntentLog`, and injecting the one-line active-filter prompt context header on wire dispatch). Build the deterministic Tier 1 thread reconciler in `engine/app`: auto-create and tag threads on background subagent spawns and `TaskNotification`/`Peer` completion turns, correlate root-turn `PeerClass::Coordinator` RPCs (`CreateProject`, `RequestExecution`, single started `CreateTask` vs. latent anchors for batch/queued filings) without background-subagent cross-contamination, match explicit short-id mentions and promote matched latent anchors across durable history, handle multi-product membership and `'ambient_selection'` re-homing, emit zero-token tagged `ChatService::append_notice` lines on tracked work-item completion or open human `OperatorQuestion` transitions, and serve `ListThreads` / `CloseThread` / `ReopenThread` / `MarkThreadSeen` behind `coordinator_threads`.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Pure `TurnSpan` projection and `Send { active_thread_id }` wire-context plumbing in `boss-engine-coordinator-chat`, plus generation-prune callback hookup.
-2. Deterministic Tier 1 thread reconciler in `engine/app` covering subagent spawns/completions, root-turn `PeerClass::Coordinator` work-item RPC correlation, latent batch/queued anchors, short-id promotion, and cross-product scoping.
-3. Work-item completion and `Needs Attention` reconciliation hooks (`publish_work_invalidation` and `BrokerExecutionPublisher`) emitting tagged `ChatService::append_notice` items and `CoordinatorChatTopicUpdate::Threads` pushes, with socket-level integration tests.
+1. Pure `TurnSpan` projection and `Send { active_thread_id }` wire-context plumbing in `boss-engine-coordinator-chat`.
+2. Deterministic Tier 1 thread reconciler in `engine/app` covering background subagent spawns/completions, root-turn `PeerClass::Coordinator` work-item RPC correlation, latent batch/queued anchors on `coordinator_history_turns`, explicit short-id promotion, and cross-product scoping.
+3. Work-item completion and `Needs Attention` reconciliation hooks (`publish_work_invalidation` and `BrokerExecutionPublisher`) emitting tagged `ChatService::append_notice` items into live chat and perpetual history plus `CoordinatorChatTopicUpdate::Threads` pushes, with socket integration tests.
    Likely changed files:
 
 - `tools/boss/engine/coordinator-chat/src/turns.rs` (new)
@@ -403,21 +518,21 @@ Major deliverables:
 - `tools/boss/engine/app/src/app/tests/coordinator_threads.rs` (new)
   Estimated size: ~17 files / ~1250 changed lines
 
-Reasoning: Delivers the complete deterministic Tier 1 engine thread pipeline — pure TurnSpan projection, subagent and root-turn Coordinator RPC attribution, latent batch-chore anchors, zero-token work-item completion notices, and live CoordinatorChat topic updates — as one end-to-end engine capability that unblocks the macOS UI, CLI, and classifier tracks in parallel.
+Reasoning: Delivers the complete deterministic Tier 1 engine thread pipeline — pure TurnSpan projection, subagent and root-turn Coordinator RPC attribution, latent batch-chore anchors, zero-token work-item completion notices, and live CoordinatorChat topic updates — as one end-to-end engine capability that unblocks the macOS Threads UI, CLI, and classifier tracks in parallel.
 Scope: in-scope
 Effort: large
 Dependencies: Persist coordinator thread model, protocol types, and WorkDb storage
 
 ### Build the product-scoped Threads pane in the macOS coordinator panel
 
-Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (may run in parallel with `Expose coordinator thread CLI verbs and session-start thread brief` and `Detect semantic follow-up turns and refine thread titles via UtilityModel`). Decode `CoordinatorThreadSummary`, `CoordinatorChatItemThreadTags`, and `CoordinatorChatTopicUpdate.threads` in `app-macos`, bind `ChatViewModel.selectedProduct?.id` into `CoordinatorChatModel` so switching products scopes the visible threads list with zero RPC round-trip delay (including multi-product threads with `+ <slug>` badges), and mount `CoordinatorThreadsPane` at the top of `CoordinatorChatPanel`. Support zero-height collapse when empty, 3.5-row bounded scrolling, live status indicators (running, orange `Needs attention`, green `reported` with unread dot), linked work-item reveal clicks, manual `×` close, and the `"Closed"` popover with instant title/short-id search and reopen. Verify every visual state with quiet `--capture-to` screenshots registered via `boss attach --caption`.
+Entry condition: `Add cross-session scroll-back and session dividers to the macOS coordinator chat` and `Auto-create and tag threads from work items, background agents, and chat RPCs` have merged (may run in parallel with `Expose coordinator thread CLI verbs and session-start thread brief` and `Detect semantic follow-up turns and refine thread titles via UtilityModel`). Decode `CoordinatorThreadSummary`, `CoordinatorChatItemThreadTags`, and `CoordinatorChatTopicUpdate.threads` in `app-macos`, bind `ChatViewModel.selectedProduct?.id` into `CoordinatorChatModel` so switching products scopes the visible threads list instantaneously (including multi-product threads with `+ <slug>` badges), and mount `CoordinatorThreadsPane` at the top of `CoordinatorChatPanel`.
 
 Task kind: project_task
 
 Major deliverables:
 
 1. Wire parsers, request senders (`ListThreads`, `CloseThread`, `ReopenThread`, `MarkThreadSeen`), and product-scoped thread state in `CoordinatorChatModel` respecting the live `threads_enabled` kill-switch state.
-2. `CoordinatorThreadsPane` and `"Closed"` search/reopen popover mounted at the top of `CoordinatorChatPanel`, with empty collapse, 3.5-row height cap, multi-product pills, work-item reveal chips, and manual close.
+2. `CoordinatorThreadsPane` and `"Closed"` search/reopen popover mounted at the top of `CoordinatorChatPanel`, with empty collapse, 3.5-row height cap, multi-product pills, work-item and project reveal chips, and manual close.
 3. Unit tests and quiet `--capture-to` screenshot fixtures (`boss attach --caption`) covering empty/collapsed, single active thread, >3 scrollable threads, multi-product badge, `Needs attention`, `reported` unread dot, and the `"Closed"` search popover.
    Likely changed files:
 
@@ -435,22 +550,22 @@ Major deliverables:
 - `tools/boss/app-macos/BUILD.bazel`
   Estimated size: ~13 files / ~950 changed lines
 
-Reasoning: Ships a standalone, screenshot-verifiable macOS capability — decoding live thread summaries, scoping the top Threads pane to the active product, revealing linked work items, closing/reopening threads, and searching closed threads — while keeping combined app-macos UI changes (~1,850 lines across pane and timeline filtering) split below the 1,500-line per-PR cap.
+Reasoning: Ships a standalone, screenshot-verifiable macOS capability — decoding live thread summaries, scoping the top Threads pane to the active product, revealing linked work items/projects, closing/reopening threads, and searching closed threads — while keeping combined app-macos thread UI changes (~1,850 lines across pane and timeline filtering) split below the 1,500-line per-PR cap.
 Scope: in-scope
 Effort: medium
-Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
+Dependencies: Add cross-session scroll-back and session dividers to the macOS coordinator chat, Auto-create and tag threads from work items, background agents, and chat RPCs
 
 ### Add chat message thread badges, timeline filtering, and scroll preservation
 
-Entry condition: `Build the product-scoped Threads pane in the macOS coordinator panel` has merged (serialized after the Threads pane task rather than parallel because both substantially co-edit `CoordinatorChatModel.swift`, `CoordinatorChatPanel.swift`, and `BossCoordinatorChatCapture.swift`; forward-port and build directly on the pane state). Complete the first shippable end-to-end slice: render clickable multi-thread pill badges on `Operator`, `Coordinator`, `Peer`/`TurnSource`, and `Notice` cards plus linked-thread badges inside `CoordinatorChatBackgroundAgentsPopover`; wire `activeFilterThreadID` selection from pane rows and message pills (auto-clearing when switching to a product that does not own the filtered thread); filter `transcriptItems` (including cross-generation tagged items), `streamingDisplay`, and `outgoing` to the active thread while passing `active_thread_id` on `Send`; preserve unfiltered scroll position and suppress off-filter `scrollVersion` jumps; render the off-filter `WaitingForPermission` safety banner and `"Show in full chat"` context jump; and report `MarkThreadSeen` when viewing a thread's latest items.
+Entry condition: `Build the product-scoped Threads pane in the macOS coordinator panel` has merged. Render clickable multi-thread pill badges on `Operator`, `Coordinator`, `Peer`/`TurnSource`, and `Notice` cards plus linked-thread badges inside `CoordinatorChatBackgroundAgentsPopover`; wire `activeFilterThreadID` selection from pane rows and message pills (auto-clearing when switching to a product that does not own the filtered thread); filter `transcriptItems` seamlessly across perpetual cross-session history (`FetchHistory { thread_id }`) and the live generation while passing `active_thread_id` on `Send`; preserve unfiltered scroll position and suppress off-filter `scrollVersion` jumps; render the off-filter `WaitingForPermission` safety banner and `"Show in full chat"` context jump; and report `MarkThreadSeen` when viewing a thread's latest items.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Clickable multi-thread (`M:N`) badges on message, subagent-report, notice, and background-agents-popover rows, plus `"Show in full chat"` anchored jump.
-2. Timeline filtering (`transcriptItems`, `streamingDisplay`, `outgoing`, cross-generation history divider, sticky filter/closed-thread banner, off-filter pending-permission banner, and `Send` `active_thread_id` tagging) with `MarkThreadSeen` reporting.
-3. Unfiltered scroll-anchor preservation, off-filter `scrollVersion` isolation in `CoordinatorChatModel` / `CoordinatorChatScrollFollowing`, unit tests, and `--capture-to` before/after screenshots (`boss attach --caption`) across unfiltered badged chat, single-thread and multi-thread filtered views, and off-filter permission warning states.
+1. Clickable multi-thread (`M:N`) badges on message, subagent-report, notice, and background-agents-popover rows, plus `"Show in full chat"` anchored jump across durable cross-session history.
+2. Timeline filtering (`transcriptItems` hydrated across earlier sessions via `FetchHistory { thread_id }` plus live items, `streamingDisplay`, `outgoing`, sticky filter/closed-thread banner, off-filter pending-permission banner, and `Send` `active_thread_id` tagging) with `MarkThreadSeen` reporting.
+3. Unfiltered scroll-anchor preservation, off-filter `scrollVersion` isolation in `CoordinatorChatModel` / `CoordinatorChatScrollFollowing`, unit tests, and `--capture-to` before/after screenshots (`boss attach --caption`) across unfiltered badged chat, multi-session filtered threads, and off-filter permission warning states.
    Likely changed files:
 
 - `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatModel.swift`
@@ -466,22 +581,22 @@ Major deliverables:
 - `tools/boss/app-macos/BUILD.bazel`
   Estimated size: ~12 files / ~900 changed lines
 
-Reasoning: Completes the interactive chat filtering experience — inline M:N message pills, cross-generation filtered transcript projection, unfiltered scroll-anchor restoration, off-filter permission safety banner, and MarkThreadSeen reporting — serialized after the Threads pane entry because both substantially co-edit CoordinatorChatModel.swift, CoordinatorChatPanel.swift, and BossCoordinatorChatCapture.swift.
+Reasoning: Completes the first shippable end-to-end slice — inline M:N message pills, cross-session filtered transcript projection over perpetual history, unfiltered scroll-anchor restoration, off-filter permission safety banner, and MarkThreadSeen reporting — serialized after the Threads pane entry because both substantially co-edit CoordinatorChatModel.swift, CoordinatorChatPanel.swift, and BossCoordinatorChatCapture.swift.
 Scope: in-scope
 Effort: medium
 Dependencies: Build the product-scoped Threads pane in the macOS coordinator panel
 
 ### Expose coordinator thread CLI verbs and session-start thread brief
 
-Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (touches files disjoint from `CoordinatorChat/*.swift` and the classifier crate, so it may run in parallel with the two macOS UI tasks and the follow-up classifier task). Add one consolidated `FrontendRequest::CoordinatorThreads { operation }` / `FrontendEvent::CoordinatorThreadsResult` RPC gated to interactive `PeerClass::Coordinator` and human terminal callers (refused to `Worker`, `Progression`, and `BackgroundCoordinator`). Implement `boss coordinator thread` (`list`, `show` with redacted cross-generation message excerpts, `tag`, `untag`, `rename`, `close`, `reopen`) in `tools/boss/cli/src/coordinator.rs`, inject an engine-rendered `## Active coordinator threads` section into the session-start brief (`coordinator_tmux/session_start.rs`), and add concise non-bookkeeping thread guidance to `CoordinatorInstructions.swift` for both Claude and Codex.
+Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (touches files disjoint from `CoordinatorChat/*.swift` and the classifier crate, so it may run in parallel with the macOS UI tasks and the follow-up classifier task). Add one consolidated `FrontendRequest::CoordinatorThreads { operation }` / `FrontendEvent::CoordinatorThreadsResult` RPC gated to interactive `PeerClass::Coordinator` and human terminal callers (refused to `Worker`, `Progression`, and `BackgroundCoordinator`). Implement `boss coordinator thread` (`list`, `show` with redacted perpetual-history excerpts across sessions, `tag`, `untag`, `rename`, `close`, `reopen`) in `tools/boss/cli/src/coordinator.rs`, inject an engine-rendered `## Active coordinator threads` section into `coordinator_tmux/session_start.rs` alongside `coordinator.handoff`, and add non-bookkeeping thread guidance to `CoordinatorInstructions.swift` for both Claude and Codex.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Multiplexed `CoordinatorThreads` wire request/event, tier-policy confinement (denying `Worker`, `Progression`, and `BackgroundCoordinator`), and `engine/app` handler including redacted cross-generation `show` excerpts.
+1. Multiplexed `CoordinatorThreads` wire request/event, tier-policy confinement (denying `Worker`, `Progression`, and `BackgroundCoordinator`), and `engine/app` handler reading redacted cross-session `show` excerpts from perpetual `WorkDb` history.
 2. `boss coordinator thread` CLI subcommands (`list`, `show`, `tag`, `untag`, `rename`, `close`, `reopen`) defaulting `list` to `GetSelectedProduct`.
-3. `## Active coordinator threads` injection in `coordinator_tmux/session_start.rs` and Claude/Codex guidance in `CoordinatorInstructions.swift`, with CLI, tier-matrix, and prompt tests.
+3. `## Active coordinator threads` injection in `coordinator_tmux/session_start.rs` (complementing `coordinator.handoff`) and Claude/Codex guidance in `CoordinatorInstructions.swift`, with CLI, tier-matrix, and prompt tests.
    Likely changed files:
 
 - `tools/boss/protocol/src/types/coordinator_threads.rs`
@@ -513,14 +628,14 @@ Dependencies: Auto-create and tag threads from work items, background agents, an
 
 ### Detect semantic follow-up turns and refine thread titles via UtilityModel
 
-Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (may run in parallel with the two macOS UI tasks and `Expose coordinator thread CLI verbs and session-start thread brief`). Create the focused `tools/boss/engine/coordinator-thread-classifier` crate (mirroring `tools/boss/engine/comment-classifier` with minimal Bazel visibility), add `UtilityTask::CoordinatorThread` (defaulting to Haiku 4.5, override `BOSS_UTILITY_MODEL_COORDINATOR_THREAD`), and register the default-on `coordinator_thread_followup_classifier` kill switch. Run detached post-turn classification only on unlinked human root turns against open/recent threads and the last 15 `coordinator_turn_anchors` (all prompt inputs nonce-fenced as data) to attach conversational continuations, promote earlier one-shot Q&A or batch-filed chores into a new Trigger-2 thread with retroactive tagging of prior turns, and perform one-time title refinement on generic `'seed'` subagent titles without renaming settled titles.
+Entry condition: `Auto-create and tag threads from work items, background agents, and chat RPCs` has merged (may run in parallel with the macOS UI tasks and `Expose coordinator thread CLI verbs and session-start thread brief`). Create `tools/boss/engine/coordinator-thread-classifier` (mirroring `tools/boss/engine/comment-classifier` with minimal Bazel visibility), add `UtilityTask::CoordinatorThread` (defaulting to Haiku 4.5, override `BOSS_UTILITY_MODEL_COORDINATOR_THREAD`), and register the default-on `coordinator_thread_followup_classifier` kill switch. Run detached post-turn classification only on unlinked human root turns against open/recent threads and recent unthreaded `coordinator_history_turns` (all prompt inputs nonce-fenced as data) to attach conversational continuations, promote earlier one-shot Q&A or batch-filed chores into a new Trigger-2 `followup` thread with retroactive tagging, and perform one-time title refinement on generic `'seed'` subagent titles.
 
 Task kind: project_task
 
 Major deliverables:
 
 1. `boss-engine-coordinator-thread-classifier` crate, `UtilityTask::CoordinatorThread` in `boss-engine-utility-model`, and the default-on `coordinator_thread_followup_classifier` feature flag.
-2. Detached post-turn follow-up classification (`none` / `attach_existing` / `promote_prior_turns` at `confidence >= 0.75`) with retroactive `coordinator_thread_items` tagging and live `CoordinatorChatTopicUpdate::Threads` pushes.
+2. Detached post-turn Trigger-2 follow-up classification (`none` / `attach_existing` / `promote_prior_turns` at `confidence >= 0.75`) over durable `coordinator_history_turns` with retroactive `coordinator_thread_items` tagging and live `CoordinatorChatTopicUpdate::Threads` pushes.
 3. One-time title polish for `'seed'` subagent threads (preserving settled `'work_item'`, `'utility_refined'`, and `'manual'` titles) plus loopback/mock `UtilityModel` tests covering batch-chore follow-up promotion, one-off Q&A non-creation, and keyless graceful degradation.
    Likely changed files:
 
@@ -543,21 +658,52 @@ Scope: in-scope
 Effort: medium
 Dependencies: Auto-create and tag threads from work items, background agents, and chat RPCs
 
-### Manage automatic thread resolution, configurable inactivity expiry, and settings
+### Promote ongoing-effort threads with project linkage and cross-session history backfill
 
-Entry condition: `Add chat message thread badges, timeline filtering, and scroll preservation` and `Detect semantic follow-up turns and refine thread titles via UtilityModel` have merged (ordered after the follow-up classifier task because both co-edit `work-db/src/coordinator_threads.rs` and `engine/app/src/app/coordinator_threads.rs`; forward-port the classifier's `followup` trigger logic preservingly). Register `coordinator.thread_inactivity_hours` (`IntSettingSpec`, default `72`, min `1`, max `720`) in `boss-engine-settings` and expose it in the macOS Coordinator settings tab (`SettingsView.swift`). Implement the per-trigger automatic resolution transitions (`reported` -> `resolved` once `last_seen_at >= reported_at` and the owner sends an unrelated turn or 15 minutes of post-view quiet time pass; conversational `followup` Q&A resolving after 2 unrelated owner turns or 2 hours of quiet time) and wire `thread_lifecycle_sweep` onto `spawn_sweep_loop` every 60 seconds to expire threads with no chat or linked-work-item activity past `coordinator.thread_inactivity_hours`.
+Entry condition: `Add chat message thread badges, timeline filtering, and scroll preservation` and `Detect semantic follow-up turns and refine thread titles via UtilityModel` have merged. Implement Trigger 3 (`creation_trigger = 'ongoing_effort'`): model threads as separate `coordinator_threads` objects linked `M:N` via `coordinator_thread_links` to `0`, `1`, or multiple projects and companion chores while coalescing onto a canonical open thread per primary `project_id`. Promote an `ongoing_effort` thread when an effort cluster accumulates `>= 3` substantive coordination turns spanning `>= 30` minutes or `>= 2` coordinator sessions (ignoring passing mentions in multi-project status roundups where `> 2` project clusters appear without targeted mutation or primary prompt focus), or when `UtilityTask::CoordinatorThread` matches `>= 3` substantive turns (`confidence >= 0.80`) on a pre-project technical topic. On promotion or project linking, backfill all earlier relevant turns across perpetual history (`tag_source = 'engine_backfill'`) so the entire multi-session correspondence appears in one place.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Registered `coordinator.thread_inactivity_hours` integer setting (`default: 72`, `min: 1`, `max: 720`) in `boss-engine-settings` and Coordinator settings control in `SettingsView.swift` (with `--capture-to` screenshot verification via `boss attach --caption`).
-2. Per-trigger `reported` -> `resolved` settle state machine driven by `last_seen_at`, subsequent unrelated turn counts, and reply reactivation across `subagent`, `work_item`, and `followup` triggers.
-3. Periodic `thread_lifecycle_sweep` on `spawn_sweep_loop` expiring inactive threads while honoring linked work-item execution progress in `last_activity_at`, with deterministic clock tests covering every resolution and expiry transition.
+1. Deterministic sustained-coordination promotion for `ongoing_effort` threads (`>= 3` substantive root turns on the same `Project` lineage — project, design task, child tasks, design doc, or PRs — spanning `>= 30` minutes or `>= 2` coordinator sessions, excluding multi-project passing-mention roundups, with canonical primary-project coalescing and in-place upgrade of open project threads) plus Tier 2 semantic ongoing-effort topic promotion (`>= 3` substantive turns at `confidence >= 0.80` for pre-project or cross-project/chore efforts).
+2. Retroactive cross-session backfill (`tag_source = 'engine_backfill'`) querying perpetual `coordinator_history_turns` and `coordinator_history_fts` across imported and prior sessions to attach all earlier turns referencing the effort's projects, tasks, PRs, design doc, or matched topic anchors from before the thread formed.
+3. Flexible `M:N` project/chore thread linkage (`0`, `1`, or multiple projects and companion chores per thread) and aggregate project `status_line` updates across child-task PR completions without prematurely transitioning open efforts to `reported`, with multi-session promotion and backfill tests.
+   Likely changed files:
+
+- `tools/boss/engine/work-db/src/coordinator_history.rs`
+- `tools/boss/engine/work-db/src/coordinator_threads.rs`
+- `tools/boss/engine/work-db/src/tests/coordinator_ongoing_efforts_tests.rs` (new)
+- `tools/boss/engine/coordinator-thread-classifier/src/lib.rs`
+- `tools/boss/engine/app/src/app/coordinator_threads.rs`
+- `tools/boss/engine/app/src/app/ongoing_effort_threads.rs` (new)
+- `tools/boss/engine/app/src/app/projects.rs`
+- `tools/boss/engine/app/src/app/work_items.rs`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/src/app/tests/ongoing_effort_threads.rs` (new)
+  Estimated size: ~11 files / ~950 changed lines
+
+Reasoning: Sequences the third thread kind (ongoing-effort threads) directly after the first shippable slice and classifier crate so deterministic project-cluster promotion, anti-noise passing-mention filtering, semantic topic clustering, M:N project linkage, and cross-session backfill build cleanly on perpetual history and filtered multi-session chat.
+Scope: in-scope
+Effort: large
+Dependencies: Add chat message thread badges, timeline filtering, and scroll preservation, Detect semantic follow-up turns and refine thread titles via UtilityModel
+
+### Manage per-trigger thread resolution, effort-following lifecycle, and inactivity settings
+
+Entry condition: `Promote ongoing-effort threads with project linkage and cross-session history backfill` has merged. Register `coordinator.thread_inactivity_hours` (default `72`), `coordinator.ongoing_effort_inactivity_days` (default `14`), and `coordinator.history_retention_days` (default `0` = perpetual) in `boss-engine-settings` and expose them in the macOS Coordinator settings tab (`SettingsView.swift`). Implement the per-trigger automatic resolution rules across `subagent`, `work_item`, `followup`, and `ongoing_effort` (ensuring `ongoing_effort` threads remain `active` throughout open multi-week projects while child tasks come and go, resolving only after every linked project and work item reaches terminal status and is viewed) and wire `thread_lifecycle_sweep` onto `spawn_sweep_loop` every 60 seconds.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Registered integer settings `coordinator.thread_inactivity_hours` (`default: 72`, `min: 1`, `max: 720`), `coordinator.ongoing_effort_inactivity_days` (`default: 14`, `min: 1`, `max: 90`), and `coordinator.history_retention_days` (`default: 0` perpetual, `min: 0`, `max: 3650`) in `boss-engine-settings` and Coordinator settings controls in `SettingsView.swift` (with `--capture-to` screenshot verification via `boss attach --caption`).
+2. Per-trigger resolution state machine across all four triggers: `subagent` and `work_item` (`reported -> resolved` once `last_seen_at >= reported_at` plus 1 unrelated turn or 15m quiet time), `followup` Q&A (2 unrelated turns or 2h quiet time), and effort-following `ongoing_effort` (stays `active` while any linked `Project` or child task is open/non-terminal, enters `reported -> resolved` only after all linked projects and tasks finish and are viewed, and uses `ongoing_effort_inactivity_days` when unlinked or dormant).
+3. Periodic `thread_lifecycle_sweep` on `spawn_sweep_loop` (every 60s) expiring inactive threads and enforcing optional non-zero history retention while honoring linked work-item execution progress in `last_activity_at`, with deterministic clock tests covering all four trigger lifecycles.
    Likely changed files:
 
 - `tools/boss/engine/settings/src/lib.rs`
 - `tools/boss/engine/work-db/src/coordinator_threads.rs`
+- `tools/boss/engine/work-db/src/coordinator_history.rs`
 - `tools/boss/engine/core/src/thread_lifecycle_sweep.rs` (new)
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/app/src/app/server.rs`
@@ -567,14 +713,15 @@ Major deliverables:
 - `tools/boss/app-macos/Sources/Settings/SettingsView.swift`
 - `tools/boss/app-macos/Tests/BossTests/CoordinatorThreadSettingsTests.swift` (new)
 - `tools/boss/app-macos/BUILD.bazel`
-  Estimated size: ~12 files / ~800 changed lines
+  Estimated size: ~12 files / ~850 changed lines
 
-Reasoning: Groups the per-trigger post-report resolution state machine, the 60-second inactivity expiry sweep, and the runtime-configurable coordinator.thread_inactivity_hours setting after timeline MarkThreadSeen reporting and Trigger-2 follow-up creation have landed, avoiding three-way merge conflicts in coordinator_threads.rs.
+Reasoning: Consolidates automatic settle, effort-following project lifecycle, inactivity expiry, and Coordinator settings UI after MarkThreadSeen reporting, Trigger-2 follow-up detection, and Trigger-3 ongoing-effort threads are all in place, testing all four creation triggers under one deterministic lifecycle clock.
 Scope: in-scope
 Effort: medium
-Dependencies: Add chat message thread badges, timeline filtering, and scroll preservation, Detect semantic follow-up turns and refine thread titles via UtilityModel
+Dependencies: Promote ongoing-effort threads with project linkage and cross-session history backfill
 
 Non-blocking merge-order hints:
 
+- Add cross-session scroll-back and session dividers to the macOS coordinator chat / Persist coordinator thread model, protocol types, and WorkDb storage: Parallel tracks after `Persist perpetual coordinator chat history and import existing session transcripts`; disjoint Rust vs. Swift surfaces with no overlapping files.
 - Expose coordinator thread CLI verbs and session-start thread brief / Detect semantic follow-up turns and refine thread titles via UtilityModel: Parallel tracks after `Auto-create and tag threads from work items, background agents, and chat RPCs`; if the CLI entry adds query or mutation helpers to `tools/boss/engine/work-db/src/coordinator_threads.rs` or `tools/boss/engine/app/src/app/coordinator_threads.rs`, rebase whichever branch merges second to retain both sets of helpers.
-- Expose coordinator thread CLI verbs and session-start thread brief / Manage automatic thread resolution, configurable inactivity expiry, and settings: Parallel tracks; if both are in flight simultaneously and the CLI entry touches `tools/boss/engine/work-db/src/coordinator_threads.rs`, rebase the later branch cleanly without dropping lifecycle or CLI helpers.
+- Expose coordinator thread CLI verbs and session-start thread brief / Promote ongoing-effort threads with project linkage and cross-session history backfill: Parallel tracks; if both are in flight simultaneously and touch `tools/boss/engine/work-db/src/coordinator_threads.rs` or `tools/boss/engine/app/src/app.rs`, rebase the later branch cleanly without dropping CLI or ongoing-effort helpers.
