@@ -523,16 +523,16 @@ mod tests {
             )
             .unwrap();
         let pr_url = "https://github.com/org/repo/pull/42";
-        let mut execution = WorkExecution::builder()
-            .id("exec_review_paused")
-            .work_item_id(task.id.clone())
-            .kind(ExecutionKind::PrReview)
-            .status(boss_protocol::ExecutionStatus::Running)
-            .repo_remote_url("git@github.com:org/repo.git")
-            .workspace_path("/tmp/workspace")
-            .created_at("2026-05-15T00:00:00Z")
-            .build();
-        execution.pr_url = Some(pr_url.into());
+        let execution = db
+            .create_execution(
+                crate::work::CreateExecutionInput::builder()
+                    .work_item_id(task.id.clone())
+                    .kind(ExecutionKind::PrReview)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .pr_url(pr_url)
+                    .build(),
+            )
+            .unwrap();
         db.update_work_item(
             &task.id,
             boss_protocol::WorkItemPatch {
