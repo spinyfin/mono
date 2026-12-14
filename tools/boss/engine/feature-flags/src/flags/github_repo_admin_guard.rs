@@ -18,8 +18,9 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          queries and normal PR, issue, check, and release workflows stay allowed. DEFAULT ON. \
          Kill switch: set false with `bossctl flags set github_repo_admin_guard false` to disable \
          the guard at runtime with no code change, DB edit, or worker restart. Local workers read \
-         the engine flags file; remote workers read a replica next to the events socket that the \
-         hub updates when this flag changes.",
+         the engine flags file; spoke workers read a replica next to the events socket that the \
+         hub updates when this flag changes; SSH remote workers get no replica and keep the guard \
+         enabled regardless of this flag.",
     category: "worker-isolation",
     default_enabled: true,
     capability_id: None,

@@ -72,6 +72,11 @@ pub struct ComposeRemoteSpawn<'a> {
     /// Registry used to resolve the composed driver for remote eligibility
     /// and agent-rules. `None` uses [`crate::driver::DriverRegistry::default`].
     pub driver_registry: Option<&'a crate::driver::DriverRegistry>,
+    /// Feature-flags store used only to snapshot the spoke replica payload
+    /// (`BOSS_FEATURE_FLAGS_TOML` / `BOSS_FEATURE_FLAGS_GENERATION`). Kept
+    /// separate from [`WorkerSpawnOpts::feature_flags`] so spoke spawns never
+    /// enrol in experiments.
+    pub replica_feature_flags: Option<&'a crate::feature_flags::FeatureFlagsStore>,
 }
 
 /// Why an execution kind cannot yet run on a spoke. The kinds listed here are
@@ -140,6 +145,7 @@ pub async fn compose_remote_spawn_with_config(
         workspace_id,
         mut opts,
         driver_registry,
+        replica_feature_flags,
     } = request;
     if !events_socket_path.is_absolute() {
         bail!("spoke events socket must be absolute");
@@ -155,7 +161,6 @@ pub async fn compose_remote_spawn_with_config(
         bail!("{reason}");
     }
     opts.remote_workspace = true;
-    let feature_flags = opts.feature_flags.clone();
     let mut composed = compose_worker_spawn(
         db,
         worker_id,
@@ -169,8 +174,7 @@ pub async fn compose_remote_spawn_with_config(
     // Snapshot after async composition so a toggle during composition is seen,
     // and pair with a monotonic generation so the spoke ignores any older
     // snapshot if a live push arrives first.
-    let (flags_generation, flags_toml) = feature_flags
-        .as_ref()
+    let (flags_generation, flags_toml) = replica_feature_flags
         .and_then(|store| store.snapshot_toml().ok())
         .unwrap_or((0, Vec::new()));
     let RemoteLaunch {
@@ -638,6 +642,7 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            replica_feature_flags: None,
             record_launch_evidence: true,
             opts: opts(None),
         })
@@ -675,6 +680,7 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            replica_feature_flags: None,
             record_launch_evidence: true,
             opts: opts(Some(true)),
         })
@@ -704,6 +710,7 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            replica_feature_flags: None,
             record_launch_evidence: false,
             opts: opts(Some(false)),
         })
@@ -788,6 +795,7 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            replica_feature_flags: None,
             record_launch_evidence: true,
             opts: opts(Some(true)),
         })
@@ -878,14 +886,11 @@ mod tests {
     async fn compose_remote_spawn_propagates_persisted_github_repo_admin_guard_override() {
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, item) = chore_fixture(workspace.path());
-        let flags_store = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
-            workspace.path().join("feature-flags.toml"),
-        ));
+        let flags_store = boss_feature_flags::FeatureFlagsStore::new(workspace.path().join("feature-flags.toml"));
+        let (initial_generation, _) = flags_store.snapshot_toml().unwrap();
         flags_store
             .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
             .unwrap();
-        let mut spawn_opts = opts(Some(false));
-        spawn_opts.feature_flags = Some(std::sync::Arc::clone(&flags_store));
         let spawn = compose_remote_spawn(
             ComposeRemoteSpawn::builder()
                 .db(&db)
@@ -897,7 +902,8 @@ mod tests {
                 .events_socket_path(Path::new("/spoke/run/events.sock"))
                 .lease_id("lease-1")
                 .workspace_id("ws-1")
-                .opts(spawn_opts)
+                .opts(opts(Some(false)))
+                .replica_feature_flags(&flags_store)
                 .build(),
         )
         .await
@@ -919,8 +925,73 @@ mod tests {
             .and_then(|env| env.value.parse().ok())
             .expect("BOSS_FEATURE_FLAGS_GENERATION must be present");
         assert!(
-            generation >= 2,
-            "expected generation >= 2 after set(), got {generation}"
+            generation > initial_generation,
+            "expected generation > {initial_generation} after set(), got {generation}"
+        );
+    }
+
+    #[test]
+    fn restarted_store_snapshot_replaces_pre_restart_snapshot_after_tracker_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags_path = dir.path().join("feature-flags.toml");
+        let replica_path = dir.path().join("events.feature-flags.toml");
+
+        let pre_restart = boss_feature_flags::FeatureFlagsStore::new(flags_path.clone());
+        for _ in 0..40 {
+            pre_restart
+                .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
+                .unwrap();
+        }
+        let (stale_generation, stale_toml) = pre_restart.snapshot_toml().unwrap();
+        // Flip back to true on disk before restart so the post-restart sync
+        // carries a different state from the stale outbox command.
+        pre_restart
+            .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, true)
+            .unwrap();
+
+        // Simulate an engine restart at a later wall-clock microsecond.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let post_restart = boss_feature_flags::FeatureFlagsStore::new(flags_path);
+        post_restart.load().unwrap();
+        let (fresh_generation, fresh_toml) = post_restart.snapshot_toml().unwrap();
+        assert!(
+            fresh_generation > stale_generation,
+            "post-restart generation ({fresh_generation}) must exceed pre-restart generation ({stale_generation})"
+        );
+
+        // Spoke resets its tracker to 0 on Welcome, then executes an
+        // unreceipted pre-restart command ahead of the new connect-time push.
+        let tracker = std::sync::atomic::AtomicU64::new(0);
+        assert!(
+            boss_engine_driver::github_repo_admin_guard::apply_replica_if_fresh(
+                &replica_path,
+                &stale_toml,
+                stale_generation,
+                Some(&tracker),
+            )
+            .unwrap()
+        );
+        assert!(
+            std::fs::read_to_string(&replica_path)
+                .unwrap()
+                .contains("github_repo_admin_guard = false")
+        );
+
+        // The restarted hub's connect-time snapshot must still replace it.
+        assert!(
+            boss_engine_driver::github_repo_admin_guard::apply_replica_if_fresh(
+                &replica_path,
+                &fresh_toml,
+                fresh_generation,
+                Some(&tracker),
+            )
+            .unwrap(),
+            "post-restart snapshot must not be ignored as stale"
+        );
+        assert!(
+            std::fs::read_to_string(&replica_path)
+                .unwrap()
+                .contains("github_repo_admin_guard = true")
         );
     }
 

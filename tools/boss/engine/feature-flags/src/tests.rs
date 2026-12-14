@@ -560,6 +560,22 @@ fn snapshot_toml_advances_generation_monotonically_on_each_write() {
     assert!(!String::from_utf8_lossy(&b2).contains(LOCAL_FLAG));
 }
 
+#[test]
+fn snapshot_generation_advances_across_store_restart() {
+    let (_tmp, store1) = local_plain_store();
+    for _ in 0..40 {
+        store1.set(LOCAL_FLAG, false).unwrap();
+    }
+    let (pre_restart, _) = store1.snapshot_toml().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let store2 = reopened(&store1);
+    let (post_restart, _) = store2.snapshot_toml().unwrap();
+    assert!(
+        post_restart > pre_restart,
+        "restarted store generation ({post_restart}) must exceed pre-restart generation ({pre_restart})"
+    );
+}
+
 fn clocked_store(
     flags: Vec<FeatureFlagSpec>,
     experiments: Vec<ExperimentSpec>,

@@ -13,11 +13,14 @@
 //! `BOSS_FEATURE_FLAGS_PATH` on every PreToolUse, so flipping the flag via
 //! `bossctl flags set github_repo_admin_guard false` (or unsetting it) takes
 //! effect at the next tool call with no code change, DB edit, or worker
-//! restart. Local workers point at the resolved feature-flags file. Remote
-//! workers point at a replica next to the events socket
-//! ([`replica_path`]); the hub writes that replica at spawn and pushes
-//! updates over the host-scoped `FeatureFlags` command when a flag changes.
-//! Workers spawned before this replica existed still need a respawn.
+//! restart. Local workers point at the resolved feature-flags file. Spoke
+//! remote workers point at a replica next to the events socket
+//! ([`replica_path`]); the spoke writes that replica from the `Spawn` payload
+//! and updates it when the hub pushes the host-scoped `FeatureFlags` command
+//! on flag changes. SSH remote workers receive no `BOSS_FEATURE_FLAGS_PATH`
+//! and no replica, so their hook fails closed and keeps the guard enabled
+//! regardless of the flag. Spoke workers spawned before this replica existed
+//! still need a respawn.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -153,8 +156,10 @@ pub fn apply_replica_if_fresh(
 
 /// Shell command installed as a `PreToolUse` hook for Claude, Agy, Grok, and
 /// Kiro. Passes the resolved feature-flags path through `BOSS_FEATURE_FLAGS_PATH`
-/// when available (local workers). Remote settings pass `None` here and then
-/// [`with_remote_flags_path`] points the same env var at the replica.
+/// when available (local workers). Remote settings pass `None` here; spoke
+/// workers then call [`with_remote_flags_path_in_settings`] to point the same
+/// env var at the replica, while SSH remote workers leave it unset and keep the
+/// guard enabled regardless of the flag.
 pub fn hook_command(feature_flags_path: Option<&Path>) -> String {
     let py = shell_quote(script());
     match feature_flags_path {

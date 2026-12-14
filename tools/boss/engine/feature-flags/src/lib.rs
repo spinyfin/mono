@@ -354,9 +354,10 @@ struct StoreState {
     overrides: HashMap<String, bool>,
     state_since: HashMap<String, FlagStateRecord>,
     generations: HashMap<String, u64>,
-    /// Monotonic snapshot counter incremented on every persisted write (and
-    /// `load`), so remote spokes can reject stale snapshots that arrive out of
-    /// order.
+    /// Monotonic snapshot counter seeded from the wall clock in microseconds
+    /// and advanced on every persisted write (and `load`), so remote spokes
+    /// reject stale snapshots that arrive out of order — including pre-restart
+    /// commands replayed after a hub restart.
     snapshot_generation: u64,
 }
 
@@ -366,9 +367,20 @@ impl Default for StoreState {
             overrides: HashMap::new(),
             state_since: HashMap::new(),
             generations: HashMap::new(),
-            snapshot_generation: 1,
+            snapshot_generation: wall_clock_snapshot_generation(),
         }
     }
+}
+
+fn wall_clock_snapshot_generation() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX))
+        .max(1)
+}
+
+fn bump_snapshot_generation(current: &mut u64) {
+    *current = current.saturating_add(1).max(wall_clock_snapshot_generation());
 }
 
 /// Thread-safe store. Holds an in-memory map of overrides keyed by
@@ -540,7 +552,7 @@ impl FeatureFlagsStore {
             let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
             inner.overrides = loaded_overrides;
             inner.state_since = reconciled.clone();
-            inner.snapshot_generation += 1;
+            bump_snapshot_generation(&mut inner.snapshot_generation);
         }
 
         if changed
@@ -693,7 +705,7 @@ impl FeatureFlagsStore {
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
-        inner.snapshot_generation += 1;
+        bump_snapshot_generation(&mut inner.snapshot_generation);
         Ok(())
     }
 
@@ -739,7 +751,7 @@ impl FeatureFlagsStore {
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
-        inner.snapshot_generation += 1;
+        bump_snapshot_generation(&mut inner.snapshot_generation);
         Ok(true)
     }
 
