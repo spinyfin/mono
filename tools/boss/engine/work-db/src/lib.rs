@@ -948,6 +948,7 @@ mod revise_doc;
 mod revision_ai_review;
 mod revision_helpers;
 pub mod revision_sequencing;
+mod route_decisions;
 mod run_rows;
 mod schema_automation_provenance;
 mod schema_gatekeeper;
@@ -1166,6 +1167,12 @@ pub use review::*;
 pub use review_guide::*;
 pub use revision_helpers::normalize_priority;
 pub use revision_helpers::*;
+pub use route_decisions::{
+    DEFAULT_ROUTE_DECISION_LIST_LIMIT, MAX_ROUTE_DECISION_LIST_LIMIT, ROUTE_DECISION_SNAPSHOT_RETENTION_DAYS,
+    ROUTE_DECISION_SNAPSHOT_RETENTION_SECS, ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF, ROUTE_LAUNCH_OUTCOME_STARTED,
+    ROUTE_MODE_ENFORCE, ROUTE_MODE_SHADOW, RecordRouteDecisionInput, RecordRouteDecisionOutcome, RouteDecision,
+    RouteDecisionFilter,
+};
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;
 pub use schema_init::table_exists;
 pub use signal_retirement::{ClearResolvedSignal, SignalRetirement};

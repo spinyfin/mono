@@ -1180,6 +1180,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::github_dequeue_identity::migrate_revision_ci_fix_target,
         },
         Migration {
+            id: route_decisions::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: route_decisions::migrate,
+        },
+        Migration {
             id: run_rows::RUN_CONTEXT_SHAPE_MIGRATION_ID.into(),
             legacy_version: None,
             apply: run_rows::migrate_run_context_shape,
@@ -2202,6 +2207,74 @@ mod tests {
                 followup.id
             );
         }
+        drop(dir);
+    }
+
+    #[test]
+    fn route_decisions_migration_creates_table_and_indexes_on_upgrade() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        let expected_indexes = [
+            "idx_route_decisions_execution_id",
+            "idx_route_decisions_decided_at",
+            "idx_route_decisions_snapshot_retention",
+        ];
+        {
+            let conn = db.connect().unwrap();
+            assert!(
+                super::super::table_exists(&conn, "route_decisions").unwrap(),
+                "fresh DB must include route_decisions"
+            );
+            conn.execute_batch(&format!(
+                "DROP TABLE route_decisions;
+                 DELETE FROM schema_migrations WHERE id = '{}';",
+                super::super::route_decisions::MIGRATION_ID,
+            ))
+            .unwrap();
+            assert!(!super::super::table_exists(&conn, "route_decisions").unwrap());
+        }
+        drop(db);
+
+        let upgraded = crate::WorkDb::open(path.clone()).unwrap();
+        {
+            let conn = upgraded.connect().unwrap();
+            assert!(
+                super::super::table_exists(&conn, "route_decisions").unwrap(),
+                "opening an older DB must create route_decisions"
+            );
+            for index in expected_indexes {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        [index],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "expected index {index} after upgrade");
+            }
+            let applied: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                    [super::super::route_decisions::MIGRATION_ID],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(applied, 1, "the upgrade must record the named migration");
+        }
+        drop(upgraded);
+
+        // Re-opening must be idempotent and keep the recorded ledger entry.
+        let reopened = crate::WorkDb::open(path).unwrap();
+        let conn = reopened.connect().unwrap();
+        assert!(super::super::table_exists(&conn, "route_decisions").unwrap());
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                [super::super::route_decisions::MIGRATION_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
         drop(dir);
     }
 }
