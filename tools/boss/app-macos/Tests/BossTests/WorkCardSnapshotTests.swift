@@ -1024,6 +1024,23 @@ final class WorkCardSnapshotTests: XCTestCase {
                 }
             ),
             Case(
+                name: "reviewGuideSkipReason",
+                context: review,
+                base: {
+                    var t = Self.makeTask(
+                        id: "task_1",
+                        status: "in_review",
+                        prURL: "https://github.com/x/y/pull/3"
+                    )
+                    t.reviewGuideReadableVersionId = nil
+                    t.reviewGuideSkipReason = nil
+                    return t
+                },
+                mutate: {
+                    var t = $0; t.reviewGuideSkipReason = "No guide: doc-only PR"; return t
+                }
+            ),
+            Case(
                 name: "mergeQueueState",
                 context: done,
                 base: {
