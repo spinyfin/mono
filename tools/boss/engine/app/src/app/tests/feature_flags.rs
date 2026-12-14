@@ -1,6 +1,7 @@
 use super::*;
 use boss_feature_flags::test_support::{self, experiment};
 use boss_feature_flags::{ApplicableDrivers, ExperimentFocus, ExperimentSpec, ExperimentState};
+use boss_protocol::{CreateChoreInput, CreateProductInput};
 
 const LOCAL_FLAG: &str = "local_plain_flag";
 const LOCAL_EXPERIMENT: &str = "local_experiment";
@@ -95,7 +96,12 @@ async fn review_guide_files_rule_set_and_unset_updates_storage_eligibility() {
     let (state, _dir) = test_server_state();
     let db = &state.work_db;
     let product = db
-        .create_product(CreateProductInput::builder().name("Guides").build())
+        .create_product(
+            CreateProductInput::builder()
+                .name("Guides")
+                .repo_remote_url("https://github.com/acme/widget")
+                .build(),
+        )
         .unwrap();
     let task = db
         .create_chore(
