@@ -16,6 +16,7 @@ struct FullRowDisclosureGroupStyle: DisclosureGroupStyle {
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
                         .frame(width: 10, alignment: .center)
+                        .accessibilityHidden(true)
                     configuration.label
                     Spacer(minLength: 0)
                 }

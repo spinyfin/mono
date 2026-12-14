@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 
 @testable import Boss
@@ -621,6 +623,102 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertEqual(DriverPacingOverride.cap(maxWorkers: 6).wireDictionary["max_workers"] as? Int, 6)
         XCTAssertEqual(DriverPacingOverride.disabled.wireDictionary["mode"] as? String, "disabled")
         XCTAssertEqual(DriverPacingOverride.auto.wireDictionary["mode"] as? String, "auto")
+    }
+
+    @MainActor
+    func testFullRowDisclosureTogglesAllLimitsDetailsAndNestedCalculation() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let now = Date(timeIntervalSince1970: 1000)
+            let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+            let agyEntry = try XCTUnwrap(snapshot.entries.first { $0.driver == "agy" })
+            let agyPacing = try XCTUnwrap(snapshot.pacing.first { $0.driver == "agy" })
+
+            let host = NSHostingView(rootView:
+                Form {
+                    DriverQuotaRow(entry: agyEntry, now: now, checking: false, pacing: agyPacing)
+                }
+                .formStyle(.grouped)
+                .frame(width: 600, height: 600)
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 600, height: 600),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.contentView = host
+            host.frame = NSRect(x: 0, y: 0, width: 600, height: 600)
+
+            @MainActor
+            func settle() {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                host.layoutSubtreeIfNeeded()
+                if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                }
+            }
+
+            @MainActor
+            func findDisclosure(labeled target: String, in root: Any) -> NSObject? {
+                AccessibilityTestHelpers.findFirst(in: root) { node in
+                    let role = AccessibilityTestHelpers.role(of: node)
+                    guard role == NSAccessibility.Role.disclosureTriangle.rawValue
+                        || role == NSAccessibility.Role.button.rawValue else { return false }
+                    return AccessibilityTestHelpers.label(of: node) == target
+                }
+            }
+
+            @MainActor
+            func isExpanded(_ node: NSObject) -> Bool {
+                let value = AccessibilityTestHelpers.value(of: node)
+                if let number = value as? NSNumber { return number.boolValue }
+                if let text = value as? String { return text == "expanded" }
+                return false
+            }
+
+            settle()
+
+            let allLimits = try XCTUnwrap(
+                findDisclosure(labeled: "All limits", in: host),
+                "All limits disclosure row should be exposed"
+            )
+            XCTAssertFalse(isExpanded(allLimits))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(allLimits))
+            settle()
+            let allLimitsExpanded = try XCTUnwrap(findDisclosure(labeled: "All limits", in: host))
+            XCTAssertTrue(isExpanded(allLimitsExpanded))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(allLimitsExpanded))
+            settle()
+            let allLimitsCollapsed = try XCTUnwrap(findDisclosure(labeled: "All limits", in: host))
+            XCTAssertFalse(isExpanded(allLimitsCollapsed))
+
+            let details = try XCTUnwrap(
+                findDisclosure(labeled: "Details", in: host),
+                "Details disclosure row should be exposed"
+            )
+            XCTAssertFalse(isExpanded(details))
+            XCTAssertNil(
+                findDisclosure(labeled: "Calculation", in: host),
+                "Nested Calculation disclosure should not exist while Details is collapsed"
+            )
+
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(details))
+            settle()
+            let detailsExpanded = try XCTUnwrap(findDisclosure(labeled: "Details", in: host))
+            XCTAssertTrue(isExpanded(detailsExpanded))
+            XCTAssertNotNil(
+                findDisclosure(labeled: "Calculation", in: host),
+                "Nested Calculation disclosure should appear inside Details"
+            )
+
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(detailsExpanded))
+            settle()
+            let detailsCollapsed = try XCTUnwrap(findDisclosure(labeled: "Details", in: host))
+            XCTAssertFalse(isExpanded(detailsCollapsed))
+            XCTAssertNil(
+                findDisclosure(labeled: "Calculation", in: host),
+                "Nested Calculation disclosure should disappear when Details collapses"
+            )
+        }
     }
 
     private func reading(percent: Double) -> DriverQuotaReading {
