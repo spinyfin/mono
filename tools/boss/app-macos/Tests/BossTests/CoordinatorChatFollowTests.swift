@@ -453,7 +453,17 @@ final class CoordinatorChatFollowTests: XCTestCase {
             if delta > 0 { assertAtTop(scroll) }
         }
         assertAtBottom(scroll)
+        let offsetBeforeComposer = scroll.documentVisibleRect.minY
+        let commandsBeforeComposer = probe.scrollCommands
         fixture.model.draft = String(repeating: "A longer draft grows the composer.\n", count: 12)
+        settle(host)
+        XCTAssertEqual(probe.scrollCommands, commandsBeforeComposer,
+                       "Growing the composer must not issue a scroll command")
+        XCTAssertEqual(scroll.documentVisibleRect.minY, offsetBeforeComposer, accuracy: 1,
+                       "Growing the composer must not move the scroll position")
+        XCTAssertEqual(probe.isFollowing?(), true,
+                       "Growing the composer must preserve tail-follow intent")
+        fixture.stream()
         settle(host)
         assertAtBottom(scroll)
     }

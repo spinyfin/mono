@@ -45,6 +45,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private struct Layout: Equatable {
             let document: CGSize
             let viewport: CGSize
+            let window: CGSize?
         }
 
         private let follow: CoordinatorChatFollowState
@@ -53,7 +54,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private var observers: [NSObjectProtocol] = []
         private var committed: Layout?
         private var scheduled = false
-        private var frameChangedSinceCommit = false
+        private var documentFrameChangedSinceCommit = false
+        private var viewportFrameChangedSinceCommit = false
         private var isLiveScrolling = false
 
         init(follow: CoordinatorChatFollowState) { self.follow = follow }
@@ -69,18 +71,23 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             self.scroll = scroll
             document = scroll?.documentView
             committed = nil
-            frameChangedSinceCommit = false
+            documentFrameChangedSinceCommit = false
+            viewportFrameChangedSinceCommit = false
             isLiveScrolling = false
             follow.setNativeLiveScrolling(false)
             guard let scroll, let document else { return }
-            for view in [document, scroll.contentView] {
-                view.postsFrameChangedNotifications = true
-                observers.append(NotificationCenter.default.addObserver(
-                    forName: NSView.frameDidChangeNotification, object: view, queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.frameChanged() }
-                })
-            }
+            document.postsFrameChangedNotifications = true
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification, object: document, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.documentFrameChanged() }
+            })
+            scroll.contentView.postsFrameChangedNotifications = true
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification, object: scroll.contentView, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.viewportFrameChanged() }
+            })
             scroll.contentView.postsBoundsChangedNotifications = true
             observers.append(NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
@@ -122,7 +129,11 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         private var layout: Layout? {
             guard let scroll, let document else { return nil }
-            return Layout(document: document.frame.size, viewport: scroll.contentView.bounds.size)
+            return Layout(
+                document: document.frame.size,
+                viewport: scroll.contentView.bounds.size,
+                window: scroll.window?.contentLayoutRect.size
+            )
         }
 
         private var currentGeometry: CoordinatorChatScrollGeometry? {
@@ -151,31 +162,43 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             follow.nativeLiveScrolled(geometry)
         }
 
-        private func frameChanged() {
-            frameChangedSinceCommit = true
+        private func documentFrameChanged() {
+            documentFrameChangedSinceCommit = true
+            scheduleIfChanged()
+        }
+
+        private func viewportFrameChanged() {
+            viewportFrameChangedSinceCommit = true
             scheduleIfChanged()
         }
 
         private func scheduleIfChanged() {
-            guard layout != committed || frameChangedSinceCommit, !scheduled else { return }
+            guard layout != committed || documentFrameChangedSinceCommit || viewportFrameChangedSinceCommit,
+                  !scheduled else { return }
             scheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.scheduled = false
-                let frameChanged = self.frameChangedSinceCommit
-                self.frameChangedSinceCommit = false
+                let documentFrameChanged = self.documentFrameChangedSinceCommit
+                self.documentFrameChangedSinceCommit = false
+                self.viewportFrameChangedSinceCommit = false
                 self.recordRestingGeometry()
                 guard let layout = self.layout else { return }
-                if layout == self.committed {
+                let previous = self.committed
+                self.committed = layout
+                let documentChanged = previous.map { layout.document != $0.document } ?? true
+                let windowChanged = previous.map { layout.window != $0.window } ?? false
+                if !documentChanged && !windowChanged {
                     // The document can shrink and grow back before this pass:
                     // a new Textual row first lays out without its text, so a
                     // finished reply briefly measures as its header alone.
                     // The clip view is clamped to the shorter document and
                     // stays there, leaving the reply below the fold even though
-                    // the net size is unchanged. Catch up only in that case.
-                    guard frameChanged, self.currentGeometry?.isAtBottom == false else { return }
+                    // the net size is unchanged. Catch up only in that case;
+                    // ignore sibling chrome resizes (composer, status row, API retry)
+                    // that change only the scroll viewport inside an unchanged window.
+                    guard documentFrameChanged, self.currentGeometry?.isAtBottom == false else { return }
                 }
-                self.committed = layout
                 self.follow.layoutChanged?()
             }
         }

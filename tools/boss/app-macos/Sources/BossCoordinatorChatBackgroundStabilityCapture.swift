@@ -25,9 +25,27 @@ enum BossCoordinatorChatBackgroundStabilityCapture {
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
                 CoordinatorChatItem(id: "child-\(index)", seq: sequence, updatedSeq: sequence,
                     tsMs: started, kind: .toolCall(tool)))))
+            var connectionState = CoordinatorChatConnectionState(
+                authState: .authenticated, cancelRequested: false, lastSeq: sequence,
+                phase: index.isMultiple(of: 2) ? .working : .idle,
+                supportsAsyncTasks: true, supportsBackgroundSubagents: true,
+                agentName: nil, agentVersion: nil, mode: nil, model: nil, sessionId: nil,
+                usage: CoordinatorChatUsage(size: 200_000, used: UInt64(40_000 + index * 120), limitKind: .autoCompact)
+            )
+            if index > 0, index.isMultiple(of: 10) {
+                connectionState.apiRetry = CoordinatorChatApiRetry(
+                    attempt: 1, maxRetries: 5, retryDelayMs: 1_000, message: "Temporary overload"
+                )
+            }
+            model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .state(connectionState)))
         }
         update(0)
         try await Task.sleep(for: .seconds(3))
+        // Exercise the gesture-return-to-bottom path before measuring at-bottom stability.
+        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 300)
+        try await Task.sleep(for: .milliseconds(300))
+        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -10_000)
+        try await Task.sleep(for: .seconds(1))
         recorder.observe()
         var index = 1
         var results: [[String: Any]] = []

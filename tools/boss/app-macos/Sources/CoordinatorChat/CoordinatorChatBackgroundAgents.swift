@@ -302,6 +302,7 @@ struct CoordinatorChatRunningAgentsButton: View {
             Text("· \(label)")
                 .font(.caption)
                 .foregroundStyle(isHovering || isPresented ? Color.primary : Color.secondary)
+                .lineLimit(1)
                 .padding(.horizontal, 4)
                 .padding(.vertical, 1)
                 .background(

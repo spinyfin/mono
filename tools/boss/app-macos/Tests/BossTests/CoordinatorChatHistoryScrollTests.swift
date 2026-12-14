@@ -139,4 +139,110 @@ final class CoordinatorChatHistoryScrollTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
         }
     }
+
+    func testAtBottomStabilityAcrossStateComposerReloadAndGestureReturn() throws {
+        let oldScrollerPreference = UserDefaults.standard.object(forKey: "AppleShowScrollBars")
+        UserDefaults.standard.set("Always", forKey: "AppleShowScrollBars")
+        defer { UserDefaults.standard.set(oldScrollerPreference, forKey: "AppleShowScrollBars") }
+        let fixture = CoordinatorChatFollowFixture(historyCount: 100)
+        fixture.model.draft = ""
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: fixture.model)
+            .environment(\.coordinatorChatRenderProbe, probe))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        scroll.scrollerStyle = .legacy
+        settle(host)
+
+        let workingState = CoordinatorChatConnectionState(
+            authState: .authenticated, cancelRequested: false, lastSeq: fixture.model.lastSeq,
+            phase: .working, supportsAsyncTasks: true, supportsBackgroundSubagents: true,
+            agentName: nil, agentVersion: nil, mode: nil, model: nil, sessionId: nil,
+            usage: CoordinatorChatUsage(size: 200_000, used: 50_000, limitKind: .autoCompact)
+        )
+        let idleState = CoordinatorChatConnectionState(
+            authState: .authenticated, cancelRequested: false, lastSeq: fixture.model.lastSeq,
+            phase: .idle, supportsAsyncTasks: true, supportsBackgroundSubagents: true,
+            agentName: nil, agentVersion: nil, mode: nil, model: nil, sessionId: nil,
+            usage: CoordinatorChatUsage(size: 200_000, used: 52_000, limitKind: .autoCompact)
+        )
+        var retryState = workingState
+        retryState.apiRetry = CoordinatorChatApiRetry(attempt: 1, maxRetries: 5, retryDelayMs: 1000, message: "Overloaded")
+
+        func assertNoMovementDuringNonAppendUpdates(label: String) {
+            let startOffset = scroll.contentView.bounds.minY
+            let startCommands = probe.scrollCommands
+            var observedOffsets = [startOffset]
+            let observer = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scroll.contentView,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated { observedOffsets.append(scroll.contentView.bounds.minY) }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+
+            // .state transitions: working (Stop button) <-> idle, usage, API retry show/clear
+            fixture.model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .state(workingState)))
+            settle(host)
+            fixture.model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .state(idleState)))
+            settle(host)
+            fixture.model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .state(retryState)))
+            settle(host)
+            fixture.model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .state(idleState)))
+            settle(host)
+
+            // Composer growth and clear while following at bottom
+            fixture.model.draft = "Line 1\nLine 2\nLine 3\nLine 4"
+            settle(host)
+            fixture.model.draft = ""
+            settle(host)
+
+            // Snapshot reload with no new tail
+            fixture.model.apply(.fetch(CoordinatorChatFetchOutcome(
+                generation: "fixture-gen-1", items: fixture.model.items, lastSeq: fixture.model.lastSeq,
+                state: idleState, inProgress: nil)), requestId: nil)
+            settle(host)
+
+            XCTAssertEqual(probe.isFollowing?(), true, "\(label): must remain following")
+            XCTAssertEqual(probe.scrollCommands, startCommands, "\(label): non-append updates must not issue scroll commands")
+            XCTAssertEqual(observedOffsets.min(), startOffset, "\(label): offset moved down/up (\(observedOffsets))")
+            XCTAssertEqual(observedOffsets.max(), startOffset, "\(label): offset moved down/up (\(observedOffsets))")
+        }
+
+        // 1. Initial at-bottom stability
+        let initialGap = max(0, (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height)
+            - scroll.contentView.bounds.minY
+        XCTAssertLessThanOrEqual(initialGap, 1, "Bottom marker must land at the scroll edge, not 12pt short")
+        assertNoMovementDuringNonAppendUpdates(label: "initial-bottom")
+
+        // 2. Scroll up into history, then gesture all the way back to the bottom
+        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 300)
+        settle(host)
+        XCTAssertEqual(probe.isFollowing?(), false)
+        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -10_000)
+        settle(host)
+        XCTAssertEqual(probe.isFollowing?(), true)
+        let returnedGap = max(0, (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height)
+            - scroll.contentView.bounds.minY
+        XCTAssertLessThanOrEqual(returnedGap, 1)
+
+        // 3. Post-gesture-return at-bottom stability
+        assertNoMovementDuringNonAppendUpdates(label: "post-gesture-bottom")
+
+        // 4. Subsequent streaming and turn finish still follow to the bottom edge (no 12pt jump)
+        fixture.stream()
+        settle(host)
+        fixture.finish()
+        settle(host)
+        let finalGap = max(0, (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height)
+            - scroll.contentView.bounds.minY
+        XCTAssertEqual(probe.isFollowing?(), true)
+        XCTAssertLessThanOrEqual(finalGap, 1)
+    }
 }
