@@ -27,6 +27,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::probe::ProbeDepth;
+use boss_observation_contracts::ci_observations::MAX_CI_INTERVAL;
 
 /// How long a PR watched only for merge or close goes between probes.
 pub(crate) const SHALLOW_PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -161,26 +162,32 @@ impl ProbeMemory {
         entry.terminal_state = terminal;
     }
 
-    /// Record a failed probe for `url`. Rate-limit rejections and pass-deadline
-    /// deferrals are pass-level budget limits and do not penalize the URL.
-    /// Deterministic / inaccessible errors back off immediately (`5m -> 60m`);
-    /// transient errors leave a 1-failure grace pass on `Full` (2 on `Shallow`,
-    /// and never back off active merges in flight) before backing off.
+    /// Record a failed probe for `url`. Rate-limit rejections, request-level
+    /// auth/query rejections and pass-deadline deferrals are pass-level
+    /// failures and do not penalize the URL.
+    /// Deterministic / inaccessible errors scoped to a PR or repository back
+    /// off immediately (`5m -> 60m`); transient errors leave a 1-failure grace
+    /// pass on `Full` (2 on `Shallow`, and never back off active merges in
+    /// flight) before backing off. A URL with a live CI interest never backs
+    /// off beyond `MAX_CI_INTERVAL`, so a recovered GitHub cannot hold its
+    /// publication for the ordinary 15-minute transient maximum.
     pub(crate) fn observe_error(
         &mut self,
         url: &str,
         err: &str,
         depth: ProbeDepth,
         merge_in_flight: bool,
+        ci_interest: bool,
         now: Instant,
     ) {
-        if crate::poll_metrics::is_rate_limit_error(err) || crate::probe_budget::is_deadline_error(err) {
+        if crate::poll_metrics::is_rate_limit_error(err)
+            || crate::probe_budget::is_deadline_error(err)
+            || crate::probe::is_pass_level_probe_error(err)
+        {
             return;
         }
         let Some(entry) = self.by_url.get_mut(url) else { return };
-        let permanent = crate::probe::is_inaccessible_probe_error(err)
-            || err.starts_with(crate::query_rejection::QUERY_REJECTED)
-            || err.contains("not a canonical GitHub PR URL");
+        let permanent = crate::probe::is_inaccessible_probe_error(err) || err.contains("not a canonical GitHub PR URL");
         if permanent {
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             let delay = boss_backoff::exponential_delay(
@@ -205,15 +212,17 @@ impl ProbeMemory {
             ProbeDepth::Shallow => 2,
         };
         if entry.consecutive_failures > grace {
+            let max = if ci_interest {
+                MAX_CI_INTERVAL
+            } else {
+                Duration::from_secs(TRANSIENT_FAILURE_MAX_SECS)
+            };
             let base = match depth {
                 ProbeDepth::Full => Duration::from_secs(TRANSIENT_FAILURE_BASE_SECS),
                 ProbeDepth::Shallow => SHALLOW_PROBE_INTERVAL,
-            };
-            let delay = boss_backoff::exponential_delay(
-                base,
-                Duration::from_secs(TRANSIENT_FAILURE_MAX_SECS),
-                entry.consecutive_failures - grace - 1,
-            );
+            }
+            .min(max);
+            let delay = boss_backoff::exponential_delay(base, max, entry.consecutive_failures - grace - 1);
             entry.backoff_until = Some(now + delay);
             entry.backoff_permanent = false;
         }
@@ -690,6 +699,7 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
 
     let mut shallow_observed = 0;
     let mut terminal_shallow = HashSet::new();
+    let ci_interests: HashSet<String> = crate::shared_ci::interested_urls(probe).into_iter().collect();
     {
         let mut tiering = state.tiering();
         let memory = &mut tiering.memory;
@@ -697,7 +707,14 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
         for (url, result) in &results {
             match result {
                 Ok(full) => memory.observe_full(url, full, observation.observed_at(url)),
-                Err(err) => memory.observe_error(url, err, ProbeDepth::Full, merging_urls.contains(url), now),
+                Err(err) => memory.observe_error(
+                    url,
+                    err,
+                    ProbeDepth::Full,
+                    merging_urls.contains(url),
+                    ci_interests.contains(url),
+                    now,
+                ),
             }
         }
         for (url, result) in shallow_results {
@@ -734,7 +751,14 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
                     results.insert(url, Ok(*terminal));
                 }
                 Err(err) => {
-                    memory.observe_error(&url, &err, ProbeDepth::Shallow, merging_urls.contains(&url), now);
+                    memory.observe_error(
+                        &url,
+                        &err,
+                        ProbeDepth::Shallow,
+                        merging_urls.contains(&url),
+                        ci_interests.contains(&url),
+                        now,
+                    );
                 }
             }
         }

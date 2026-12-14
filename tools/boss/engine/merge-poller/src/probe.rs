@@ -26,8 +26,45 @@ tokio::task_local! { pub(super) static RATE_LIMIT_REJECTED: std::cell::Cell<bool
 
 pub(crate) const INACCESSIBLE_PROBE_ERROR_PREFIX: &str = "inaccessible GitHub resource:";
 
+/// Prefix for a failure of the request or credentials, not of any one PR.
+///
+/// These errors are pass-level: the poller stops the remaining chunks, does
+/// not record per-URL backoff, and retries every PR on the next pass. A scoped
+/// `FORBIDDEN` / repository `NOT_FOUND`, by contrast, keeps the
+/// [`INACCESSIBLE_PROBE_ERROR_PREFIX`] and its per-URL backoff.
+pub(crate) const PASS_LEVEL_PROBE_ERROR_PREFIX: &str = "pass-level GitHub request failure:";
+
 pub(crate) fn is_inaccessible_probe_error(err: &str) -> bool {
     err.starts_with(INACCESSIBLE_PROBE_ERROR_PREFIX)
+}
+
+/// Whether an error says the request could not be authenticated or executed,
+/// rather than that a particular PR or repository is inaccessible.
+pub(crate) fn is_pass_level_probe_error(err: &str) -> bool {
+    if err.starts_with(PASS_LEVEL_PROBE_ERROR_PREFIX) || err.starts_with(crate::query_rejection::QUERY_REJECTED) {
+        return true;
+    }
+    if is_inaccessible_probe_error(err) {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("bad credentials")
+        || lower.contains("authentication token")
+        || lower.contains("gh auth login")
+        || lower.contains("insufficient_scopes")
+        || lower.contains("required scopes")
+        || lower.contains("requires authentication")
+}
+
+fn pass_level_error_in<T>(results: &HashMap<String, std::result::Result<T, String>>) -> Option<String> {
+    results.values().find_map(|result| {
+        result
+            .as_ref()
+            .err()
+            .filter(|err| is_pass_level_probe_error(err))
+            .cloned()
+    })
 }
 
 type BoxedBatchProbe<'a> = std::pin::Pin<
@@ -470,8 +507,12 @@ impl CommandMergeProbe {
     ///
     /// Chunks are sent one at a time on purpose. The batch is what GitHub
     /// found too heavy, the points the poller spends are shared with every
-    /// other consumer of the token, and a rejected call stops the rest
-    /// ([`RATE_LIMIT_REJECTED`]) instead of being multiplied by concurrency.
+    /// other consumer of the token, and a request-level rejection stops the
+    /// rest instead of being multiplied by concurrency. Rate-limit, auth and
+    /// invalid-query rejections are pass-level failures: their errors carry
+    /// [`PASS_LEVEL_PROBE_ERROR_PREFIX`] (or the query-rejection prefix), every
+    /// remaining chunk receives the same error without being queried, and
+    /// none of the affected PRs is penalised with per-URL backoff.
     pub(crate) async fn probe_chunked(
         &self,
         pr_urls: &[String],
@@ -494,8 +535,13 @@ impl CommandMergeProbe {
                 RATE_LIMIT_REJECTED
                     .scope(std::cell::Cell::new(false), async {
                         let mut out = HashMap::new();
+                        let mut pass_level_failure: Option<String> = None;
                         for chunk in chunks {
                             let deadline = crate::probe_budget::deadline();
+                            if let Some(msg) = &pass_level_failure {
+                                out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
+                                continue;
+                            }
                             if RATE_LIMIT_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
                                 let msg = "GitHub API rate limit exceeded; retrying next pass".to_owned();
                                 out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
@@ -514,6 +560,14 @@ impl CommandMergeProbe {
                             let mut chunk_out = self.probe_batch_with_deadline(chunk, deadline, depth).await;
                             if matches!(depth, ProbeDepth::Full) {
                                 self.enrich_queue_capabilities(&mut chunk_out, deadline).await;
+                            }
+                            if let Some(msg) = pass_level_error_in(&chunk_out) {
+                                tracing::warn!(
+                                    depth = ?depth,
+                                    chunk_size = chunk.len(),
+                                    "merge poller: request-level probe rejection; remaining chunks deferred to next pass",
+                                );
+                                pass_level_failure = Some(msg);
                             }
                             if chunk.iter().all(|url| matches!(chunk_out.get(url), Some(Ok(_)))) {
                                 measurement.complete();
@@ -560,7 +614,9 @@ impl CommandMergeProbe {
             }
             let (left, right) = order.split_at(order.len() / 2);
             let mut out = self.probe_batch_with_deadline(left, deadline, depth).await;
-            if RATE_LIMIT_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
+            if let Some(msg) = pass_level_error_in(&out) {
+                out.extend(right.iter().map(|url| (url.clone(), Err(msg.clone()))));
+            } else if RATE_LIMIT_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
                 out.extend(right.iter().map(|url| {
                     (
                         url.clone(),
@@ -613,7 +669,7 @@ impl CommandMergeProbe {
         );
 
         if tokio::time::Instant::now() >= deadline {
-            let msg = "batched probe fallback budget exhausted; retrying next pass".to_owned();
+            let msg = crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned();
             for url in &order {
                 out.insert(url.clone(), Err(msg.clone()));
             }
@@ -678,14 +734,23 @@ impl CommandMergeProbe {
                     out.extend(crate::query_rejection::reject("probe", &messages, &order));
                     return out;
                 }
-                if let Some(detail) = classify_whole_batch_inaccessible(&stderr, parsed_json.as_ref().ok(), &alias_map)
+                if let Some(classification) =
+                    classify_whole_batch_inaccessible(&stderr, parsed_json.as_ref().ok(), &alias_map)
                 {
+                    let (msg, pass_level) = match classification {
+                        WholeBatchInaccessible::PassLevel(detail) => {
+                            (format!("{PASS_LEVEL_PROBE_ERROR_PREFIX} {detail}"), true)
+                        }
+                        WholeBatchInaccessible::Inaccessible(detail) => {
+                            (format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {detail}"), false)
+                        }
+                    };
                     tracing::warn!(
-                        detail = %detail,
+                        detail = %msg,
+                        pass_level,
                         pr_count = order.len(),
                         "merge poller: batched probe graphql call failed with whole-scope permission/access error; skipping bisection and CLI fallback",
                     );
-                    let msg = format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {detail}");
                     for url in &order {
                         out.insert(url.clone(), Err(msg.clone()));
                     }
@@ -1169,29 +1234,65 @@ fn format_graphql_error_label(error: &serde_json::Value, fallback: &str) -> Stri
     }
 }
 
-fn classify_whole_batch_inaccessible(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WholeBatchInaccessible {
+    /// Request-level auth/credential failure: no per-URL penalty.
+    PassLevel(String),
+    /// The response establishes that the whole chunk is inaccessible.
+    Inaccessible(String),
+}
+
+fn is_request_auth_failure(error: &serde_json::Value) -> bool {
+    let error_type = error.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    let lower = message.to_ascii_lowercase();
+    error_type.eq_ignore_ascii_case("INSUFFICIENT_SCOPES")
+        || lower.contains("bad credentials")
+        || lower.contains("requires authentication")
+        || lower.contains("authentication token")
+        || lower.contains("http 401")
+}
+
+/// Classify a response whose errors leave the whole chunk without a usable
+/// scoped result. `Inaccessible` is only chunk-wide when there is no `data`
+/// object at all, or when the inaccessible error itself is path-less. If a
+/// scoped `FORBIDDEN` is accompanied by an unrelated path-less error, the
+/// scoped error must not condemn healthy repositories: return `None` so the
+/// caller falls through to scoped classification or bisection.
+pub(crate) fn classify_whole_batch_inaccessible(
     stderr: &str,
     body: Option<&serde_json::Value>,
     alias_map: &BatchAliasMap,
-) -> Option<String> {
+) -> Option<WholeBatchInaccessible> {
     let stderr_lower = stderr.to_ascii_lowercase();
     if stderr_lower.contains("http 401")
         || stderr_lower.contains("bad credentials")
         || stderr_lower.contains("authentication token")
         || stderr_lower.contains("gh auth login")
     {
-        return Some(stderr.trim().to_owned());
+        return Some(WholeBatchInaccessible::PassLevel(stderr.trim().to_owned()));
     }
     let body = body?;
     let errors = body.get("errors").and_then(|e| e.as_array())?;
     let has_data = body.get("data").is_some_and(|data| data.is_object());
-    let whole_scope = !has_data || matches!(batch_error_scope(body, alias_map), BatchErrorScope::Whole);
-    if !whole_scope {
-        return None;
-    }
     errors.iter().find_map(|error| {
-        (classify_graphql_error_entry(error, alias_map) == GraphqlErrorClass::Inaccessible)
-            .then(|| format_graphql_error_label(error, "GraphQL resource inaccessible"))
+        if classify_graphql_error_entry(error, alias_map) != GraphqlErrorClass::Inaccessible {
+            return None;
+        }
+        let path = normalize_error_path(error);
+        let scoped_to_known_alias = path
+            .first()
+            .is_some_and(|segment| alias_map.iter().any(|(repo_alias, _)| repo_alias == segment));
+        let pathless = path.is_empty() || path.iter().all(|segment| *segment == "query");
+        if has_data && !pathless {
+            return None;
+        }
+        let label = format_graphql_error_label(error, "GraphQL resource inaccessible");
+        if !scoped_to_known_alias && is_request_auth_failure(error) {
+            Some(WholeBatchInaccessible::PassLevel(label))
+        } else {
+            Some(WholeBatchInaccessible::Inaccessible(label))
+        }
     })
 }
 

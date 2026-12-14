@@ -365,6 +365,8 @@ async fn reconcile_batch_unlocked(
     let probe_results = crate::shared_ci::probe_full_batch_with_lifecycle(probe, &probe_urls, &lifecycle_urls).await;
     if let Some(state) = pass_state {
         let now = tokio::time::Instant::now();
+        let ci_interests: std::collections::HashSet<String> =
+            crate::shared_ci::interested_urls(probe).into_iter().collect();
         let mut tiering = state.tiering();
         for (url, result) in &probe_results {
             match result {
@@ -374,6 +376,7 @@ async fn reconcile_batch_unlocked(
                     err,
                     crate::probe::ProbeDepth::Full,
                     merging_urls.contains(url),
+                    ci_interests.contains(url),
                     now,
                 ),
             }

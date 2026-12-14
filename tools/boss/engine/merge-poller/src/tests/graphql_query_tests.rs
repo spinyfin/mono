@@ -217,9 +217,10 @@ fn selection_mismatch() -> serde_json::Value {
     }]})
 }
 
-/// A query GitHub rejects as invalid costs one call per chunk: no halving,
+/// A query GitHub rejects as invalid costs one call for the pass: no halving,
 /// no per-PR fallback, an error for every PR naming GitHub's message, and a
-/// rejection recorded in the pass trace.
+/// rejection recorded in the pass trace. The remaining chunks are aborted
+/// because the same request-level failure would repeat for each of them.
 #[tokio::test]
 async fn a_rejected_query_is_not_retried_in_halves_or_per_pr() {
     let calls = Calls::default();
@@ -242,7 +243,11 @@ async fn a_rejected_query_is_not_retried_in_halves_or_per_pr() {
 
     let results = pass_probe.probe_batch(&all).await;
 
-    assert_eq!(calls.lock().unwrap().len(), 2, "one query per chunk, nothing more");
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "the rejected query aborts remaining chunks"
+    );
     assert_eq!(results.len(), all.len());
     for url in &all {
         let err = results[url].as_ref().unwrap_err();
@@ -250,8 +255,8 @@ async fn a_rejected_query_is_not_retried_in_halves_or_per_pr() {
         assert!(err.contains("Selections can't be made directly on unions"), "{err}");
     }
     let rejected = state.trace.probe_work("probe_query_rejected");
-    assert_eq!(rejected.attempted, 2);
-    assert_eq!(rejected.deferred, all.len());
+    assert_eq!(rejected.attempted, 1);
+    assert_eq!(rejected.deferred, FULL_PROBE_CHUNK_SIZE);
 }
 
 /// A rejection that arrives with a zero exit status is handled the same way.

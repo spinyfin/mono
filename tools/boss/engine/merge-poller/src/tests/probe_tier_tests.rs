@@ -1070,6 +1070,78 @@ async fn per_url_error_backoff_preserves_single_blip_grace_and_backs_off_inacces
 }
 
 #[tokio::test(start_paused = true)]
+async fn request_level_auth_or_query_rejection_does_not_back_off_prs_and_recovery_probes_all() {
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let _first = row(&db, &mono, 1);
+    let _second = row(&db, &mono, 2);
+    let _third = row(&db, &mono, 3);
+    let merging = row(&db, &mono, 4);
+    db.record_merge_intent(&merging, &pr(4), Some("head-4")).unwrap();
+
+    let probe = TierProbe::new();
+    let auth_error = format!(
+        "{} HTTP 401: Bad credentials",
+        crate::probe::PASS_LEVEL_PROBE_ERROR_PREFIX
+    );
+    for n in 1..=3 {
+        probe.stub.set_err(&pr(n), &auth_error);
+    }
+    probe.stub.set_err(&pr(4), crate::query_rejection::QUERY_REJECTED);
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // One pass sees an auth outage on most PRs and a request-level query
+    // rejection on the merging PR. Neither is evidence about those PRs.
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 3, 4]), HashSet::new()));
+    {
+        let tiering = state.tiering();
+        for n in 1..=4 {
+            assert!(
+                !tiering.memory.is_backed_off_for(&pr(n), n == 4, Instant::now()),
+                "pass-level failure must not back off PR {n}"
+            );
+        }
+    }
+
+    // GitHub recovers: the next pass must probe every PR, including the one
+    // with a merge in flight.
+    for n in 1..=4 {
+        probe.stub.set(&pr(n), PrLifecycleState::Open(OpenPrStatus::clean()));
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    pass(&db, probe.as_ref(), &state).await;
+    assert_eq!(probe.take(), (set_of(&[1, 2, 3, 4]), HashSet::new()));
+}
+
+#[tokio::test]
+async fn fallback_budget_deferral_records_no_backoff() {
+    let url = pr(1);
+    let probe = CommandMergeProbe::new();
+    let results = probe
+        .probe_batch_with_deadline(std::slice::from_ref(&url), Instant::now(), ProbeDepth::Full)
+        .await;
+    let err = results[&url].as_ref().unwrap_err();
+    assert!(
+        crate::probe_budget::is_deadline_error(err),
+        "the fallback-budget branch must use the deadline error marker, got {err}"
+    );
+
+    let now = Instant::now();
+    let mut memory = ProbeMemory::default();
+    let live: HashSet<&str> = [url.as_str()].into_iter().collect();
+    memory.track(&live, now);
+    memory.observe_error(&url, err, ProbeDepth::Full, false, false, now);
+    for elapsed_secs in [1, 60, 600] {
+        assert!(
+            !memory.is_backed_off_for(&url, false, now + Duration::from_secs(elapsed_secs)),
+            "a fallback-budget deferral must not back off the unqueried PR"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn non_retiring_terminal_prs_demote_to_shallow_cadence_until_reopened() {
     let (_dir, db) = open_db();
     let mono = product(&db, "Mono");

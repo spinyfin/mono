@@ -1921,3 +1921,110 @@ async fn whole_response_forbidden_without_data_skips_bisection_and_cli_fallback(
         );
     }
 }
+
+#[test]
+fn whole_batch_inaccessible_ignores_scoped_forbidden_when_a_pathless_error_is_present() {
+    let body = serde_json::json!({
+        "data": {
+            "repo0": { "pr0": { "state": "OPEN" }, "pr1": { "state": "OPEN" } },
+            "repo1": null
+        },
+        "errors": [
+            {
+                "type": "FORBIDDEN",
+                "path": ["repo1"],
+                "message": "Resource protected by organization SAML enforcement."
+            },
+            {
+                "type": "SERVICE_UNAVAILABLE",
+                "message": "Something went wrong while executing your query."
+            }
+        ]
+    });
+
+    assert_eq!(
+        classify_whole_batch_inaccessible("", Some(&body), &two_repo_alias_map()),
+        None,
+        "the scoped FORBIDDEN must not make the healthy repo's PRs inaccessible"
+    );
+}
+
+#[test]
+fn whole_batch_inaccessible_requires_absent_data_or_an_unscoped_inaccessible_error() {
+    let no_data = serde_json::json!({
+        "errors": [{
+            "type": "FORBIDDEN",
+            "path": ["repo1"],
+            "message": "Resource protected by organization SAML enforcement."
+        }]
+    });
+    assert!(matches!(
+        classify_whole_batch_inaccessible("", Some(&no_data), &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::Inaccessible(_))
+    ));
+
+    let pathless = serde_json::json!({
+        "data": { "repo0": { "pr0": { "state": "OPEN" } } },
+        "errors": [{
+            "type": "FORBIDDEN",
+            "message": "Resource protected by organization SAML enforcement."
+        }]
+    });
+    assert!(matches!(
+        classify_whole_batch_inaccessible("", Some(&pathless), &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::Inaccessible(_))
+    ));
+
+    let insufficient_scopes = serde_json::json!({
+        "errors": [{
+            "type": "INSUFFICIENT_SCOPES",
+            "message": "Your token has not been granted the required scopes to execute this query."
+        }]
+    });
+    assert!(matches!(
+        classify_whole_batch_inaccessible("", Some(&insufficient_scopes), &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::PassLevel(_))
+    ));
+}
+
+#[tokio::test]
+async fn request_auth_failure_aborts_remaining_chunks_without_per_url_penalty() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new(move |_args| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"HTTP 401: Bad credentials\n".to_vec(),
+            })
+        })
+    }));
+
+    let urls: Vec<String> = (1..=60)
+        .map(|n| format!("https://github.com/acme/repo/pull/{n}"))
+        .collect();
+    let results = probe.probe_batch_via_graphql(&urls).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "an auth failure must abort the remaining chunks instead of querying them"
+    );
+    assert_eq!(results.len(), urls.len());
+    for url in &urls {
+        let err = results[url].as_ref().unwrap_err();
+        assert!(
+            crate::probe::is_pass_level_probe_error(err),
+            "{url} should carry a pass-level auth error, got {err}"
+        );
+        assert!(
+            !crate::probe::is_inaccessible_probe_error(err),
+            "a request-level auth failure must not be a permanent per-URL error: {err}"
+        );
+    }
+}
