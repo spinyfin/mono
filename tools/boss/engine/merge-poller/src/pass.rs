@@ -1078,7 +1078,8 @@ pub async fn run_one_pass_tracked(
                 .chain(blocked_conflict.iter())
                 .chain(blocked_ci.iter())
                 .chain(blocked_other.iter())
-                .chain(stranded_blocked.iter()),
+                .chain(stranded_blocked.iter())
+                .chain(held_active.iter()),
             &snapshot.results,
         );
     }
@@ -1613,7 +1614,8 @@ pub async fn run_one_pass_tracked(
                 .chain(blocked_conflict.iter())
                 .chain(blocked_ci.iter())
                 .chain(blocked_other.iter())
-                .chain(stranded_blocked.iter()),
+                .chain(stranded_blocked.iter())
+                .chain(awaiting_ci.iter()),
             merge_in_flight.as_ref(),
             Some(&tiering.memory),
         )

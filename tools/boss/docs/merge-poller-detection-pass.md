@@ -150,10 +150,12 @@ taken when the chunk starts, and the bisect fallback runs inside the chunk.
 A chunk that GitHub rejects or that never returns costs its own PRs only: the
 chunks after it are still sent. A chunk reached with its allowance already
 spent is deferred, and its PRs sort to the front of the next pass. A rate-limit
-rejection stops the rest of the call. So does a request-level auth or
-invalid-query rejection: those are pass-level failures, so the remaining
-chunks receive the same error without being queried and no PR earns per-URL
-backoff for them.
+rejection always stops the rest of the call, and an invalid-query rejection is
+always a non-retried request failure. With `merge_poller_error_backoff` on, a
+request-level auth failure is also pass-level: the remaining chunks receive
+the same error without being queried and no PR earns per-URL backoff. With the
+flag off, auth failures use the pre-#4818 bisection/CLI path and later chunks
+remain eligible, while the rate-limit and invalid-query safeguards stay on.
 
 The snapshot the walks write from ages from when the oldest contributing
 chunk started, not from when the last chunk finished. If later chunks run
@@ -168,19 +170,36 @@ row that had gone shallow is noticed and the next pass promotes it.
 
 ## Error backoff, CI demotion, and detection latency
 
-These constants ride the `merge_poller_error_backoff` flag (default on).
-Turning the flag off restores the previous behaviour: no per-URL backoff, no
-15-minute idle dequeue throttle, no CI-only Hot-to-Cold demotion, no 60-minute
-terminal recheck, and stranded-blocked merged/closed rows stay listed until
-another path retires them.
+These constants and the related transport fallback ride the
+`merge_poller_error_backoff` flag (default on). Turning the flag off restores
+the pre-#4818 behaviour they replaced:
 
-| Constant                         |                 Value | Why                                                                                                                                                                                                                                                                                                                         |
-| -------------------------------- | --------------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Transient backoff                |        120 s → 15 min | One failed full probe is a grace pass, so a single 502 adds no latency. The next failure waits two missed 60 s passes, then doubles to 15 minutes so a prolonged GitHub incident does not re-query the same URLs every minute.                                                                                              |
-| Permanent / inaccessible backoff |        5 min → 60 min | Inaccessible (SAML, FORBIDDEN, missing repo) is deterministic. Five minutes is soon enough to recover from a SAML flap; the 60-minute cap is one recheck an hour.                                                                                                                                                           |
-| Idle dequeue throttle            |                15 min | GitHub `updatedAt` already covers "something changed". Re-querying dequeue timelines for idle PRs every pass was the bulk of `merge_poller.merge_queue` traffic. Fifteen minutes is long enough to drop that bulk and still catch a dequeue that `updatedAt` missed.                                                        |
-| Terminal merged recheck          |                60 min | Applies only to rows the sweep has confirmed are staying listed on purpose (refused non-default base, or a human-driven closed card). A merged PR does not un-merge; this is a safety net, not a retry of a failed retirement. A merged/closed row whose `complete_merged_transition` merely failed stays on the full tier. |
-| CI-only Hot → Cold               | 40 s → 180 s adaptive | A clean, in-flight, non-merging PR that already has a `CiObservations` subscriber is demoted on the adaptive schedule so `PrPollSchedule` does not duplicate the shared-CI timer. Unsubscribed CI, conflicts, and merges in flight stay Hot.                                                                                |
+- no per-URL error backoff, terminal demotion, 15-minute idle dequeue
+  throttling, CI-only Hot-to-Cold demotion, or 60-minute terminal recheck;
+- stranded-blocked merged/closed rows stay listed until another path retires
+  them;
+- request-level auth failures no longer abort the remaining chunks, and
+  bisection/individual fallback reaches the old `gh pr view` CLI path instead
+  of resolving a scoped `NOT_FOUND` / `FORBIDDEN` directly from the batch
+  error body;
+- the rate-limit and invalid-query safeguards that predate #4818 stay active.
+
+This is not a blanket rollback of #4818: the merge-queue capability lookup
+backoff in `queue_capability.rs` is independent and remains active with the
+flag off.
+
+Closed-unmerged rows are intentionally retained only when the close path
+skips them (`human_driven`). A non-default base alone is not a retention
+reason for a close: the close path deliberately skips the base refusal and
+retries retirement, so a failed close stays on the full tier.
+
+| Constant                         |                 Value | Why                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------------- | --------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Transient backoff                |        120 s → 15 min | One failed full probe is a grace pass, so a single 502 adds no latency. The next failure waits two missed 60 s passes, then doubles to 15 minutes so a prolonged GitHub incident does not re-query the same URLs every minute.                                                                                                                                                                                                                    |
+| Permanent / inaccessible backoff |        5 min → 60 min | Inaccessible (SAML, FORBIDDEN, missing repo) is deterministic. Five minutes is soon enough to recover from a SAML flap; the 60-minute cap is one recheck an hour.                                                                                                                                                                                                                                                                                 |
+| Idle dequeue throttle            |                15 min | GitHub `updatedAt` already covers "something changed". Re-querying dequeue timelines for idle PRs every pass was the bulk of `merge_poller.merge_queue` traffic. Fifteen minutes is long enough to drop that bulk and still catch a dequeue that `updatedAt` missed.                                                                                                                                                                              |
+| Terminal merged recheck          |                60 min | Applies only to rows the sweep has confirmed are staying listed on purpose (a merged PR refused on a non-default base, or a human-driven closed card). A merged PR does not un-merge; this is a safety net, not a retry of a failed retirement. A merged/closed row whose retirement merely failed stays on the full tier; a closed-unmerged row with a non-default base is retried because the close path deliberately ignores the base refusal. |
+| CI-only Hot → Cold               | 40 s → 180 s adaptive | A clean, in-flight, non-merging PR that already has a `CiObservations` subscriber is demoted on the adaptive schedule so `PrPollSchedule` does not duplicate the shared-CI timer. Unsubscribed CI, conflicts, and merges in flight stay Hot.                                                                                                                                                                                                      |
 
 `CiObservations` itself doubles 30 s → 60 s → 120 s → 240 s (`MAX_CI_INTERVAL`)
 while the check rollup is unchanged, and resets to 30 s on progress. That is
@@ -192,8 +211,12 @@ has been demoted, detection waits on `CiObservations`. If CI completes just
 after a poll that has already reached `MAX_CI_INTERVAL`, the next observation
 is 240 s later. The 85-PR representative load measures the best case of this
 path (PR 42 settling at t = 195 s, while 60 s full sweeps still probe it).
-`shallow_tier_ci_settles_within_max_interval_after_backoff_has_grown` asserts
-the 240 s bound. Compare production `merge_poller.*` GitHub metrics before and
+`shallow_tier_ci_settles_within_max_interval_after_backoff_has_grown` drives
+the integrated `run_one_pass_tracked` / `probe_by_tier` path with the PR's
+product outside the active set, proves an intermediate full sweep does not
+full-probe it, advances to the timer `CiObservations::next_due` reports, and
+settles the row on that keyed wake. It asserts the exact 240 s bound from CI
+completion. Compare production `merge_poller.*` GitHub metrics before and
 after deploy for a before/after view of call volume.
 
 Every pass logs one `merge poller: probe tiers` line at `info`:
