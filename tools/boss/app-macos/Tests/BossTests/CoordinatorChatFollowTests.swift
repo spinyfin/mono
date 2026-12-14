@@ -569,11 +569,15 @@ final class CoordinatorChatFollowTests: XCTestCase {
         // Resizing a long lazy transcript takes several layout and queued
         // follow passes. Wait for stable geometry before checking the edge.
         let started = Date()
-        let deadline = started.addingTimeInterval(5)
         var previous: NSRect?
         var stableTurns = 0
         var samples: [String] = []
         settle(host, legacyScrollers: true)
+        // The first render took 5.57s in CI before even producing a sample.
+        // Give convergence its own window after mounting/measuring the tables;
+        // the Bazel test timeout still bounds the complete rendering workload.
+        let initialLayoutDuration = Date().timeIntervalSince(started)
+        let deadline = Date().addingTimeInterval(5)
         repeat {
             settle(host, legacyScrollers: true, delay: 0.02)
             host.layoutSubtreeIfNeeded()
@@ -584,6 +588,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
             previous = geometry
             samples.append("\(Date().timeIntervalSince(started))s: \(geometry), host=\(host.frame), stable=\(stableTurns)")
         } while stableTurns < 3 && Date() < deadline
+        print("TABLE_LAYOUT initial=\(initialLayoutDuration)s total=\(Date().timeIntervalSince(started))s samples=\(samples.count) stable=\(stableTurns)")
         XCTAssertEqual(stableTurns, 3,
                        "Rendered transcript layout did not settle. Samples: \(samples.joined(separator: "; "))",
                        file: file, line: line)
