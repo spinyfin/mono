@@ -228,6 +228,16 @@ extension ChatViewModel {
         engine.sendGetEngineHealth()
     }
 
+    /// User-initiated resume from the `github_traffic_paused` health-banner
+    /// issue. Unsets `github_api_traffic` the same way `bossctl github resume`
+    /// does, so the button does not leave a stored override. Re-polls
+    /// `get_engine_health` so the banner can clear without waiting for
+    /// the next reconnect.
+    func resumeGitHubTraffic() {
+        _ = unsetFeatureFlag(name: "github_api_traffic")
+        engine.sendGetEngineHealth()
+    }
+
     /// Toggle the global automation pause. Drives the same
     /// `SetAutomationPaused` RPC `bossctl automation pause` /
     /// `bossctl automation resume` use; the engine owns the state and
