@@ -78,16 +78,6 @@ pub(crate) fn deferral_source_proposal_and_finding(source_key: &str) -> Option<(
 /// stays a single well-formed line.
 pub(crate) use boss_protocol::sanitize_marker_field;
 
-/// Historical marker for legacy test fixtures.
-#[cfg(test)]
-fn marker_line(summary: &str, reason: &str) -> String {
-    DeferredScopeProposalPayload::builder()
-        .summary(summary)
-        .reason(reason)
-        .build()
-        .marker_line()
-}
-
 /// Historical marker naming one review finding in legacy test fixtures.
 #[cfg(test)]
 pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
@@ -705,46 +695,24 @@ mod tests {
     }
 
     #[test]
-    fn legacy_marker_helpers_delegate_to_protocol_formatter_and_roundtrip() {
-        let summary = "  wire \"third\"\n\tdata   source ";
-        let reason = "needs\n\"new\"  pipeline";
-        let finding = "  F-9 \"scope\"\tcheck ";
-
-        let plain = marker_line(summary, reason);
-        let expected_plain = DeferredScopeProposalPayload {
-            category: None,
-            blocker_kind: None,
-            question: None,
-            unblock_condition: None,
-            finding: None,
-            summary: summary.to_owned(),
-            reason: reason.to_owned(),
+    fn legacy_markers_roundtrip_sanitized_fields_without_warnings() {
+        for finding in [None, Some("  F-9 \"scope\"\tcheck ")] {
+            let marker = DeferredScopeProposalPayload::builder()
+                .summary("  wire \"third\"\n\tdata   source ")
+                .reason("needs\n\"new\"  pipeline")
+                .maybe_finding(finding)
+                .build()
+                .marker_line();
+            let parsed = detect_deferred_scope_items(&marker);
+            assert_eq!(parsed.len(), 1);
+            assert!(parsed[0].is_well_formed(), "warning: {:?}", parsed[0].parse_warning);
+            let (summary, reason) = summary_and_reason(&parsed[0].marker_line);
+            assert_eq!(summary.as_deref(), Some("wire 'third' data source"));
+            assert_eq!(reason.as_deref(), Some("needs 'new' pipeline"));
+            assert_eq!(
+                marker_finding_id(&parsed[0].marker_line).as_deref(),
+                finding.map(|_| "F-9 'scope' check")
+            );
         }
-        .marker_line();
-        assert_eq!(plain, expected_plain);
-
-        let with_finding = finding_marker_line(summary, reason, finding);
-        let expected_with_finding = DeferredScopeProposalPayload {
-            category: None,
-            blocker_kind: None,
-            question: None,
-            unblock_condition: None,
-            finding: Some(finding.to_owned()),
-            summary: summary.to_owned(),
-            reason: reason.to_owned(),
-        }
-        .marker_line();
-        assert_eq!(with_finding, expected_with_finding);
-
-        let parsed = detect_deferred_scope_items(&with_finding);
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed[0].is_well_formed(), "warning: {:?}", parsed[0].parse_warning);
-        let (parsed_summary, parsed_reason) = summary_and_reason(&parsed[0].marker_line);
-        assert_eq!(parsed_summary.as_deref(), Some("wire 'third' data source"));
-        assert_eq!(parsed_reason.as_deref(), Some("needs 'new' pipeline"));
-        assert_eq!(
-            marker_finding_id(&parsed[0].marker_line).as_deref(),
-            Some("F-9 'scope' check")
-        );
     }
 }

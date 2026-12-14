@@ -16,7 +16,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          still recorded as an audit line on the origin and are never dropped and never \
          auto-create a task — restoring the previous auto-created follow-up task would \
          violate the no-task contract, so off retains the declaration without creating \
-         work.",
+         work. The independent major_deferred_scope_owner_gate remains active.",
     category: "attentions",
     default_enabled: true,
     capability_id: None,

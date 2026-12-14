@@ -1068,8 +1068,8 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
 ///   decision request on the origin when `blocker_kind == OwnerDecision`).
 ///
 /// When classified routing is off, the declaration is still recorded as an
-/// audit line on the origin and is never dropped and never auto-creates a
-/// task, candidate, or origin gap.
+/// audit line on the origin. The independent major-deferral owner gate still
+/// raises qualifying owner questions; otherwise no task, candidate, or gap is created.
 ///
 /// A durable `[deferred-scope] epoch …: summary="…" reason="…"` audit line is
 /// appended to the work item's description (best-effort, after commit — see
@@ -1146,18 +1146,13 @@ fn apply_deferred_scope(
     }
 
     if !flags.deferred_scope_classified_routing {
-        let item = crate::deferred_scope::DeferredScopeItem {
-            marker_line,
-            parse_warning: None,
-        };
-        let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         return Ok(ApplyDecision::Applied(
             ApplyOutcome::builder()
                 .applied_ref(execution.work_item_id)
                 .decision_reason(
                     "Recorded deferred-scope declaration; classified routing is off so no task, candidate, or origin gap was created",
                 )
-                .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
+                .post_commit_audit_line(audit_line)
                 .pending_events(pending_events)
                 .build(),
         ));
