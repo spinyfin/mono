@@ -1233,6 +1233,32 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "work_item_cost_report",
         },
         TagCase {
+            label: "WorkItemHistory",
+            event: FrontendEvent::WorkItemHistory {
+                history: Box::new(
+                    crate::WorkItemHistory::builder()
+                        .work_item_id("wrk_1")
+                        .root_work_item_id("wrk_1")
+                        .short_id(42)
+                        .generated_at_epoch_s(1_790_000_000)
+                        .kind("task")
+                        .name("Test task")
+                        .summary(
+                            crate::WorkItemHistorySummary::builder()
+                                .cost(task_cost_report())
+                                .current_status("in_review")
+                                .revision_count(0)
+                                .run_count(1)
+                                .created_at_epoch_s(1_789_999_000)
+                                .elapsed_secs(1_000)
+                                .build(),
+                        )
+                        .build(),
+                ),
+            },
+            expected_tag: "work_item_history",
+        },
+        TagCase {
             label: "CostWindowReport",
             event: FrontendEvent::CostWindowReport {
                 report: window_cost_report(),
@@ -2433,6 +2459,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::StuckReport { .. }
         | FrontendEvent::FindingDispositionReport { .. }
         | FrontendEvent::WorkItemCostReport { .. }
+        | FrontendEvent::WorkItemHistory { .. }
         | FrontendEvent::CostWindowReport { .. }
         | FrontendEvent::TopCostConsumers { .. }
         | FrontendEvent::TokenUsageRows { .. }

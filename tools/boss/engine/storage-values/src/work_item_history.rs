@@ -1,0 +1,255 @@
+//! Owned snapshot values read from `work-db` for pure work-item history
+//! assembly in `boss-work-item-history`.
+
+use crate::CostRunRecord;
+
+/// Complete raw database snapshot for one work item's revision family and
+/// bound PR. All timestamp fields remain in their stored string form so the
+/// pure assembly crate can normalize them uniformly and treat missing or
+/// malformed legacy values as unknown without fabricating timestamps.
+#[derive(Debug, Clone, Default, PartialEq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct WorkItemHistorySnapshot {
+    pub requested_work_item_id: String,
+    pub root: HistoryTaskRecord,
+    #[builder(default)]
+    pub revisions: Vec<HistoryTaskRecord>,
+    pub source_automation_name: Option<String>,
+    #[builder(default)]
+    pub executions: Vec<HistoryExecutionRecord>,
+    #[builder(default)]
+    pub runs: Vec<HistoryRunRecord>,
+    #[builder(default)]
+    pub audit_rows: Vec<HistoryAuditRow>,
+    #[builder(default)]
+    pub review_verdicts: Vec<HistoryReviewVerdictRecord>,
+    #[builder(default)]
+    pub guide_versions: Vec<HistoryGuideVersionRecord>,
+    #[builder(default)]
+    pub guide_failed_attempts: Vec<HistoryGuideFailedAttemptRecord>,
+    #[builder(default)]
+    pub operator_questions: Vec<HistoryOperatorQuestionRecord>,
+    #[builder(default)]
+    pub attention_items: Vec<HistoryAttentionItemRecord>,
+    #[builder(default)]
+    pub attention_groups: Vec<HistoryAttentionGroupRecord>,
+    #[builder(default)]
+    pub decisions: Vec<HistoryDecisionRecord>,
+    pub pr_family_opened_at: Option<String>,
+    #[builder(default)]
+    pub cost_records: Vec<CostRunRecord>,
+    #[builder(default)]
+    pub cost_revisions_included: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryTaskRecord {
+    pub id: String,
+    pub short_id: Option<i64>,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub blocked_reason: Option<String>,
+    pub parent_task_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+    pub deleted_at: Option<String>,
+    pub archived_at: Option<String>,
+    pub archived_by: Option<String>,
+    pub archived_reason: Option<String>,
+    pub created_via: String,
+    pub pr_url: Option<String>,
+    pub pr_head_sha: Option<String>,
+    pub ci_required_state: Option<String>,
+    pub ci_required_detail: Option<String>,
+    pub external_ref_kind: Option<String>,
+    pub external_ref_canonical_id: Option<String>,
+    pub external_ref_raw: Option<String>,
+    pub external_ref_upstream_title: Option<String>,
+    pub origin_task_short_id: Option<i64>,
+    pub origin_pr_number: Option<i64>,
+    pub source_automation_id: Option<String>,
+    pub doc_path: Option<String>,
+    pub doc_repo_remote_url: Option<String>,
+    pub doc_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryExecutionRecord {
+    pub id: String,
+    pub work_item_id: String,
+    pub owner_task_id: Option<String>,
+    pub kind: String,
+    pub status: String,
+    pub driver: Option<String>,
+    pub model: Option<String>,
+    pub run_done_outcome: Option<String>,
+    pub terminal_cause: Option<String>,
+    pub last_error: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_head_before: Option<String>,
+    pub pr_head_after: Option<String>,
+    pub revision_stop_contributed_head: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryRunRecord {
+    pub id: String,
+    pub execution_id: String,
+    pub work_item_id: String,
+    pub execution_kind: String,
+    pub status: String,
+    pub driver: Option<String>,
+    pub model: Option<String>,
+    pub error_text: Option<String>,
+    pub result_summary: Option<String>,
+    pub transcript_path: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryAuditRow {
+    pub id: i64,
+    pub work_item_id: String,
+    pub property: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+    pub actor: String,
+    pub changed_at: String,
+    pub basis: String,
+    #[builder(default)]
+    pub age_is_lower_bound: bool,
+    pub reason_code: Option<String>,
+    pub detail: Option<String>,
+    pub operation_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub failure_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryReviewVerdictRecord {
+    pub id: String,
+    pub execution_id: String,
+    pub work_item_id: String,
+    pub batch_id: Option<String>,
+    pub head_sha: Option<String>,
+    #[builder(default)]
+    pub findings_count: i64,
+    #[builder(default)]
+    pub revision_warranted: bool,
+    pub gate_outcome: String,
+    pub revision_task_id: Option<String>,
+    pub reviewer_role: Option<String>,
+    pub reviewer_driver: Option<String>,
+    pub reviewer_model: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryGuideVersionRecord {
+    pub id: String,
+    pub series_id: String,
+    pub comparison_id: String,
+    pub attempt_id: String,
+    pub pr_url: String,
+    pub head_sha: Option<String>,
+    pub driver: Option<String>,
+    pub model: Option<String>,
+    pub execution_id: Option<String>,
+    pub prompt_version: String,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryGuideFailedAttemptRecord {
+    pub id: String,
+    pub series_id: String,
+    pub comparison_id: String,
+    pub pr_url: String,
+    pub head_sha: Option<String>,
+    pub driver: Option<String>,
+    pub model: Option<String>,
+    pub execution_id: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryOperatorQuestionRecord {
+    pub id: String,
+    pub work_item_id: String,
+    pub execution_id: Option<String>,
+    pub status: String,
+    pub question_json: String,
+    pub answer_json: Option<String>,
+    pub answered_by: Option<String>,
+    pub withdrawn_reason: Option<String>,
+    pub created_at: String,
+    pub answered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryAttentionItemRecord {
+    pub id: String,
+    pub work_item_id: String,
+    pub execution_id: Option<String>,
+    pub kind: String,
+    pub status: String,
+    pub title: String,
+    pub converted_task_id: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryAttentionGroupRecord {
+    pub id: String,
+    pub short_id: Option<i64>,
+    pub work_item_id: String,
+    pub kind: String,
+    pub state: String,
+    #[builder(default)]
+    pub member_count: i64,
+    #[builder(default)]
+    pub answered_count: i64,
+    pub dismissed_reason: Option<String>,
+    pub produced_artifact_kind: Option<String>,
+    pub produced_artifact_ref: Option<String>,
+    pub created_at: String,
+    pub actioned_at: Option<String>,
+    pub dismissed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct HistoryDecisionRecord {
+    pub id: String,
+    pub short_id: Option<i64>,
+    pub work_item_id: String,
+    pub source: String,
+    pub kind: String,
+    pub status: String,
+    pub title: String,
+    pub actor: Option<String>,
+    pub detail: Option<String>,
+    pub created_at: String,
+    pub answered_at: Option<String>,
+}

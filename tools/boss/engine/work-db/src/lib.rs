@@ -977,6 +977,7 @@ mod updates;
 mod wait_diagnostics;
 mod wait_root;
 pub mod work_dependencies;
+mod work_item_history;
 mod workitems;
 
 // ---- local re-exports ----
@@ -1176,6 +1177,7 @@ pub use spoke_projection::{
 };
 pub use sweep_reads::{TaskWaitLabel, TerminalExecutionRef};
 pub use task_status_audit::RECONCILIATION_PROPERTY;
+pub use task_status_audit::ReviewGuideViewedObservation;
 pub use task_targets::*;
 pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMergeIntentInsertInput};
 pub use trunk_merge_intents::{

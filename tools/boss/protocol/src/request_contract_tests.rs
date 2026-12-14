@@ -791,6 +791,7 @@ R::GetTopCostConsumers { .. } => bulk_read(WorkerAccess::Coordinator, Progressio
 R::GetWorkItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetWorkItemByShortId { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetWorkItemCostReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetWorkItemHistory { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetWorkRuntimePatch { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetWorkTree { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetWorkerContext { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),

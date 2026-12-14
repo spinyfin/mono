@@ -12,6 +12,7 @@ boss-execution-runner = { path = "../execution-runner" }
 boss-execution-contracts = { path = "../execution-contracts" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-work-db = { path = "../work-db" }
+boss-work-item-history = { path = "../work-item-history" }
 boss-task-scope = { path = "../task-scope" }
 boss-usage-report = { path = "../usage-report" }
 anyhow = { workspace = true }

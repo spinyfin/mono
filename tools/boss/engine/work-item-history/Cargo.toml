@@ -1,0 +1,12 @@
+[package]
+name = "boss-work-item-history"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-cost-report = { path = "../cost-report" }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-protocol = { path = "../../protocol" }
+chrono = { workspace = true }
+serde_json = { workspace = true }

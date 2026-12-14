@@ -55,6 +55,7 @@ APP_DEPS = [
     "//tools/boss/engine/utility-model",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",
+    "//tools/boss/engine/work-item-history",
     "//tools/boss/engine/worker-policy",
     "//tools/boss/gh_telemetry",
     "//tools/boss/github",

@@ -1290,6 +1290,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: task_status_audit::migrate_deferred,
         },
         Migration {
+            id: task_status_audit::HISTORY_OBSERVATION_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: task_status_audit::migrate_history_observations,
+        },
+        Migration {
             id: parking::MIGRATION_ID.into(),
             legacy_version: None,
             apply: parking::migrate,

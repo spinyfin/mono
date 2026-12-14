@@ -237,6 +237,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| work_items::handle_get_work_item_by_short_id(ctx, r))
         }
         r @ FrontendRequest::GetWorkItemCostReport { .. } => on_heap(|| cost::handle_get_work_item_cost_report(ctx, r)),
+        r @ FrontendRequest::GetWorkItemHistory { .. } => on_heap(|| history::handle_get_work_item_history(ctx, r)),
         r @ FrontendRequest::GetWorkRuntimePatch { .. } => {
             on_heap(|| work_items::handle_get_work_runtime_patch(ctx, r))
         }

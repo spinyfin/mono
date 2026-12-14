@@ -6,6 +6,10 @@ pub(super) const MIGRATION_ID: &str = "20261029_0314_task_status_audit";
 pub(super) const DEFERRED_MIGRATION_ID: &str = "20261112_1900_task_deferred_audit";
 pub(super) const EXECUTION_ABANDON_MIGRATION_ID: &str = "20261118_1530_execution_abandon_audit";
 pub(super) const PR_OBSERVATION_MIGRATION_ID: &str = "20261121_1651_task_pr_observation_audit";
+pub(super) const HISTORY_OBSERVATION_MIGRATION_ID: &str = "20261214_1920_task_history_observations";
+
+/// `task_status_audit.property` recorded when a person opens a review guide.
+pub const REVIEW_GUIDE_VIEWED_PROPERTY: &str = "review_guide_viewed";
 
 /// `task_status_audit.property` of a `work_executions` transition to
 /// `abandoned`. `old_value` is the execution's previous status, `new_value` is
@@ -396,8 +400,65 @@ pub(super) fn migrate_deferred(conn: &Connection) -> Result<()> {
     install_property_triggers(conn, "deferred")
 }
 
-/// Owner deferral and PR polling do not change the report's task-state age.
-pub(crate) const REPORT_IGNORED_PROPERTIES: &str = "('deferred','pr_mergeable_state','ci_required_state')";
+/// Owner deferral, PR/history observations, and guide views do not change the
+/// report's task-state age.
+pub(crate) const REPORT_IGNORED_PROPERTIES: &str =
+    "('deferred','pr_mergeable_state','ci_required_state','pr_url','pr_head_sha','deleted_at','review_guide_viewed')";
+
+/// Record PR binding, PR head updates, and soft-delete/restore transitions for
+/// unified work-item history. Does not backfill legacy rows with synthetic
+/// timestamps: existing rows with unknown transition times remain unknown.
+pub(super) fn migrate_history_observations(conn: &Connection) -> Result<()> {
+    for property in ["pr_url", "pr_head_sha", "deleted_at"] {
+        install_non_null_insert_property_triggers(conn, property)?;
+    }
+    Ok(())
+}
+
+/// Like [`install_property_triggers`], but only fires the INSERT trigger when
+/// `NEW.<property> IS NOT NULL` so ordinary task creation does not emit empty
+/// placeholder rows.
+fn install_non_null_insert_property_triggers(conn: &Connection, property: &str) -> Result<()> {
+    let enriched = crate::schema_init::table_has_column(conn, "task_status_audit", "operation_id")?;
+    let (columns, values) = if enriched {
+        (
+            ", operation_id, reason_code".to_owned(),
+            format!(
+                ", (SELECT operation_id FROM task_status_audit_operation),
+                COALESCE((SELECT reason_code FROM task_status_audit_context),
+                    (SELECT substr(b, 1, instr(b || ' ', ' ') - 1)
+                     FROM (SELECT COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}') AS b)))"
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS task_status_audit_update_{property}
+         AFTER UPDATE OF {property} ON tasks
+         WHEN OLD.{property} IS NOT NEW.{property}
+         BEGIN
+            INSERT INTO task_status_audit
+                (work_item_id, property, old_value, new_value, actor, changed_at, basis{columns})
+            VALUES (NEW.id, '{property}', OLD.{property}, NEW.{property},
+                COALESCE((SELECT actor FROM task_status_audit_context), NEW.last_status_actor),
+                strftime('%s','now'),
+                COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'){values});
+         END;
+         CREATE TRIGGER IF NOT EXISTS task_status_audit_insert_{property}
+         AFTER INSERT ON tasks
+         WHEN NEW.{property} IS NOT NULL
+         BEGIN
+            INSERT INTO task_status_audit
+                (work_item_id, property, old_value, new_value, actor, changed_at, basis{columns})
+            VALUES (NEW.id, '{property}', NULL, NEW.{property},
+                COALESCE((SELECT actor FROM task_status_audit_context), NEW.last_status_actor),
+                strftime('%s','now'),
+                COALESCE((SELECT basis FROM task_status_audit_context), '{UNATTRIBUTED_WRITE}'){values});
+         END;"
+    ))?;
+    Ok(())
+}
 
 /// Record PR observations so progression can age the condition itself rather
 /// than the last unrelated task edit. Existing observations have unknown age.
@@ -571,6 +632,40 @@ impl WorkDb {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    /// Record a durable review-guide view observation in `task_status_audit`.
+    /// Best-effort from the caller's perspective so viewing a guide never
+    /// fails because of an audit error.
+    pub fn record_review_guide_viewed(&self, obs: &ReviewGuideViewedObservation<'_>) -> Result<()> {
+        let conn = self.connect()?;
+        let payload = serde_json::json!({
+            "version_id": obs.version_id,
+            "series_id": obs.series_id,
+            "comparison_id": obs.comparison_id,
+            "pr_url": obs.pr_url,
+            "head_sha": obs.head_sha,
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO task_status_audit
+                (work_item_id, property, new_value, actor, changed_at, basis, reason_code)
+             VALUES (?1, ?2, ?3, ?4, strftime('%s','now'), 'handle_get_review_guide_content', 'review_guide_opened')",
+            params![obs.root_task_id, REVIEW_GUIDE_VIEWED_PROPERTY, payload, obs.actor],
+        )?;
+        Ok(())
+    }
+}
+
+/// Parameters for [`WorkDb::record_review_guide_viewed`].
+#[derive(Debug, Clone, Copy, bon::Builder)]
+pub struct ReviewGuideViewedObservation<'a> {
+    pub root_task_id: &'a str,
+    pub version_id: &'a str,
+    pub series_id: &'a str,
+    pub comparison_id: &'a str,
+    pub pr_url: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+    pub actor: &'a str,
 }
 
 /// Install the triggers that record every change to `tasks.<property>`.

@@ -1,0 +1,612 @@
+//! Snapshot queries for unified chronological work-item history assembly.
+//!
+//! All reads are scoped to a work item's revision family (its chain root plus
+//! every revision in the chain, including soft-deleted revisions) and its
+//! bound PR. Timestamp normalization, event synthesis, and deterministic
+//! ordering live in the pure `boss-work-item-history` crate.
+
+use std::collections::HashSet;
+
+use anyhow::{Result, bail};
+use boss_engine_storage_values::work_item_history::{
+    HistoryAttentionGroupRecord, HistoryAttentionItemRecord, HistoryAuditRow, HistoryDecisionRecord,
+    HistoryExecutionRecord, HistoryGuideFailedAttemptRecord, HistoryGuideVersionRecord, HistoryOperatorQuestionRecord,
+    HistoryReviewVerdictRecord, HistoryRunRecord, HistoryTaskRecord, WorkItemHistorySnapshot,
+};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+
+use crate::WorkDb;
+
+const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason, parent_task_id,
+    created_at, updated_at, completed_at, deleted_at, archived_at, archived_by, archived_reason,
+    created_via, pr_url, pr_head_sha, ci_required_state, ci_required_detail,
+    external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_upstream_title,
+    origin_task_short_id, origin_pr_number, source_automation_id,
+    doc_path, doc_repo_remote_url, doc_branch";
+
+fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
+    Ok(HistoryTaskRecord {
+        id: row.get(0)?,
+        short_id: row.get(1)?,
+        name: row.get(2)?,
+        kind: row.get(3)?,
+        status: row.get(4)?,
+        blocked_reason: row.get(5)?,
+        parent_task_id: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        completed_at: row.get(9)?,
+        deleted_at: row.get(10)?,
+        archived_at: row.get(11)?,
+        archived_by: row.get(12)?,
+        archived_reason: row.get(13)?,
+        created_via: row.get(14)?,
+        pr_url: row.get(15)?,
+        pr_head_sha: row.get(16)?,
+        ci_required_state: row.get(17)?,
+        ci_required_detail: row.get(18)?,
+        external_ref_kind: row.get(19)?,
+        external_ref_canonical_id: row.get(20)?,
+        external_ref_raw: row.get(21)?,
+        external_ref_upstream_title: row.get(22)?,
+        origin_task_short_id: row.get(23)?,
+        origin_pr_number: row.get(24)?,
+        source_automation_id: row.get(25)?,
+        doc_path: row.get(26)?,
+        doc_repo_remote_url: row.get(27)?,
+        doc_branch: row.get(28)?,
+    })
+}
+
+fn placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count).collect::<Vec<_>>().join(", ")
+}
+
+fn load_task(conn: &Connection, id: &str) -> Result<Option<HistoryTaskRecord>> {
+    let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE id = ?1");
+    Ok(conn.query_row(&sql, [id], map_history_task).optional()?)
+}
+
+fn load_tasks(conn: &Connection, ids: &[String]) -> Result<Vec<HistoryTaskRecord>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {TASK_SELECT_COLS} FROM tasks WHERE id IN ({}) ORDER BY created_at ASC, id ASC",
+        placeholders(ids.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(ids.iter()), map_history_task)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<HistoryExecutionRecord>> {
+    if family_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = placeholders(family_ids.len());
+    let sql = format!(
+        "SELECT id, work_item_id, owner_task_id, kind, status, driver, model,
+                run_done_outcome, terminal_cause, last_error,
+                pr_url, pr_head_before, pr_head_after, revision_stop_contributed_head,
+                created_at, started_at, finished_at
+         FROM work_executions
+         WHERE work_item_id IN ({ph}) OR owner_task_id IN ({ph})
+         ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params_vec: Vec<&String> = family_ids.iter().chain(family_ids.iter()).collect();
+    let rows = stmt
+        .query_map(params_from_iter(params_vec), |row| {
+            Ok(HistoryExecutionRecord {
+                id: row.get(0)?,
+                work_item_id: row.get(1)?,
+                owner_task_id: row.get(2)?,
+                kind: row.get(3)?,
+                status: row.get(4)?,
+                driver: row.get(5)?,
+                model: row.get(6)?,
+                run_done_outcome: row.get(7)?,
+                terminal_cause: row.get(8)?,
+                last_error: row.get(9)?,
+                pr_url: row.get(10)?,
+                pr_head_before: row.get(11)?,
+                pr_head_after: row.get(12)?,
+                revision_stop_contributed_head: row.get(13)?,
+                created_at: row.get(14)?,
+                started_at: row.get(15)?,
+                finished_at: row.get(16)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_runs(conn: &Connection, execution_ids: &[String]) -> Result<Vec<HistoryRunRecord>> {
+    if execution_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = placeholders(execution_ids.len());
+    let sql = format!(
+        "SELECT wr.id, wr.execution_id, COALESCE(we.owner_task_id, we.work_item_id), we.kind,
+                wr.status, we.driver, COALESCE(wr.model, we.model),
+                wr.error_text, wr.result_summary, wr.transcript_path,
+                wr.created_at, wr.started_at, wr.finished_at
+         FROM work_runs wr
+         JOIN work_executions we ON we.id = wr.execution_id
+         WHERE wr.execution_id IN ({ph})
+         ORDER BY wr.created_at ASC, wr.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(execution_ids.iter()), |row| {
+            Ok(HistoryRunRecord {
+                id: row.get(0)?,
+                execution_id: row.get(1)?,
+                work_item_id: row.get(2)?,
+                execution_kind: row.get(3)?,
+                status: row.get(4)?,
+                driver: row.get(5)?,
+                model: row.get(6)?,
+                error_text: row.get(7)?,
+                result_summary: row.get(8)?,
+                transcript_path: row.get(9)?,
+                created_at: row.get(10)?,
+                started_at: row.get(11)?,
+                finished_at: row.get(12)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<HistoryAuditRow>> {
+    if family_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = placeholders(family_ids.len());
+    let sql = format!(
+        "SELECT id, work_item_id, property, old_value, new_value, actor, changed_at, basis,
+                age_is_lower_bound, reason_code, detail, operation_id, execution_id, failure_error
+         FROM task_status_audit
+         WHERE work_item_id IN ({ph})
+           AND property IN (
+               'status', 'ci_required_state', 'pr_url', 'pr_head_sha', 'deleted_at',
+               'merge_intent', 'execution_abandoned', 'review_guide_viewed'
+           )
+         ORDER BY id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(family_ids.iter()), |row| {
+            let lower_bound: i64 = row.get(8)?;
+            Ok(HistoryAuditRow {
+                id: row.get(0)?,
+                work_item_id: row.get(1)?,
+                property: row.get(2)?,
+                old_value: row.get(3)?,
+                new_value: row.get(4)?,
+                actor: row.get(5)?,
+                changed_at: row.get(6)?,
+                basis: row.get(7)?,
+                age_is_lower_bound: lower_bound != 0,
+                reason_code: row.get(9)?,
+                detail: row.get(10)?,
+                operation_id: row.get(11)?,
+                execution_id: row.get(12)?,
+                failure_error: row.get(13)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_review_verdicts(
+    conn: &Connection,
+    family_ids: &[String],
+    pr_url: Option<&str>,
+) -> Result<Vec<HistoryReviewVerdictRecord>> {
+    if family_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = placeholders(family_ids.len());
+    let (pr_clause, params_vec): (String, Vec<String>) = match pr_url {
+        Some(url) => {
+            let mut p = family_ids.to_vec();
+            p.push(url.to_owned());
+            (
+                " OR v.batch_id IN (SELECT id FROM pr_review_batches WHERE pr_url = ?)".to_owned(),
+                p,
+            )
+        }
+        None => (String::new(), family_ids.to_vec()),
+    };
+    let sql = format!(
+        "SELECT v.id, v.execution_id, v.work_item_id, v.batch_id, v.head_sha,
+                v.findings_count, v.revision_warranted, v.gate_outcome, v.revision_task_id,
+                m.role, COALESCE(m.requested_driver, e.driver), COALESCE(m.resolved_model, e.model),
+                v.created_at
+         FROM pr_review_verdicts v
+         LEFT JOIN pr_review_batch_members m ON m.execution_id = v.execution_id
+         LEFT JOIN work_executions e ON e.id = v.execution_id
+         WHERE v.work_item_id IN ({ph}){pr_clause}
+         ORDER BY v.created_at ASC, v.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(params_vec.iter()), |row| {
+            let rev_warranted: i64 = row.get(6)?;
+            Ok(HistoryReviewVerdictRecord {
+                id: row.get(0)?,
+                execution_id: row.get(1)?,
+                work_item_id: row.get(2)?,
+                batch_id: row.get(3)?,
+                head_sha: row.get(4)?,
+                findings_count: row.get(5)?,
+                revision_warranted: rev_warranted != 0,
+                gate_outcome: row.get(7)?,
+                revision_task_id: row.get(8)?,
+                reviewer_role: row.get(9)?,
+                reviewer_driver: row.get(10)?,
+                reviewer_model: row.get(11)?,
+                created_at: row.get(12)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_guide_versions(
+    conn: &Connection,
+    root_id: &str,
+    pr_url: Option<&str>,
+) -> Result<Vec<HistoryGuideVersionRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT v.id, v.series_id, v.comparison_id, v.attempt_id, s.canonical_pr_url,
+                c.head_sha, a.driver, a.model, a.execution_id, v.prompt_version, v.generated_at
+         FROM pr_review_guide_versions v
+         JOIN pr_review_guide_source_series s ON s.id = v.series_id
+         LEFT JOIN pr_review_guide_source_comparisons c ON c.id = v.comparison_id
+         LEFT JOIN pr_review_guide_attempts a ON a.id = v.attempt_id
+         WHERE s.root_task_id = ?1 OR (?2 IS NOT NULL AND s.canonical_pr_url = ?2)
+         ORDER BY v.generated_at ASC, v.id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![root_id, pr_url], |row| {
+            Ok(HistoryGuideVersionRecord {
+                id: row.get(0)?,
+                series_id: row.get(1)?,
+                comparison_id: row.get(2)?,
+                attempt_id: row.get(3)?,
+                pr_url: row.get(4)?,
+                head_sha: row.get(5)?,
+                driver: row.get(6)?,
+                model: row.get(7)?,
+                execution_id: row.get(8)?,
+                prompt_version: row.get(9)?,
+                generated_at: row.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_guide_failed_attempts(
+    conn: &Connection,
+    root_id: &str,
+    pr_url: Option<&str>,
+) -> Result<Vec<HistoryGuideFailedAttemptRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.series_id, a.comparison_id, s.canonical_pr_url,
+                c.head_sha, a.driver, a.model, a.execution_id, a.status, a.error,
+                a.finished_at, a.created_at
+         FROM pr_review_guide_attempts a
+         JOIN pr_review_guide_source_series s ON s.id = a.series_id
+         LEFT JOIN pr_review_guide_source_comparisons c ON c.id = a.comparison_id
+         WHERE (s.root_task_id = ?1 OR (?2 IS NOT NULL AND s.canonical_pr_url = ?2))
+           AND a.status IN ('failed', 'cancelled')
+         ORDER BY COALESCE(a.finished_at, a.created_at) ASC, a.id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![root_id, pr_url], |row| {
+            Ok(HistoryGuideFailedAttemptRecord {
+                id: row.get(0)?,
+                series_id: row.get(1)?,
+                comparison_id: row.get(2)?,
+                pr_url: row.get(3)?,
+                head_sha: row.get(4)?,
+                driver: row.get(5)?,
+                model: row.get(6)?,
+                execution_id: row.get(7)?,
+                status: row.get(8)?,
+                error: row.get(9)?,
+                finished_at: row.get(10)?,
+                created_at: row.get(11)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_operator_questions(conn: &Connection, family_ids: &[String]) -> Result<Vec<HistoryOperatorQuestionRecord>> {
+    if family_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = placeholders(family_ids.len());
+    let sql = format!(
+        "SELECT id, work_item_id, execution_id, status, question_json, answer_json,
+                answered_by, withdrawn_reason, created_at, answered_at
+         FROM operator_questions
+         WHERE work_item_id IN ({ph})
+         ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(family_ids.iter()), |row| {
+            Ok(HistoryOperatorQuestionRecord {
+                id: row.get(0)?,
+                work_item_id: row.get(1)?,
+                execution_id: row.get(2)?,
+                status: row.get(3)?,
+                question_json: row.get(4)?,
+                answer_json: row.get(5)?,
+                answered_by: row.get(6)?,
+                withdrawn_reason: row.get(7)?,
+                created_at: row.get(8)?,
+                answered_at: row.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_attention_items(
+    conn: &Connection,
+    root_id: &str,
+    family_ids: &[String],
+    execution_ids: &[String],
+) -> Result<Vec<HistoryAttentionItemRecord>> {
+    if family_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fam_ph = placeholders(family_ids.len());
+    let (exec_clause, params_vec): (String, Vec<&String>) = if execution_ids.is_empty() {
+        (String::new(), family_ids.iter().collect())
+    } else {
+        let exec_ph = placeholders(execution_ids.len());
+        (
+            format!(" OR wai.execution_id IN ({exec_ph})"),
+            family_ids.iter().chain(execution_ids.iter()).collect(),
+        )
+    };
+    let sql = format!(
+        "SELECT wai.id, COALESCE(wai.work_item_id, we.owner_task_id, we.work_item_id),
+                wai.execution_id, wai.kind, wai.status, wai.title, wai.converted_task_id,
+                wai.created_at, wai.resolved_at
+         FROM work_attention_items wai
+         LEFT JOIN work_executions we ON we.id = wai.execution_id
+         WHERE wai.work_item_id IN ({fam_ph}){exec_clause}
+         ORDER BY wai.created_at ASC, wai.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(params_vec), |row| {
+            let work_item_id: Option<String> = row.get(1)?;
+            Ok(HistoryAttentionItemRecord {
+                id: row.get(0)?,
+                work_item_id: work_item_id.unwrap_or_else(|| root_id.to_owned()),
+                execution_id: row.get(2)?,
+                kind: row.get(3)?,
+                status: row.get(4)?,
+                title: row.get(5)?,
+                converted_task_id: row.get(6)?,
+                created_at: row.get(7)?,
+                resolved_at: row.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_attention_groups(
+    conn: &Connection,
+    root_id: &str,
+    family_ids: &[String],
+) -> Result<Vec<HistoryAttentionGroupRecord>> {
+    if family_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = placeholders(family_ids.len());
+    let sql = format!(
+        "SELECT g.id, g.short_id, COALESCE(g.association_task_id, g.source_task_id),
+                g.kind, g.state,
+                (SELECT COUNT(*) FROM attentions a WHERE a.group_id = g.id),
+                (SELECT COUNT(*) FROM attentions a WHERE a.group_id = g.id AND a.answer_state != 'open'),
+                g.dismissed_reason, g.produced_artifact_kind, g.produced_artifact_ref,
+                g.created_at, g.actioned_at, g.dismissed_at
+         FROM attention_groups g
+         WHERE g.association_task_id IN ({ph}) OR g.source_task_id IN ({ph})
+         ORDER BY g.created_at ASC, g.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params_vec: Vec<&String> = family_ids.iter().chain(family_ids.iter()).collect();
+    let rows = stmt
+        .query_map(params_from_iter(params_vec), |row| {
+            let work_item_id: Option<String> = row.get(2)?;
+            Ok(HistoryAttentionGroupRecord {
+                id: row.get(0)?,
+                short_id: row.get(1)?,
+                work_item_id: work_item_id.unwrap_or_else(|| root_id.to_owned()),
+                kind: row.get(3)?,
+                state: row.get(4)?,
+                member_count: row.get(5)?,
+                answered_count: row.get(6)?,
+                dismissed_reason: row.get(7)?,
+                produced_artifact_kind: row.get(8)?,
+                produced_artifact_ref: row.get(9)?,
+                created_at: row.get(10)?,
+                actioned_at: row.get(11)?,
+                dismissed_at: row.get(12)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_decisions(conn: &Connection, family_ids: &[String]) -> Result<Vec<HistoryDecisionRecord>> {
+    if family_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = placeholders(family_ids.len());
+    let mut out = Vec::new();
+    {
+        let sql = format!(
+            "SELECT id, short_id, related_work_item_id, kind, status, title, created_by, body, created_at
+             FROM product_decisions
+             WHERE related_work_item_id IN ({ph})
+             ORDER BY created_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(family_ids.iter()), |row| {
+            Ok(HistoryDecisionRecord {
+                id: row.get(0)?,
+                short_id: row.get(1)?,
+                work_item_id: row.get(2)?,
+                source: "product_decision".to_owned(),
+                kind: row.get(3)?,
+                status: row.get(4)?,
+                title: row.get(5)?,
+                actor: row.get(6)?,
+                detail: row.get(7)?,
+                created_at: row.get(8)?,
+                answered_at: None,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    {
+        let sql = format!(
+            "SELECT id, work_item_id, severity, answer, finding_title, scope_reason,
+                    CAST(raised_at AS TEXT),
+                    CASE WHEN answered_at IS NOT NULL THEN CAST(answered_at AS TEXT) ELSE NULL END
+             FROM pr_review_scope_decisions
+             WHERE work_item_id IN ({ph})
+             ORDER BY raised_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(family_ids.iter()), |row| {
+            Ok(HistoryDecisionRecord {
+                id: row.get(0)?,
+                short_id: None,
+                work_item_id: row.get(1)?,
+                source: "review_scope_decision".to_owned(),
+                kind: row.get(2)?,
+                status: row.get(3)?,
+                title: row.get(4)?,
+                actor: Some("human".to_owned()),
+                detail: row.get(5)?,
+                created_at: row.get(6)?,
+                answered_at: row.get(7)?,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+impl WorkDb {
+    /// Collect all raw records needed to assemble the unified chronological
+    /// history for `work_item_id`, its revision family, and its bound PR.
+    pub fn work_item_history_snapshot(&self, work_item_id: &str) -> Result<WorkItemHistorySnapshot> {
+        let conn = self.connect()?;
+        if load_task(&conn, work_item_id)?.is_none() {
+            let is_container: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM products WHERE id = ?1)
+                     OR EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                    [work_item_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if is_container {
+                bail!("{work_item_id} is a product/project, not a task — history applies to work items");
+            }
+            bail!("work item not found: {work_item_id}");
+        }
+
+        let root_id = crate::chain_helpers::chain_root(&conn, work_item_id)?;
+        let Some(root) = load_task(&conn, &root_id)? else {
+            bail!("work item chain root not found: {root_id}");
+        };
+        let revision_ids = crate::chain_helpers::collect_chain_revision_ids_including_deleted(&conn, &root.id)?;
+        let revisions = load_tasks(&conn, &revision_ids)?;
+
+        let mut family_ids = Vec::with_capacity(1 + revisions.len());
+        family_ids.push(root.id.clone());
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(root.id.clone());
+        for rev in &revisions {
+            if seen.insert(rev.id.clone()) {
+                family_ids.push(rev.id.clone());
+            }
+        }
+
+        let source_automation_name = root.source_automation_id.as_deref().and_then(|aid| {
+            conn.query_row("SELECT name FROM automations WHERE id = ?1", [aid], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+        let executions = load_executions(&conn, &family_ids)?;
+        let execution_ids: Vec<String> = executions.iter().map(|e| e.id.clone()).collect();
+        let runs = load_runs(&conn, &execution_ids)?;
+        let audit_rows = load_audit_rows(&conn, &family_ids)?;
+        let review_verdicts = load_review_verdicts(&conn, &family_ids, root.pr_url.as_deref())?;
+        let guide_versions = load_guide_versions(&conn, &root.id, root.pr_url.as_deref())?;
+        let guide_failed_attempts = load_guide_failed_attempts(&conn, &root.id, root.pr_url.as_deref())?;
+        let operator_questions = load_operator_questions(&conn, &family_ids)?;
+        let attention_items = load_attention_items(&conn, &root.id, &family_ids, &execution_ids)?;
+        let attention_groups = load_attention_groups(&conn, &root.id, &family_ids)?;
+        let decisions = load_decisions(&conn, &family_ids)?;
+        let pr_family_opened_at = conn
+            .query_row(
+                "SELECT opened_at FROM pr_family_outcomes WHERE work_item_id = ?1",
+                [&root.id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+
+        drop(conn);
+        let (cost_records, cost_revisions_included) = self.cost_records_for_work_item_with_revisions(&root.id)?;
+
+        Ok(WorkItemHistorySnapshot {
+            requested_work_item_id: work_item_id.to_owned(),
+            root,
+            revisions,
+            source_automation_name,
+            executions,
+            runs,
+            audit_rows,
+            review_verdicts,
+            guide_versions,
+            guide_failed_attempts,
+            operator_questions,
+            attention_items,
+            attention_groups,
+            decisions,
+            pr_family_opened_at,
+            cost_records,
+            cost_revisions_included,
+        })
+    }
+}
