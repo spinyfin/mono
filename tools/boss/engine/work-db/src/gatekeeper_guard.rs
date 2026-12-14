@@ -108,6 +108,43 @@ pub(crate) fn check_autostart(conn: &Connection, event: &GatekeeperEvent, id: &s
     Ok(())
 }
 
+fn check_over_limit_split_autostart(conn: &Connection, event: &GatekeeperEvent, id: &str) -> Result<()> {
+    if id == event.work_item_id {
+        return Ok(());
+    }
+    // In an enacted multi-piece split (`P_1 -> P_2 -> ... -> asking_item`, or
+    // an in-review parent's continuation revision gated on `P_k`), every
+    // autostarting piece must transitively block `event.work_item_id` or its
+    // continuation revision.
+    let linked: bool = conn.query_row(
+        "WITH RECURSIVE prereqs(id) AS (
+             SELECT prerequisite_id FROM work_item_dependencies
+              WHERE relation = 'blocks'
+                AND (dependent_id = ?1
+                     OR dependent_id IN (SELECT id FROM tasks WHERE parent_task_id = ?1 AND deleted_at IS NULL))
+             UNION
+             SELECT d.prerequisite_id
+               FROM work_item_dependencies d
+               JOIN prereqs p ON d.dependent_id = p.id
+              WHERE d.relation = 'blocks'
+         )
+         SELECT EXISTS (
+             SELECT 1 FROM prereqs WHERE id = ?2
+             UNION ALL
+             SELECT 1 FROM tasks WHERE id = ?2 AND parent_task_id = ?1 AND deleted_at IS NULL
+         )",
+        params![event.work_item_id, id],
+        |row| row.get(0),
+    )?;
+    if !linked {
+        return Err(refuse(
+            GatekeeperRefusal::Scope,
+            "Every autostarting split piece must transitively block the asking item.",
+        ));
+    }
+    Ok(())
+}
+
 impl WorkDb {
     pub(crate) fn gatekeeper_transaction<T>(
         &self,
@@ -259,6 +296,8 @@ impl WorkDb {
         };
         let prior_count: i64 = tx.query_row("SELECT COUNT(*) FROM gatekeeper_actions WHERE gatekeeper_event_id = ?1 AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision')", [&event.id], |row| row.get(0))?;
         let is_bug_filing = kind == GatekeeperActionKind::FileBossBug;
+        let is_over_limit_split =
+            kind == GatekeeperActionKind::ResolveEvent && detail.get("over_limit_split").is_some();
         if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview && !created.is_empty() {
             return Err(refuse(
                 GatekeeperRefusal::CreationLimit,
@@ -295,6 +334,13 @@ impl WorkDb {
                     "Follow-up tasks created by automatic triage must have autostart off.",
                 ));
             }
+        } else if is_over_limit_split {
+            if created.len() > 9 {
+                return Err(refuse(
+                    GatekeeperRefusal::CreationLimit,
+                    "An over-limit split may create at most 8 prerequisite items.",
+                ));
+            }
         } else if !is_bug_filing && prior_count + created.len() as i64 > 1 {
             return Err(refuse(
                 GatekeeperRefusal::CreationLimit,
@@ -303,7 +349,11 @@ impl WorkDb {
         }
         for (id, autostart) in created {
             if autostart && !is_bug_filing {
-                check_autostart(&tx, &event, &id)?;
+                if is_over_limit_split {
+                    check_over_limit_split_autostart(&tx, &event, &id)?;
+                } else {
+                    check_autostart(&tx, &event, &id)?;
+                }
             }
             if target != id
                 || !matches!(

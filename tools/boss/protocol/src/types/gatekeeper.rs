@@ -180,6 +180,34 @@ pub struct WriteGatekeeperNotesInput {
     pub session: bool,
 }
 
+/// One prerequisite piece in an ordered over-limit split chain enacted by the
+/// background coordinator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatekeeperSplitPiece {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::EffortLevel>,
+}
+
+/// Atomic over-limit split plan enacted by the background coordinator.
+///
+/// A 2-way split has 1 prerequisite piece in `prerequisites` (plus the original
+/// item carrying the remaining scope); an N-way split (`N >= 3`) has `N - 1`
+/// ordered prerequisite pieces `[P_1, P_2, ..., P_{N-1}]` where `P_1` blocks
+/// `P_2`, ..., and `P_{N-1}` blocks the original item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatekeeperSplitPlan {
+    pub projected_file_count: u32,
+    pub file_count_limit: u32,
+    pub prerequisites: Vec<GatekeeperSplitPiece>,
+    /// Optional note narrowing the remaining scope left on the original item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_description: Option<String>,
+}
+
 /// A resolution can change presentation, but cannot replace a stored answer's
 /// options or bound actions. Raising a new card is a separate operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +252,10 @@ pub enum GatekeeperResolution {
         question: Box<super::proposal::OperatorQuestion>,
         #[serde(default)]
         complete_item_on_yes: bool,
+    },
+    #[serde(rename = "split")]
+    EnactSplit {
+        plan: GatekeeperSplitPlan,
     },
     CiClassify {
         classification: CiCoordinatorClassification,

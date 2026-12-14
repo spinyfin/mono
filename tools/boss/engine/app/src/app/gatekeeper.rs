@@ -228,14 +228,17 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             } else {
                 let resolved = ctx
                     .work_db
-                    .resolve_structured_gatekeeper_event(&binding, &outcome, resolution);
-                if let Ok(ref detail) = resolved {
-                    deliver_project_plan_review_feedback(&ctx, detail);
-                    if is_retry_workspace {
+                    .resolve_structured_gatekeeper_event_with_effects(&binding, &outcome, resolution);
+                if let Ok(ref effects) = resolved {
+                    deliver_project_plan_review_feedback(&ctx, &effects.detail);
+                    if !effects.release_execution_ids.is_empty() {
+                        release_executions(&ctx, effects.release_execution_ids.clone());
+                    }
+                    if is_retry_workspace || effects.kick_scheduler {
                         ctx.server_state.execution_coordinator.kick();
                     }
                 }
-                resolved.map(|detail| FrontendEvent::GatekeeperEvent { detail })
+                resolved.map(|effects| FrontendEvent::GatekeeperEvent { detail: effects.detail })
             }
         }
         FrontendRequest::GatekeeperBossBug { action, .. } => ctx

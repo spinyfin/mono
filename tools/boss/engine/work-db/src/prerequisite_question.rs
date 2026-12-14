@@ -37,6 +37,15 @@ pub(super) enum SplitOrigin {
     OverLimitAuto,
 }
 
+/// Withdrawal reason recorded when the engine's automatic over-limit split
+/// retires a pre-existing worker/coordinator question or active triage event.
+pub const OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON: &str = "over_limit_auto_split";
+
+/// Human-readable audit note recorded when automatic over-limit splitting
+/// retires a pre-existing question or active background-coordinator triage event.
+pub const OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE: &str =
+    "Retired automatically when the engine split the over-limit change.";
+
 /// The prerequisite the blocked task now waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LinkedPrerequisite {
@@ -99,6 +108,17 @@ pub(super) struct Approval<'a> {
     /// the asker so project reconciliation can dispatch them first.
     #[builder(default)]
     pub link_only_existing: bool,
+    /// Canonical IDs of pre-existing questions retired automatically when this
+    /// over-limit split ran, recorded in the appended task note.
+    #[builder(default)]
+    pub retired_question_ids: &'a [String],
+    /// Full ordered prerequisite labels when a multi-piece split chain (`k >= 2`)
+    /// was created ahead of this task.
+    #[builder(default)]
+    pub chain_labels: &'a [String],
+    /// Optional narrowed scope note appended before the split section when the
+    /// coordinator splits an over-limit item into ordered pieces.
+    pub remaining_description: Option<&'a str>,
 }
 
 pub(super) fn approve_in_tx(
@@ -116,6 +136,9 @@ pub(super) fn approve_in_tx(
         origin,
         park,
         link_only_existing,
+        retired_question_ids,
+        chain_labels,
+        remaining_description,
     } = approval;
     if let Some(owner) = prerequisite_link::explicit_owner(conn, task, &question.answer_type)? {
         return approve_existing_in_tx_with_mode(
@@ -186,6 +209,9 @@ pub(super) fn approve_in_tx(
             .origin(origin)
             .park(park)
             .link_only_existing(link_only_existing)
+            .retired_question_ids(retired_question_ids)
+            .chain_labels(chain_labels)
+            .maybe_remaining_description(remaining_description)
             .build(),
         false,
         attribution,
@@ -280,6 +306,11 @@ struct ParkBehind<'a> {
     park: bool,
     #[builder(default)]
     link_only_existing: bool,
+    #[builder(default)]
+    retired_question_ids: &'a [String],
+    #[builder(default)]
+    chain_labels: &'a [String],
+    remaining_description: Option<&'a str>,
 }
 
 fn park_behind(
@@ -299,6 +330,9 @@ fn park_behind(
         origin,
         park: should_park,
         link_only_existing,
+        retired_question_ids,
+        chain_labels,
+        remaining_description,
     } = park;
     if !(link_only_existing && !created) {
         order_project_prerequisites(conn, task, prerequisite, now)?;
@@ -363,18 +397,25 @@ fn park_behind(
     }
 
     let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let remaining_section = match remaining_description.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rem) => format!("\n\n---\n\n### Remaining scope for final pull request\n\n{rem}"),
+        None => String::new(),
+    };
     let description = format!(
-        "{}{}",
+        "{}{remaining_section}{}",
         task.description,
-        prerequisite_note(
+        prerequisite_note_with_chain(PrerequisiteNote {
             question,
             prerequisite,
             created,
             enabled_dispatch,
             from_link,
-            (origin, should_park),
-            &timestamp,
-        )
+            origin,
+            parked: should_park,
+            retired_question_ids,
+            chain_labels,
+            timestamp: &timestamp,
+        })
     );
     super::description_guard::validate_description_update(&task.description, &description, false)?;
     if should_park {
@@ -826,19 +867,40 @@ pub(crate) fn queue_continuation_for_execution(
     Ok(())
 }
 
-fn prerequisite_note(
-    question: &OperatorQuestionView,
-    prerequisite: &Task,
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct PrerequisiteNote<'a> {
+    question: &'a OperatorQuestionView,
+    prerequisite: &'a Task,
     created: bool,
     enabled_dispatch: bool,
     from_link: bool,
-    (origin, parked): (SplitOrigin, bool),
-    timestamp: &str,
-) -> String {
+    origin: SplitOrigin,
+    parked: bool,
+    retired_question_ids: &'a [String],
+    chain_labels: &'a [String],
+    timestamp: &'a str,
+}
+
+fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
+    let PrerequisiteNote {
+        question,
+        prerequisite,
+        created,
+        enabled_dispatch,
+        from_link,
+        origin,
+        parked,
+        retired_question_ids,
+        chain_labels,
+        timestamp,
+    } = input;
     // The canonical id, never the friendly short id: a worker that quotes the
     // note in a commit or PR body must not trip the work-item-id leakage check.
     let label = format!("{} (`{}`)", prerequisite.name, prerequisite.id);
-    let outcome = if created {
+    let outcome = if chain_labels.len() >= 2 {
+        "The ordered prerequisite tasks were created and the first pull request was scheduled for dispatch."
+    } else if created {
         "The prerequisite task was created and scheduled for dispatch."
     } else if from_link && enabled_dispatch {
         "This task now waits for the named existing task, and that task has been scheduled for dispatch once its dependencies are satisfied."
@@ -854,6 +916,28 @@ fn prerequisite_note(
     } else {
         "This task kept its current status. Remaining work continues as a revision on the open pull request when there is one, and that revision waits on the prerequisite."
     };
+    let chain_line = if chain_labels.len() >= 2 {
+        format!("- **Ordered prerequisite chain:** {}\n", chain_labels.join(" → "))
+    } else {
+        String::new()
+    };
+    let retired_line = if retired_question_ids.is_empty() {
+        String::new()
+    } else {
+        let ids = retired_question_ids
+            .iter()
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let noun = if retired_question_ids.len() == 1 {
+            "question"
+        } else {
+            "questions"
+        };
+        format!(
+            "- **Retired earlier {noun}:** {ids} — retired automatically because this over-limit change was split into a prerequisite pull request.\n"
+        )
+    };
     match origin {
         SplitOrigin::OwnerApproved => format!(
             "\n\n---\n\n## Prerequisite approved by the repo owner ({timestamp})\n\n\
@@ -866,12 +950,161 @@ The repo owner approved this. {outcome} {wait}\n",
         SplitOrigin::OverLimitAuto => format!(
             "\n\n---\n\n## Over-limit change split automatically ({timestamp})\n\n\
 - **Prerequisite task:** {label}\n\
-- **Why this task cannot proceed without it:** {}\n\
-- **Declared by run:** `{}`\n\n\
+{chain_line}- **Why this task cannot proceed without it:** {}\n\
+- **Declared by run:** `{}`\n\
+{retired_line}\n\
 The change exceeded the file-count limit, so the first pull request was created as a prerequisite instead of asking whether to keep everything in one pull request. {outcome} {wait}\n",
             question.explanation, question.execution_id
         ),
     }
+}
+
+fn retire_questions_and_triage_for_auto_split(conn: &Connection, task_id: &str, now: &str) -> Result<Vec<String>> {
+    retire_questions_and_triage_for_auto_split_except(conn, task_id, now, None)
+}
+
+fn retire_questions_and_triage_for_auto_split_except(
+    conn: &Connection,
+    task_id: &str,
+    now: &str,
+    exclude_active_event_id: Option<&str>,
+) -> Result<Vec<String>> {
+    if !crate::gatekeeper_resolution::over_limit_split_guard_enabled(conn)? {
+        return Ok(Vec::new());
+    }
+    let direct_questions = {
+        let mut stmt = conn.prepare(
+            "SELECT id, gatekeeper_event_id
+               FROM operator_questions
+              WHERE work_item_id = ?1
+                AND status IN ('open', 'pending_gatekeeper')
+                AND COALESCE(question_kind, 'worker') = 'worker'
+              ORDER BY created_at ASC, id ASC",
+        )?;
+        stmt.query_map([task_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let linked_question_ids = {
+        let mut stmt = conn.prepare(
+            "SELECT canonical_question_id
+               FROM operator_question_links
+              WHERE work_item_id = ?1
+                AND status = 'open'
+              ORDER BY created_at ASC, id ASC",
+        )?;
+        stmt.query_map([task_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    if !direct_questions.is_empty() {
+        conn.execute(
+            "UPDATE operator_questions
+                SET status = 'withdrawn',
+                    withdrawn_reason = ?2
+              WHERE work_item_id = ?1
+                AND status IN ('open', 'pending_gatekeeper')
+                AND COALESCE(question_kind, 'worker') = 'worker'",
+            params![task_id, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON],
+        )?;
+    }
+    if !linked_question_ids.is_empty() {
+        crate::question_dedup::withdraw_links(conn, task_id, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON)?;
+        conn.execute(
+            "UPDATE operator_question_links
+                SET resolved_at = COALESCE(resolved_at, ?2)
+              WHERE work_item_id = ?1
+                AND status = 'withdrawn'
+                AND withdrawn_reason = ?3",
+            params![task_id, now, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON],
+        )?;
+    }
+
+    let attention_groups = {
+        let mut stmt = conn.prepare(
+            "SELECT g.id
+               FROM attention_groups g
+              WHERE (g.source_task_id = ?1 OR g.association_task_id = ?1)
+                AND g.grouping_key LIKE 'worker_question|%'
+                AND g.state NOT IN ('actioned', 'dismissed')",
+        )?;
+        stmt.query_map([task_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for group_id in attention_groups {
+        crate::attentions::lifecycle::dismiss_group_in_tx(
+            conn,
+            &group_id,
+            OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON,
+            now,
+        )?;
+    }
+
+    conn.execute(
+        "UPDATE work_attention_items
+            SET status = 'resolved',
+                resolved_at = COALESCE(resolved_at, ?2)
+          WHERE status = 'open'
+            AND kind IN ('worker_escalation', 'worker_blocked')
+            AND execution_id IN (SELECT id FROM work_executions WHERE work_item_id = ?1)",
+        params![task_id, now],
+    )?;
+
+    conn.execute(
+        "UPDATE gatekeeper_events
+            SET state = 'resolved',
+                disposition = 'question_withdrawn',
+                resolved_at = ?2,
+                decision_summary = ?3
+          WHERE work_item_id = ?1
+            AND (?4 IS NULL OR id != ?4)
+            AND state IN ('queued', 'evaluating')
+            AND trigger_kind IN (
+                'effort_escalation',
+                'live_blocked',
+                'declared_blocked',
+                'operator_question',
+                'unparkable_question'
+            )",
+        params![
+            task_id,
+            now,
+            OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE,
+            exclude_active_event_id
+        ],
+    )?;
+
+    for (question_id, gk_event_id) in &direct_questions {
+        conn.execute(
+            "UPDATE gatekeeper_events
+                SET decision_summary = CASE
+                    WHEN COALESCE(decision_summary, '') = '' THEN ?3
+                    WHEN instr(decision_summary, ?3) > 0 THEN decision_summary
+                    ELSE decision_summary || char(10) || ?3
+                END
+              WHERE (result_question_id = ?1 OR (?2 IS NOT NULL AND id = ?2))
+                AND state = 'resolved'",
+            params![
+                question_id,
+                gk_event_id.as_deref(),
+                OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE
+            ],
+        )?;
+    }
+
+    let mut retired_ids = Vec::with_capacity(direct_questions.len() + linked_question_ids.len());
+    for (id, _) in direct_questions {
+        if !retired_ids.contains(&id) {
+            retired_ids.push(id);
+        }
+    }
+    for id in linked_question_ids {
+        if !retired_ids.contains(&id) {
+            retired_ids.push(id);
+        }
+    }
+    Ok(retired_ids)
 }
 
 /// Create the first PR of an over-limit split and, when the asking task can
@@ -909,6 +1142,7 @@ pub(super) fn auto_apply_over_limit_split_in_tx(
         .map(|execution| execution.kind)
         .unwrap_or(ExecutionKind::TaskImplementation);
     let park = super::pr_flow::question_parkable(task, execution_kind);
+    let retired_question_ids = retire_questions_and_triage_for_auto_split(conn, &task.id, now)?;
     let attribution = crate::task_status_audit::WriteAttribution {
         actor: LAST_STATUS_ACTOR_ENGINE,
         provenance: Some("over_limit_split"),
@@ -924,6 +1158,7 @@ pub(super) fn auto_apply_over_limit_split_in_tx(
             .now(now)
             .origin(SplitOrigin::OverLimitAuto)
             .park(park)
+            .retired_question_ids(&retired_question_ids)
             .build(),
         attribution,
     )?;
@@ -980,6 +1215,479 @@ pub(super) fn auto_apply_over_limit_split_in_tx(
         "over-limit change split automatically; no file-count bypass was offered"
     );
     Ok(Some(linked))
+}
+
+/// Summary of one created or linked prerequisite piece in an enacted split.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub(crate) struct EnactedSplitPieceSummary {
+    pub id: String,
+    pub short_id: Option<i64>,
+    pub product_slug: Option<String>,
+    pub name: String,
+    pub created: bool,
+    pub gated_on_name: Option<String>,
+}
+
+/// Result of enacting a 2-way or multi-piece over-limit split from gatekeeper triage.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub(crate) struct EnactedCoordinatorSplit {
+    pub pieces: Vec<EnactedSplitPieceSummary>,
+    pub original_id: String,
+    pub original_short_id: Option<i64>,
+    pub original_product_slug: Option<String>,
+    pub original_name: String,
+    pub retired_question_ids: Vec<String>,
+    pub released_execution_ids: Vec<String>,
+    pub minted_prerequisite_execution: bool,
+}
+
+impl EnactedSplitPieceSummary {
+    pub(crate) fn markdown_link(&self) -> String {
+        format_work_item_reveal_link(&self.name, &self.id, self.product_slug.as_deref(), self.short_id)
+    }
+}
+
+impl EnactedCoordinatorSplit {
+    pub(crate) fn original_markdown_link(&self) -> String {
+        format_work_item_reveal_link(
+            &self.original_name,
+            &self.original_id,
+            self.original_product_slug.as_deref(),
+            self.original_short_id,
+        )
+    }
+}
+
+fn format_work_item_reveal_link(name: &str, id: &str, product_slug: Option<&str>, short_id: Option<i64>) -> String {
+    match (product_slug.filter(|s| !s.is_empty()), short_id) {
+        (Some(slug), Some(short)) => format!("[{name}](boss-work-item://reveal/{slug}/{}{short}) (`{id}`)", 'T'),
+        (None, Some(short)) => format!("[{name}](boss-work-item://reveal/{}{short}) (`{id}`)", 'T'),
+        _ => format!("{name} (`{id}`)"),
+    }
+}
+
+fn contains_short_work_item_id(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.starts_with(['T', 'P']) && word.len() > 1 && word[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Enact a 2-way or multi-piece over-limit split designed by the background
+/// coordinator inside the active gatekeeper transaction.
+pub(crate) fn enact_coordinator_over_limit_split_in_tx(
+    pending: &mut PendingEvents,
+    tx: &rusqlite::Transaction<'_>,
+    event: &boss_protocol::GatekeeperEvent,
+    plan: &boss_protocol::GatekeeperSplitPlan,
+    now: &str,
+) -> Result<EnactedCoordinatorSplit> {
+    use crate::gatekeeper_guard::{ACTOR, refuse};
+    use boss_protocol::GatekeeperRefusal as Refusal;
+
+    if !crate::gatekeeper_resolution::over_limit_split_guard_enabled(tx)? {
+        return Err(refuse(
+            Refusal::HumanOnly,
+            "Background coordinator over-limit split enactment is disabled (`gatekeeper_over_limit_split_guard` is off).",
+        ));
+    }
+    if plan.file_count_limit == 0 || plan.projected_file_count <= plan.file_count_limit {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "Over-limit split requires projected_file_count > file_count_limit (> 0).",
+        ));
+    }
+    if plan.prerequisites.is_empty() || plan.prerequisites.len() > 8 {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "Over-limit split requires between 1 and 8 ordered prerequisite pieces.",
+        ));
+    }
+    let initial_task = query_task(tx, &event.work_item_id)?
+        .filter(|t| t.deleted_at.is_none())
+        .ok_or_else(|| refuse(Refusal::Scope, "The target item is unavailable."))?;
+    if initial_task.status.is_terminal() {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "Cannot split an already-closed item.",
+        ));
+    }
+    if initial_task
+        .description
+        .contains("## Over-limit change split automatically")
+        && !deps::gating_prereqs_for(tx, &initial_task.id)?.is_empty()
+    {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "This item was already split into an active prerequisite pull request.",
+        ));
+    }
+
+    let mut seen_names = std::collections::HashSet::new();
+    seen_names.insert(initial_task.name.trim().to_ascii_lowercase());
+    for piece in &plan.prerequisites {
+        let trimmed_name = piece.name.trim();
+        let trimmed_desc = piece.description.trim();
+        if trimmed_name.is_empty()
+            || trimmed_name.len() > 256
+            || trimmed_desc.is_empty()
+            || trimmed_desc.len() > 32 * 1024
+        {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Each split piece must have a nonempty name (at most 256 bytes) and standalone description (at most 32 KiB).",
+            ));
+        }
+        if piece.effort == Some(boss_protocol::EffortLevel::Max) {
+            return Err(refuse(Refusal::HumanOnly, "Maximum effort requires the repo owner."));
+        }
+        if !seen_names.insert(trimmed_name.to_ascii_lowercase()) {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Each split piece must have a distinct name different from the original item.",
+            ));
+        }
+        if contains_short_work_item_id(trimmed_name) || contains_short_work_item_id(trimmed_desc) {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Use canonical task ids or PR references, never internal short ids in split descriptions.",
+            ));
+        }
+    }
+    if let Some(rem) = plan.remaining_description.as_deref()
+        && (rem.len() > 32 * 1024 || contains_short_work_item_id(rem))
+    {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "remaining_description must be at most 32 KiB and must not contain internal short ids.",
+        ));
+    }
+
+    // Cancel any live or queued unsplit executions on the target item before
+    // parking it behind the new prerequisite chain, preserving workspace preference.
+    let unfinished_execs = {
+        let mut stmt = tx.prepare(
+            "SELECT id, status FROM work_executions WHERE work_item_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([&initial_task.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, raw_status) = row?;
+            let status: ExecutionStatus = raw_status.parse().map_err(anyhow::Error::msg)?;
+            if !status.is_terminal() {
+                out.push((id, status));
+            }
+        }
+        out
+    };
+    let retired_question_ids =
+        retire_questions_and_triage_for_auto_split_except(tx, &initial_task.id, now, Some(&event.id))?;
+    let mut released_execution_ids = Vec::new();
+    let cancel_provenance = boss_protocol::CancelProvenance::engine(
+        boss_protocol::CancelSource::DependencyBlock,
+        ACTOR,
+        "work item split into ordered prerequisite pull requests",
+    );
+    for (exec_id, status) in &unfinished_execs {
+        if status.is_live() {
+            let _ = exec_tail::preserve_execution_workspace_preference(tx, exec_id)?;
+        }
+        super::executions_runs::cancel_execution_in_tx_with_provenance(
+            tx,
+            pending,
+            exec_id,
+            CancelExecutionOpts::default(),
+            Some(&cancel_provenance),
+            &DecisionAuditContext::default(),
+        )?;
+        if status.is_live() {
+            tx.execute(
+                "UPDATE work_runs
+                    SET status = 'cancelled',
+                        finished_at = COALESCE(finished_at, ?2),
+                        result_summary = COALESCE(result_summary, 'cancelled for over-limit prerequisite split')
+                  WHERE execution_id = ?1 AND finished_at IS NULL",
+                params![exec_id, now],
+            )?;
+            released_execution_ids.push(exec_id.clone());
+        }
+    }
+
+    let task = query_task(tx, &initial_task.id)?.context("missing split target task")?;
+    let product_slug: Option<String> = tx
+        .query_row("SELECT slug FROM products WHERE id = ?1", [&task.product_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let answered_at =
+        DateTime::from_timestamp(now.parse::<i64>()?, 0).context("split timestamp is outside the supported range")?;
+    let execution_id_for_note = if !event.execution_id.is_empty() {
+        event.execution_id.as_str()
+    } else {
+        unfinished_execs
+            .last()
+            .map(|(id, _)| id.as_str())
+            .unwrap_or(event.id.as_str())
+    };
+    let execution_kind = (!event.execution_id.is_empty())
+        .then(|| query_execution(tx, &event.execution_id))
+        .transpose()?
+        .flatten()
+        .map(|e| e.kind)
+        .unwrap_or(ExecutionKind::TaskImplementation);
+    let park = super::pr_flow::question_parkable(&task, execution_kind);
+    let total_pieces = plan.prerequisites.len() + 1;
+    let explanation = format!(
+        "Projected footprint is {} files against the {}-file limit; split into {} ordered pull requests along capability boundaries.",
+        plan.projected_file_count, plan.file_count_limit, total_pieces
+    );
+    let view = OperatorQuestionView::builder()
+        .id(format!("coord-split-{}", event.id))
+        .text("Split over-limit change into ordered prerequisite pull requests")
+        .answer_type(boss_protocol::OperatorAnswerType::YesNo)
+        .explanation(explanation)
+        .asked_at(now)
+        .execution_id(execution_id_for_note)
+        .build();
+    let attribution = crate::task_status_audit::WriteAttribution {
+        actor: ACTOR,
+        provenance: Some(&event.id),
+    };
+
+    let mut enacted_pieces: Vec<(Task, bool, Option<String>)> = Vec::with_capacity(plan.prerequisites.len());
+    let mut minted_prerequisite_execution = false;
+
+    for (idx, piece) in plan.prerequisites.iter().enumerate() {
+        let name = piece.name.trim();
+        let prev = enacted_pieces.last().map(|(p, _, _)| p.clone());
+        let description = if let Some(ref prev_task) = prev {
+            format!(
+                "{}\n\n---\n\n## Prerequisite context\n\n\
+                 This task is piece {} of {} in an ordered split and depends on {} (`{}`). \
+                 When this task runs, assume that prerequisite's changes have already landed on `main`.",
+                piece.description.trim(),
+                idx + 1,
+                total_pieces,
+                prev_task.name,
+                prev_task.id
+            )
+        } else {
+            piece.description.trim().to_owned()
+        };
+        let (mut prereq, created) = match find_equivalent_open_task(tx, &task, name)? {
+            Some(existing) => (existing, false),
+            None => {
+                let inserted = if let Some(project_id) = &task.project_id {
+                    insert_task_in_tx_as_actor_with_provenance(
+                        tx,
+                        CreateTaskInput::builder()
+                            .product_id(&task.product_id)
+                            .project_id(project_id)
+                            .name(name)
+                            .description(description)
+                            .maybe_effort_level(piece.effort)
+                            .maybe_repo_remote_url(task.repo_remote_url.clone())
+                            .created_via(CREATED_VIA_ENGINE_AUTO)
+                            .force_duplicate(true)
+                            .build(),
+                        attribution.actor,
+                        attribution.provenance,
+                    )?
+                } else {
+                    insert_chore_in_tx_as_actor_with_provenance(
+                        tx,
+                        CreateChoreInput::builder()
+                            .product_id(task.product_id.clone())
+                            .name(name)
+                            .description(description)
+                            .maybe_effort_level(piece.effort)
+                            .maybe_repo_remote_url(task.repo_remote_url.clone())
+                            .created_via(CREATED_VIA_ENGINE_AUTO)
+                            .force_duplicate(true)
+                            .build(),
+                        attribution.actor,
+                        attribution.provenance,
+                    )?
+                };
+                (inserted, true)
+            }
+        };
+
+        if let Some(ref prev_task) = prev
+            && (prereq.id == prev_task.id || deps::would_create_cycle(tx, &prereq.id, &prev_task.id)?)
+        {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Split prerequisite chain would form a dependency cycle.",
+            ));
+        }
+        if idx + 1 == plan.prerequisites.len()
+            && (prereq.id == task.id || deps::would_create_cycle(tx, &task.id, &prereq.id)?)
+        {
+            return Err(refuse(
+                Refusal::InvalidResolution,
+                "Linking the final split prerequisite to the asking item would form a dependency cycle.",
+            ));
+        }
+
+        order_project_prerequisites(tx, &task, &prereq, now)?;
+
+        if let Some(ref prev_task) = prev {
+            let basis = attribution.basis("enact_split_chain");
+            let op = crate::task_status_audit::begin_operation_on(tx)?;
+            if !prereq.autostart {
+                crate::task_status_audit::execute(
+                    tx,
+                    &basis,
+                    attribution.actor,
+                    "UPDATE tasks SET autostart = 1, updated_at = ?2 WHERE id = ?1",
+                    params![prereq.id, now],
+                )?;
+            }
+            add_dependency_edge_in_tx(pending, tx, &prereq.id, &prev_task.id, RELATION_BLOCKS, now)?;
+            prereq = query_task(tx, &prereq.id)?.context("missing chained prerequisite")?;
+            let chain_view = OperatorQuestionView::builder()
+                .id(format!("coord-split-chain-{}-{idx}", event.id))
+                .text("Ordered prerequisite chain")
+                .answer_type(boss_protocol::OperatorAnswerType::YesNo)
+                .explanation("")
+                .asked_at(now)
+                .execution_id("")
+                .build();
+            queue_gated_execution(tx, &prereq, &chain_view)?;
+            stamp_answered_waiting(tx, &prereq.id)?;
+            op.end()?;
+            enacted_pieces.push((prereq, created, Some(prev_task.name.clone())));
+        } else {
+            let owns_pr = prereq.pr_url.as_deref().is_some_and(|url| !url.is_empty());
+            if !owns_pr {
+                if !prereq.autostart {
+                    let basis = attribution.basis("enact_split_head");
+                    crate::task_status_audit::execute(
+                        tx,
+                        &basis,
+                        attribution.actor,
+                        "UPDATE tasks SET autostart = 1, updated_at = ?2 WHERE id = ?1",
+                        params![prereq.id, now],
+                    )?;
+                    prereq = query_task(tx, &prereq.id)?.context("missing head prerequisite")?;
+                }
+                if parking::upkeep_eligible(tx, &prereq.id)?
+                    && query_latest_execution_for_work_item(tx, &prereq.id)?.is_none_or(|e| e.status.is_terminal())
+                {
+                    if !deps::gating_prereqs_for(tx, &prereq.id)?.is_empty() {
+                        queue_gated_execution(tx, &prereq, &view)?;
+                    } else if resolve_repo_for_work_item(tx, &prereq.id)?.is_some() {
+                        request_execution_in_tx_with_live_check(
+                            pending,
+                            tx,
+                            RequestExecutionInput::builder()
+                                .work_item_id(&prereq.id)
+                                .audit_actor(attribution.actor)
+                                .maybe_audit_basis(attribution.provenance.map(str::to_owned))
+                                .build(),
+                            |_| false,
+                        )?;
+                        minted_prerequisite_execution = true;
+                    }
+                }
+            }
+            prereq = query_task(tx, &prereq.id)?.context("missing head prerequisite")?;
+            enacted_pieces.push((prereq, created, None));
+        }
+    }
+
+    let chain_labels: Vec<String> = enacted_pieces
+        .iter()
+        .map(|(p, _, _)| format!("{} (`{}`)", p.name, p.id))
+        .collect();
+    let (last_prereq, last_created, _) = enacted_pieces.last().expect("nonempty prerequisites");
+    park_behind(
+        pending,
+        tx,
+        &task,
+        ParkBehind::builder()
+            .question(&view)
+            .prerequisite(last_prereq)
+            .created(*last_created)
+            .answered_at(answered_at)
+            .now(now)
+            .origin(SplitOrigin::OverLimitAuto)
+            .park(park)
+            .retired_question_ids(&retired_question_ids)
+            .chain_labels(&chain_labels)
+            .maybe_remaining_description(plan.remaining_description.as_deref())
+            .build(),
+        false,
+        attribution,
+    )?;
+
+    if !park && task.status == TaskStatus::InReview && task.pr_url.as_deref().is_some_and(|url| !url.is_empty()) {
+        let root = get_chain_root_task(tx, &task.id)?.unwrap_or_else(|| task.clone());
+        let continuation = crate::revision_helpers::insert_revision_in_tx(
+            tx,
+            CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description(format!(
+                    "Finish the remainder of the over-limit change after '{}' lands.",
+                    last_prereq.name
+                ))
+                .created_via(CREATED_VIA_ENGINE_AUTO)
+                .build(),
+            &root.id,
+            &root,
+            attribution.actor,
+            attribution.provenance,
+        )?;
+        park_behind(
+            pending,
+            tx,
+            &continuation,
+            ParkBehind::builder()
+                .question(&view)
+                .prerequisite(last_prereq)
+                .created(false)
+                .answered_at(answered_at)
+                .now(now)
+                .origin(SplitOrigin::OverLimitAuto)
+                .chain_labels(&chain_labels)
+                .build(),
+            false,
+            attribution,
+        )?;
+    } else if !park {
+        deps::insert_edge(tx, &task.id, &last_prereq.id, RELATION_BLOCKS, now)?;
+    }
+
+    for (p, _, _) in &enacted_pieces {
+        stage_task_board_change(pending, tx, &p.id)?;
+    }
+    stage_task_board_change(pending, tx, &task.id)?;
+
+    let pieces = enacted_pieces
+        .into_iter()
+        .map(|(p, created, gated_on_name)| EnactedSplitPieceSummary {
+            id: p.id,
+            short_id: p.short_id,
+            product_slug: product_slug.clone(),
+            name: p.name,
+            created,
+            gated_on_name,
+        })
+        .collect();
+
+    Ok(EnactedCoordinatorSplit {
+        pieces,
+        original_id: task.id,
+        original_short_id: task.short_id,
+        original_product_slug: product_slug,
+        original_name: task.name,
+        retired_question_ids,
+        released_execution_ids,
+        minted_prerequisite_execution,
+    })
 }
 
 /// Apply an over-limit split under a SAVEPOINT. On error, roll back to the
@@ -1049,38 +1757,63 @@ mod tests {
             (false, false, true),
             (false, true, true),
         ] {
-            let note = prerequisite_note(
-                &question,
-                &prerequisite,
-                created,
-                enabled_dispatch,
-                from_link,
-                (SplitOrigin::OwnerApproved, true),
-                "2026-10-23 00:00 UTC",
-            );
+            let render = |origin, parked, retired_question_ids: &[String]| {
+                prerequisite_note_with_chain(PrerequisiteNote {
+                    question: &question,
+                    prerequisite: &prerequisite,
+                    created,
+                    enabled_dispatch,
+                    from_link,
+                    origin,
+                    parked,
+                    retired_question_ids,
+                    chain_labels: &[],
+                    timestamp: "2026-10-23 00:00 UTC",
+                })
+            };
+            let note = render(SplitOrigin::OwnerApproved, true, &[]);
             crate::prose_vocabulary::assert_no_forbidden_prose("prerequisite approval note", &note);
             assert!(note.contains("## Prerequisite approved by the repo owner (2026-10-23 00:00 UTC)"));
-            let auto = prerequisite_note(
-                &question,
-                &prerequisite,
-                created,
-                enabled_dispatch,
-                from_link,
-                (SplitOrigin::OverLimitAuto, true),
-                "2026-10-23 00:00 UTC",
-            );
+            let auto = render(SplitOrigin::OverLimitAuto, true, &[]);
             crate::prose_vocabulary::assert_no_forbidden_prose("over-limit auto-split note", &auto);
             assert!(auto.contains("## Over-limit change split automatically (2026-10-23 00:00 UTC)"));
             assert!(!auto.contains("Bypass limit"));
-            let unparked = prerequisite_note(
-                &question,
-                &prerequisite,
+            assert!(!auto.contains("Retired earlier question"));
+            let retired = vec!["oq_retired_alpha".to_owned(), "oq_retired_beta".to_owned()];
+            let auto_with_retired = render(SplitOrigin::OverLimitAuto, true, &retired[..1]);
+            crate::prose_vocabulary::assert_no_forbidden_prose(
+                "over-limit auto-split note with retired question",
+                &auto_with_retired,
+            );
+            assert!(auto_with_retired.contains("- **Retired earlier question:** `oq_retired_alpha`"));
+            let auto_with_two_retired = render(SplitOrigin::OverLimitAuto, true, &retired);
+            crate::prose_vocabulary::assert_no_forbidden_prose(
+                "over-limit auto-split note with retired questions",
+                &auto_with_two_retired,
+            );
+            assert!(
+                auto_with_two_retired
+                    .contains("- **Retired earlier questions:** `oq_retired_alpha`, `oq_retired_beta`")
+            );
+            let chain = vec![
+                "Add storage columns (`task_alpha`)".to_owned(),
+                "Expose protocol fields (`task_beta`)".to_owned(),
+            ];
+            let auto_chain = prerequisite_note_with_chain(PrerequisiteNote {
+                question: &question,
+                prerequisite: &prerequisite,
                 created,
                 enabled_dispatch,
                 from_link,
-                (SplitOrigin::OverLimitAuto, false),
-                "2026-10-23 00:00 UTC",
-            );
+                origin: SplitOrigin::OverLimitAuto,
+                parked: true,
+                retired_question_ids: &retired[..1],
+                chain_labels: &chain,
+                timestamp: "2026-10-23 00:00 UTC",
+            });
+            crate::prose_vocabulary::assert_no_forbidden_prose("over-limit multi-piece chain note", &auto_chain);
+            assert!(auto_chain.contains("- **Ordered prerequisite chain:** Add storage columns (`task_alpha`) → Expose protocol fields (`task_beta`)"));
+            let unparked = render(SplitOrigin::OverLimitAuto, false, &[]);
             crate::prose_vocabulary::assert_no_forbidden_prose("over-limit auto-split note in review", &unparked);
             assert!(unparked.contains("This task kept its current status"));
             if from_link {

@@ -1870,7 +1870,32 @@ impl WorkDb {
             return Ok(None);
         }
         let now = now_string();
-        let (updated_at, desc_sha) = match query_task(&tx, &event.work_item_id)? {
+        let task = query_task(&tx, &event.work_item_id)?;
+        if crate::gatekeeper_resolution::over_limit_split_guard_enabled(&tx)?
+            && event.trigger_kind == GatekeeperTriggerKind::EffortEscalation
+            && task.as_ref().is_some_and(|t| {
+                t.status == TaskStatus::Blocked
+                    && t.blocked_reason.as_deref() == Some("dependency")
+                    && t.description.contains("## Over-limit change split automatically")
+            })
+        {
+            tx.execute(
+                "UPDATE gatekeeper_events
+                 SET state = 'resolved',
+                     disposition = 'question_withdrawn',
+                     decision_summary = ?2,
+                     resolved_at = ?3
+                 WHERE id = ?1 AND state = 'queued'",
+                params![
+                    event_id,
+                    crate::prerequisite_question::OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE,
+                    now
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        let (updated_at, desc_sha) = match task {
             Some(task) => (task.updated_at, task_description_sha256(&task.description)),
             None => (
                 event.task_snapshot_updated_at.clone(),

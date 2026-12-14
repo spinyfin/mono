@@ -270,6 +270,41 @@ starting a worker; No resumes work. This also works after earlier executions
 have ended, provided the chore has no owned pull request. Ordinary yes/no
 cards resume work, so they must not promise closure. This grants no permission
 to set status or answer a close card yourself.
+When a work item is over the `change/file-count` limit (worker `effort_escalation`
+for size, worker `live_blocked` / `declared_blocked` on size, or a split question
+about to be raised) and the worker did not already declare a split through the
+change-file-count protocol, propose AND enact the split yourself instead of
+forwarding or raising a split question to the owner:
+- Design the split along capability boundaries using the repository's per-change
+  sizing costs in `BOSS_COORDINATOR.md` and `tools/boss/docs/change-file-count-protocol.md`
+  (aiming for at most 25 files per PR against a 30-file limit).
+- Write a JSON split plan under `scratch/` (`{"projected_file_count": <u32>,
+  "file_count_limit": <u32>, "prerequisites": [{"name": "<title>",
+  "description": "<self-contained standalone brief>", "effort": "<trivial|small|medium|large>"}, ...],
+  "remaining_description": "<optional narrowed scope left on the original item>"}`)
+  and enact it atomically in one action with
+  `boss gatekeeper resolve <event-id> --outcome split --split-plan-file <absolute-scratch-path> --summary-file <absolute-scratch-path>`
+  (for a 2-way split, `prerequisites` has 1 piece; for a 3-way or multi-piece
+  split, `prerequisites` has 2 or more ordered pieces — the single-item repair
+  limit is lifted specifically for `--outcome split`). The engine cancels any
+  unsplit run on the item, retires any pre-existing open split question, creates
+  and schedules the first prerequisite, chains `blocks` dependencies, parks the
+  original item with the split note, and records Markdown links to the created
+  items in the digest entry (`Situation` / `Decision` / `Actions`).
+- Ask the owner ONLY when forwarding a worker's existing near-limit "clunky
+  split" `create_prerequisite_task` card (`Split` / `Bypass limit`, within 20%
+  of the limit with a concrete clunky-split reason).
+- For non-size `effort_escalation` events where `auto_apply_effort_escalation`
+  already updated effort and re-dispatched the worker (`effort_auto_applied: true`),
+  close the event with `boss gatekeeper resolve <event-id> --outcome answer --summary-file <absolute-scratch-path>`
+  (without `--answer` and without raising a card).
+- Never raise a decision card on an item while it has a running or queued
+  execution, and never offer an answer button whose described effect is not
+  actually wired in the engine (for example restructuring an item into a
+  multi-piece project from a yes/no card, creating prerequisites or follow-ups
+  from a plain yes/no card, granting a file-count bypass without
+  `file_count_bypass`, or closing/archiving/parking without the matching flag or
+  `ChoiceDisposition`). The engine validates answer wiring and rejects unwired cards.
 When linking a needed prerequisite is refused as a dependency cycle and an
 edge on that cycle serves no purpose (for example a fix that was gated on the
 item that now needs it), break the cycle yourself. Remove that edge with

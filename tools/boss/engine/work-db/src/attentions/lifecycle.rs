@@ -52,7 +52,7 @@ impl AttentionLifecycleMigrationReport {
 /// closes. Lifecycle callers stamp proposals as `policy` with
 /// `auto-closed: <reason>`; the explicit group-dismiss path uses
 /// [`mark_followup_group_proposals_rejected_in_tx`] directly with `human`.
-pub(super) fn dismiss_group_in_tx(conn: &Connection, group_id: &str, reason: &str, now: &str) -> Result<bool> {
+pub(crate) fn dismiss_group_in_tx(conn: &Connection, group_id: &str, reason: &str, now: &str) -> Result<bool> {
     dismiss_group_as_actor_in_tx(conn, group_id, reason, now, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
 }
 
