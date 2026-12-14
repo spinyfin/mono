@@ -2722,8 +2722,8 @@ mod tests {
             .proposal;
         assert_eq!(proposal.state, boss_protocol::ProposalState::Applied);
 
-        // max_tasks = 2 equals entries.len(); the dedup anchor for `existing`
-        // must not push validation over the cap.
+        // max_tasks = 2 equals entries.len(); edges that name existing tasks
+        // resolve as aliases and must not push validation over the cap.
         let steps = PanicIfLlmCalledSteps {
             bg_coordinator_enabled: false,
         };
@@ -2735,7 +2735,7 @@ mod tests {
             PopulateOutcome::Staged {
                 created: 2,
                 edges: 2,
-                skipped: 2,
+                skipped: 0,
                 low_confidence: false,
             }
         );
