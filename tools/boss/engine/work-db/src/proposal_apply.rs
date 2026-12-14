@@ -248,9 +248,7 @@ pub(super) fn apply_in_transaction(
             execution_id,
             proposal_id,
             payload_json,
-            ctx.flags.background_coordinator,
-            ctx.flags.deferred_scope_classified_routing,
-            ctx.flags.major_deferred_scope_owner_gate,
+            ctx.flags,
             ctx.preserved_attentions,
         ),
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
@@ -1083,16 +1081,14 @@ fn apply_deferred_scope(
     execution_id: &str,
     proposal_id: &str,
     payload_json: &str,
-    background_coordinator_enabled: bool,
-    classified_routing: bool,
-    major_owner_gate_enabled: bool,
+    flags: super::proposals::ProposalApplyFlags,
     preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 ) -> Result<ApplyDecision> {
     let execution =
         crate::query_execution(tx, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
     let mut pending_events = PendingEvents::new();
 
-    if !classified_routing {
+    if !flags.deferred_scope_classified_routing {
         let marker_line = unclassified_deferred_scope_marker(payload_json)?;
         let item = crate::deferred_scope::DeferredScopeItem {
             marker_line,
@@ -1121,7 +1117,7 @@ fn apply_deferred_scope(
     let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     let audit_line = crate::deferred_scope::render_audit_line(epoch, &item);
 
-    if major_owner_gate_enabled
+    if flags.major_deferred_scope_owner_gate
         && payload.finding.is_none()
         && let Some(detection) =
             crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
@@ -1234,7 +1230,7 @@ Marker (verbatim):
             match crate::candidate_tasks::intake_candidate_in_transaction(tx, &intake)? {
                 crate::candidate_tasks::CandidateIntakeOutcome::Created(id)
                 | crate::candidate_tasks::CandidateIntakeOutcome::Merged(id) => {
-                    if background_coordinator_enabled {
+                    if flags.background_coordinator {
                         crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
                     }
                     (
