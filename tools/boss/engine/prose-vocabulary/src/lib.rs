@@ -27,6 +27,11 @@ pub const STRUCTURED_MARKERS: &[&str] = &[
     "one of `task` | `chore` | `project` (defaults to `chore`)",
     // The flag that carries a prerequisite task's description.
     "--prerequisite-brief",
+    // Progression verb-catalogue flags the agent must echo verbatim.
+    "--brief '<text>'",
+    "--brief-addendum '<text>'",
+    // Packet field for the `chore` work-kind enum value.
+    "- kind: chore",
     // Split-vs-file-count-bypass flags on a prerequisite question.
     "--file-count",
     "--file-count-limit",
@@ -112,6 +117,8 @@ mod tests {
             "bookmark `boss-recovery/exec_abc` and `\"$BOSS_BIN\" propose done`",
             "- `proposed_work_kind` (optional): one of `task` | `chore` | `project` (defaults to `task`).",
             "the briefly stated plan, chorewalk, operatorless",
+            "- `revise --brief '<text>'` — create a revision",
+            "- kind: chore",
         ] {
             assert_eq!(
                 forbidden_prose(sample),

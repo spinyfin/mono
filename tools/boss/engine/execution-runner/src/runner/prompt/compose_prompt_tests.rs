@@ -195,29 +195,34 @@ fn acceptance_criterion_names_the_pr_url_artifact_and_keeps_the_final_line() {
 #[test]
 fn designated_output_kind_matches_the_prompt_each_execution_kind_renders() {
     // The env var must name the payload the prompt actually asks for.
-    assert_eq!(
-        designated_output_kind(&base_execution(), &chore_without_pr()),
-        Some(StructuredOutputKind::Followups),
-    );
-
-    let mut reviewer = base_execution();
-    reviewer.kind = ExecutionKind::PrReview;
-    assert_eq!(
-        designated_output_kind(&reviewer, &chore_without_pr()),
-        Some(StructuredOutputKind::ReviewResult),
-    );
-
-    let mut triage = base_execution();
-    triage.kind = ExecutionKind::AutomationTriage;
-    assert_eq!(
-        designated_output_kind(&triage, &chore_without_pr()),
-        Some(StructuredOutputKind::TriageDecision),
-    );
+    for kind in ExecutionKind::ALL {
+        let mut execution = base_execution();
+        execution.kind = kind.clone();
+        let work_item = match kind {
+            ExecutionKind::ProjectDesign => design_task(),
+            _ => chore_without_pr(),
+        };
+        let expected = match kind {
+            ExecutionKind::PrReview => Some(StructuredOutputKind::ReviewResult),
+            ExecutionKind::AutomationTriage => Some(StructuredOutputKind::TriageDecision),
+            ExecutionKind::ProjectDesign => None,
+            ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::RevisionImplementation => Some(StructuredOutputKind::Followups),
+            ExecutionKind::AnswerAgent
+            | ExecutionKind::PrReviewGuide
+            | ExecutionKind::Progression
+            | ExecutionKind::ProductDesign
+            | ExecutionKind::ConflictResolution
+            | ExecutionKind::CiRemediation => None,
+        };
+        assert_eq!(designated_output_kind(&execution, &work_item), expected, "{kind:?}");
+    }
 
     // ProjectDesign splits on the *task's* kind, mirroring the directive branch.
     let mut design = base_execution();
     design.kind = ExecutionKind::ProjectDesign;
-    assert_eq!(designated_output_kind(&design, &chore_without_pr()), None);
     let postmortem = match chore_without_pr() {
         WorkItem::Chore(mut t) => {
             t.kind = TaskKind::DesignPostmortem;

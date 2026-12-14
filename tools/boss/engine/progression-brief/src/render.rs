@@ -11,7 +11,7 @@ pub fn render_progression_brief(packet: &ProgressionBriefPacket) -> String {
     let mut out = String::new();
     out.push_str("# Progression diagnosis\n\n");
     out.push_str(
-        "You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work item \
+        "You are a restricted unstick agent. You hold no code checkout. Diagnose this stuck work \
          from the packet below and act with `boss propose` verbs. Stored attempts are supplemented \
          by engine probes for current conflict, CI-log and main-branch evidence before spawn. You may run `gh pr view` and `gh pr checks` \
          if you need a live check.\n\n",
@@ -510,7 +510,7 @@ fn render_attentions(out: &mut String, packet: &ProgressionBriefPacket) {
 }
 
 fn render_questions(out: &mut String, packet: &ProgressionBriefPacket) {
-    out.push_str("## Operator questions\n\n");
+    out.push_str("## Owner questions\n\n");
     if packet.questions.is_empty() {
         out.push_str("(none)\n\n");
         return;

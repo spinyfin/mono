@@ -189,7 +189,7 @@ pub fn render_guide_context(context: &GuideContext) -> String {
     out.push_str(
         "Inputs for the `## Orientation` section, taken from the engine's records of the work. Treat them as claims to \
          check against the source, as with the PR description. Describe things in plain words and do not repeat \
-         internal work-item identifiers.\n\n",
+         internal identifiers.\n\n",
     );
 
     out.push_str("#### Original change\n\n");

@@ -88,7 +88,7 @@ Keep (or, if the previous guide has no `## Orientation`, add) `## Orientation` a
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v7");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v17");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v18");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "dde0bd967e97a5da6d5b371c80c7028800ead8922d2cb904b9a7d3aa80a4bdfe"
@@ -138,7 +138,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v17";
+pub const PROMPT_VERSION: &str = "review-guide-v18";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -164,7 +164,7 @@ This is meant to function as a human guide to code review, so it should referenc
 
 Orientation requirements. Write `## Orientation` in plain language for a reader with no prerequisite knowledge, and keep it short: a few paragraphs, no code excerpts, no diff detail. It must:
 - Lead with the goal in the reader's terms: the observable symptom or user-facing outcome that motivated the work (what a person using the product saw, felt, or could not do), taken from the originating task's description in the Task context. For a revision, use the original change's description, not the revision's. State it before any internal mechanism. If the originating description is itself purely mechanical, say in plain words what effect the change has on the running system. Only then explain the mechanism, and do not use internal terms such as a queue, cache, or marker before that observable effect has been stated.
-- When the change addresses a problem, symptom or finding, before explaining the cause, say in one or two sentences what happened to make the symptom appear now: an upstream/provider change, dependency bump, new input shape, regression from a named earlier PR, or load/scale change. Draw the trigger from the PR body, linked issue/brief, commits and design notes available to you. Do not invent it: if the sources do not establish the trigger, say it is unknown; call the bug always latent only when supported. Omit the trigger for a new capability or standalone refactor that does not address a problem, symptom, or finding. Replace assumed knowledge with this context, without lengthening the guide.
+- When the change addresses a problem, symptom or finding, before explaining the cause, say in one or two sentences what happened to make the symptom appear now: an upstream/provider change, dependency bump, new input shape, regression from a named earlier PR, or load/scale change. Draw the trigger from the PR body, linked issue or task description, commits and design notes available to you. Do not invent it: if the sources do not establish the trigger, say it is unknown; call the bug always latent only when supported. Omit the trigger for a new capability or standalone refactor that does not address a problem, symptom, or finding. Replace assumed knowledge with this context, without lengthening the guide.
 - Say what the change does in a few sentences, framed by the type of change rather than always as a fix. For a new feature or capability, describe what is being built, what it lets someone do, and how it behaves. For a bug fix, describe the broken behaviour and how it behaves now. For a refactor, cleanup, or infrastructure change, describe what is restructured and what that enables. Do not force every change into a \"what problem does this solve?\" framing. Also say where it lives, naming the subsystem or component in plain words.
 - When the Task context names a containing project, explain how the change fits the bigger picture: what the project as a whole is building, which part of it this PR delivers, which earlier pieces it builds on, and which later pieces it enables. Draw these from the project summary, the design document (read it from the checkout when its path is given), and the other project work listed in the Task context; do not name pieces those sources do not support. When the Task context says there is no containing project, do not describe one.
 - Explain, in one line, each term, internal concept, or acronym that the rest of the guide relies on, in plain language where it is first used.
@@ -183,7 +183,7 @@ Review context:
 - PR title: {{PR_TITLE}}
 - Merge-base revision: {{BASE_SHA}}
 - Head revision: {{HEAD_SHA}}
-- You have a read-only checkout of the repository at the head revision in your working directory, plus immutable git access to the merge-base revision. Read changed files, related callers, helpers, types, and tests directly from the checkout. Read a file's merge-base (\"before\") content with `git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>`, and its diff with `git --git-dir {{GIT_DIR}} diff --no-ext-diff --no-textconv {{BASE_SHA}} {{HEAD_SHA}} -- <path>`. Always pass `--git-dir {{GIT_DIR}}` explicitly: that is the pinned object store for this checkout, it is not exported as `GIT_DIR`, and a bare `git` has no repository to read. Boss also supplies the PR description and the changed-file manifest below. Do not invent content you have not read.
+- You have a read-only checkout of the repository at the head revision in your working directory, plus immutable git access to the merge-base revision. Read changed files, related callers, helpers, types, and tests directly from the checkout. Read a file's merge-base (\"before\") content with `git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>`, and its diff with `git --git-dir {{GIT_DIR}} diff --no-ext-diff --no-textconv {{BASE_SHA}} {{HEAD_SHA}} -- <path>`. Always pass `--git-dir {{GIT_DIR}}` explicitly: that is the pinned object store for this checkout, it is not exported as `GIT_DIR`, and a bare `git` has no repository to read. The engine also supplies the PR description and the changed-file manifest below. Do not invent content you have not read.
 
 Ground the guide in those revisions. Explain relevant callers, helpers, types, and tests only to the extent you can verify them by reading the checkout. Treat the PR description and code comments as statements to verify against the implementation. Distinguish enforced behavior from conventions, prompt instructions, and assumptions. Do not turn a conditional or local check into a broader guarantee.
 
@@ -195,7 +195,7 @@ In the tests section, distinguish added, modified, and removed tests. Name the i
 
 In the Evidence section, report the validation the authors performed, from the PR description: state each as \"the author ran X; result Y\" or \"the revision added test Z\", including commands and results, repeated-run counts for flake fixes, measurements, and before/after observations where supplied. Include known failing tests or open risks the authors called out, attributed to them. If the PR description reports no validation, write \"No validation reported.\" The guide is not a validator: do not grade, second-guess, or qualify the evidence, and do not add sections or sentences about limits, missing evidence, unverified claims, or what the guide itself did or did not check.
 
-Follow the repo's instruction files at the reviewed head (`AGENTS.md`, `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and equivalents). A brief that asks for screenshots \"on the PR\" is satisfied by Boss attachments listed by caption in the PR body; the repo rule wins over the brief's wording. Do not demand images or image URLs in the GitHub PR body.
+Follow the repo's instruction files at the reviewed head (`AGENTS.md`, `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and equivalents). A task description that asks for screenshots \"on the PR\" is satisfied by engine attachments listed by caption in the PR body; the repo rule wins over the task description's wording. Do not demand images or image URLs in the GitHub PR body.
 
 Use the Registered screenshots manifest to report the screenshots the authors attached. If present, list them by caption, retaining attachment ids and dimensions where useful; if none, say no screenshots are registered. Mention reclaimed images as unavailable. Do not inline images or include attachment URLs or localhost links. An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing. If you cannot see the attachments, report the captions the PR body lists and do not treat the images as absent.
 
@@ -207,7 +207,7 @@ Submit the finished Markdown guide using `\"$BOSS_BIN\" propose review-guide --b
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "88bc3ca1e9bf1afa93a3947e0317b9d96e191721986d98e53777d9ae1e4d6d7c";
+pub const PROMPT_TEMPLATE_SHA256: &str = "227d149b3c2dc73f63f49bbfd5cf97a6a73e77dd5c3d471066adeb5c72b00c71";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -785,7 +785,7 @@ mod tests {
             "No validation reported.",
             "attributed to them",
             "say no screenshots are registered",
-            "the repo rule wins over the brief's wording",
+            "the repo rule wins over the task description's wording",
             "Do not demand images or image URLs in the GitHub PR body",
             "An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing",
             "third person",
@@ -797,8 +797,8 @@ mod tests {
     #[test]
     fn single_call_prompt_carries_repo_rule_and_screenshot_rule() {
         for instruction in [
-            "Screenshot evidence lives in Boss attachments",
-            "the repo rule wins over the brief's wording",
+            "Screenshot evidence lives in engine attachments",
+            "the repo rule wins over the task description's wording",
             "Do not demand images or image URLs in the GitHub PR body",
             "An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing",
         ] {
@@ -894,7 +894,7 @@ mod tests {
                 "a stated problem with no corresponding change, or a change with no stated reason",
                 "finding → fix → why it resolves the finding",
                 "When the change addresses a problem, symptom or finding, before explaining the cause, say in one or two sentences what happened",
-                "PR body, linked issue/brief, commits and design notes",
+                "PR body, linked issue or task description, commits and design notes",
                 "if the sources do not establish the trigger, say it is unknown",
                 "call the bug always latent only when supported",
                 "Omit the trigger for a new capability or standalone refactor",
@@ -1145,7 +1145,7 @@ mod tests {
 
     #[test]
     fn prompt_requires_post_merge_followup_opening_block() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v17");
+        assert_eq!(PROMPT_VERSION, "review-guide-v18");
         assert!(PROMPT_TEMPLATE.contains("The original change (#"));
         assert!(PROMPT_TEMPLATE.contains("A post-merge review found these issues:"));
         assert!(PROMPT_TEMPLATE.contains("This PR addresses them by:"));
@@ -1166,7 +1166,7 @@ mod tests {
 
     #[test]
     fn prompt_directs_the_model_to_its_pinned_workspace() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v17");
+        assert_eq!(PROMPT_VERSION, "review-guide-v18");
         assert!(PROMPT_TEMPLATE.contains("read-only checkout of the repository"));
         assert!(PROMPT_TEMPLATE.contains("git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>"));
         assert!(PROMPT_TEMPLATE.contains(
