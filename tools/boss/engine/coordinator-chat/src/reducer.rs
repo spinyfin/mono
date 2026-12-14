@@ -1500,12 +1500,17 @@ impl ConversationReducer {
         let model = meta
             .get("_claude/model")
             .and_then(Value::as_str)
-            .map(|value| self.redactor.redact_str(value));
+            .map(|value| self.redactor.redact_str(value))
+            .or_else(|| self.is_codex().then(|| self.state.model.clone()).flatten());
         if let Some(model) = &model {
             self.state.model = Some(model.clone());
         }
 
-        let limit_kind = if self.state.supports_session_context_limit && usage.size > 0 {
+        let limit_kind = if self.is_codex() && usage.size > 0 {
+            // The qualified adapter maps thread/tokenUsage/updated's
+            // modelContextWindow directly, never an auto-compaction threshold.
+            Some(CoordinatorChatContextLimitKind::ContextWindow)
+        } else if self.state.supports_session_context_limit && usage.size > 0 {
             meta.get("_claude/contextLimit")
                 .and_then(|limit| limit.get("kind"))
                 .and_then(Value::as_str)

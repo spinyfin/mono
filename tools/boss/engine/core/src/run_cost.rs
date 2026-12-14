@@ -396,24 +396,8 @@ impl CostAccumulator {
                 let Some(usage) = value.pointer("/payload/info/total_token_usage") else {
                     return;
                 };
-                // OpenAI's Responses API does not report cache writes; `codex-cli`'s
-                // `TokenUsage` struct stamps a default `0` (or older rollouts omit
-                // the field). Record `None` ("not reported") unless a backend
-                // reported a positive cache-write count.
-                let cache_creation_tokens = codex_reported_cache_write_value(usage.get("cache_write_input_tokens"));
-                self.codex_usage_by_transcript.insert(
-                    transcript_path.to_owned(),
-                    MessageUsage {
-                        output_tokens: field(usage.get("output_tokens")),
-                        input_tokens: field(usage.get("input_tokens")),
-                        cache_creation_tokens,
-                        cache_read_tokens: field(usage.get("cached_input_tokens")),
-                        cache_creation_5m_tokens: 0,
-                        cache_creation_1h_tokens: 0,
-                        // Codex never reports a 5m/1h TTL split.
-                        cache_creation_ttl_split_known: false,
-                    },
-                );
+                self.codex_usage_by_transcript
+                    .insert(transcript_path.to_owned(), decode_codex_message_usage(usage));
             }
             Some("context_compacted") => self
                 .context
@@ -547,6 +531,18 @@ impl CostAccumulator {
 
 fn codex_reported_cache_write_value(value: Option<&Value>) -> Option<i64> {
     value.and_then(nonnegative_i64).filter(|&n| n > 0)
+}
+
+/// Preserve Codex's gross input convention for the shared report normalizer.
+/// OpenAI does not report cache writes: the runtime's default zero is unknown.
+pub(crate) fn decode_codex_message_usage(usage: &Value) -> MessageUsage {
+    MessageUsage {
+        output_tokens: field(usage.get("output_tokens")),
+        input_tokens: field(usage.get("input_tokens")),
+        cache_creation_tokens: codex_reported_cache_write_value(usage.get("cache_write_input_tokens")),
+        cache_read_tokens: field(usage.get("cached_input_tokens")),
+        ..Default::default()
+    }
 }
 
 /// The prompt of one Codex call: `input_tokens` already contains cached reads,

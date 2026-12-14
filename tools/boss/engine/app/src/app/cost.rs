@@ -40,14 +40,11 @@ impl ServerState {
             return;
         }
         let db = self.work_db.clone();
+        let codex_usage = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_USAGE_FLAG);
         let records = boss_work_db::db_diagnostics::spawn_blocking(move || {
-            // This recorder reads Claude transcripts. A Codex generation must
-            // never claim usage from the previous Claude session's files.
-            let interactive = db
-                .coordinator_tmux_record()
-                .ok()
-                .flatten()
-                .filter(|record| record.driver == boss_work_db::CoordinatorDriver::Claude);
+            let interactive = db.coordinator_tmux_record().ok().flatten();
             let (bg_live, bg_retired) = bg_coordinator_usage_records(db.bg_coordinator_record().ok().flatten());
             (interactive, bg_live, bg_retired)
         })
@@ -65,6 +62,8 @@ impl ServerState {
         // Arms come from the live tmux record written at spawn. A transcript
         // with no matching launch stays unrecorded; live flags are not sampled.
         let context = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
+            .maybe_chat_store_root(self.coordinator_chat_store_root())
+            .codex_capture_enabled(codex_usage)
             .maybe_working_directory(working_directory)
             .maybe_live_record(live_record)
             .maybe_bg_working_directory(bg_working_directory)
