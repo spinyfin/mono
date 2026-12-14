@@ -115,14 +115,18 @@ impl TurnLedger {
     }
 
     pub fn credit_refusals(run: &str) -> anyhow::Result<BTreeSet<String>> {
-        let path = super::home::control_dir_for_run(run)?.join("credit-refused-turns.json");
+        Ok(Self::credit_refusals_in_dir(&super::home::control_dir_for_run(run)?))
+    }
+
+    pub fn credit_refusals_in_dir(control_dir: &std::path::Path) -> BTreeSet<String> {
+        let path = control_dir.join("credit-refused-turns.json");
         if super::home::check_private_entry(&path).is_err() {
-            return Ok(BTreeSet::new());
+            return BTreeSet::new();
         }
-        Ok(std::fs::read(path)
+        std::fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
     pub fn apply_refused_turns(&mut self, refused: &BTreeSet<String>) {

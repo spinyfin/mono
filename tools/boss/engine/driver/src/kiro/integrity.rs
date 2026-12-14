@@ -42,10 +42,12 @@ use super::environment::{
     ADMITTED_KAS_VERSION, ADMITTED_KIRO_CLI_VERSION, KiroBinaryIdentity, verify_kas_version_in_log,
 };
 use super::home::{BOSS_WORKER_RULES_FILENAME, KiroRuntimeState, check_private_entry, check_private_tree};
+use super::native_admission::NativeAdmission;
 use super::profile::{
     AGENT_PROFILE_NAME, KiroWorkerPosture, command_can_allow_early, parse_and_validate_agent_profile_with_permission,
     validate_cli_settings_json,
 };
+use super::turn_boundary::{TurnLedger, is_parent_record, record_key};
 use crate::{SettingsLogCheck, WorkerKind};
 
 pub const HOOK_SCRIPT_FILENAME: &str = "kiro-hook.py";
@@ -103,6 +105,9 @@ pub struct KiroIntegrityManifest {
     pub expected_effort: Option<String>,
     pub resume_session_id: Option<String>,
     pub baseline_turn_starts: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub baseline_admitted_turns: usize,
     pub binary_identity: KiroBinaryIdentity,
     pub cli_version_floor: String,
     pub kas_version_floor: String,
@@ -415,10 +420,10 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
         None
     };
 
-    let baseline_turn_starts = if let Some(resume_id) = input.resume_session_id {
-        count_session_turn_starts(input.kiro_home, resume_id)
+    let baseline = if let Some(resume_id) = input.resume_session_id {
+        session_turn_baseline(input.kiro_home, input.control_dir, resume_id)?
     } else {
-        0
+        SessionTurnBaseline::default()
     };
 
     let manifest = KiroIntegrityManifest::builder()
@@ -439,7 +444,8 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
         .expected_model(input.expected_model)
         .maybe_expected_effort(input.expected_effort.map(str::to_owned))
         .maybe_resume_session_id(input.resume_session_id.map(str::to_owned))
-        .baseline_turn_starts(baseline_turn_starts)
+        .baseline_turn_starts(baseline.turn_starts)
+        .baseline_admitted_turns(baseline.admitted_turns)
         .binary_identity(input.binary_identity.clone())
         .digests(digests)
         .rules_file(rules_file)
@@ -478,11 +484,13 @@ pub fn seal_manifest_for_spawn(
     manifest.expected_model = expected_model.to_owned();
     manifest.expected_effort = expected_effort.map(str::to_owned);
     manifest.resume_session_id = resume_session_id.map(str::to_owned);
-    manifest.baseline_turn_starts = if let Some(resume_id) = resume_session_id {
-        count_session_turn_starts(&manifest.kiro_home, resume_id)
+    let baseline = if let Some(resume_id) = resume_session_id {
+        session_turn_baseline(&manifest.kiro_home, control_dir, resume_id)?
     } else {
-        0
+        SessionTurnBaseline::default()
     };
+    manifest.baseline_turn_starts = baseline.turn_starts;
+    manifest.baseline_admitted_turns = baseline.admitted_turns;
     // Remove any stale attestations from a prior launch before the new pane starts.
     for stale in [
         BOUND_SESSION_FILENAME,
@@ -568,23 +576,51 @@ pub fn read_manifest(manifest_path: &Path) -> anyhow::Result<KiroIntegrityManife
     serde_json::from_str(&raw).with_context(|| format!("parsing Kiro integrity manifest {}", manifest_path.display()))
 }
 
-fn count_session_turn_starts(kiro_home: &Path, session_id: &str) -> usize {
+#[derive(Default)]
+struct SessionTurnBaseline {
+    turn_starts: usize,
+    admitted_turns: usize,
+}
+
+fn session_turn_baseline(
+    kiro_home: &Path,
+    control_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<SessionTurnBaseline> {
     let Ok(sessions_dir) = fs::read_dir(kiro_home.join("sessions")) else {
-        return 0;
+        return Ok(SessionTurnBaseline::default());
     };
     for ws_entry in sessions_dir.flatten() {
         let messages = ws_entry.path().join(session_id).join("messages.jsonl");
         if let Ok(text) = fs::read_to_string(messages) {
-            return text
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .filter(|row| {
-                    row.get("payload").and_then(|p| p.get("type")).and_then(|t| t.as_str()) == Some("turn_start")
-                })
-                .count();
+            let refused = TurnLedger::credit_refusals_in_dir(control_dir);
+            let mut ledger = TurnLedger::default();
+            let mut admission = NativeAdmission::default();
+            let mut seen = BTreeSet::new();
+            let mut turn_starts = 0usize;
+            for line in text.lines() {
+                let Ok(raw) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if raw.get("payload").and_then(|p| p.get("type")).and_then(|t| t.as_str()) == Some("turn_start") {
+                    turn_starts += 1;
+                }
+                if is_parent_record(&raw, session_id) && seen.insert(record_key(&raw)) {
+                    let payload = &raw["payload"];
+                    ledger.apply_refused_turns(&refused);
+                    let boundary = ledger.observe(payload)?;
+                    admission.observe(payload, boundary && payload["type"] == "turn_start");
+                }
+            }
+            ledger.apply_refused_turns(&refused);
+            let admitted_turns = admission.admitted_turns(ledger.turns.len() as u64) as usize;
+            return Ok(SessionTurnBaseline {
+                turn_starts,
+                admitted_turns,
+            });
         }
     }
-    0
+    Ok(SessionTurnBaseline::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -2548,7 +2584,8 @@ def main() -> int:
                     state = json.load(source)
                 if state.get("interrupting"):
                     raise IntegrityError("cannot resume an unsettled interrupt")
-                if manifest.get("resume_session_id") and state["admitted"] != manifest["baseline_turn_starts"]:
+                expected_admitted = manifest.get("baseline_admitted_turns", manifest["baseline_turn_starts"])
+                if manifest.get("resume_session_id") and state["admitted"] != expected_admitted:
                     raise IntegrityError("cannot resume pending native admission")
                 prompt = (control / "initial-prompt.txt").read_text().strip()
                 digest = "sha256:" + hashlib.sha256(prompt.encode()).hexdigest()

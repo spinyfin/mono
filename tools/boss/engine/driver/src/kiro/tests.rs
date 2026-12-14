@@ -25,9 +25,9 @@ use super::home::{
     provision_kiro_home_with_kind, reclaim_kiro_run, validate_private_layout,
 };
 use super::integrity::{
-    INTEGRITY_MANIFEST_FILENAME, PRE_BRIEF_GATE_FILENAME, read_manifest, verify_merged_configuration_dump,
-    verify_on_disk_scopes, verify_post_handshake, verify_pre_handshake, verify_runtime_state, verify_turn_boundary,
-    workspace_root_key,
+    INTEGRITY_MANIFEST_FILENAME, PRE_BRIEF_GATE_FILENAME, read_manifest, seal_manifest_for_spawn,
+    verify_merged_configuration_dump, verify_on_disk_scopes, verify_post_handshake, verify_pre_handshake,
+    verify_runtime_state, verify_turn_boundary, workspace_root_key,
 };
 use super::profile::{ALL_KIRO_CAPABILITIES, parse_and_validate_agent_profile};
 use super::{KIRO_ERGO_MODEL, KIRO_OPUS_MODEL, KIRO_SONNET_MODEL, KiroDriver, model_belongs_to_driver};
@@ -2006,6 +2006,172 @@ async fn post_handshake_verifier_requires_hook_attestation_and_zero_turn_starts(
     assert_eq!(
         verify_post_handshake(&manifest).unwrap(),
         SettingsLogCheck::ConsistentSoFar
+    );
+}
+
+async fn run_resume_post_handshake(
+    run_id: &str,
+    admitted: u64,
+    transcript_rows: &[Value],
+) -> (
+    KiroTestFixture,
+    super::integrity::KiroIntegrityManifest,
+    PathBuf,
+    PathBuf,
+    std::process::Output,
+) {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let session_id = populate_ready_session_artifacts(run_id, KIRO_SONNET_MODEL, Some("high"));
+    let control_dir = control_dir_for_run(run_id).unwrap();
+    let kiro_home = kiro_home_for_run(run_id).unwrap();
+    let initial_manifest = read_manifest(&control_dir.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    let ws_key = workspace_root_key(std::slice::from_ref(&initial_manifest.workspace_path));
+    let messages_path = kiro_home
+        .join("sessions")
+        .join(&ws_key)
+        .join(&session_id)
+        .join("messages.jsonl");
+    let messages_text = transcript_rows
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&messages_path, messages_text).unwrap();
+
+    super::pending_input::update(&control_dir, |state| {
+        state.admitted = admitted;
+        state.permitted = None;
+        Ok(())
+    })
+    .unwrap();
+
+    let manifest = seal_manifest_for_spawn(&control_dir, KIRO_SONNET_MODEL, Some("high"), Some(&session_id)).unwrap();
+    fs::write(
+        control_dir.join("kiro-handshake-attestation.json"),
+        serde_json::to_vec_pretty(&json!({
+            "session_id": session_id,
+            "cwd": manifest.workspace_path,
+            "hook_event_name": "UserPromptSubmit",
+            "blocked": true,
+            "at_unix_ms": 1,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let manifest_path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
+    let mut cmd = Command::new("python3");
+    cmd.arg("-I")
+        .arg(control_dir.join("kiro-integrity-check.py"))
+        .args(["--phase", "post-handshake"])
+        .arg(&manifest_path);
+    if let Some(jj_bin) = std::env::var_os("BOSS_JJ_BIN").filter(|v| !v.is_empty())
+        && let Ok(canon) = fs::canonicalize(PathBuf::from(jj_bin))
+    {
+        cmd.env("BOSS_JJ_BIN", canon);
+    }
+    let output = cmd.output().unwrap();
+    (fx, manifest, control_dir, messages_path, output)
+}
+
+#[tokio::test]
+async fn resume_post_handshake_allows_self_started_notification_turns() {
+    let rows = vec![
+        json!({"id":"h1","payload":{"type":"ContextualHookInvoked","name":"boss-UserPromptSubmit","exitCode":0}}),
+        json!({"id":"u1","payload":{"type":"user","content":[{"type":"text","text":"brief"}]}}),
+        json!({"id":"s1","payload":{"type":"turn_start","turnId":"t1"}}),
+        json!({"id":"e1","payload":{"type":"turn_end","turnId":"t1","stopReason":"end_turn"}}),
+        // Two self-started notification turns with no UserPromptSubmit hook.
+        json!({"id":"u2","payload":{"type":"user","content":[{"type":"text","text":"Background job ended"}]}}),
+        json!({"id":"s2","payload":{"type":"turn_start","turnId":"t2"}}),
+        json!({"id":"e2","payload":{"type":"turn_end","turnId":"t2","stopReason":"end_turn"}}),
+        json!({"id":"u3","payload":{"type":"user","content":[{"type":"text","text":"Background job check-in"}]}}),
+        json!({"id":"s3","payload":{"type":"turn_start","turnId":"t3"}}),
+        json!({"id":"e3","payload":{"type":"turn_end","turnId":"t3","stopReason":"end_turn"}}),
+        json!({"id":"h-block","payload":{"type":"ContextualHookInvoked","name":"boss-UserPromptSubmit","exitCode":2}}),
+    ];
+    let (_fx, manifest, control_dir, messages_path, output) =
+        run_resume_post_handshake("run-resume-self-started", 1, &rows).await;
+    assert_eq!(manifest.baseline_turn_starts, 3);
+    assert_eq!(manifest.baseline_admitted_turns, 1);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Progress-baseline skipping and first-turn gating still use the raw baseline_turn_starts.
+    let manifest_path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
+    let verifier = control_dir.join("kiro-integrity-check.py");
+    let pending = Command::new("python3")
+        .args([
+            "-I",
+            verifier.to_str().unwrap(),
+            "--phase",
+            "first-turn",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(pending.status.code(), Some(75));
+
+    let mut appended = fs::read_to_string(&messages_path).unwrap();
+    appended.push_str("{\"id\":\"s4\",\"payload\":{\"type\":\"turn_start\",\"turnId\":\"t4\"}}\n");
+    fs::write(&messages_path, appended).unwrap();
+    let ready = Command::new("python3")
+        .args([
+            "-I",
+            verifier.to_str().unwrap(),
+            "--phase",
+            "first-turn",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ready.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+}
+
+#[tokio::test]
+async fn resume_post_handshake_still_refuses_pending_native_admission() {
+    let rows = vec![
+        json!({"id":"h1","payload":{"type":"ContextualHookInvoked","name":"boss-UserPromptSubmit","exitCode":0}}),
+        json!({"id":"u1","payload":{"type":"user","content":[{"type":"text","text":"brief"}]}}),
+        json!({"id":"s1","payload":{"type":"turn_start","turnId":"t1"}}),
+        json!({"id":"e1","payload":{"type":"turn_end","turnId":"t1","stopReason":"end_turn"}}),
+        // A self-started turn must not mask a second admitted prompt that never started a turn.
+        json!({"id":"u2","payload":{"type":"user","content":[{"type":"text","text":"Background job ended"}]}}),
+        json!({"id":"s2","payload":{"type":"turn_start","turnId":"t2"}}),
+        json!({"id":"e2","payload":{"type":"turn_end","turnId":"t2","stopReason":"end_turn"}}),
+        json!({"id":"h-block","payload":{"type":"ContextualHookInvoked","name":"boss-UserPromptSubmit","exitCode":2}}),
+    ];
+    let (_fx, manifest, _control_dir, _messages_path, output) =
+        run_resume_post_handshake("run-resume-pending-admission", 2, &rows).await;
+    assert_eq!(manifest.baseline_turn_starts, 2);
+    assert_eq!(manifest.baseline_admitted_turns, 1);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot resume pending native admission"),
+        "expected pending native admission refusal, got: {stderr}"
     );
 }
 
