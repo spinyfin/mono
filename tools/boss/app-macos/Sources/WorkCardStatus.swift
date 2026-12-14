@@ -577,7 +577,10 @@ struct WorkCardStatus: Equatable, Identifiable {
                 let summary = finishedRevisions.map { "AI review: current head is clean (addressed by \($0))" }
                     ?? "AI review: current head is clean"
                 result = Self(id: .aiReview, tone: .good, symbol: "checkmark.shield.fill", summary: summary)
-                if task.aiReviewBadge?.skipGateOutcome == "skipped_noop_clean" {
+                if let count = task.aiReviewBadge?.findingCount, count > 0 {
+                    result.summary = "AI review: \(count) non-blocking finding\(count == 1 ? "" : "s")"
+                    result.symbol = "text.bubble"
+                } else if task.aiReviewBadge?.skipGateOutcome == "skipped_noop_clean" {
                     result.summary = "AI review: clean (unchanged from reviewed head)"
                 }
             case "reviewed_with_findings":
@@ -705,7 +708,8 @@ struct WorkCardStatus: Equatable, Identifiable {
             && task.status != "done"
             && task.status != "cancelled"
             && !reviewActive
-            && ["skipped_cycle_cap", "skipped_noop"].contains(task.aiReviewBadge?.skipGateOutcome ?? "")
+            && (["skipped_cycle_cap", "skipped_noop"].contains(task.aiReviewBadge?.skipGateOutcome ?? "")
+                || task.aiReviewState == "review_not_required")
             && (task.aiReviewState == "review_not_required"
                 || (task.aiReviewState == "not_reviewed" && waitOverride == nil))
         if isExplicitStartRequired, let prIdentity, let prNumber = Int(prIdentity.number) {
@@ -714,8 +718,10 @@ struct WorkCardStatus: Equatable, Identifiable {
                 prNumber: prNumber,
                 repo: "\(prIdentity.org)/\(prIdentity.repo)"
             )
-            result.tone = .pending
-            result.symbol = "exclamationmark.shield.fill"
+            if ["skipped_cycle_cap", "skipped_noop"].contains(task.aiReviewBadge?.skipGateOutcome ?? "") {
+                result.tone = .pending
+                result.symbol = "exclamationmark.shield.fill"
+            }
             result.startAIReviewPending = context.aiReviewStartInFlight
             result.startAIReviewError = context.aiReviewStartError
         }

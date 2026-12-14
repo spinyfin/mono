@@ -2286,6 +2286,8 @@ mod nudge_delivery;
 #[cfg(test)]
 mod nudge_staged_pr;
 #[cfg(test)]
+mod observed_head_review;
+#[cfg(test)]
 mod pr_created_seam;
 #[cfg(test)]
 mod review_skip_verdicts;

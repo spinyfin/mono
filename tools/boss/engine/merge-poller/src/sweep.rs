@@ -1652,6 +1652,11 @@ async fn sweep_one_inner(
             caller,
         )
         .await;
+        if !parked && let (Some(handler), Some(head)) = (completion_handler, probe_result.head_ref_oid.as_deref()) {
+            handler
+                .reconcile_observed_head_review(&candidate.work_item_id, &candidate.pr_url, head)
+                .await;
+        }
         if open.mergeability == OpenPrMergeability::Clean
             && !waiting_handed_off_conflict
             && let Some(host) = host

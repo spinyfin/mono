@@ -323,8 +323,19 @@ struct WorkCardSnapshot: Equatable {
         }
     }
 
-    /// Build a snapshot from a `WorkTask` plus the already-resolved
-    /// per-card context the card's render state holds.
+    private static func reviewNextAction(task: WorkTask, context: WorkCardSnapshotContext) -> String? {
+        guard context.column == .review, task.prURL != nil, !task.isInMergingSection,
+              !task.hasInProgressRevision, !task.aiReviewing,
+              !context.aiReviewStartQueued, !context.aiReviewStartInFlight,
+              task.aiReviewState == "review_not_required" else { return nil }
+        switch task.aiReviewBadge?.skipGateOutcome {
+        case "skipped_cycle_cap": return "Automatic review limit reached — start review"
+        case "skipped_noop": return "Change skipped by automatic review — start review"
+        default: return "No AI review scheduled for this head — start review"
+        }
+    }
+
+    /// Build a snapshot from a `WorkTask` plus its resolved card context.
     static func build(task: WorkTask, context: WorkCardSnapshotContext) -> WorkCardSnapshot {
         let column = context.column
 
@@ -361,8 +372,8 @@ struct WorkCardSnapshot: Equatable {
         // live worker state when the caller left them nil — matching the
         // non-pending path in `WorkBoardCardItem`.
         // Merge progress and ended requests live in the Merge status popover.
-        let liveStatus = Self.isMergeHandoffWait(context.runtime?.dispatchWaitReason)
-            ? nil : context.liveStatus
+        let liveStatus = (Self.isMergeHandoffWait(context.runtime?.dispatchWaitReason)
+            ? nil : context.liveStatus) ?? reviewNextAction(task: task, context: context)
         let liveStatusActivity: WorkerActivity? = {
             if isDispatchPending { return nil }
             if let explicit = context.liveStatusActivity { return explicit }

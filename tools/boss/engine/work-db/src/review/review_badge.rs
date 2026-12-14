@@ -356,7 +356,7 @@ fn verdict_badge_details(history: &ReviewBadgeHistory, state: &str) -> Result<Ve
         let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(payload)?;
         let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
         let severity_counts = severity_counts_matching_stored(&verdict, stored_count);
-        let clean = state != AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS;
+        let clean = state != AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS && verdict.findings.is_empty();
         if clean && verdict.rejected.is_empty() {
             return Ok(VerdictBadgeDetails {
                 findings_markdown: None,
@@ -507,6 +507,12 @@ fn badge_presentation(
             "AI review found issues on the current PR head.".into(),
         ),
         AI_REVIEW_STATE_REVIEWED_ALL_CLEAR | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
+            if findings.is_some_and(|count| count > 0) => (
+            format!("AI review: {} non-blocking finding{}", findings.expect("positive count"), if findings == Some(1) { "" } else { "s" }),
+            "text.bubble",
+            "AI review reported findings but did not require a revision. Read the findings before merging.".into(),
+        ),
+        AI_REVIEW_STATE_REVIEWED_ALL_CLEAR | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
             if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) => (
             "AI review: clean (unchanged)".into(),
             "checkmark.seal.fill",
@@ -570,7 +576,12 @@ fn badge_presentation(
             "The current PR head has no completed AI review, or its head is not yet known.".into(),
         ),
     };
-    let finding_count = if state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS {
+    let finding_count = if matches!(
+        state,
+        AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS
+            | AI_REVIEW_STATE_REVIEWED_ALL_CLEAR
+            | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
+    ) {
         findings.and_then(|n| u32::try_from(n).ok())
     } else {
         None
@@ -603,7 +614,9 @@ fn badge_presentation(
                 .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
                 .map(|date| date.format("%Y-%m-%d %H:%M UTC").to_string())
                 .unwrap_or_else(|| date.clone());
-            let verdict = if outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN {
+            let verdict = if *count > 0 && outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN {
+                format!("{count} non-blocking finding{}", if *count == 1 { "" } else { "s" })
+            } else if *count == 0 && outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN {
                 "clean".into()
             } else {
                 format!("{count} findings")

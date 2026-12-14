@@ -114,6 +114,7 @@ pub mod execution_publisher;
 pub mod hold_registry;
 pub mod merge_parent_deletion;
 pub mod nudge_breaker;
+mod observed_head_review;
 pub mod postmortem_followups;
 pub mod pr_url_capture;
 pub mod proposal_channel_error;
