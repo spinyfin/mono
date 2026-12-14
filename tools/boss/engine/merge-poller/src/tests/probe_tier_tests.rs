@@ -1213,7 +1213,7 @@ async fn transient_backoff_earned_while_idle_is_cleared_when_merge_requested() {
     let state = PassState::default();
     state.set_active_products(active(&[&mono]));
 
-    // Pass 1 (grace) & Pass 2 (arms 60s transient backoff) while PR 2 is idle.
+    // Pass 1 (grace) & Pass 2 (arms 120s transient backoff) while PR 2 is idle.
     pass(&db, probe.as_ref(), &state).await;
     assert_eq!(probe.take().0, set_of(&[1, 2]));
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -1338,4 +1338,84 @@ async fn backed_off_stranded_blocked_pr_is_skipped_by_stranded_walk() {
         stranded_phase.items_done, 0,
         "backed-off stranded-blocked PR must be filtered out of StrandedBlocked walk"
     );
+}
+
+/// A backed-off `blocked_ci` PR must not receive dequeue timeline queries on
+/// `merge_poller.merge_queue` while its lifecycle probe is backed off, unless
+/// it has an active merge in flight.
+#[tokio::test(start_paused = true)]
+async fn backed_off_blocked_ci_pr_skips_dequeue_query_unless_merging() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::{Arc, Mutex};
+
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    let idle_blocked = row(&db, &mono, 1);
+    let merging_blocked = row(&db, &mono, 2);
+    db.mark_chore_blocked_ci_failure(&idle_blocked, &pr(1), None).unwrap();
+    db.mark_chore_blocked_ci_failure(&merging_blocked, &pr(2), None)
+        .unwrap();
+    db.record_merge_intent(&merging_blocked, &pr(2), Some("head-2"))
+        .unwrap();
+
+    let probe = TierProbe::new();
+    let saml_err = format!("{} SAML enforcement", crate::probe::INACCESSIBLE_PROBE_ERROR_PREFIX);
+    probe.stub.set_err(&pr(1), &saml_err);
+    probe.stub.set_err(&pr(2), &saml_err);
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    let dequeue_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let queries_ref = dequeue_queries.clone();
+    let dequeue_runner: crate::probe::TestProbeRunner = Arc::new(move |args| {
+        let query = args
+            .iter()
+            .find_map(|a| a.strip_prefix("query="))
+            .unwrap_or("")
+            .to_owned();
+        queries_ref.lock().unwrap().push(query);
+        Box::pin(async move {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: serde_json::json!({ "data": {} }).to_string().into_bytes(),
+                stderr: Vec::new(),
+            })
+        })
+    });
+
+    crate::merge_queue::TEST_DEQUEUE_RUNNER
+        .scope(dequeue_runner, async {
+            // Pass 1 (t = 0s): both fail with permanent SAML error -> 300s backoff armed.
+            // Neither is queried for dequeue events on pass 1 because probe_results has Err.
+            pass(&db, probe.as_ref(), &state).await;
+            assert_eq!(probe.take().0, set_of(&[1, 2]));
+            assert!(
+                dequeue_queries.lock().unwrap().is_empty(),
+                "pass 1 failed probes should not trigger dequeue queries"
+            );
+
+            // Pass 2 (t = 60s): both are backed off (absent from probe_results).
+            // Idle blocked_ci PR 1 must be skipped; actively merging PR 2 is kept.
+            tokio::time::advance(Duration::from_secs(60)).await;
+            pass(&db, probe.as_ref(), &state).await;
+            assert_eq!(probe.take(), (HashSet::new(), HashSet::new()));
+
+            let queries = dequeue_queries.lock().unwrap();
+            assert_eq!(
+                queries.len(),
+                1,
+                "only the actively merging blocked_ci PR should trigger a dequeue query"
+            );
+            assert!(
+                queries[0].contains("number: 2"),
+                "expected dequeue query for merging PR 2, got: {}",
+                queries[0]
+            );
+            assert!(
+                !queries[0].contains("number: 1"),
+                "backed-off idle blocked_ci PR 1 must not be queried for dequeue events, got: {}",
+                queries[0]
+            );
+        })
+        .await;
 }

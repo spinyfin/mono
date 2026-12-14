@@ -842,25 +842,19 @@ impl CommandMergeProbe {
             if untrusted.contains(url) {
                 match scoped_actions.get(url) {
                     Some(ScopedUrlAction::PrNotFound) => {
-                        crate::probe_budget::completed(url);
-                        out.insert(
-                            url.clone(),
-                            Ok(PrLifecycleProbe::builder()
-                                .url(url.clone())
-                                .state(PrLifecycleState::ClosedUnmerged)
-                                .labels(Vec::new())
-                                .review(PrReviewState::Unknown)
-                                .build()),
-                        );
+                        // `PrNotFound` is only produced when the PR node is
+                        // null; fall through to the null-node `ClosedUnmerged`
+                        // branch below.
                     }
                     Some(ScopedUrlAction::Inaccessible(reason)) => {
                         out.insert(url.clone(), Err(format!("{INACCESSIBLE_PROBE_ERROR_PREFIX} {reason}")));
+                        continue;
                     }
                     Some(ScopedUrlAction::FallbackCli) | None => {
                         pending.insert(url.clone(), None);
+                        continue;
                     }
                 }
-                continue;
             }
             let Some(pr_node) = pr_node else {
                 // No PullRequest for this number any more (force-deleted,
@@ -1327,16 +1321,20 @@ fn classify_scoped_url_errors(body: &serde_json::Value, alias_map: &BatchAliasMa
         };
         let repo_obj = body.get("data").and_then(|d| d.get(repo_alias.as_str()));
         for (pr_alias, url) in affected {
-            let pr_is_null = repo_obj
-                .filter(|r| r.is_object())
-                .and_then(|r| r.get(pr_alias))
-                .is_some_and(serde_json::Value::is_null);
+            let pr_node = repo_obj.and_then(|r| r.as_object()).and_then(|r| r.get(pr_alias));
+            let pr_is_null = pr_node.is_some_and(serde_json::Value::is_null);
+            let pr_node_missing_or_null = pr_node.is_none_or(serde_json::Value::is_null);
+            let at_repo_or_pr_depth =
+                path.len() == 1 || (path.len() == 2 && path.get(1).is_some_and(|p| *p == pr_alias));
             let next = match class {
                 GraphqlErrorClass::PrNotFound if pr_is_null => ScopedUrlAction::PrNotFound,
-                GraphqlErrorClass::Inaccessible => ScopedUrlAction::Inaccessible(message.clone()),
-                GraphqlErrorClass::RateLimited | GraphqlErrorClass::PrNotFound | GraphqlErrorClass::Transient => {
-                    ScopedUrlAction::FallbackCli
+                GraphqlErrorClass::Inaccessible if pr_node_missing_or_null || at_repo_or_pr_depth => {
+                    ScopedUrlAction::Inaccessible(message.clone())
                 }
+                GraphqlErrorClass::RateLimited
+                | GraphqlErrorClass::PrNotFound
+                | GraphqlErrorClass::Inaccessible
+                | GraphqlErrorClass::Transient => ScopedUrlAction::FallbackCli,
             };
             out.entry(url.clone())
                 .and_modify(|existing| {

@@ -2028,3 +2028,96 @@ async fn request_auth_failure_aborts_remaining_chunks_without_per_url_penalty() 
         );
     }
 }
+
+#[tokio::test]
+async fn field_level_forbidden_on_non_null_pr_node_routes_to_cli_fallback_not_inaccessible() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let cli_calls_ref = cli_calls.clone();
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new(move |args| {
+        let is_cli = args.first().map(String::as_str) == Some("pr");
+        let is_queue_cap = args.iter().any(|a| a.contains("mergeQueue(branch:"));
+        if is_cli {
+            cli_calls_ref.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            if is_queue_cap {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: serde_json::json!({
+                        "data": {
+                            "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4990, "used": 10, "resetAt": "2026-12-13T22:00:00Z" },
+                            "repository": { "mergeQueue": null }
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            if is_cli {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"HTTP 502 Bad Gateway\n".to_vec(),
+                });
+            }
+            // Batch GraphQL returns a non-null PR node alongside a field-level
+            // FORBIDDEN deep under statusCheckRollup.
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: serde_json::json!({
+                    "data": {
+                        "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4991, "used": 9, "resetAt": "2026-12-13T22:00:00Z" },
+                        "repo0": {
+                            "pr0": {
+                                "repository": { "defaultBranchRef": { "name": "main" } },
+                                "baseRef": { "target": { "oid": "base-1" } },
+                                "state": "MERGED",
+                                "mergedAt": "2026-12-13T20:00:00Z",
+                                "closedAt": "2026-12-13T20:00:00Z",
+                                "mergeable": "UNKNOWN",
+                                "mergeStateStatus": "UNKNOWN",
+                                "baseRefOid": "base-1",
+                                "headRefOid": "head-1",
+                                "headRefName": "feat",
+                                "baseRefName": "main",
+                                "labels": { "nodes": [] },
+                                "reviewDecision": "APPROVED",
+                                "reviews": { "nodes": [] },
+                                "mergeQueueEntry": null,
+                                "autoMergeRequest": null,
+                                "mergeCommit": { "oid": "merge-1" },
+                                "updatedAt": "2026-12-13T20:00:00Z",
+                                "commits": { "nodes": [{ "commit": { "oid": "head-1", "statusCheckRollup": null } }] }
+                            }
+                        }
+                    },
+                    "errors": [{
+                        "type": "FORBIDDEN",
+                        "path": ["repo0", "pr0", "commits", "nodes", 0, "commit", "statusCheckRollup"],
+                        "message": "Resource not accessible by integration"
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+                stderr: Vec::new(),
+            })
+        })
+    }));
+
+    let url = "https://github.com/acme/repo/pull/42".to_owned();
+    let results = probe.probe_batch_via_graphql(std::slice::from_ref(&url)).await;
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        1,
+        "a nested field-level FORBIDDEN on a non-null PR node must fall back to CLI instead of permanently backing off the PR"
+    );
+    let err = results[&url].as_ref().unwrap_err();
+    assert!(
+        !crate::probe::is_inaccessible_probe_error(err),
+        "a nested field-level FORBIDDEN must not produce a permanent inaccessible error, got {err}"
+    );
+}

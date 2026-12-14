@@ -1033,9 +1033,12 @@ pub async fn run_one_pass_tracked(
                                 // `IDLE_UNCHANGED_DEQUEUE_INTERVAL` (15 min) rather
                                 // than every 60 s pass.
                                 let now = tokio::time::Instant::now();
-                                let rebounce_in_review: Vec<PendingMergeCheck> = {
+                                let (rebounce_in_review, rebounce_blocked_ci): (
+                                    Vec<PendingMergeCheck>,
+                                    Vec<PendingMergeCheck>,
+                                ) = {
                                     let tiering = state.tiering();
-                                    in_review
+                                    let in_review_filtered = in_review
                                         .iter()
                                         .filter(|candidate| !unwalked.contains(&candidate.pr_url))
                                         .filter(|candidate| {
@@ -1059,13 +1062,24 @@ pub async fn run_one_pass_tracked(
                                             )
                                         })
                                         .cloned()
-                                        .collect()
+                                        .collect();
+                                    let blocked_ci_filtered = blocked_ci
+                                        .iter()
+                                        .filter(|candidate| {
+                                            let merging = merge_in_flight
+                                                .as_ref()
+                                                .is_none_or(|ids| ids.contains(&candidate.work_item_id));
+                                            merging || !unwalked.contains(&candidate.pr_url)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    (in_review_filtered, blocked_ci_filtered)
                                 };
                                 let observed_dequeue_urls = run_merge_queue_rebounce_pass_with_context(
                                     work_db,
                                     publisher,
                                     &rebounce_in_review,
-                                    &blocked_ci,
+                                    &rebounce_blocked_ci,
                                     Some(&parked_ids),
                                     crate::merge_queue::QueueExitContext {
                                         completion_handler,
