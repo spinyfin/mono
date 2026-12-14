@@ -1,10 +1,10 @@
-use super::*;
 use crate::test_support::{
     create_ready_chore_execution, create_test_chore, create_test_chore_manual, create_test_product, open_db,
 };
+use crate::*;
 use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
 
-pub(super) fn quota(reset: Option<i64>) -> ProviderLimitSignal {
+pub(crate) fn quota(reset: Option<i64>) -> ProviderLimitSignal {
     ProviderLimitSignal {
         kind: ProviderLimitKind::QuotaExhausted,
         provider_message: "429: quota exhausted".into(),
@@ -21,7 +21,7 @@ fn short_rate_limit() -> ProviderLimitSignal {
     }
 }
 
-pub(super) fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_secs()
 }
 
@@ -71,7 +71,7 @@ fn agy_fanout_snapshot(
     }
 }
 
-pub(super) fn quota_snapshot(
+pub(crate) fn quota_snapshot(
     observed: i64,
     windows: &[(f64, Option<i64>, bool)],
 ) -> boss_protocol::DriverQuotaSnapshot {

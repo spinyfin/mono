@@ -9,11 +9,11 @@ use boss_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::*;
 use crate::gatekeeper::{
     GATEKEEPER_EVENT_SELECT, GatekeeperIngressOutcome, insert_gatekeeper_event_row, map_gatekeeper_action,
     map_gatekeeper_event, task_description_sha256,
 };
+use crate::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261207_0045_ci_coordinator_judgement";
 

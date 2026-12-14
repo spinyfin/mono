@@ -1,9 +1,9 @@
-use super::schema_init::table_has_column;
-use super::*;
+use crate::schema_init::table_has_column;
+use crate::*;
 
 /// Preserve historical attempts while allowing another check on the same head
 /// to fail independently. Queue episodes retain their existing empty check key.
-pub(super) fn migrate(tx: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn migrate(tx: &rusqlite::Connection) -> Result<()> {
     if table_has_column(tx, "ci_remediations", "failure_check")? {
         return Ok(());
     }

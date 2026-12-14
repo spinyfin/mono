@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use boss_protocol::CiFailureClassification;
 
-use super::*;
+use crate::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261206_0515_ci_failure_classifications";
 
@@ -148,7 +148,7 @@ pub(crate) fn list_for_work_item_in_conn(
 /// Attach recorded CI failure classifications to cards on board and single-item
 /// reads. Scopes each card to its current `pr_head_sha` when known so stale
 /// classifications from an older head do not linger on a newer head.
-pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
+pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
     let ids: Vec<&str> = tasks.iter().chain(chores.iter()).map(|t| t.id.as_str()).collect();
     if ids.is_empty() {
         return;

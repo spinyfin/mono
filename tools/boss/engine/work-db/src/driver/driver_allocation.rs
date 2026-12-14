@@ -94,11 +94,11 @@
 use boss_protocol::{DRIVER_SLUG_KIRO, DriverTrafficSplit};
 use sha2::{Digest, Sha256};
 
-use super::*;
+use crate::*;
 
 pub(crate) mod dispatch;
-pub(super) mod launch_flag_fold_migration;
-pub(super) mod traffic_split_migration;
+pub(crate) mod launch_flag_fold_migration;
+pub(crate) mod traffic_split_migration;
 
 /// Metadata KV key for the persisted split, stored as the JSON encoding of
 /// [`DriverTrafficSplit`]. Same shape as `dispatch_concurrency_limit` (see
@@ -745,9 +745,9 @@ pub(crate) fn decide_execution_driver_for_probe(
             })
     {
         let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
-            super::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
+            crate::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
         } else {
-            super::driver_exhaustion::available_drivers_with_model(conn, &[pool_driver], probe, None)?
+            crate::driver_exhaustion::available_drivers_with_model(conn, &[pool_driver], probe, None)?
         };
         return enforce_kiro_limit(
             conn,
@@ -829,7 +829,7 @@ pub(crate) fn decide_execution_driver_for_probe(
             from_task_pin,
         );
         if pin_honourable {
-            let exhausted = super::driver_exhaustion::available_drivers_with_model(
+            let exhausted = crate::driver_exhaustion::available_drivers_with_model(
                 conn,
                 &[driver.as_str()],
                 probe,
@@ -897,7 +897,7 @@ fn allocate_from_task_kind(
     if let [driver] = capable.as_slice()
         && eligible.contains(driver)
     {
-        let exhausted = super::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
+        let exhausted = crate::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
         return enforce_kiro_limit(
             conn,
             work_item_id,
@@ -916,7 +916,7 @@ fn allocate_from_task_kind(
     let (eligible, exhausted_drivers): (Vec<&'static str>, Vec<String>) = if funded.is_empty() {
         (eligible, Vec::new())
     } else {
-        let filtered = super::driver_exhaustion::available_drivers_with_model(conn, &funded, probe, model_override)
+        let filtered = crate::driver_exhaustion::available_drivers_with_model(conn, &funded, probe, model_override)
             .map_err(|err| {
                 if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
                     let mut wait = wait.clone();
@@ -969,7 +969,7 @@ fn enforce_kiro_limit(
         return Ok(routing);
     }
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let Some(_status) = super::kiro_concurrency::at_limit(conn, probe, now)? else {
+    let Some(_status) = crate::kiro_concurrency::at_limit(conn, probe, now)? else {
         return Ok(routing);
     };
     if routing.decision.reason == REASON_ALLOCATION {
@@ -993,7 +993,7 @@ fn enforce_kiro_limit(
             ));
         }
     }
-    Err(super::kiro_concurrency::wait_for_headroom(routing.decision.split_at_decision, now).into())
+    Err(crate::kiro_concurrency::wait_for_headroom(routing.decision.split_at_decision, now).into())
 }
 
 /// Place `work_item_id` on `split`'s bucket line restricted to `eligible`,
@@ -1072,7 +1072,7 @@ fn record_allocated_driver(
         Err(err) if err.is::<DriverAllocationWait>() => {
             let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
             if park {
-                super::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
+                crate::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
             }
             ProbeDriverRouting::new(DriverDecision::allocation_wait(wait.split), wait.drivers.clone())
         }
@@ -1123,13 +1123,13 @@ pub(crate) fn record_execution_driver_decision(
             let mut snapshot = serde_json::to_value(split)?;
             let mut exclusions = split.zero_share_exclusions();
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            let entries = super::driver_exhaustion::load_exhaustion(conn)?;
-            let refusals = super::driver_cli_admission::refusals(conn)?;
+            let entries = crate::driver_exhaustion::load_exhaustion(conn)?;
+            let refusals = crate::driver_cli_admission::refusals(conn)?;
             for driver in exhausted_drivers {
                 if let Some(reason) = refusals.get(driver) {
                     exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
                 }
-                if let Some(until) = super::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
+                if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
                     exclusions.push(format!(
                         "{driver}: quota exhausted until {}",
                         boss_engine_utils::iso8601::format_epoch_iso8601(until)
@@ -1178,7 +1178,7 @@ pub(crate) fn stamp_allocated_driver(conn: &Connection, execution_id: &str, deci
     Ok(())
 }
 
-pub(super) mod sol_selection {
+pub(crate) mod sol_selection {
     //! Durable automatic model decisions; independent of mutable task classification.
     use crate::*;
     use boss_engine_effort::sol::{DEFAULT_SOL_PERCENTAGE, SOL_MODEL, use_sol};

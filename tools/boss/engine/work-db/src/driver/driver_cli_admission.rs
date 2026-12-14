@@ -1,5 +1,5 @@
 //! CLI admission observations are independent of provider quota holds.
-use super::*;
+use crate::*;
 use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION;
 use std::collections::{BTreeMap, BTreeSet};
 const KEY: &str = "driver_cli_admission";
@@ -138,7 +138,7 @@ impl WorkDb {
     /// Share-bearing drivers and drivers pinned by live work share one relevance query.
     pub fn relevant_cli_admission_drivers(&self) -> Result<BTreeSet<String>> {
         let conn = self.connect()?;
-        let split = super::driver_allocation::load_driver_traffic_split_conn(&conn)?;
+        let split = crate::driver_allocation::load_driver_traffic_split_conn(&conn)?;
         let mut relevant: BTreeSet<String> = boss_engine_driver::DriverRegistry::shared()
             .slugs()
             .filter(|driver| split.share_for(driver).unwrap_or(0) > 0)

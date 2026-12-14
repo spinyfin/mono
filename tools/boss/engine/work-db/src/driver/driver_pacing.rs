@@ -14,7 +14,7 @@ use boss_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::*;
+use crate::*;
 
 const METADATA_KEY_DRIVER_PACING_WINDOWS: &str = "driver_pacing_windows";
 const METADATA_KEY_DRIVER_PACING_HISTORY: &str = "driver_pacing_history";
@@ -684,7 +684,7 @@ pub(crate) fn filter_drivers_by_pacing<'a>(
     }
 
     let evaluated = evaluate_all_drivers(conn, ctx.now, ctx.probe_execution_id, false)?;
-    let fallback_until = ctx.now.saturating_add(super::driver_exhaustion::DRIVER_REPROBE_SECS);
+    let fallback_until = ctx.now.saturating_add(crate::driver_exhaustion::DRIVER_REPROBE_SECS);
 
     let mut allowed = Vec::with_capacity(available_after_exhaustion.len());
     let mut slot_capped: Vec<(String, String)> = Vec::new();
@@ -749,7 +749,7 @@ pub(crate) fn filter_drivers_by_pacing<'a>(
         .min()
         .unwrap_or(fallback_until);
 
-    Err(super::driver_exhaustion::DriverAllocationWait::builder()
+    Err(crate::driver_exhaustion::DriverAllocationWait::builder()
         .drivers(all_candidates.iter().map(|d| (*d).to_owned()).collect())
         .until_epoch_s(earliest_until)
         .build()
@@ -800,7 +800,7 @@ pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut 
         stmt.query_map(
             params![
                 boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-                super::driver_allocation::REASON_ALLOCATION_WAIT,
+                crate::driver_allocation::REASON_ALLOCATION_WAIT,
                 boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
             ],
             |r| r.get::<_, String>(0),
@@ -808,12 +808,12 @@ pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut 
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
-        match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {
+        match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {
             Ok(_) => {}
             Err(err)
-                if err.is::<super::driver_exhaustion::DriverAllocationWait>()
+                if err.is::<crate::driver_exhaustion::DriverAllocationWait>()
                     || err.is::<DriverPacingSlotWait>()
-                    || err.is::<super::driver_allocation::DriverAllocationRefused>() => {}
+                    || err.is::<crate::driver_allocation::DriverAllocationRefused>() => {}
             Err(err) => return Err(err),
         }
         if let Some(updated) = query_execution(conn, &id)? {

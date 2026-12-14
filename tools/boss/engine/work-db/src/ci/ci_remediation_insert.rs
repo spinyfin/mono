@@ -1,5 +1,5 @@
-use super::*;
 use crate::blocking::log_ci_remediation_abandoned;
+use crate::*;
 
 pub(crate) enum CiRemediationInsertKind<'a> {
     Automatic,

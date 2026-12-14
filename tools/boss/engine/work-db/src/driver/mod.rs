@@ -1,0 +1,21 @@
+//! Driver allocation, credentials, exhaustion, pacing, lookup, and quota.
+
+pub(crate) mod driver_allocation;
+pub(crate) mod driver_cli_admission;
+pub(crate) mod driver_credentials;
+pub(crate) mod driver_exhaustion;
+pub(crate) mod driver_lookup;
+pub(crate) mod driver_pacing;
+pub(crate) mod driver_quota_failures;
+pub(crate) mod driver_quota_history;
+
+pub use driver_allocation::*;
+pub use driver_credentials::*;
+pub use driver_exhaustion::*;
+pub use driver_pacing::{DRIVER_SHORT_WINDOW_PACING_FLAG, DriverPacingSlotWait};
+pub use driver_quota_history::{DRIVER_QUOTA_RETENTION_DAYS, DRIVER_QUOTA_SAMPLE_INTERVAL};
+
+#[cfg(test)]
+mod driver_credentials_tests;
+#[cfg(test)]
+pub(crate) mod driver_exhaustion_tests;

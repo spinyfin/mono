@@ -1,7 +1,7 @@
 //! Budget charges for CI revisions overtaken by another PR update.
-use super::*;
 use crate::ci_failure_classifications::refund_ci_attempt_by_id_in_tx;
 use crate::ci_repair_outcomes::CiRepairExclusion;
+use crate::*;
 
 fn superseded(reason: Option<&str>) -> bool {
     matches!(
