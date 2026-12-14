@@ -9,10 +9,10 @@ fn tool_input(response: &mut Value) -> &mut Value {
         .unwrap()["input"]
 }
 
-/// Historical incident shape: a large task graph whose trailing required
-/// fields (`notes`, `confidence`) never arrived. `merge_order_hints` is
-/// omitted too; it has a serde default, so it is not what failed those runs.
-fn historical_missing_trailing_fields_response(stop_reason: Option<&str>, output_tokens: Option<u32>) -> Value {
+/// A large task graph whose trailing required fields (`notes`, `confidence`)
+/// are missing. `merge_order_hints` is omitted too; it has a serde default, so
+/// schema validation fails on the required trailing fields.
+fn large_breakdown_missing_trailing_fields_response(stop_reason: Option<&str>, output_tokens: Option<u32>) -> Value {
     let mut response = tool_use_response();
     let max_tasks = sample_input().max_tasks;
     let template = tool_input(&mut response)["tasks"][0].clone();
@@ -53,7 +53,7 @@ fn historical_missing_trailing_fields_response(stop_reason: Option<&str>, output
     response
 }
 
-async fn plan_historical_response(response: Value) -> (PlannerOutcome, usize) {
+async fn plan_mock_response(response: Value) -> (PlannerOutcome, usize) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(response))
@@ -181,13 +181,18 @@ fn output_budget_not_exhausted_when_neither_signal_is_present() {
         "usage": { "output_tokens": 400 }
     }));
     assert!(!output_budget_exhausted(&with_small_complete));
+    let with_no_stop_reason_below_cap = response_from(json!({
+        "content": [],
+        "usage": { "output_tokens": PLANNER_MAX_TOKENS - 1 }
+    }));
+    assert!(!output_budget_exhausted(&with_no_stop_reason_below_cap));
     let with_no_metadata = response_from(json!({ "content": [] }));
     assert!(!output_budget_exhausted(&with_no_metadata));
 }
 
 #[tokio::test]
-async fn historical_missing_trailing_fields_are_truncation_from_stop_reason_and_output_size() {
-    let (outcome, requests) = plan_historical_response(historical_missing_trailing_fields_response(
+async fn large_breakdown_missing_trailing_fields_is_truncation_from_stop_reason_and_output_size() {
+    let (outcome, requests) = plan_mock_response(large_breakdown_missing_trailing_fields_response(
         Some("max_tokens"),
         Some(PLANNER_MAX_TOKENS),
     ))
@@ -204,8 +209,8 @@ async fn historical_missing_trailing_fields_are_truncation_from_stop_reason_and_
 }
 
 #[tokio::test]
-async fn historical_missing_trailing_fields_are_truncation_from_output_size_when_stop_reason_absent() {
-    let (outcome, requests) = plan_historical_response(historical_missing_trailing_fields_response(
+async fn large_breakdown_missing_trailing_fields_is_truncation_from_output_size_when_stop_reason_absent() {
+    let (outcome, requests) = plan_mock_response(large_breakdown_missing_trailing_fields_response(
         None,
         Some(PLANNER_MAX_TOKENS),
     ))
@@ -223,8 +228,11 @@ async fn historical_missing_trailing_fields_are_truncation_from_output_size_when
 
 #[tokio::test]
 async fn missing_trailing_fields_with_small_output_remain_schema_errors() {
-    let (outcome, requests) =
-        plan_historical_response(historical_missing_trailing_fields_response(Some("tool_use"), Some(400))).await;
+    let (outcome, requests) = plan_mock_response(large_breakdown_missing_trailing_fields_response(
+        Some("tool_use"),
+        Some(400),
+    ))
+    .await;
     assert!(matches!(outcome, PlannerOutcome::InvalidOutput(_)), "{outcome:?}");
     assert_eq!(outcome.tag(), "invalid_output");
     let detail = outcome.detail();
@@ -242,7 +250,7 @@ async fn missing_trailing_fields_with_small_output_remain_schema_errors() {
 
 #[tokio::test]
 async fn missing_trailing_fields_without_stop_reason_or_output_size_cannot_confirm_truncation() {
-    let (outcome, requests) = plan_historical_response(historical_missing_trailing_fields_response(None, None)).await;
+    let (outcome, requests) = plan_mock_response(large_breakdown_missing_trailing_fields_response(None, None)).await;
     assert!(matches!(outcome, PlannerOutcome::InvalidOutput(_)), "{outcome:?}");
     assert_eq!(outcome.tag(), "invalid_output");
     let detail = outcome.detail();

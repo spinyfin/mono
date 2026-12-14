@@ -361,13 +361,12 @@ fn response_diagnostics(response: &MessagesResponse) -> String {
 
 /// Whether the model exhausted the planner output budget.
 ///
-/// Confirmed from the provider stop reason, or from measured output size
-/// when that stop reason was not retained. A completed `tool_use` /
+/// Confirmed from `stop_reason == "max_tokens"`. As a defensive fallback, if
+/// the response omits `stop_reason`, output usage at or above the ceiling is
+/// treated as budget exhaustion so a partial tool input is reported as
+/// truncation rather than retried as a schema error. A completed `tool_use` /
 /// `end_turn` is not treated as truncation even if usage lands on the
-/// ceiling: the model finished the tool call. A missing stop reason plus
-/// `output_tokens >= PLANNER_MAX_TOKENS` is the historical incident shape
-/// (large breakdowns missing trailing schema fields, with no `stop_reason`
-/// on the stored response).
+/// ceiling: the model finished the tool call.
 fn output_budget_exhausted(response: &MessagesResponse) -> bool {
     match response.stop_reason.as_deref() {
         Some("max_tokens") => true,
