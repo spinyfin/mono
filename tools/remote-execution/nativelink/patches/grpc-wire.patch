@@ -13,11 +13,11 @@ diff --git a/nativelink-config/src/stores.rs b/nativelink-config/src/stores.rs
 -    /// connections are still detected by the HTTP/2 and TCP keepalive
 -    /// mechanisms configured on each endpoint.
 +    /// Also bounds read setup (connection, headers and first chunk), each subsequent
-+    /// read message wait (including GetTree), capability discovery and
++    /// read message wait (including `GetTree`), capability discovery and
 +    /// metadata RPCs such as `FindMissingBlobs`, including connection waits.
 +    /// Each retry gets a new deadline; the configured retry count remains finite.
-+    /// A value of 0 (the default) disables write timeouts (ByteStream, BatchUpdateBlobs,
-+    /// UpdateActionResult and SpliceBlob); reads and
++    /// A value of 0 (the default) disables write timeouts (`ByteStream`, `BatchUpdateBlobs`,
++    /// `UpdateActionResult` and `SpliceBlob`); reads and
 +    /// metadata calls use a 60-second timeout when this field is zero.
 +    /// Progressing reads have no total duration limit; consumer backpressure
 +    /// between messages does not count toward the read idle timeout.
@@ -382,7 +382,7 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
 +        Ok(futures::stream::iter(first_response.map(Ok)).chain(Box::pin(stream)))
 +    }
 +
-+    fn idle_bounded_stream<T: prost::Message + Default + Send + 'static>(
++    fn idle_bounded_stream<T: Message + Default + Send + 'static>(
 +        stream: Streaming<T>,
 +        idle_timeout: Duration,
 +    ) -> impl Stream<Item = Result<T, Status>> + Send + use<T> {
@@ -2031,7 +2031,7 @@ diff --git a/nativelink-service/tests/bytestream_server_test.rs b/nativelink-ser
 diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/tests/cas_server_test.rs
 --- a/nativelink-service/tests/cas_server_test.rs
 +++ b/nativelink-service/tests/cas_server_test.rs
-@@ -2320,3 +2320,295 @@
+@@ -2320,3 +2320,282 @@
      assert_eq!(inner.has(stall_di).await?, None);
      Ok(())
  }
@@ -2061,24 +2061,14 @@ diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/te
 +    async fn batch_update_blobs(
 +        &self,
 +        request: Request<BatchUpdateBlobsRequest>,
-+    ) -> Result<
-+        tonic::Response<
-+            nativelink_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsResponse,
-+        >,
-+        tonic::Status,
-+    > {
++    ) -> Result<tonic::Response<BatchUpdateBlobsResponse>, tonic::Status> {
 +        self.updates.fetch_add(1, Ordering::Relaxed);
 +        self.inner.batch_update_blobs(request).await
 +    }
 +    async fn batch_read_blobs(
 +        &self,
 +        request: Request<BatchReadBlobsRequest>,
-+    ) -> Result<
-+        tonic::Response<
-+            nativelink_proto::build::bazel::remote::execution::v2::BatchReadBlobsResponse,
-+        >,
-+        tonic::Status,
-+    > {
++    ) -> Result<tonic::Response<BatchReadBlobsResponse>, tonic::Status> {
 +        self.reads.fetch_add(1, Ordering::Relaxed);
 +        self.inner.batch_read_blobs(request).await
 +    }
@@ -2091,10 +2081,7 @@ diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/te
 +    async fn split_blob(
 +        &self,
 +        request: Request<SplitBlobRequest>,
-+    ) -> Result<
-+        tonic::Response<nativelink_proto::build::bazel::remote::execution::v2::SplitBlobResponse>,
-+        tonic::Status,
-+    > {
++    ) -> Result<tonic::Response<SplitBlobResponse>, tonic::Status> {
 +        self.inner.split_blob(request).await
 +    }
 +    async fn splice_blob(
