@@ -1062,21 +1062,16 @@ mod tests {
             kiro: 6,
             bedrock: 4,
         };
-        let expected_by_slug = [
-            (DRIVER_SLUG_CODEX, split.codex),
-            (DRIVER_SLUG_CLAUDE, split.claude),
-            (DRIVER_SLUG_GROK, split.grok),
-            (DRIVER_SLUG_AGY, split.agy),
-            (DRIVER_SLUG_AGY_3P, split.agy_3p),
-            (DRIVER_SLUG_KIRO, split.kiro),
-            (DRIVER_SLUG_BEDROCK, split.bedrock),
-        ];
-        assert_eq!(
-            expected_by_slug.map(|(slug, _)| slug),
-            DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
-        );
-        for (slug, share) in expected_by_slug {
-            assert_eq!(split.share_for(slug), Some(share), "{slug}");
+        let serialized = serde_json::to_value(split).unwrap();
+        let fields = serialized.as_object().unwrap();
+        assert_eq!(fields.len(), DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len());
+        for slug in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+            let expected = fields
+                .get(slug)
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or_else(|| panic!("serialized split missing u8 share for {slug}: {serialized}"));
+            assert_eq!(split.share_for(slug), Some(expected), "{slug}");
         }
         assert_eq!(split.share_for("copilot"), None);
     }

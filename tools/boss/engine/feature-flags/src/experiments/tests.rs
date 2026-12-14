@@ -459,7 +459,7 @@ fn inserting_a_key_that_would_need_escaping_is_a_programming_error() {
 #[test]
 fn every_arm_round_trips_through_its_stored_value() {
     let mut seen = std::collections::BTreeSet::new();
-    for arm in ExperimentArm::ALL {
+    for &arm in ExperimentArm::ALL {
         assert!(
             seen.insert(arm.as_str()),
             "stored value {} is used by more than one arm",

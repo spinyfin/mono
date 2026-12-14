@@ -945,16 +945,24 @@ mod tests {
         let reg = default_registry();
         let mut harnesses = std::collections::BTreeSet::new();
         for slug in reg.slugs() {
+            let expected_harness = match slug {
+                "claude" => crate::HARNESS_CLAUDE,
+                "codex" | "bedrock" => crate::HARNESS_CODEX,
+                "grok" => crate::HARNESS_GROK,
+                "agy" | "agy-3p" => crate::HARNESS_AGY,
+                "kiro" => crate::HARNESS_KIRO,
+                other => panic!("built-in driver '{other}' has no expected harness in test"),
+            };
             let driver = reg.require(slug).unwrap_or_else(|e| panic!("{slug}: {e}"));
             let descriptor = driver.descriptor();
-            assert!(!descriptor.harness.is_empty(), "{slug} must declare a harness");
-            assert!(descriptor.uses_harness(descriptor.harness), "{slug}");
+            assert_eq!(descriptor.harness, expected_harness, "{slug}");
+            assert!(descriptor.uses_harness(expected_harness), "{slug}");
             assert_eq!(
                 descriptor.is_agy_harness(),
-                descriptor.harness == crate::HARNESS_AGY,
+                expected_harness == crate::HARNESS_AGY,
                 "{slug}"
             );
-            harnesses.insert(descriptor.harness);
+            harnesses.insert(expected_harness);
         }
         assert!(!harnesses.is_empty(), "built-in drivers must declare harnesses");
         for harness in harnesses {

@@ -417,7 +417,7 @@ mod tests {
     fn every_arm_the_flags_crate_encodes_is_stored_as_written() {
         let (_db_dir, db) = open_db();
         let mut arms = ExperimentArmSet::new();
-        for arm in ExperimentArm::ALL {
+        for &arm in ExperimentArm::ALL {
             arms.insert(arm.as_str(), arm);
         }
         let execution = execution(&db);
