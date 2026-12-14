@@ -42,8 +42,10 @@ impl ServerState {
             let resolved = tokio::task::spawn_blocking(move || {
                 let driver = boss_engine_completion::driver_transcript::driver_for_spawned_execution(&db, &id)?;
                 if !matches!(
-                    driver.descriptor().name,
-                    "claude" | "codex" | "bedrock" | "agy" | "agy-3p"
+                    driver.descriptor().harness,
+                    boss_engine_driver::HARNESS_CLAUDE
+                        | boss_engine_driver::HARNESS_CODEX
+                        | boss_engine_driver::HARNESS_AGY
                 ) {
                     return None;
                 }

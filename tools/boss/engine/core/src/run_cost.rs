@@ -1446,10 +1446,12 @@ pub fn discover_execution_transcript_path(
         return Some((PathBuf::from(recorded), containment_root));
     }
     let root = containment_root.as_ref()?;
-    let (discovered, persist) = match driver.descriptor().name {
-        "grok" => discover_grok_transcript_in_root(execution_id, root).map(|path| (path, true))?,
-        "agy" | "agy-3p" => discover_agy_transcript_in_root(work_db, execution_id, root)?,
-        "codex" | "bedrock" => discover_codex_transcript_in_root(work_db, execution_id, root)?,
+    let (discovered, persist) = match driver.descriptor().harness {
+        boss_engine_driver::HARNESS_GROK => {
+            discover_grok_transcript_in_root(execution_id, root).map(|path| (path, true))?
+        }
+        boss_engine_driver::HARNESS_AGY => discover_agy_transcript_in_root(work_db, execution_id, root)?,
+        boss_engine_driver::HARNESS_CODEX => discover_codex_transcript_in_root(work_db, execution_id, root)?,
         _ => return None,
     };
     if persist {
