@@ -84,3 +84,48 @@ fn zero_share_ends_all_worker_streaks_and_ramp_up_starts_fresh() {
         assert_eq!(fx.db.get_execution(&id).unwrap().status, ExecutionStatus::Failed);
     }
 }
+
+#[test]
+fn startup_reset_clears_zero_share_streaks_only_when_enabled() {
+    let fx = fx();
+    let items = [fx.stuck_chore("First"), fx.stuck_chore("Second")];
+    let t0 = now() - HOUR;
+    let mut bedrock_failures = Vec::new();
+    for kind in [ExecutionKind::TaskImplementation, ExecutionKind::Progression] {
+        for n in 0..5 {
+            bedrock_failures.push(fx.post_start_run(
+                &items[n % 2],
+                kind.clone(),
+                "bedrock",
+                "failed",
+                Some("bedrock failure"),
+                t0 + n as i64,
+            ));
+            fx.post_start_run(
+                &items[n % 2],
+                kind.clone(),
+                "codex",
+                "failed",
+                Some("codex failure"),
+                t0 + n as i64,
+            );
+        }
+    }
+    // Persist a split with bedrock at 0% and codex at 100% without resetting streaks,
+    // simulating a DB from before the reset or after a disabled reset.
+    fx.db
+        .set_driver_traffic_split_with_streak_reset(DriverTrafficSplit::new(0, 0, 100, 0), false)
+        .unwrap();
+    assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 4);
+
+    assert_eq!(fx.db.reset_zero_share_post_start_streaks(false).unwrap(), 0);
+    assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 4);
+
+    assert!(fx.db.reset_zero_share_post_start_streaks(true).unwrap() > 0);
+    let alerts = fx.db.active_post_start_failure_streaks().unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.iter().all(|alert| alert.driver == "codex"));
+    for id in bedrock_failures {
+        assert_eq!(fx.db.get_execution(&id).unwrap().status, ExecutionStatus::Failed);
+    }
+}
