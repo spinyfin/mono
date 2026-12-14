@@ -10,6 +10,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/merge-intent-review:__pkg__",
     ],
 )
