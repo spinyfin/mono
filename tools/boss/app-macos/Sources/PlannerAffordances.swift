@@ -565,9 +565,10 @@ private struct PlannerRunRow: View {
                 Circle().fill(tint).frame(width: 8, height: 8).padding(.top, 5)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(run.outcomeLabel).font(.subheadline.weight(.medium))
-                    Text("\(run.caller) · \(run.createdAt)")
+                    Text("\(run.caller) · \(FriendlyDate.display(run.createdAt))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .help(FriendlyDate.absolute(run.createdAt) ?? "")
                     if let summary = run.resultSummary, !summary.isEmpty {
                         Text(summary.unescapedForDisplay)
                             .font(.caption)

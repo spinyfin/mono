@@ -210,9 +210,15 @@ private struct HostDetailSheet: View {
                             LabeledContent("SSH target", value: target)
                         }
                         LabeledContent("Pool size", value: "\(host.poolSize) slot\(host.poolSize == 1 ? "" : "s")")
-                        LabeledContent("Registered", value: host.createdAt)
+                        LabeledContent("Registered") {
+                            Text(FriendlyDate.display(host.createdAt))
+                                .help(FriendlyDate.absolute(host.createdAt) ?? "")
+                        }
                         if let seen = host.lastSeenAt {
-                            LabeledContent("Last seen", value: seen)
+                            LabeledContent("Last seen") {
+                                Text(FriendlyDate.display(seen))
+                                    .help(FriendlyDate.absolute(seen) ?? "")
+                            }
                         }
                         if let err = host.lastErrorText {
                             LabeledContent("Last error") {

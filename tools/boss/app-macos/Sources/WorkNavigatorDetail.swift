@@ -84,11 +84,16 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
     private func header(for value: NavigatorDetailValue, root: WorkTask) -> some View {
         let project = value.projectName.flatMap { $0.isEmpty ? nil : $0 }
         let prURL = root.prURL.flatMap { $0.isEmpty ? nil : $0 }
-        let mergeText = root.navigator?.root?.mergeEvidence.map { evidence in
-            evidence.mergedAt.map { "Merged: \($0)" } ?? "Merge observed: \(evidence.observedAt)"
+        let mergeInfo: (text: String, tooltip: String)? = root.navigator?.root?.mergeEvidence.map { evidence in
+            let timestamp = evidence.mergedAt ?? evidence.observedAt
+            let label = evidence.mergedAt != nil ? "Merged" : "Merge observed"
+            return (
+                text: "\(label): \(FriendlyDate.display(timestamp))",
+                tooltip: FriendlyDate.absolute(timestamp) ?? ""
+            )
         }
         let chips = WorkCardChipPresence(task: root)
-        let hasMetadata = project != nil || prURL != nil || mergeText != nil || chips.hasAny
+        let hasMetadata = project != nil || prURL != nil || mergeInfo != nil || chips.hasAny
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -132,7 +137,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                     root: root,
                     project: project,
                     prURL: prURL,
-                    mergeText: mergeText,
+                    mergeInfo: mergeInfo,
                     chips: chips,
                     hasMetadata: hasMetadata
                 )
@@ -159,7 +164,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         root: WorkTask,
         project: String?,
         prURL: String?,
-        mergeText: String?,
+        mergeInfo: (text: String, tooltip: String)?,
         chips: WorkCardChipPresence,
         hasMetadata: Bool
     ) -> some View {
@@ -169,7 +174,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                     headerMetadataCluster(
                         project: project,
                         prURL: prURL,
-                        mergeText: mergeText,
+                        mergeInfo: mergeInfo,
                         chips: chips
                     )
                 }
@@ -185,7 +190,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                     headerMetadataCluster(
                         project: project,
                         prURL: prURL,
-                        mergeText: mergeText,
+                        mergeInfo: mergeInfo,
                         chips: chips
                     )
                 }
@@ -201,7 +206,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
     private func headerMetadataCluster(
         project: String?,
         prURL: String?,
-        mergeText: String?,
+        mergeInfo: (text: String, tooltip: String)?,
         chips: WorkCardChipPresence
     ) -> some View {
         HStack(alignment: .center, spacing: 6) {
@@ -216,12 +221,13 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                 PRURLLink(urlString: prURL, font: .caption, ambiguousRepoNames: nil)
                     .fixedSize()
             }
-            if let mergeText {
+            if let mergeInfo {
                 if project != nil || prURL != nil { metadataSeparator }
-                Text(mergeText)
+                Text(mergeInfo.text)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize()
+                    .help(mergeInfo.tooltip)
             }
             WorkCardChips.content(
                 critical: chips.showsCriticalPriority,

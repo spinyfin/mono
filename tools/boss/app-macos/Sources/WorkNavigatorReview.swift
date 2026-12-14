@@ -100,9 +100,10 @@ struct WorkNavigatorReview: View {
         if let reader, reader.versions.count > 1 {
             Menu("Guide versions") {
                 ForEach(reader.versions, id: \.id) { version in
-                    Button("\(version.generatedAt) · \(version.id)") {
+                    Button("\(FriendlyDate.display(version.generatedAt)) · \(version.id)") {
                         model.loadNavigatorReviewGuide(for: root, versionID: version.id)
                     }
+                    .help(FriendlyDate.absolute(version.generatedAt) ?? "")
                 }
             }
         }
@@ -316,7 +317,8 @@ struct NavigatorReviewHistory: View {
                 }
                 if !viewedVersions.isEmpty {
                     ForEach(viewedVersions, id: \.id) { version in
-                        Button("Viewed \(version.generatedAt) · \(version.id)") { open(version.id) }
+                        Button("Viewed \(FriendlyDate.display(version.generatedAt)) · \(version.id)") { open(version.id) }
+                            .help(FriendlyDate.absolute(version.generatedAt) ?? "")
                     }
                 }
             }

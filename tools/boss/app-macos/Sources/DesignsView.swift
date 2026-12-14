@@ -292,7 +292,7 @@ struct DesignsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .help("\(tree.ownerRepo) at \(tree.gitRef), read \(tree.fetchedAt)")
+        .help("\(tree.ownerRepo) at \(tree.gitRef), read \(FriendlyDate.absolute(tree.fetchedAt) ?? tree.fetchedAt)")
     }
 
     // MARK: Detail

@@ -545,9 +545,10 @@ private struct EditorialActionsPane: View {
             .width(70)
 
             TableColumn("When") { action in
-                Text(action.createdAt.prefix(16).replacingOccurrences(of: "T", with: " "))
-                    .font(.system(.caption, design: .monospaced))
+                Text(FriendlyDate.display(action.createdAt))
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .help(FriendlyDate.absolute(action.createdAt) ?? "")
             }
             .width(130)
         }
