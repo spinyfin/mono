@@ -612,7 +612,7 @@ acp_source(
     turn_lifecycle_patch = "//tools/boss/claude-agent-acp:turn-lifecycle.patch",
 )
 
-_ACP_BUN_VISIBILITY = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__", "@@//tools/boss/codex-agent-acp:__pkg__"])'
+_ACP_BUN_VISIBILITY = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])'
 
 http_archive(
     name = "acp_bun_darwin_aarch64",
