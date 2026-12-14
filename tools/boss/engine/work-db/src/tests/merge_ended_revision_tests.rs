@@ -385,3 +385,105 @@ fn cleared_blocker_ends_failure_presentation_but_keeps_request_again_action() {
     assert!(cleared.next_step.unwrap().contains("request the merge again"));
     assert!(!task.merge_intent.as_ref().unwrap().is_active());
 }
+
+#[test]
+fn legacy_ending_attribution_survives_second_boundary_without_misattributing_neighbours() {
+    let db = test_db();
+    crate::merge_intent::migrate_rearm(&db.connect().unwrap()).unwrap();
+
+    let product = create_test_product_named(&db, "Second-boundary-legacy-ending");
+    let chore = create_test_chore_manual(&db, product.id.clone(), "Fix board");
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some("https://github.com/example/repo/pull/4361".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET ci_required_state = 'success', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+
+    let earlier = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore.id)
+                .name("Earlier revision")
+                .description("Pre-request revision")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+
+    db.record_merge_intent(&chore.id, "https://github.com/example/repo/pull/4361", Some("head"))
+        .unwrap();
+
+    let ending = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore.id)
+                .name("PR #4361 review: 2 finding(s)")
+                .description("Address review findings")
+                .created_via(format!("{}prp_1", boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+
+    let later = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore.id)
+                .name("Later revision")
+                .description("Post-end revision")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+
+    // Deterministically place the ending revision's creation one second before
+    // `merge_intents.ended_at` (as happens when `now_string()` and SQLite's
+    // `strftime('%s', 'now')` straddle a second boundary), with neighbouring
+    // revisions before `merge_intents.created_at` and after `ended_at`.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE merge_intents SET created_at = '1700000100', ended_at = '1700000106' WHERE work_item_id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET created_at = '1700000090', status = 'done' WHERE id = ?1",
+            [&earlier.id],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET created_at = '1700000105' WHERE id = ?1", [&ending.id])
+            .unwrap();
+        conn.execute(
+            "UPDATE tasks SET created_at = '1700000106', status = 'done' WHERE id = ?1",
+            [&later.id],
+        )
+        .unwrap();
+    }
+
+    let card = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap();
+    let detail = &card.merge_popover_status.as_ref().unwrap().detail;
+    assert!(
+        detail.contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”."),
+        "unexpected popover detail: {detail}"
+    );
+    assert!(!detail.contains("Earlier revision"));
+    assert!(!detail.contains("Later revision"));
+}

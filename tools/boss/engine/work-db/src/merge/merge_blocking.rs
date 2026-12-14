@@ -490,7 +490,8 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
                AND mi.on_card = 1 AND mi.detail NOT LIKE '%The revision that ended this request was%'
                AND t.kind = 'revision' AND t.created_via NOT LIKE 'ci-fix:%'
                AND t.created_via NOT LIKE 'merge-conflict:%'
-               AND CAST(t.created_at AS INTEGER) = CAST(mi.ended_at AS INTEGER)
+               AND CAST(t.created_at AS INTEGER) >= MAX(CAST(mi.created_at AS INTEGER), CAST(mi.ended_at AS INTEGER) - 5)
+               AND CAST(t.created_at AS INTEGER) <= CAST(mi.ended_at AS INTEGER)
              ORDER BY t.rowid ASC"
         );
         if let Ok(mut stmt) = conn.prepare(&ending_sql)
