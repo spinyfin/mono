@@ -195,23 +195,24 @@ fn unknown_execution_resolves_to_its_own_status_and_keeps_request_order() {
 
 #[test]
 fn every_execution_kind_has_a_purpose_decision() {
-    let plain = [ExecutionKind::ChoreImplementation, ExecutionKind::TaskImplementation];
-    for kind in plain {
-        assert_eq!(purpose(&kind), None, "{kind}");
-    }
-    for kind in [
-        ExecutionKind::AnswerAgent,
-        ExecutionKind::AutomationTriage,
-        ExecutionKind::CiRemediation,
-        ExecutionKind::ConflictResolution,
-        ExecutionKind::InvestigationImplementation,
-        ExecutionKind::PrReview,
-        ExecutionKind::PrReviewGuide,
-        ExecutionKind::ProductDesign,
-        ExecutionKind::ProjectDesign,
-        ExecutionKind::Progression,
-        ExecutionKind::RevisionImplementation,
-    ] {
-        assert!(purpose(&kind).is_some(), "{kind}");
+    for kind in ExecutionKind::ALL {
+        match kind {
+            ExecutionKind::ChoreImplementation | ExecutionKind::TaskImplementation => {
+                assert_eq!(purpose(kind), None, "{kind}");
+            }
+            ExecutionKind::AnswerAgent
+            | ExecutionKind::AutomationTriage
+            | ExecutionKind::CiRemediation
+            | ExecutionKind::ConflictResolution
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::PrReview
+            | ExecutionKind::PrReviewGuide
+            | ExecutionKind::ProductDesign
+            | ExecutionKind::ProjectDesign
+            | ExecutionKind::Progression
+            | ExecutionKind::RevisionImplementation => {
+                assert!(purpose(kind).is_some(), "{kind}");
+            }
+        }
     }
 }

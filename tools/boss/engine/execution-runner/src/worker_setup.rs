@@ -289,7 +289,27 @@ fn render_review_guide_claude_md(lease_id: &str, workspace_path: &str, boss: &st
          - Cube lease id: `{lease}`\n\
          \n\
          The workspace is a read-only checkout. Lease held for the lifetime of\n\
-         this run. Do not lease, release, or mutate cube state.\n",
+         this run. Do not lease, release, or mutate cube state.\n\
+         \n\
+         ## Always use absolute paths — never `cd`\n\
+         \n\
+         Your shell already starts in your workspace, so a `cd` buys you nothing\n\
+         and costs you the run: the agent harness refuses to auto-approve a\n\
+         compound command that pairs a `cd` with a relative file read (and, for\n\
+         `rg`, `sed`, and `git`, refuses outright), so the session stops on a\n\
+         permission dialog with no human watching it.\n\
+         \n\
+         - Do NOT write `cd <dir> && <command>`, and do not `cd` as a separate\n\
+         step either.\n\
+         - Address every file and directory by its absolute path:\n\
+         `cat /abs/path/to/file.rs`, `rg pattern /abs/path/to/dir`,\n\
+         `sed -n '1,40p' /abs/path/to/file.rs`.\n\
+         - For a tool that must run from a directory, use its own flag rather\n\
+         than a `cd` — e.g. `git -C <abs dir> …`.\n\
+         \n\
+         This is about the command shape, not about what you may access: the\n\
+         engine's guards resolve every path the same way however it is spelled,\n\
+         so writing paths in full is never a way around a boundary.\n",
         lease = lease_id,
         workspace_path = workspace_path,
         boss = boss,

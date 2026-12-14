@@ -29,6 +29,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::ExecutionKind;
 
+/// Declares [`WorkerActivity`] and its `ALL` list from one variant list, so
+/// a new variant cannot be left out of `ALL`.
+macro_rules! worker_activity_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every variant, generated from the enum definition.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+        }
+    };
+}
+
+worker_activity_enum! {
 /// Where a worker is in its life. The engine derives this from hook
 /// events arriving on the events socket; UI code maps it to a colour
 /// or icon variant. Order is roughly "earlier in the lifecycle" →
@@ -71,6 +86,7 @@ pub enum WorkerActivity {
     /// is kept around until the slot is reused so callers see the
     /// final state.
     Terminated,
+}
 }
 
 impl WorkerActivity {
@@ -897,47 +913,50 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         assert!(!json.contains("tmux_hosted"), "json: {json}");
     }
-    /// Every execution kind, with the badge type it must map to when the
-    /// work item has no automation source.
-    const KIND_TYPES: [(&str, AgentType); 12] = [
-        ("answer_agent", AgentType::Answer),
-        ("automation_triage", AgentType::Automation),
-        ("chore_implementation", AgentType::Coding),
-        ("ci_remediation", AgentType::Coding),
-        ("conflict_resolution", AgentType::Coding),
-        ("investigation_implementation", AgentType::Coding),
-        ("pr_review", AgentType::Review),
-        ("pr_review_guide", AgentType::Review),
-        ("product_design", AgentType::Design),
-        ("project_design", AgentType::Design),
-        ("revision_implementation", AgentType::Coding),
-        ("task_implementation", AgentType::Coding),
-    ];
+
+    fn expected_agent_type(kind: &ExecutionKind) -> AgentType {
+        match kind {
+            ExecutionKind::PrReview | ExecutionKind::PrReviewGuide => AgentType::Review,
+            ExecutionKind::AutomationTriage | ExecutionKind::Progression => AgentType::Automation,
+            ExecutionKind::ProjectDesign | ExecutionKind::ProductDesign => AgentType::Design,
+            ExecutionKind::AnswerAgent => AgentType::Answer,
+            ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::CiRemediation
+            | ExecutionKind::ConflictResolution => AgentType::Coding,
+        }
+    }
 
     #[test]
-    fn agent_type_maps_all_twelve_execution_kinds() {
-        for (wire, expected) in KIND_TYPES {
-            let kind: ExecutionKind = wire.parse().unwrap();
-            assert_eq!(AgentType::for_execution(&kind, false), expected, "{wire}");
+    fn agent_type_maps_every_execution_kind() {
+        for kind in ExecutionKind::ALL {
+            assert_eq!(
+                AgentType::for_execution(kind, false),
+                expected_agent_type(kind),
+                "{kind}"
+            );
         }
     }
 
     #[test]
     fn agent_type_automation_source_overrides_all_but_review() {
-        for (wire, plain) in KIND_TYPES {
-            let kind: ExecutionKind = wire.parse().unwrap();
+        for kind in ExecutionKind::ALL {
+            let plain = expected_agent_type(kind);
             let expected = if plain == AgentType::Review {
                 AgentType::Review
             } else {
                 AgentType::Automation
             };
-            assert_eq!(AgentType::for_execution(&kind, true), expected, "{wire}");
+            assert_eq!(AgentType::for_execution(kind, true), expected, "{kind}");
         }
     }
 
     #[test]
     fn agent_type_wire_values_round_trip_and_unknown_does_not_parse() {
-        for (_, ty) in KIND_TYPES {
+        for kind in ExecutionKind::ALL {
+            let ty = expected_agent_type(kind);
             assert_eq!(AgentType::parse(ty.as_str()), Some(ty));
         }
         assert_eq!(AgentType::parse("hologram"), None);

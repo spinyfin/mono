@@ -20,20 +20,12 @@ fn driver_kind(kind: &WorkerKind) -> crate::driver::WorkerKind {
     }
 }
 
-const ALL_KINDS: [WorkerKind; 6] = [
-    WorkerKind::Standard,
-    WorkerKind::Reviewer,
-    WorkerKind::Triage,
-    WorkerKind::AnswerAgent,
-    WorkerKind::ReviewGuide,
-    WorkerKind::Progression,
-];
-
 #[test]
 fn drivers_mirror_forced_permission_mode_for_every_kind() {
     use crate::driver::agy::permissions::{VerdictPosture, verdict_posture_for_worker_kind};
     use crate::driver::capability_rules::forced_permission_mode;
-    for kind in ALL_KINDS {
+    for kind in WorkerKind::ALL {
+        let kind = kind.clone();
         let mirrored = driver_kind(&kind);
         assert_eq!(
             forced_permission_mode(mirrored),

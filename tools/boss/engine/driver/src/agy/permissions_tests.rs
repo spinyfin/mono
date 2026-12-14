@@ -6,15 +6,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use tempfile::TempDir;
 
-const ALL_KINDS: [WorkerKind; 6] = [
-    WorkerKind::Standard,
-    WorkerKind::Reviewer,
-    WorkerKind::Triage,
-    WorkerKind::AnswerAgent,
-    WorkerKind::ReviewGuide,
-    WorkerKind::Progression,
-];
-
 /// Paths that do not exist, so rendering is a pure function of the spelling.
 const WORKSPACE: &str = "/boss-test-absent/workspaces/ws-1";
 const WORKSPACES_ROOT: &str = "/boss-test-absent/workspaces";
@@ -56,7 +47,7 @@ fn is_deny_by_default(worker_kind: WorkerKind) -> bool {
 
 #[test]
 fn every_kind_renders_the_pinned_posture_and_nothing_else() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let json = json_of(&rendered(kind));
         let keys: BTreeSet<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
@@ -103,7 +94,7 @@ fn every_kind_renders_the_pinned_posture_and_nothing_else() {
 
 #[test]
 fn rejected_postures_are_never_rendered() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let text = rendered(kind).to_json().unwrap();
         for forbidden in [
             "strict",
@@ -124,7 +115,7 @@ fn rejected_postures_are_never_rendered() {
 fn restricted_kinds_mirror_the_engine_forced_permission_mode() {
     // Mirrors `boss_engine_execution_contracts::WorkerKind::forced_permission_mode`;
     // the engine-side cross-check lives in `boss-engine`'s worker_setup tests.
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let expected = is_deny_by_default(kind).then_some("dontAsk");
         assert_eq!(permission_mode_for_worker_kind(kind), expected, "{kind:?}");
         let posture = verdict_posture_for_worker_kind(kind);
@@ -146,7 +137,7 @@ fn restricted_kinds_mirror_the_engine_forced_permission_mode() {
 
 #[test]
 fn deny_rules_are_native_file_rules_only() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let settings = rendered(kind);
         assert!(!settings.deny_rules().is_empty(), "{kind:?}");
         for rule in settings.deny_rules() {
@@ -167,7 +158,7 @@ fn deny_rules_are_native_file_rules_only() {
 
 #[test]
 fn boss_state_and_the_runs_own_wiring_are_fenced_for_every_kind() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let settings = rendered(kind);
         for action in ["read_file", "write_file"] {
             let rule = format!("{action}({DATA_DIR})");
@@ -190,7 +181,7 @@ fn boss_state_and_the_runs_own_wiring_are_fenced_for_every_kind() {
 
 #[test]
 fn remote_workers_have_no_boss_data_dir_fence() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let settings = render_settings(&plan(kind, None)).unwrap();
         assert!(
             !settings
@@ -208,7 +199,7 @@ fn remote_workers_have_no_boss_data_dir_fence() {
 #[test]
 fn reviewer_keeps_its_external_artifact_while_other_non_writers_get_a_blanket_fence() {
     let fence = format!("write_file({WORKSPACES_ROOT})");
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let settings = rendered(kind);
         let fenced = settings.deny_rules().contains(&fence);
         assert_eq!(
@@ -253,7 +244,7 @@ fn a_layout_that_fences_the_workers_own_workspace_is_refused() {
     render_settings(&overlapping).unwrap();
     // Reads are never fenced off from any kind: a data directory that contains
     // the checkout is refused for all of them.
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let overlapping = SettingsPlan {
             boss_data_dir: Some(Path::new(WORKSPACES_ROOT)),
             ..plan(kind, None)
@@ -622,7 +613,7 @@ fn write_config(input: &PermissionInput) -> anyhow::Result<PermissionArtifacts> 
 
 #[test]
 fn write_permission_config_renders_settings_over_the_provisioned_trust_only_file() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let tmp = TempDir::new().unwrap();
         let homes = tmp.path().join("homes");
         let workspace = tmp.path().join("workspaces/ws-1");
@@ -881,7 +872,7 @@ fn log_check_requires_the_hooks_file_to_have_loaded() {
 
 #[test]
 fn log_check_waits_for_initialisation_and_then_accepts_a_matching_line() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let settings = rendered(kind);
         let file = settings.to_json().unwrap();
         assert_eq!(
@@ -956,7 +947,7 @@ fn full_log(init: &str) -> String {
 
 #[test]
 fn log_check_accepts_both_the_old_and_the_1_5_23_line_shapes() {
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         let settings = rendered(kind);
         let file = settings.to_json().unwrap();
         let (allow, deny) = (settings.allow_rules().join(" "), settings.deny_rules().join(" "));
@@ -1138,7 +1129,7 @@ fn allow_reads_cover_every_spelling_of_a_var_or_tmp_rooted_workspace() {
 #[test]
 fn private_cli_settings_file_is_write_fenced_for_every_kind() {
     let fence = "write_file(/boss-test-absent/agy-homes/run-1/process-home/.gemini/antigravity-cli/settings.json)";
-    for kind in ALL_KINDS {
+    for &kind in WorkerKind::ALL {
         assert!(rendered(kind).deny_rules().iter().any(|rule| rule == fence), "{kind:?}");
     }
 }

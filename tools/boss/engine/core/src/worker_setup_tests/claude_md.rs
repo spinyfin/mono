@@ -454,24 +454,40 @@ fn standard_claude_md_is_unchanged_by_reviewer_branch() {
 #[test]
 fn every_worker_kind_claude_md_carries_the_absolute_paths_instruction() {
     let heading = "## Always use absolute paths";
-    for kind in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-    ] {
+    for kind in WorkerKind::ALL {
         let label = format!("{kind:?}");
         let mut input = sample_input();
-        input.worker_kind = kind;
+        input.worker_kind = kind.clone();
         let rendered = claude_md_for(&input);
         assert!(
             rendered.contains(heading),
             "{label} CLAUDE.md must carry the {heading:?} section",
         );
-        assert!(
-            rendered.contains(crate::prompt_fragments::absolute_paths_fragment()),
-            "{label} CLAUDE.md must embed the shared fragment verbatim, not a paraphrase",
-        );
+        match kind {
+            // The review-guide command guard denies `grep`, so this kind cannot
+            // embed the shared fragment (which names grep). It still teaches
+            // never-`cd` / absolute paths using only allowed read-only tools.
+            WorkerKind::ReviewGuide => {
+                assert!(
+                    rendered.contains("never `cd`"),
+                    "{label} CLAUDE.md must still forbid `cd`: {rendered}",
+                );
+                assert!(
+                    !rendered.contains("`grep`"),
+                    "{label} CLAUDE.md must not advertise grep, which the command guard denies",
+                );
+            }
+            WorkerKind::Standard
+            | WorkerKind::Reviewer
+            | WorkerKind::Triage
+            | WorkerKind::AnswerAgent
+            | WorkerKind::Progression => {
+                assert!(
+                    rendered.contains(crate::prompt_fragments::absolute_paths_fragment()),
+                    "{label} CLAUDE.md must embed the shared fragment verbatim, not a paraphrase",
+                );
+            }
+        }
     }
 }
 
@@ -653,13 +669,7 @@ fn grok_restricted_kinds_are_taught_the_bare_boss_spelling() {
 
 #[test]
 fn question_contract_requires_standard_worker_and_enabled_channel() {
-    for kind in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::ReviewGuide,
-    ] {
+    for kind in WorkerKind::ALL {
         for enabled in [false, true] {
             let mut input = sample_input();
             input.worker_kind = kind.clone();
@@ -667,7 +677,7 @@ fn question_contract_requires_standard_worker_and_enabled_channel() {
             let rendered = claude_md_for(&input);
             assert_eq!(
                 rendered.contains("## Write questions for someone arriving cold"),
-                kind == WorkerKind::Standard && enabled
+                *kind == WorkerKind::Standard && enabled
             );
             assert!(!rendered.contains("### Write questions"));
         }
@@ -741,14 +751,7 @@ fn compact_instructions_are_added_for_claude_only() {
 
 #[test]
 fn compact_instructions_apply_to_every_worker_kind() {
-    for kind in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::Progression,
-        WorkerKind::ReviewGuide,
-    ] {
+    for kind in WorkerKind::ALL {
         let mut input = sample_input();
         input.worker_kind = kind.clone();
         let untreated = claude_md_for(&input);
@@ -768,22 +771,19 @@ fn compact_instructions_apply_to_every_worker_kind() {
 fn worker_rules_teach_effort_escalation_command_for_every_kind_and_driver() {
     use super::super::worker_boss_invocation;
     let registry = crate::driver::DriverRegistry::default();
-    let cases: &[(WorkerKind, bool, bool, bool)] = &[
-        (WorkerKind::Standard, false, false, false),
-        (WorkerKind::Standard, false, false, true),
-        (WorkerKind::Reviewer, false, false, false),
-        (WorkerKind::Reviewer, true, false, false),
-        (WorkerKind::Reviewer, false, true, false),
-        (WorkerKind::Triage, false, false, false),
-        (WorkerKind::AnswerAgent, false, false, false),
-        (WorkerKind::Progression, false, false, false),
-        (WorkerKind::ReviewGuide, false, false, false),
-    ];
+    let mut cases: Vec<(WorkerKind, bool, bool, bool)> = WorkerKind::ALL
+        .iter()
+        .cloned()
+        .map(|kind| (kind, false, false, false))
+        .collect();
+    cases.push((WorkerKind::Standard, false, false, true));
+    cases.push((WorkerKind::Reviewer, true, false, false));
+    cases.push((WorkerKind::Reviewer, false, true, false));
     for slug in registry.slugs() {
         let driver = registry.require(slug).expect("driver registered");
         let preamble = driver.agent_rules_preamble(true);
         let config_dir = driver.descriptor().config_dir;
-        for (kind, is_supervisor, is_post_merge, slim) in cases {
+        for (kind, is_supervisor, is_post_merge, slim) in &cases {
             let mut input = sample_input();
             input.worker_kind = kind.clone();
             input.is_review_supervisor = *is_supervisor;

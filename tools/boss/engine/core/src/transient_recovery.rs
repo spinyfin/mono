@@ -1029,15 +1029,15 @@ fn can_nudge(live_states: &LiveWorkerStateRegistry, state: &LiveWorkerState) -> 
 }
 
 fn should_inspect(activity: WorkerActivity) -> bool {
-    matches!(
-        activity,
+    match activity {
         WorkerActivity::Idle
-            | WorkerActivity::WaitingForInput
-            | WorkerActivity::WaitingOnWork
-            | WorkerActivity::WaitOverdue
-            | WorkerActivity::Errored
-            | WorkerActivity::Terminated
-    )
+        | WorkerActivity::WaitingForInput
+        | WorkerActivity::WaitingOnWork
+        | WorkerActivity::WaitOverdue
+        | WorkerActivity::Errored
+        | WorkerActivity::Terminated => true,
+        WorkerActivity::Spawning | WorkerActivity::Working => false,
+    }
 }
 
 /// Tear the recovered worker's pane down through
@@ -2619,17 +2619,18 @@ mod tests {
     fn nudge_only_non_human_parked_workers() {
         let live = LiveWorkerStateRegistry::new();
         live.register_spawn(1, "run-1", "claude-opus-4-7", 0, None);
-        for (activity, expected) in [
-            (WorkerActivity::Spawning, false),
-            (WorkerActivity::Working, false),
-            (WorkerActivity::Idle, true),
-            (WorkerActivity::WaitingForInput, true),
-            (WorkerActivity::WaitingOnWork, true),
-            (WorkerActivity::WaitOverdue, true),
-            (WorkerActivity::Errored, false),
-            (WorkerActivity::Terminated, false),
-        ] {
-            live.set_activity_for_test(1, activity);
+        for activity in WorkerActivity::ALL {
+            let expected = match activity {
+                WorkerActivity::Idle
+                | WorkerActivity::WaitingForInput
+                | WorkerActivity::WaitingOnWork
+                | WorkerActivity::WaitOverdue => true,
+                WorkerActivity::Spawning
+                | WorkerActivity::Working
+                | WorkerActivity::Errored
+                | WorkerActivity::Terminated => false,
+            };
+            live.set_activity_for_test(1, *activity);
             let state = live.get(1).unwrap();
             assert_eq!(can_nudge(&live, &state), expected, "{activity:?}");
         }
@@ -2649,18 +2650,7 @@ mod tests {
 
     #[test]
     fn should_inspect_covers_every_worker_activity_variant() {
-        // Exhaustive over WorkerActivity so adding a variant forces a
-        // deliberate decision here rather than silently defaulting.
-        for activity in [
-            WorkerActivity::Spawning,
-            WorkerActivity::Working,
-            WorkerActivity::WaitingForInput,
-            WorkerActivity::WaitingOnWork,
-            WorkerActivity::WaitOverdue,
-            WorkerActivity::Idle,
-            WorkerActivity::Errored,
-            WorkerActivity::Terminated,
-        ] {
+        for activity in WorkerActivity::ALL {
             let expected = match activity {
                 WorkerActivity::Idle
                 | WorkerActivity::WaitingForInput
@@ -2671,7 +2661,7 @@ mod tests {
                 WorkerActivity::Spawning | WorkerActivity::Working => false,
             };
             assert_eq!(
-                should_inspect(activity),
+                should_inspect(*activity),
                 expected,
                 "unexpected should_inspect verdict for {activity:?}",
             );

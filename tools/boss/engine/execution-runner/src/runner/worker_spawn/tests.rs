@@ -2555,26 +2555,40 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap()
     };
 
-    // Implementation, revision, ci_remediation, conflict_resolution, progression with explicit effort_level
-    for kind in [
-        ExecutionKind::TaskImplementation,
-        ExecutionKind::ChoreImplementation,
-        ExecutionKind::RevisionImplementation,
-        ExecutionKind::CiRemediation,
-        ExecutionKind::ConflictResolution,
-        ExecutionKind::Progression,
-        ExecutionKind::InvestigationImplementation,
-    ] {
-        let cfg = resolve_kind(
-            kind.clone(),
-            Some(&TaskKind::Chore),
-            Some(EffortLevel::Medium),
-            Some(ReasoningMode::Standard),
-            Some("claude"),
-            false,
-        );
-        assert_eq!(cfg.persisted_effort_value(), Some("high"), "{kind:?}");
-        assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel, "{kind:?}");
+    for kind in ExecutionKind::ALL {
+        match kind {
+            ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::CiRemediation
+            | ExecutionKind::ConflictResolution
+            | ExecutionKind::Progression
+            | ExecutionKind::InvestigationImplementation => {
+                let cfg = resolve_kind(
+                    kind.clone(),
+                    Some(&TaskKind::Chore),
+                    Some(EffortLevel::Medium),
+                    Some(ReasoningMode::Standard),
+                    Some("claude"),
+                    false,
+                );
+                assert_eq!(cfg.persisted_effort_value(), Some("high"), "{kind:?}");
+                assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel, "{kind:?}");
+            }
+            ExecutionKind::ProductDesign
+            | ExecutionKind::ProjectDesign
+            | ExecutionKind::AutomationTriage
+            | ExecutionKind::AnswerAgent => {
+                let cfg = resolve_kind(kind.clone(), None, None, None, Some("claude"), false);
+                assert_eq!(cfg.effort_value, None, "{kind:?}");
+                assert_eq!(cfg.persisted_effort_value(), Some("default"), "{kind:?}");
+                assert_eq!(cfg.effort_source, EffortResolutionSource::DriverDefault, "{kind:?}");
+            }
+            ExecutionKind::PrReview | ExecutionKind::PrReviewGuide => {
+                // Covered by the dedicated review-batch and review-guide spawn
+                // helpers below; those kinds do not take the main-pool path.
+            }
+        }
     }
 
     // Design with explicit xhigh override
@@ -2588,19 +2602,6 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
     );
     assert_eq!(design_xhigh.persisted_effort_value(), Some("xhigh"));
     assert_eq!(design_xhigh.effort_source, EffortResolutionSource::DesignXhighOverride);
-
-    // ProductDesign, ProjectDesign, AutomationTriage, AnswerAgent without effort_level -> DriverDefault ("default")
-    for kind in [
-        ExecutionKind::ProductDesign,
-        ExecutionKind::ProjectDesign,
-        ExecutionKind::AutomationTriage,
-        ExecutionKind::AnswerAgent,
-    ] {
-        let cfg = resolve_kind(kind.clone(), None, None, None, Some("claude"), false);
-        assert_eq!(cfg.effort_value, None, "{kind:?}");
-        assert_eq!(cfg.persisted_effort_value(), Some("default"), "{kind:?}");
-        assert_eq!(cfg.effort_source, EffortResolutionSource::DriverDefault, "{kind:?}");
-    }
 
     // Kiro amazon-ergo has no effort knob -> persisted effort_value = None, effort_source = NoEffortKnob
     let kiro_ergo = resolve_kind(

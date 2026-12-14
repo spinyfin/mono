@@ -185,14 +185,7 @@ fn a_grant_of_several_words_needs_every_one_of_them() {
 #[test]
 fn the_policy_carries_each_kinds_command_grants() {
     let fx = Fixture::new("run-policy-grants");
-    for kind in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::ReviewGuide,
-        WorkerKind::Progression,
-    ] {
+    for &kind in WorkerKind::ALL {
         let policy =
             expected_authorization_policy(&fx.process_home, kind, &fx.obs(), &fx.interception(|_| {})).unwrap();
         let expected = permissions::command_grants(kind).unwrap();

@@ -217,12 +217,7 @@ fn dispatch_claim_reallocates_a_driver_disabled_while_queued_even_after_restart(
 
 #[test]
 fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
-    for kind in [
-        ExecutionKind::TaskImplementation,
-        ExecutionKind::ChoreImplementation,
-        ExecutionKind::RevisionImplementation,
-        ExecutionKind::PrReview,
-    ] {
+    for kind in ExecutionKind::ALL {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         db.set_driver_traffic_split(DriverTrafficSplit::new(100, 0, 0, 0))
@@ -244,13 +239,21 @@ fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
             DispatchClaimOutcome::Won
         ));
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        if kind == ExecutionKind::PrReview {
-            assert_eq!(decision.reason, REASON_POOL);
-            assert_eq!(decision.driver.as_deref(), Some("claude"));
-        } else {
-            assert_eq!(decision.reason, REASON_ALLOCATION);
-            assert_eq!(decision.driver.as_deref(), Some("codex"));
-        }
+        let (expected_reason, expected_driver) = match kind {
+            ExecutionKind::PrReview | ExecutionKind::AutomationTriage => (REASON_POOL, "claude"),
+            ExecutionKind::PrReviewGuide => (REASON_POOL, "codex"),
+            ExecutionKind::CiRemediation | ExecutionKind::ConflictResolution => (REASON_CAPABILITY, "claude"),
+            ExecutionKind::AnswerAgent
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::ProductDesign
+            | ExecutionKind::ProjectDesign
+            | ExecutionKind::Progression
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::TaskImplementation => (REASON_ALLOCATION, "codex"),
+        };
+        assert_eq!(decision.reason, expected_reason, "{kind}");
+        assert_eq!(decision.driver.as_deref(), Some(expected_driver), "{kind}");
     }
 }
 

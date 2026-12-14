@@ -356,21 +356,7 @@ mod tests {
             let parsed: ExecutionKind = kind.parse().unwrap();
             assert!(parsed.never_writes_pr_branch(), "{kind} is listed as read-only");
         }
-        for kind in [
-            ExecutionKind::AnswerAgent,
-            ExecutionKind::AutomationTriage,
-            ExecutionKind::ChoreImplementation,
-            ExecutionKind::CiRemediation,
-            ExecutionKind::ConflictResolution,
-            ExecutionKind::InvestigationImplementation,
-            ExecutionKind::PrReview,
-            ExecutionKind::PrReviewGuide,
-            ExecutionKind::ProductDesign,
-            ExecutionKind::ProjectDesign,
-            ExecutionKind::Progression,
-            ExecutionKind::RevisionImplementation,
-            ExecutionKind::TaskImplementation,
-        ] {
+        for kind in ExecutionKind::ALL {
             assert_eq!(
                 kind.never_writes_pr_branch(),
                 listed.contains(&kind.as_str()),

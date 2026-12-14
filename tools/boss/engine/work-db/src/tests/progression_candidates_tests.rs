@@ -279,14 +279,7 @@ fn clause_1_human_holds_are_never_candidates() {
     // revision (the revision's parent is not green-CI `in_review`, so this is
     // S7, not the S13 dead-chain-head shape).
     for item_kind in ["primary", "revision"] {
-        for basis in [
-            WorkerFailureBasis::DeliveredWithoutPr,
-            WorkerFailureBasis::ForeignPrBinding,
-            WorkerFailureBasis::MergedUnsupportedBase,
-            WorkerFailureBasis::DeclaredBlocked,
-            WorkerFailureBasis::NudgeBreaker,
-            WorkerFailureBasis::OperatorNo,
-        ] {
+        for &basis in WorkerFailureBasis::ALL {
             let label = format!("{item_kind}-{}", basis.as_str());
             let (_, id, execution) = make_waiting_human_chore(&f.db, &label);
             if item_kind == "revision" {

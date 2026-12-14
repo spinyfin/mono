@@ -129,14 +129,7 @@ fn own_conversation_scratch_and_spill_files_are_usable() {
 
 #[test]
 fn own_conversation_reads_preserve_each_kinds_approval_posture() {
-    for kind in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::ReviewGuide,
-        WorkerKind::Progression,
-    ] {
+    for &kind in WorkerKind::ALL {
         let fx = Fixture::new("run-scratch-kinds");
         fx.install(kind);
         seed_conversation(&fx);

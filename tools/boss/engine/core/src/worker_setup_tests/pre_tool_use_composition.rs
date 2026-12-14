@@ -233,7 +233,9 @@ fn design_and_investigation_workers_carry_pr_redirect_guard() {
 /// hook (distinct from the revision gh-pr-create Bash guard).
 #[test]
 fn every_worker_blocks_launching_boss_in_pre_tool_use() {
-    for kind in ["chore_implementation", "revision_implementation"] {
+    use boss_protocol::ExecutionKind;
+    for kind in ExecutionKind::ALL {
+        let kind = kind.as_str();
         let mut input = sample_input();
         input.execution_kind = kind.into();
         let parsed: serde_json::Value = serde_json::from_str(&render_settings_json(&input, &ClaudeDriver)).unwrap();

@@ -215,13 +215,10 @@ fn unpark_keeps_an_operator_refusal_as_a_human_hold() {
 
 #[test]
 fn unpark_keeps_every_other_worker_failure_as_evidence_for_progression() {
-    for basis in [
-        WorkerFailureBasis::DeclaredBlocked,
-        WorkerFailureBasis::NudgeBreaker,
-        WorkerFailureBasis::DeliveredWithoutPr,
-        WorkerFailureBasis::ForeignPrBinding,
-        WorkerFailureBasis::MergedUnsupportedBase,
-    ] {
+    for &basis in WorkerFailureBasis::ALL {
+        if basis == WorkerFailureBasis::OperatorNo {
+            continue;
+        }
         let db = open();
         let chore = failed_with(&db, basis.as_str(), basis);
         park(&db, &chore);

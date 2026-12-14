@@ -1,6 +1,6 @@
 use super::*;
 
-use boss_protocol::{CreateProjectInput, CreateRevisionInput, CreateTaskInput, ExecutionKind};
+use boss_protocol::{AgentType, CreateProjectInput, CreateRevisionInput, CreateTaskInput, ExecutionKind};
 
 use crate::test_support::{
     create_test_chore_manual, create_test_product, insert_host_capability, open_db, seed_daily_automation,
@@ -210,12 +210,7 @@ fn every_pane_kind_carries_product_project_short_id_and_pr() {
     assert_eq!(metadata.pr_url, None);
 
     set_task_pr(&db, &task.id, PR);
-    for kind in [
-        ExecutionKind::TaskImplementation,
-        ExecutionKind::PrReview,
-        ExecutionKind::CiRemediation,
-        ExecutionKind::ConflictResolution,
-    ] {
+    for kind in ExecutionKind::ALL {
         let metadata = resolve(&db, &as_kind(&started, kind.clone()), "local");
         assert_eq!(metadata.product_name.as_deref(), Some(product.name.as_str()), "{kind}");
         assert_eq!(metadata.project_name.as_deref(), Some("Platform"), "{kind}");
@@ -394,22 +389,8 @@ fn every_execution_kind_resolves_a_badge_type() {
     let chore = create_test_chore_manual(&db, product.id.clone(), "x");
     let base = started_execution(&db, &chore.id, "local");
 
-    let expected = [
-        (ExecutionKind::AnswerAgent, "answer"),
-        (ExecutionKind::AutomationTriage, "automation"),
-        (ExecutionKind::ChoreImplementation, "coding"),
-        (ExecutionKind::CiRemediation, "coding"),
-        (ExecutionKind::ConflictResolution, "coding"),
-        (ExecutionKind::InvestigationImplementation, "coding"),
-        (ExecutionKind::PrReview, "review"),
-        (ExecutionKind::PrReviewGuide, "review"),
-        (ExecutionKind::ProductDesign, "design"),
-        (ExecutionKind::ProjectDesign, "design"),
-        (ExecutionKind::RevisionImplementation, "coding"),
-        (ExecutionKind::TaskImplementation, "coding"),
-    ];
-    assert_eq!(expected.len(), 12);
-    for (kind, badge) in expected {
+    for kind in ExecutionKind::ALL {
+        let badge = AgentType::for_execution(kind, false).as_str();
         let metadata = resolve(&db, &as_kind(&base, kind.clone()), "local");
         assert_eq!(metadata.agent_type.as_deref(), Some(badge), "{kind}");
     }

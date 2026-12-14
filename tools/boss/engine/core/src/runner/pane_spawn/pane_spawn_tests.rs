@@ -1537,65 +1537,44 @@ async fn every_execution_kind_yields_worker_pane_alive() {
     let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("feature-flags.toml"),
     ));
-    let runner = PaneSpawnRunner::new(cfg.clone(), work_db.clone(), flags.clone());
-    bind_runner(&runner, weak.clone(), &spawner);
+    let runner = PaneSpawnRunner::new(cfg, work_db, flags);
+    bind_runner(&runner, weak, &spawner);
 
-    // Build a PrReview execution; no pr_url on the chore is fine —
-    // the runner falls back to the generic prompt, which is irrelevant
-    // to the wait_state assertion.
-    let mut pr_review_exec = sample_execution(workspace.path());
-    pr_review_exec.kind = ExecutionKind::PrReview;
-    pr_review_exec.work_item_id = chore.id.clone();
-
-    let outcome = runner
-        .run_execution(
-            "review-1",
-            &pr_review_exec,
-            &WorkItem::Chore(chore.clone()),
-            workspace.path(),
-            Some("change-pr-review"),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        outcome.wait_state,
-        RunWaitState::WorkerPaneAlive,
-        "PaneSpawnRunner must return WorkerPaneAlive for PrReview executions so the \
-             execution stays in running (not waiting_human) while the reviewer pane is alive"
-    );
-
-    // A non-review worker kind must yield the SAME state: its agent is
-    // just as alive, and just as much not waiting for a human.
-    let runner2 = PaneSpawnRunner::new(cfg, work_db, flags);
-    bind_runner(&runner2, weak, &spawner);
-    let mut chore_exec = sample_execution(workspace.path());
-    chore_exec.kind = ExecutionKind::ChoreImplementation;
-    chore_exec.work_item_id = chore.id.clone();
-
-    let outcome2 = runner2
-        .run_execution(
-            "worker-1",
-            &chore_exec,
-            &WorkItem::Chore(chore),
-            workspace.path(),
-            Some("change-chore"),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        outcome2.wait_state,
-        RunWaitState::WorkerPaneAlive,
-        "PaneSpawnRunner must return WorkerPaneAlive for a chore worker too — the pane is \
-             alive and its agent is working, so the stored status must be `running`, not the \
-             spurious `waiting_human` this run used to be parked in for its whole life"
-    );
-    assert_eq!(
-        outcome2.wait_state.execution_status(),
-        ExecutionStatus::Running,
-        "the stored status a chore worker parks in must be `running`"
-    );
+    for (slot, kind) in ExecutionKind::ALL.iter().enumerate() {
+        if matches!(kind, ExecutionKind::PrReviewGuide) {
+            // Review-guide spawn looks up a persisted comparison by
+            // work_item_id and verifies pinned git objects before it
+            // returns a wait_state. This harness has neither; dedicated
+            // review-guide spawn tests cover that path. Named so a new
+            // kind still runs through the WorkerPaneAlive assertion.
+            continue;
+        }
+        let mut execution = sample_execution(workspace.path());
+        execution.kind = kind.clone();
+        execution.work_item_id = chore.id.clone();
+        let worker_id = format!("worker-{}", slot + 1);
+        let outcome = runner
+            .run_execution(
+                &worker_id,
+                &execution,
+                &WorkItem::Chore(chore.clone()),
+                workspace.path(),
+                Some("change"),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("spawn {kind:?} as {worker_id}: {err:?}"));
+        assert_eq!(
+            outcome.wait_state,
+            RunWaitState::WorkerPaneAlive,
+            "PaneSpawnRunner must return WorkerPaneAlive for {kind:?} so the stored status \
+             is running while the pane is alive"
+        );
+        assert_eq!(
+            outcome.wait_state.execution_status(),
+            ExecutionStatus::Running,
+            "the stored status for {kind:?} must be `running`"
+        );
+    }
 }
 
 /// **No env vars related to effort or token caps appear on the

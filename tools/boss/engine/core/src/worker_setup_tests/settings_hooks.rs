@@ -284,15 +284,23 @@ mod git_store_guard_tests {
         // reviewers, triage, answer agents and review guides get it too. The
         // review guide's pinned reads are exactly the explicit `--git-dir`
         // read-only form the gate permits.
-        for (kind, execution_kind) in [
-            (WorkerKind::Standard, "chore_implementation"),
-            (WorkerKind::Standard, "revision_implementation"),
-            (WorkerKind::Reviewer, "pr_review"),
-            (WorkerKind::Triage, "automation_triage"),
-            (WorkerKind::AnswerAgent, "answer_agent"),
-            (WorkerKind::ReviewGuide, "pr_review_guide"),
-            (WorkerKind::Progression, "progression"),
-        ] {
+        let mut cases: Vec<(WorkerKind, &'static str)> = WorkerKind::ALL
+            .iter()
+            .cloned()
+            .map(|kind| {
+                let execution_kind = match &kind {
+                    WorkerKind::Standard => "chore_implementation",
+                    WorkerKind::Reviewer => "pr_review",
+                    WorkerKind::Triage => "automation_triage",
+                    WorkerKind::AnswerAgent => "answer_agent",
+                    WorkerKind::ReviewGuide => "pr_review_guide",
+                    WorkerKind::Progression => "progression",
+                };
+                (kind, execution_kind)
+            })
+            .collect();
+        cases.push((WorkerKind::Standard, "revision_implementation"));
+        for (kind, execution_kind) in cases {
             let mut input = sample_input();
             input.worker_kind = kind.clone();
             input.execution_kind = execution_kind.into();

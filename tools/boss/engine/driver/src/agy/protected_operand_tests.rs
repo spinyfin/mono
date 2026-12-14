@@ -13,14 +13,7 @@ fn deny_at(fx: &Fixture, command: &str, cwd: &Path) -> Value {
 
 #[test]
 fn protected_cwds_bare_operands_and_directory_changes_are_denied() {
-    for kind in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::AnswerAgent,
-        WorkerKind::ReviewGuide,
-        WorkerKind::Progression,
-    ] {
+    for &kind in WorkerKind::ALL {
         let fx = Fixture::new("run-protected-operands");
         fx.install(kind);
         let config = fx.process_home.join(".gemini/config");

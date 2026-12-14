@@ -31,25 +31,24 @@ fn classify(db: &WorkDb, states: &[LiveWorkerState]) -> BTreeMap<String, DoingSe
 
 #[test]
 fn every_execution_kind_and_activity_has_a_section() {
-    use ExecutionKind::*;
-    use WorkerActivity::*;
     let (_dir, db) = open_db();
-    for (kind, live_section) in [
-        (TaskImplementation, DoingSection::Coding),
-        (ChoreImplementation, DoingSection::Coding),
-        (RevisionImplementation, DoingSection::Coding),
-        (InvestigationImplementation, DoingSection::Coding),
-        (CiRemediation, DoingSection::Coding),
-        (ConflictResolution, DoingSection::Coding),
-        (ProjectDesign, DoingSection::Coding),
-        (ProductDesign, DoingSection::Coding),
-        (AutomationTriage, DoingSection::Coding),
-        (AnswerAgent, DoingSection::Coding),
-        (PrReview, DoingSection::Reviewing),
-        (PrReviewGuide, DoingSection::Reviewing),
-    ] {
-        for activity in [Spawning, Working, Idle, WaitingForInput, Errored, Terminated] {
-            let state = worker("task_card", kind.clone(), activity);
+    for kind in ExecutionKind::ALL {
+        let live_section = match kind {
+            ExecutionKind::PrReview | ExecutionKind::PrReviewGuide => DoingSection::Reviewing,
+            ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::CiRemediation
+            | ExecutionKind::ConflictResolution
+            | ExecutionKind::ProductDesign
+            | ExecutionKind::ProjectDesign
+            | ExecutionKind::AutomationTriage
+            | ExecutionKind::AnswerAgent
+            | ExecutionKind::Progression => DoingSection::Coding,
+        };
+        for activity in WorkerActivity::ALL {
+            let state = worker("task_card", kind.clone(), *activity);
             let map = classify(&db, &[state]);
             let actual = map.get("task_card").copied().unwrap_or_default();
             let expected = if activity.is_terminal() {
