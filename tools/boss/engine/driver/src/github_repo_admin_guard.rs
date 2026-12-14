@@ -563,6 +563,22 @@ pub(crate) mod tests {
                 "graphql via jq -Rs query from heredoc",
                 "jq -Rs '{query: .}' <<'EOF' | gh api graphql --input -\nmutation { updateRepository(input: {}) { repository { id } } }\nEOF",
             ),
+            (
+                "graphql via jq -n input from piped echo",
+                "echo '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | jq -n input | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -n --args positional",
+                "jq -n '{query: $ARGS.positional[0]}' --args 'mutation { updateRepository(input: {}) { repository { id } } }' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -n --jsonargs positional string",
+                "jq -n '{query: $ARGS.positional[0]}' --jsonargs '\"mutation { updateRepository(input: {}) { repository { id } } }\"' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -n --jsonargs positional payload object",
+                "jq -n '$ARGS.positional[0]' --jsonargs '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
+            ),
             // Mutating `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             ("gh repo edit", "gh repo edit spinyfin/mono --allow-update-branch"),
             (
@@ -730,6 +746,10 @@ pub(crate) mod tests {
                 "graphql PR comment jq -Rs here-string body as variable",
                 "jq -Rs '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: .}}' <<< 'This mutation no longer calls updateRepository' | gh api graphql --input -",
             ),
+            (
+                "graphql PR comment jq -n --args positional body as variable",
+                "jq -n '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: $ARGS.positional[0]}}' --args 'This mutation no longer calls updateRepository' | gh api graphql --input -",
+            ),
             // Read-only `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             (
                 "gh repo view",
@@ -849,6 +869,20 @@ pub(crate) mod tests {
             // Raw jq input becomes the GraphQL document when the filter is `{query: .}`.
             format!(
                 "jq -Rs '{{query: .}}' < {} | gh api graphql --input -",
+                query_file.display()
+            ),
+            // `jq -Rn` still reads stdin and file arguments through `inputs`.
+            format!(
+                r#"cat {} | jq -Rn '{{query: ([inputs] | join("\n"))}}' | gh api graphql --input -"#,
+                query_file.display()
+            ),
+            format!(
+                r#"jq -Rn '{{query: ([inputs] | join("\n"))}}' {} | gh api graphql --input -"#,
+                query_file.display()
+            ),
+            // Positional `--args` values expand shell variables before GraphQL inspection.
+            format!(
+                "Q=\"$(cat {})\"; jq -n '{{query: $ARGS.positional[0]}}' --args \"$Q\" | gh api graphql --input -",
                 query_file.display()
             ),
         ] {

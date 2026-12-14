@@ -604,11 +604,10 @@ def jq_filter_query_sources(filter_text):
 
 
 def parse_jq_invocation(args):
-    """Parse `jq` argv after the program name into flags, named bindings, filter, files."""
-    null_input = False
+    """Parse `jq` argv after the program name into flags, named bindings, filter, positionals."""
     from_file = None
     named = {}
-    args_mode = False
+    args_mode = None
     index = 0
     n = len(args)
     positionals = []
@@ -618,9 +617,9 @@ def parse_jq_invocation(args):
             positionals.extend(args[index + 1:])
             break
         if arg in ("--args", "--jsonargs"):
-            args_mode = True
-            index += 1
-            continue
+            args_mode = arg[2:]
+            positionals.extend(args[index + 1:])
+            break
         if arg in _JQ_VALUE_LONGS_TWO:
             name = args[index + 1] if index + 1 < n else ""
             value = args[index + 2] if index + 2 < n else ""
@@ -641,8 +640,6 @@ def parse_jq_invocation(args):
             index += 1
             continue
         if arg.startswith("--"):
-            if arg == "--null-input":
-                null_input = True
             index += 1
             continue
         if arg.startswith("-") and arg != "-":
@@ -651,10 +648,6 @@ def parse_jq_invocation(args):
             extra = 0
             while pos < len(body):
                 ch = body[pos]
-                if ch == "n":
-                    null_input = True
-                    pos += 1
-                    continue
                 if ch == "f":
                     attached = body[pos + 1:]
                     if attached:
@@ -674,19 +667,26 @@ def parse_jq_invocation(args):
         index += 1
     if from_file:
         filter_text = None
-        file_args = [] if args_mode else positionals
+        rest_positionals = positionals
     elif positionals:
         filter_text = positionals[0]
-        file_args = [] if args_mode else positionals[1:]
+        rest_positionals = positionals[1:]
     else:
         filter_text = None
+        rest_positionals = []
+    if args_mode:
         file_args = []
+        positional_args = rest_positionals
+    else:
+        file_args = rest_positionals
+        positional_args = []
     return {
-        "null_input": null_input,
         "from_file": from_file,
         "named": named,
         "filter": filter_text,
         "file_args": file_args,
+        "positional_args": positional_args,
+        "args_mode": args_mode,
     }
 
 
@@ -725,7 +725,14 @@ def collect_jq_query_texts(rest, group, cwd, written_files, shell_vars, pipe_inp
         document = _named_jq_document(kind, value, cwd, written_files, shell_vars)
         if document:
             chunks.append(document)
-    if uses_input and not parsed["null_input"]:
+    if arg_names is None:
+        pos_kind = "argjson" if parsed["args_mode"] == "jsonargs" else "arg"
+        for value in parsed["positional_args"]:
+            value = expand_vars(value, shell_vars, cwd, written_files)
+            document = _named_jq_document(pos_kind, value, cwd, written_files, shell_vars)
+            if document:
+                chunks.append(document)
+    if uses_input:
         chunks.extend(pipe_input)
         chunks.extend(_group_input_chunks(group, cwd, written_files, shell_vars))
         for path in parsed["file_args"]:
