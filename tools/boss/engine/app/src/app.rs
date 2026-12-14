@@ -1488,6 +1488,9 @@ impl ServerState {
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
         )?;
+        work_db.set_driver_short_window_pacing(
+            feature_flags.is_enabled(boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG),
+        )?;
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
             &feature_flags

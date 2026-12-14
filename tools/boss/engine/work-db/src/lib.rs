@@ -1060,7 +1060,7 @@ pub use dispatch_helpers::*;
 pub use driver_allocation::*;
 pub use driver_credentials::*;
 pub use driver_exhaustion::*;
-pub use driver_pacing::DriverPacingSlotWait;
+pub use driver_pacing::{DRIVER_SHORT_WINDOW_PACING_FLAG, DriverPacingSlotWait};
 pub use driver_quota_history::{DRIVER_QUOTA_RETENTION_DAYS, DRIVER_QUOTA_SAMPLE_INTERVAL};
 pub use effort_escalation_release::EffortEscalationRelease;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};

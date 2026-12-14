@@ -20,6 +20,10 @@ const METADATA_KEY_DRIVER_PACING_WINDOWS: &str = "driver_pacing_windows";
 const METADATA_KEY_DRIVER_PACING_HISTORY: &str = "driver_pacing_history";
 const METADATA_KEY_DRIVER_PACING_OVERRIDES: &str = "driver_pacing_overrides";
 
+/// Runtime kill switch for short-window concurrency pacing. Default on; stored
+/// as work-db metadata so claim, launch, and availability see the same value.
+pub const DRIVER_SHORT_WINDOW_PACING_FLAG: &str = "driver_short_window_pacing";
+
 /// Look-back horizon (`7` days) and execution cap (`250`) for bounded run-history
 /// token and request intensity queries via `work_executions_finished_at_idx`.
 const RUN_HISTORY_LOOKBACK_SECS: i64 = 7 * 24 * 3600;
@@ -48,6 +52,21 @@ impl std::fmt::Display for DriverPacingSlotWait {
 }
 
 impl std::error::Error for DriverPacingSlotWait {}
+
+pub(crate) fn short_window_pacing_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [DRIVER_SHORT_WINDOW_PACING_FLAG],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+fn expected_pacing_drivers() -> String {
+    DRIVER_QUOTA_ORDER.join(", ")
+}
 
 pub(crate) fn load_stored_windows(conn: &Connection) -> Result<BTreeMap<String, Vec<StoredShortWindow>>> {
     let raw: Option<String> = conn
@@ -447,6 +466,9 @@ pub(crate) fn record_short_windows_in_tx(
     limits: &[DriverQuotaLimit],
     now: i64,
 ) -> Result<bool> {
+    if !short_window_pacing_enabled(conn)? {
+        return Ok(false);
+    }
     let mut all_windows = load_stored_windows(conn)?;
     let previous_driver_windows = all_windows.get(driver).cloned().unwrap_or_default();
 
@@ -652,6 +674,9 @@ pub(crate) fn filter_drivers_by_pacing<'a>(
     exhaustion_untils: &BTreeMap<String, i64>,
     ctx: PacingFilterContext<'_>,
 ) -> Result<Vec<&'a str>> {
+    if !short_window_pacing_enabled(conn)? {
+        return Ok(available_after_exhaustion);
+    }
     let windows = load_stored_windows(conn)?;
     let overrides = load_pacing_overrides(conn)?;
     if windows.is_empty() && overrides.is_empty() {
@@ -811,6 +836,22 @@ impl WorkDb {
         driver_pacing_statuses_conn(&conn, now, true)
     }
 
+    /// Mirror the short-window pacing kill switch. Disabling skips window
+    /// recording and admission filtering; waiters are re-evaluated immediately
+    /// so parked work can proceed under the previous unpaced behaviour.
+    pub fn set_driver_short_window_pacing(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![DRIVER_SHORT_WINDOW_PACING_FLAG, enabled.to_string()],
+        )?;
+        let mut pending = PendingEvents::new();
+        refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
     /// Persist or clear the manual concurrency-pacing override for `driver`,
     /// refreshing waiting executions when capacity opens.
     pub fn set_driver_pacing_override(
@@ -820,7 +861,10 @@ impl WorkDb {
     ) -> Result<Vec<DriverPacingStatus>> {
         let driver = driver.trim();
         if !DRIVER_QUOTA_ORDER.contains(&driver) {
-            anyhow::bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy");
+            anyhow::bail!(
+                "unknown driver '{driver}'; expected one of {}",
+                expected_pacing_drivers()
+            );
         }
         if let DriverPacingOverride::Cap { max_workers } = override_mode
             && max_workers == 0
@@ -862,8 +906,8 @@ impl WorkDb {
 #[cfg(test)]
 mod tests {
     use boss_protocol::{
-        DriverPacingOverride, DriverQuotaEntry, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading,
-        DriverQuotaSnapshot, DriverQuotaWindow, DriverTrafficSplit,
+        DRIVER_QUOTA_ORDER, DriverPacingOverride, DriverQuotaEntry, DriverQuotaLimit, DriverQuotaOutcome,
+        DriverQuotaReading, DriverQuotaSnapshot, DriverQuotaWindow, DriverTrafficSplit,
     };
 
     use crate::driver_exhaustion_tests::now;
@@ -1233,5 +1277,293 @@ mod tests {
             .find(|s| s.driver == "claude")
             .unwrap();
         assert_eq!(auto.cap, Some(0));
+    }
+
+    #[test]
+    fn agy_3p_claude_and_gpt_windows_pace_real_model_slugs() {
+        let (_dir, db) = open_db();
+        let t0 = now();
+        db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 0, 0, 0, 100))
+            .unwrap();
+        db.record_quota_snapshot(
+            &snapshot_for(
+                boss_protocol::DRIVER_SLUG_AGY_3P,
+                t0,
+                vec![short_window_limit(
+                    "3p-5h",
+                    "Five Hour Limit Remaining",
+                    Some("Claude and GPT models"),
+                    87.0,
+                    t0 + 1800,
+                )],
+            ),
+            t0,
+        )
+        .unwrap();
+
+        let status = db
+            .driver_pacing_snapshot(t0)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.driver == boss_protocol::DRIVER_SLUG_AGY_3P)
+            .unwrap();
+        assert_eq!(status.cap, Some(1));
+        assert!(
+            !status.reason.contains("unrecognized model group label"),
+            "{}",
+            status.reason
+        );
+
+        let product = create_test_product(&db);
+        let make_pinned = |name: &str| {
+            let task = create_test_chore(&db, &product.id, name);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET driver = 'agy-3p', model_override = 'claude-sonnet-5-5-medium' WHERE id = ?1",
+                    rusqlite::params![task.id],
+                )
+                .unwrap();
+            create_ready_chore_execution(&db, &task.id)
+        };
+        let first = make_pinned("agy-3p-sonnet-1");
+        let second = make_pinned("agy-3p-sonnet-2");
+        assert_eq!(
+            db.claim_execution_for_dispatch(&first.id).unwrap(),
+            DispatchClaimOutcome::Won
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET model = 'claude-sonnet-5-5-medium' WHERE id = ?1",
+                [&first.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.claim_execution_for_dispatch(&second.id).unwrap(),
+            DispatchClaimOutcome::Rejected
+        );
+        let waiting = db.get_execution(&second.id).unwrap();
+        assert_eq!(waiting.status, ExecutionStatus::Ready);
+        assert!(
+            waiting
+                .dispatch_wait_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("agy-3p"),
+            "{:?}",
+            waiting.dispatch_wait_reason
+        );
+    }
+
+    #[test]
+    fn launch_gate_slot_cap_wait_keeps_execution_ready() {
+        let (_dir, db) = open_db();
+        let t0 = now();
+        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+            .unwrap();
+        // 0% used over a full 5h window yields the prior sustainable cap of 2.
+        db.record_quota_snapshot(
+            &snapshot_for(
+                "claude",
+                t0,
+                vec![short_window_limit(
+                    "five_hour",
+                    "Current session",
+                    None,
+                    0.0,
+                    t0 + 5 * 3600,
+                )],
+            ),
+            t0,
+        )
+        .unwrap();
+        let cap = db
+            .driver_pacing_snapshot(t0)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.driver == "claude")
+            .unwrap()
+            .cap;
+        assert_eq!(cap, Some(2));
+
+        let product = create_test_product(&db);
+        let mut claimed = Vec::new();
+        for idx in 0..8 {
+            let task = create_test_chore(&db, &product.id, format!("launch-slot-{idx}"));
+            let exec = create_ready_chore_execution(&db, &task.id);
+            if db.claim_execution_for_dispatch(&exec.id).unwrap() == DispatchClaimOutcome::Won {
+                claimed.push(exec);
+                if claimed.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(claimed.len(), 2);
+
+        // Cap shrinks to 1 between claim and launch.
+        db.record_quota_snapshot(
+            &snapshot_for(
+                "claude",
+                t0 + 1,
+                vec![short_window_limit(
+                    "five_hour",
+                    "Current session",
+                    None,
+                    87.0,
+                    t0 + 1800,
+                )],
+            ),
+            t0 + 1,
+        )
+        .unwrap();
+        let err = db.check_provider_before_launch(&claimed[0].id, "claude").unwrap_err();
+        let wait = err
+            .downcast_ref::<DriverAllocationWait>()
+            .expect("slot wait at launch must be DriverAllocationWait");
+        assert_eq!(wait.until_epoch_s, 0);
+        let parked = db.get_execution(&claimed[0].id).unwrap();
+        assert_eq!(parked.status, ExecutionStatus::Ready);
+        assert!(parked.dispatch_not_before.is_none());
+    }
+
+    #[test]
+    fn short_window_pacing_kill_switch_skips_recording_and_filtering() {
+        let (_dir, db) = open_db();
+        let t0 = now();
+        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+            .unwrap();
+        db.set_driver_short_window_pacing(false).unwrap();
+        db.record_quota_snapshot(
+            &snapshot_for(
+                "claude",
+                t0,
+                vec![short_window_limit(
+                    "five_hour",
+                    "Current session",
+                    None,
+                    96.0,
+                    t0 + 3600,
+                )],
+            ),
+            t0,
+        )
+        .unwrap();
+        let product = create_test_product(&db);
+        let task = create_test_chore(&db, &product.id, "kill-switch");
+        let exec = create_ready_chore_execution(&db, &task.id);
+        assert!(db.get_execution(&exec.id).unwrap().dispatch_not_before.is_none());
+        assert_eq!(
+            db.claim_execution_for_dispatch(&exec.id).unwrap(),
+            DispatchClaimOutcome::Won
+        );
+        db.check_provider_before_launch(&exec.id, "claude").unwrap();
+
+        db.set_driver_short_window_pacing(true).unwrap();
+        db.record_quota_snapshot(
+            &snapshot_for(
+                "claude",
+                t0 + 1,
+                vec![short_window_limit(
+                    "five_hour",
+                    "Current session",
+                    None,
+                    96.0,
+                    t0 + 3600,
+                )],
+            ),
+            t0 + 1,
+        )
+        .unwrap();
+        let parked_id = create_ready_chore_execution(&db, &create_test_chore(&db, &product.id, "kill-switch-on").id).id;
+        let parked = db.get_execution(&parked_id).unwrap();
+        assert_eq!(
+            parked.dispatch_not_before.as_deref(),
+            Some((t0 + 3600).to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn slot_full_drivers_do_not_make_the_pool_unavailable() {
+        let (_dir, db) = open_db();
+        let t0 = now();
+        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 50, 0, 50))
+            .unwrap();
+        db.record_quota_snapshot(
+            &snapshot_for(
+                "agy",
+                t0,
+                vec![
+                    DriverQuotaLimit::builder()
+                        .id("gemini-weekly")
+                        .label("Weekly")
+                        .model_group("Gemini Models")
+                        .applies_to_dispatch(true)
+                        .used_percent(100.0)
+                        .window(DriverQuotaWindow::Weekly)
+                        .resets_at_epoch_s(t0 + 3600)
+                        .source("test")
+                        .build(),
+                ],
+            ),
+            t0,
+        )
+        .unwrap();
+        db.set_driver_pacing_override("claude", DriverPacingOverride::Cap { max_workers: 1 })
+            .unwrap();
+        let product = create_test_product(&db);
+        let mut claimed = None;
+        for idx in 0..20 {
+            let task = create_test_chore(&db, &product.id, format!("slot-full-{idx}"));
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET driver = 'claude' WHERE id = ?1",
+                    rusqlite::params![task.id],
+                )
+                .unwrap();
+            let exec = create_ready_chore_execution(&db, &task.id);
+            if db.claim_execution_for_dispatch(&exec.id).unwrap() == DispatchClaimOutcome::Won {
+                claimed = Some(exec);
+                break;
+            }
+        }
+        assert!(claimed.is_some());
+        let availability = db.driver_availability().unwrap();
+        assert!(
+            !availability.all_unavailable,
+            "slot-full Claude plus exhausted Antigravity must not report the pool as unavailable: {:?}",
+            availability.exclusions
+        );
+        assert_eq!(availability.effective.unwrap().claude, 100);
+        assert!(
+            availability
+                .exclusions
+                .iter()
+                .any(|line| line.starts_with("claude paced:")),
+            "{:?}",
+            availability.exclusions
+        );
+    }
+
+    #[test]
+    fn pacing_override_accepts_every_quota_driver_and_lists_them_on_error() {
+        let (_dir, db) = open_db();
+        db.set_driver_pacing_override(boss_protocol::DRIVER_SLUG_AGY_3P, DriverPacingOverride::Disabled)
+            .unwrap();
+        db.set_driver_pacing_override(
+            boss_protocol::DRIVER_SLUG_KIRO,
+            DriverPacingOverride::Cap { max_workers: 2 },
+        )
+        .unwrap();
+        let err = db
+            .set_driver_pacing_override("not-a-driver", DriverPacingOverride::Auto)
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("agy-3p"), "{message}");
+        assert!(message.contains("kiro"), "{message}");
+        for slug in DRIVER_QUOTA_ORDER {
+            assert!(message.contains(slug), "{message}");
+        }
     }
 }

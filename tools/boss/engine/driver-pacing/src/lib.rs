@@ -23,8 +23,9 @@
 //! All percentages use integer basis points (`100 bps = 1.00%`, `10_000 bps = 100.00%`).
 
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverModelGroupPacing,
-    DriverPacingOverride, DriverPacingRateSource, DriverPacingStatus, DriverQuotaLimit, DriverQuotaWindow,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    DriverModelGroupPacing, DriverPacingOverride, DriverPacingRateSource, DriverPacingStatus, DriverQuotaLimit,
+    DriverQuotaWindow,
 };
 use serde::{Deserialize, Serialize};
 
@@ -294,10 +295,16 @@ fn has_model_token(label: &str, token: &str) -> bool {
     model_tokens(label).any(|part| part == token)
 }
 
+fn is_driver_wide_group(group: &str) -> bool {
+    matches!(
+        group,
+        "all models" | "codex" | "codex plan" | "gemini models" | "claude and gpt models"
+    )
+}
+
 fn group_has_known_family(group: &str) -> bool {
     let group = group.to_ascii_lowercase();
-    matches!(group.as_str(), "all models" | "codex" | "codex plan" | "gemini models")
-        || FAMILY_TOKENS.iter().any(|token| has_model_token(&group, token))
+    is_driver_wide_group(&group) || FAMILY_TOKENS.iter().any(|token| has_model_token(&group, token))
 }
 
 /// Whether an execution/run model matches a quota window's `model_group`.
@@ -310,7 +317,9 @@ pub fn model_matches_group(driver: &str, model: Option<&str>, model_group: Optio
     };
     let group = group_raw.to_ascii_lowercase();
     // Driver-wide umbrella labels used by Claude, Codex, and Antigravity.
-    if matches!(group.as_str(), "all models" | "codex" | "codex plan" | "gemini models") {
+    // "Claude and GPT models" is the vendor quota-group name on `agy-3p`
+    // (`3p-5h` / `3p-weekly`); it is not a model-family token list.
+    if is_driver_wide_group(&group) {
         return match (driver, model) {
             (DRIVER_SLUG_AGY, Some(m)) if group == "gemini models" => {
                 let m_low = m.to_ascii_lowercase();
@@ -319,6 +328,9 @@ pub fn model_matches_group(driver: &str, model: Option<&str>, model_group: Optio
                     || has_model_token(&m_low, "carbon")
                     || has_model_token(&m_low, "hydrogen")
             }
+            (DRIVER_SLUG_AGY, _) if group == "claude and gpt models" => false,
+            (DRIVER_SLUG_AGY_3P, _) if group == "claude and gpt models" => true,
+            (DRIVER_SLUG_AGY_3P, _) if group == "gemini models" => false,
             _ => true,
         };
     }
@@ -1185,6 +1197,70 @@ mod tests {
             DRIVER_SLUG_CODEX,
             Some("gpt-6-sol"),
             Some("Sol / Astra")
+        ));
+        // Antigravity's real `3p-*` provider label, not a family-token list.
+        const CLAUDE_AND_GPT: &str = "Claude and GPT models";
+        assert!(model_matches_group(
+            DRIVER_SLUG_AGY_3P,
+            Some("claude-sonnet-5-5-medium"),
+            Some(CLAUDE_AND_GPT)
+        ));
+        assert!(model_matches_group(
+            DRIVER_SLUG_AGY_3P,
+            Some("claude-opus-5-5-high"),
+            Some(CLAUDE_AND_GPT)
+        ));
+        assert!(model_matches_group(DRIVER_SLUG_AGY_3P, None, Some(CLAUDE_AND_GPT)));
+        assert!(!model_matches_group(
+            DRIVER_SLUG_AGY,
+            Some("gemini-4-neon-medium"),
+            Some(CLAUDE_AND_GPT)
+        ));
+        assert!(!model_matches_group(
+            DRIVER_SLUG_AGY_3P,
+            Some("claude-sonnet-5-5-medium"),
+            Some("Gemini Models")
+        ));
+        let claude_gpt_window = update_stored_short_window(
+            None,
+            &five_hour_limit("3p-5h", Some(CLAUDE_AND_GPT), 0.0, 18000),
+            0,
+            IntervalWorkSample::default(),
+            IntervalWorkSample::default(),
+        )
+        .unwrap();
+        let claude_gpt_eval = evaluate_short_window(&claude_gpt_window, WindowRuntimeObservation::default(), 0);
+        assert!(!claude_gpt_eval.reason.contains("unrecognized model group label"));
+        let agy_3p_status = build_driver_pacing_status(
+            DRIVER_SLUG_AGY_3P,
+            1,
+            DriverPacingOverride::Auto,
+            RunHistoryIntensity::default(),
+            vec![
+                DriverModelGroupPacing::builder()
+                    .id("3p-5h")
+                    .label("Five Hour Limit Remaining")
+                    .model_group(CLAUDE_AND_GPT)
+                    .window_minutes(300)
+                    .remaining_bps(0)
+                    .remaining_secs(1800)
+                    .burn_bps_per_worker_hour(815)
+                    .rate_source(DriverPacingRateSource::Prior)
+                    .active_workers(1)
+                    .cap(0)
+                    .reason("held")
+                    .build(),
+            ],
+        );
+        assert!(matches!(
+            check_pacing_admission(
+                &agy_3p_status,
+                Some("claude-sonnet-5-5-medium"),
+                1,
+                &[("3p-5h".into(), 1)],
+                1800
+            ),
+            PacingAdmission::TimeHeld { .. }
         ));
         let window = update_stored_short_window(
             None,

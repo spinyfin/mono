@@ -178,7 +178,7 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
         }
         if view.routing.all_unavailable {
             lines.push(
-                "Effective routing: none — every funded driver is exhausted or at its short-window concurrency cap; new work waits until capacity opens."
+                "Effective routing: none — every funded driver is exhausted or holding its short-window budget; new work waits until capacity opens."
                     .to_owned(),
             );
         } else if let Some(effective) = view.routing.effective {
@@ -231,7 +231,7 @@ pub(crate) struct PacingArgs {
     /// Show calculation reasons, all model groups, and run-history rates.
     #[arg(long)]
     pub(crate) details: bool,
-    /// Optional driver slug (`grok`, `claude`, `codex`, `agy`) to inspect or override.
+    /// Optional driver slug (`agy`, `agy-3p`, `claude`, `codex`, `grok`, `kiro`) to inspect or override.
     pub(crate) driver: Option<String>,
     /// Override the concurrent worker cap for `<DRIVER>` (`>= 1`).
     #[arg(long, value_name = "MAX_WORKERS", requires = "driver", conflicts_with_all = ["disable", "auto"])]
@@ -245,12 +245,15 @@ pub(crate) struct PacingArgs {
 }
 
 impl PacingArgs {
-    fn validate_and_split(self) -> Result<(Option<String>, Option<DriverPacingOverride>)> {
+    pub(crate) fn validate_and_split(self) -> Result<(Option<String>, Option<DriverPacingOverride>)> {
         let driver = match self.driver {
             Some(raw) => {
                 let slug = raw.trim().to_owned();
                 if !DRIVER_QUOTA_ORDER.contains(&slug.as_str()) {
-                    bail!("unknown driver '{slug}'; expected one of grok, claude, codex, agy");
+                    bail!(
+                        "unknown driver '{slug}'; expected one of {}",
+                        DRIVER_QUOTA_ORDER.join(", ")
+                    );
                 }
                 Some(slug)
             }
@@ -1020,5 +1023,43 @@ mod tests {
         .await
         .unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn pacing_driver_help_lists_every_quota_slug() {
+        let err = PacingArgs {
+            details: false,
+            driver: Some("not-a-driver".to_owned()),
+            cap: None,
+            disable: false,
+            auto: false,
+        }
+        .validate_and_split()
+        .unwrap_err()
+        .to_string();
+        for slug in DRIVER_QUOTA_ORDER {
+            assert!(err.contains(slug), "{err}");
+        }
+        let (driver, mode) = PacingArgs {
+            details: false,
+            driver: Some("agy-3p".to_owned()),
+            cap: Some(2),
+            disable: false,
+            auto: false,
+        }
+        .validate_and_split()
+        .unwrap();
+        assert_eq!(driver.as_deref(), Some("agy-3p"));
+        assert_eq!(mode, Some(DriverPacingOverride::Cap { max_workers: 2 }));
+        let (kiro, _) = PacingArgs {
+            details: false,
+            driver: Some("kiro".to_owned()),
+            cap: None,
+            disable: true,
+            auto: false,
+        }
+        .validate_and_split()
+        .unwrap();
+        assert_eq!(kiro.as_deref(), Some("kiro"));
     }
 }
