@@ -10,7 +10,8 @@ enum ExperimentComparisonInputs: Equatable {
         masterSwitchOn: Bool?,
         estimateUsd: Bool,
         driverFilter: String?,
-        outcomesLoading: Bool
+        outcomesLoading: Bool,
+        outcomesError: String?
     )
 
     func build() -> ExperimentComparisonSnapshot {
@@ -19,7 +20,8 @@ enum ExperimentComparisonInputs: Equatable {
             return ExperimentComparisonBuilder.buildSolComparison(report: report, isAllTime: isAllTime)
         case .experiment(
             let key, let usageReport, let outcomesReport, let registryEntries,
-            let masterSwitchOn, let estimateUsd, let driverFilter, let outcomesLoading
+            let masterSwitchOn, let estimateUsd, let driverFilter, let outcomesLoading,
+            let outcomesError
         ):
             return ExperimentComparisonBuilder.buildExperiment(
                 key: key,
@@ -29,7 +31,8 @@ enum ExperimentComparisonInputs: Equatable {
                 masterSwitchOn: masterSwitchOn,
                 estimateUsd: estimateUsd,
                 driverFilter: driverFilter,
-                outcomesLoading: outcomesLoading
+                outcomesLoading: outcomesLoading,
+                outcomesError: outcomesError
             )
         }
     }

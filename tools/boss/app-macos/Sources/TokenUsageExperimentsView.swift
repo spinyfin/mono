@@ -50,6 +50,9 @@ struct TokenUsageExperimentsView: View {
                     }
                     usageCard(snapshot)
                     outcomeCard(snapshot)
+                    if snapshot.target.experimentKey != nil {
+                        TokenUsageExperimentDurationView(availability: snapshot.executionDurationsState)
+                    }
                     if !snapshot.notes.isEmpty {
                         notesBlock(snapshot.notes)
                     }

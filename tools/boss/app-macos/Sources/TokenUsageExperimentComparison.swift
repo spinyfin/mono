@@ -86,6 +86,23 @@ struct ExperimentDriverComparison: Identifiable, Equatable, Sendable {
     var id: String { driver }
 }
 
+/// Why the Experiments duration card has, or does not have, an engine
+/// duration object. Loading and failed replies are distinct from an older
+/// engine that answered successfully without the object.
+enum ExperimentDurationAvailability: Equatable, Sendable {
+    case reported(ExperimentExecutionOutcomes)
+    case loading
+    case failed(String)
+    case olderEngine
+    /// No matching outcomes reply has arrived yet and no request is in flight.
+    case pending
+
+    var outcomes: ExperimentExecutionOutcomes? {
+        if case .reported(let outcomes) = self { return outcomes }
+        return nil
+    }
+}
+
 struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var health: ExperimentHealth? = nil
     var applicableDrivers: [String] = []
@@ -129,6 +146,11 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var driverBreakdowns: [ExperimentDriverComparison]
     var supportsOverTimeTrend: Bool
     var notes: [String]
+    /// Engine-computed actual-driver duration and guardrail cohort.
+    var executionDurationsState: ExperimentDurationAvailability = .pending
+    var executionDurations: ExperimentExecutionOutcomes? {
+        executionDurationsState.outcomes
+    }
 }
 
 /// Pure navigation state transitions from the Experiments tab to Breakdown and
@@ -515,7 +537,8 @@ enum ExperimentComparisonBuilder {
         masterSwitchOn: Bool? = nil,
         estimateUsd: Bool,
         driverFilter: String? = nil,
-        outcomesLoading: Bool = false
+        outcomesLoading: Bool = false,
+        outcomesError: String? = nil
     ) -> ExperimentComparisonSnapshot {
         let entries = outcomesReport?.experiments ?? registryEntries
         let entry = entries?.first(where: { $0.key == key })
@@ -653,6 +676,19 @@ enum ExperimentComparisonBuilder {
             "Per-family outcomes from first launch to merge over the selected time range (\(scopeNotes.joined(separator: " · ")))."
         }
 
+        let executionDurationsState: ExperimentDurationAvailability
+        if let durations = matchedOutcomes?.executionDurations {
+            executionDurationsState = .reported(durations)
+        } else if outcomesLoading {
+            executionDurationsState = .loading
+        } else if let outcomesError, !outcomesError.isEmpty {
+            executionDurationsState = .failed(outcomesError)
+        } else if matchedOutcomes != nil {
+            executionDurationsState = .olderEngine
+        } else {
+            executionDurationsState = .pending
+        }
+
         return ExperimentComparisonSnapshot(
             health: matchedOutcomes?.health,
             applicableDrivers: matchedOutcomes?.applicableDrivers ?? [],
@@ -704,7 +740,8 @@ enum ExperimentComparisonBuilder {
             selectedDriverFilter: activeDriver,
             driverBreakdowns: driverBreakdowns,
             supportsOverTimeTrend: true,
-            notes: matchedOutcomes?.notes ?? []
+            notes: matchedOutcomes?.notes ?? [],
+            executionDurationsState: executionDurationsState
         )
     }
 

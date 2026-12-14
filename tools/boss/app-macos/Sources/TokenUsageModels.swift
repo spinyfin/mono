@@ -632,6 +632,9 @@ struct TokenUsageRowsReport: Codable, Equatable, Hashable, Sendable {
     var coordinatorContext: CoordinatorContextSummary? = nil
     var bgCoordinatorMeasurement: CostMeasurement? = nil
     var bgCoordinatorContext: CoordinatorContextSummary? = nil
+    /// Execution-duration statistics for the same request window. Absent on
+    /// reports from engines that do not compute duration.
+    var duration: ExecutionDurationReport? = nil
 
     static func parse(_ value: Any) -> TokenUsageRowsReport? {
         guard JSONSerialization.isValidJSONObject(value),
@@ -799,6 +802,7 @@ extension TokenUsageRowsReport {
         observedExperiments = try c.decodeIfPresent([UsageObservedExperiment].self, forKey: .observedExperiments) ?? []
         overallToolCalls = try c.decodeIfPresent(ToolCallStats.self, forKey: .overallToolCalls)
         overallCalls = try c.decodeIfPresent(CallStats.self, forKey: .overallCalls) ?? .empty
+        duration = try c.decodeIfPresent(ExecutionDurationReport.self, forKey: .duration)
     }
 }
 
