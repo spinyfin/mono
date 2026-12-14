@@ -132,14 +132,119 @@ final class TokenUsageReviewTests: XCTestCase {
         try render(TokenUsageReviewView(state: UsageRequestState(report: report, error: "Connection lost"), rejections: UsageRequestState(), connected: false, product: .constant(nil), products: [], reveal: { _, _ in }), name: "review-disconnected")
     }
 
+    func testCategorySortingSummaryTooltipAndRoleBreakdown() {
+        let categories = [
+            ReviewLabelCount(label: "architecture", count: 2),
+            ReviewLabelCount(label: "correctness", count: 119),
+            ReviewLabelCount(label: "duplication", count: 4),
+            ReviewLabelCount(label: "edgecase", count: 65),
+            ReviewLabelCount(label: "tests", count: 34),
+            ReviewLabelCount(label: "deferred_scope", count: 12),
+        ]
+        XCTAssertEqual(
+            TokenUsageReviewFormatter.categorySummary(categories),
+            "Correctness: 119; Edgecase: 65; Tests: 34 (+3 more)"
+        )
+        XCTAssertEqual(
+            TokenUsageReviewFormatter.categoryTooltip(categories),
+            "Correctness: 119\nEdgecase: 65\nTests: 34\nDeferred Scope: 12\nDuplication: 4\nArchitecture: 2"
+        )
+        XCTAssertEqual(TokenUsageReviewFormatter.categorySummary([]), "None recorded")
+        XCTAssertNil(TokenUsageReviewFormatter.categoryTooltip([]))
+
+        let emptySeverity = SeverityCounts(critical: 0, high: 0, medium: 0, low: 0)
+        let emptyRemediation = RemediationYield(minted: 0, stillOpen: 0, changedCode: 0, merged: 0, changedCodeAndMerged: 0)
+        let r1 = ReviewYieldRoleRow(
+            role: "claude_reviewer",
+            reviews: 1,
+            unreadableReports: 0,
+            findings: 10,
+            bySeverity: emptySeverity,
+            passingGate: 1,
+            passingOnAlwaysOnCategoryOnly: 0,
+            byCategory: categories,
+            revisions: emptyRemediation,
+            followups: emptyRemediation
+        )
+        let r2 = ReviewYieldRoleRow(
+            role: "supervisor",
+            reviews: 1,
+            unreadableReports: 0,
+            findings: 5,
+            bySeverity: emptySeverity,
+            passingGate: 1,
+            passingOnAlwaysOnCategoryOnly: 0,
+            byCategory: [ReviewLabelCount(label: "tests", count: 10), ReviewLabelCount(label: "regression", count: 7)],
+            revisions: emptyRemediation,
+            followups: emptyRemediation
+        )
+        let rolesTable = TokenUsageReviewFormatter.roles([r1, r2])
+        XCTAssertEqual(rolesTable.rows[0].last, "Correctness: 119; Edgecase: 65; Tests: 34 (+3 more)")
+        XCTAssertEqual(rolesTable.tooltip(row: 0, column: 10), TokenUsageReviewFormatter.categoryTooltip(categories))
+        XCTAssertEqual(rolesTable.rows[1].last, "Tests: 10; Regression: 7")
+
+        let breakdown = TokenUsageReviewFormatter.roleCategories([r1, r2])
+        XCTAssertEqual(breakdown?.headers, ["Category", "Claude Reviewer", "Supervisor", "Total"])
+        XCTAssertEqual(breakdown?.rows.first, ["Correctness", "119", "0", "119"])
+        XCTAssertEqual(breakdown?.rows[2], ["Tests", "34", "10", "44"])
+        XCTAssertEqual(breakdown?.rows.last, ["Architecture", "2", "0", "2"])
+    }
+
+    func testRenderLongCategoriesAtDefaultWidth() throws {
+        var payload = try fixturePayload()
+        let longCategories: [[String: Any]] = [
+            ["label": "architecture", "count": 2],
+            ["label": "correctness", "count": 119],
+            ["label": "duplication", "count": 4],
+            ["label": "edgecase", "count": 65],
+            ["label": "tests", "count": 34],
+            ["label": "readability", "count": 18],
+            ["label": "deferred_scope", "count": 12],
+            ["label": "agent_isms", "count": 9],
+            ["label": "regression", "count": 6],
+        ]
+        var arms = try XCTUnwrap(payload["arms"] as? [[String: Any]])
+        var phases = try XCTUnwrap(arms[0]["phases"] as? [[String: Any]])
+        var roles = try XCTUnwrap(phases[0]["roles"] as? [[String: Any]])
+        roles[0]["by_category"] = longCategories
+        roles[1]["by_category"] = longCategories
+        phases[0]["roles"] = roles
+        arms[0]["phases"] = phases
+        payload["arms"] = arms
+        let report = try XCTUnwrap(ReviewYieldReport.parse(payload))
+        let rejectionReport = try rejections()
+        for section in ReviewYieldSection.allCases {
+            let view = TokenUsageReviewView(
+                state: UsageRequestState(report: report),
+                rejections: UsageRequestState(report: rejectionReport),
+                connected: true,
+                product: .constant(nil),
+                products: [("product", "Example product")],
+                reveal: { _, _ in },
+                section: section
+            )
+            try render(view, name: "review-default-width-\(section.id)", width: 1180, height: 1100)
+        }
+        let phasesView = TokenUsageReviewView(
+            state: UsageRequestState(report: report),
+            rejections: UsageRequestState(report: rejectionReport),
+            connected: true,
+            product: .constant(nil),
+            products: [("product", "Example product")],
+            reveal: { _, _ in },
+            section: .phases
+        )
+        try render(phasesView, name: "review-min-width-Phases and roles", width: 900, height: 1100)
+    }
+
     func testRenderWindowNavigation() throws {
         let model = ChatViewModel(socketPath: "/tmp/boss-review-window-\(UUID().uuidString).sock")
         try render(TokenUsageWindow(chatModel: model), name: "token-usage-navigation")
     }
 
-    private func render<V: View>(_ view: V, name: String) throws {
-        let host = NSHostingView(rootView: view.padding().frame(width: 1400, height: 1500).background(Color(nsColor: .windowBackgroundColor)))
-        host.frame = NSRect(x: 0, y: 0, width: 1400, height: 1500)
+    private func render<V: View>(_ view: V, name: String, width: CGFloat = 1400, height: CGFloat = 1500) throws {
+        let host = NSHostingView(rootView: view.padding().frame(width: width, height: height).background(Color(nsColor: .windowBackgroundColor)))
+        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
         host.appearance = NSAppearance(named: .aqua)
         host.layoutSubtreeIfNeeded()
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))

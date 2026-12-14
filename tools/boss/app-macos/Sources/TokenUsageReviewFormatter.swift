@@ -3,6 +3,12 @@ import Foundation
 struct ReviewMetricTable: Equatable {
     var headers: [String]
     var rows: [[String]]
+    var tooltips: [[String?]] = []
+
+    func tooltip(row: Int, column: Int) -> String? {
+        guard row < tooltips.count, column < tooltips[row].count else { return nil }
+        return tooltips[row][column]
+    }
 }
 
 enum TokenUsageReviewFormatter {
@@ -26,8 +32,29 @@ enum TokenUsageReviewFormatter {
         return "\(seconds.formatted()) s"
     }
 
+    static func sortedCategories(_ values: [ReviewLabelCount]) -> [ReviewLabelCount] {
+        values.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return label(lhs.label) < label(rhs.label)
+        }
+    }
+
+    static func categorySummary(_ values: [ReviewLabelCount], limit: Int = 3) -> String {
+        let sorted = sortedCategories(values)
+        guard !sorted.isEmpty else { return "None recorded" }
+        let head = sorted.prefix(limit).map { "\(label($0.label)): \($0.count)" }.joined(separator: "; ")
+        let remaining = sorted.count - limit
+        return remaining > 0 ? "\(head) (+\(remaining) more)" : head
+    }
+
+    static func categoryTooltip(_ values: [ReviewLabelCount]) -> String? {
+        let sorted = sortedCategories(values)
+        guard !sorted.isEmpty else { return nil }
+        return sorted.map { "\(label($0.label)): \($0.count)" }.joined(separator: "\n")
+    }
+
     static func counts(_ values: [ReviewLabelCount]) -> String {
-        values.isEmpty ? "None recorded" : values.map { "\(label($0.label)): \($0.count)" }.joined(separator: "; ")
+        categorySummary(values)
     }
 
     static func remediation(_ value: RemediationYield) -> [String] {
@@ -37,11 +64,46 @@ enum TokenUsageReviewFormatter {
     static let remediationHeaders = ["Minted", "Changed code", "Merged", "Changed + merged", "Still open"]
 
     static func roles(_ rows: [ReviewYieldRoleRow]) -> ReviewMetricTable {
-        ReviewMetricTable(headers: ["Role", "Reviews", "Unreadable", "Findings", "Critical", "High", "Medium", "Low", "Pass gate", "Always-on only", "Categories"], rows: rows.map {
+        let formattedRows = rows.map {
             [label($0.role), String($0.reviews), String($0.unreadableReports), String($0.findings),
              String($0.bySeverity.critical), String($0.bySeverity.high), String($0.bySeverity.medium), String($0.bySeverity.low),
-             String($0.passingGate), String($0.passingOnAlwaysOnCategoryOnly), counts($0.byCategory)]
-        })
+             String($0.passingGate), String($0.passingOnAlwaysOnCategoryOnly), categorySummary($0.byCategory)]
+        }
+        let tooltips = rows.map { row in
+            Array(repeating: String?.none, count: 10) + [categoryTooltip(row.byCategory)]
+        }
+        return ReviewMetricTable(
+            headers: ["Role", "Reviews", "Unreadable", "Findings", "Critical", "High", "Medium", "Low", "Pass gate", "Always-on only", "Categories"],
+            rows: formattedRows,
+            tooltips: tooltips
+        )
+    }
+
+    static func roleCategories(_ rows: [ReviewYieldRoleRow]) -> ReviewMetricTable? {
+        var totalsByRawLabel: [String: Int64] = [:]
+        for row in rows {
+            for entry in row.byCategory {
+                totalsByRawLabel[entry.label, default: 0] += entry.count
+            }
+        }
+        guard !totalsByRawLabel.isEmpty else { return nil }
+        let sortedLabels = totalsByRawLabel.keys.sorted { lhs, rhs in
+            let lCount = totalsByRawLabel[lhs, default: 0]
+            let rCount = totalsByRawLabel[rhs, default: 0]
+            if lCount != rCount { return lCount > rCount }
+            return label(lhs) < label(rhs)
+        }
+        let showTotal = rows.count > 1
+        let headers = ["Category"] + rows.map { label($0.role) } + (showTotal ? ["Total"] : [])
+        let roleLookup = rows.map { row in
+            Dictionary(row.byCategory.map { ($0.label, $0.count) }, uniquingKeysWith: +)
+        }
+        let tableRows = sortedLabels.map { rawLabel in
+            let counts = roleLookup.map { String($0[rawLabel, default: 0]) }
+            let total = totalsByRawLabel[rawLabel, default: 0]
+            return [label(rawLabel)] + counts + (showTotal ? [String(total)] : [])
+        }
+        return ReviewMetricTable(headers: headers, rows: tableRows)
     }
 
     static func roleRemediations(_ rows: [ReviewYieldRoleRow]) -> ReviewMetricTable {
@@ -71,26 +133,41 @@ enum TokenUsageReviewFormatter {
         ])
     }
 
-    static func postMerge(_ value: PostMergeYield) -> [String] {
+    static func postMergeSummary(_ value: PostMergeYield) -> [String] {
         [value.batches, value.verdicts, value.findings, value.criticalOrHighFindings, value.passedGate].map(String.init)
-            + remediation(value.remediation) + remediation(value.fromCriticalOrHigh)
     }
 
-    static let postMergeHeaders = ["Post batches", "Verdicts", "Findings", "Critical / high", "Passed gate"]
-        + remediationHeaders.map { "Follow-ups: " + $0 }
-        + remediationHeaders.map { "Critical / high: " + $0 }
+    static let postMergeSummaryHeaders = ["Post batches", "Verdicts", "Findings", "Critical / high", "Passed gate"]
 
     static func deep(_ value: ReviewYieldDeep) -> ReviewMetricTable {
-        ReviewMetricTable(headers: ["Criterion", "Rule", "Pre batches"] + postMergeHeaders, rows: value.criteria.map {
-            [label($0.criterion), $0.rule, String($0.preMergeBatches)] + postMerge($0.postMerge)
+        ReviewMetricTable(headers: ["Criterion", "Rule", "Pre batches"] + postMergeSummaryHeaders, rows: value.criteria.map {
+            [label($0.criterion), $0.rule, String($0.preMergeBatches)] + postMergeSummary($0.postMerge)
+        })
+    }
+
+    static func deepRemediations(_ value: ReviewYieldDeep) -> ReviewMetricTable {
+        ReviewMetricTable(headers: ["Criterion / remediation"] + remediationHeaders, rows: value.criteria.flatMap {
+            [[label($0.criterion) + " / follow-ups"] + remediation($0.postMerge.remediation),
+             [label($0.criterion) + " / critical / high"] + remediation($0.postMerge.fromCriticalOrHigh)]
         })
     }
 
     static func eligibility(_ value: ReviewYieldEligibility) -> ReviewMetricTable {
-        ReviewMetricTable(headers: ["Size eligibility"] + postMergeHeaders, rows: [
-            ["Stays eligible"] + postMerge(value.staysEligible),
-            ["Would be excluded"] + postMerge(value.wouldBeExcluded),
-            ["Unknown size"] + postMerge(value.unknownSize),
+        ReviewMetricTable(headers: ["Size eligibility"] + postMergeSummaryHeaders, rows: [
+            ["Stays eligible"] + postMergeSummary(value.staysEligible),
+            ["Would be excluded"] + postMergeSummary(value.wouldBeExcluded),
+            ["Unknown size"] + postMergeSummary(value.unknownSize),
+        ])
+    }
+
+    static func eligibilityRemediations(_ value: ReviewYieldEligibility) -> ReviewMetricTable {
+        ReviewMetricTable(headers: ["Size eligibility / remediation"] + remediationHeaders, rows: [
+            ["Stays eligible / follow-ups"] + remediation(value.staysEligible.remediation),
+            ["Stays eligible / critical / high"] + remediation(value.staysEligible.fromCriticalOrHigh),
+            ["Would be excluded / follow-ups"] + remediation(value.wouldBeExcluded.remediation),
+            ["Would be excluded / critical / high"] + remediation(value.wouldBeExcluded.fromCriticalOrHigh),
+            ["Unknown size / follow-ups"] + remediation(value.unknownSize.remediation),
+            ["Unknown size / critical / high"] + remediation(value.unknownSize.fromCriticalOrHigh),
         ])
     }
 

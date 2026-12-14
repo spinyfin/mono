@@ -111,6 +111,10 @@ struct TokenUsageReviewView: View {
                 .font(.caption).foregroundStyle(.secondary)
             ReviewDataTable(data: TokenUsageReviewFormatter.roles(selected.roles))
             ReviewDataTable(data: TokenUsageReviewFormatter.roleRemediations(selected.roles))
+            if let roleCategories = TokenUsageReviewFormatter.roleCategories(selected.roles) {
+                Text("Categories by role").font(.headline)
+                ReviewDataTable(data: roleCategories)
+            }
             Text("Decisions").font(.headline)
             ReviewDataTable(data: TokenUsageReviewFormatter.decisions(selected.decisions))
             ReviewDataTable(data: TokenUsageReviewFormatter.decisionRemediations(selected.decisions))
@@ -125,9 +129,11 @@ struct TokenUsageReviewView: View {
             Text("Criteria use stored inputs and current thresholds. Several criteria can fire for one batch; rows do not sum to the batch count.")
                 .font(.caption).foregroundStyle(.secondary)
             ReviewDataTable(data: TokenUsageReviewFormatter.deep(arm.deep))
+            ReviewDataTable(data: TokenUsageReviewFormatter.deepRemediations(arm.deep))
             Text("Post-merge size eligibility").font(.headline)
             Text(arm.postMergeEligibility.rule).font(.caption)
             ReviewDataTable(data: TokenUsageReviewFormatter.eligibility(arm.postMergeEligibility))
+            ReviewDataTable(data: TokenUsageReviewFormatter.eligibilityRemediations(arm.postMergeEligibility))
         }
     }
 
@@ -136,30 +142,44 @@ struct TokenUsageReviewView: View {
     }
 }
 
-/// Horizontal scrolling keeps every engine figure reachable at the window's minimum width.
+/// Columns size naturally to fit the window width without horizontal scrolling, and rows expand to fit wrapped text.
 struct ReviewDataTable: View {
     var data: ReviewMetricTable
     var body: some View {
-        ScrollView(.horizontal) {
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-                GridRow {
-                    ForEach(Array(data.headers.enumerated()), id: \.offset) { _, header in
-                        Text(header).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            .frame(minWidth: 90, alignment: .leading)
-                    }
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+            GridRow(alignment: .bottom) {
+                ForEach(Array(data.headers.enumerated()), id: \.offset) { _, header in
+                    Text(header)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Divider()
-                ForEach(Array(data.rows.enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            Text(cell).font(.callout).monospacedDigit().textSelection(.enabled)
-                                .frame(maxWidth: 320, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                        }
+            }
+            Divider()
+            ForEach(Array(data.rows.enumerated()), id: \.offset) { rowIndex, row in
+                GridRow(alignment: .top) {
+                    ForEach(Array(row.enumerated()), id: \.offset) { colIndex, cell in
+                        cellView(cell, tooltip: data.tooltip(row: rowIndex, column: colIndex))
                     }
                 }
             }
-            .padding(12)
         }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func cellView(_ text: String, tooltip: String?) -> some View {
+        let base = Text(text)
+            .font(.callout)
+            .monospacedDigit()
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+        if let tooltip {
+            base.help(tooltip)
+        } else {
+            base
+        }
     }
 }
