@@ -4,6 +4,7 @@
 //! are the independent units, including when a family has many runs.
 use std::collections::BTreeSet;
 
+use super::cost::{MAX_UNPRICED_SHARE_FOR_COST_DELTA, RunPrice, price_run, unpriced_share};
 use super::measurement::{family_has_settled_execution, measure_run, run_is_settled};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope,
@@ -12,12 +13,33 @@ use super::{
 use boss_feature_flags::ExperimentPrimaryMetric;
 use boss_protocol::{ExperimentVerdict, ExperimentVerdictState};
 
-const SAMPLE_RATIO_MISMATCH_DETAIL: &str =
-    "Sample-ratio mismatch; resolve sample health before interpreting the signal.";
-
 #[cfg(test)]
 #[path = "verdict_stability_tests.rs"]
 mod stability_tests;
+
+#[derive(Clone)]
+pub(super) struct GuardrailCheck {
+    pub unit: String,
+    pub required_per_arm: u64,
+    pub treatment_observed: u64,
+    pub control_observed: u64,
+    pub observed_unknown: bool,
+}
+
+pub(super) struct SampleRatioCheck {
+    pub treatment_families: u64,
+    pub control_families: u64,
+    pub two_sided_p_value: Option<f64>,
+    /// Same cutoff health.rs uses to set `ratio_warning`.
+    pub warning_p_value: f64,
+}
+
+#[derive(Default)]
+pub(super) struct VerdictContext {
+    pub ratio_warning: bool,
+    pub sample_ratio: Option<SampleRatioCheck>,
+    pub guardrail: Option<GuardrailCheck>,
+}
 
 #[derive(Clone, Copy)]
 enum HeadlineMetric<'a> {
@@ -36,6 +58,27 @@ impl HeadlineMetric<'_> {
             Self::StagePerRun(stage) => format!("{} · mean tokens / run", stage.replace('_', " ")),
         }
     }
+
+    fn phrase(&self) -> String {
+        match self {
+            Self::TokensPerMergedFamily => "per merged family".to_owned(),
+            Self::StagePerFinishedFamily(stage) => {
+                format!("per {} finished family", stage.replace('_', " "))
+            }
+            Self::StagePerRun(stage) => format!("per {} run", stage.replace('_', " ")),
+        }
+    }
+
+    fn unit_noun(&self) -> &'static str {
+        match self {
+            Self::TokensPerMergedFamily | Self::StagePerFinishedFamily(_) => "family",
+            Self::StagePerRun(_) => "run",
+        }
+    }
+
+    fn is_per_run(&self) -> bool {
+        matches!(self, Self::StagePerRun(_))
+    }
 }
 
 #[derive(Default)]
@@ -46,15 +89,32 @@ struct ClassCoverage {
     partial_missing: Vec<BTreeSet<&'static str>>,
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
 struct Sample {
     // (token sum, denominator), one entry per independent family. The
     // denominator is one for family totals and measured runs for per-run.
+    #[builder(default)]
     families: Vec<(f64, f64)>,
+    #[builder(default)]
     comparison_families: u64,
+    #[builder(default)]
     unmeasured_runs: u64,
+    #[builder(default)]
     unmeasured_families: u64,
+    #[builder(default)]
     classes: ClassCoverage,
+    #[builder(default)]
+    priced_usd: Vec<(f64, f64)>,
+    #[builder(default)]
+    priced_runs: u64,
+    #[builder(default)]
+    unpriced_runs: u64,
+    #[builder(default)]
+    unpriced_families: u64,
+    #[builder(default)]
+    merged_families: u64,
+    #[builder(default)]
+    review_batches: u64,
 }
 
 impl Sample {
@@ -99,6 +159,27 @@ impl Sample {
         self.unmeasured_runs + self.unmeasured_families + self.blocking_partial_runs()
     }
 
+    fn usd_mean(&self, per_run: bool) -> Option<f64> {
+        if self.priced_runs == 0 {
+            return None;
+        }
+        if unpriced_share(self.priced_runs, self.unpriced_runs)? > MAX_UNPRICED_SHARE_FOR_COST_DELTA {
+            return None;
+        }
+        if !per_run
+            && (self.merged_families == 0
+                || (self.unpriced_families as f64 / self.merged_families as f64) > MAX_UNPRICED_SHARE_FOR_COST_DELTA)
+        {
+            return None;
+        }
+        let weight: f64 = self.priced_usd.iter().map(|v| v.1).sum();
+        (weight > 0.0).then(|| self.priced_usd.iter().map(|v| v.0).sum::<f64>() / weight)
+    }
+
+    fn review_batches_per_pr(&self) -> Option<f64> {
+        (self.comparison_families > 0).then(|| self.review_batches as f64 / self.comparison_families as f64)
+    }
+
     fn coverage_counts(&self) -> String {
         let runs = |count: u64| {
             if count == 1 {
@@ -128,12 +209,16 @@ impl Sample {
 /// missing value. Unmeasured and partial runs in other stages do not count:
 /// they do not contribute to the headline.
 fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage: Option<&str>) {
+    sample.merged_families += 1;
     if family.runs.is_empty() {
         sample.unmeasured_families += 1;
         return;
     }
     let mut tokens = 0i64;
     let mut unmeasured = 0u64;
+    let mut usd = 0.0;
+    let mut family_priced = true;
+    let mut saw_unpriced = false;
     for run in family
         .runs
         .iter()
@@ -146,12 +231,31 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
             }
             None => unmeasured += 1,
         }
+        match price_run(run) {
+            RunPrice::Priced(value) => {
+                sample.priced_runs += 1;
+                usd += value;
+            }
+            RunPrice::Unpriced => {
+                sample.unpriced_runs += 1;
+                family_priced = false;
+                saw_unpriced = true;
+            }
+            RunPrice::Unmeasured => {
+                family_priced = false;
+            }
+        }
     }
     sample.unmeasured_runs += unmeasured;
     if unmeasured > 0 {
         sample.unmeasured_families += 1;
     } else {
         sample.families.push((tokens as f64, 1.0));
+    }
+    if family_priced {
+        sample.priced_usd.push((usd, 1.0));
+    } else if saw_unpriced {
+        sample.unpriced_families += 1;
     }
 }
 
@@ -192,6 +296,7 @@ fn sample(
             }
         }
         sample.comparison_families += 1;
+        sample.review_batches += family.review_batches;
         match metric {
             HeadlineMetric::TokensPerMergedFamily => {
                 if family.merged {
@@ -206,6 +311,7 @@ fn sample(
             HeadlineMetric::StagePerRun(stage) => {
                 debug_assert_eq!(run_scope.unwrap().primary_stage, stage);
                 let (mut tokens, mut runs) = (0i64, 0u64);
+                let (mut usd, mut priced_runs) = (0.0, 0.0);
                 for run in contributing
                     .into_iter()
                     .filter(|run| options.legacy_live_verdict || settled(run))
@@ -218,9 +324,21 @@ fn sample(
                         }
                         None => sample.unmeasured_runs += 1,
                     }
+                    match price_run(run) {
+                        RunPrice::Priced(value) => {
+                            sample.priced_runs += 1;
+                            usd += value;
+                            priced_runs += 1.0;
+                        }
+                        RunPrice::Unpriced => sample.unpriced_runs += 1,
+                        RunPrice::Unmeasured => {}
+                    }
                 }
                 if runs > 0 {
                     sample.families.push((tokens as f64, runs as f64));
+                }
+                if priced_runs > 0.0 {
+                    sample.priced_usd.push((usd, priced_runs));
                 }
             }
         }
@@ -253,7 +371,7 @@ pub(super) fn build(
     families: &[&FamilyOutcomeRecord],
     options: &ExperimentOutcomesOptions<'_>,
     scope: Option<StageScope<'_>>,
-    ratio_warning: bool,
+    context: &VerdictContext,
 ) -> ExperimentVerdict {
     let metric = match scope {
         None => HeadlineMetric::TokensPerMergedFamily,
@@ -266,54 +384,267 @@ pub(super) fn build(
     };
     let treatment = sample(families, TREATMENT, options, scope, metric);
     let control = sample(families, CONTROL, options, scope, metric);
-    // Live enrolments remain visible in sample health, but cannot change a
-    // verdict until an execution settles. Check randomization over settled
-    // enrolled families regardless of merge or stage reach so a real enrolment
-    // mismatch still withholds a directional call even when the headline-metric
-    // subset happens to be balanced, and outcome-dependent merge/stage-reach
-    // differences are not misclassified as randomization failures.
-    let ratio_warning = if options.legacy_live_verdict {
-        ratio_warning
-    } else {
-        let settled_enrolled = |arm| {
-            families
-                .iter()
-                .copied()
-                .filter(|family| {
-                    enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
-                        && family_has_settled_execution(family)
-                })
-                .count() as u64
-        };
-        super::health::ratio_warning(settled_enrolled(TREATMENT), settled_enrolled(CONTROL), options)
+    // Randomization uses settled enrolled families, independently of merge or stage reach.
+    let settled_enrolled = |arm| {
+        families
+            .iter()
+            .copied()
+            .filter(|family| {
+                enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
+                    && family_has_settled_execution(family)
+            })
+            .count() as u64
     };
-    summarize(
-        &treatment,
-        &control,
-        metric.label(),
-        ratio_warning.then_some(SAMPLE_RATIO_MISMATCH_DETAIL),
-    )
+    let settled_context;
+    let context = if options.legacy_live_verdict {
+        context
+    } else {
+        let treatment_families = settled_enrolled(TREATMENT);
+        let control_families = settled_enrolled(CONTROL);
+        let ratio = super::health::sample_ratio(
+            treatment_families,
+            control_families,
+            options
+                .expected_treatment_share
+                .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0),
+        );
+        settled_context = VerdictContext {
+            ratio_warning: super::health::ratio_warning(treatment_families, control_families, options),
+            sample_ratio: Some(SampleRatioCheck {
+                treatment_families,
+                control_families,
+                two_sided_p_value: ratio.two_sided_p_value,
+                warning_p_value: super::health::SAMPLE_RATIO_WARNING_P_VALUE,
+            }),
+            guardrail: context.guardrail.clone(),
+        };
+        &settled_context
+    };
+    summarize(&treatment, &control, metric, context)
 }
 
-fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: Option<&str>) -> ExperimentVerdict {
+fn trim_trailing_zeros(mut s: String) -> String {
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s
+}
+
+fn format_compact_tokens(tokens: f64) -> String {
+    let abs = tokens.abs();
+    if abs >= 1_000_000.0 {
+        format!("{}M", trim_trailing_zeros(format!("{:.2}", abs / 1_000_000.0)))
+    } else if abs >= 10_000.0 {
+        format!("{:.0}k", (abs / 1_000.0).round())
+    } else if abs >= 1_000.0 {
+        format!("{}k", trim_trailing_zeros(format!("{:.1}", abs / 1_000.0)))
+    } else {
+        format!("{:.0}", abs.round())
+    }
+}
+
+fn format_usd_per_unit(usd_abs: f64, unit_noun: &str) -> String {
+    if usd_abs > 0.0 && usd_abs < 0.005 {
+        format!("≈<$0.01/{unit_noun}")
+    } else {
+        format!("≈${usd_abs:.2}/{unit_noun}")
+    }
+}
+
+fn format_usd_delta(usd_delta: f64, unit_noun: &str) -> String {
+    let amount = format_usd_per_unit(usd_delta.abs(), unit_noun);
+    if usd_delta > 0.0 {
+        format!("{amount} more")
+    } else if usd_delta < 0.0 {
+        format!("{amount} less")
+    } else {
+        amount
+    }
+}
+
+/// Format a p-value so rounding cannot make it look equal to `threshold` or zero.
+fn format_p_value(p: f64, threshold: f64) -> String {
+    if p == 0.0 {
+        return "0".to_owned();
+    }
+    if p > 0.0 && p < 0.001 {
+        return format!("{p:.2e}");
+    }
+    for digits in 3..=12 {
+        let text = format!("{p:.digits$}");
+        let Ok(rounded) = text.parse::<f64>() else {
+            continue;
+        };
+        if rounded > 0.0 && (rounded < threshold) == (p < threshold) {
+            return trim_trailing_zeros(text);
+        }
+    }
+    format!("{p:.2e}")
+}
+
+fn format_threshold(threshold: f64) -> String {
+    trim_trailing_zeros(format!("{threshold}"))
+}
+
+fn format_srm_detail(context: &VerdictContext) -> String {
+    match &context.sample_ratio {
+        Some(sr) => match sr.two_sided_p_value {
+            Some(p) => format!(
+                "{} treatment vs {} control families, p={} < {}",
+                sr.treatment_families,
+                sr.control_families,
+                format_p_value(p, sr.warning_p_value),
+                format_threshold(sr.warning_p_value),
+            ),
+            None => format!(
+                "{} treatment vs {} control families",
+                sr.treatment_families, sr.control_families
+            ),
+        },
+        None => "sample-ratio warning".to_owned(),
+    }
+}
+
+fn coverage_summary(t: &Sample, c: &Sample, incomparable: bool) -> String {
+    if incomparable && t.incomplete() + c.incomplete() == 0 {
+        "arms report different token classes".to_owned()
+    } else {
+        let counts = format!("treatment: {}; control: {}", t.coverage_counts(), c.coverage_counts());
+        if incomparable {
+            format!("{counts}; arms report different token classes")
+        } else {
+            counts
+        }
+    }
+}
+
+fn format_guardrail_clause(t: &Sample, c: &Sample, context: &VerdictContext) -> String {
+    let review_suffix = if t.review_batches > 0 || c.review_batches > 0 {
+        match (t.review_batches_per_pr(), c.review_batches_per_pr()) {
+            (Some(trb), Some(crb)) => {
+                let diff = trb - crb;
+                if diff <= 0.005 {
+                    Some("no increase in review cycles".to_owned())
+                } else {
+                    Some(format!("+{diff:.2} review cycles/PR"))
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    match &context.guardrail {
+        Some(g) => {
+            let min_obs = g.treatment_observed.min(g.control_observed);
+            let gate_part = if g.observed_unknown {
+                format!("guardrail sample unknown/{} {} not reached", g.required_per_arm, g.unit)
+            } else if min_obs < g.required_per_arm {
+                format!("guardrail sample {min_obs}/{} not reached", g.required_per_arm)
+            } else {
+                format!("guardrails reached ({min_obs}/{} {})", g.required_per_arm, g.unit)
+            };
+            match review_suffix {
+                Some(rev) => format!("; {gate_part} with {rev}"),
+                None => format!("; {gate_part}"),
+            }
+        }
+        None => match review_suffix {
+            Some(rev) => format!("; {rev}"),
+            None => String::new(),
+        },
+    }
+}
+
+fn format_effect_clause(metric: HeadlineMetric<'_>, delta: f64, low: f64, high: f64, usd_delta: Option<f64>) -> String {
+    let phrase = metric.phrase();
+    let unit_noun = metric.unit_noun();
+    let usd_prefix = usd_delta
+        .map(|u| format!("{}, ", format_usd_delta(u, unit_noun)))
+        .unwrap_or_default();
+    let interval_str = if high < 0.0 {
+        format!(
+            "95% interval {}–{} fewer",
+            format_compact_tokens(-high),
+            format_compact_tokens(-low)
+        )
+    } else if low > 0.0 {
+        format!(
+            "95% interval {}–{} more",
+            format_compact_tokens(low),
+            format_compact_tokens(high)
+        )
+    } else {
+        format!(
+            "95% interval {} fewer to {} more, includes zero",
+            format_compact_tokens(-low),
+            format_compact_tokens(high)
+        )
+    };
+    if delta < 0.0 {
+        format!(
+            "Treatment used {} fewer tokens {phrase} ({usd_prefix}{interval_str})",
+            format_compact_tokens(-delta)
+        )
+    } else if delta > 0.0 {
+        format!(
+            "Treatment used {} more tokens {phrase} ({usd_prefix}{interval_str})",
+            format_compact_tokens(delta)
+        )
+    } else {
+        format!("Treatment and control averaged the same tokens {phrase} ({usd_prefix}{interval_str})")
+    }
+}
+
+fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &VerdictContext) -> ExperimentVerdict {
     use ExperimentVerdictState::*;
+    let ratio_warning = context.ratio_warning;
+    let metric_label = metric.label();
+    let metric_phrase = metric.phrase();
     let treatment = t.mean();
     let control = c.mean();
     let incomparable = t.classes.present != c.classes.present;
     let incomplete = t.incomplete() + c.incomplete() + u64::from(incomparable);
+    let minimum = MIN_COMPARABLE_FAMILIES_PER_ARM;
+    let t_comp = t.comparison_families;
+    let c_comp = c.comparison_families;
+    let t_meas = t.families.len() as u64;
+    let c_meas = c.families.len() as u64;
+    let too_early_explanation = {
+        let counts = if t_comp == t_meas && c_comp == c_meas {
+            format!("currently {t_meas}/{minimum} treatment, {c_meas}/{minimum} control")
+        } else {
+            format!(
+                "treatment {t_comp}/{minimum} comparison, {t_meas}/{minimum} measured; control {c_comp}/{minimum} comparison, {c_meas}/{minimum} measured"
+            )
+        };
+        let incomplete_note = if incomplete > 0 {
+            "; incomplete token coverage so far"
+        } else {
+            ""
+        };
+        let guardrail_clause = format_guardrail_clause(t, c, context);
+        format!(
+            "Need at least {minimum} comparison and {minimum} measured families per arm for tokens {metric_phrase} ({counts}){incomplete_note}{guardrail_clause}."
+        )
+    };
     let mut result = ExperimentVerdict::builder()
         .state(TooEarly)
-        .metric(metric)
+        .metric(metric_label)
         .maybe_treatment(treatment)
         .maybe_control(control)
-        .treatment_measured_families(t.families.len() as u64)
-        .control_measured_families(c.families.len() as u64)
+        .treatment_measured_families(t_meas)
+        .control_measured_families(c_meas)
         .detail(format!("Need at least {MIN_COMPARABLE_FAMILIES_PER_ARM} comparison families and {MIN_COMPARABLE_FAMILIES_PER_ARM} measured families per arm."))
+        .explanation(too_early_explanation)
         .build();
-    let minimum = MIN_COMPARABLE_FAMILIES_PER_ARM;
-    if t.comparison_families.min(c.comparison_families) < minimum
-        || t.families.len().min(c.families.len()) < minimum as usize
-    {
+    if t_comp.min(c_comp) < minimum || t_meas.min(c_meas) < minimum {
         if incomplete > 0 {
             result.detail = format!("{} {}", result.detail, incomplete_so_far(t, c));
         }
@@ -325,19 +656,21 @@ fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: Option<&str>
     let delta = t_mean - c_mean;
     // Approximate, pointwise normal interval, not a sequential stopping rule.
     let radius = 1.96 * (t.variance(t_mean) + c.variance(c_mean)).sqrt();
+    let low = delta - radius;
+    let high = delta + radius;
     result.delta = Some(delta);
-    result.interval_low = Some(delta - radius);
-    result.interval_high = Some(delta + radius);
-    result.state = if ratio_warning.is_some() || incomplete > 0 || radius == 0.0 {
+    result.interval_low = Some(low);
+    result.interval_high = Some(high);
+    result.state = if ratio_warning || incomplete > 0 || radius == 0.0 {
         NoClearDifference
-    } else if delta + radius < 0.0 {
+    } else if high < 0.0 {
         Promising
-    } else if delta - radius > 0.0 {
+    } else if low > 0.0 {
         NotPromising
     } else {
         NoClearDifference
     };
-    result.detail = match (ratio_warning, incomplete > 0) {
+    result.detail = match (ratio_warning.then_some("Sample-ratio mismatch; resolve sample health before interpreting the signal."), incomplete > 0) {
         (Some(message), true) => format!("{message} {}", coverage_detail(t, c)),
         (Some(message), false) => message.into(),
         (None, true) => coverage_detail(t, c),
@@ -353,6 +686,38 @@ fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: Option<&str>
             .detail
             .push_str(" Arms report different token classes; coverage is not comparable.");
     }
+
+    let usd_delta = t
+        .usd_mean(metric.is_per_run())
+        .zip(c.usd_mean(metric.is_per_run()))
+        .map(|(tm, cm)| tm - cm);
+    let guardrail_clause = format_guardrail_clause(t, c, context);
+    let effect = format_effect_clause(metric, delta, low, high, usd_delta);
+    result.explanation = Some(if ratio_warning {
+        let srm_detail = format_srm_detail(context);
+        let cov_note = if incomplete > 0 {
+            format!(
+                " with incomplete token coverage ({})",
+                coverage_summary(t, c, incomparable)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "Sample-ratio mismatch ({srm_detail}) prevents interpreting tokens {metric_phrase}{cov_note}. Observed (not interpretable): {effect}{guardrail_clause}."
+        )
+    } else if incomplete > 0 {
+        format!(
+            "Incomplete token coverage ({}) prevents establishing a clear signal: {effect}{guardrail_clause}.",
+            coverage_summary(t, c, incomparable)
+        )
+    } else if radius == 0.0 {
+        format!(
+            "No observed token variation across {t_meas} treatment and {c_meas} control families for tokens {metric_phrase}: {effect}{guardrail_clause}."
+        )
+    } else {
+        format!("{effect}{guardrail_clause}.")
+    });
     result
 }
 
@@ -377,7 +742,12 @@ mod tests {
             (observations(10.0, 30), observations(100.0, 30), Promising),
             (observations(100.0, 30), observations(10.0, 30), NotPromising),
         ] {
-            let verdict = summarize(&t, &c, "tokens".into(), None);
+            let verdict = summarize(
+                &t,
+                &c,
+                HeadlineMetric::TokensPerMergedFamily,
+                &VerdictContext::default(),
+            );
             assert_eq!(verdict.state, expected);
             if expected == TooEarly {
                 assert!(verdict.delta.is_none());
@@ -397,7 +767,12 @@ mod tests {
             value.0 *= 100.0;
             value.1 *= 100.0;
         }
-        let verdict = summarize(&t, &observations(100.0, 40), "tokens".into(), None);
+        let verdict = summarize(
+            &t,
+            &observations(100.0, 40),
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        );
         assert_eq!(verdict.state, ExperimentVerdictState::TooEarly);
     }
 
@@ -405,13 +780,23 @@ mod tests {
     fn interval_uses_family_variation_even_with_many_runs() {
         let t = observations(10.0, 30);
         let c = observations(100.0, 30);
-        let before = summarize(&t, &c, "tokens".into(), None);
+        let before = summarize(
+            &t,
+            &c,
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        );
         let mut repeated = observations(10.0, 30);
         for value in &mut repeated.families {
             value.0 *= 100.0;
             value.1 *= 100.0;
         }
-        let after = summarize(&repeated, &c, "tokens".into(), None);
+        let after = summarize(
+            &repeated,
+            &c,
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        );
         assert_eq!(before.interval_low, after.interval_low);
         assert_eq!(before.interval_high, after.interval_high);
         // Sample variance for 0..30 is 77.5; variance of each mean is 77.5/30.
@@ -424,11 +809,25 @@ mod tests {
         let mut t = observations(10.0, 30);
         let c = observations(100.0, 30);
         assert_eq!(
-            summarize(&t, &c, "tokens".into(), Some(SAMPLE_RATIO_MISMATCH_DETAIL)).state,
+            summarize(
+                &t,
+                &c,
+                HeadlineMetric::TokensPerMergedFamily,
+                &VerdictContext {
+                    ratio_warning: true,
+                    ..Default::default()
+                },
+            )
+            .state,
             ExperimentVerdictState::NoClearDifference
         );
         t.unmeasured_runs = 1;
-        let incomplete = summarize(&t, &c, "tokens".into(), None);
+        let incomplete = summarize(
+            &t,
+            &c,
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        );
         assert_eq!(incomplete.state, ExperimentVerdictState::NoClearDifference);
         assert!(incomplete.detail.contains("1 run unmeasured/credit-billed"));
     }
@@ -732,7 +1131,12 @@ mod tests {
                 Some("agy"),
             );
         }
-        let verdict = summarize(&t, &c, "tokens".into(), None);
+        let verdict = summarize(
+            &t,
+            &c,
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        );
         assert_eq!(verdict.state, ExperimentVerdictState::Promising);
         assert!(!verdict.detail.contains("Incomplete token coverage"));
     }
@@ -746,7 +1150,12 @@ mod tests {
         c.classes
             .present
             .extend(["input", "output", "cache_read", "cache_creation"]);
-        let verdict = summarize(&t, &c, "tokens".into(), None);
+        let verdict = summarize(
+            &t,
+            &c,
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        );
         assert_eq!(verdict.state, ExperimentVerdictState::NoClearDifference);
         assert!(verdict.detail.contains("1 run partially measured"));
     }
@@ -967,5 +1376,684 @@ mod tests {
         assert_eq!(verdict.metric, "post merge review · mean tokens / run");
         assert_eq!(verdict.treatment, Some(100.0));
         assert_eq!(verdict.control, Some(200.0));
+    }
+
+    #[test]
+    fn explanation_states_promising_effect_usd_interval_guardrail_and_review_cycles() {
+        let mut t = observations(100_000.0, 40);
+        t.review_batches = 40;
+        t.priced_usd = vec![(0.30, 1.0); 40];
+        t.priced_runs = 40;
+        t.merged_families = 40;
+        let mut c = observations(300_000.0, 40);
+        c.review_batches = 48;
+        c.priced_usd = vec![(0.90, 1.0); 40];
+        c.priced_runs = 40;
+        c.merged_families = 40;
+        let ctx = VerdictContext {
+            guardrail: Some(GuardrailCheck {
+                unit: "qualifying events".into(),
+                required_per_arm: 40,
+                treatment_observed: 40,
+                control_observed: 40,
+                observed_unknown: false,
+            }),
+            ..Default::default()
+        };
+        let verdict = summarize(&t, &c, HeadlineMetric::StagePerRun("post_merge_review"), &ctx);
+        assert_eq!(verdict.state, ExperimentVerdictState::Promising);
+        let explanation = verdict.explanation.expect("explanation");
+        assert!(
+            explanation.contains("200k fewer tokens per post merge review run"),
+            "{explanation}"
+        );
+        assert!(explanation.contains("≈$0.60/run less"), "{explanation}");
+        assert!(explanation.contains("95% interval"), "{explanation}");
+        assert!(
+            explanation.contains("guardrails reached (40/40 qualifying events)"),
+            "{explanation}"
+        );
+        assert!(
+            explanation.contains("with no increase in review cycles"),
+            "{explanation}"
+        );
+    }
+
+    #[test]
+    fn explanation_states_unmet_criteria_for_no_clear_difference_and_too_early() {
+        let t_early = observations(10_000.0, 8);
+        let c_early = observations(20_000.0, 6);
+        let early = summarize(
+            &t_early,
+            &c_early,
+            HeadlineMetric::StagePerFinishedFamily("filed_work"),
+            &VerdictContext::default(),
+        );
+        assert_eq!(early.state, ExperimentVerdictState::TooEarly);
+        let early_exp = early.explanation.expect("early explanation");
+        assert_eq!(
+            early_exp,
+            "Need at least 15 comparison and 15 measured families per arm for tokens per filed work finished family (currently 8/15 treatment, 6/15 control)."
+        );
+
+        let t_zero = observations(100_000.0, 30);
+        let mut c_zero = observations(100_000.0, 30);
+        c_zero.families[0].0 += 50_000.0;
+        let ctx_guardrail = VerdictContext {
+            guardrail: Some(GuardrailCheck {
+                unit: "families".into(),
+                required_per_arm: 40,
+                treatment_observed: 30,
+                control_observed: 30,
+                observed_unknown: false,
+            }),
+            ..Default::default()
+        };
+        let zero_ci = summarize(
+            &t_zero,
+            &c_zero,
+            HeadlineMetric::StagePerFinishedFamily("filed_work"),
+            &ctx_guardrail,
+        );
+        assert_eq!(zero_ci.state, ExperimentVerdictState::NoClearDifference);
+        let zero_exp = zero_ci.explanation.expect("zero_ci explanation");
+        assert!(zero_exp.contains("includes zero"), "{zero_exp}");
+        assert!(zero_exp.contains("guardrail sample 30/40 not reached"), "{zero_exp}");
+
+        let ctx_srm = VerdictContext {
+            ratio_warning: true,
+            sample_ratio: Some(SampleRatioCheck {
+                treatment_families: 40,
+                control_families: 10,
+                two_sided_p_value: Some(0.002),
+                warning_p_value: 0.01,
+            }),
+            guardrail: None,
+        };
+        let srm = summarize(&t_zero, &c_zero, HeadlineMetric::TokensPerMergedFamily, &ctx_srm);
+        assert_eq!(srm.state, ExperimentVerdictState::NoClearDifference);
+        let srm_exp = srm.explanation.expect("srm explanation");
+        assert!(srm_exp.contains("Sample-ratio mismatch"), "{srm_exp}");
+        assert!(srm_exp.contains("40 treatment vs 10 control"), "{srm_exp}");
+        assert!(srm_exp.contains("p=0.002 < 0.01"), "{srm_exp}");
+        assert!(
+            srm_exp.contains("prevents interpreting tokens per merged family"),
+            "{srm_exp}"
+        );
+        assert!(srm_exp.contains("Observed (not interpretable):"), "{srm_exp}");
+        assert!(srm_exp.contains("tokens per merged family"), "{srm_exp}");
+    }
+
+    #[test]
+    fn explanation_states_not_promising_direction() {
+        let t = observations(200_000.0, 30);
+        let c = observations(100_000.0, 30);
+        let verdict = summarize(
+            &t,
+            &c,
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        );
+        assert_eq!(verdict.state, ExperimentVerdictState::NotPromising);
+        let exp = verdict.explanation.expect("not promising explanation");
+        assert!(exp.contains("100k more tokens per merged family"), "{exp}");
+        assert!(exp.contains("more)"), "{exp}");
+        assert!(!exp.contains("for per ") && !exp.contains("interpreting per "), "{exp}");
+    }
+
+    fn constant_observations(value: f64, n: usize) -> Sample {
+        Sample {
+            families: vec![(value, 1.0); n],
+            comparison_families: n as u64,
+            ..Default::default()
+        }
+    }
+
+    fn priced(mut sample: Sample, usd: f64) -> Sample {
+        let n = sample.families.len();
+        sample.priced_usd = vec![(usd, 1.0); n];
+        sample.priced_runs = n as u64;
+        sample.merged_families = n as u64;
+        sample
+    }
+
+    #[test]
+    fn explanation_states_usd_direction_independently_of_token_direction() {
+        let fewer_tokens_more_usd = summarize(
+            &priced(constant_observations(50_000.0, 30), 0.90),
+            &priced(constant_observations(100_000.0, 30), 0.10),
+            HeadlineMetric::StagePerRun("post_merge_review"),
+            &VerdictContext::default(),
+        );
+        let fewer = fewer_tokens_more_usd.explanation.expect("fewer more-usd");
+        assert!(fewer.contains("50k fewer tokens per post merge review run"), "{fewer}");
+        assert!(fewer.contains("≈$0.80/run more"), "{fewer}");
+
+        let more_tokens_less_usd = summarize(
+            &priced(constant_observations(100_000.0, 30), 0.10),
+            &priced(constant_observations(50_000.0, 30), 0.90),
+            HeadlineMetric::StagePerRun("post_merge_review"),
+            &VerdictContext::default(),
+        );
+        let more = more_tokens_less_usd.explanation.expect("more less-usd");
+        assert!(more.contains("50k more tokens per post merge review run"), "{more}");
+        assert!(more.contains("≈$0.80/run less"), "{more}");
+
+        let same_tokens = summarize(
+            &priced(constant_observations(50_000.0, 30), 0.40),
+            &priced(constant_observations(50_000.0, 30), 0.40),
+            HeadlineMetric::StagePerRun("post_merge_review"),
+            &VerdictContext::default(),
+        );
+        let same = same_tokens.explanation.expect("same tokens");
+        assert!(
+            same.contains("averaged the same tokens per post merge review run"),
+            "{same}"
+        );
+        assert!(same.contains("≈$0.00/run"), "{same}");
+        assert!(!same.contains("≈$0.00/run more"), "{same}");
+        assert!(!same.contains("≈$0.00/run less"), "{same}");
+
+        let sub_cent = summarize(
+            &priced(constant_observations(50_000.0, 30), 0.004),
+            &priced(constant_observations(50_000.0, 30), 0.001),
+            HeadlineMetric::StagePerRun("post_merge_review"),
+            &VerdictContext::default(),
+        );
+        let tiny = sub_cent.explanation.expect("sub-cent");
+        assert!(tiny.contains("≈<$0.01/run more"), "{tiny}");
+    }
+
+    #[test]
+    fn explanation_keeps_effect_usd_interval_and_guardrail_on_every_branch() {
+        let shortfall = VerdictContext {
+            guardrail: Some(GuardrailCheck {
+                unit: "qualifying events".into(),
+                required_per_arm: 40,
+                treatment_observed: 30,
+                control_observed: 28,
+                observed_unknown: false,
+            }),
+            ..Default::default()
+        };
+
+        let mut t_incomplete = priced(observations(10_000.0, 30), 0.30);
+        t_incomplete.unmeasured_runs = 1;
+        t_incomplete.unmeasured_families = 1;
+        let incomplete = summarize(
+            &t_incomplete,
+            &priced(observations(100_000.0, 30), 0.90),
+            HeadlineMetric::StagePerFinishedFamily("filed_work"),
+            &shortfall,
+        );
+        assert_eq!(incomplete.state, ExperimentVerdictState::NoClearDifference);
+        let incomplete_exp = incomplete.explanation.expect("incomplete");
+        assert!(
+            incomplete_exp.contains(
+                "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 1 family unmeasured merged, 0 runs partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured)"
+            ),
+            "{incomplete_exp}"
+        );
+        assert!(!incomplete_exp.contains("threshold 0"), "{incomplete_exp}");
+        assert!(!incomplete_exp.contains("2 treatment"), "{incomplete_exp}");
+        assert!(
+            incomplete_exp.contains("fewer tokens per filed work finished family"),
+            "{incomplete_exp}"
+        );
+        assert!(incomplete_exp.contains("≈$0.60/family less"), "{incomplete_exp}");
+        assert!(incomplete_exp.contains("95% interval"), "{incomplete_exp}");
+        assert!(
+            incomplete_exp.contains("guardrail sample 28/40 not reached"),
+            "{incomplete_exp}"
+        );
+
+        let mut t_mismatch = priced(observations(10_000.0, 30), 0.30);
+        t_mismatch.classes.present.extend(["input", "output"]);
+        let mut c_mismatch = priced(observations(100_000.0, 30), 0.90);
+        c_mismatch.classes.present.extend(["input", "output", "cache_read"]);
+        let class_only = summarize(
+            &t_mismatch,
+            &c_mismatch,
+            HeadlineMetric::TokensPerMergedFamily,
+            &shortfall,
+        );
+        let class_exp = class_only.explanation.expect("class mismatch");
+        assert!(class_exp.contains("arms report different token classes"), "{class_exp}");
+        assert!(!class_exp.contains("threshold 0"), "{class_exp}");
+        assert!(class_exp.contains("guardrail sample 28/40 not reached"), "{class_exp}");
+
+        let srm_ctx = VerdictContext {
+            ratio_warning: true,
+            sample_ratio: Some(SampleRatioCheck {
+                treatment_families: 40,
+                control_families: 16,
+                two_sided_p_value: Some(0.0095),
+                warning_p_value: 0.01,
+            }),
+            guardrail: shortfall.guardrail.clone(),
+        };
+        let srm = summarize(
+            &priced(observations(10_000.0, 30), 0.30),
+            &priced(observations(100_000.0, 30), 0.90),
+            HeadlineMetric::TokensPerMergedFamily,
+            &srm_ctx,
+        );
+        let srm_exp = srm.explanation.expect("srm+guardrail");
+        assert!(srm_exp.contains("p=0.009"), "{srm_exp}");
+        assert!(srm_exp.contains(" < 0.01"), "{srm_exp}");
+        assert!(!srm_exp.contains("p=0.010"), "{srm_exp}");
+        assert!(srm_exp.contains("Observed (not interpretable):"), "{srm_exp}");
+        assert!(srm_exp.contains("≈$0.60/family less"), "{srm_exp}");
+        assert!(srm_exp.contains("95% interval"), "{srm_exp}");
+        assert!(srm_exp.contains("guardrail sample 28/40 not reached"), "{srm_exp}");
+
+        let tiny_p = VerdictContext {
+            ratio_warning: true,
+            sample_ratio: Some(SampleRatioCheck {
+                treatment_families: 40,
+                control_families: 16,
+                two_sided_p_value: Some(4e-4),
+                warning_p_value: 0.01,
+            }),
+            guardrail: None,
+        };
+        let tiny = summarize(
+            &observations(10.0, 30),
+            &observations(100.0, 30),
+            HeadlineMetric::TokensPerMergedFamily,
+            &tiny_p,
+        )
+        .explanation
+        .expect("tiny p");
+        assert!(tiny.contains("p=4.00e-4 < 0.01"), "{tiny}");
+        assert!(!tiny.contains("p=0.000"), "{tiny}");
+
+        let zero_var = summarize(
+            &priced(constant_observations(100_000.0, 30), 0.90),
+            &priced(constant_observations(50_000.0, 30), 0.30),
+            HeadlineMetric::TokensPerMergedFamily,
+            &shortfall,
+        );
+        assert_eq!(zero_var.state, ExperimentVerdictState::NoClearDifference);
+        let zero_exp = zero_var.explanation.expect("zero variance");
+        assert!(
+            zero_exp.contains(
+                "No observed token variation across 30 treatment and 30 control families for tokens per merged family"
+            ),
+            "{zero_exp}"
+        );
+        assert!(zero_exp.contains("50k more tokens per merged family"), "{zero_exp}");
+        assert!(zero_exp.contains("≈$0.60/family more"), "{zero_exp}");
+        assert!(zero_exp.contains("guardrail sample 28/40 not reached"), "{zero_exp}");
+
+        let early_ctx = VerdictContext {
+            guardrail: Some(GuardrailCheck {
+                unit: "qualifying events".into(),
+                required_per_arm: 40,
+                treatment_observed: 8,
+                control_observed: 6,
+                observed_unknown: false,
+            }),
+            ..Default::default()
+        };
+        let early = summarize(
+            &observations(10_000.0, 8),
+            &observations(20_000.0, 6),
+            HeadlineMetric::StagePerFinishedFamily("filed_work"),
+            &early_ctx,
+        );
+        assert_eq!(
+            early.explanation.as_deref(),
+            Some(
+                "Need at least 15 comparison and 15 measured families per arm for tokens per filed work finished family (currently 8/15 treatment, 6/15 control); guardrail sample 6/40 not reached."
+            )
+        );
+        assert!(early.delta.is_none());
+        assert!(early.interval_low.is_none());
+
+        let unknown_ctx = VerdictContext {
+            guardrail: Some(GuardrailCheck {
+                unit: "qualifying events".into(),
+                required_per_arm: 40,
+                treatment_observed: 0,
+                control_observed: 0,
+                observed_unknown: true,
+            }),
+            ..Default::default()
+        };
+        let unknown = summarize(
+            &observations(10_000.0, 30),
+            &observations(100_000.0, 30),
+            HeadlineMetric::TokensPerMergedFamily,
+            &unknown_ctx,
+        )
+        .explanation
+        .expect("unknown guardrail");
+        assert!(
+            unknown.contains("guardrail sample unknown/40 qualifying events not reached"),
+            "{unknown}"
+        );
+
+        let mut t_rev = observations(10_000.0, 30);
+        t_rev.review_batches = 60;
+        let mut c_rev = observations(100_000.0, 30);
+        c_rev.review_batches = 30;
+        let review = summarize(
+            &t_rev,
+            &c_rev,
+            HeadlineMetric::TokensPerMergedFamily,
+            &VerdictContext::default(),
+        )
+        .explanation
+        .expect("review cycles");
+        assert!(review.contains("+1.00 review cycles/PR"), "{review}");
+    }
+
+    #[test]
+    fn format_p_value_does_not_round_to_the_threshold_or_zero() {
+        let near_threshold = format_p_value(0.0095, 0.01);
+        assert_ne!(near_threshold, "0.010");
+        assert_ne!(near_threshold, "0");
+        let parsed: f64 = near_threshold.parse().unwrap();
+        assert!(parsed > 0.0 && parsed < 0.01, "{near_threshold}");
+        assert_eq!(format_p_value(0.002, 0.01), "0.002");
+        assert_eq!(format_p_value(4e-4, 0.01), "4.00e-4");
+        assert_eq!(format_p_value(1e-8, 0.01), "1.00e-8");
+        assert_eq!(format_threshold(0.01), "0.01");
+    }
+
+    fn pipeline_run(
+        id: impl Into<String>,
+        stage: &str,
+        tokens: i64,
+        model: &str,
+    ) -> boss_engine_storage_values::CostRunRecord {
+        let mut run = claude_run(id, stage, tokens);
+        run.driver = Some("claude".into());
+        run.model = Some(model.to_owned());
+        run
+    }
+
+    fn pipeline_family(
+        arm: &str,
+        i: usize,
+        stage: &str,
+        tokens: i64,
+        model: &str,
+        review_batches: u64,
+    ) -> FamilyOutcomeRecord {
+        let mut family = enrolled_family(
+            arm,
+            format!("{arm}-{i}"),
+            "claude",
+            vec![pipeline_run(format!("{arm}-{i}"), stage, tokens, model)],
+        );
+        family.review_batches = review_batches;
+        family
+    }
+
+    fn pipeline_families(
+        t_n: usize,
+        c_n: usize,
+        t_tokens: i64,
+        c_tokens: i64,
+        t_model: &str,
+        c_model: &str,
+        stage: &str,
+    ) -> Vec<FamilyOutcomeRecord> {
+        let mut families = Vec::new();
+        for i in 0..t_n {
+            families.push(pipeline_family(TREATMENT, i, stage, t_tokens, t_model, 0));
+        }
+        for i in 0..c_n {
+            families.push(pipeline_family(CONTROL, i, stage, c_tokens, c_model, 0));
+        }
+        families
+    }
+
+    #[test]
+    fn pipeline_explanation_includes_priced_usd_and_withholds_above_unpriced_share() {
+        let priced = pipeline_families(
+            16,
+            16,
+            500_000,
+            1_000_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        let priced_report = super::super::build_experiment_outcomes_with_options(
+            &priced,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        let priced_exp = priced_report
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+            .explanation
+            .expect("priced explanation");
+        assert!(
+            priced_exp.contains("fewer tokens per filed work finished family"),
+            "{priced_exp}"
+        );
+        assert!(priced_exp.contains("≈$1.00/family less"), "{priced_exp}");
+        assert!(priced_exp.contains("95% interval"), "{priced_exp}");
+        assert!(priced_exp.contains("guardrail"), "{priced_exp}");
+
+        let mut withheld = pipeline_families(
+            30,
+            30,
+            500_000,
+            1_000_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        withheld[0].runs[0].model = Some("not-a-priced-model".into());
+        withheld[1].runs[0].model = Some("not-a-priced-model".into());
+        let withheld_report = super::super::build_experiment_outcomes_with_options(
+            &withheld,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        let withheld_exp = withheld_report
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+            .explanation
+            .expect("withheld explanation");
+        assert!(
+            withheld_exp.contains("fewer tokens per filed work finished family"),
+            "{withheld_exp}"
+        );
+        assert!(!withheld_exp.contains("≈$"), "{withheld_exp}");
+        assert!(withheld_exp.contains("95% interval"), "{withheld_exp}");
+    }
+
+    #[test]
+    fn pipeline_explanation_includes_guardrail_and_sample_ratio() {
+        let families = pipeline_families(
+            16,
+            16,
+            10_000,
+            100_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        let report = super::super::build_experiment_outcomes_with_options(
+            &families,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                expected_treatment_share: Some(0.9),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        let health = report.health.unwrap();
+        assert!(health.overall.sample_ratio.warning);
+        let exp = health.overall.verdict.unwrap().explanation.expect("srm pipeline");
+        assert!(exp.contains("Sample-ratio mismatch"), "{exp}");
+        assert!(exp.contains("16 treatment vs 16 control families"), "{exp}");
+        assert!(exp.contains("p="), "{exp}");
+        assert!(exp.contains(" < 0.01"), "{exp}");
+        assert!(exp.contains("Observed (not interpretable):"), "{exp}");
+        assert!(exp.contains("≈$"), "{exp}");
+        assert!(exp.contains("guardrail"), "{exp}");
+    }
+
+    #[test]
+    fn pipeline_explanation_covers_incomplete_zero_variance_unknown_guardrail_and_review_cycles() {
+        let mut incomplete = pipeline_families(
+            16,
+            16,
+            10_000,
+            100_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        incomplete[0].runs[0].output_tokens = None;
+        let incomplete_report = super::super::build_experiment_outcomes_with_options(
+            &incomplete,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        let incomplete_exp = incomplete_report
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+            .explanation
+            .expect("incomplete pipeline");
+        assert!(incomplete_exp.contains("Incomplete token coverage"), "{incomplete_exp}");
+        assert!(incomplete_exp.contains("1 run partially measured"), "{incomplete_exp}");
+        assert!(!incomplete_exp.contains("threshold 0"), "{incomplete_exp}");
+        assert!(incomplete_exp.contains("guardrail"), "{incomplete_exp}");
+        assert!(incomplete_exp.contains("95% interval"), "{incomplete_exp}");
+
+        let zero = pipeline_families(
+            16,
+            16,
+            100_000,
+            50_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        let zero_report = super::super::build_experiment_outcomes_with_options(
+            &zero,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        let zero_exp = zero_report
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+            .explanation
+            .expect("zero variance pipeline");
+        assert!(zero_exp.contains("No observed token variation"), "{zero_exp}");
+        assert!(
+            zero_exp.contains("50k more tokens per filed work finished family"),
+            "{zero_exp}"
+        );
+        assert!(zero_exp.contains("≈$"), "{zero_exp}");
+        assert!(zero_exp.contains("guardrail"), "{zero_exp}");
+
+        let unknown_families = pipeline_families(
+            16,
+            16,
+            10_000,
+            100_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        let unknown_report = super::super::build_experiment_outcomes_with_options(
+            &unknown_families,
+            &ExperimentOutcomesOptions {
+                experiment: Some("investigation_routing"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                reached_stage: true,
+                ..Default::default()
+            },
+        );
+        let unknown_exp = unknown_report
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+            .explanation
+            .expect("unknown guardrail pipeline");
+        assert!(unknown_exp.contains("unknown/"), "{unknown_exp}");
+        assert!(unknown_exp.contains("not reached"), "{unknown_exp}");
+
+        let mut review = pipeline_families(
+            16,
+            16,
+            10_000,
+            100_000,
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5",
+            "filed_work",
+        );
+        for family in &mut review {
+            family.review_batches = if family.family_root.starts_with(TREATMENT) {
+                2
+            } else {
+                1
+            };
+        }
+        let review_report = super::super::build_experiment_outcomes_with_options(
+            &review,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("filed_work"),
+                applicable_drivers: Some(&["claude"]),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        let review_exp = review_report
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+            .explanation
+            .expect("review cycles pipeline");
+        assert!(review_exp.contains("+1.00 review cycles/PR"), "{review_exp}");
     }
 }

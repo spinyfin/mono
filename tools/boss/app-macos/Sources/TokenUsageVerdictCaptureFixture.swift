@@ -30,7 +30,12 @@ extension ExperimentComparisonBuilder {
             treatmentMeasuredFamilies: treatmentCount, controlMeasuredFamilies: controlCount,
             detail: early ? "Need at least 15 comparison families and 15 measured families per arm."
                 : incomplete ? "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 0 families unmeasured merged, 1 run partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured); measured-only interval cannot establish a clear signal."
-                : "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.")
+                : "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.",
+            explanation: early
+                ? "Need at least 15 comparison and 15 measured families per arm for tokens per filed work finished family (currently 8/15 treatment, 6/15 control); guardrail sample 6/40 not reached."
+                : incomplete
+                ? "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 0 families unmeasured merged, 1 run partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured) prevents establishing a clear signal: Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached."
+                : "Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached.")
         var claude = overall
         claude.driver = "claude"
         let emptyDrivers = ["agy", "agy-3p"].map { driver in

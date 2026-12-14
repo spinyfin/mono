@@ -59,12 +59,28 @@ final class TokenUsageExperimentTests: XCTestCase {
         }
     }
 
+    func testVerdictCaptureFixtureMatchesEngineWording() {
+        XCTAssertEqual(
+            ExperimentComparisonBuilder.previewSnapshotForVerdict("early").health?.overall.verdict?.explanation,
+            "Need at least 15 comparison and 15 measured families per arm for tokens per filed work finished family (currently 8/15 treatment, 6/15 control); guardrail sample 6/40 not reached."
+        )
+        XCTAssertEqual(
+            ExperimentComparisonBuilder.previewSnapshotForVerdict("incomplete").health?.overall.verdict?.explanation,
+            "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 0 families unmeasured merged, 1 run partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured) prevents establishing a clear signal: Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached."
+        )
+        XCTAssertEqual(
+            ExperimentComparisonBuilder.previewSnapshotForVerdict("clear").health?.overall.verdict?.explanation,
+            "Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached."
+        )
+    }
+
     func testVerdictWireValuesAndUncertaintySurviveSnapshot() throws {
         let json = """
         {"state":"promising","metric":"filed work · mean tokens / finished family",
          "treatment":80000,"control":100000,"delta":-20000,
          "interval_low":-28000,"interval_high":-12000,
-         "treatment_measured_families":40,"control_measured_families":36,"detail":"Token signal only"}
+         "treatment_measured_families":40,"control_measured_families":36,"detail":"Token signal only",
+         "explanation":"Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached."}
         """
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -75,6 +91,10 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(snapshot.health?.overall.verdict?.intervalLow, -28_000)
         XCTAssertEqual(snapshot.health?.overall.verdict?.intervalHigh, -12_000)
         XCTAssertEqual(snapshot.health?.overall.verdict?.title, "Promising")
+        XCTAssertEqual(
+            snapshot.health?.overall.verdict?.explanation,
+            "Treatment used 20k fewer tokens per filed work finished family (95% interval 12k–28k fewer); guardrail sample 36/40 not reached."
+        )
     }
 
     func testCompactProgressPreservesUnknownAndReachedStates() {
