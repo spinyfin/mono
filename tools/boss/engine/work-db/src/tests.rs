@@ -660,6 +660,7 @@ mod work_item_write_tests;
 
 mod board_review_cache_tests;
 mod board_runtime_cache_tests;
+mod progression_sweep_transaction_tests;
 mod sweep_read_budget_tests;
 
 // Seeded-board scale tests and production-cardinality measurements. They are
@@ -667,6 +668,8 @@ mod sweep_read_budget_tests;
 // runs every test whose path contains `scale`. A cfg-gated module whose path
 // lacks that word is a silent miss; `scale_selection_guard` fails the target
 // if that happens. See the target's comment in BUILD.bazel.
+#[cfg(boss_scale_tests)]
+mod progression_sweep_scale_tests;
 mod wait_scale_fixture;
 #[cfg(boss_scale_tests)]
 mod wait_scale_tests;

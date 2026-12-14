@@ -21,9 +21,12 @@
 //!   Neither depends on a prerequisite's progression candidacy or age.
 //! - `progression_chain_roots`, `progression_family_keys`,
 //!   `progression_live_families` and `progression_ladder_families` give
-//!   clause 2 its "item, its revisions and its PR chain" reach. They are
-//!   non-correlated sets tested with `IN`, so the recursive walks run once
-//!   per statement, not once per candidate row under the sweep's writer lock.
+//!   clause 2 its "item, its revisions and its PR chain" reach. A chain root
+//!   is found by walking up from the task by primary key, so naming one costs
+//!   that chain's depth, not the task table. The live-family set starts from
+//!   live and waiting executions and the ladder set from in-flight attempts;
+//!   both look families up from those rows, and the live set is tested with a
+//!   non-correlated `IN`, so its recursive walk runs once per statement.
 //! - `progression_run_state` is the cheap per-item subset the stuck report
 //!   reads: the item's own progression runs, nothing about the rest of the graph.
 //!
@@ -261,11 +264,46 @@ pub(crate) fn limit_sql(key: &str, default: i64) -> String {
 }
 
 /// Open attention rows of the given kinds on the item or any of its executions.
+///
+/// Two indexed arms, one per way an attention row names the item (a row names
+/// exactly one: the table's CHECK constraint). A single
+/// `work_item_id = .. OR execution_id IN (..)` test cannot seek either index,
+/// so SQLite walked the attention table once per item instead. Each arm names
+/// its index: with statistics in which most rows share one `execution_id`
+/// (NULL) or most open rows share a kind, the planner otherwise prefers a walk
+/// of the table or of the open-kind index, which costs every open attention
+/// row per item. `CROSS JOIN` keeps the item's executions as the outer loop,
+/// so the execution index is sought rather than walked.
 fn open_attention_sql(a: &str, kind_predicate: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM work_attention_items wa WHERE wa.status = 'open' AND ({kind_predicate})
-                 AND (wa.work_item_id = {a}.id
-                      OR wa.execution_id IN (SELECT wx.id FROM work_executions wx WHERE wx.work_item_id = {a}.id)))"
+        "(EXISTS (SELECT 1 FROM work_attention_items wa INDEXED BY work_attention_items_work_item_idx
+                  WHERE wa.work_item_id = {a}.id AND wa.status = 'open' AND ({kind_predicate}))
+          OR EXISTS (SELECT 1 FROM work_executions wx
+                     CROSS JOIN work_attention_items wa INDEXED BY work_attention_items_execution_idx
+                       ON wa.execution_id = wx.id
+                     WHERE wx.work_item_id = {a}.id AND wa.status = 'open' AND ({kind_predicate})))"
+    )
+}
+
+/// Name of the per-item attention CTE [`stuck_since_sql`] defines: every
+/// attention row on the item or one of its executions, read once per item so
+/// the episode reconstruction tests each ledger event against the item's own
+/// rows rather than the whole table.
+const ITEM_ATTENTION_CTE: &str = "item_attention";
+
+/// The body of [`ITEM_ATTENTION_CTE`] for item alias `a`; the arms are those
+/// of [`open_attention_sql`] and never return the same row twice.
+fn item_attention_sql(a: &str) -> String {
+    format!(
+        "SELECT wa.kind AS kind, wa.created_at AS created_at, wa.resolved_at AS resolved_at
+         FROM work_attention_items wa INDEXED BY work_attention_items_work_item_idx
+         WHERE wa.work_item_id = {a}.id
+         UNION ALL
+         SELECT wa.kind, wa.created_at, wa.resolved_at
+         FROM work_executions wx
+         CROSS JOIN work_attention_items wa INDEXED BY work_attention_items_execution_idx
+           ON wa.execution_id = wx.id
+         WHERE wx.work_item_id = {a}.id"
     )
 }
 
@@ -306,7 +344,8 @@ fn human_held_sql(a: &str) -> String {
 
 /// How [`classify_sql`] decides whether an attention (or conflict-deferral)
 /// predicate held. Live rows use today's open status; historical snapshots
-/// evaluate the same predicates at an event timestamp.
+/// evaluate the same predicates at an event timestamp, over the item's rows in
+/// [`ITEM_ATTENTION_CTE`].
 enum ClassifyAttention<'a> {
     Live,
     At(&'a str),
@@ -327,10 +366,8 @@ fn classify_sql(a: &str, root: &str, attention: ClassifyAttention<'_>, include_c
     let attention_open = |predicate: &str| match attention {
         ClassifyAttention::Live => open_attention_sql(a, predicate),
         ClassifyAttention::At(at) => format!(
-            "EXISTS (SELECT 1 FROM work_attention_items wa
+            "EXISTS (SELECT 1 FROM {ITEM_ATTENTION_CTE} wa
                      WHERE ({predicate})
-                       AND (wa.work_item_id = {a}.id
-                            OR wa.execution_id IN (SELECT id FROM work_executions WHERE work_item_id = {a}.id))
                        AND CAST(wa.created_at AS INTEGER) <= {at}
                        AND (wa.resolved_at IS NULL OR CAST(wa.resolved_at AS INTEGER) > {at}))"
         ),
@@ -463,6 +500,7 @@ fn stuck_since_sql(a: &str) -> String {
         .join(", ");
     let historical_kind = classify_sql("snapshot", "root", ClassifyAttention::At("snapshot.changed_at"), false);
     let current_kind = stuck_kind_sql(a, "root");
+    let item_attention = item_attention_sql(a);
     let debounce = boss_engine_storage_values::progression::STUCK_EPISODE_RECOVERY_SECS;
     let deferred_status = crate::conflict_deferral::CONFLICT_STATUS_DEFERRED;
     let cycle_since = format!(
@@ -478,21 +516,19 @@ fn stuck_since_sql(a: &str) -> String {
          WHEN ({current_kind}) = 'S4_dependency_cycle' THEN {cycle_since}
          ELSE COALESCE((WITH current AS MATERIALIZED (
              SELECT ({current_kind}) AS kind
+         ), {ITEM_ATTENTION_CTE} AS MATERIALIZED (
+             {item_attention}
          ), history AS MATERIALIZED (
              SELECT id, property, old_value, new_value, CAST(changed_at AS INTEGER) AS changed_at
              FROM task_status_audit WHERE work_item_id = {a}.id AND property IN ({quoted_properties})
          ), extra AS (
              SELECT CAST(wa.created_at AS INTEGER) AS changed_at, 1 AS kind_ord
-             FROM work_attention_items wa
+             FROM {ITEM_ATTENTION_CTE} wa
              WHERE CAST(wa.created_at AS INTEGER) IS NOT NULL
-               AND (wa.work_item_id = {a}.id
-                    OR wa.execution_id IN (SELECT id FROM work_executions WHERE work_item_id = {a}.id))
              UNION ALL
              SELECT CAST(wa.resolved_at AS INTEGER), 2
-             FROM work_attention_items wa
+             FROM {ITEM_ATTENTION_CTE} wa
              WHERE wa.resolved_at IS NOT NULL
-               AND (wa.work_item_id = {a}.id
-                    OR wa.execution_id IN (SELECT id FROM work_executions WHERE work_item_id = {a}.id))
              UNION ALL
              SELECT CAST(cr.created_at AS INTEGER), 1
              FROM conflict_resolutions cr
@@ -561,42 +597,78 @@ fn not_capacity_wait_sql(a: &str) -> String {
 }
 
 /// Clause 2, execution half: nothing live or pending anywhere in the item's
-/// family, including dependency waits backed by progressing work. `family` is the alias of
-/// the item's `progression_family_keys` row, joined by the caller. The family
-/// test is a one-time `IN` set, not a correlated lookup, because the chain walk
-/// behind it is a recursive query that must be evaluated once per statement
-/// rather than once per candidate row.
+/// family, including dependency waits backed by progressing work. `family` is
+/// an SQL expression for the item's family key (NULL when its revision chain
+/// has no root). The family test is a one-time `IN` set, not a correlated
+/// lookup, because the walk behind it is a recursive query that must be
+/// evaluated once per statement rather than once per candidate row.
 fn no_live_work_sql(family: &str) -> String {
-    format!("NOT COALESCE({family}.family_key IN (SELECT family_key FROM progression_live_families), 0)")
+    format!("NOT COALESCE(({family}) IN (SELECT family_key FROM progression_live_families), 0)")
 }
 
 /// Clause 2, ladder half: no in-flight `ci_remediations` or
-/// `conflict_resolutions` attempt doing work. Never let an attempt's own
-/// revision exclude itself; the execution half still protects live workers.
-fn no_inflight_ladder_sql(item: &str) -> String {
-    format!("{item}.id NOT IN (SELECT task_id FROM progression_ladder_families)")
+/// `conflict_resolutions` attempt doing work on the item's family (`family`,
+/// as in [`no_live_work_sql`]). Never let an attempt's own revision exclude
+/// itself; the execution half still protects live workers.
+fn no_inflight_ladder_sql(item: &str, family: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM progression_ladder_families lf
+                     WHERE lf.family_key = ({family}) AND lf.revision_task_id IS NOT {item}.id)"
+    )
 }
 
-/// The view behind [`no_inflight_ladder_sql`]: families with an attempt in
-/// either ladder table that is `pending` or `running`. An open revision alone
-/// is not progress: it must have progressing work in its family. A NULL
-/// revision still protects mechanical attempts and the revision-creation window.
-/// Expand to affected family members here, excluding the attempt's own revision,
-/// so the recursive family/liveness sets stay uncorrelated with candidate rows.
+/// The root of task `x`'s revision chain (`x` is the alias of a `tasks` row),
+/// or NULL when the chain has no root (a corrupt parent cycle). A revision
+/// whose parent exists roots where its parent does; anything else, including a
+/// revision whose parent is missing, roots at itself, as `chain_root` does.
+///
+/// The walk starts at `x` and follows `parent_task_id` by primary key, so it
+/// costs the depth of one chain. A walk down from every root would read every
+/// task in the database each time a statement names the chain roots.
+fn chain_root_sql(x: &str) -> String {
+    format!(
+        "(WITH RECURSIVE chain_up(id, parent_task_id, kind) AS (
+              SELECT {x}.id, {x}.parent_task_id, {x}.kind
+              UNION
+              SELECT chain_parent.id, chain_parent.parent_task_id, chain_parent.kind
+              FROM chain_up JOIN tasks chain_parent ON chain_parent.id = chain_up.parent_task_id
+              WHERE chain_up.kind = 'revision')
+          SELECT chain_top.id FROM chain_up chain_top
+          WHERE chain_top.kind <> 'revision' OR chain_top.parent_task_id IS NULL
+             OR NOT EXISTS (SELECT 1 FROM tasks chain_missing WHERE chain_missing.id = chain_top.parent_task_id)
+          LIMIT 1)"
+    )
+}
+
+/// The family key of task `item` whose chain root is the `tasks` row `root`:
+/// the PR the chain shares, else the item's own PR, else the root's id. NULL
+/// when the chain has no root.
+fn family_key_sql(item: &str, root: &str) -> String {
+    format!(
+        "CASE WHEN {root}.id IS NOT NULL
+              THEN COALESCE(NULLIF({root}.pr_url, ''), NULLIF({item}.pr_url, ''), {root}.id) END"
+    )
+}
+
+/// The view behind [`no_inflight_ladder_sql`]: one row per attempt in either
+/// ladder table that is `pending` or `running`, with its family and its
+/// revision. An open revision alone is not progress: it must have progressing
+/// work in its family. A NULL revision still protects mechanical attempts and
+/// the revision-creation window. Every family lookup goes forward from a row
+/// already in hand, so the view costs the in-flight attempts, not the task
+/// table.
 fn ladder_families_select() -> String {
     let attempt = |table: &str| {
         format!(
-            "SELECT rk.family_key AS family_key, candidate.task_id AS task_id
+            "SELECT rk.family_key AS family_key, r.revision_task_id AS revision_task_id
              FROM {table} r
-             JOIN progression_family_keys rk ON rk.task_id = r.work_item_id
-             JOIN progression_family_keys candidate ON candidate.family_key = rk.family_key
+             CROSS JOIN progression_family_keys rk ON rk.task_id = r.work_item_id
              LEFT JOIN tasks rt ON rt.id = r.revision_task_id AND rt.deleted_at IS NULL
              WHERE r.status IN ('pending', 'running')
-               AND r.revision_task_id IS NOT candidate.task_id
                AND (r.revision_task_id IS NULL
                     OR (rt.id IS NOT NULL AND rt.status NOT IN ('done', 'archived')
-                        AND rt.id IN (SELECT k.task_id FROM progression_family_keys k
-                                      WHERE k.family_key IN (SELECT family_key FROM progression_live_families))))"
+                        AND (SELECT k.family_key FROM progression_family_keys k WHERE k.task_id = rt.id)
+                            IN (SELECT family_key FROM progression_live_families)))"
         )
     };
     format!(
@@ -649,12 +721,11 @@ fn prereq_task_edges_sql() -> String {
                END
              UNION
              SELECT d.dependent_id, m.id
-             FROM work_item_dependencies d
-             JOIN projects pj ON pj.id = d.prerequisite_id
-               AND pj.status NOT IN ('done', 'archived') AND pj.parked_at IS NULL
-             JOIN tasks m ON m.project_id = pj.id AND m.deleted_at IS NULL
+             FROM projects pj
+             CROSS JOIN work_item_dependencies d ON d.prerequisite_id = pj.id AND d.relation = 'blocks'
+             CROSS JOIN tasks m ON m.project_id = pj.id AND m.deleted_at IS NULL
                AND m.status NOT IN ('done', 'archived')
-             WHERE d.relation = 'blocks'"
+             WHERE pj.status NOT IN ('done', 'archived') AND pj.parked_at IS NULL"
     )
 }
 
@@ -722,19 +793,22 @@ pub(crate) fn create_budget_limit_sqls() -> (String, String) {
 /// diagnosis packet so the budget the agent reads is the one the sweep enforces.
 pub(crate) fn create_budget_used_sql(a: &str, window: &str) -> String {
     // Two indexed arms (children by parent, precursors by dependent) rather than
-    // one scan of every task with an OR across both relations.
+    // one scan of every task with an OR across both relations. The unary `+`
+    // keeps each arm on its own index: the `LIKE` is exactly the condition of
+    // `tasks_progression_created_via_idx`, which would otherwise be walked
+    // once per item.
     format!(
         "SELECT COUNT(*) FROM (
               SELECT created.id FROM tasks created
               WHERE created.parent_task_id = {a}.id
-                AND created.created_via LIKE 'progression:%'
+                AND +created.created_via LIKE 'progression:%'
                 AND created.deleted_at IS NULL
                 AND CAST(created.created_at AS INTEGER) > {NOW} - ({window})
               UNION
               SELECT created.id FROM work_item_dependencies d
               JOIN tasks created ON created.id = d.prerequisite_id
               WHERE d.dependent_id = {a}.id
-                AND created.created_via LIKE 'progression:%'
+                AND +created.created_via LIKE 'progression:%'
                 AND created.deleted_at IS NULL
                 AND CAST(created.created_at AS INTEGER) > {NOW} - ({window}))"
     )
@@ -870,8 +944,10 @@ fn views_sql() -> String {
     let human_held = human_held_sql("t");
     let stuck_kind = stuck_kind_sql("t", "root");
     let stuck_since = stuck_since_sql("t");
-    let no_live_work = no_live_work_sql("fk");
-    let no_inflight_ladder = no_inflight_ladder_sql("t");
+    let no_live_work = no_live_work_sql(&family_key_sql("t", "root"));
+    let no_inflight_ladder = no_inflight_ladder_sql("t", &family_key_sql("t", "root"));
+    let chain_root_t = chain_root_sql("t");
+    let chain_root_m = chain_root_sql("m");
     let not_capacity_wait = not_capacity_wait_sql("t");
     let dependency_held = dependency_held_sql("t");
     let ladder_families = ladder_families_select();
@@ -900,58 +976,63 @@ fn views_sql() -> String {
          CREATE VIEW progression_prereq_task_edges AS
          {prereq_edges};
 
-         -- Every task with the root of its revision chain. A revision whose parent
-         -- is missing roots at itself, as `chain_root` does.
+         -- Every task with the root of its revision chain, walked up from the
+         -- task. A revision whose parent is missing roots at itself, as
+         -- `chain_root` does; a task in a parent cycle has no row.
          CREATE VIEW progression_chain_roots AS
-         WITH RECURSIVE chain(task_id, root_id) AS (
-             SELECT id, id FROM tasks
-             WHERE kind <> 'revision' OR parent_task_id IS NULL
-                OR parent_task_id NOT IN (SELECT id FROM tasks)
-             UNION
-             SELECT t.id, c.root_id FROM tasks t JOIN chain c ON t.parent_task_id = c.task_id
-             WHERE t.kind = 'revision'
-         )
-         SELECT task_id, root_id FROM chain;
+         SELECT m.id AS task_id, {chain_root_m} AS root_id
+         FROM tasks m
+         WHERE {chain_root_m} IS NOT NULL;
 
          -- Tasks that share a PR: a chain shares its root's PR, and unrelated
-         -- items bound to the same PR share it too.
+         -- items bound to the same PR share it too. A single join over `tasks`,
+         -- so a lookup by `task_id` costs that task's chain walk.
          CREATE VIEW progression_family_keys AS
-         SELECT c.task_id AS task_id,
-                c.root_id AS root_id,
-                COALESCE(NULLIF(r.pr_url, ''), NULLIF(m.pr_url, ''), c.root_id) AS family_key
-         FROM progression_chain_roots c
-         JOIN tasks r ON r.id = c.root_id
-         JOIN tasks m ON m.id = c.task_id;
+         SELECT m.id AS task_id,
+                r.id AS root_id,
+                COALESCE(NULLIF(r.pr_url, ''), NULLIF(m.pr_url, ''), r.id) AS family_key
+         FROM tasks m
+         JOIN tasks r ON r.id = {chain_root_m};
 
          -- Follow waiting gates only back to actual progressing work. UNION
          -- terminates cycles; a cycle of idle waits cannot keep itself live.
+         -- Both arms start from rows that are live or waiting (executions in
+         -- those statuses, open prerequisite edges) and look families up from
+         -- them, never the other way round.
          CREATE VIEW progression_live_families AS
-         WITH RECURSIVE live(family_key) AS (
-             SELECT k.family_key FROM progression_family_keys k
-             JOIN work_executions e ON e.work_item_id = k.task_id
-             WHERE e.status IN ('queued','ready','claimed','running','waiting_human')
-                OR (e.kind = 'progression' AND e.status = 'waiting_dependency')
-             UNION
-             SELECT dk.family_key FROM live l
-             JOIN progression_family_keys pk ON pk.family_key = l.family_key
-             JOIN progression_prereq_task_edges p ON p.prerequisite_task_id = pk.task_id
-             JOIN work_executions e ON e.work_item_id = p.dependent_id
+         WITH RECURSIVE waiting_edges(prerequisite_family, dependent_family) AS MATERIALIZED (
+             SELECT pk.family_key, dk.family_key
+             FROM progression_prereq_task_edges p
+             CROSS JOIN work_executions e ON e.work_item_id = p.dependent_id
                AND e.status = 'waiting_dependency'
-             JOIN progression_family_keys dk ON dk.task_id = p.dependent_id
+             CROSS JOIN progression_family_keys pk ON pk.task_id = p.prerequisite_task_id
+             CROSS JOIN progression_family_keys dk ON dk.task_id = p.dependent_id
              WHERE dk.family_key NOT IN (
-                 SELECT ck.family_key FROM progression_family_keys ck
-                 JOIN progression_dependency_cycles c ON c.work_item_id = ck.task_id)
+                 SELECT ck.family_key FROM progression_dependency_cycles c
+                 CROSS JOIN progression_family_keys ck ON ck.task_id = c.work_item_id)
+         ),
+         live(family_key) AS (
+             SELECT k.family_key FROM work_executions e
+             CROSS JOIN progression_family_keys k ON k.task_id = e.work_item_id
+             WHERE e.status IN ('queued','ready','claimed','running','waiting_human','waiting_dependency')
+               AND (e.status <> 'waiting_dependency' OR e.kind = 'progression')
+             UNION
+             SELECT w.dependent_family FROM live l
+             JOIN waiting_edges w ON w.prerequisite_family = l.family_key
          )
          SELECT family_key FROM live;
 
-         -- The families with an in-flight CI-fix or conflict-resolution attempt.
+         -- The in-flight CI-fix and conflict-resolution attempts, by family.
          CREATE VIEW progression_ladder_families AS
          {ladder_families};
 
+         -- `+t.deleted_at` keeps the open-task filters off `tasks_product_idx`:
+         -- with statistics the planner otherwise skip-scans that index, which
+         -- covers every task ever created, to find the open ones.
          CREATE VIEW progression_run_state AS
          SELECT t.id AS work_item_id, {run_state}
          FROM tasks t
-         WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived');
+         WHERE +t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived');
 
          -- Every clause except clause 4. Dependency health is independent of
          -- the prerequisite's eligibility, grace, cooldown and budgets.
@@ -982,9 +1063,8 @@ fn views_sql() -> String {
                     {create_budget_exhausted} AS create_budget_exhausted,
                     {run_state}
              FROM tasks t
-             LEFT JOIN progression_family_keys fk ON fk.task_id = t.id
-             LEFT JOIN tasks root ON root.id = fk.root_id
-             WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
+             LEFT JOIN tasks root ON root.id = {chain_root_t}
+             WHERE +t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
          ) s;
 
          {dependency_waiting};
@@ -1009,15 +1089,18 @@ fn views_sql() -> String {
          FROM progression_candidate_base b
          JOIN tasks t ON t.id = b.work_item_id
          JOIN (SELECT t.id AS work_item_id, {dependency_held} AS dependency_held
-               FROM tasks t WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')) x
+               FROM tasks t WHERE +t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')) x
               ON x.work_item_id = b.work_item_id;
 
+         -- Cheapest clauses first: the stuck-age clause reconstructs the item's
+         -- stuck episode from its ledger, so it runs only for rows every other
+         -- clause admits.
          CREATE VIEW progression_candidates AS
          SELECT work_item_id, stuck_kind, stuck_since, grace_waived
          FROM progression_candidate_clauses
-         WHERE c1_eligible AND c5_stuck_long_enough AND c6_cooldown_and_budget_clear
+         WHERE stuck_kind IS NOT NULL AND c1_eligible AND c6_cooldown_and_budget_clear
            AND c3_not_capacity_wait AND c4_dependency_clear
-           AND c2_no_live_work AND c2_no_inflight_ladder;"
+           AND c2_no_live_work AND c2_no_inflight_ladder AND c5_stuck_long_enough;"
     )
 }
 
@@ -1136,7 +1219,10 @@ impl WorkDb {
     /// its next run. An item that stopped being stuck, was parked, or picked
     /// up live work in the meantime is not waiting on progression at all.
     pub fn progression_launch_backoff(&self) -> Result<Option<ProgressionLaunchBackoff>> {
-        let conn = self.connect()?;
+        // The clause view below covers every open task: read it on an
+        // independent connection so the shared one stays free for writers.
+        let reader = self.reader()?;
+        let conn = reader.connect()?;
         // The run-state view is cheap; the clause view is the expensive one,
         // so it is only read when some item is inside such a backoff.
         let any: bool = conn.query_row(
@@ -1147,19 +1233,7 @@ impl WorkDb {
         if !any {
             return Ok(None);
         }
-        let attempt = attempt_sql("x", "c");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT c.launch_backoff_until, x.id,
-                    COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER)),
-                    COALESCE(x.last_error, '')
-             FROM (SELECT work_item_id AS id, launch_backoff_until FROM progression_candidate_clauses
-                   WHERE launch_backoff_until IS NOT NULL AND NOT progression_live AND stuck_kind IS NOT NULL
-                     AND c1_eligible AND c2_no_live_work AND c2_no_inflight_ladder
-                     AND c3_not_capacity_wait AND c4_dependency_clear) c
-             JOIN work_executions x ON x.id = (SELECT x.id FROM work_executions x WHERE {attempt}
-                                               ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
-             ORDER BY 3 DESC, x.id DESC"
-        ))?;
+        let mut stmt = conn.prepare(&launch_backoff_sql())?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
@@ -1229,18 +1303,25 @@ impl WorkDb {
     }
 
     /// Mint a `ready` progression execution for every current candidate, oldest
-    /// stuck first, in one transaction. The candidates are read inside the
-    /// transaction that inserts the executions, so none can be picked up by
-    /// other work between being listed and being minted, and the write lock is
-    /// held for one evaluation of the predicate rather than one per item. A
-    /// freshly minted `ready` run is live work on that family: later candidates
-    /// that share its `family_key` are skipped so one pass never gives two
-    /// writers to the same PR family. Before any run is minted the escalation
-    /// ladder (`progression_ladder`) is asked about every candidate: one whose
-    /// attempts have run out is asked about, not given another run, and is
-    /// reported in [`ProgressionMint::asked`]. An item whose execution cannot be inserted
-    /// (for example its repository cannot be resolved) is skipped and reported;
-    /// it does not stop the rest.
+    /// stuck first. A freshly minted `ready` run is live work on that family:
+    /// later candidates that share its `family_key` are skipped so one pass
+    /// never gives two writers to the same PR family. Before any run is minted
+    /// the escalation ladder (`progression_ladder`) is asked about every
+    /// candidate: one whose attempts have run out is asked about, not given
+    /// another run, and is reported in [`ProgressionMint::asked`]. An item
+    /// whose execution cannot be inserted (for example its repository cannot
+    /// be resolved) is skipped and reported; it does not stop the rest.
+    ///
+    /// The candidate predicate is evaluated over every open task, so the
+    /// candidates are read on an independent connection, in one deferred
+    /// snapshot, holding neither the writer lock nor the shared connection.
+    /// The write transaction that follows evaluates the same predicate again
+    /// for those items only, sought by id, and mints only the ones that are
+    /// still candidates: an item that other work picked up, or that another
+    /// pass minted a run for, between the read and the write is not given a
+    /// second writer. An item that became a candidate after the read waits for
+    /// the next pass. See [`Self::mint_progression_executions_in_one_transaction`]
+    /// for the previous shape, kept behind a kill switch.
     pub fn mint_progression_executions(&self) -> Result<ProgressionMint> {
         self.mint_cleared_progression_executions(None)
     }
@@ -1253,58 +1334,219 @@ impl WorkDb {
     /// examined yet (it became a candidate after the gate read the list) is
     /// neither minted a run nor put to the ladder in this pass.
     pub fn mint_cleared_progression_executions(&self, cleared: Option<&HashSet<String>>) -> Result<ProgressionMint> {
+        self.mint_cleared_progression_executions_with(cleared, &|| {})
+    }
+
+    /// [`Self::mint_cleared_progression_executions`] with `between` run after
+    /// the candidates are read and before the write transaction begins, while
+    /// no connection is held. Tests use it to change the database in between.
+    pub(crate) fn mint_cleared_progression_executions_with(
+        &self,
+        cleared: Option<&HashSet<String>>,
+        between: &dyn Fn(),
+    ) -> Result<ProgressionMint> {
+        // Before the candidates are read: an item whose question is withdrawn
+        // here is a candidate again in this same pass.
+        let retraction = {
+            let mut conn = self.connect()?;
+            let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut pending = PendingEvents::new();
+            let retraction = crate::progression_ladder::retract_unwarranted_questions(&mut tx, &mut pending)?;
+            commit_and_publish(tx, pending, self.event_bus())?;
+            retraction
+        };
+        let read = self.read_progression_pass(cleared)?;
+        between();
+        let mut mint = self.mint_read_progression_pass(&read)?;
+        mint.retracted = retraction.retracted;
+        let mut ladder_failed = retraction.failed;
+        ladder_failed.append(&mut mint.ladder_failed);
+        mint.ladder_failed = ladder_failed;
+        Ok(mint)
+    }
+
+    /// The read half of a pass: the candidates (restricted to `cleared`, when
+    /// one is given) and the items whose progression runs all died, read in one
+    /// deferred snapshot on an independent connection.
+    pub(crate) fn read_progression_pass(&self, cleared: Option<&HashSet<String>>) -> Result<ProgressionPassRead> {
+        let reader = self.reader()?;
+        let mut conn = reader.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut candidates = {
+            let mut stmt = tx.prepare(
+                "SELECT work_item_id FROM progression_candidates
+                 ORDER BY stuck_since ASC, work_item_id ASC",
+            )?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        candidates.retain(|id| cleared.is_none_or(|cleared| cleared.contains(id)));
+        let infrastructure_failed = crate::progression_ladder::infrastructure_failed_items(&tx, None)?;
+        tx.commit()?;
+        Ok(ProgressionPassRead {
+            candidates,
+            infrastructure_failed,
+        })
+    }
+
+    /// The write half of a pass: re-check what `read` named inside one
+    /// `IMMEDIATE` transaction, by id, then run the ladder and mint. Nothing
+    /// is written, and the writer lock is not taken, when the read named
+    /// nothing.
+    pub(crate) fn mint_read_progression_pass(&self, read: &ProgressionPassRead) -> Result<ProgressionMint> {
+        if read.candidates.is_empty() && read.infrastructure_failed.is_empty() {
+            return Ok(ProgressionMint::default());
+        }
         let mut conn = self.connect()?;
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        // Before the candidates are read: an item whose question is withdrawn
-        // here is a candidate again in this same pass.
-        let retraction = crate::progression_ladder::retract_unwarranted_questions(&mut tx, &mut pending)?;
-        let candidates = {
-            let mut stmt = tx.prepare(
-                "SELECT c.work_item_id, c.stuck_kind, c.stuck_since, c.grace_waived,
-                        COALESCE(fk.family_key, c.work_item_id)
-                 FROM progression_candidates c
-                 LEFT JOIN progression_family_keys fk ON fk.task_id = c.work_item_id
-                 ORDER BY c.stuck_since ASC, c.work_item_id ASC",
-            )?;
-            let rows = stmt.query_map([], |row| Ok((read_candidate(row)?, row.get::<_, String>(4)?)))?;
-            let mut candidates = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            candidates.retain(|(candidate, _)| cleared.is_none_or(|cleared| cleared.contains(&candidate.work_item_id)));
-            candidates
+        let infrastructure_failed =
+            crate::progression_ladder::infrastructure_failed_items(&tx, Some(&read.infrastructure_failed))?;
+        let candidates = if read.candidates.is_empty() {
+            Vec::new()
+        } else {
+            let mut stmt = tx.prepare(&recheck_candidates_sql())?;
+            stmt.query_map([serde_json::to_string(&read.candidates)?], read_candidate_with_family)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut mint = ProgressionMint {
-            retracted: retraction.retracted,
-            ladder_failed: retraction.failed,
-            ..Default::default()
-        };
-        // The ladder first: an item whose attempts have run out is asked about
-        // (and parked on the question) instead of being given another run.
-        let pass = crate::progression_ladder::run_pass(&mut tx, &mut pending, candidates)?;
-        mint.asked = pass.asked;
-        mint.ladder_failed.extend(pass.failed);
-        let mut minted_families = HashSet::new();
-        for (candidate, family_key) in pass.mintable {
-            if minted_families.contains(&family_key) {
-                continue;
-            }
-            let savepoint = tx.savepoint()?;
-            match insert_progression_execution(&savepoint, &candidate.work_item_id) {
-                Ok(execution) => {
-                    savepoint.commit()?;
-                    minted_families.insert(family_key);
-                    mint.minted.push((candidate, execution));
-                }
-                Err(error) => {
-                    // Dropping the savepoint rolls this item back. The family is
-                    // still free, so a later member can be tried.
-                    drop(savepoint);
-                    mint.failed.push((candidate, format!("{error:#}")));
-                }
-            }
-        }
+        let mint = mint_in_transaction(&mut tx, &mut pending, infrastructure_failed, candidates)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(mint)
     }
+
+    /// The pass as it was before the read moved out of the write transaction:
+    /// the retraction, the whole candidate predicate and the mint in one
+    /// `IMMEDIATE` transaction. The sweep uses it only while the
+    /// `progression_sweep_split_transaction` kill switch is off.
+    pub fn mint_cleared_progression_executions_in_one_transaction(
+        &self,
+        cleared: Option<&HashSet<String>>,
+    ) -> Result<ProgressionMint> {
+        let mut conn = self.connect()?;
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let retraction = crate::progression_ladder::retract_unwarranted_questions(&mut tx, &mut pending)?;
+        let candidates = {
+            let mut stmt = tx.prepare(&format!(
+                "{} ORDER BY c.stuck_since ASC, c.work_item_id ASC",
+                candidate_with_family_select()
+            ))?;
+            let mut candidates = stmt
+                .query_map([], read_candidate_with_family)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            candidates.retain(|(candidate, _)| cleared.is_none_or(|cleared| cleared.contains(&candidate.work_item_id)));
+            candidates
+        };
+        let infrastructure_failed = crate::progression_ladder::infrastructure_failed_items(&tx, None)?;
+        let mut mint = mint_in_transaction(&mut tx, &mut pending, infrastructure_failed, candidates)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        mint.retracted = retraction.retracted;
+        let mut ladder_failed = retraction.failed;
+        ladder_failed.append(&mut mint.ladder_failed);
+        mint.ladder_failed = ladder_failed;
+        Ok(mint)
+    }
+}
+
+/// What the read half of a pass found; see
+/// [`WorkDb::mint_cleared_progression_executions`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ProgressionPassRead {
+    /// Candidate ids, oldest stuck first.
+    pub candidates: Vec<String>,
+    /// Items the ladder should ask about because their runs all died.
+    pub infrastructure_failed: Vec<String>,
+}
+
+/// The items waiting out a launch backoff, with the latest failed launch of
+/// each; see [`WorkDb::progression_launch_backoff`].
+pub(crate) fn launch_backoff_sql() -> String {
+    let attempt = attempt_sql("x", "c");
+    format!(
+        "SELECT c.launch_backoff_until, x.id,
+                COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER)),
+                COALESCE(x.last_error, '')
+         FROM (SELECT work_item_id AS id, launch_backoff_until FROM progression_candidate_clauses
+               WHERE launch_backoff_until IS NOT NULL AND NOT progression_live AND stuck_kind IS NOT NULL
+                 AND c1_eligible AND c2_no_live_work AND c2_no_inflight_ladder
+                 AND c3_not_capacity_wait AND c4_dependency_clear) c
+         JOIN work_executions x ON x.id = (SELECT x.id FROM work_executions x WHERE {attempt}
+                                           ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
+         ORDER BY 3 DESC, x.id DESC"
+    )
+}
+
+/// The write half's re-check: the candidates among the ids in `?1` (a JSON
+/// array) that are still candidates, with their family keys, oldest stuck
+/// first. Each id is sought, so it costs those items only.
+pub(crate) fn recheck_candidates_sql() -> String {
+    format!(
+        "{} WHERE c.work_item_id = ids.value
+         ORDER BY c.stuck_since ASC, c.work_item_id ASC",
+        candidate_with_family_select_over("json_each(?1) ids CROSS JOIN")
+    )
+}
+
+/// Candidate rows with their family key; the caller appends `WHERE` and
+/// `ORDER BY`. The key is a correlated lookup so it is sought per candidate
+/// rather than materialized for every task.
+fn candidate_with_family_select() -> String {
+    candidate_with_family_select_over("")
+}
+
+/// [`candidate_with_family_select`] with `driver` put before the candidate
+/// view in the `FROM` clause: `json_each(?1) ids CROSS JOIN` makes the id list
+/// the outer loop, so each candidate is sought by id instead of the open tasks
+/// being walked and filtered.
+fn candidate_with_family_select_over(driver: &str) -> String {
+    format!(
+        "SELECT c.work_item_id, c.stuck_kind, c.stuck_since, c.grace_waived,
+                COALESCE((SELECT fk.family_key FROM progression_family_keys fk WHERE fk.task_id = c.work_item_id),
+                         c.work_item_id)
+         FROM {driver} progression_candidates c"
+    )
+}
+
+fn read_candidate_with_family(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ProgressionCandidate, String)> {
+    Ok((read_candidate(row)?, row.get::<_, String>(4)?))
+}
+
+/// The ladder and the mint for candidates established inside `tx`.
+fn mint_in_transaction(
+    tx: &mut rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    infrastructure_failed: Vec<String>,
+    candidates: Vec<(ProgressionCandidate, String)>,
+) -> Result<ProgressionMint> {
+    // The ladder first: an item whose attempts have run out is asked about
+    // (and parked on the question) instead of being given another run.
+    let pass = crate::progression_ladder::run_pass(tx, pending, infrastructure_failed, candidates)?;
+    let mut mint = ProgressionMint {
+        asked: pass.asked,
+        ladder_failed: pass.failed,
+        ..Default::default()
+    };
+    let mut minted_families = HashSet::new();
+    for (candidate, family_key) in pass.mintable {
+        if minted_families.contains(&family_key) {
+            continue;
+        }
+        let savepoint = tx.savepoint()?;
+        match insert_progression_execution(&savepoint, &candidate.work_item_id) {
+            Ok(execution) => {
+                savepoint.commit()?;
+                minted_families.insert(family_key);
+                mint.minted.push((candidate, execution));
+            }
+            Err(error) => {
+                // Dropping the savepoint rolls this item back. The family is
+                // still free, so a later member can be tried.
+                drop(savepoint);
+                mint.failed.push((candidate, format!("{error:#}")));
+            }
+        }
+    }
+    Ok(mint)
 }
 
 /// What one [`WorkDb::mint_progression_executions`] pass did.

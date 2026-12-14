@@ -1303,6 +1303,10 @@ mod floor_tests {
                 Box::new(|c| super::super::progression_network::migrate(c).unwrap()),
             ),
             (
+                super::super::progression_events::COOLDOWN_EVENT_INDEXES_MIGRATION_ID,
+                Box::new(|c| super::super::progression_events::migrate_cooldown_event_indexes(c).unwrap()),
+            ),
+            (
                 "20261110_2300_prompt_confirmation",
                 Box::new(|c| {
                     c.execute_batch("ALTER TABLE work_runs ADD COLUMN prompt_confirmed INTEGER")

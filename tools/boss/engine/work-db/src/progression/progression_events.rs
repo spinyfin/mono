@@ -21,11 +21,37 @@ use crate::*;
 use boss_engine_storage_values::progression::METADATA_KEY_COOLDOWN_SECS;
 
 pub(crate) const RESET_CALIBRATED_COOLDOWN_MIGRATION_ID: &str = "20261120_2240_progression_cooldown_reset";
+pub(crate) const COOLDOWN_EVENT_INDEXES_MIGRATION_ID: &str = "20261214_1200_progression_cooldown_event_indexes";
+
+/// Indexes [`run_ended_early_sql`] seeks for every progression run still
+/// inside its cooldown, on every sweep pass: the tasks a run filed (by
+/// `created_via`) and the question links a run asked through. Without them
+/// each such run walks the whole `tasks` table. The `created_via` index
+/// covers only tasks a progression run filed, under the condition the
+/// cooldown check repeats, so no other `tasks` statement can pick it up.
+pub(crate) const COOLDOWN_EVENT_INDEXES_SQL: &str = "
+    CREATE INDEX IF NOT EXISTS tasks_progression_created_via_idx
+        ON tasks(created_via)
+        WHERE created_via LIKE 'progression:%';
+    CREATE INDEX IF NOT EXISTS operator_question_links_execution_idx
+        ON operator_question_links(execution_id);";
+
+pub(crate) fn migrate_cooldown_event_indexes(conn: &Connection) -> Result<()> {
+    crate::recurring_read_indexes::apply_with_stat1_guard(
+        conn,
+        COOLDOWN_EVENT_INDEXES_SQL,
+        "ANALYZE tasks_progression_created_via_idx; ANALYZE operator_question_links_execution_idx;",
+    )
+}
 
 /// SQL for "progression run `run` of item `item` has an event that ends its
 /// cooldown early". `run` and `item` are aliases of the caller's execution and
 /// task rows. Callers put it after the cheap time comparison, so it is only
-/// evaluated for runs that are still inside their cooldown.
+/// evaluated for runs that are still inside their cooldown. The filed tasks
+/// are found from the item's progression runs through
+/// `tasks_progression_created_via_idx`; without it each run walks every
+/// task. The redundant `LIKE` term is the index's own condition, which lets
+/// the planner use it.
 pub(crate) fn run_ended_early_sql(run: &str, item: &str) -> String {
     let prefix = boss_protocol::CREATED_VIA_PROGRESSION_PREFIX;
     let rebase = boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX;
@@ -34,9 +60,10 @@ pub(crate) fn run_ended_early_sql(run: &str, item: &str) -> String {
                   WHERE oq.work_item_id = {item}.id AND oq.execution_id = {run}.id AND oq.status = 'answered')
           OR EXISTS (SELECT 1 FROM operator_question_links l
                      WHERE l.work_item_id = {item}.id AND l.execution_id = {run}.id AND l.status = 'answered')
-          OR EXISTS (SELECT 1 FROM tasks filed
-                     JOIN work_executions filer ON (filed.created_via = '{prefix}' || filer.id
-                          OR filed.created_via = '{rebase}' || filer.id)
+          OR EXISTS (SELECT 1 FROM work_executions filer
+                     CROSS JOIN tasks filed INDEXED BY tasks_progression_created_via_idx
+                       ON filed.created_via IN ('{prefix}' || filer.id, '{rebase}' || filer.id)
+                      AND filed.created_via LIKE '{prefix}%'
                      WHERE filer.work_item_id = {item}.id AND filer.kind = 'progression'
                        AND (filer.id = {run}.id OR
                             MAX(COALESCE(CAST(filed.deleted_at AS INTEGER), 0),

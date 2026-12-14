@@ -563,25 +563,51 @@ pub(crate) fn state_on(conn: &Connection, item_id: &str, stuck_kind: &str) -> Re
 /// except the stuck-for-long-enough grace and the cooldown (a failure is not a
 /// reason to wait, and an exhausted create budget is not a reason to stay
 /// silent). Oldest stuck first.
-fn infrastructure_failed_items(conn: &Connection) -> Result<Vec<String>> {
-    // The run-state view is cheap; the clause view is the expensive one, so it
-    // is only read when some item has failed twice.
-    let any: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM progression_run_state WHERE infrastructure_failing)",
-        [],
-        |row| row.get(0),
-    )?;
-    if !any {
+pub(crate) fn infrastructure_failed_items(conn: &Connection, among: Option<&[String]>) -> Result<Vec<String>> {
+    if among.is_some_and(<[String]>::is_empty) {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT work_item_id FROM progression_candidate_clauses
-         WHERE infrastructure_failing AND NOT progression_live AND stuck_kind IS NOT NULL
-           AND c1_eligible AND c2_no_live_work AND c2_no_inflight_ladder
-           AND c3_not_capacity_wait AND c4_dependency_clear
-         ORDER BY stuck_since ASC, work_item_id ASC",
-    )?;
-    Ok(stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    // The run-state view is cheap; the clause view is the expensive one, so it
+    // is only read when some item has failed twice. A re-check of named items
+    // skips this probe: it walks every open task, and the re-check itself
+    // seeks only the named ones.
+    if among.is_none() {
+        let any: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM progression_run_state WHERE infrastructure_failing)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !any {
+            return Ok(Vec::new());
+        }
+    }
+    let mut stmt = conn.prepare(&infrastructure_failed_items_sql(among.is_some()))?;
+    let read = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
+    let rows = match among {
+        Some(among) => stmt.query_map([serde_json::to_string(among)?], read)?,
+        None => stmt.query_map([], read)?,
+    };
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The statement behind [`infrastructure_failed_items`]. `restricted` limits
+/// it to the ids in `?1` (a JSON array): a re-check of items an earlier read
+/// named, each sought by id, so it costs those items rather than every open
+/// task.
+pub(crate) fn infrastructure_failed_items_sql(restricted: bool) -> String {
+    // `CROSS JOIN` makes the id list the outer loop.
+    let (driver, restriction) = if restricted {
+        ("json_each(?1) ids CROSS JOIN", "AND c.work_item_id = ids.value")
+    } else {
+        ("", "")
+    };
+    format!(
+        "SELECT c.work_item_id FROM {driver} progression_candidate_clauses c
+         WHERE c.infrastructure_failing AND NOT c.progression_live AND c.stuck_kind IS NOT NULL
+           AND c.c1_eligible AND c.c2_no_live_work AND c.c2_no_inflight_ladder
+           AND c.c3_not_capacity_wait AND c.c4_dependency_clear {restriction}
+         ORDER BY c.stuck_since ASC, c.work_item_id ASC"
+    )
 }
 
 /// What one pass asked the owner.
@@ -598,7 +624,9 @@ pub struct LadderQuestion {
 /// question for every item whose ladder has run out, and report the candidates
 /// that may still be given a run.
 ///
-/// `candidates` are the items the view named, oldest stuck first. An item the
+/// `infrastructure_failed` are the items [`infrastructure_failed_items`] named
+/// inside this transaction, oldest stuck first. `candidates` are the items the
+/// view named, oldest stuck first. An item the
 /// ladder asks about is removed from the list the caller goes on to mint for;
 /// an item that cannot be asked about (its question could not be inserted) is
 /// reported in `failed` and not minted either, since minting would run the
@@ -606,10 +634,11 @@ pub struct LadderQuestion {
 pub(crate) fn run_pass<T>(
     tx: &mut rusqlite::Transaction<'_>,
     pending: &mut PendingEvents,
+    infrastructure_failed: Vec<String>,
     candidates: Vec<(ProgressionCandidate, T)>,
 ) -> Result<LadderPass<T>> {
     let mut pass = LadderPass::default();
-    for item in infrastructure_failed_items(tx)? {
+    for item in infrastructure_failed {
         let savepoint = tx.savepoint()?;
         match file_question(&savepoint, pending, &item, LadderReason::InfrastructureFailure) {
             Ok(question) => {
