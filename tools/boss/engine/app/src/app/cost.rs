@@ -1273,7 +1273,7 @@ mod tests {
             db.connect()
                 .unwrap()
                 .execute(
-                    "UPDATE work_executions SET created_at = '10', started_at = '10' WHERE id = ?1",
+                    "UPDATE work_executions SET created_at = '10', started_at = '10', status = 'completed' WHERE id = ?1",
                     [&execution.id],
                 )
                 .unwrap();
