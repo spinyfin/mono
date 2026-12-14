@@ -18,6 +18,7 @@ use anyhow::Result;
 use boss_engine_driver::HardDriverRefusal;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_REVIEW_RESERVATION, DISPATCH_WAIT_REASON_UNCLASSIFIED,
 };
 use boss_protocol::{
     ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
@@ -131,13 +132,14 @@ impl ParkCause {
 /// structured `; <tail>` suffix, so suffix matching cannot be spoofed by free
 /// text in a quota refusal.
 const ADMISSION_PARK_SUFFIX: &str = "; CLI admission pending";
+const RESERVATION_PARK_REASON: &str = "waiting for review pool reservation capacity";
 
 /// The wait code a parked batch's stored reason belongs to. The reason is the
 /// only thing the card queries read, so the cause travels in its structured
 /// suffix.
 pub(crate) fn parked_wait_code(reason: &str) -> &'static str {
-    if reason.ends_with("; waiting for review-pool reservation") {
-        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_REVIEW_RESERVATION
+    if reason == RESERVATION_PARK_REASON || reason.ends_with("; waiting for review-pool reservation") {
+        DISPATCH_WAIT_REASON_REVIEW_RESERVATION
     } else if reason.ends_with(ADMISSION_PARK_SUFFIX) {
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
     } else {
@@ -248,6 +250,36 @@ fn stamp_parked_member_in_tx(
         stage_execution_status_changed(pending, &updated);
     }
     Ok(true)
+}
+
+/// Name a recovered member's wait as pool capacity, without a quota deadline.
+/// Idempotent: an already-stamped `review_reservation` keeps its `since`.
+fn stamp_reservation_wait_in_tx(tx: &Transaction<'_>, exec_id: &str, pending: &mut PendingEvents) -> Result<()> {
+    let now = now_string();
+    let changed = tx.execute(
+        "UPDATE work_executions
+         SET dispatch_not_before = NULL,
+             dispatch_not_before_source = NULL,
+             dispatch_wait_blocker_id = NULL,
+             dispatch_wait_since = CASE
+                 WHEN dispatch_wait_reason IS ?2 THEN dispatch_wait_since
+                 ELSE ?3
+             END,
+             dispatch_wait_reason = ?2
+         WHERE id = ?1 AND status = 'ready'
+           AND (dispatch_wait_reason IS NOT ?2
+                OR dispatch_not_before IS NOT NULL
+                OR dispatch_not_before_source IS NOT NULL
+                OR dispatch_wait_blocker_id IS NOT NULL
+                OR dispatch_wait_since IS NULL)",
+        params![exec_id, DISPATCH_WAIT_REASON_REVIEW_RESERVATION, now],
+    )?;
+    if changed > 0
+        && let Some(updated) = query_execution(tx, exec_id)?
+    {
+        stage_execution_status_changed(pending, &updated);
+    }
+    Ok(())
 }
 
 /// Park `batch` and stamp its blocked members for `waits`. Idempotent: when
@@ -429,6 +461,23 @@ fn try_readmit_parked_batch_in_tx(
     capacity: i64,
     pending: &mut PendingEvents,
 ) -> Result<bool> {
+    let members = review_batch_members_in(tx, &batch.id)?;
+    // A member may have started between parking and the next evaluation (or
+    // be a replacement for the member that originally parked the batch).
+    // Its live reservation must be restored without a second capacity gate.
+    for member in &members {
+        if let Some(id) = member.execution_id.as_deref()
+            && let Some(exec) = query_execution(tx, id)?
+            && matches!(
+                exec.status,
+                ExecutionStatus::Claimed | ExecutionStatus::Running | ExecutionStatus::WaitingHuman
+            )
+        {
+            clear_batch_park_in_tx(tx, batch, pending)?;
+            reconcile_unparked_batch_in_tx(tx, batch, pending)?;
+            return Ok(true);
+        }
+    }
     let Some(root) = query_task(tx, &batch.cycle_root_id)? else {
         return Ok(false);
     };
@@ -446,7 +495,6 @@ fn try_readmit_parked_batch_in_tx(
         }
     }
 
-    let members = review_batch_members_in(tx, &batch.id)?;
     let mut ready_members = Vec::new();
     let mut runnable = false;
     let mut waits = Vec::new();
@@ -466,7 +514,16 @@ fn try_readmit_parked_batch_in_tx(
         }
         ready_members.push(exec_id.to_owned());
         match super::light_review_fallback::resolve(tx, member, exec_id) {
-            Ok(_) => runnable = true,
+            Ok(_) => {
+                crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, exec_id)?;
+                runnable = true;
+                if let Some(updated) = query_execution(tx, exec_id)?
+                    && (updated.dispatch_not_before != exec.dispatch_not_before
+                        || updated.dispatch_wait_reason != exec.dispatch_wait_reason)
+                {
+                    stage_execution_status_changed(pending, &updated);
+                }
+            }
             Err(err) => {
                 waits.push(err.downcast::<DriverAllocationWait>()?);
             }
@@ -480,8 +537,10 @@ fn try_readmit_parked_batch_in_tx(
 
     let units_needed = batch_reservation_units(batch);
     if !can_admit_review_batch_for_units_in_tx(tx, batch.phase, units_needed, capacity)? {
-        // The fallback is now available, but cannot consume a reservation yet.
-        // Do not leave the card claiming that it is still waiting for Claude.
+        // Keep the reservation released, but stop advertising an obsolete
+        // quota reset while a healthy driver waits for pool capacity.
+        // Solo light-review fallbacks keep a visible agy identity instead of
+        // the generic reservation phrase.
         if batch.single_reviewer
             && let Some(member) = review_batch_members_in(tx, &batch.id)?.into_iter().find(|member| {
                 member.requested_driver == "agy"
@@ -509,37 +568,83 @@ fn try_readmit_parked_batch_in_tx(
             for id in &ready_members {
                 stamp_parked_member_in_tx(tx, id, &plan, pending)?;
             }
+        } else {
+            if batch.quota_parked_reason.as_deref() != Some(RESERVATION_PARK_REASON)
+                || batch.quota_parked_until.is_some()
+            {
+                tx.execute(
+                    "UPDATE pr_review_batches SET quota_parked_reason = ?2,
+                     quota_parked_until = NULL, updated_at = ?3 WHERE id = ?1",
+                    params![batch.id, RESERVATION_PARK_REASON, now_string()],
+                )?;
+            }
+            for id in &ready_members {
+                stamp_reservation_wait_in_tx(tx, id, pending)?;
+            }
         }
         return Ok(false);
     }
 
-    let now = now_string();
+    clear_batch_park_in_tx(tx, batch, pending)?;
+    tracing::info!(batch_id = %batch.id, units_needed, "re-admitted parked review batch after reviewer driver recovered");
+    Ok(true)
+}
+
+fn clear_batch_park_in_tx(tx: &Transaction<'_>, batch: &ReviewBatch, pending: &mut PendingEvents) -> Result<()> {
     tx.execute(
         "UPDATE pr_review_batches
          SET quota_parked_reason = NULL,
              quota_parked_until = NULL,
              updated_at = ?2
          WHERE id = ?1",
-        params![batch.id, now],
+        params![batch.id, now_string()],
     )?;
-    for exec_id in &ready_members {
-        match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, exec_id) {
-            Ok(_) => {}
-            Err(err) if err.is::<DriverAllocationWait>() || err.is::<crate::DriverAllocationRefused>() => {}
-            Err(err) => return Err(err),
-        }
-        if let Some(updated_exec) = query_execution(tx, exec_id)? {
-            stage_execution_status_changed(pending, &updated_exec);
+    tx.execute(
+        "UPDATE work_executions SET dispatch_not_before = NULL,
+         dispatch_not_before_source = NULL, dispatch_wait_reason = NULL
+         WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
+           AND status IN ('claimed', 'running', 'waiting_human')
+           AND dispatch_not_before_source IN (?2, ?3)",
+        params![
+            batch.id,
+            DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+            DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
+        ],
+    )?;
+    tx.execute(
+        "UPDATE work_executions
+         SET dispatch_not_before = NULL,
+             dispatch_not_before_source = NULL,
+             dispatch_wait_reason = NULL,
+             dispatch_wait_since = NULL,
+             dispatch_wait_blocker_id = NULL
+         WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
+           AND status = 'ready'
+           AND (dispatch_wait_reason IN (?2, ?3)
+                OR dispatch_not_before_source IN (?4, ?5))",
+        params![
+            batch.id,
+            DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
+            DISPATCH_WAIT_REASON_UNCLASSIFIED,
+            DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+            DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
+        ],
+    )?;
+    for member in review_batch_members_in(tx, &batch.id)? {
+        if let Some(id) = member.execution_id.as_deref()
+            && let Some(exec) = query_execution(tx, id)?
+            && matches!(
+                exec.status,
+                ExecutionStatus::Ready
+                    | ExecutionStatus::Claimed
+                    | ExecutionStatus::Running
+                    | ExecutionStatus::WaitingHuman
+            )
+        {
+            stage_execution_status_changed(pending, &exec);
         }
     }
-    tracing::info!(
-        batch_id = %batch.id,
-        phase = %batch.phase,
-        status = %batch.status,
-        units_needed,
-        "re-admitted parked review batch after reviewer driver recovered",
-    );
-    Ok(true)
+    Ok(())
 }
 
 /// Clear recovered quota holds on ready guides and legacy reviews. With
@@ -653,6 +758,28 @@ pub(crate) fn reconcile_review_batches_for_quota_in_tx(
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Re-evaluate an existing batch on explicit review start. Reuse its
+    /// members and reports, and retain current driver and capacity gates.
+    pub fn reevaluate_review_batch_for_pool(&self, batch_id: &str, review_pool_size: usize) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let batch = review_batch_by_id_in(&tx, batch_id)?
+            .ok_or_else(|| anyhow::anyhow!("review batch {batch_id} not found"))?;
+        let mut pending = PendingEvents::new();
+        if matches!(
+            batch.status,
+            ReviewBatchStatus::Collecting | ReviewBatchStatus::Supervising
+        ) {
+            if batch.quota_parked_reason.is_some() {
+                try_readmit_parked_batch_in_tx(&tx, &batch, reservation_capacity(review_pool_size), &mut pending)?;
+            } else {
+                reconcile_unparked_batch_in_tx(&tx, &batch, &mut pending)?;
+            }
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
     /// Reconcile live review batches against current driver availability using
     /// this handle's configured review-pool size.
     pub fn reconcile_review_batches_for_quota(&self) -> Result<ReviewBatchQuotaReconcileOutcome> {

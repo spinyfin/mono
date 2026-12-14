@@ -2382,6 +2382,9 @@ fn each_antigravity_slug_is_held_until_its_own_bucket_resets() {
 #[path = "review_quota_hold_tests.rs"]
 mod review_quota_hold_tests;
 
+#[path = "review_quota_requeue_tests.rs"]
+mod review_quota_requeue_tests;
+
 #[path = "cli_admission_wait_tests.rs"]
 mod cli_admission_wait_tests;
 

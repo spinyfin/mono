@@ -92,7 +92,23 @@ fn find<'a>(flags: &'a [boss_protocol::FeatureFlagSnapshot], name: &str) -> &'a 
 
 #[tokio::test]
 async fn review_quota_hold_cli_switch_updates_dispatch_and_unset_restores_default() {
-    let (state, _dir) = test_server_state();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(dir.path().to_path_buf())
+            .db_path(dir.path().join("state.db"))
+            .enable_dispatch_ready_bus(true)
+            .build(),
+        None,
+    ));
+    let state =
+        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let mut wakeups = state
+        .execution_coordinator
+        .event_bus()
+        .subscribe(boss_event_bus::TopicFilter::kind(
+            boss_event_bus::EventKind::DispatchReady,
+        ));
     let sink = make_session_sink();
     let name = boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG;
     let before = list(&state, &sink, "before").await;
@@ -126,6 +142,12 @@ async fn review_quota_hold_cli_switch_updates_dispatch_and_unset_restores_defaul
     state.work_db.record_quota_snapshot(&snapshot, observed).unwrap();
     assert!(state.work_db.check_provider_before_launch(&guide.id, "codex").is_err());
     set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), wakeups.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
     state.work_db.check_provider_before_launch(&guide.id, "codex").unwrap();
     assert!(
         state
@@ -147,6 +169,12 @@ async fn review_quota_hold_cli_switch_updates_dispatch_and_unset_restores_defaul
         next_event(&sink, "unset").await,
         FrontendEvent::FeatureFlagSet { enabled: true, .. }
     ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), wakeups.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(state.work_db.check_provider_before_launch(&guide.id, "codex").is_err());
 }
 

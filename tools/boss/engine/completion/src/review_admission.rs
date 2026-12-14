@@ -1,10 +1,10 @@
 //! Shared explicit and un-park review admission.
 use boss_work_db::{ReviewBatchDispatch, WorkDb};
 
-/// The `gh pr view` fields admission reads: `state` for the open check, and the
-/// rest as the input of `review_batch_input_from_metadata`. Every caller of
-/// [`admit_review`] fetches exactly these.
-const REVIEW_ADMISSION_FIELDS: &str = "state,baseRefOid,headRefOid,files,additions,deletions";
+/// The `gh pr view` fields admission reads: `state` for the open check,
+/// `mergeCommit` for re-evaluating an existing post-merge batch, and the rest
+/// as input to `review_batch_input_from_metadata`.
+const REVIEW_ADMISSION_FIELDS: &str = "state,baseRefOid,headRefOid,mergeCommit,files,additions,deletions";
 
 /// Fetch the PR metadata [`admit_review`] needs for `url`.
 pub async fn fetch_review_admission_metadata(url: String) -> anyhow::Result<serde_json::Value> {

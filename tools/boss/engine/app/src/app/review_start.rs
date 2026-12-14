@@ -98,10 +98,9 @@ where
                 return;
             }
         };
-        let result = boss_engine_completion::review_admission::admit_review(
+        let result = admit_or_requeue_review(
             &work_db,
-            &owner.id,
-            owner.pr_url.as_deref(),
+            &owner,
             usize::from(server_state.review_pool_size),
             fetch_metadata,
         )
@@ -111,6 +110,11 @@ where
                 BatchOutcome::new(batch, executions, false)
             }
             boss_work_db::ReviewBatchDispatch::ExistingBatch { batch, executions } => {
+                work_db.reevaluate_review_batch_for_pool(&batch.id, usize::from(server_state.review_pool_size))?;
+                let executions = executions
+                    .iter()
+                    .map(|execution| work_db.get_execution(&execution.id))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
                 BatchOutcome::new(batch, executions, true)
             }
             other => {
@@ -154,6 +158,55 @@ where
             }
         }
     }
+}
+
+async fn admit_or_requeue_review<F, Fut>(
+    db: &WorkDb,
+    owner: &Task,
+    pool: usize,
+    fetch_metadata: F,
+) -> anyhow::Result<boss_work_db::ReviewBatchDispatch>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+{
+    db.refuse_if_parked(&owner.id)?;
+    let url = owner
+        .pr_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("task has no PR URL"))?;
+    let metadata = fetch_metadata(url.to_owned())
+        .await
+        .map_err(|err| anyhow::anyhow!("cannot start review batch: PR metadata unavailable: {err}"))?;
+    // A merged PR cannot admit another pre-merge review, but its existing
+    // safety-net reviewer needs the same explicit recovery path. Bind to the
+    // actual merge commit so an old batch is never retargeted or duplicated.
+    if metadata.get("state").and_then(serde_json::Value::as_str) == Some("MERGED")
+        && let Some(merge_sha) = metadata.pointer("/mergeCommit/oid").and_then(serde_json::Value::as_str)
+        && let Some(batch) = db
+            .review_batches_for_cycle_root(&db.resolve_review_cycle_root(&owner.id)?)?
+            .into_iter()
+            .find(|batch| {
+                batch.pr_url == url
+                    && batch.phase == boss_protocol::ReviewBatchPhase::PostMerge
+                    && batch.target_sha == merge_sha
+                    && matches!(
+                        batch.status,
+                        boss_protocol::ReviewBatchStatus::Collecting | boss_protocol::ReviewBatchStatus::Supervising
+                    )
+            })
+    {
+        db.record_explicit_launch(&batch.cycle_root_id)?;
+        let executions = db
+            .review_batch_members(&batch.id)?
+            .into_iter()
+            .filter_map(|member| member.execution_id)
+            .map(|id| db.get_execution(&id))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        return Ok(boss_work_db::ReviewBatchDispatch::ExistingBatch { batch, executions });
+    }
+    boss_engine_completion::review_admission::admit_review(db, &owner.id, Some(url), pool, |_| async { Ok(metadata) })
+        .await
 }
 
 /// Collapse work items sharing one PR to that PR's review-cycle root.
