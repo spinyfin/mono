@@ -59,6 +59,12 @@ pub(super) fn sample_ratio(treatment: u64, control: u64, p: f64) -> ExperimentSa
     }
 }
 
+pub(super) fn ratio_warning(treatment: u64, control: u64, options: &ExperimentOutcomesOptions<'_>) -> bool {
+    let p = options
+        .expected_treatment_share
+        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
+    binomial_p(treatment, control, p).is_some_and(|p| p < SAMPLE_RATIO_WARNING_P_VALUE)
+}
 pub(super) fn build(
     families: &[FamilyOutcomeRecord],
     options: &ExperimentOutcomesOptions<'_>,

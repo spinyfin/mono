@@ -10,7 +10,11 @@ use super::{
     TREATMENT, enrolment, run_stage,
 };
 use boss_feature_flags::ExperimentPrimaryMetric;
-use boss_protocol::{ExperimentVerdict, ExperimentVerdictState};
+use boss_protocol::{ExecutionStatus, ExperimentVerdict, ExperimentVerdictState};
+
+#[cfg(test)]
+#[path = "verdict_stability_tests.rs"]
+mod stability_tests;
 
 #[derive(Clone, Copy)]
 enum HeadlineMetric<'a> {
@@ -163,6 +167,31 @@ fn sample(
             && enrolment(family, options.applicable_drivers) == Enrolment::Arm(arm)
             && (!options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
     }) {
+        // A run row can be marked completed as soon as its worker is spawned.
+        // Only execution status fences live token capture. For family totals,
+        // wait for every contributing execution rather than summing a partial
+        // family. Per-run stages can retain earlier settled runs in a family.
+        let settled = |run: &&super::CostRunRecord| {
+            run.execution_status
+                .parse::<ExecutionStatus>()
+                .is_ok_and(|status| status.is_terminal())
+        };
+        let contributing: Vec<_> = match metric {
+            HeadlineMetric::TokensPerMergedFamily => family.runs.iter().collect(),
+            HeadlineMetric::StagePerFinishedFamily(stage) => {
+                family.runs.iter().filter(|run| run_stage(run) == stage).collect()
+            }
+            HeadlineMetric::StagePerRun(_) => run_scope.unwrap().matching_runs(family),
+        };
+        if !options.legacy_live_verdict {
+            let eligible = match metric {
+                HeadlineMetric::StagePerRun(_) => contributing.iter().any(settled),
+                _ => family.merged && contributing.iter().all(settled),
+            };
+            if !eligible {
+                continue;
+            }
+        }
         sample.comparison_families += 1;
         match metric {
             HeadlineMetric::TokensPerMergedFamily => {
@@ -177,23 +206,31 @@ fn sample(
             }
             HeadlineMetric::StagePerRun(stage) => {
                 debug_assert_eq!(run_scope.unwrap().primary_stage, stage);
-                let (mut tokens, mut runs) = (0.0, 0.0);
-                for run in run_scope.unwrap().matching_runs(family) {
+                let (mut tokens, mut runs) = (0i64, 0u64);
+                for run in contributing
+                    .into_iter()
+                    .filter(|run| options.legacy_live_verdict || settled(run))
+                {
                     match measure_run(run) {
                         Some(measured) => {
-                            tokens += measured.tokens as f64;
-                            runs += 1.0;
+                            tokens += measured.tokens;
+                            runs += 1;
                             sample.note_coverage(measured.present, measured.missing, run.driver.as_deref());
                         }
                         None => sample.unmeasured_runs += 1,
                     }
                 }
-                if runs > 0.0 {
-                    sample.families.push((tokens, runs));
+                if runs > 0 {
+                    sample.families.push((tokens as f64, runs as f64));
                 }
             }
         }
     }
+    // Canonical summation order makes the interval bit-for-bit repeatable
+    // even when a storage reader supplies the same families in another order.
+    sample
+        .families
+        .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     sample
 }
 
@@ -230,7 +267,23 @@ pub(super) fn build(
     };
     let treatment = sample(families, TREATMENT, options, scope, metric);
     let control = sample(families, CONTROL, options, scope, metric);
-    summarize(&treatment, &control, metric.label(), ratio_warning)
+    // Live enrolments remain visible in sample health, but cannot change a
+    // verdict whose completed observations have not changed.
+    let ratio_warning = if options.legacy_live_verdict {
+        ratio_warning
+    } else {
+        super::health::ratio_warning(treatment.comparison_families, control.comparison_families, options)
+    };
+    let mut verdict = summarize(&treatment, &control, metric.label(), ratio_warning);
+    if ratio_warning && !options.legacy_live_verdict {
+        // Completion is outcome-dependent, so imbalance in this sample is
+        // not the enrolment randomization check shown in sample health.
+        verdict.detail = verdict.detail.replace(
+            "Sample-ratio mismatch; resolve sample health before interpreting the signal.",
+            "Completed-sample arm imbalance; review completion coverage before interpreting the signal.",
+        );
+    }
+    verdict
 }
 
 fn summarize(t: &Sample, c: &Sample, metric: String, ratio_warning: bool) -> ExperimentVerdict {

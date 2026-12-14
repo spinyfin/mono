@@ -130,6 +130,10 @@ pub fn build_experiment_outcomes_in_window(
 /// arms, qualifying families, and per-run stage statistics.
 #[derive(Debug, Clone, Default, bon::Builder)]
 pub struct ExperimentOutcomesOptions<'a> {
+    /// Emergency rollback for the completed-execution verdict sample. The
+    /// default excludes live token counters and launch-only coverage gaps.
+    #[builder(default)]
+    pub legacy_live_verdict: bool,
     #[builder(required, default = None)]
     pub event_records: Option<&'a [boss_engine_storage_values::ExperimentEventRecord]>,
     #[builder(required, default = None)]

@@ -91,6 +91,43 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
         }
     }
 
+    /// Representative engine reply states, rendered by the production view.
+    /// The Rust outcome tests verify the transitions from the same run data.
+    func testRendersSettledVerdictBeforeAndAfter() throws {
+        let destinations = try outputDirectory()
+        let scenarios = [
+            ("before-live-gap", "clear", "no_clear_difference",
+             "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured); measured-only interval cannot establish a clear signal."),
+            ("after-live-gap", "clear", "promising", ""),
+            ("before-pending-threshold", "clear", "promising", ""),
+            ("after-pending-threshold", "early", "too_early", ""),
+            ("before-completed-imbalance", "clear", "no_clear_difference",
+             "Sample-ratio mismatch; resolve sample health before interpreting the signal."),
+            ("after-completed-imbalance", "clear", "no_clear_difference",
+             "Completed-sample arm imbalance; review completion coverage before interpreting the signal."),
+        ]
+        for (name, scenario, state, detail) in scenarios {
+            var snapshot = ExperimentComparisonBuilder.previewSnapshotForVerdict(scenario)
+            snapshot.health?.overall.verdict?.state = state
+            if !detail.isEmpty { snapshot.health?.overall.verdict?.detail = detail }
+            var verdict = try XCTUnwrap(snapshot.health?.overall.verdict)
+            if name.contains("imbalance") {
+                verdict.treatmentMeasuredFamilies = 130
+                verdict.controlMeasuredFamilies = 30
+            }
+            let host = NSHostingView(rootView: TokenUsageExperimentVerdictView(verdict: verdict)
+                .padding(20).frame(width: 1180, height: 250, alignment: .topLeading)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(x: 0, y: 0, width: 1180, height: 250)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            XCTAssertFalse(isUniformlyBlank(rep), "Expected the experiment view for \(name)")
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: destinations.appendingPathComponent("experiment-\(name).png"))
+        }
+    }
     func testRendersExperimentVerdictScenarios() throws {
         let destinations = try outputDirectory()
         for scenario in ["clear", "early", "incomplete", "expanded", "inapplicable"] {
