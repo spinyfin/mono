@@ -624,14 +624,19 @@ impl ConflictHandling for CoreSweepHost {
                 flags.is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG),
             );
         }
-        crate::merge_intent::settle_after_clean_probe_with_options(
+        let remediation_diff_review = self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG));
+        crate::merge_intent::settle_after_clean_probe_with_remediation_review(
             work_db,
             publisher,
             candidate,
             self.merge.executor.as_ref(),
             self.merge.review.as_ref(),
             Some(self.merge.delta_review.as_ref()),
-            crate::merge_intent::SettleOptions {
+            crate::merge_intent::RemediationSettleOptions {
+                settle: crate::merge_intent::SettleOptions {
                 auto_review_bounce: self
                     .feature_flags
                     .as_deref()
@@ -646,6 +651,8 @@ impl ConflictHandling for CoreSweepHost {
                     .feature_flags
                     .as_deref()
                     .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_FLOW_REVIEW_WAKEUP_FLAG)),
+                },
+                remediation_diff_review,
             },
         )
         .await;

@@ -92,6 +92,16 @@ fn merge_intent_repair_pending_in(conn: &Connection, intent: &MergeIntent) -> Re
     Ok(review_fix_pending)
 }
 
+/// Active human/unknown-origin merge request whose `target_sha` was pushed by
+/// an automatic merge-flow remediation (conflict resolution, rebase, CI fix,
+/// or an active `awaiting_delta_review` hold).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMergeRemediationReviewScope {
+    pub intent_id: String,
+    pub approved_head_sha: String,
+    pub target_sha: String,
+}
+
 /// Observed state of the AI delta review batch for `(intent_id, head)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeIntentDeltaReviewStatus {
@@ -1738,6 +1748,115 @@ impl WorkDb {
         Ok(approved.filter(|sha| sha != target))
     }
 
+    /// Return the active standing merge request's remediation review scope when
+    /// `cycle_root_id` has an active non-automatic merge intent at `pr_url`
+    /// whose `approved_head_sha` differs from `target_sha` and `target_sha` was
+    /// produced by an automatic merge-flow remediation (conflict resolution,
+    /// rebase, CI fix, or an explicit `awaiting_delta_review` hold).
+    pub fn active_merge_remediation_review_scope(
+        &self,
+        cycle_root_id: &str,
+        pr_url: &str,
+        target_sha: &str,
+        producing_work_item_id: Option<&str>,
+    ) -> Result<Option<ActiveMergeRemediationReviewScope>> {
+        active_merge_remediation_review_scope_in(
+            &*self.connect()?,
+            cycle_root_id,
+            pr_url,
+            target_sha,
+            producing_work_item_id,
+        )
+    }
+
+    /// True when a `pre_merge` review batch created at or after
+    /// `intent.requested_at` already completed cleanly (`completed_clean`) on
+    /// `head` with no open in-PR revision.
+    pub fn merge_intent_has_clean_post_request_review_batch(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
+        let head = head.trim();
+        if head.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.connect()?;
+        let live_writer = crate::live_chain_writer_sql("t");
+        let has_open_revision: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM tasks t
+                 WHERE t.parent_task_id = ?1
+                   AND t.kind = 'revision'
+                   AND t.deleted_at IS NULL
+                   AND t.archived_at IS NULL
+                   AND {live_writer})"
+            ),
+            [&intent.work_item_id],
+            |row| row.get(0),
+        )?;
+        if has_open_revision {
+            return Ok(false);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pr_review_batches b
+                JOIN pr_review_verdicts v ON v.batch_id = b.id
+                WHERE b.cycle_root_id = ?1
+                  AND b.pr_url = ?2
+                  AND b.phase = 'pre_merge'
+                  AND b.target_sha = ?3
+                  AND b.status = 'completed'
+                  AND CAST(b.created_at AS INTEGER) >= CAST(?4 AS INTEGER)
+                  AND v.gate_outcome = ?5
+            )",
+            params![
+                intent.work_item_id,
+                intent.pr_url,
+                head,
+                intent.requested_at,
+                crate::review_verdicts::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Record that `head` already passed a post-request pre-merge AI review
+    /// batch so merge-intent continuation proceeds without reminting a second
+    /// review batch on the same commit.
+    pub fn record_merge_intent_remediation_batch_approved(&self, intent_id: &str, head: &str) -> Result<bool> {
+        let head = head.trim();
+        if head.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let Some(work_item_id): Option<String> = tx
+            .query_row(
+                "SELECT work_item_id FROM merge_intents WHERE id = ?1 AND status = 'active'",
+                [intent_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let updated = tx.execute(
+            "UPDATE merge_intents
+             SET approved_head_sha = ?2,
+                 decided_head_sha = ?2,
+                 reason = NULL,
+                 detail = 'Merge requested: automatic fix passed AI review',
+                 fix_owed_since = NULL,
+                 automatic_merges = CASE WHEN decided_head_sha = ?2 THEN automatic_merges ELSE 0 END
+             WHERE id = ?1 AND status = 'active'",
+            params![intent_id, head],
+        )?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        crate::board_notifications::stage_task_board_change(&mut pending, &tx, &work_item_id)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(true)
+    }
+
     /// Load explicit owner decisions recorded on `work_item_id` (answered
     /// operator questions and answered scope-gate decisions) so repair review
     /// can detect if an automatic fix reverses an explicit owner call.
@@ -1951,4 +2070,134 @@ pub(crate) fn attempt_recorded_head(conn: &Connection, intent: &MergeIntent, hea
         )?;
     }
     Ok(repaired)
+}
+
+pub(crate) fn active_merge_remediation_review_scope_in(
+    conn: &Connection,
+    cycle_root_id: &str,
+    pr_url: &str,
+    target_sha: &str,
+    producing_work_item_id: Option<&str>,
+) -> Result<Option<ActiveMergeRemediationReviewScope>> {
+    let target = target_sha.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let Some((intent, origin)): Option<(MergeIntent, String)> = conn
+        .query_row(
+            "SELECT id, origin FROM merge_intents
+             WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+            params![cycle_root_id, pr_url],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .and_then(|(id, origin)| {
+            crate::merge_intent::query_intent(conn, "id = ?1", [&id])
+                .transpose()
+                .map(|res| res.map(|intent| (intent, origin)))
+        })
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    if origin == crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC {
+        return Ok(None);
+    }
+    let Some(approved) = intent
+        .approved_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty() && *sha != target)
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+
+    let explicit_delta_hold = intent.reason.as_deref()
+        == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+        && intent.decided_head_sha.as_deref().map(str::trim) == Some(target);
+    let terminal_repaired = merge_intent_repaired_head_in(conn, &intent, target)?;
+    if explicit_delta_hold || terminal_repaired {
+        return Ok(Some(ActiveMergeRemediationReviewScope {
+            intent_id: intent.id,
+            approved_head_sha: approved,
+            target_sha: target.to_owned(),
+        }));
+    }
+
+    let producer = producing_work_item_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let conflict_accounted: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM conflict_resolutions a
+            WHERE a.work_item_id = ?1 AND a.pr_url = ?2
+              AND a.status NOT IN ('deferred', 'predicted', 'failed')
+              AND (CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
+                   OR NULLIF(TRIM(a.head_sha_before), '') = ?4)
+              AND (NULLIF(TRIM(a.head_sha_after), '') = ?5
+                   OR (NULLIF(TRIM(a.revision_task_id), '') IS NOT NULL
+                       AND (a.revision_task_id = COALESCE(?6, '')
+                            OR EXISTS(SELECT 1 FROM work_executions e
+                                      WHERE e.work_item_id = a.revision_task_id
+                                        AND NULLIF(TRIM(e.pr_head_after), '') = ?5))))
+        )",
+        params![cycle_root_id, pr_url, intent.requested_at, approved, target, producer,],
+        |row| row.get(0),
+    )?;
+
+    let ci_accounted: bool = !conflict_accounted
+        && conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM ci_remediations a
+                WHERE a.work_item_id = ?1 AND a.pr_url = ?2
+                  AND a.status != 'failed'
+                  AND (CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
+                       OR NULLIF(TRIM(a.before_commit_sha), '') = ?4
+                       OR NULLIF(TRIM(a.head_sha_at_trigger), '') = ?4)
+                  AND (NULLIF(TRIM(a.head_sha_after), '') = ?5
+                       OR (NULLIF(TRIM(a.revision_task_id), '') IS NOT NULL
+                           AND (a.revision_task_id = COALESCE(?6, '')
+                                OR EXISTS(SELECT 1 FROM work_executions e
+                                          WHERE e.work_item_id = a.revision_task_id
+                                            AND NULLIF(TRIM(e.pr_head_after), '') = ?5))))
+            )",
+            params![cycle_root_id, pr_url, intent.requested_at, approved, target, producer,],
+            |row| row.get(0),
+        )?;
+
+    let revision_accounted: bool = !conflict_accounted
+        && !ci_accounted
+        && conn.query_row(
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tasks t
+                    WHERE t.parent_task_id = ?1
+                      AND t.kind = 'revision'
+                      AND t.deleted_at IS NULL
+                      AND (t.created_via LIKE '{conflict}%' OR t.created_via LIKE '{ci}%')
+                      AND (CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+                           OR EXISTS(SELECT 1 FROM work_executions e0
+                                     WHERE e0.work_item_id = t.id
+                                       AND NULLIF(TRIM(e0.pr_head_before), '') = ?3))
+                      AND (t.id = COALESCE(?5, '')
+                           OR EXISTS(SELECT 1 FROM work_executions e
+                                     WHERE e.work_item_id = t.id
+                                       AND NULLIF(TRIM(e.pr_head_after), '') = ?4))
+                )",
+                conflict = boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+                ci = boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
+            ),
+            params![cycle_root_id, intent.requested_at, approved, target, producer],
+            |row| row.get(0),
+        )?;
+
+    if conflict_accounted || ci_accounted || revision_accounted {
+        Ok(Some(ActiveMergeRemediationReviewScope {
+            intent_id: intent.id,
+            approved_head_sha: approved,
+            target_sha: target.to_owned(),
+        }))
+    } else {
+        Ok(None)
+    }
 }

@@ -1536,6 +1536,7 @@ name = "boss-engine-merge-intent-review"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bon",
  "boss-claude-client",
  "boss-command-runner",
  "boss-conflict-diagnosis",
@@ -2080,6 +2081,7 @@ dependencies = [
  "boss-engine-driver",
  "boss-engine-effort",
  "boss-engine-gh-invocation",
+ "boss-engine-merge-intent-review",
  "boss-engine-planner-validation",
  "boss-engine-recovery",
  "boss-engine-storage-values",

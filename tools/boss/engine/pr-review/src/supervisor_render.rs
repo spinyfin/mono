@@ -116,6 +116,20 @@ pub fn render_supervisor_initial_prompt(
     configured_roles: &[SupervisorSourceRole],
     repo_slug: &str,
 ) -> String {
+    render_supervisor_initial_prompt_with_remediation(brief, destination, reports, configured_roles, repo_slug, None)
+}
+
+/// Like [`render_supervisor_initial_prompt`], optionally scoping consolidation
+/// to an automatic merge-flow remediation diff when a standing merge request is
+/// active.
+pub fn render_supervisor_initial_prompt_with_remediation(
+    brief: &ReviewBriefPacket,
+    destination: &ReviewerReportDestination,
+    reports: &[SupervisorReportInput],
+    configured_roles: &[SupervisorSourceRole],
+    repo_slug: &str,
+    remediation_review: Option<&crate::types::RemediationReviewContext>,
+) -> String {
     let reported_roles: Vec<SupervisorSourceRole> = reports.iter().map(|r| r.role).collect();
     let missing_roles: Vec<&'static str> = configured_roles
         .iter()
@@ -152,6 +166,9 @@ pub fn render_supervisor_initial_prompt(
     let brief_conformance = crate::brief::render_brief_conformance_rubric();
     let repo_rule_precedence = crate::blocks::REPO_RULE_PRECEDENCE_GUIDANCE;
     let supervisor_repo_rule_drop = crate::blocks::SUPERVISOR_REPO_RULE_DROP_GUIDANCE;
+    let remediation_scope_block = remediation_review
+        .map(crate::delta_render::render_supervisor_remediation_scope_block)
+        .unwrap_or_default();
 
     format!(
         "# PR review consolidation\n\
@@ -174,6 +191,7 @@ pub fn render_supervisor_initial_prompt(
          {brief_block}\
          **PR:** {pr_url}\n\
          \n\
+         {remediation_scope_block}\
          {brief_conformance}\
          {repo_rule_precedence}\
          {supervisor_repo_rule_drop}\
