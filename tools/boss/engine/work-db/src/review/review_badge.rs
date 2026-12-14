@@ -513,6 +513,11 @@ fn failed_to_start_explanation(generation: i64, last_error: Option<&str>) -> Str
 }
 
 impl ReviewBadgeHistory {
+    #[cfg(test)]
+    pub(crate) fn non_blocking_routing(&self) -> Option<&NonBlockingReviewRoutingSummary> {
+        self.non_blocking_routing.as_ref()
+    }
+
     /// Drop the findings text an owner in `state` will never render, so a
     /// cached entry holds the tooltip evidence and not a verdict payload.
     /// Clean states still keep the payload: a rejection ledger can appear

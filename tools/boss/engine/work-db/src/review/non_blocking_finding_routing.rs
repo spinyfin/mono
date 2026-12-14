@@ -223,8 +223,32 @@ fn load_current_head_verdict_id(conn: &Connection, root_id: &str, head_sha: &str
         .optional()?)
 }
 
+fn load_excluded_scope_decisions(
+    conn: &Connection,
+    chain_root_id: &str,
+    proposal_id: &str,
+) -> Result<(HashSet<String>, HashSet<String>)> {
+    let mut excluded_keys = crate::review_scope_gate::suppressed_keys_for_cycle(conn, chain_root_id, None)?;
+    let mut excluded_proposal_ids = HashSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT finding_id, finding_key
+         FROM pr_review_scope_decisions
+         WHERE work_item_id = ?1 AND proposal_id = ?2",
+    )?;
+    let rows = stmt.query_map(params![chain_root_id, proposal_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (finding_id, finding_key) = row?;
+        excluded_proposal_ids.insert(finding_id);
+        excluded_keys.insert(finding_key);
+    }
+    Ok((excluded_keys, excluded_proposal_ids))
+}
+
 fn load_verdict_payload_and_findings(
     conn: &Connection,
+    chain_root_id: &str,
     verdict: &VerdictRow,
 ) -> Result<std::result::Result<(boss_pr_review::SupervisorVerdict, Vec<ResolvedFinding>), NonBlockingRoutingRejection>>
 {
@@ -251,6 +275,7 @@ fn load_verdict_payload_and_findings(
     let payload: ReviewVerdictProposalPayload = serde_json::from_str(&raw_payload)?;
     let parsed: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
     let held_back: HashSet<String> = serde_json::from_str(&verdict.held_back_finding_ids_json).unwrap_or_default();
+    let (excluded_scope_keys, excluded_scope_ids) = load_excluded_scope_decisions(conn, chain_root_id, proposal_id)?;
 
     let with_ids = parsed
         .findings
@@ -285,6 +310,12 @@ fn load_verdict_payload_and_findings(
         if held_back.contains(&id) {
             continue;
         }
+        if finding.scope_expanding {
+            let key = crate::review_scope_gate::finding_identity_key(&finding.file, &finding.title);
+            if excluded_scope_keys.contains(&key) || excluded_scope_ids.contains(&id) {
+                continue;
+            }
+        }
         finding.id = Some(id.clone());
         resolved.push(ResolvedFinding {
             id,
@@ -308,6 +339,7 @@ fn load_routes_for_verdict(conn: &Connection, verdict_id: &str) -> Result<Vec<St
          FROM pr_review_finding_routes r
          JOIN tasks t ON t.id = r.destination_task_id
          WHERE r.verdict_id = ?1
+           AND t.deleted_at IS NULL
          ORDER BY r.routed_at ASC, r.destination_task_id ASC, r.finding_id ASC",
     )?;
     let rows = stmt.query_map(params![verdict_id], |row| {
@@ -399,7 +431,14 @@ pub(crate) fn fetch_routing_summaries_for_verdicts(
     if verdicts.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = (1..=verdicts.len())
+    let mut seen_verdicts: HashSet<&str> = HashSet::with_capacity(verdicts.len());
+    let mut unique_verdicts: Vec<(&str, &str, u32)> = Vec::with_capacity(verdicts.len());
+    for (verdict_id, head_sha, total_count) in verdicts {
+        if seen_verdicts.insert(verdict_id.as_str()) {
+            unique_verdicts.push((verdict_id.as_str(), head_sha.as_str(), *total_count));
+        }
+    }
+    let placeholders = (1..=unique_verdicts.len())
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -412,7 +451,7 @@ pub(crate) fn fetch_routing_summaries_for_verdicts(
            AND t.deleted_at IS NULL
          ORDER BY r.verdict_id ASC, r.routed_at ASC, r.destination_task_id ASC, r.finding_id ASC"
     );
-    let ids: Vec<&str> = verdicts.iter().map(|(id, _, _)| id.as_str()).collect();
+    let ids: Vec<&str> = unique_verdicts.iter().map(|(id, _, _)| *id).collect();
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(ids), |row| {
         let verdict_id: String = row.get(0)?;
@@ -444,12 +483,34 @@ pub(crate) fn fetch_routing_summaries_for_verdicts(
         let (verdict_id, route) = row?;
         grouped.entry(verdict_id).or_default().push(route);
     }
-    let mut out = HashMap::with_capacity(verdicts.len());
-    for (verdict_id, head_sha, total_count) in verdicts {
-        let routes = grouped.remove(verdict_id).unwrap_or_default();
+    let mut out = HashMap::with_capacity(unique_verdicts.len());
+    for (verdict_id, head_sha, fallback_total_count) in unique_verdicts {
+        let raw_routes = grouped.get(verdict_id).map(Vec::as_slice).unwrap_or(&[]);
+        let (effective_total, filtered_routes): (u32, Vec<StoredRouteRow>) =
+            if let Some(verdict) = load_verdict_row(conn, verdict_id)? {
+                let root_id = chain_root(conn, &verdict.work_item_id)?;
+                match load_verdict_payload_and_findings(conn, &root_id, &verdict)? {
+                    Ok((_, resolved)) => {
+                        let eligible_ids: HashSet<&str> = resolved.iter().map(|rf| rf.id.as_str()).collect();
+                        let total = u32::try_from(resolved.len()).unwrap_or(u32::MAX);
+                        let routes = raw_routes
+                            .iter()
+                            .filter(|r| eligible_ids.contains(r.finding_id.as_str()))
+                            .cloned()
+                            .collect();
+                        (total, routes)
+                    }
+                    Err(rej) if rej.reason == NonBlockingReviewRoutingRejectionReason::NotNonBlockingReview => {
+                        (0, Vec::new())
+                    }
+                    Err(_) => (fallback_total_count, raw_routes.to_vec()),
+                }
+            } else {
+                (fallback_total_count, raw_routes.to_vec())
+            };
         out.insert(
-            verdict_id.clone(),
-            build_summary(verdict_id, head_sha, *total_count, &routes),
+            verdict_id.to_owned(),
+            build_summary(verdict_id, head_sha, effective_total, &filtered_routes),
         );
     }
     Ok(out)
@@ -562,6 +623,35 @@ fn validate_verdict_for_family(
     Ok(Ok(verdict_head.to_owned()))
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutingFaultInjection {
+    None,
+    /// Fail immediately after creating the destination work item / dependency / execution,
+    /// before inserting any `pr_review_finding_routes` rows.
+    AfterDestinationCreated,
+    /// Fail after inserting the first `pr_review_finding_routes` row, before inserting
+    /// remaining rows or committing.
+    DuringRouteInsertion,
+}
+
+fn unique_created_via_avoiding_deleted(conn: &Connection, base: &str) -> Result<String> {
+    if crate::review_findings_followup::existing_review_findings_work_item(conn, base)?
+        .is_none_or(|t| t.deleted_at.is_none())
+    {
+        return Ok(base.to_owned());
+    }
+    for attempt in 2u64.. {
+        let candidate = format!("{base}:r{attempt}");
+        if crate::review_findings_followup::existing_review_findings_work_item(conn, &candidate)?
+            .is_none_or(|t| t.deleted_at.is_none())
+        {
+            return Ok(candidate);
+        }
+    }
+    unreachable!()
+}
+
 fn action_display_label(action: NonBlockingFindingRouteAction) -> &'static str {
     match action {
         NonBlockingFindingRouteAction::FixInPr => "fix in this PR",
@@ -628,7 +718,7 @@ impl WorkDb {
             Ok(sha) => sha,
             Err(rej) => return Ok(Err(rej)),
         };
-        let (_, resolved_findings) = match load_verdict_payload_and_findings(&conn, &verdict)? {
+        let (_, resolved_findings) = match load_verdict_payload_and_findings(&conn, &root.id, &verdict)? {
             Ok(v) => v,
             Err(rej) => return Ok(Err(rej)),
         };
@@ -685,6 +775,30 @@ impl WorkDb {
         input: RouteNonBlockingFindingsInput,
         pr_checker: &dyn PrStateChecker,
     ) -> Result<std::result::Result<RouteNonBlockingFindingsOutcome, NonBlockingRoutingRejection>> {
+        self.route_non_blocking_review_findings_inner(
+            input,
+            pr_checker,
+            #[cfg(test)]
+            RoutingFaultInjection::None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route_non_blocking_review_findings_with_fault(
+        &self,
+        input: RouteNonBlockingFindingsInput,
+        pr_checker: &dyn PrStateChecker,
+        fault: RoutingFaultInjection,
+    ) -> Result<std::result::Result<RouteNonBlockingFindingsOutcome, NonBlockingRoutingRejection>> {
+        self.route_non_blocking_review_findings_inner(input, pr_checker, fault)
+    }
+
+    fn route_non_blocking_review_findings_inner(
+        &self,
+        input: RouteNonBlockingFindingsInput,
+        pr_checker: &dyn PrStateChecker,
+        #[cfg(test)] fault: RoutingFaultInjection,
+    ) -> Result<std::result::Result<RouteNonBlockingFindingsOutcome, NonBlockingRoutingRejection>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
@@ -718,7 +832,7 @@ impl WorkDb {
             Ok(sha) => sha,
             Err(rej) => return Ok(Err(rej)),
         };
-        let (parsed_verdict, resolved_findings) = match load_verdict_payload_and_findings(&tx, &verdict)? {
+        let (parsed_verdict, resolved_findings) = match load_verdict_payload_and_findings(&tx, &root.id, &verdict)? {
             Ok(v) => v,
             Err(rej) => return Ok(Err(rej)),
         };
@@ -817,11 +931,12 @@ impl WorkDb {
             };
             let instructions = boss_pr_review::render_revision_instructions(&subset_verdict.to_review_result(), origin);
             let subset_hash = deterministic_subset_hash(&unassigned_ids);
-            let created_via = format!(
+            let base_created_via = format!(
                 "{CREATED_VIA_PR_REVIEW_PREFIX}non_blocking:{}:{}:{subset_hash:016x}",
                 verdict.id,
                 input.action.as_str(),
             );
+            let created_via = unique_created_via_avoiding_deleted(&tx, &base_created_via)?;
             let created_task = match input.action {
                 NonBlockingFindingRouteAction::FixInPr => {
                     let title = boss_pr_review::render_revision_title(origin, unassigned_ids.len());
@@ -855,6 +970,12 @@ impl WorkDb {
                     }
                 }
                 NonBlockingFindingRouteAction::FollowUpAfterMerge => {
+                    if root.status == TaskStatus::Archived || root.archived_at.is_some() {
+                        return Ok(Err(NonBlockingRoutingRejection::new(
+                            NonBlockingReviewRoutingRejectionReason::NotFound,
+                            format!("chain root {root_id} is archived and cannot receive routed follow-ups"),
+                        )));
+                    }
                     let title = format!(
                         "Follow up after merge: {}",
                         boss_pr_review::render_revision_title(origin, unassigned_ids.len())
@@ -896,8 +1017,23 @@ impl WorkDb {
                 }
             };
 
+            #[cfg(test)]
+            if fault == RoutingFaultInjection::AfterDestinationCreated {
+                anyhow::bail!("injected fault after destination creation");
+            }
+
             let now = now_string();
-            for fid in &unassigned_ids {
+            for (idx, fid) in unassigned_ids.iter().enumerate() {
+                tx.execute(
+                    "DELETE FROM pr_review_finding_routes
+                     WHERE verdict_id = ?1 AND finding_id = ?2
+                       AND EXISTS (
+                           SELECT 1 FROM tasks t
+                           WHERE t.id = pr_review_finding_routes.destination_task_id
+                             AND t.deleted_at IS NOT NULL
+                       )",
+                    params![verdict.id, fid],
+                )?;
                 tx.execute(
                     "INSERT INTO pr_review_finding_routes
                          (verdict_id, finding_id, action, destination_task_id, chain_root_id, routed_at, routed_by)
@@ -912,6 +1048,10 @@ impl WorkDb {
                         input.actor,
                     ],
                 )?;
+                #[cfg(test)]
+                if idx == 0 && fault == RoutingFaultInjection::DuringRouteInsertion {
+                    anyhow::bail!("injected fault during route insertion");
+                }
             }
             Some(created_task.id)
         };

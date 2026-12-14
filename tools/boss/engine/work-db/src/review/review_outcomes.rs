@@ -367,11 +367,22 @@ fn latest_outcomes(conn: &Connection, verdict_id: &str, execution_id: Option<&st
 }
 
 pub(crate) fn outcomes_on_pr(conn: &Connection, verdict_id: &str, pr_url: &str) -> Result<Vec<ReviewFindingOutcome>> {
-    let Some(stored) = latest_outcomes(conn, verdict_id, None)? else {
-        return Ok(vec![]);
-    };
-    if stored.pr_url.as_deref() != Some(pr_url) {
-        return Ok(vec![]);
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM worker_proposals
+         WHERE kind = 'review_outcomes' AND state = 'applied' AND applied_ref = ?1
+         ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![verdict_id], |row| row.get::<_, String>(0))?;
+    let mut by_finding: std::collections::BTreeMap<String, ReviewFindingOutcome> = std::collections::BTreeMap::new();
+    for row in rows {
+        let raw = row?;
+        let stored: StoredOutcomes = serde_json::from_str(&raw)?;
+        if stored.pr_url.as_deref() != Some(pr_url) {
+            continue;
+        }
+        for outcome in stored.submission.outcomes {
+            by_finding.insert(outcome.finding_id.clone(), outcome);
+        }
     }
-    Ok(stored.submission.outcomes)
+    Ok(by_finding.into_values().collect())
 }
