@@ -1023,7 +1023,7 @@ impl WorkDb {
             }
 
             let now = now_string();
-            for (idx, fid) in unassigned_ids.iter().enumerate() {
+            for fid in &unassigned_ids {
                 tx.execute(
                     "DELETE FROM pr_review_finding_routes
                      WHERE verdict_id = ?1 AND finding_id = ?2
@@ -1049,7 +1049,7 @@ impl WorkDb {
                     ],
                 )?;
                 #[cfg(test)]
-                if idx == 0 && fault == RoutingFaultInjection::DuringRouteInsertion {
+                if fault == RoutingFaultInjection::DuringRouteInsertion {
                     anyhow::bail!("injected fault during route insertion");
                 }
             }
