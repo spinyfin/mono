@@ -1,10 +1,12 @@
 use super::*;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 struct FakeRunner {
     response: Value,
     calls: Mutex<Vec<Value>>,
     status: Option<u16>,
+    routes: HashMap<String, std::result::Result<Value, u16>>,
 }
 
 impl FakeRunner {
@@ -13,10 +15,28 @@ impl FakeRunner {
             response,
             calls: Mutex::new(Vec::new()),
             status: None,
+            routes: HashMap::new(),
         }
     }
 
-    fn result(&self) -> std::result::Result<Value, GhRunnerError> {
+    fn routed(routes: Vec<(&str, std::result::Result<Value, u16>)>) -> Self {
+        Self {
+            response: Value::Null,
+            calls: Mutex::new(Vec::new()),
+            status: None,
+            routes: routes.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        }
+    }
+
+    fn result_for(&self, path: Option<&str>) -> std::result::Result<Value, GhRunnerError> {
+        if let Some(path) = path
+            && let Some(outcome) = self.routes.get(path)
+        {
+            return match outcome {
+                Ok(body) => Ok(body.clone()),
+                Err(status) => Err(GhRunnerError::with_status(*status, "request failed")),
+            };
+        }
         match self.status {
             Some(status) => Err(GhRunnerError::with_status(status, "request failed")),
             None => Ok(self.response.clone()),
@@ -36,12 +56,12 @@ impl GhRunner for FakeRunner {
             .lock()
             .unwrap()
             .push(serde_json::json!({"query": query, "vars": vars}));
-        self.result()
+        self.result_for(None)
     }
 
     async fn rest_get(&self, path: &str, _: Option<&str>) -> std::result::Result<GhResponse, GhRunnerError> {
         self.calls.lock().unwrap().push(serde_json::json!({"path": path}));
-        self.result().map(|body| GhResponse { body })
+        self.result_for(Some(path)).map(|body| GhResponse { body })
     }
 
     async fn rest_post(
@@ -54,7 +74,7 @@ impl GhRunner for FakeRunner {
             .lock()
             .unwrap()
             .push(serde_json::json!({"path": path, "body": body}));
-        self.result().map(|body| GhResponse { body })
+        self.result_for(Some(path)).map(|body| GhResponse { body })
     }
 
     async fn rest_patch(
@@ -124,6 +144,51 @@ async fn status_read_selects_latest_matching_context_and_propagates_failures() {
 }
 
 #[tokio::test]
+async fn status_read_paginates_to_later_pages_and_rejects_missing_statuses() {
+    let page1_statuses: Vec<Value> = (0..REST_PER_PAGE)
+        .map(|i| serde_json::json!({"context": format!("other-{i}"), "state": "success"}))
+        .collect();
+    let runner = FakeRunner::routed(vec![
+        (
+            "repos/acme/widget/commits/sha/status?per_page=100&page=1",
+            Ok(serde_json::json!({"statuses": page1_statuses})),
+        ),
+        (
+            "repos/acme/widget/commits/sha/status?per_page=100&page=2",
+            Ok(serde_json::json!({"statuses": [{"context": "gate", "state": "success"}]})),
+        ),
+    ]);
+    assert_eq!(
+        read_commit_status_state(&runner, "acme/widget", "sha", "gate")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("success")
+    );
+    assert_eq!(runner.calls.lock().unwrap().len(), 2);
+
+    let failing_page2 = FakeRunner::routed(vec![
+        (
+            "repos/acme/widget/commits/sha/status?per_page=100&page=1",
+            Ok(serde_json::json!({"statuses": page1_statuses})),
+        ),
+        ("repos/acme/widget/commits/sha/status?per_page=100&page=2", Err(502)),
+    ]);
+    assert!(
+        read_commit_status_state(&failing_page2, "acme/widget", "sha", "gate")
+            .await
+            .is_err()
+    );
+
+    let missing_statuses = FakeRunner::new(serde_json::json!({"state": "pending"}));
+    assert!(
+        read_commit_status_state(&missing_statuses, "acme/widget", "sha", "gate")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn required_checks_support_rulesets_and_encode_branch_names() {
     let runner = FakeRunner::new(serde_json::json!([{
         "type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "gate"}]}
@@ -134,22 +199,99 @@ async fn required_checks_support_rulesets_and_encode_branch_names() {
             .unwrap()
     );
     let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0]["path"],
-        "repos/acme/widget/branches/release%2Fstable/protection/required_status_checks"
+        "repos/acme/widget/rules/branches/release%2Fstable?per_page=100&page=1"
     );
-    assert_eq!(calls[1]["path"], "repos/acme/widget/rules/branches/release%2Fstable");
 }
 
 #[tokio::test]
-async fn required_checks_fail_closed_on_permission_errors() {
-    let mut runner = FakeRunner::new(serde_json::json!({"checks": [{"context": "gate", "app_id": 1}]}));
+async fn required_checks_ruleset_match_succeeds_even_when_classic_returns_403() {
+    let runner = FakeRunner::routed(vec![
+        (
+            "repos/acme/widget/rules/branches/main?per_page=100&page=1",
+            Ok(serde_json::json!([{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "gate"}]}
+            }])),
+        ),
+        (
+            "repos/acme/widget/branches/main/protection/required_status_checks",
+            Err(403),
+        ),
+    ]);
     assert!(
         branch_requires_status_check(&runner, "acme/widget", "main", "gate")
             .await
             .unwrap()
     );
     assert_eq!(runner.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn required_checks_paginates_rulesets_and_propagates_later_page_failure() {
+    let page1_rules: Vec<Value> = (0..REST_PER_PAGE)
+        .map(|i| serde_json::json!({"type": "deletion", "id": i}))
+        .collect();
+    let runner = FakeRunner::routed(vec![
+        (
+            "repos/acme/widget/rules/branches/main?per_page=100&page=1",
+            Ok(Value::Array(page1_rules.clone())),
+        ),
+        (
+            "repos/acme/widget/rules/branches/main?per_page=100&page=2",
+            Ok(serde_json::json!([{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "gate"}]}
+            }])),
+        ),
+    ]);
+    assert!(
+        branch_requires_status_check(&runner, "acme/widget", "main", "gate")
+            .await
+            .unwrap()
+    );
+    assert_eq!(runner.calls.lock().unwrap().len(), 2);
+
+    let failing_page2 = FakeRunner::routed(vec![
+        (
+            "repos/acme/widget/rules/branches/main?per_page=100&page=1",
+            Ok(Value::Array(page1_rules)),
+        ),
+        ("repos/acme/widget/rules/branches/main?per_page=100&page=2", Err(500)),
+        (
+            "repos/acme/widget/branches/main/protection/required_status_checks",
+            Err(404),
+        ),
+    ]);
+    assert!(
+        branch_requires_status_check(&failing_page2, "acme/widget", "main", "gate")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn required_checks_fail_closed_on_permission_errors() {
+    let classic_runner = FakeRunner::routed(vec![
+        (
+            "repos/acme/widget/rules/branches/main?per_page=100&page=1",
+            Ok(serde_json::json!([])),
+        ),
+        (
+            "repos/acme/widget/branches/main/protection/required_status_checks",
+            Ok(serde_json::json!({"checks": [{"context": "gate", "app_id": 1}]})),
+        ),
+    ]);
+    assert!(
+        branch_requires_status_check(&classic_runner, "acme/widget", "main", "gate")
+            .await
+            .unwrap()
+    );
+    assert_eq!(classic_runner.calls.lock().unwrap().len(), 2);
+
+    let mut runner = FakeRunner::new(serde_json::json!([]));
     runner.status = Some(403);
     assert!(
         branch_requires_status_check(&runner, "acme/widget", "main", "gate")
@@ -161,6 +303,35 @@ async fn required_checks_fail_closed_on_permission_errors() {
         !branch_requires_status_check(&runner, "acme/widget", "main", "gate")
             .await
             .unwrap()
+    );
+
+    let classic_403_unconfirmed = FakeRunner::routed(vec![
+        (
+            "repos/acme/widget/rules/branches/main?per_page=100&page=1",
+            Ok(serde_json::json!([])),
+        ),
+        (
+            "repos/acme/widget/branches/main/protection/required_status_checks",
+            Err(403),
+        ),
+    ]);
+    assert!(
+        branch_requires_status_check(&classic_403_unconfirmed, "acme/widget", "main", "gate")
+            .await
+            .is_err()
+    );
+
+    let rules_403_unconfirmed = FakeRunner::routed(vec![
+        ("repos/acme/widget/rules/branches/main?per_page=100&page=1", Err(403)),
+        (
+            "repos/acme/widget/branches/main/protection/required_status_checks",
+            Err(404),
+        ),
+    ]);
+    assert!(
+        branch_requires_status_check(&rules_403_unconfirmed, "acme/widget", "main", "gate")
+            .await
+            .is_err()
     );
 }
 

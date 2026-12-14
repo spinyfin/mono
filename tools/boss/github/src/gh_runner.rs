@@ -468,37 +468,102 @@ pub async fn post_commit_status(
         .map_err(|err| anyhow!("GitHub commit status POST {path} failed: {}", err.message))
 }
 
+const REST_PER_PAGE: usize = 100;
+const MAX_REST_PAGES: usize = 100;
+
 /// Read the latest GitHub commit status state for `context` on `(owner_repo, sha)`.
+/// Pages until `context` is found or coverage is complete, failing closed on any
+/// page error or missing `statuses` array.
 pub async fn read_commit_status_state(
     runner: &dyn GhRunner,
     owner_repo: &str,
     sha: &str,
     context: &str,
 ) -> Result<Option<String>> {
-    let path = format!("repos/{owner_repo}/commits/{sha}/status");
-    let response = runner
-        .rest_get(&path, None)
-        .await
-        .map_err(|err| anyhow!("GitHub commit status GET {path} failed: {}", err.message))?;
-    Ok(response
-        .body
-        .get("statuses")
-        .and_then(Value::as_array)
-        .and_then(|statuses| {
-            statuses.iter().find(|entry| {
-                entry
-                    .get("context")
-                    .and_then(Value::as_str)
-                    .is_some_and(|ctx| ctx == context)
-            })
-        })
-        .and_then(|entry| entry.get("state").and_then(Value::as_str))
-        .map(str::to_owned))
+    let base_path = format!("repos/{owner_repo}/commits/{sha}/status");
+    let mut seen: usize = 0;
+    for page in 1..=MAX_REST_PAGES {
+        let path = format!("{base_path}?per_page={REST_PER_PAGE}&page={page}");
+        let response = runner
+            .rest_get(&path, None)
+            .await
+            .map_err(|err| anyhow!("GitHub commit status GET {path} failed: {}", err.message))?;
+        let statuses = response
+            .body
+            .get("statuses")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("GitHub commit status GET {path} is missing `statuses` array"))?;
+        if let Some(entry) = statuses.iter().find(|entry| {
+            entry
+                .get("context")
+                .and_then(Value::as_str)
+                .is_some_and(|ctx| ctx == context)
+        }) {
+            let state = entry
+                .get("state")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("GitHub commit status GET {path} omitted `state` for `{context}`"))?;
+            return Ok(Some(state.to_owned()));
+        }
+        seen += statuses.len();
+        let total_count = response.body.get("total_count").and_then(Value::as_u64);
+        if statuses.is_empty() {
+            if let Some(total) = total_count
+                && (seen as u64) < total
+            {
+                anyhow::bail!(
+                    "GitHub commit status GET {path} returned empty page before reaching total_count={total} (seen {seen})"
+                );
+            }
+            return Ok(None);
+        }
+        match total_count {
+            Some(total) if seen as u64 >= total => return Ok(None),
+            Some(_) => {}
+            None if statuses.len() < REST_PER_PAGE => return Ok(None),
+            None => {}
+        }
+    }
+    Err(anyhow!(
+        "GitHub commit status GET {base_path} exceeded {MAX_REST_PAGES} pages without completing"
+    ))
+}
+
+async fn branch_rules_requires_status_check(
+    runner: &dyn GhRunner,
+    owner_repo: &str,
+    encoded_branch: &str,
+    context: &str,
+) -> Result<bool> {
+    let base_path = format!("repos/{owner_repo}/rules/branches/{encoded_branch}");
+    for page in 1..=MAX_REST_PAGES {
+        let path = format!("{base_path}?per_page={REST_PER_PAGE}&page={page}");
+        let response = match runner.rest_get(&path, None).await {
+            Ok(response) => response,
+            Err(err) if page == 1 && err.http_status == Some(404) => return Ok(false),
+            Err(err) => return Err(anyhow!("GitHub branch rules read {path} failed: {}", err.message)),
+        };
+        let rules = response
+            .body
+            .as_array()
+            .ok_or_else(|| anyhow!("GitHub branch rules read {path} returned non-array JSON"))?;
+        if branch_rules_json_requires_check(&response.body, context) {
+            return Ok(true);
+        }
+        if rules.len() < REST_PER_PAGE {
+            return Ok(false);
+        }
+    }
+    Err(anyhow!(
+        "GitHub branch rules read {base_path} exceeded {MAX_REST_PAGES} pages without completing"
+    ))
 }
 
 /// Check whether `context` is configured as a required status check on
-/// `(owner_repo, branch)` via either classic branch protection or repository
-/// rulesets. Returns `Err` when GitHub cannot be read (fail closed).
+/// `(owner_repo, branch)` via either repository rulesets or classic branch
+/// protection. Queries rulesets first so a 403 on classic branch protection
+/// does not block a readable ruleset match; returns `Err` when the context is
+/// unconfirmed and either read failed with a non-404 status (fail closed).
 pub async fn branch_requires_status_check(
     runner: &dyn GhRunner,
     owner_repo: &str,
@@ -506,28 +571,31 @@ pub async fn branch_requires_status_check(
     context: &str,
 ) -> Result<bool> {
     let branch = crate::trees::encode_repo_path(branch).replace("/", "%2F");
+    let rules_err = match branch_rules_requires_status_check(runner, owner_repo, &branch, context).await {
+        Ok(true) => return Ok(true),
+        Ok(false) => None,
+        Err(err) => Some(err),
+    };
+
     let protection_path = format!("repos/{owner_repo}/branches/{branch}/protection/required_status_checks");
-    match runner.rest_get(&protection_path, None).await {
+    let protection_err = match runner.rest_get(&protection_path, None).await {
         Ok(response) => {
             if required_checks_json_contains(&response.body, context) {
                 return Ok(true);
             }
+            None
         }
-        Err(err) if err.http_status == Some(404) => {}
-        Err(err) => {
-            return Err(anyhow!(
-                "GitHub required status checks read {protection_path} failed: {}",
-                err.message
-            ));
-        }
-    }
+        Err(err) if err.http_status == Some(404) => None,
+        Err(err) => Some(anyhow!(
+            "GitHub required status checks read {protection_path} failed: {}",
+            err.message
+        )),
+    };
 
-    let rules_path = format!("repos/{owner_repo}/rules/branches/{branch}");
-    match runner.rest_get(&rules_path, None).await {
-        Ok(response) => Ok(branch_rules_json_requires_check(&response.body, context)),
-        Err(err) if err.http_status == Some(404) => Ok(false),
-        Err(err) => Err(anyhow!("GitHub branch rules read {rules_path} failed: {}", err.message)),
+    if let Some(err) = rules_err.or(protection_err) {
+        return Err(err);
     }
+    Ok(false)
 }
 
 fn required_checks_json_contains(body: &Value, context: &str) -> bool {
@@ -577,50 +645,24 @@ pub struct PrRepositoryIdentity {
 /// `head.repo.full_name`, `base.ref`, `base.repo.default_branch`, and SHAs).
 /// Fails closed if any required identity field is missing.
 pub async fn fetch_pr_repository_identity(pr_url: &str) -> Result<PrRepositoryIdentity> {
-    let (owner, repo, number) = crate::pr_url::parse_pr_url_parts(pr_url)
-        .ok_or_else(|| anyhow!("PR identity capture requires a canonical GitHub PR URL, got `{pr_url}`"))?;
-    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
-    let output = gh_output(&["api", "-H", "Cache-Control: no-cache", &endpoint]).await?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "`gh api {endpoint}` failed (exit {:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim(),
-        );
-    }
-    let value: Value =
-        serde_json::from_slice(&output.stdout).with_context(|| format!("failed to parse `gh api {endpoint}` JSON"))?;
+    let value = crate::pr_files::fetch_pr_rest_resource(pr_url).await?;
     parse_pr_repository_identity(&value)
 }
 
 pub fn parse_pr_repository_identity(value: &Value) -> Result<PrRepositoryIdentity> {
-    let required = |pointer: &str| -> Result<String> {
-        value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!("PR metadata is missing required `{pointer}`"))
-    };
+    let core = crate::pr_files::parse_pr_core_identity(value)?;
     Ok(PrRepositoryIdentity::builder()
-        .number(
-            value
-                .get("number")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| anyhow!("PR metadata is missing required `number`"))?,
-        )
-        .base_repository(required("/base/repo/full_name")?)
-        .head_repository(required("/head/repo/full_name")?)
-        .base_ref_name(required("/base/ref")?)
-        .base_default_branch(required("/base/repo/default_branch")?)
-        .base_sha(required("/base/sha")?)
-        .head_sha(required("/head/sha")?)
-        .changed_files(
-            value
-                .get("changed_files")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| anyhow!("PR metadata is missing required `changed_files`"))?,
-        )
+        .number(core.number)
+        .base_repository(core.base_repository)
+        .head_repository(core.head_repository)
+        .base_ref_name(crate::pr_files::required_pr_metadata_str(value, "/base/ref")?)
+        .base_default_branch(crate::pr_files::required_pr_metadata_str(
+            value,
+            "/base/repo/default_branch",
+        )?)
+        .base_sha(core.base_sha)
+        .head_sha(core.head_sha)
+        .changed_files(core.changed_files)
         .build())
 }
 

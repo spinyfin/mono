@@ -90,17 +90,25 @@ pub async fn fetch_pr_changed_files(pr_url: &str) -> Result<Vec<String>> {
     Ok(parse_changed_file_paths(&root))
 }
 
-/// Fetch canonical comparison metadata for a PR through the same `gh`
-/// transport used elsewhere in Boss. A missing fork head repository or any
-/// missing SHA is an error: source collection must not fall back to the
-/// mutable base repository or branch tip.
-///
-/// Sends `Cache-Control: no-cache` to request revalidation of the pulls response.
-/// Completion capture cross-checks `head.sha` against the delivered revision
-/// head or the live head from the head-ref fetch before pinning a packet.
-pub async fn fetch_pr_comparison_metadata(pr_url: &str) -> Result<PrComparisonMetadata> {
+/// Shared core identity fields extracted from GitHub's pull request REST
+/// resource (`repos/{owner}/{repo}/pulls/{number}`).
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+pub(crate) struct PrCoreIdentity {
+    pub number: u64,
+    pub base_repository: String,
+    pub head_repository: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub changed_files: u64,
+}
+
+/// Fetch the raw pull request REST resource (`repos/{owner}/{repo}/pulls/{number}`)
+/// through the shared `gh` transport with `Cache-Control: no-cache` so callers
+/// share one freshness and fail-closed boundary.
+pub(crate) async fn fetch_pr_rest_resource(pr_url: &str) -> Result<Value> {
     let (owner, repo, number) = parse_pr_url_parts(pr_url)
-        .with_context(|| format!("PR source capture requires a canonical GitHub PR URL, got `{pr_url}`"))?;
+        .with_context(|| format!("PR metadata capture requires a canonical GitHub PR URL, got `{pr_url}`"))?;
     let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
     let output = gh_output(&["api", "-H", "Cache-Control: no-cache", &endpoint]).await?;
     if !output.status.success() {
@@ -110,8 +118,49 @@ pub async fn fetch_pr_comparison_metadata(pr_url: &str) -> Result<PrComparisonMe
             String::from_utf8_lossy(&output.stderr).trim(),
         );
     }
-    let value: Value =
-        serde_json::from_slice(&output.stdout).with_context(|| format!("failed to parse `gh api {endpoint}` JSON"))?;
+    serde_json::from_slice(&output.stdout).with_context(|| format!("failed to parse `gh api {endpoint}` JSON"))
+}
+
+/// Extract a required non-empty string field at JSON pointer `pointer` from a
+/// PR REST payload.
+pub(crate) fn required_pr_metadata_str(value: &Value, pointer: &str) -> Result<String> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .with_context(|| format!("PR metadata is missing required `{pointer}`"))
+}
+
+/// Parse the required core identity fields shared by comparison metadata and
+/// repository identity projections.
+pub(crate) fn parse_pr_core_identity(value: &Value) -> Result<PrCoreIdentity> {
+    Ok(PrCoreIdentity {
+        number: value
+            .get("number")
+            .and_then(Value::as_u64)
+            .context("PR metadata is missing required `number`")?,
+        base_repository: required_pr_metadata_str(value, "/base/repo/full_name")?,
+        head_repository: required_pr_metadata_str(value, "/head/repo/full_name")?,
+        base_sha: required_pr_metadata_str(value, "/base/sha")?,
+        head_sha: required_pr_metadata_str(value, "/head/sha")?,
+        changed_files: value
+            .get("changed_files")
+            .and_then(Value::as_u64)
+            .context("PR metadata is missing required `changed_files`")?,
+    })
+}
+
+/// Fetch canonical comparison metadata for a PR through the same `gh`
+/// transport used elsewhere in Boss. A missing fork head repository or any
+/// missing SHA is an error: source collection must not fall back to the
+/// mutable base repository or branch tip.
+///
+/// Sends `Cache-Control: no-cache` to request revalidation of the pulls response.
+/// Completion capture cross-checks `head.sha` against the delivered revision
+/// head or the live head from the head-ref fetch before pinning a packet.
+pub async fn fetch_pr_comparison_metadata(pr_url: &str) -> Result<PrComparisonMetadata> {
+    let value = fetch_pr_rest_resource(pr_url).await?;
     parse_pr_comparison_metadata(&value)
 }
 
@@ -174,30 +223,17 @@ pub async fn fetch_complete_pr_commit_inventory(repository: &str, number: u64) -
 
 /// Strict pure parser for the PR metadata contract used by source capture.
 pub fn parse_pr_comparison_metadata(value: &Value) -> Result<PrComparisonMetadata> {
-    let string = |pointer: &str| {
-        value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .with_context(|| format!("PR metadata is missing required `{pointer}`"))
-    };
+    let core = parse_pr_core_identity(value)?;
     Ok(PrComparisonMetadata {
-        number: value
-            .get("number")
-            .and_then(Value::as_u64)
-            .context("PR metadata is missing required `number`")?,
-        title: string("/title")?,
+        number: core.number,
+        title: required_pr_metadata_str(value, "/title")?,
         body: value.get("body").and_then(Value::as_str).map(str::to_owned),
-        base_repository: string("/base/repo/full_name")?,
-        head_repository: string("/head/repo/full_name")?,
-        head_ref_name: string("/head/ref")?,
-        base_sha: string("/base/sha")?,
-        head_sha: string("/head/sha")?,
-        changed_files: value
-            .get("changed_files")
-            .and_then(Value::as_u64)
-            .context("PR metadata is missing required `changed_files`")?,
+        base_repository: core.base_repository,
+        head_repository: core.head_repository,
+        head_ref_name: required_pr_metadata_str(value, "/head/ref")?,
+        base_sha: core.base_sha,
+        head_sha: core.head_sha,
+        changed_files: core.changed_files,
     })
 }
 
