@@ -399,7 +399,6 @@ impl CiLogReader for GithubActionsLogReader {
     }
 
     async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
-        boss_github::check_github_traffic_allowed()?;
         let repo = self
             .repository
             .as_deref()
@@ -430,7 +429,6 @@ impl CiLogReader for GithubActionsLogReader {
     }
 
     async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
-        boss_github::check_github_traffic_allowed()?;
         let repo = self
             .repository
             .as_deref()
