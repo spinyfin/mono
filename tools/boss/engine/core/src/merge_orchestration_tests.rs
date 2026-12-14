@@ -148,9 +148,19 @@ fn absent_required_checks_are_distinct_from_unreadable_checks() {
         .unwrap()
         .is_empty()
     );
+    assert!(matches!(
+        parse_required_checks(b"", b"HTTP 502").unwrap_err().downcast_ref::<MergeFailure>(),
+        Some(MergeFailure::NotAnswered(detail)) if detail.to_ascii_lowercase().contains("http 502")
+    ));
     assert!(parse_required_checks(b"", b"no checks reported").unwrap().is_empty());
     assert_eq!(
         parse_required_checks(b"", b"garbled required-check payload")
+            .unwrap_err()
+            .downcast_ref::<MergeFailure>(),
+        Some(&MergeFailure::RequiredChecksUnconfirmed)
+    );
+    assert_eq!(
+        parse_required_checks(b"not JSON", b"")
             .unwrap_err()
             .downcast_ref::<MergeFailure>(),
         Some(&MergeFailure::RequiredChecksUnconfirmed)
