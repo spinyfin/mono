@@ -22,7 +22,9 @@ pin and already occupies that name.
 `boss.patch` also stamps the adapter version and makes
 `CodexSubagentEventRouter.wait()` return `"settled"` immediately, matching
 the standard subagent router, so native subagent rows can stay without
-holding `session/prompt` open. Spawn and state reporting are unchanged.
+holding `session/prompt` open. Successful prompt cleanup preserves running
+children; cancellation, failure, session close and app-server loss still
+terminate them.
 
 The `adapter` target compiles upstream's `src/index.ts` with Bun, disabling
 project dotenv and bunfig autoload as upstream does. Compilation requires
@@ -33,7 +35,8 @@ the bundled Claude adapter.
 The signed adapter smoke test verifies ad-hoc signing with the installer's
 adapter JIT entitlements, re-signs `codex-cli` and `codex-code-mode-host`
 with `codex-cli.entitlements` (JIT and unsigned executable memory) and
-launches the host, checks the patched version, ACP `initialize` /
+checks host startup only (without creating a V8 isolate or exercising JIT).
+It checks the patched version, ACP `initialize` /
 `session/new` without a production login, waits for a `session/close`
 JSON-RPC result, and then requires exit 0 with no `shutdown_timed_out`.
 

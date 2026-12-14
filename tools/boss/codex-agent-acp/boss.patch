@@ -143,3 +143,81 @@ diff --git a/src/subagents/CodexSubagentEventRouter.ts b/src/subagents/CodexSuba
          return "settled";
      }
  
+diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
+--- a/src/CodexAcpServer.ts
++++ b/src/CodexAcpServer.ts
+@@ -2768,7 +2768,7 @@
+             }
+             closeGeneration = this.bumpSessionGeneration(params.sessionId);
+             if (sessionState) {
+-                if (sessionState.subagents instanceof StandardSubagentEventRouter) await sessionState.subagents.finishOutstanding("disconnected");
++                await sessionState.subagents.finishOutstanding("disconnected");
+                 await sessionState.asyncTasks.finishAll("stopped");
+             }
+             await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
+@@ -3141,7 +3141,7 @@
+             // `turn/completed` ever arrives for it.
+             const previousClient = this.codexAcpClient;
+             for (const session of this.sessions.values()) {
+-                if (session.subagents instanceof StandardSubagentEventRouter) await session.subagents.finishOutstanding("disconnected");
++                await session.subagents.finishOutstanding("disconnected");
+             }
+             apply(replacement);
+             if (this.initializeRequest === null) {
+@@ -3359,7 +3359,7 @@
+                         void this.reportCodexTurnState(session.sessionId, {state: "unknown"})
+                             .then(() => { if (stoppedId !== undefined) this.releaseRuntimeTurn(session.sessionId, stoppedId); });
+                     }
+-                    if (session.subagents instanceof StandardSubagentEventRouter) {
++                    {
+                         session.subagentTransition = session.subagents.finishOutstanding("disconnected")
+                             .catch(error => logger.error("Failed to report child observability loss", error));
+                         session.subagents = this.createSubagentRouter(session.sessionId);
+@@ -6064,6 +6064,7 @@
+         let agentFileChangeReportTurnId: string | null = null;
+         let agentFileChangeReportUnavailableReason: AgentFileChangeReportUnavailableReason = "providerError";
+         let promptWasCancelled = false;
++        let promptSucceeded = false;
+         let recoverableSessionFailure = sessionState.sessionFailure;
+         // v1 does not report the client's own prompt, so its cursor lies after the entity before it. That
+         // entity is taken now, before any output of this prompt.
+@@ -6581,6 +6582,7 @@
+             // A predicted follow-up comes after the answer and is skipped in plan mode.
+             if (turnCompleted.turn.status === "completed" && sessionState.collaborationMode !== PLAN_COLLABORATION_MODE) sessionState.promptSuggestions?.onTurnCompleted(sessionState.sessionId, turnCompleted.turn.id);
+ 
++            promptSucceeded = turnCompleted.turn.status === "completed";
+             return {
+                 stopReason: "end_turn",
+                 usage: this.buildPromptUsage(sessionState),
+@@ -6639,10 +6641,10 @@
+             promptNotificationsActive = false;
+             try {
+                 await promptClient.waitForSessionNotifications(params.sessionId);
+-                await eventHandler?.finishOutstandingNativeSubagents(
++                await eventHandler?.finishPromptSubagents(
+                     promptWasCancelled || activePrompt.signal.aborted || this.sessionIsClosing(params.sessionId)
+                         ? "cancelled"
+-                        : "failed",
++                        : promptSucceeded ? "completed" : "failed",
+                 );
+             } catch (error) {
+                 logger.error("Failed to publish terminal compaction or subagent state during prompt cleanup", error);
+diff --git a/src/CodexEventHandler.ts b/src/CodexEventHandler.ts
+--- a/src/CodexEventHandler.ts
++++ b/src/CodexEventHandler.ts
+@@ -555,6 +555,15 @@
+     async waitForNativeSubagents(signal: AbortSignal): Promise<void> {
+         if (await this.subagents.wait(signal) === "timed_out") {
+             await this.finishOutstandingNativeSubagents("failed");
++        }
++    }
++
++    /** Successful prompts leave session-scoped children running, but still close compactions. */
++    async finishPromptSubagents(state: "completed" | "cancelled" | "failed"): Promise<void> {
++        if (state === "completed") {
++            await this.finishOutstandingCompactions("failed");
++        } else {
++            await this.finishOutstandingNativeSubagents(state);
+         }
+     }
+ 
