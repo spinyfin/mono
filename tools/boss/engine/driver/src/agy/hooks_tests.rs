@@ -224,10 +224,12 @@ fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload
     let fx = Fixture::new("run-batched-adapter");
     let forwarded = fx.tmp.path().join("forwarded.jsonl");
     // Verify every main() still invokes the forwarder, including denied calls.
-    let quoted = boss_ssh_transport::shell_quote(&forwarded.display().to_string());
+    let quoted = serde_json::to_string(&forwarded.display().to_string()).unwrap();
     write_exec(
         &fx.forwarder(),
-        &format!("#!/bin/sh\ncat >> {quoted}\nprintf '\\n' >> {quoted}\n"),
+        &format!(
+            "#!/usr/bin/env python3\nimport os,sys\npayload=sys.stdin.buffer.read()+b'\\n'\nfd=os.open({quoted},os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\nos.write(fd,payload)\nos.close(fd)\n"
+        ),
     );
     fx.install(WorkerKind::Standard);
     let payloads: Vec<_> = ["pwd", "sudo -n true", "pwd"]
@@ -254,7 +256,8 @@ fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "denied call did not forward a call-scoped close in time"
+            "denied call did not forward a call-scoped close in time: {:?}",
+            fs::read_to_string(&forwarded)
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
