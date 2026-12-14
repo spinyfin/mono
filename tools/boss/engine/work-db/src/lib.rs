@@ -513,6 +513,8 @@ pub struct WorkDb {
     /// `BOSS_REVIEW_POOL_SIZE`); defaults to the compile-time pool size.
     #[builder(default = boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE)]
     review_pool_size: usize,
+    #[builder(default = true)]
+    design_plan_completion_gate: bool,
     engine_build_identity: Option<String>,
     /// Present only when the database is in-memory (path == ":memory:").
     memory: Option<InMemoryAnchor>,
@@ -570,6 +572,7 @@ impl Clone for WorkDb {
             path: self.path.clone(),
             pr_state_checker: Arc::clone(&self.pr_state_checker),
             review_pool_size: self.review_pool_size,
+            design_plan_completion_gate: self.design_plan_completion_gate,
             engine_build_identity: self.engine_build_identity.clone(),
             memory: self.memory.clone(),
             conn: Arc::clone(&self.conn),

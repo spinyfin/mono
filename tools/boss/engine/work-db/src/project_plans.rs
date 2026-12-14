@@ -167,11 +167,13 @@ pub(super) fn refuse_completion_without_plan(
         |row| row.get(0),
     )?;
     Ok(missing.then(|| {
-        "Design completion requires a stored project plan. Run `boss propose project-plan --file <plan.json>`, \
+        format!(
+            "Design completion requires a stored project plan. Run `{boss} propose project-plan --file <plan.json>`, \
          fix any validation errors, then render the same JSON with \
-         `boss propose project-plan --file <plan.json> --render-markdown <breakdown.md>` and use that \
-         output as the design document's final implementation breakdown. Publish the document and retry completion."
-            .to_owned()
+         `{boss} propose project-plan --file <plan.json> --render-markdown <breakdown.md>` and use that \
+         output as the design document's final implementation breakdown. Publish the document and retry completion.",
+            boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION
+        )
     }))
 }
 
@@ -1059,6 +1061,22 @@ pub(crate) fn project_plan_requires_editorial_approval_in_tx(
 type PendingPlanReviewRow = (String, String, String, String, i64, String, i64, Option<String>);
 
 impl WorkDb {
+    /// Snapshot the runtime completion gate for this database handle's operation.
+    /// Clones share storage, but retain their own gate setting.
+    pub fn with_design_plan_completion_gate(mut self, enabled: bool) -> Self {
+        self.design_plan_completion_gate = enabled;
+        self
+    }
+
+    /// Read-only admission check; terminal writes repeat it transactionally.
+    pub fn require_project_plan_for_completion(&self, execution_id: &str) -> Result<()> {
+        if self.design_plan_completion_gate {
+            let conn = self.connect()?;
+            require_complete(&conn, execution_id)?;
+        }
+        Ok(())
+    }
+
     /// Whether `stored` must be approved by editorial review before it may
     /// complete or materialise under the current `background_coordinator` flag.
     pub fn project_plan_requires_editorial_approval(

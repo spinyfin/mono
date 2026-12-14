@@ -1512,14 +1512,19 @@ impl WorkerCompletionHandler {
         // would not answer the same query and would require a second gh call
         // on every review finalize.
         let teardown = self.begin_teardown(&execution.id);
-        let completion = match self.work_db.record_worker_pr_completion(
-            &execution.id,
-            &pr_url,
-            None,
-            None,
-            completion_target,
-            Some(review_verdict),
-        ) {
+        let completion = match self
+            .work_db
+            .as_ref()
+            .clone()
+            .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
+            .record_worker_pr_completion(
+                &execution.id,
+                &pr_url,
+                None,
+                None,
+                completion_target,
+                Some(review_verdict),
+            ) {
             Ok(Some(completion)) => completion,
             Ok(None) => return StopOutcome::AlreadyTerminal,
             Err(err) => {

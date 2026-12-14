@@ -213,13 +213,18 @@ impl WorkerCompletionHandler {
         // this execution terminal-with-a-live-pane without also seeing
         // that its own teardown owns the pane — see `super::teardown`.
         let teardown = self.begin_teardown(&execution.id);
-        let completion = match self.work_db.record_declared_worker_no_op_completion(
-            &execution.id,
-            declaration_id,
-            confirmed_merged_pr.as_deref(),
-            detail,
-            attention,
-        ) {
+        let completion = match self
+            .work_db
+            .as_ref()
+            .clone()
+            .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
+            .record_declared_worker_no_op_completion(
+                &execution.id,
+                declaration_id,
+                confirmed_merged_pr.as_deref(),
+                detail,
+                attention,
+            ) {
             Ok(Some(completion)) => completion,
             Ok(None) => {
                 return match self.work_db.get_execution(&execution.id) {

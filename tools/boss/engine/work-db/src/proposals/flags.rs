@@ -16,6 +16,8 @@ pub struct ProposalApplyFlags {
     pub file_count_small_overage_allowance: bool,
     #[builder(default = true)]
     pub major_deferred_scope_owner_gate: bool,
+    #[builder(default = true)]
+    pub design_plan_completion_gate: bool,
 }
 
 impl Default for ProposalApplyFlags {

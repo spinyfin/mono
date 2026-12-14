@@ -19,12 +19,12 @@ fn successful_design_completion_requires_a_plan_and_can_retry_after_submission()
         let (_dir, db, design, execution) = fixture();
         let rejected = finish(&db, &execution, outcome, "missing");
         assert_eq!(rejected.state, ProposalState::Rejected);
-        assert!(
-            rejected
-                .decision_reason
-                .unwrap()
-                .contains("propose project-plan --file")
+        let reason = rejected.decision_reason.unwrap();
+        assert_eq!(
+            reason.matches(boss_engine_worker_bin::WORKER_BOSS_INVOCATION).count(),
+            2
         );
+        assert!(!reason.contains("`boss propose"));
         assert_eq!(db.execution_run_done_outcome(&execution).unwrap(), None);
         assert_eq!(
             submit(&db, &design, &execution, &plan("Storage"), "plan").state,
@@ -152,4 +152,49 @@ fn design_revision_requires_its_own_parent_plan_not_another_designs() {
         finish(&db, &revision_execution.id, "delivered", "ready").state,
         ProposalState::Applied
     );
+}
+
+#[test]
+fn disabled_plan_gate_allows_successful_declarations_without_a_plan() {
+    for outcome in ["delivered", "no_changes_needed"] {
+        let (_dir, db, design, execution) = fixture();
+        let proposal = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &execution,
+                    work_item_id: &design,
+                    kind: ProposalKind::RunDone,
+                    payload_json: &serde_json::json!({"outcome": outcome, "summary": "Design complete"}).to_string(),
+                    idempotency_key: "disabled-gate",
+                },
+                ProposalApplyFlags::builder().design_plan_completion_gate(false).build(),
+            )
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(proposal.state, ProposalState::Applied);
+    }
+}
+
+#[test]
+fn disabled_plan_gate_allows_terminal_writes_without_a_plan() {
+    for no_op in [false, true] {
+        let (_dir, db, _design, execution) = fixture();
+        let db = db.with_design_plan_completion_gate(false);
+        db.require_project_plan_for_completion(&execution).unwrap();
+        let completion = if no_op {
+            db.record_worker_no_op_completion(&execution, "Already implemented", None)
+        } else {
+            db.record_worker_pr_completion(
+                &execution,
+                "https://github.com/spinyfin/mono/pull/826",
+                None,
+                None,
+                WorkerPrCompletionTarget::InReview,
+                None,
+            )
+        };
+        assert!(completion.unwrap().is_some());
+        assert!(db.get_execution(&execution).unwrap().status.is_terminal());
+    }
 }

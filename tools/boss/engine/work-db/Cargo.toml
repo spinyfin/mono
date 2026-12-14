@@ -10,6 +10,7 @@ test-support = ["dep:libc", "dep:tempfile", "dep:tracing-subscriber", "rusqlite/
 scale_measurements = []
 
 [dependencies]
+boss-engine-worker-bin = { path = "../worker-bin" }
 boss-write-batch = { path = "../write-batch" }
 anyhow = { workspace = true }
 boss-backoff = { path = "../../backoff" }

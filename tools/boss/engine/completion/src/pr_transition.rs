@@ -724,6 +724,25 @@ impl WorkerCompletionHandler {
             }
         }
 
+        // Refuse before admitting reviewers or stamping the contributed head.
+        // The terminal write repeats this check inside its transaction.
+        if !matches!(
+            target,
+            WorkerPrCompletionTarget::Done | WorkerPrCompletionTarget::DoneUnmerged
+        ) && let Err(err) = self
+            .work_db
+            .as_ref()
+            .clone()
+            .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
+            .require_project_plan_for_completion(execution_id)
+        {
+            if err.is::<crate::work::ProjectPlanMissing>() {
+                return self.stop_for_missing_project_plan(execution_id, &err).await;
+            }
+            tracing::error!(execution_id, ?err, "pr completion: failed to check project plan");
+            return StopOutcome::DbError;
+        }
+
         // The commit this run produced, captured before any durable reviewer
         // enqueue or terminalization write. A revision keeps the commit
         // GitHub already confirmed for this run (Stop stamp, or the
@@ -1238,14 +1257,19 @@ impl WorkerCompletionHandler {
         let teardown = self.begin_teardown(execution_id);
 
         let record_started = std::time::Instant::now();
-        let completion = match self.work_db.record_worker_pr_completion(
-            execution_id,
-            &pr_url,
-            pr_head_after.as_deref(),
-            None,
-            effective_target,
-            None,
-        ) {
+        let completion = match self
+            .work_db
+            .as_ref()
+            .clone()
+            .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
+            .record_worker_pr_completion(
+                execution_id,
+                &pr_url,
+                pr_head_after.as_deref(),
+                None,
+                effective_target,
+                None,
+            ) {
             Ok(Some(completion)) => completion,
             Ok(None) => {
                 self.spawn_ci_repair_bandaid_fill(&execution, &pr_url);
