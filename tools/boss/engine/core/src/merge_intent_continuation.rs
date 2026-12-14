@@ -101,6 +101,7 @@ pub(super) async fn dispatch_delta_review_for_head(
                 work_item_id = %intent.work_item_id,
                 intent_id = %intent.id,
                 head_sha = %head,
+                ?err,
                 "merge intent: AI delta review dispatch failed",
             );
         }

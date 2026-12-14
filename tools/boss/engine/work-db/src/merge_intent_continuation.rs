@@ -809,6 +809,7 @@ impl WorkDb {
     pub fn report_merge_intent_delta_review_failure(&self, intent_id: &str, detail: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
         if let Some(intent) = crate::merge_intent::query_intent(&tx, "id = ?1 AND status = 'active'", [intent_id])? {
             if intent.detail.as_deref() == Some(detail) {
                 return Ok(());
@@ -824,8 +825,9 @@ impl WorkDb {
                 "Automatic repair review could not complete",
                 detail,
             )?;
+            crate::board_notifications::stage_task_board_change(&mut pending, &tx, &intent.work_item_id)?;
         }
-        tx.commit()?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
 

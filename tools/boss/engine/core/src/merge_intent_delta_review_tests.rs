@@ -1195,7 +1195,7 @@ async fn background_delta_admission_defers_for_capacity_and_live_work() {
         CreateExecutionInput::builder()
             .work_item_id(&g.candidate.work_item_id)
             .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
+            .status(ExecutionStatus::Running)
             .build(),
     )
     .unwrap();
