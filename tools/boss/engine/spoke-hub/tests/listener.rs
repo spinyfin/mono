@@ -1063,11 +1063,13 @@ async fn push_feature_flags_logs_warning_when_spoke_rejects() {
     .await;
 
     tokio::time::timeout(STEP, push).await.unwrap().unwrap();
-    let recorded = warnings.lock().unwrap();
-    assert!(
-        recorded.iter().any(|line| line.contains("read-only replica dir")),
-        "expected WARN log with spoke rejection reason, got: {recorded:?}"
-    );
+    {
+        let recorded = warnings.lock().unwrap();
+        assert!(
+            recorded.iter().any(|line| line.contains("read-only replica dir")),
+            "expected WARN log with spoke rejection reason, got: {recorded:?}"
+        );
+    }
     hub.stop().await;
 }
 
