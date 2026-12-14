@@ -2277,6 +2277,7 @@ impl WorkDb {
                  pr_mergeable_state     = ?9,
                  pr_merge_state_status  = ?10,
                  pr_head_sha            = ?11,
+                 ci_observed_head_sha   = ?11,
                  pr_updated_at          = COALESCE(?12, pr_updated_at)
              WHERE id = ?1
                AND deleted_at IS NULL
@@ -2288,6 +2289,7 @@ impl WorkDb {
                     OR COALESCE(pr_mergeable_state, '') != ?9
                     OR COALESCE(pr_merge_state_status, '') != COALESCE(?10, '')
                     OR COALESCE(pr_head_sha, '') != COALESCE(?11, '')
+                    OR COALESCE(ci_observed_head_sha, '') != COALESCE(?11, '')
                     OR COALESCE(pr_updated_at, '') != COALESCE(?12, pr_updated_at, ''))",
             params![
                 work_item_id,

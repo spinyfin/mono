@@ -87,6 +87,11 @@ pub struct StuckReport {
     /// after this timestamp. `None` when no recency cutoff was applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_epoch_s: Option<i64>,
+    /// Start of the window (Unix epoch seconds) over which `questions_filed`
+    /// and `questions_filed_by_stuck_kind` were counted. Always populated by
+    /// the engine; `None` only on legacy serialized reports predating this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_since_epoch_s: Option<i64>,
     pub rows: Vec<StuckRow>,
     /// Operator questions filed within the report window.
     pub questions_filed: u64,

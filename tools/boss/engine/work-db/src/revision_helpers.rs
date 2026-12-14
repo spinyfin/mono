@@ -1937,17 +1937,23 @@ fn push_projection_row(task: Task, tasks: &mut Vec<Task>, chores: &mut Vec<Task>
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct TaskCiHeadSnapshot {
+    pr_head_sha: Option<String>,
+    ci_observed_head_sha: Option<String>,
+}
+
 /// Populate `Task::ci_state` from stored merge-poller columns without issuing
 /// any GitHub calls (`tasks.ci_required_state`, `tasks.ci_required_detail`,
-/// `tasks.pr_head_sha`, `tasks.pr_state_polled_at`).
+/// `tasks.pr_head_sha`, `tasks.ci_observed_head_sha`, `tasks.pr_state_polled_at`).
 fn attach_task_ci_state(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
     let heads = load_pr_head_shas_for_ci_state(conn, tasks, chores).unwrap_or_else(|error| {
         tracing::warn!(?error, caller, "could not load pr_head_sha for task ci_state");
         HashMap::new()
     });
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
-        let head_sha = heads.get(card.id.as_str()).cloned();
-        card.ci_state = build_task_ci_state(card, head_sha);
+        let head_snapshot = heads.get(card.id.as_str()).cloned();
+        card.ci_state = build_task_ci_state(card, head_snapshot);
     }
 }
 
@@ -1959,19 +1965,46 @@ fn has_ci_surface(task: &Task, head_sha: Option<&str>) -> bool {
         || head_sha.is_some()
 }
 
-fn build_task_ci_state(task: &Task, head_sha: Option<String>) -> Option<boss_protocol::TaskCiState> {
-    let head_sha = head_sha.and_then(|s| {
+fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
         let trimmed = s.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    });
-    if !has_ci_surface(task, head_sha.as_deref()) {
+    })
+}
+
+fn build_task_ci_state(task: &Task, heads: Option<TaskCiHeadSnapshot>) -> Option<boss_protocol::TaskCiState> {
+    let heads = heads.unwrap_or_default();
+    let pr_head_sha = non_empty_trimmed(heads.pr_head_sha);
+    let ci_observed_head_sha = non_empty_trimmed(heads.ci_observed_head_sha);
+    if !has_ci_surface(task, pr_head_sha.as_deref()) {
         return None;
+    }
+    // Keep state, checks, head_sha, and observed_at bound to one CI poll on
+    // the current PR head. Head-moving writers (`set_pr_status_observation`,
+    // `record_live_pr_head_in_tx`) advance `tasks.pr_head_sha` without polling
+    // CI (and `record_live_pr_head_in_tx` intentionally retains
+    // `ci_required_state = 'fail'` for the merge poller's full-probe path), so
+    // any mismatch between `ci_observed_head_sha` and `pr_head_sha` — or a
+    // cleared `ci_required_state` — means CI for the current head is unknown.
+    let ci_matches_current_head = task.ci_required_state.is_some()
+        && match (pr_head_sha.as_deref(), ci_observed_head_sha.as_deref()) {
+            (Some(current), Some(observed)) => current == observed,
+            (None, None) => true,
+            _ => false,
+        };
+    if !ci_matches_current_head {
+        return Some(
+            boss_protocol::TaskCiState::builder()
+                .state(boss_protocol::TaskCiOverallState::Unknown)
+                .checks(Vec::new())
+                .build(),
+        );
     }
     Some(
         boss_protocol::TaskCiState::builder()
             .state(normalize_ci_overall_state(task.ci_required_state.as_deref()))
             .checks(parse_stored_ci_checks(task.ci_required_detail.as_deref()))
-            .maybe_head_sha(head_sha)
+            .maybe_head_sha(ci_observed_head_sha)
             .maybe_observed_at(format_ci_observed_at(task.pr_state_polled_at.as_deref()))
             .build(),
     )
@@ -2044,7 +2077,7 @@ fn load_pr_head_shas_for_ci_state(
     conn: &Connection,
     tasks: &[Task],
     chores: &[Task],
-) -> Result<HashMap<String, String>> {
+) -> Result<HashMap<String, TaskCiHeadSnapshot>> {
     let ids: Vec<&str> = tasks
         .iter()
         .chain(chores)
@@ -2059,19 +2092,31 @@ fn load_pr_head_shas_for_ci_state(
     {
         return Ok(HashMap::new());
     }
-    let mut statement = conn.prepare(
-        "SELECT t.id, NULLIF(TRIM(t.pr_head_sha), '')
+    let has_ci_observed_head = crate::schema_init::table_has_column(conn, "tasks", "ci_observed_head_sha")?;
+    let sql = if has_ci_observed_head {
+        "SELECT t.id, NULLIF(TRIM(t.pr_head_sha), ''), NULLIF(TRIM(t.ci_observed_head_sha), '')
          FROM json_each(?1) wanted
-         JOIN tasks t ON t.id = wanted.value",
-    )?;
+         JOIN tasks t ON t.id = wanted.value"
+    } else {
+        "SELECT t.id, NULLIF(TRIM(t.pr_head_sha), ''), NULL
+         FROM json_each(?1) wanted
+         JOIN tasks t ON t.id = wanted.value"
+    };
+    let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map([serde_json::to_string(&ids)?], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            TaskCiHeadSnapshot {
+                pr_head_sha: row.get(1)?,
+                ci_observed_head_sha: row.get(2)?,
+            },
+        ))
     })?;
     let mut result = HashMap::new();
     for row in rows {
-        let (id, head) = row?;
-        if let Some(head) = head {
-            result.insert(id, head);
+        let (id, snapshot) = row?;
+        if snapshot.pr_head_sha.is_some() || snapshot.ci_observed_head_sha.is_some() {
+            result.insert(id, snapshot);
         }
     }
     Ok(result)

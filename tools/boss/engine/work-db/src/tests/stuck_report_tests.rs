@@ -314,6 +314,48 @@ fn questions_keep_their_filed_classification_after_answer_and_state_changes() {
 }
 
 #[test]
+fn bare_stuck_report_without_time_flags_counts_recent_week_questions() {
+    let db = WorkDb::open(temp_db_path("stuck-bare-question-window")).unwrap();
+    let timestamp = now();
+    let (_, recent_id, recent_exec) = make_waiting_human_chore(&db, "Recent question");
+    let (_, old_id, old_exec) = make_waiting_human_chore(&db, "Old question");
+    let q = question();
+    crate::pr_flow::insert_question(&db.connect().unwrap(), &recent_exec, "proposal", &q).unwrap();
+    db.record_worker_awaiting_operator_answer(&recent_exec, "decision", &q)
+        .unwrap();
+    crate::pr_flow::insert_question(&db.connect().unwrap(), &old_exec, "proposal", &q).unwrap();
+    db.record_worker_awaiting_operator_answer(&old_exec, "decision", &q)
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET created_at = ?2 WHERE work_item_id = ?1",
+        params![recent_id, (timestamp - 3_600).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET created_at = ?2 WHERE work_item_id = ?1",
+        params![old_id, (timestamp - 8 * 86_400).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Bare report (`minimum_age_secs = 0`, `entered_since_epoch_s = None`):
+    // rows remain unfiltered while questions use the default 7-day window
+    // rather than a 0-second window.
+    let report = db
+        .stuck_report_filtered(0, None, timestamp, &observed_live_pid)
+        .unwrap();
+    assert_eq!(report.minimum_age_secs, 0);
+    assert_eq!(report.since_epoch_s, None);
+    assert_eq!(
+        report.question_since_epoch_s,
+        Some(timestamp - crate::stuck_report::DEFAULT_QUESTION_WINDOW_SECS)
+    );
+    assert_eq!(report.questions_filed, 1);
+    assert_eq!(report.questions_filed_by_stuck_kind["S8_operator_question"], 1);
+}
+
+#[test]
 fn waiting_human_age_tracks_execution_transition_and_live_work_is_excluded() {
     let db = WorkDb::open(temp_db_path("stuck-human-transition")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Human transition");

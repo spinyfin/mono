@@ -118,7 +118,8 @@ async fn dispatch_stuck_since_excludes_items_stuck_or_parked_before_cutoff() -> 
     )?;
     drop(conn);
 
-    // Without `--since`, all three items appear.
+    // Without `--since`, all three items appear and question_since_epoch_s
+    // reflects the default 7-day question window (not a 0s window).
     let all_out = run_bossctl(engine.socket_str(), &["dispatch", "stuck"]).await;
     assert!(
         all_out.status.success(),
@@ -126,6 +127,9 @@ async fn dispatch_stuck_since_excludes_items_stuck_or_parked_before_cutoff() -> 
         String::from_utf8_lossy(&all_out.stderr)
     );
     let all_json: serde_json::Value = serde_json::from_slice(&all_out.stdout)?;
+    let generated_at = all_json["generated_at_epoch_s"].as_i64().unwrap();
+    let question_since = all_json["question_since_epoch_s"].as_i64().unwrap();
+    assert_eq!(generated_at - question_since, 7 * 86_400);
     let all_ids: Vec<&str> = all_json["rows"]
         .as_array()
         .unwrap()

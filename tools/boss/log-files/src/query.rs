@@ -298,7 +298,9 @@ fn json_number_u128(v: &Value) -> Option<u128> {
 /// Parse a `--since` / `--until` value into epoch milliseconds.
 ///
 /// Accepts:
-/// - relative offsets: `30s`, `15m`, `6h`, `2d` (measured back/forward from `now_ms`)
+/// - relative offsets: one or more `<digits><unit>` terms with units `s`, `m`,
+///   `h`, `d`, `w` (case-insensitive, e.g. `30s`, `15m`, `6h`, `2d`, `2w`,
+///   `1h30m`), measured back/forward from `now_ms`
 /// - absolute RFC3339: `2026-07-26T06:20:00Z`, `2026-07-26T06:20:00+00:00`
 /// - absolute date `YYYY-MM-DD`:
 ///   - for `--since` (`date_end_of_day = false`): UTC start of that day (`T00:00:00Z`)
@@ -314,24 +316,8 @@ pub fn parse_time_spec(value: &str, now_ms: u128, relative_is_past: bool, date_e
         bail!("empty time value");
     }
 
-    // Relative: number + unit suffix.
-    if let Some(last) = value.chars().last()
-        && matches!(last, 's' | 'm' | 'h' | 'd')
-        && value.len() >= 2
-        && value[..value.len() - 1].chars().all(|c| c.is_ascii_digit())
-    {
-        let digits = &value[..value.len() - 1];
-        let count: u128 = digits
-            .parse()
-            .with_context(|| format!("invalid relative time `{value}`"))?;
-        let unit_ms: u128 = match last {
-            's' => 1_000,
-            'm' => 60_000,
-            'h' => 3_600_000,
-            'd' => 86_400_000,
-            _ => unreachable!(),
-        };
-        let delta = count.saturating_mul(unit_ms);
+    // Relative: one or more `<digits><unit>` terms (`30m`, `2w`, `1h30m`).
+    if let Some(delta) = parse_relative_duration_ms(value)? {
         return Ok(if relative_is_past {
             now_ms.saturating_sub(delta)
         } else {
@@ -364,8 +350,41 @@ pub fn parse_time_spec(value: &str, now_ms: u128, relative_is_past: bool, date_e
 
     // RFC3339 / ISO-8601.
     parse_rfc3339_to_epoch_ms(value).with_context(|| {
-        format!("invalid time `{value}`: expected relative (30m/6h/2d), RFC3339, YYYY-MM-DD, or epoch integer")
+        format!("invalid time `{value}`: expected relative (30m/6h/2d/2w), RFC3339, YYYY-MM-DD, or epoch integer")
     })
+}
+
+/// Parse a compact relative duration (one or more `<digits><unit>` terms with
+/// units `s`, `m`, `h`, `d`, `w`, case-insensitive) into milliseconds.
+/// Returns `Ok(None)` when `value` does not have the compact-duration shape so
+/// callers can fall through to epoch/date/RFC3339 parsing.
+fn parse_relative_duration_ms(value: &str) -> Result<Option<u128>> {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut total: u128 = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start == i || i >= bytes.len() {
+            return Ok(None);
+        }
+        let unit_ms: u128 = match bytes[i].to_ascii_lowercase() {
+            b's' => 1_000,
+            b'm' => 60_000,
+            b'h' => 3_600_000,
+            b'd' => 86_400_000,
+            b'w' => 604_800_000,
+            _ => return Ok(None),
+        };
+        let count: u128 = value[start..i]
+            .parse()
+            .with_context(|| format!("invalid relative time `{value}`"))?;
+        total = total.saturating_add(count.saturating_mul(unit_ms));
+        i += 1;
+    }
+    Ok(Some(total))
 }
 
 /// Wall-clock now as epoch milliseconds.
@@ -551,6 +570,9 @@ mod tests {
         let now = 10_000_000_000_u128;
         assert_eq!(parse_time_spec("30m", now, true, false).unwrap(), now - 30 * 60_000);
         assert_eq!(parse_time_spec("2h", now, true, false).unwrap(), now - 2 * 3_600_000);
+        assert_eq!(parse_time_spec("24H", now, true, false).unwrap(), now - 24 * 3_600_000);
+        assert_eq!(parse_time_spec("2W", now, true, false).unwrap(), now - 2 * 604_800_000);
+        assert_eq!(parse_time_spec("1h30m", now, true, false).unwrap(), now - 90 * 60_000);
         assert_eq!(parse_time_spec("15s", now, false, false).unwrap(), now + 15_000);
         assert_eq!(
             parse_time_spec("1700000000", now, true, false).unwrap(),
@@ -560,6 +582,8 @@ mod tests {
             parse_time_spec("1700000000000", now, true, false).unwrap(),
             1_700_000_000_000
         );
+        assert!(parse_time_spec("2026-02-30", now, true, false).is_err());
+        assert!(parse_time_spec("-5m", now, true, false).is_err());
     }
 
     #[test]

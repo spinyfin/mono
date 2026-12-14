@@ -277,6 +277,210 @@ async fn task_and_chore_show_expose_engine_ci_state_without_github_calls() -> Re
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_state_does_not_attribute_prior_head_checks_after_head_moving_writers() -> Result<()> {
+    struct AlwaysOpenPr;
+    impl boss_engine::work::PrStateChecker for AlwaysOpenPr {
+        fn check(&self, _pr_url: &str) -> Result<boss_engine::work::PrOpenState> {
+            Ok(boss_engine::work::PrOpenState::Open)
+        }
+    }
+
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "CI head move").await?;
+    let db = engine.db()?;
+    let pr_url = "https://github.com/test/boss/pull/999";
+    let chore = db.create_chore(
+        CreateChoreInput::builder()
+            .product_id(&product.id)
+            .name("PR with moving head")
+            .autostart(false)
+            .build(),
+    )?;
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr_url.into()),
+            ..Default::default()
+        },
+    )?;
+
+    let checks_json = serde_json::json!([{
+        "name": "buildkite/mono/bazel-build-test",
+        "state": "failed",
+        "status_label": "failed",
+        "conclusion": "FAILURE",
+        "is_required": true
+    }])
+    .to_string();
+
+    // 1. Poll head A with a failing check.
+    db.update_task_pr_poll_state(
+        &chore.id,
+        boss_engine::work::PrPollStateInput {
+            ci_required_state: "fail",
+            review_required_state: "approved",
+            ci_required_detail: Some(&checks_json),
+            review_required_detail: None,
+            merge_queue_state: None,
+            merge_queue_detail: None,
+            preserve_merge_queue_state: false,
+            pr_mergeable_state: "mergeable",
+            pr_merge_state_status: Some("BLOCKED"),
+            pr_head_sha: Some("head_a"),
+            pr_updated_at: None,
+            caller: "test",
+        },
+    )?;
+    let polled_a = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(polled_a["ci_state"]["state"], "failing");
+    assert_eq!(polled_a["ci_state"]["head_sha"], "head_a");
+    assert_eq!(polled_a["ci_state"]["checks"].as_array().unwrap().len(), 1);
+    assert!(polled_a["ci_state"]["observed_at"].is_string());
+
+    // 2. Writer 1 (`set_pr_status_observation`): move head A -> head B without
+    // polling CI. A's checks and observed_at must not appear as B's.
+    db.set_pr_status_observation(&chore.id, "mergeable", Some("CLEAN"), Some("head_b"), "2000000000")?;
+    let after_refresh = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(
+        after_refresh["ci_state"],
+        serde_json::json!({
+            "state": "unknown",
+            "checks": [],
+            "head_sha": null,
+            "observed_at": null,
+        })
+    );
+
+    // 3. Poll head B with a failing check, then move head B -> head C via
+    // Writer 2 (`record_live_pr_head_in_tx` inside review-verdict apply),
+    // which deliberately keeps `ci_required_state = 'fail'` on the row.
+    db.update_task_pr_poll_state(
+        &chore.id,
+        boss_engine::work::PrPollStateInput {
+            ci_required_state: "fail",
+            review_required_state: "approved",
+            ci_required_detail: Some(&checks_json),
+            review_required_detail: None,
+            merge_queue_state: None,
+            merge_queue_detail: None,
+            preserve_merge_queue_state: false,
+            pr_mergeable_state: "mergeable",
+            pr_merge_state_status: Some("BLOCKED"),
+            pr_head_sha: Some("head_b"),
+            pr_updated_at: None,
+            caller: "test",
+        },
+    )?;
+    let generation = db.pr_head_observation_generation(&chore.id)?;
+    let batch_id = "batch_ci_head_c";
+    let proposal_id = "prp_ci_head_c";
+    let sup_exec = db.create_execution(
+        boss_protocol::CreateExecutionInput::builder()
+            .work_item_id(&chore.id)
+            .kind(boss_protocol::ExecutionKind::PrReview)
+            .status(boss_protocol::ExecutionStatus::Running)
+            .build(),
+    )?;
+    let verdict_payload = serde_json::json!({
+        "batch_id": batch_id,
+        "verdict": {
+            "batch_id": batch_id,
+            "pr_url": pr_url,
+            "target_sha": "head_c",
+            "phase": "pre_merge",
+            "summary": "Clean review on head_c",
+            "revision_warranted": false,
+            "findings": []
+        }
+    })
+    .to_string();
+    let classification_json = serde_json::to_string(
+        &boss_protocol::ReviewClassification::builder()
+            .changed_files(vec![])
+            .complexity_flags(vec![])
+            .has_production_code(false)
+            .metadata_missing(vec![])
+            .production_languages(vec![])
+            .profile(boss_protocol::ReviewProfile::Light)
+            .subsystem_buckets(vec![])
+            .build(),
+    )?;
+    {
+        let conn = db.connect()?;
+        conn.execute(
+            "INSERT INTO pr_review_batches(id, cycle_root_id, base_sha, classification_json, created_at, phase, pr_number, pr_url, status, target_sha, updated_at)
+             VALUES (?1, ?2, 'base', ?3, '1', 'pre_merge', 999, ?4, 'applying', 'head_c', '1')",
+            [batch_id, chore.id.as_str(), classification_json.as_str(), pr_url],
+        )?;
+        conn.execute(
+            "INSERT INTO worker_proposals(id, execution_id, work_item_id, kind, state, payload_json, created_at, idempotency_key)
+             VALUES (?1, ?2, ?3, 'review_verdict', 'proposed', ?4, '1', 'idem_ci_head_c')",
+            [proposal_id, sup_exec.id.as_str(), chore.id.as_str(), verdict_payload.as_str()],
+        )?;
+    }
+    db.apply_observed_review_verdict_proposal_reporting(
+        proposal_id,
+        &AlwaysOpenPr,
+        boss_engine::work::ReviewVerdictObservation {
+            inputs: db.review_verdict_comparison(proposal_id)?,
+            head_observation_generation: generation,
+            freshness: Some(boss_engine::work::PreMergeTargetFreshness::Current),
+            deletions: Some(vec![]),
+            severity_gate_bar: Default::default(),
+        },
+    )?;
+
+    // Row still has `ci_required_state = 'fail'` on `pr_head_sha = 'head_c'`,
+    // yet `ci_state` must NOT present head_b's failing state or checks as head_c's.
+    let (stored_head, stored_ci_state): (Option<String>, Option<String>) = db.connect()?.query_row(
+        "SELECT pr_head_sha, ci_required_state FROM tasks WHERE id = ?1",
+        [&chore.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(stored_head.as_deref(), Some("head_c"));
+    assert_eq!(stored_ci_state.as_deref(), Some("fail"));
+
+    let after_verdict = run_boss(engine.socket_str(), &["chore", "show", &chore.id])?;
+    assert_eq!(
+        after_verdict["ci_state"],
+        serde_json::json!({
+            "state": "unknown",
+            "checks": [],
+            "head_sha": null,
+            "observed_at": null,
+        })
+    );
+
+    // 4. Polling head C — even with the same failing check — binds the
+    // snapshot to head C and exposes it again.
+    db.update_task_pr_poll_state(
+        &chore.id,
+        boss_engine::work::PrPollStateInput {
+            ci_required_state: "fail",
+            review_required_state: "approved",
+            ci_required_detail: Some(&checks_json),
+            review_required_detail: None,
+            merge_queue_state: None,
+            merge_queue_detail: None,
+            preserve_merge_queue_state: false,
+            pr_mergeable_state: "mergeable",
+            pr_merge_state_status: Some("BLOCKED"),
+            pr_head_sha: Some("head_c"),
+            pr_updated_at: None,
+            caller: "test",
+        },
+    )?;
+    let polled_c = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(polled_c["ci_state"]["state"], "failing");
+    assert_eq!(polled_c["ci_state"]["head_sha"], "head_c");
+    assert_eq!(polled_c["ci_state"]["checks"].as_array().unwrap().len(), 1);
+    assert!(polled_c["ci_state"]["observed_at"].is_string());
+    Ok(())
+}
+
 /// Seed a chore plus one CI remediation row directly through the
 /// engine's `WorkDb`. Returns `(chore_id, attempt_id)`.
 fn seed_chore_with_ci_attempt(
