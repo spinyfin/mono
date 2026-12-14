@@ -59,6 +59,7 @@ rust_test(
 rust_binary(
     name = "boss-acp-probe",
     srcs = glob(["src/bin/**/*.rs"]),
+    compile_data = glob(["testdata/codex_coordinator/*.jsonl"]),
     crate_root = "src/bin/probe.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),

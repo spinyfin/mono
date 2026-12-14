@@ -16,6 +16,8 @@
 //! path and variable a run was given is checked once, before the run creates a
 //! file or starts a process (see [`prepare_run`]).
 
+#[path = "probe/codex_coordinator.rs"]
+mod codex_coordinator;
 #[path = "probe/events.rs"]
 mod events;
 #[path = "probe/sdk_attach.rs"]
@@ -63,6 +65,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Mode {
+    /// Assert the sanitized comparative coordinator fixtures offline (no agent or login).
+    CodexCoordinator,
     /// Hold a conversation with an ACP agent run as a child process.
     Converse(Box<ConverseArgs>),
     /// Run the official SDK's connection type on a stream that an earlier
@@ -298,6 +302,7 @@ struct Probe {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Mode::CodexCoordinator => codex_coordinator::run(),
         Mode::Converse(args) => converse(*args).await,
         Mode::SdkAttach(args) => sdk_attach::run(*args).await,
         Mode::TranscriptCheck(args) => transcript::check(&args),
