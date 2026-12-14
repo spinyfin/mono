@@ -332,6 +332,7 @@ fn tool_use_interception_wiring_default_is_empty() {
 #[test]
 fn tool_use_interception_config_fields_are_accessible() {
     let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
         data_dir: Some(PathBuf::from("/Library/Boss")),
         path_guard_script: Some(PathBuf::from("/tmp/boss-path-guard.py")),
         checkleft_guard_script: Some(PathBuf::from("/tmp/boss-checkleft-push-guard.py")),
@@ -1210,4 +1211,36 @@ fn agent_rules_preamble_with_options_respects_skip_prepush_checkleft_gate_for_ev
             );
         }
     }
+}
+
+#[test]
+fn interception_uses_resolved_feature_flags_path_only_for_local_workers() {
+    let mut input = crate::PermissionInput::builder()
+        .worker_kind(crate::WorkerKind::Standard)
+        .workspace_path(std::path::PathBuf::from("/workspace"))
+        .events_socket_path(std::path::PathBuf::from("/data/events.sock"))
+        .feature_flags_path(std::path::PathBuf::from("/config/custom-flags.toml"))
+        .boss_event_path(std::path::PathBuf::from("/bin/boss-event"))
+        .run_id("run")
+        .lease_id("lease")
+        .execution_kind("chore_implementation")
+        .is_remote(false)
+        .build();
+    let local = crate::ToolUseInterceptionConfig::from_permission_input(&input);
+    assert_eq!(local.feature_flags_path, input.feature_flags_path);
+    assert_eq!(
+        crate::github_repo_admin_guard::codex_extra_env(local.feature_flags_path.as_deref()),
+        vec![("BOSS_FEATURE_FLAGS_PATH", "/config/custom-flags.toml".to_owned())]
+    );
+    input.is_remote = true;
+    let remote = crate::ToolUseInterceptionConfig::from_permission_input(&input);
+    assert!(remote.feature_flags_path.is_none());
+    assert!(crate::github_repo_admin_guard::codex_extra_env(remote.feature_flags_path.as_deref()).is_empty());
+    input.is_remote = false;
+    input.feature_flags_path = None;
+    assert!(
+        crate::ToolUseInterceptionConfig::from_permission_input(&input)
+            .feature_flags_path
+            .is_none()
+    );
 }

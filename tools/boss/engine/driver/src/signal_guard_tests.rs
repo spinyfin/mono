@@ -360,6 +360,7 @@ pub(crate) const ALLOWED: &[&str] = &[
 
 fn claude_launch_guard_script() -> tempfile::NamedTempFile {
     let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
         data_dir: None,
         path_guard_script: None,
         checkleft_guard_script: None,

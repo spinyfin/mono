@@ -350,6 +350,14 @@ fn settings_value(
         let is_revision =
             input.execution_kind == "revision_implementation" || input.task_kind.as_deref() == Some("revision");
         let interception_wiring = driver.tool_use_interception_wiring(&ToolUseInterceptionConfig {
+            feature_flags_path: if sandbox == EngineDataDirSandbox::Enabled {
+                input
+                    .events_socket_path
+                    .parent()
+                    .map(boss_feature_flags::FeatureFlagsStore::default_path)
+            } else {
+                None
+            },
             data_dir: if sandbox == EngineDataDirSandbox::Enabled {
                 input.events_socket_path.parent().map(|p| p.to_path_buf())
             } else {

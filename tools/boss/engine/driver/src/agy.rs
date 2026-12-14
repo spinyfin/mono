@@ -1280,6 +1280,7 @@ mod tests {
         assert!(
             AgyDriver::default()
                 .tool_use_interception_wiring(&ToolUseInterceptionConfig {
+                    feature_flags_path: None,
                     data_dir: None,
                     path_guard_script: None,
                     checkleft_guard_script: None,
@@ -1305,6 +1306,7 @@ mod tests {
         )
         .unwrap();
         PermissionInput {
+            feature_flags_path: None,
             frontend_socket_path: None,
             worker_kind: crate::WorkerKind::Standard,
             workspace_path: workspace,

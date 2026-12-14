@@ -123,6 +123,7 @@ impl Fixture {
 
     fn interception(&self, overrides: impl FnOnce(&mut ToolUseInterceptionConfig)) -> ToolUseInterceptionConfig {
         let mut config = ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: Some(self.tmp.path().join("boss-data")),
             path_guard_script: Some(self.path_guard()),
             checkleft_guard_script: None,
@@ -865,6 +866,7 @@ fn scratch_root_env_is_prefixed_onto_the_path_guard_command() {
 #[test]
 fn guard_commands_always_includes_boss_launch_guard() {
     let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
         data_dir: None,
         path_guard_script: None,
         checkleft_guard_script: None,

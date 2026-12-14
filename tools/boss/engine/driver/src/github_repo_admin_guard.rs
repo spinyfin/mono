@@ -11,7 +11,7 @@
 //! Runtime kill switch: controlled by the `github_repo_admin_guard` feature
 //! flag (default ON). For local workers on every driver (Claude, Codex, Agy,
 //! Grok, Kiro), the hook command receives `BOSS_FEATURE_FLAGS_PATH` pointing
-//! at `<data_dir>/feature-flags.toml`, so flipping the flag off via
+//! at the resolved feature-flags file, so flipping the flag off via
 //! `bossctl flags set github_repo_admin_guard false` disables enforcement at
 //! runtime with no code change, DB edit, or worker restart. Remote workers
 //! honor the same flag at spawn time via
@@ -32,10 +32,6 @@ pub const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
 /// `boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`.
 pub const GITHUB_REPO_ADMIN_GUARD_FLAG: &str = "github_repo_admin_guard";
 
-/// Filename of the engine's feature-flags override file under `data_dir`.
-/// Matches `boss_feature_flags::FeatureFlagsStore::default_path`.
-const FEATURE_FLAGS_FILENAME: &str = "feature-flags.toml";
-
 /// Stable marker in the rendered guard script so hook-list inspection and
 /// remote launch filtering can recognize this guard unambiguously.
 pub const GUARD_MARKER: &str = "github_repo_admin_guard";
@@ -55,13 +51,12 @@ pub fn script() -> &'static str {
 }
 
 /// Shell command installed as a `PreToolUse` hook for Claude, Agy, Grok, and
-/// Kiro. Passes `BOSS_FEATURE_FLAGS_PATH=<data_dir>/feature-flags.toml` when
-/// `data_dir` is known (all local workers).
-pub fn hook_command(data_dir: Option<&Path>) -> String {
+/// Kiro. Passes the resolved feature-flags path through `BOSS_FEATURE_FLAGS_PATH`
+/// when available (local workers).
+pub fn hook_command(feature_flags_path: Option<&Path>) -> String {
     let py = shell_quote(script());
-    match data_dir {
-        Some(dir) => {
-            let flags_path = dir.join(FEATURE_FLAGS_FILENAME);
+    match feature_flags_path {
+        Some(flags_path) => {
             format!(
                 "{FEATURE_FLAGS_PATH_ENV}={} python3 -c {py}",
                 shell_quote(&flags_path.display().to_string()),
@@ -72,12 +67,9 @@ pub fn hook_command(data_dir: Option<&Path>) -> String {
 }
 
 /// Extra environment variable pair for Codex's materialised guard wrapper.
-pub fn codex_extra_env(data_dir: Option<&Path>) -> Vec<(&'static str, String)> {
-    match data_dir {
-        Some(dir) => vec![(
-            FEATURE_FLAGS_PATH_ENV,
-            dir.join(FEATURE_FLAGS_FILENAME).display().to_string(),
-        )],
+pub fn codex_extra_env(feature_flags_path: Option<&Path>) -> Vec<(&'static str, String)> {
+    match feature_flags_path {
+        Some(flags_path) => vec![(FEATURE_FLAGS_PATH_ENV, flags_path.display().to_string())],
         None => Vec::new(),
     }
 }
@@ -734,11 +726,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn claude_driver_hook_wiring_refuses_writes_and_honors_kill_switch() {
+    fn claude_driver_hook_wiring_honors_custom_feature_flags_path() {
         use crate::{AgentDriver, ClaudeDriver, ToolUseInterceptionConfig};
         let tmp = tempfile::TempDir::new().unwrap();
+        let flags_path = tmp.path().join("custom flags.toml");
         let config = ToolUseInterceptionConfig {
-            data_dir: Some(tmp.path().to_path_buf()),
+            feature_flags_path: Some(flags_path.clone()),
+            data_dir: Some(tmp.path().join("data")),
             path_guard_script: None,
             checkleft_guard_script: None,
             git_store_guard_script: None,
@@ -757,6 +751,11 @@ pub(crate) mod tests {
             .find(|c| c.contains(GUARD_MARKER))
             .expect("Claude PreToolUse must include github_repo_admin_guard")
             .to_owned();
+
+        assert!(hook_cmd.contains(&format!(
+            "{FEATURE_FLAGS_PATH_ENV}={}",
+            shell_quote(&flags_path.display().to_string())
+        )));
 
         let decide = |cmd: &str| -> (String, String) {
             let payload = serde_json::json!({
@@ -788,11 +787,7 @@ pub(crate) mod tests {
         let (decision, reason) = decide("gh api repos/spinyfin/mono/branches/main/protection");
         assert_eq!(decision, "approve", "{reason}");
 
-        std::fs::write(
-            tmp.path().join("feature-flags.toml"),
-            "github_repo_admin_guard = false\n",
-        )
-        .unwrap();
+        std::fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
         let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
         assert_eq!(decision, "approve", "{reason}");
     }

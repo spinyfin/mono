@@ -83,9 +83,9 @@ pub(crate) fn guard_commands_with_path_env(
 
     // 2b. GitHub repository settings & administration write guard. Armed for
     //     all workers; controlled at runtime by `github_repo_admin_guard` via
-    //     `BOSS_FEATURE_FLAGS_PATH` pointing at `<data_dir>/feature-flags.toml`.
+    //     `BOSS_FEATURE_FLAGS_PATH` pointing at the resolved feature-flags file.
     out.push(Guard {
-        command: crate::github_repo_admin_guard::hook_command(config.data_dir.as_deref()),
+        command: crate::github_repo_admin_guard::hook_command(config.feature_flags_path.as_deref()),
         matcher: "Bash",
         timeout_sec: None,
         run_once: false,
@@ -161,4 +161,43 @@ pub(crate) fn write_executable(path: &Path, body: &str) -> anyhow::Result<()> {
         fs::set_permissions(path, perms).with_context(|| format!("chmod +x {}", path.display()))?;
     }
     Ok(())
+}
+
+impl ToolUseInterceptionConfig {
+    pub fn from_permission_input(input: &crate::PermissionInput) -> Self {
+        ToolUseInterceptionConfig {
+            feature_flags_path: if input.is_remote {
+                None
+            } else {
+                input.feature_flags_path.clone()
+            },
+            data_dir: if input.is_remote {
+                None
+            } else {
+                input.events_socket_path.parent().map(|p| p.to_path_buf())
+            },
+            path_guard_script: if input.is_remote {
+                None
+            } else {
+                input.path_guard_script.clone()
+            },
+            checkleft_guard_script: if input.is_remote {
+                None
+            } else {
+                input.checkleft_guard_script.clone()
+            },
+            git_store_guard_script: if input.is_remote {
+                None
+            } else {
+                input.git_store_guard_script.clone()
+            },
+            is_revision: input.execution_kind == "revision_implementation"
+                || input.task_kind.as_deref() == Some("revision"),
+            is_standard_worker: input.worker_kind == crate::WorkerKind::Standard,
+            is_reviewer: input.worker_kind == crate::WorkerKind::Reviewer,
+            is_review_guide: input.worker_kind == crate::WorkerKind::ReviewGuide,
+            run_id: Some(input.run_id.clone()),
+            workspace_path: Some(input.workspace_path.clone()),
+        }
+    }
 }

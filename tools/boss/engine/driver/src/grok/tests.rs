@@ -959,6 +959,7 @@ async fn write_permission_config_requires_prior_provision() {
     let _guard = env_for_provision(&homes, &auth, true);
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Standard,
         workspace_path: tmp.path().join("ws"),
@@ -1008,6 +1009,7 @@ async fn write_permission_config_writes_real_hook_wiring() {
     fs::write(&checkleft_guard_script, "#!/usr/bin/env python3\n").unwrap();
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Standard,
         workspace_path: workspace.clone(),
@@ -1089,6 +1091,7 @@ async fn write_permission_config_renders_sandbox_and_deny_extra_args() {
 
     let boss_data_dir = tmp.path().join("boss-data");
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Standard,
         workspace_path: workspace.clone(),
@@ -1205,6 +1208,7 @@ async fn restricted_kind_is_launched_deny_by_default_without_always_approve() {
     driver.provision_workspace(&workspace, "hello", run_id).await.unwrap();
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Progression,
         workspace_path: workspace.clone(),
@@ -1293,6 +1297,7 @@ async fn write_permission_config_reviewer_selects_read_only_sandbox() {
     driver.provision_workspace(&workspace, "hello", run_id).await.unwrap();
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Reviewer,
         workspace_path: workspace.clone(),
@@ -1368,6 +1373,7 @@ async fn write_permission_config_remote_omits_sandbox_toml_and_data_dir_deny() {
     driver.provision_workspace(&workspace, "hello", run_id).await.unwrap();
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Standard,
         workspace_path: workspace.clone(),
@@ -1492,6 +1498,7 @@ async fn write_permission_config_live_sandbox_denies_workspace_write() {
         .expect("provision must succeed");
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Reviewer,
         workspace_path: workspace.clone(),
@@ -1658,6 +1665,7 @@ async fn write_permission_config_live_review_result_round_trips_under_reviewer_s
         .expect("provision must succeed");
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Reviewer,
         workspace_path: workspace.clone(),
@@ -1779,6 +1787,7 @@ async fn write_permission_config_live_standard_sandbox_allows_workspace_write() 
         .expect("provision must succeed");
 
     let input = PermissionInput {
+        feature_flags_path: None,
         frontend_socket_path: None,
         worker_kind: crate::WorkerKind::Standard,
         workspace_path: workspace.clone(),

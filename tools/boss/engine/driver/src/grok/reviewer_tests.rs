@@ -22,6 +22,7 @@ impl Fixture {
             forwarder_binary: dir.path().join("boss-event"),
         };
         let config = ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: None,
             path_guard_script: None,
             checkleft_guard_script: None,

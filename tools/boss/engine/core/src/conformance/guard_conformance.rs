@@ -571,6 +571,7 @@ fn run_one_model_probe(model: &str, codex_bin: &Path, auth_source: &Path) {
             .unwrap_or_else(|err| panic!("codex_home_for_run for {model}: {err}"));
 
         let input = PermissionInput {
+            feature_flags_path: None,
             frontend_socket_path: None,
             worker_kind: WorkerKind::Standard,
             workspace_path: workspace.clone(),

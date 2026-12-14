@@ -490,6 +490,7 @@ mod tests {
 
     fn interception_config(overrides: impl FnOnce(&mut ToolUseInterceptionConfig)) -> ToolUseInterceptionConfig {
         let mut config = ToolUseInterceptionConfig {
+            feature_flags_path: None,
             data_dir: None,
             path_guard_script: None,
             checkleft_guard_script: None,
