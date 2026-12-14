@@ -2,6 +2,11 @@ load("@mono_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
+load(
+    ":bundled_binaries.bzl",
+    "BUNDLED_STAMP_GUARD_BINARIES",
+    "bundled_binaries_default_stamp_query",
+)
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
 load(":runtime.bzl", "CORE_TEST_ALIASES", "CORE_TEST_DEPS", "runtime_libraries")
 load(":tests/attention_sources.bzl", "attention_sources")
@@ -1199,18 +1204,12 @@ genquery(
 )
 
 # Guard: bundled production binaries must keep stamp = 0 so --config=release
-# does not feed stable-status.txt directly into their rustc actions.
+# does not feed stable-status.txt directly into their rustc actions. Expression
+# and scope are built from BUNDLED_APP_ADDITIONAL_CONTENTS (Resources/bin).
 genquery(
     name = "bundled_binaries_default_stamp",
-    expression = 'attr("stamp", "^-1$", set(//tools/boss/cli:boss //tools/boss/bossctl:bossctl //tools/boss/engine/core:engine //tools/cube:cube //tools/repobin:repobin //tools/boss/event-shim:boss-event))',
-    scope = [
-        "//tools/boss/cli:boss",
-        "//tools/boss/bossctl",
-        ":engine",
-        "//tools/cube",
-        "//tools/repobin",
-        "//tools/boss/event-shim:boss-event",
-    ],
+    expression = bundled_binaries_default_stamp_query(),
+    scope = BUNDLED_STAMP_GUARD_BINARIES,
 )
 
 # Positive control for the guard above: the same attr("stamp", "^-1$", ...)

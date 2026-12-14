@@ -1,5 +1,6 @@
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/boss/engine/core:bundled_binaries.bzl", "BUNDLED_BIN_EXECUTABLES")
 load(
     "//tools/boss/engine/core:engine_binary.bzl",
     "ENGINE_BINARY_BUNDLE_FRAGMENT",
@@ -24,18 +25,7 @@ exports_files(
 # launchers. Only third-party tools (jj, gh, claude, etc.) resolve from PATH.
 filegroup(
     name = "bundled_binaries",
-    srcs = [
-        "//tools/boss/agent-host:boss-agent-host",
-        "//tools/boss/bossctl",
-        "//tools/boss/claude-agent-acp:adapter",
-        "//tools/boss/cli:boss",
-        "//tools/boss/codex-agent-acp:adapter",
-        "//tools/boss/codex-agent-acp:codex_cli",
-        "//tools/boss/codex-agent-acp:codex_code_mode_host",
-        "//tools/boss/engine/core:engine",
-        "//tools/boss/event-shim:boss-event",
-        "//tools/cube",
-    ],
+    srcs = BUNDLED_BIN_EXECUTABLES,
 )
 
 filegroup(

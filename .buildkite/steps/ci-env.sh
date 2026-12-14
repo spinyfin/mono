@@ -115,15 +115,11 @@ export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE} --experimental_disk_cache_gc_max_s
 # Repobin's own bazel calls: REPOBIN_BAZEL_FLAGS is what repobin passes to every
 # command, including `bazel query`, so it must stay query-safe (OS config, GC
 # cap, remote flags). The step's build-configuration flags go in
-# REPOBIN_BAZEL_BUILD_FLAGS below, which repobin appends to `build` and `cquery`
+# REPOBIN_BAZEL_BUILD_FLAGS, which repobin appends to `build` and `cquery`
 # only. `query` does not register --compilation_mode or build-only configs.
-export REPOBIN_BAZEL_FLAGS="$CI_BAZEL_FLAGS"
 # shellcheck source=bazel-step-flags.sh
 source "$(dirname "${BASH_SOURCE[0]}")/bazel-step-flags.sh"
-CI_BAZEL_STEP_FLAGS="$(ci_resolve_bazel_step_flags)"
-export CI_BAZEL_STEP_FLAGS
-export CI_BAZEL_FLAGS="$CI_BAZEL_FLAGS${CI_BAZEL_STEP_FLAGS:+ ${CI_BAZEL_STEP_FLAGS}}"
-export REPOBIN_BAZEL_BUILD_FLAGS="$CI_BAZEL_STEP_FLAGS"
+ci_export_bazel_step_flags
 echo "--- [ci-env] bazel step flags: ${CI_BAZEL_STEP_FLAGS}"
 
 # CI_BAZEL_VERIFY_ONLY_FLAGS (set by ci_remote_execution_decide) is for a build

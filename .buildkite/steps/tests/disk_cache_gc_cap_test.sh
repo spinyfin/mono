@@ -454,8 +454,7 @@ expect_output \
   ci_disk_cache_gc_cap_log_line linux /mnt/ssd/bazel/disk_cache 512753664 391G 80
 
 # Behavioural Darwin integration: diskutil stub + mounted volume + Darwin
-# os_type, asserting percent, container size, cap, log line, and the flag
-# fragment ci-env.sh interpolates into CI_BAZEL_FLAGS.
+# os_type, asserting percent, container size, cap, and log line.
 CI_DISK_CACHE_VOLUMES_ROOT="$fake_volumes"
 write_lines "${rc_dir}/darwin.bazelrc" \
   "build:ci-darwin --disk_cache=${fake_volumes}/ssd/bazel/disk_cache"
@@ -484,10 +483,6 @@ else
   if [[ "$darwin_log" != "$expected_log" ]]; then
     fail "darwin configure 245 GB log: expected '${expected_log}', got '${darwin_log}'"
   fi
-  darwin_flags="--config=ci-darwin --experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}"
-  if [[ "$darwin_flags" != "--config=ci-darwin --experimental_disk_cache_gc_max_size=11G" ]]; then
-    fail "darwin configure 245 GB flags: expected cap in CI_BAZEL_FLAGS fragment, got '${darwin_flags}'"
-  fi
 fi
 
 install_diskutil \
@@ -513,36 +508,43 @@ CI_DISK_CACHE_VOLUMES_ROOT="/Volumes"
 CI_DISK_CACHE_GC_PERCENT="$CI_DISK_CACHE_GC_PERCENT_LINUX"
 
 PATH="$original_path"
-env_sh="${workspace}/.buildkite/steps/ci-env.sh"
-if ! grep -q 'ci_disk_cache_gc_configure "$OS_TYPE" "$CI_BAZELRC"' "$env_sh"; then
-  fail "ci-env.sh must size the cap via ci_disk_cache_gc_configure"
-fi
-if ! grep -qF 'experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}' "$env_sh"; then
-  fail "ci-env.sh must put the computed cap into CI_BAZEL_FLAGS"
-fi
-if grep -E 'CI_DISK_CACHE_FS_TOTAL_KB=' "$env_sh"; then
-  fail "ci-env.sh must name the budget CI_DISK_CACHE_BUDGET_TOTAL_KB, not FS_TOTAL"
-fi
-if grep -E 'ci_disk_cache_fs_total_kb "\$OS_TYPE"|ci_disk_cache_fs_total_kb "\$CI_DISK_CACHE_DIR"' "$env_sh"; then
-  fail "ci-env.sh must not size the cap from df of the cache directory (wrong on Darwin APFS)"
-fi
 
 # ---------------------------------------------------------------------------
-# End to end: the three pieces composed the way ci-env.sh composes them.
+# Linux configure(): the same function ci-env.sh calls, with stubbed df.
 # ---------------------------------------------------------------------------
 
+linux_cache="$(mktemp -d "${TEST_TMPDIR:?}/linux-configure.XXXXXX")/disk_cache"
+write_lines "${rc_dir}/linux.bazelrc" \
+  "build:ci-linux --disk_cache=${linux_cache}"
 install_df \
   'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
   'echo "/dev/sda1 512753664 42991616 469762048 9% /mnt/ssd"'
 PATH="${stub_bin}:${original_path}"
-end_to_end() {
-  local path total
-  path="$(ci_disk_cache_path linux "${rc_dir}/good.bazelrc")" || return 1
-  [[ "$path" == "/mnt/ssd/bazel/disk_cache" ]] || return 1
-  total="$(ci_disk_cache_fs_total_kb "$cache_dir")" || return 1
-  ci_disk_cache_gc_cap_from_total_kb "$total"
-}
-expect_output "391G" "end to end" end_to_end
+linux_log_file="$(mktemp "${TEST_TMPDIR:?}/linux-log.XXXXXX")"
+if ! ci_disk_cache_gc_configure linux "${rc_dir}/linux.bazelrc" > "$linux_log_file"; then
+  fail "linux configure 489 GiB: expected success"
+else
+  linux_log="$(cat "$linux_log_file")"
+  if [[ "$CI_DISK_CACHE_DIR" != "$linux_cache" ]]; then
+    fail "linux configure dir: expected '${linux_cache}', got '${CI_DISK_CACHE_DIR}'"
+  fi
+  if [[ "$CI_DISK_CACHE_GC_PERCENT" != "80" ]]; then
+    fail "linux configure percent: expected 80, got '${CI_DISK_CACHE_GC_PERCENT}'"
+  fi
+  if [[ "$CI_DISK_CACHE_BUDGET_TOTAL_KB" != "512753664" ]]; then
+    fail "linux configure budget: expected 512753664, got '${CI_DISK_CACHE_BUDGET_TOTAL_KB}'"
+  fi
+  if [[ "$CI_DISK_CACHE_GC_MAX_SIZE" != "391G" ]]; then
+    fail "linux configure cap: expected 391G, got '${CI_DISK_CACHE_GC_MAX_SIZE}'"
+  fi
+  expected_linux_log="--- [ci-env] disk cache ${linux_cache}: filesystem is 489 GB, GC cap 391G (80%)"
+  if [[ "$linux_log" != "$expected_linux_log" ]]; then
+    fail "linux configure log: expected '${expected_linux_log}', got '${linux_log}'"
+  fi
+  if [[ ! -d "$linux_cache" ]]; then
+    fail "linux configure must create the cache directory"
+  fi
+fi
 PATH="$original_path"
 
 if [[ "$failures" -ne 0 ]]; then

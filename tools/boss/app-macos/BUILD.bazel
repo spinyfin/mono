@@ -1,13 +1,13 @@
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_application", "macos_unit_test")
 load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/boss/engine/core:bundled_binaries.bzl", "BUNDLED_APP_ADDITIONAL_CONTENTS")
 load(
     "//tools/boss/engine/core:engine_binary.bzl",
     "ENGINE_BINARY_BAZEL_OUTPUT_FRAGMENT",
     "ENGINE_BINARY_BAZEL_RUN_COMMAND",
     "ENGINE_BINARY_BUNDLE_FRAGMENT",
     "ENGINE_BINARY_NAME",
-    "ENGINE_BINARY_TARGET",
 )
 load("//tools/boss/installer:pkg.bzl", "boss_short_version_plist")
 load("//tools/test-sandbox:defs.bzl", "XCODE_TEST_ENV")
@@ -679,33 +679,10 @@ macos_application(
     # //tools/boss/engine/worker-bin and workers get them via per-workspace
     # launchers, never via a PATH search that a ~/bin repobin shim can win.
     # The pinned ACP adapters are also bundled; jj, gh and claude resolve from PATH.
-    additional_contents = {
-        ENGINE_BINARY_TARGET: "Resources/bin",
-        "//tools/boss/claude-agent-acp:adapter": "Resources/bin",
-        "//tools/boss/claude-agent-acp:license": "Resources/licenses/claude-agent-acp",
-        "//tools/boss/codex-agent-acp:adapter": "Resources/bin",
-        "//tools/boss/codex-agent-acp:codex_cli": "Resources/bin",
-        "//tools/boss/codex-agent-acp:codex_code_mode_host": "Resources/bin",
-        "//tools/boss/codex-agent-acp:license": "Resources/licenses/codex-agent-acp",
-        "//tools/boss/codex-agent-acp:cli_license": "Resources/licenses/codex-cli",
-        "//tools/boss/codex-agent-acp:cli_notice": "Resources/licenses/codex-cli",
-        "//tools/boss/cli:boss": "Resources/bin",
-        "//tools/boss/bossctl:bossctl": "Resources/bin",
-        "//tools/boss/event-shim:boss-event": "Resources/bin",
-        "//tools/boss/agent-host:boss-agent-host": "Resources/bin",
-        "//tools/cube:cube": "Resources/bin",
-        "//tools/repobin:repobin": "Resources/bin",
-        "//tools/boss/app-macos/Sources/Resources/TrekIcons:trek_icons": "Resources/TrekIcons",
-        # relaunch-helper.sh: the detached swap/relaunch watchdog the app spawns
-        # after UpdateInstaller (UpdateCore) stages the new bundle in-process.
-        # Bundled at Resources/ top level so the app resolves it with
-        # Bundle.main.url(forResource: "relaunch-helper", withExtension: "sh").
-        "//tools/boss/app-macos/Sources/Resources/RelaunchHelper:relaunch_helper": "Resources",
-        # exit-observer: the helper's kqueue NOTE_EXITSTATUS probe for the new
-        # app's exit code / signal. Lives in Resources/bin/ with the other bundled
-        # Mach-Os so release.sh signs it (hardened runtime) before notarization.
-        "//tools/boss/app-macos/Sources/Resources/RelaunchHelper:exit-observer": "Resources/bin",
-    },
+    # Bundle membership lives in //tools/boss/engine/core:bundled_binaries.bzl
+    # so the stamp-isolation genquery walks the same Resources/bin set the
+    # app actually copies, without Linux CI loading this package's BUILD.
+    additional_contents = BUNDLED_APP_ADDITIONAL_CONTENTS,
     bundle_id = "dev.spinyfin.bossmacapp",
     infoplists = [
         "Info.plist",

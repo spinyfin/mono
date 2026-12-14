@@ -122,11 +122,16 @@ main: ${main_analysis}" >&2
   failures=$((failures + 1))
 fi
 
-# Tool-install gets the same config through bazel-step-flags.sh when the step
-# sets CI_BAZEL_VERIFY_ONLY=1. The literal must live there, not in the shared
-# CI_BAZEL_FLAGS assignment, so release builds keep their symbols.
-if ! grep -q -- '--config=ci-strip --compilation_mode=fastbuild' "$flags_sh"; then
-  fail "bazel-step-flags.sh does not emit --config=ci-strip for verify-only steps"
+# Tool-install gets the same config through ci_resolve_bazel_step_flags when
+# the step sets CI_BAZEL_VERIFY_ONLY=1. Assert the emitted flags, not a
+# search of bazel-step-flags.sh (its header comment contains the same text).
+verify_only_flags="$(
+  export CI_BAZEL_VERIFY_ONLY=1
+  unset CI_BAZEL_STEP_FLAGS CI_BAZEL_CHECKLEFT
+  ci_resolve_bazel_step_flags
+)"
+if [[ "$verify_only_flags" != "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" ]]; then
+  fail "CI_BAZEL_VERIFY_ONLY=1 must emit ci-strip + fastbuild + pipelined_compilation, got '${verify_only_flags}'"
 fi
 
 # A release step must never pick the strip config up through the shared
