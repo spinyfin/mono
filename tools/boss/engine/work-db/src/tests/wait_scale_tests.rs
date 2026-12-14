@@ -910,15 +910,18 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     // `pr_head_before` fallback), then after review badges (count and
     // severity) attach on every card with a resolved review state, not only
     // Review-lane rows, then after `tasks.ci_observed_head_sha` widened each
-    // tasks-table row the board scans: 5,955,659 board steps and 39,393
-    // queued-display steps. The queued-display baseline also reflects
-    // execution rows loading the dispatch wait, launch and progression
-    // columns the CLI now renders; each pending task's runtime reads its
-    // executions through that wider column list.
+    // tasks-table row the board scans, then again after merge-blocking attach
+    // looks up pending pre-merge review admission, GitHub conflict-dequeue
+    // rows on active requests, and the revision that ended a request. Combined
+    // harness measurement: 5,650,727 board steps and 32,177 queued-display
+    // steps. The queued-display baseline also reflects execution rows loading
+    // the dispatch wait, launch and progression columns the CLI now renders;
+    // each pending task's runtime reads its executions through that wider
+    // column list.
     // Both measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
-    const BASELINE_BOARD_STEPS: usize = 5_955_659;
-    const BASELINE_QUEUED_STEPS: usize = 39_393;
+    const BASELINE_BOARD_STEPS: usize = 5_650_727;
+    const BASELINE_QUEUED_STEPS: usize = 32_177;
     println!("cycle-hot-path board_steps={board_steps} queued_steps={queued_steps}");
     assert!(
         board_steps <= BASELINE_BOARD_STEPS * 105 / 100,
