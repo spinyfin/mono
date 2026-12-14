@@ -317,7 +317,8 @@ pub fn parse_time_spec(value: &str, now_ms: u128, relative_is_past: bool, date_e
     }
 
     // Relative: one or more `<digits><unit>` terms (`30m`, `2w`, `1h30m`).
-    if let Some(delta) = parse_relative_duration_ms(value)? {
+    if let Ok(secs) = boss_engine_utils::duration::parse_compact_duration_secs(value) {
+        let delta = u128::from(secs).saturating_mul(1_000);
         return Ok(if relative_is_past {
             now_ms.saturating_sub(delta)
         } else {
@@ -352,39 +353,6 @@ pub fn parse_time_spec(value: &str, now_ms: u128, relative_is_past: bool, date_e
     parse_rfc3339_to_epoch_ms(value).with_context(|| {
         format!("invalid time `{value}`: expected relative (30m/6h/2d/2w), RFC3339, YYYY-MM-DD, or epoch integer")
     })
-}
-
-/// Parse a compact relative duration (one or more `<digits><unit>` terms with
-/// units `s`, `m`, `h`, `d`, `w`, case-insensitive) into milliseconds.
-/// Returns `Ok(None)` when `value` does not have the compact-duration shape so
-/// callers can fall through to epoch/date/RFC3339 parsing.
-fn parse_relative_duration_ms(value: &str) -> Result<Option<u128>> {
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    let mut total: u128 = 0;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if start == i || i >= bytes.len() {
-            return Ok(None);
-        }
-        let unit_ms: u128 = match bytes[i].to_ascii_lowercase() {
-            b's' => 1_000,
-            b'm' => 60_000,
-            b'h' => 3_600_000,
-            b'd' => 86_400_000,
-            b'w' => 604_800_000,
-            _ => return Ok(None),
-        };
-        let count: u128 = value[start..i]
-            .parse()
-            .with_context(|| format!("invalid relative time `{value}`"))?;
-        total = total.saturating_add(count.saturating_mul(unit_ms));
-        i += 1;
-    }
-    Ok(Some(total))
 }
 
 /// Wall-clock now as epoch milliseconds.

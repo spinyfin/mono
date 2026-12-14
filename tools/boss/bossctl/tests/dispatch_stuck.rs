@@ -118,18 +118,39 @@ async fn dispatch_stuck_since_excludes_items_stuck_or_parked_before_cutoff() -> 
     )?;
     drop(conn);
 
-    // Without `--since`, all three items appear and question_since_epoch_s
-    // reflects the default 7-day question window (not a 0s window).
-    let all_out = run_bossctl(engine.socket_str(), &["dispatch", "stuck"]).await;
+    // Without `--since` or `--min-age`, a 7-day minimum age applies (keeping
+    // the 21-day parked item and excluding the 3-day and 2-hour stuck items)
+    // and question_since_epoch_s reflects the 7-day window.
+    let bare_out = run_bossctl(engine.socket_str(), &["dispatch", "stuck"]).await;
+    assert!(
+        bare_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+    let bare_json: serde_json::Value = serde_json::from_slice(&bare_out.stdout)?;
+    assert_eq!(bare_json["minimum_age_secs"].as_i64(), Some(7 * 86_400));
+    let generated_at = bare_json["generated_at_epoch_s"].as_i64().unwrap();
+    let question_since = bare_json["question_since_epoch_s"].as_i64().unwrap();
+    assert_eq!(generated_at - question_since, 7 * 86_400);
+    let bare_ids: Vec<&str> = bare_json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["work_item_id"].as_str().unwrap())
+        .collect();
+    assert!(bare_ids.contains(&old_parked.id.as_str()), "{bare_ids:?}");
+    assert!(!bare_ids.contains(&old_stuck.id.as_str()), "{bare_ids:?}");
+    assert!(!bare_ids.contains(&recent_stuck.id.as_str()), "{bare_ids:?}");
+
+    // `--min-age 0s` removes the 7-day floor and returns all three items.
+    let all_out = run_bossctl(engine.socket_str(), &["dispatch", "stuck", "--min-age", "0s"]).await;
     assert!(
         all_out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&all_out.stderr)
     );
     let all_json: serde_json::Value = serde_json::from_slice(&all_out.stdout)?;
-    let generated_at = all_json["generated_at_epoch_s"].as_i64().unwrap();
-    let question_since = all_json["question_since_epoch_s"].as_i64().unwrap();
-    assert_eq!(generated_at - question_since, 7 * 86_400);
+    assert_eq!(all_json["minimum_age_secs"].as_i64(), Some(0));
     let all_ids: Vec<&str> = all_json["rows"]
         .as_array()
         .unwrap()

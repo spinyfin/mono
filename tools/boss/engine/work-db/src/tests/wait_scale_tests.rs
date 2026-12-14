@@ -909,8 +909,7 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     // current PR head (batch membership at `pr_head_sha`, plus a legacy
     // `pr_head_before` fallback), then after review badges (count and
     // severity) attach on every card with a resolved review state, not only
-    // Review-lane rows, then after `tasks.ci_observed_head_sha` widened each
-    // tasks-table row the board scans, then again after merge-blocking attach
+    // Review-lane rows, then again after merge-blocking attach
     // looks up pending pre-merge review admission, GitHub conflict-dequeue
     // rows on active requests, and the revision that ended a request. Combined
     // harness measurement: 5,650,727 board steps and 32,177 queued-display

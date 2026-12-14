@@ -16,6 +16,9 @@ mod retry;
 mod retry_tests;
 pub mod stuck_report;
 pub mod time_fmt;
+pub mod time_spec;
+
+pub use time_spec::parse_time_spec_secs;
 
 use std::io;
 use std::path::{Path, PathBuf};

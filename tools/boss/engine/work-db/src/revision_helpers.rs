@@ -661,7 +661,7 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
 /// Restarted revisions can keep their published status until dispatch. Include
 /// their pending/live writers, but never read-only review or guide executions.
 pub(crate) fn attach_revision_writer_flags(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) -> Result<()> {
-    let ids: Vec<&str> = tasks
+    let ids: std::collections::HashSet<&str> = tasks
         .iter()
         .filter(|t| t.kind == TaskKind::Revision)
         .map(|t| t.id.as_str())
@@ -670,15 +670,23 @@ pub(crate) fn attach_revision_writer_flags(conn: &Connection, tasks: &mut [Task]
         attach_in_progress_revision_flag(tasks, chores);
         return Ok(());
     }
+    // Status-first lookup so a large board does not bind every revision id
+    // (including completed historical revisions) through json_each. Active
+    // revision writers are few; intersect with the loaded set so other
+    // products in the same database cannot leak in.
     let mut stmt = conn.prepare(
         "SELECT DISTINCT work_item_id FROM work_executions
-         WHERE work_item_id IN (SELECT value FROM json_each(?1))
-           AND kind = 'revision_implementation'
-           AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')",
+         WHERE status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')
+           AND kind = 'revision_implementation'",
     )?;
-    let writers = stmt
-        .query_map([serde_json::to_string(&ids)?], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let mut writers = std::collections::HashSet::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if ids.contains(id.as_str()) {
+            writers.insert(id);
+        }
+    }
     attach_revision_flags(tasks, chores, &writers);
     Ok(())
 }
