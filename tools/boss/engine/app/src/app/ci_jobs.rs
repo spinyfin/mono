@@ -1312,6 +1312,12 @@ fn record_bg_retry_classification(
     touched
 }
 
+struct VerifiedCiRetryTarget {
+    resolved: ResolvedCiJob,
+    classification: CiJobFailureClassification,
+    evidence: String,
+}
+
 /// Authenticated background-coordinator CI job retry handler (dispatched via
 /// `gatekeeper::handle` during an active evaluating gatekeeper event).
 ///
@@ -1421,7 +1427,7 @@ pub(super) async fn handle_bg_retry_ci_job(
     // Pre-flight EVERY target (scope, per-head bound, in-flight check, and
     // infrastructure classification) BEFORE mutating Buildkite on any target.
     let effective_head_for_limit = rerun_flag.then_some(ci.head_sha.as_deref()).flatten();
-    let mut verified: Vec<(ResolvedCiJob, CiJobFailureClassification, String)> = Vec::with_capacity(targets.len());
+    let mut verified: Vec<VerifiedCiRetryTarget> = Vec::with_capacity(targets.len());
     for resolved in targets {
         let build_scope = resolved.build_scope();
         if let Err(err) = ctx.work_db.check_bg_ci_retry_allowed_for_head(
@@ -1496,14 +1502,18 @@ pub(super) async fn handle_bg_retry_ci_job(
             .clone()
             .or_else(|| classification.signal_label.clone())
             .unwrap_or_else(|| "infrastructure failure".to_owned());
-        verified.push((resolved, classification, evidence));
+        verified.push(VerifiedCiRetryTarget {
+            resolved,
+            classification,
+            evidence,
+        });
     }
 
     // Group verified targets by normalized `job_key` so parallel jobs or
     // same-named steps across pipelines reserve once per key for the batch.
-    let mut grouped: Vec<(String, Vec<(ResolvedCiJob, CiJobFailureClassification, String)>)> = Vec::new();
+    let mut grouped: Vec<(String, Vec<VerifiedCiRetryTarget>)> = Vec::new();
     for entry in verified {
-        let key_lower = entry.0.job_key.trim().to_ascii_lowercase();
+        let key_lower = entry.resolved.job_key.trim().to_ascii_lowercase();
         if let Some((last_key, bucket)) = grouped.last_mut()
             && *last_key == key_lower
         {
@@ -1517,31 +1527,31 @@ pub(super) async fn handle_bg_retry_ci_job(
     let mut touched_owners: Vec<String> = Vec::new();
     for (_, group) in grouped {
         let first = &group[0];
-        let build_scope = group.iter().find_map(|(r, _, _)| r.build_scope());
-        let job_ids: Vec<&str> = group.iter().map(|(r, _, _)| r.job_id.as_str()).collect();
-        let job_names: Vec<&str> = group.iter().map(|(r, _, _)| r.job_name.as_str()).collect();
+        let build_scope = group.iter().find_map(|entry| entry.resolved.build_scope());
+        let job_ids: Vec<&str> = group.iter().map(|entry| entry.resolved.job_id.as_str()).collect();
+        let job_names: Vec<&str> = group.iter().map(|entry| entry.resolved.job_name.as_str()).collect();
         let detail = serde_json::json!({
             "pr_url": pr_url,
             "head_sha": ci.head_sha,
-            "job_key": first.0.job_key,
-            "job_name": first.0.job_name,
-            "job_id": first.0.job_id,
+            "job_key": first.resolved.job_key,
+            "job_name": first.resolved.job_name,
+            "job_id": first.resolved.job_id,
             "job_ids": job_ids,
             "job_names": job_names,
-            "build_id": first.0.build_id,
+            "build_id": first.resolved.build_id,
             "build_scope": build_scope.as_deref(),
-            "verdict": first.1.verdict,
-            "classification_source": first.1.source,
-            "matched_signature": first.1.matched_signature,
-            "signal_label": first.1.signal_label,
-            "evidence": first.2,
+            "verdict": first.classification.verdict,
+            "classification_source": first.classification.source,
+            "matched_signature": first.classification.matched_signature,
+            "signal_label": first.classification.signal_label,
+            "evidence": first.evidence,
             "reason": reason,
         });
 
         let action_id = match ctx.work_db.reserve_gatekeeper_ci_retry(
             &binding,
             &pr_url,
-            &first.0.job_key,
+            &first.resolved.job_key,
             build_scope.as_deref(),
             detail,
         ) {
@@ -1558,7 +1568,12 @@ pub(super) async fn handle_bg_retry_ci_job(
         let mut provider_outputs: Vec<String> = Vec::with_capacity(group.len());
         let mut rebuilt_key: Option<String> = None;
 
-        for (resolved, classification, evidence) in group {
+        for VerifiedCiRetryTarget {
+            resolved,
+            classification,
+            evidence,
+        } in group
+        {
             let provider_output = match resolved.retry().await {
                 Ok(out) => out,
                 Err(err) if incomplete_build::is_provider_timeout(&err) => {
