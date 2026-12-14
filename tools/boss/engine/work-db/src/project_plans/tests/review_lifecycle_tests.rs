@@ -1000,3 +1000,272 @@ fn closed_item_card_guard_flag_off_restores_unconditional_publish_and_forward() 
     );
     assert_eq!(task(&db, &design).status, TaskStatus::Blocked);
 }
+
+#[test]
+fn unchanged_resubmission_on_same_head_after_round_three_approval_does_not_open_new_round() {
+    let (_dir, db, design, execution) = fixture();
+
+    // Round 1/3 -> RequestChanges; worker_proposals.decision_reason updates immediately.
+    let p1 = submit_with_bg(&db, &design, &execution, &plan("Draft 1"), "plan-r1");
+    let b1 = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &b1,
+        &review_outcome("Split storage from transport."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::RequestChanges,
+            findings: vec!["Separate transport crate from storage crate.".into()],
+            question: None,
+        },
+    )
+    .unwrap();
+    let p1_row = db.find_worker_proposal(&p1.id).unwrap().unwrap();
+    let p1_reason = p1_row.decision_reason.unwrap_or_default();
+    assert!(
+        p1_reason.contains("editorial review requested changes (round 1/3)")
+            && p1_reason.contains("Separate transport crate from storage crate."),
+        "expected resolved findings on worker_proposals row, got: {p1_reason}"
+    );
+
+    // Round 2/3 -> RequestChanges.
+    submit_with_bg(&db, &design, &execution, &plan("Draft 2"), "plan-r2");
+    let b2 = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &b2,
+        &review_outcome("Adjust line estimate."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::RequestChanges,
+            findings: vec!["Lower estimated_changed_lines on the transport slice.".into()],
+            question: None,
+        },
+    )
+    .unwrap();
+
+    // Round 3/3 -> Approve.
+    let approved_plan = plan("Final capability split");
+    let p3 = submit_with_bg(&db, &design, &execution, &approved_plan, "plan-r3");
+    let b3 = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &b3,
+        &review_outcome("Plan is cleanly decomposed."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Approve,
+            findings: vec![],
+            question: None,
+        },
+    )
+    .unwrap();
+
+    let p3_row = db.find_worker_proposal(&p3.id).unwrap().unwrap();
+    let p3_reason = p3_row.decision_reason.unwrap_or_default();
+    assert!(
+        p3_reason.contains("editorial review approved (round 3/3)")
+            && p3_reason.contains("you may proceed with declaring delivery"),
+        "expected resolved approval on worker_proposals row, got: {p3_reason}"
+    );
+
+    let events_before = db
+        .gatekeeper_digest_filtered(None, Some(&design), 20)
+        .unwrap()
+        .events
+        .len();
+    assert_eq!(events_before, 3);
+
+    // Unchanged resubmission on the same PR head (`head-1`) must NOT open a new
+    // gatekeeper review event or reset review_round / review_status.
+    let resub = submit_with_bg(&db, &design, &execution, &approved_plan, "plan-r3-dup");
+    assert_eq!(resub.state, ProposalState::Applied);
+    let resub_reason = resub.decision_reason.unwrap_or_default();
+    assert!(
+        resub_reason.contains("unchanged from approved plan on current PR head")
+            && resub_reason.contains("editorial review approved (round 3/3)"),
+        "unexpected decision_reason on unchanged resubmission: {resub_reason}"
+    );
+    assert!(
+        db.get_active_gatekeeper_event_for_item(&design).unwrap().is_none(),
+        "unchanged resubmission on same PR head after approval must not enqueue a new review event"
+    );
+    let events_after = db
+        .gatekeeper_digest_filtered(None, Some(&design), 20)
+        .unwrap()
+        .events
+        .len();
+    assert_eq!(events_after, events_before);
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Approved);
+    assert_eq!(stored.review.round, 3);
+    assert_eq!(stored.review.history.len(), 3);
+    assert!(
+        db.unapproved_project_plan_blocker_for_execution(&execution, true)
+            .unwrap()
+            .is_none(),
+        "approved unchanged plan must allow immediate delivery declaration"
+    );
+}
+
+#[test]
+fn changed_plan_or_new_head_after_approval_preserves_round_cap_and_kill_switch_restores_reset() {
+    let (_dir, db, design, execution) = fixture();
+
+    // Advance through 2 rounds of request_changes and approve at round 3/3.
+    for round in 1..DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+        submit_with_bg(
+            &db,
+            &design,
+            &execution,
+            &plan(&format!("Draft {round}")),
+            &format!("cap-r{round}"),
+        );
+        let binding = claim_review_event(&db, &design);
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &review_outcome("Revise."),
+            GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec![format!("Fix round {round}")],
+                question: None,
+            },
+        )
+        .unwrap();
+    }
+    let approved_plan = plan("Approved at round 3");
+    submit_with_bg(&db, &design, &execution, &approved_plan, "cap-r3");
+    let b3 = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &b3,
+        &review_outcome("Approved round 3."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Approve,
+            findings: vec![],
+            question: None,
+        },
+    )
+    .unwrap();
+
+    // Advancing the PR head and resubmitting the same plan opens a re-review at
+    // the 3-round cap (round 3/3, NOT reset to round 1/3).
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1", [&design])
+        .unwrap();
+    submit_with_bg(&db, &design, &execution, &approved_plan, "cap-new-head");
+    let active = db
+        .get_active_gatekeeper_event_for_item(&design)
+        .unwrap()
+        .expect("a new PR head requires re-review");
+    let pending = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(pending.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(
+        pending.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS,
+        "resubmission after round 3 approval must not reset the 3-round cap"
+    );
+
+    // Unchanged resubmission while Pending on the same head preserves the active review event.
+    let dup_pending = submit_with_bg(&db, &design, &execution, &approved_plan, "cap-pending-dup");
+    assert_eq!(dup_pending.state, ProposalState::Applied);
+    let still_active = db
+        .get_active_gatekeeper_event_for_item(&design)
+        .unwrap()
+        .expect("active review event must remain active");
+    assert_eq!(still_active.id, active.id);
+
+    // RequestChanges at the preserved round 3 cap escalates to the owner instead of restarting round 1.
+    let binding_cap = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding_cap,
+        &review_outcome("New head drifted from approved plan."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::RequestChanges,
+            findings: vec!["Align plan with updated design section.".into()],
+            question: None,
+        },
+    )
+    .unwrap();
+    let escalated = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(escalated.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(escalated.review.escalation_question_id.is_some());
+
+    // Verify kill switch OFF restores legacy round-1 reset on unchanged resubmission after approval.
+    let (_dir2, db2, design2, exec2) = fixture();
+    db2.set_project_plan_review_delivery(false).unwrap();
+    let p_init = submit_with_bg(&db2, &design2, &exec2, &plan("Legacy"), "leg-1");
+    let orig_reason = p_init.decision_reason.clone();
+    let b_leg = claim_review_event(&db2, &design2);
+    db2.resolve_structured_gatekeeper_event(
+        &b_leg,
+        &review_outcome("Approved."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Approve,
+            findings: vec![],
+            question: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        db2.find_worker_proposal(&p_init.id).unwrap().unwrap().decision_reason,
+        orig_reason,
+        "flag off must preserve legacy submission-time decision_reason"
+    );
+    submit_with_bg(&db2, &design2, &exec2, &plan("Legacy"), "leg-2");
+    let legacy_resub = db2.project_plan_for_design_task(&design2).unwrap().unwrap();
+    assert_eq!(legacy_resub.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(legacy_resub.review.round, 1);
+    assert!(db2.get_active_gatekeeper_event_for_item(&design2).unwrap().is_some());
+}
+
+#[test]
+fn design_revision_worker_proposals_list_surfaces_parent_design_plan_verdict() {
+    let (_dir, db, design, execution) = fixture();
+    let plan_proposal = submit_with_bg(&db, &design, &execution, &plan("Parent design plan"), "parent-p1");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Approved parent plan."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Approve,
+            findings: vec![],
+            question: None,
+        },
+    )
+    .unwrap();
+
+    let revision = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(task(&db, &design).product_id)
+                .project_id(task(&db, &design).project_id.unwrap())
+                .name("Design revision")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'active' WHERE id = ?1",
+            params![revision.id, design],
+        )
+        .unwrap();
+
+    let visible = db
+        .list_worker_proposals_for_work_item(&revision.id, None, None)
+        .unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, plan_proposal.id);
+    assert!(
+        visible[0]
+            .decision_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("editorial review approved (round 1/3)"),
+        "revision worker must see parent design plan's live review status: {:?}",
+        visible[0].decision_reason
+    );
+
+    db.set_project_plan_review_delivery(false).unwrap();
+    assert!(
+        db.list_worker_proposals_for_work_item(&revision.id, None, None)
+            .unwrap()
+            .is_empty(),
+        "flag off must restore revision-only proposal listing"
+    );
+}

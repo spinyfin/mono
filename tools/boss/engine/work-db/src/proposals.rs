@@ -808,13 +808,32 @@ impl WorkDb {
         state: Option<ProposalState>,
     ) -> Result<Vec<WorkerProposal>> {
         let conn = self.connect()?;
-        let sql = format!(
-            "{SELECT_WORKER_PROPOSAL}
-             WHERE work_item_id = ?1
-               AND (?2 IS NULL OR kind = ?2)
-               AND (?3 IS NULL OR state = ?3)
-             ORDER BY created_at DESC, id DESC"
-        );
+        let include_parent_design_plan = crate::project_plans::project_plan_review_delivery_enabled(&conn)?;
+        let sql = if include_parent_design_plan {
+            format!(
+                "{SELECT_WORKER_PROPOSAL}
+                 WHERE (
+                     work_item_id = ?1
+                     OR id IN (
+                         SELECT p.proposal_id
+                         FROM project_plan_proposals p
+                         JOIN tasks r ON r.parent_task_id = p.design_task_id
+                         WHERE r.id = ?1 AND r.kind = 'revision'
+                     )
+                 )
+                   AND (?2 IS NULL OR kind = ?2)
+                   AND (?3 IS NULL OR state = ?3)
+                 ORDER BY created_at DESC, id DESC"
+            )
+        } else {
+            format!(
+                "{SELECT_WORKER_PROPOSAL}
+                 WHERE work_item_id = ?1
+                   AND (?2 IS NULL OR kind = ?2)
+                   AND (?3 IS NULL OR state = ?3)
+                 ORDER BY created_at DESC, id DESC"
+            )
+        };
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
             params![work_item_id, kind.map(|k| k.as_str()), state.map(|s| s.as_str())],

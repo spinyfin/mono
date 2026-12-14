@@ -24,6 +24,21 @@ use boss_protocol::{
 pub(super) const MIGRATION_ID: &str = "20261211_2132_project_plan_proposals";
 pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_plan_editorial_review";
 pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
+pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
+
+pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match raw.as_deref() {
+        Some("false" | "0" | "off") => false,
+        Some(_) | None => true,
+    })
+}
 
 /// Editorial review criteria shared between the background coordinator's turn
 /// prompt and system prompt. The coordinator reviews only; it never rewrites
@@ -337,6 +352,99 @@ fn load_project_plan_in_tx(conn: &Connection, design_task_id: &str) -> Result<Op
         .map_err(Into::into)
 }
 
+fn active_project_plan_review_event_in_tx(conn: &Connection, design_task_id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT id
+         FROM gatekeeper_events
+         WHERE work_item_id = ?1
+           AND trigger_kind = 'project_plan_review'
+           AND state IN ('queued', 'evaluating')
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1",
+        [design_task_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn format_project_plan_decision_reason(stored: &ProjectPlanRecord, prefix_note: Option<&str>) -> String {
+    let entries = stored.plan.entries.len();
+    let edges = stored.plan.edges.len();
+    let max_rounds = DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS;
+    let round = stored.review.round;
+    let summary_clause = stored
+        .review
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" — {s}"))
+        .unwrap_or_default();
+    let findings_clause = if stored.review.findings.is_empty() {
+        String::new()
+    } else {
+        format!("; findings: {}", stored.review.findings.join(" | "))
+    };
+    let note_clause = prefix_note.map(|n| format!("; {n}")).unwrap_or_default();
+    let status_clause = match stored.review.status {
+        ProjectPlanReviewStatus::Approved => format!(
+            "; editorial review approved (round {}/{max_rounds}){summary_clause}; you may proceed with declaring delivery",
+            round.max(1)
+        ),
+        ProjectPlanReviewStatus::ChangesRequested => {
+            if round == 0 {
+                format!(
+                    "; editorial review returned findings for revision (round budget reset to 0/{max_rounds}){summary_clause}{findings_clause}; revise and resubmit via boss propose project-plan"
+                )
+            } else {
+                format!(
+                    "; editorial review requested changes (round {round}/{max_rounds}){summary_clause}{findings_clause}; revise and resubmit via boss propose project-plan"
+                )
+            }
+        }
+        ProjectPlanReviewStatus::Escalated => format!(
+            "; editorial review escalated for owner decision (round {}/{max_rounds}){summary_clause}{findings_clause}; wait for owner decision before declaring delivery or resubmitting",
+            round.max(1)
+        ),
+        ProjectPlanReviewStatus::Pending => match stored.review.review_event_id.as_deref() {
+            Some(event_id) => format!(
+                "; queued background coordinator editorial review (round {}/{max_rounds}, event {event_id})",
+                round.max(1)
+            ),
+            None => format!(
+                "; pending background coordinator editorial review (round {}/{max_rounds})",
+                round.max(1)
+            ),
+        },
+    };
+    format!("stored project plan ({entries} entries, {edges} edges){note_clause}{status_clause}")
+}
+
+fn sync_project_plan_proposal_decision_reason_in_tx(tx: &Connection, design_task_id: &str) -> Result<()> {
+    if !project_plan_review_delivery_enabled(tx)? {
+        return Ok(());
+    }
+    let proposal_id: Option<String> = tx
+        .query_row(
+            "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
+            [design_task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let (Some(proposal_id), Some(stored)) = (proposal_id, load_project_plan_in_tx(tx, design_task_id)?) else {
+        return Ok(());
+    };
+    let decision_reason = format_project_plan_decision_reason(&stored, None);
+    tx.execute(
+        "UPDATE worker_proposals
+         SET decision_reason = ?2
+         WHERE id = ?1 AND kind = 'project_plan'",
+        params![proposal_id, decision_reason],
+    )?;
+    Ok(())
+}
+
 #[derive(bon::Builder)]
 struct ReviewEventInput<'a> {
     design_task_id: &'a str,
@@ -637,6 +745,7 @@ fn mark_plan_escalated_in_tx(
          WHERE design_task_id = ?1",
         params![stored.design_task_id, summary, now, ACTOR, question_id, history_json],
     )?;
+    sync_project_plan_proposal_decision_reason_in_tx(tx, &stored.design_task_id)?;
     Ok(())
 }
 
@@ -1356,11 +1465,31 @@ impl WorkDb {
                 .history(&history)
                 .build();
             if let Some(event_id) = enqueue_review_event_in_tx(&tx, &input, &now)? {
+                sync_project_plan_proposal_decision_reason_in_tx(&tx, &design_task_id)?;
                 enqueued.push(event_id);
             }
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(enqueued)
+    }
+
+    /// Mirror `project_plan_review_delivery` into the transactional read model.
+    /// Missing metadata defaults to `true` (matching the default-on kill switch).
+    pub fn set_project_plan_review_delivery(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `project_plan_review_delivery` kill switch from the
+    /// transactional read model (defaults to `true` when absent).
+    pub fn project_plan_review_delivery_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        project_plan_review_delivery_enabled(&conn)
     }
 
     /// Existing non-deleted tasks in `project_id` with their transitive
@@ -1466,11 +1595,116 @@ pub(super) fn apply_project_plan(
                 .to_owned(),
         ));
     }
+
+    let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
+    if background_coordinator_enabled
+        && delivery_fix_enabled
+        && let Some(ref prev) = previous
+        && prev.plan == payload.plan
+        && prev.pr_head_sha == context.pr_head_sha
+    {
+        if prev.review.status == ProjectPlanReviewStatus::Approved {
+            tx.execute(
+                "UPDATE worker_proposals
+                 SET state = 'superseded', decided_by = 'policy',
+                     decision_reason = 'replaced by an identical project plan resubmission on the same PR head',
+                     decided_at = ?3
+                 WHERE kind = 'project_plan' AND id IN (
+                     SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
+                 )
+                   AND state = 'applied' AND id != ?2",
+                params![context.design_task_id, proposal_id, now],
+            )?;
+            tx.execute(
+                "UPDATE project_plan_proposals
+                 SET proposal_id = ?2,
+                     submitted_execution_id = ?3,
+                     pr_url = ?4,
+                     updated_at = ?5
+                 WHERE design_task_id = ?1",
+                params![context.design_task_id, proposal_id, execution_id, context.pr_url, now],
+            )?;
+            let updated = load_project_plan_in_tx(tx, &context.design_task_id)?.unwrap_or_else(|| prev.clone());
+            let reason = format_project_plan_decision_reason(
+                &updated,
+                Some("unchanged from approved plan on current PR head — no new editorial review queued"),
+            );
+            return Ok(proposal_apply::ApplyDecision::Applied(
+                proposal_apply::ApplyOutcome::builder()
+                    .applied_ref(context.design_task_id)
+                    .decision_reason(reason)
+                    .build(),
+            ));
+        }
+        if prev.review.status == ProjectPlanReviewStatus::Pending
+            && let Some(active_event_id) = active_project_plan_review_event_in_tx(tx, &context.design_task_id)?
+        {
+            tx.execute(
+                "UPDATE worker_proposals
+                 SET state = 'superseded', decided_by = 'policy',
+                     decision_reason = 'replaced by an identical project plan resubmission on the same PR head',
+                     decided_at = ?3
+                 WHERE kind = 'project_plan' AND id IN (
+                     SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
+                 )
+                   AND state = 'applied' AND id != ?2",
+                params![context.design_task_id, proposal_id, now],
+            )?;
+            tx.execute(
+                "UPDATE project_plan_proposals
+                 SET proposal_id = ?2,
+                     submitted_execution_id = ?3,
+                     pr_url = ?4,
+                     review_event_id = ?5,
+                     updated_at = ?6
+                 WHERE design_task_id = ?1",
+                params![
+                    context.design_task_id,
+                    proposal_id,
+                    execution_id,
+                    context.pr_url,
+                    active_event_id,
+                    now
+                ],
+            )?;
+            tx.execute(
+                "UPDATE gatekeeper_events
+                 SET proposal_id = ?2,
+                     execution_id = ?3
+                 WHERE id = ?1",
+                params![active_event_id, proposal_id, execution_id],
+            )?;
+            let updated = load_project_plan_in_tx(tx, &context.design_task_id)?.unwrap_or_else(|| prev.clone());
+            let reason = format_project_plan_decision_reason(
+                &updated,
+                Some("unchanged from pending submission on current PR head — existing editorial review remains active"),
+            );
+            return Ok(proposal_apply::ApplyDecision::Applied(
+                proposal_apply::ApplyOutcome::builder()
+                    .applied_ref(context.design_task_id)
+                    .decision_reason(reason)
+                    .build(),
+            ));
+        }
+    }
+
     let (next_round, history) = match previous {
         None => (u32::from(background_coordinator_enabled), Vec::new()),
         Some(prev) => {
             let round = if !background_coordinator_enabled {
                 0
+            } else if delivery_fix_enabled {
+                match prev.review.status {
+                    ProjectPlanReviewStatus::Pending if prev.review.round > 0 => prev.review.round,
+                    ProjectPlanReviewStatus::Approved
+                    | ProjectPlanReviewStatus::Pending
+                    | ProjectPlanReviewStatus::ChangesRequested
+                    | ProjectPlanReviewStatus::Escalated => prev
+                        .review
+                        .round
+                        .saturating_add(1)
+                        .min(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS),
+                }
             } else {
                 match prev.review.status {
                     ProjectPlanReviewStatus::Approved => 1,
@@ -1890,6 +2124,7 @@ pub(crate) fn resolve_project_plan_review_in_tx(
          WHERE id = ?1",
         params![event.id, disposition, decision_summary, question_id, now],
     )?;
+    sync_project_plan_proposal_decision_reason_in_tx(tx, &event.work_item_id)?;
     stage_task_board_change(pending, tx, &event.work_item_id)?;
     if target_work_item_id != event.work_item_id {
         stage_task_board_change(pending, tx, &target_work_item_id)?;
@@ -2094,6 +2329,7 @@ pub(crate) fn answer_escalation_in_tx(
             params![target_work_item_id, now, actor],
         )?;
     }
+    sync_project_plan_proposal_decision_reason_in_tx(tx, &design_task_id)?;
     stage_task_board_change(pending, tx, &target_work_item_id)?;
     if target_work_item_id != design_task_id {
         stage_task_board_change(pending, tx, &design_task_id)?;
@@ -2165,6 +2401,7 @@ pub(crate) fn dismiss_escalation_in_tx(
          WHERE design_task_id = ?1",
         params![design_task_id, summary, now, actor, history_json],
     )?;
+    sync_project_plan_proposal_decision_reason_in_tx(tx, &design_task_id)?;
     Ok(true)
 }
 

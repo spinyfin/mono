@@ -873,6 +873,16 @@ pub(super) async fn submit_for_caller(
                 // A revision, a precursor or a restart may have minted a ready execution.
                 server_state.publisher.kick_scheduler();
             }
+            if !already_submitted
+                && kind == ProposalKind::ProjectPlan
+                && proposal.state == boss_protocol::ProposalState::Applied
+                && background_coordinator_enabled
+                && server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
+            {
+                server_state.wake_bg_coordinator();
+            }
             if !already_submitted && let Some(retirement) = signal_retirement {
                 let candidate = boss_work_db::PendingMergeCheck {
                     work_item_id: retirement.work_item_id.clone(),

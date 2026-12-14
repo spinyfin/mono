@@ -27,6 +27,8 @@ use boss_work_db::CreateAttentionItemInput;
 
 pub use boss_engine_storage_values::attention_kinds::PROBE_UNDELIVERED_ATTENTION_KIND;
 
+mod lifecycle;
+
 /// Adapter so the completion handler can queue probes onto
 /// `ServerState::pending_probes` without depending on `ServerState`
 /// directly. Same late-bind dance as `ServerStatePaneReleaser` — the
@@ -642,6 +644,8 @@ pub(super) enum ProbeOrigin {
     /// A diagnostic asking a silent worker to declare a wait. Interrupt is
     /// reserved for drivers that reject mid-turn pane input.
     HungWait,
+    /// Background-coordinator or owner feedback on a submitted project plan.
+    ProjectPlanReview,
     /// A `[task-update]` notice. Carries the edit it describes so a later
     /// edit can be folded into it while it is still queued.
     TaskUpdate(super::task_update_notice::TaskEdit),
@@ -1282,6 +1286,30 @@ impl ServerState {
         )
     }
 
+    /// Queue background-coordinator or owner feedback for a submitted project
+    /// plan, superseding any earlier still-queued project-plan review notice on
+    /// `run_id` and placing the latest verdict at the front of the queue so
+    /// stale earlier-round instructions never precede a newer verdict.
+    pub(super) fn queue_project_plan_review_probe(&self, run_id: String, text: String) -> String {
+        self.drain_pending_probes_matching(
+            &run_id,
+            ProbeDeliveryState::Dropped,
+            "superseded by newer project-plan editorial review feedback",
+            |probe| matches!(probe.origin, ProbeOrigin::ProjectPlanReview),
+        );
+        self.queue_probe_inner(
+            run_id,
+            text,
+            true,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::ProjectPlanReview,
+                interrupt: false,
+                requires_turn_boundary: false,
+            },
+        )
+    }
+
     /// Queue a `[task-update]` notice for `edit`, or fold `edit` into the
     /// notice already waiting in `run_id`'s queue.
     ///
@@ -1744,6 +1772,61 @@ impl ServerState {
             .is_some_and(|queue| queue.iter().any(|probe| !probe.requires_turn_boundary))
     }
 
+    pub(super) fn project_plan_review_probe_is_deliverable(&self, run_id: &str) -> bool {
+        !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
+            || self.live_worker_states.activity_for_run(run_id) != Some(boss_protocol::WorkerActivity::Working)
+    }
+
+    pub(super) fn has_mid_turn_deliverable_pending_probe(&self, run_id: &str) -> bool {
+        let plan_review_defers = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
+        self.pane
+            .pending_probes
+            .lock()
+            .expect("pending_probes mutex poisoned")
+            .get(run_id)
+            .is_some_and(|queue| {
+                queue.iter().any(|probe| {
+                    !probe.requires_turn_boundary
+                        && (!plan_review_defers || !matches!(probe.origin, ProbeOrigin::ProjectPlanReview))
+                })
+            })
+    }
+
+    pub(super) fn has_active_project_plan_review_probe(&self, run_id: &str, excluding_probe_id: &str) -> bool {
+        let in_flight_id = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned")
+            .get(run_id)
+            .map(|claim| claim.probe_id.clone());
+        let queued = self
+            .pane
+            .pending_probes
+            .lock()
+            .expect("pending_probes mutex poisoned")
+            .get(run_id)
+            .is_some_and(|queue| {
+                queue.iter().any(|probe| {
+                    probe.probe_id != excluding_probe_id && matches!(probe.origin, ProbeOrigin::ProjectPlanReview)
+                })
+            });
+        if queued {
+            return true;
+        }
+        if let Some(in_flight_id) = in_flight_id
+            && in_flight_id != excluding_probe_id
+            && let Some(record) = self.probe_record(&in_flight_id)
+        {
+            return matches!(record.origin, ProbeOrigin::ProjectPlanReview) && !record.state.is_undeliverable();
+        }
+        false
+    }
+
     fn turn_boundary_probe_is_deliverable(&self, run_id: &str) -> bool {
         self.wait_registry
             .active(run_id, boss_engine_utils::epoch_time::now_epoch_secs())
@@ -1791,6 +1874,7 @@ impl ServerState {
             .wait_registry
             .active(run_id, boss_engine_utils::epoch_time::now_epoch_secs())
             .is_some();
+        let plan_review_ok = self.project_plan_review_probe_is_deliverable(run_id);
         let next_is_boundary = self
             .pane
             .pending_probes
@@ -1803,6 +1887,7 @@ impl ServerState {
                     .find(|probe| {
                         (!probe.requires_turn_boundary || boundary_ok)
                             && !(waiting && probe.origin == ProbeOrigin::Declaration)
+                            && (probe.origin != ProbeOrigin::ProjectPlanReview || plan_review_ok)
                     })
                     .map(|probe| probe.requires_turn_boundary || probe.origin == ProbeOrigin::Declaration)
             });
@@ -1853,8 +1938,11 @@ impl ServerState {
             .wait_registry
             .active(run_id, boss_engine_utils::epoch_time::now_epoch_secs())
             .is_some();
+        let plan_review_ok = self.project_plan_review_probe_is_deliverable(run_id);
         let position = queue.iter().position(|probe| {
-            (!probe.requires_turn_boundary || boundary_ok) && !(waiting && probe.origin == ProbeOrigin::Declaration)
+            (!probe.requires_turn_boundary || boundary_ok)
+                && !(waiting && probe.origin == ProbeOrigin::Declaration)
+                && (probe.origin != ProbeOrigin::ProjectPlanReview || plan_review_ok)
         })?;
         let claiming_boundary =
             queue.get(position)?.requires_turn_boundary || queue.get(position)?.origin == ProbeOrigin::Declaration;
@@ -2795,190 +2883,5 @@ impl ServerState {
             }
         }
         restore_live_predecessor(&mut claims, &records, run_id, Some(Box::new(claim)));
-    }
-
-    /// Record `probe_id`'s current delivery stage. Call sites drive
-    /// every transition explicitly (see [`ProbeDeliveryState`]) —
-    /// there's no automatic advancement based on other bookkeeping,
-    /// so a probe id with no entry has never been queued in this
-    /// process (or the engine restarted).
-    ///
-    /// A transition for an id that was never queued is dropped rather than
-    /// inventing a record: `run_id`/`urgent` are only knowable at queue time,
-    /// and a status answer that guessed them would be worse than "unknown
-    /// probe id".
-    pub(super) fn set_probe_lifecycle(&self, probe_id: &str, state: ProbeDeliveryState) {
-        self.set_probe_lifecycle_detail(probe_id, state, None);
-    }
-
-    /// [`Self::set_probe_lifecycle`] plus an operator-facing note explaining
-    /// how the probe reached `state` — surfaced verbatim by
-    /// `bossctl probe-status`. Passing `None` clears any previous note, so a
-    /// probe that recovers from `Unconfirmed` doesn't keep a stale
-    /// explanation.
-    pub(super) fn set_probe_lifecycle_detail(&self, probe_id: &str, state: ProbeDeliveryState, detail: Option<String>) {
-        let mut guard = self
-            .pane
-            .probe_lifecycle
-            .lock()
-            .expect("probe_lifecycle mutex poisoned");
-        match guard.get_mut(probe_id) {
-            Some(record) => {
-                if record.state == ProbeDeliveryState::Undeliverable {
-                    return;
-                }
-                record.state = state;
-                record.detail = detail;
-            }
-            None => tracing::warn!(
-                probe_id,
-                state = state.as_str(),
-                "probe lifecycle transition for an id that was never queued; dropping",
-            ),
-        }
-        drop(guard);
-        self.after_probe_lifecycle_change(probe_id, state);
-    }
-
-    /// What a probe reaching `state` settles beyond its own record.
-    pub(super) fn after_probe_lifecycle_change(&self, probe_id: &str, state: ProbeDeliveryState) {
-        if state.is_delivered() {
-            self.resolve_worker_signal_attentions_if_pending(probe_id);
-        } else if state.is_undeliverable() {
-            // This probe will never reach `is_delivered()` now, so its
-            // worker-signal tag (if any) would otherwise sit in
-            // `probe_worker_signal_resolution` for the life of the engine
-            // process — never resolving an attention (correctly, since the
-            // probe never landed) but never freed either. Drop the tag
-            // without touching any attention item.
-            self.pane
-                .probe_worker_signal_resolution
-                .lock()
-                .expect("probe_worker_signal_resolution mutex poisoned")
-                .remove(probe_id);
-        }
-        if let Some(record) = self.probe_record(probe_id)
-            && matches!(record.origin, ProbeOrigin::HungWait)
-            && state != ProbeDeliveryState::Queued
-        {
-            self.emit_hung_wait_probe_lifecycle(probe_id, &record);
-        }
-    }
-
-    fn emit_hung_wait_probe_lifecycle(&self, probe_id: &str, record: &ProbeRecord) {
-        use boss_dispatch_events::{DispatchEvent, Outcome, Stage};
-        let displaced = record.displaced_by_probe.is_some();
-        let outcome = if record.state.is_delivered()
-            || record.state.is_in_progress()
-            || (record.state == ProbeDeliveryState::Orphaned && displaced)
-        {
-            Outcome::Ok
-        } else if record
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("suppressed"))
-        {
-            Outcome::Skipped
-        } else {
-            Outcome::Error
-        };
-        let reason = format!(
-            "lifecycle: {}; {}",
-            record.state.as_str(),
-            record.detail.as_deref().unwrap_or("hung-wait probe transition"),
-        );
-        let mut event = DispatchEvent::new(Stage::ExecutionLivenessReconcile, outcome, &record.run_id);
-        if let Ok(execution) = self.work_db.get_execution(&record.run_id) {
-            event = event.with_work_item(&execution.work_item_id);
-        }
-        self.dispatch_events.emit_sync(event.with_details(serde_json::json!({
-            "action": "hung_wait_probe",
-            "probe_id": probe_id,
-            "probe_state": record.state.as_str(),
-            "displaced": displaced,
-            "detail": record.detail,
-            "reason": reason,
-        })));
-    }
-
-    /// Tag `probe_id` (targeting `run_id`) so that once its lifecycle first
-    /// reaches [`ProbeDeliveryState::is_delivered`], the run's open
-    /// `worker_signal` attention items are resolved.
-    ///
-    /// Called from [`Self::queue_probe_resolving_worker_signal`] — the entry
-    /// point `handle_probe_run` uses for every human/coordinator-issued
-    /// probe — under the same critical section that queues the probe, so
-    /// the tag exists before the probe is visible to any dispatcher.
-    /// Acceptance alone is not the ack gesture, delivery is — see the field
-    /// doc on [`ServerState::probe_worker_signal_resolution`] for the
-    /// asymmetry this closes.
-    pub(super) fn mark_probe_for_worker_signal_resolution(&self, probe_id: &str, run_id: &str) {
-        self.pane
-            .probe_worker_signal_resolution
-            .lock()
-            .expect("probe_worker_signal_resolution mutex poisoned")
-            .insert(probe_id.to_owned(), run_id.to_owned());
-    }
-
-    /// Resolve the run's open `worker_signal` attention items if `probe_id`
-    /// was tagged by [`Self::mark_probe_for_worker_signal_resolution`] and
-    /// has not already resolved them. Idempotent: the tag is removed on the
-    /// first delivered transition, so a later `Replied` (or a duplicate
-    /// `Consumed`/`Buffered` write) is a no-op here.
-    fn resolve_worker_signal_attentions_if_pending(&self, probe_id: &str) {
-        let run_id = self
-            .pane
-            .probe_worker_signal_resolution
-            .lock()
-            .expect("probe_worker_signal_resolution mutex poisoned")
-            .remove(probe_id);
-        let Some(run_id) = run_id else {
-            return;
-        };
-        match self.work_db.resolve_worker_signal_attentions_for_execution(&run_id) {
-            Ok(0) => {}
-            Ok(resolved) => {
-                tracing::info!(
-                    run_id,
-                    probe_id,
-                    resolved,
-                    "probe delivered: resolved unresolved worker-escalation/blocker attention \
-                     item(s) now that the acknowledgement actually reached the worker",
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    run_id,
-                    probe_id,
-                    ?err,
-                    "probe delivered: failed to resolve worker-escalation attention items",
-                );
-            }
-        }
-    }
-
-    /// Full record for `probe_id`, if this engine process queued it.
-    /// Answers `FrontendRequest::ProbeStatus`.
-    pub(super) fn probe_record(&self, probe_id: &str) -> Option<ProbeRecord> {
-        self.pane
-            .probe_lifecycle
-            .lock()
-            .expect("probe_lifecycle mutex poisoned")
-            .get(probe_id)
-            .cloned()
-    }
-
-    /// Query the current lifecycle stage for `probe_id`, if any is
-    /// tracked. Used by `dispatch_probe_reply_on_stop` to skip reply
-    /// extraction for a probe the engine never actually dispatched,
-    /// and by tests to assert the corrected no-auto-redelivery
-    /// behavior without depending on internal queue contents.
-    pub(super) fn probe_lifecycle_state(&self, probe_id: &str) -> Option<ProbeDeliveryState> {
-        self.pane
-            .probe_lifecycle
-            .lock()
-            .expect("probe_lifecycle mutex poisoned")
-            .get(probe_id)
-            .map(|record| record.state)
     }
 }

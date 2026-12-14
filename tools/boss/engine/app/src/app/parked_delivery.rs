@@ -220,6 +220,24 @@ async fn fail_parked_write(
     if !server.settle_awaiting_probe(&write.run_id, &write.probe_id, false, detail.clone()) {
         return;
     }
+    if server
+        .feature_flags
+        .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
+        && let Some(control) = server.boundary_control_for_run(&write.run_id)
+    {
+        let prepared = server
+            .pane_input_driver(&write.run_id)
+            .map(|driver| driver.prepare_pane_text(&write.text).into_owned())
+            .unwrap_or_else(|_| write.text.clone());
+        if let Err(error) = control.revoke_input(&prepared) {
+            tracing::warn!(
+                run_id = %write.run_id,
+                probe_id = %write.probe_id,
+                %error,
+                "could not revoke unconsumed native boundary prompt permit after unconfirmed parked write"
+            );
+        }
+    }
     tracing::error!(
         run_id = %write.run_id,
         slot_id = write.slot_id,

@@ -1971,6 +1971,11 @@ pub(super) async fn dispatch_probe_on_post_tool_use(
     if server_state.next_probe_requires_turn_boundary(run_id) && !server_state.has_non_boundary_pending_probe(run_id) {
         return ProbeDispatchOutcome::NotADeliveryBoundary;
     }
+    if !server_state.project_plan_review_probe_is_deliverable(run_id)
+        && !server_state.has_mid_turn_deliverable_pending_probe(run_id)
+    {
+        return ProbeDispatchOutcome::NotADeliveryBoundary;
+    }
 
     // Fast no-op when nothing is queued for this run.
     if !server_state.has_pending_probe(run_id) {
@@ -2112,6 +2117,11 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
             .declaration_activity_for_run(run_id)
             .is_some_and(|activity| activity.at_turn_boundary)
         && !server_state.has_non_boundary_pending_probe(run_id)
+    {
+        return ProbeDispatchOutcome::NotADeliveryBoundary;
+    }
+    if !server_state.project_plan_review_probe_is_deliverable(run_id)
+        && !server_state.has_mid_turn_deliverable_pending_probe(run_id)
     {
         return ProbeDispatchOutcome::NotADeliveryBoundary;
     }

@@ -1219,6 +1219,38 @@ impl WorkerCompletionHandler {
         Ok(())
     }
 
+    /// Surface and fail a design (or design-revision) execution when a resolved
+    /// project-plan editorial review result cannot be delivered to the live
+    /// worker, releasing its pane and workspace lease so the worker never sits
+    /// waiting idle.
+    pub async fn fail_for_undeliverable_project_plan_review(&self, run_id: &str, detail: &str) -> bool {
+        let Ok(execution) = self.work_db.get_execution(run_id) else {
+            return false;
+        };
+        if execution.status.is_terminal() {
+            return false;
+        }
+        let reason = format!(
+            "Execution `{}` stuck: project-plan editorial review result could not be delivered to \
+             the worker ({detail}). Failing the stuck run and releasing its slot so the worker \
+             does not sit waiting idle. {}",
+            execution.id,
+            Self::pr_clause(
+                self.pr_url_for_failure_clause(&execution, execution.pr_url.as_deref())
+                    .as_deref()
+            ),
+        );
+        !matches!(
+            self.fail_nudge_ladder(
+                &execution,
+                reason,
+                "Design worker stuck: project-plan review result could not be delivered",
+            )
+            .await,
+            StopOutcome::DbError
+        )
+    }
+
     /// Commit the durable failure before resource teardown and publication.
     /// A database error must not be reported to the caller as successful completion.
     pub(super) async fn finalize_worker_failure(

@@ -603,6 +603,39 @@ impl WaitRegistry {
         }
         true
     }
+
+    /// Cancel any active (or retained lapsed) declared wait on `execution_id`
+    /// when the engine-side event the worker was waiting on has resolved, while
+    /// preserving `total_granted_secs` against the per-execution cap.
+    ///
+    /// Returns `true` iff a wait record was cleared. When backed by [`WorkDb`],
+    /// settles any active durable wait rows for `execution_id` with `reason`.
+    pub fn cancel_active(&self, execution_id: &str, now_epoch_secs: i64, reason: &str) -> bool {
+        let declaration_lock = self.declaration_lock(execution_id);
+        let _declaration_guard = declaration_lock
+            .lock()
+            .expect("WaitRegistry declaration mutex poisoned");
+        let cleared = {
+            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+            let Some(state) = guard.get_mut(execution_id) else {
+                return false;
+            };
+            state.holders.clear();
+            state.active.take().is_some()
+        };
+        if cleared
+            && let Some(work_db) = &self.work_db
+            && let Err(err) = work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
+        {
+            tracing::warn!(
+                execution_id,
+                reason,
+                ?err,
+                "failed to settle durable wait on cancel_active"
+            );
+        }
+        cleared
+    }
 }
 
 impl boss_engine_live_worker_state::DeclaredWaitSource for WaitRegistry {
@@ -728,6 +761,22 @@ mod tests {
         registry
             .declare("exec_a", "fresh".into(), None, WAIT_MAX_DURATION_SECS, 0)
             .expect("forgetting must restore the full budget");
+    }
+
+    #[test]
+    fn cancel_active_clears_wait_and_preserves_consumed_budget() {
+        use boss_engine_live_worker_state::{DeclaredWait, DeclaredWaitSource};
+        let registry = WaitRegistry::new();
+        registry
+            .declare("exec_a", "plan review".into(), None, 120, 1_000)
+            .unwrap();
+        assert_eq!(registry.declared_wait("exec_a", 1_010), DeclaredWait::Live);
+        assert!(registry.cancel_active("exec_a", 1_010, "project_plan_review_resolved"));
+        assert!(registry.active("exec_a", 1_010).is_none());
+        assert!(!registry.lapsed("exec_a", 2_000));
+        assert_eq!(registry.declared_wait("exec_a", 1_010), DeclaredWait::None);
+        assert_eq!(registry.total_granted_secs("exec_a"), 120);
+        assert!(!registry.cancel_active("exec_a", 1_011, "project_plan_review_resolved"));
     }
 
     #[test]
