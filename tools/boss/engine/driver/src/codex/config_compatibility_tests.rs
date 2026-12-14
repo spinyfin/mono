@@ -793,15 +793,17 @@ fn bedrock_write_permission_config_arms_hooks_without_bearer_token_env() {
         "attested config.toml must keep the bedrock-runtime provider table: {config}"
     );
     let attestation = read_attestation_file(&guard_chain::attestation_path(&home)).unwrap();
-    let expected = expected_guards(WorkerKind::Standard, false, false);
+    let expected = materialize_guards_for(
+        &root.join("expected-hooks"),
+        &ToolUseInterceptionConfig::from_permission_input(&input),
+        false,
+    )
+    .unwrap();
     assert_eq!(attestation.hooks.len(), expected.len());
-    for (index, (hook, name)) in attestation.hooks.iter().zip(expected).enumerate() {
-        assert_eq!(hook.event, "pre_tool_use", "{name}");
-        assert_eq!(hook.observed_trust_status, "trusted", "{name}");
-        assert!(hook.guard_content_sha256.is_some(), "{name}");
-        assert_eq!(
-            Path::new(&hook.command).file_name().unwrap().to_str().unwrap(),
-            format!("{index:02}_{name}.sh"),
-        );
+    for (hook, guard) in attestation.hooks.iter().zip(expected) {
+        assert_eq!(hook.event, "pre_tool_use", "{run_id}");
+        assert_eq!(hook.observed_trust_status, "trusted", "{run_id}");
+        assert!(hook.guard_content_sha256.is_some(), "{run_id}");
+        assert_eq!(Path::new(&hook.command).file_name(), guard.command_path.file_name(),);
     }
 }
