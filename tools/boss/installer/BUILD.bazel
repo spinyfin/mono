@@ -29,6 +29,9 @@ filegroup(
         "//tools/boss/bossctl",
         "//tools/boss/claude-agent-acp:adapter",
         "//tools/boss/cli:boss",
+        "//tools/boss/codex-agent-acp:adapter",
+        "//tools/boss/codex-agent-acp:codex_cli",
+        "//tools/boss/codex-agent-acp:codex_code_mode_host",
         "//tools/boss/engine/core:engine",
         "//tools/boss/event-shim:boss-event",
         "//tools/cube",
@@ -118,6 +121,7 @@ sh_test(
     data = [
         "entitlements/adapter.entitlements",
         "entitlements/app.entitlements",
+        "entitlements/codex-cli.entitlements",
         "sign-boss-app.sh",
         "sign-standalone-tool.sh",
         "testdata/fake_apple_tools.sh",
@@ -362,6 +366,7 @@ sh_binary(
         # The shared signer and the entitlements it applies to the app.
         "entitlements/app.entitlements",
         "entitlements/adapter.entitlements",
+        "entitlements/codex-cli.entitlements",
         "sign-boss-app.sh",
         "sign-standalone-tool.sh",
         # Distribution XML for productbuild (per-user domain configuration).
@@ -374,6 +379,12 @@ sh_binary(
 )
 
 exports_files(
-    ["entitlements/adapter.entitlements"],
-    visibility = ["//tools/boss/claude-agent-acp:__pkg__"],
+    [
+        "entitlements/adapter.entitlements",
+        "entitlements/codex-cli.entitlements",
+    ],
+    visibility = [
+        "//tools/boss/claude-agent-acp:__pkg__",
+        "//tools/boss/codex-agent-acp:__pkg__",
+    ],
 )

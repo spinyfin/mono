@@ -190,9 +190,11 @@ APP="${PAYLOAD_STAGING}/Boss.app"
 # sign-boss-app.sh finds every Mach-O in the bundle itself, so a newly bundled
 # tool cannot be left out of a hand-kept list. It signs each one and then the
 # bundle with the hardened runtime and a secure timestamp, applies
-# app.entitlements to the bundle and adapter.entitlements (JIT) to the bundled
-# claude-agent-acp only, and reads every signature back to check it
-# is the stable Developer ID form. See design doc §Q2 "Order matters".
+# app.entitlements to the bundle, adapter.entitlements (JIT) to bundled
+# *-agent-acp adapters, and codex-cli.entitlements (JIT + unsigned executable
+# memory) to bundled codex-cli and codex-code-mode-host, and reads every
+# signature back to check it is the stable Developer ID form. See design
+# doc §Q2 "Order matters".
 
 # A miss here is a hard failure, not a skip: silently omitting the engine
 # binary would ship a bundle without its engine inside a signed, notarized

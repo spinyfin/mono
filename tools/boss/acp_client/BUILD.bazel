@@ -63,7 +63,7 @@ rust_binary(
     crate_root = "src/bin/probe.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    visibility = ["//visibility:private"],
+    visibility = ["//tools/boss/codex-agent-acp:__pkg__"],
     deps = [
         ":acp_client",
         "//lib/rust/workspace_procs",

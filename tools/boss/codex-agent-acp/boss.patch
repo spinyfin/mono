@@ -1,0 +1,145 @@
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -3,7 +3,7 @@
+   "publishConfig": {
+     "access": "public"
+   },
+-  "version": "2.14.1",
++  "version": "2.14.1-boss.1",
+   "description": "",
+   "main": "dist/index.js",
+   "bin": {
+diff --git a/src/CodexCli.ts b/src/CodexCli.ts
+--- a/src/CodexCli.ts
++++ b/src/CodexCli.ts
+@@ -1,6 +1,7 @@
+ import type {ChildProcess, SpawnOptions} from "node:child_process";
+ import {spawn} from "node:child_process";
+ import {createRequire} from "node:module";
++import {resolveCodexExecutable} from "./CodexJsonRpcConnection";
+ 
+ export function runCodexCli(codexPath: string | undefined, args: Array<string>): Promise<number> {
+     const child = spawnCodexCli(codexPath, args);
+@@ -23,8 +24,9 @@
+         stdio: "inherit",
+     };
+ 
+-    if (codexPath) {
+-        return spawn(codexPath, args, {...options, shell: process.platform === "win32"});
++    const resolvedPath = resolveCodexExecutable(codexPath);
++    if (resolvedPath) {
++        return spawn(resolvedPath, args, {...options, shell: process.platform === "win32"});
+     }
+     const bundledCodexPath = createRequire(import.meta.url).resolve("@openai/codex/bin/codex.js");
+     return spawn(process.execPath, [bundledCodexPath, ...args], options);
+diff --git a/src/CodexJsonRpcConnection.ts b/src/CodexJsonRpcConnection.ts
+--- a/src/CodexJsonRpcConnection.ts
++++ b/src/CodexJsonRpcConnection.ts
+@@ -2,7 +2,9 @@
+ import type {Message} from "vscode-jsonrpc/node";
+ import type {MessageConnection} from "vscode-jsonrpc/node";
+ import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
++import {existsSync} from "node:fs";
+ import {createRequire} from "node:module";
++import {dirname, join} from "node:path";
+ import crossSpawn from "cross-spawn";
+ 
+ import {createJSONRPCReader, createJSONRPCWriter} from "./StdUtils";
+@@ -74,16 +76,28 @@
+     args: string[],
+     env: NodeJS.ProcessEnv,
+ ): ChildProcessWithoutNullStreams {
+-    if (codexPath) {
++    const resolvedPath = resolveCodexExecutable(codexPath);
++    if (resolvedPath) {
+         // cross-spawn runs `.cmd` shims through cmd.exe with correct escaping for the TOML hook override.
+         return process.platform === "win32"
+-            ? crossSpawn(codexPath, args, {env}) as ChildProcessWithoutNullStreams
+-            : spawn(codexPath, args, {env});
++            ? crossSpawn(resolvedPath, args, {env}) as ChildProcessWithoutNullStreams
++            : spawn(resolvedPath, args, {env});
+     }
+     const bundledCodexPath = require.resolve("@openai/codex/bin/codex.js");
+     return spawn(process.execPath, [bundledCodexPath, ...args], {env});
+ }
+ 
++/** Native CLI shipped next to the compiled adapter (`Resources/bin/codex-cli`). */
++export function siblingCodexCli(): string | undefined {
++    const candidate = join(dirname(process.execPath), "codex-cli");
++    return existsSync(candidate) ? candidate : undefined;
++}
++
++/** Prefer a non-empty path argument (`CODEX_PATH`), else the sibling CLI. */
++export function resolveCodexExecutable(codexPath?: string): string | undefined {
++    return codexPath || siblingCodexCli();
++}
++
+ /**
+  * Logs the traffic of the app-server.
+  * The listeners stay attached when logging is off, so that stderr keeps draining,
+diff --git a/src/login.ts b/src/login.ts
+--- a/src/login.ts
++++ b/src/login.ts
+@@ -1,4 +1,4 @@
+-import {startCodexConnection} from "./CodexJsonRpcConnection";
++import {resolveCodexExecutable, startCodexConnection} from "./CodexJsonRpcConnection";
+ import {CodexAppServerClient} from "./CodexAppServerClient";
+ import type {ClientInfo} from "./app-server";
+ import open from "open";
+@@ -65,7 +65,7 @@
+ }
+ 
+ async function login(options: LoginOptions): Promise<boolean> {
+-    const codexPath = process.env["CODEX_PATH"] ?? "codex";
++    const codexPath = resolveCodexExecutable(process.env["CODEX_PATH"]);
+ 
+     logger.log("Starting Codex connection...");
+     const codexConnection = startCodexConnection(codexPath);
+diff --git a/src/subagents/CodexSubagentEventRouter.ts b/src/subagents/CodexSubagentEventRouter.ts
+--- a/src/subagents/CodexSubagentEventRouter.ts
++++ b/src/subagents/CodexSubagentEventRouter.ts
+@@ -371,41 +371,9 @@
+ 
+     /** The caller finalizes pending child updates before closing timed-out sessions. */
+     async wait(
+-        signal: AbortSignal,
+-        timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS,
++        _signal: AbortSignal,
++        _timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS,
+     ): Promise<"settled" | "aborted" | "timed_out"> {
+-        const deadline = Date.now() + timeoutMs;
+-        while (this.hasOutstanding()) {
+-            if (signal.aborted) return "aborted";
+-            const remainingMs = deadline - Date.now();
+-            if (remainingMs <= 0) {
+-                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}; marking them failed`);
+-                return "timed_out";
+-            }
+-            const changed = await new Promise<boolean>((resolve) => {
+-                const timeout = setTimeout(() => {
+-                    this.waiters.delete(onChange);
+-                    signal.removeEventListener("abort", onAbort);
+-                    resolve(false);
+-                }, remainingMs);
+-                const onAbort = () => {
+-                    clearTimeout(timeout);
+-                    this.waiters.delete(onChange);
+-                    resolve(true);
+-                };
+-                const onChange = () => {
+-                    clearTimeout(timeout);
+-                    signal.removeEventListener("abort", onAbort);
+-                    resolve(true);
+-                };
+-                this.waiters.add(onChange);
+-                signal.addEventListener("abort", onAbort, {once: true});
+-            });
+-            if (!changed) {
+-                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}; marking them failed`);
+-                return "timed_out";
+-            }
+-        }
+         return "settled";
+     }
+ 

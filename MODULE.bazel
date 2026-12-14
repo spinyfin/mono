@@ -612,9 +612,11 @@ acp_source(
     turn_lifecycle_patch = "//tools/boss/claude-agent-acp:turn-lifecycle.patch",
 )
 
+_ACP_BUN_VISIBILITY = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__", "@@//tools/boss/codex-agent-acp:__pkg__"])'
+
 http_archive(
     name = "acp_bun_darwin_aarch64",
-    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    build_file_content = _ACP_BUN_VISIBILITY,
     sha256 = "b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10",
     strip_prefix = "bun-darwin-aarch64",
     urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-aarch64.zip"],
@@ -622,7 +624,7 @@ http_archive(
 
 http_archive(
     name = "acp_bun_darwin_x64",
-    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    build_file_content = _ACP_BUN_VISIBILITY,
     sha256 = "a4972e778cce4b6a194d7d289f326aa61576d71d80b7a53e9da2f3739566e5fd",
     strip_prefix = "bun-darwin-x64",
     urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-x64.zip"],
@@ -630,7 +632,7 @@ http_archive(
 
 http_archive(
     name = "acp_bun_linux_aarch64",
-    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    build_file_content = _ACP_BUN_VISIBILITY,
     sha256 = "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
     strip_prefix = "bun-linux-aarch64",
     urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip"],
@@ -638,10 +640,47 @@ http_archive(
 
 http_archive(
     name = "acp_bun_linux_x64",
-    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    build_file_content = _ACP_BUN_VISIBILITY,
     sha256 = "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
     strip_prefix = "bun-linux-x64-baseline",
     urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip"],
+)
+
+# Optional coordinator Codex ACP runtime: patched 2.14.1 adapter plus native CLI 0.177.3.
+codex_acp_source = use_repo_rule("//tools/boss/codex-agent-acp:repositories.bzl", "codex_acp_source")
+
+codex_acp_source(
+    name = "codex_agent_acp_source",
+    build_file = "//tools/boss/codex-agent-acp:source.BUILD",
+    patch = "//tools/boss/codex-agent-acp:boss.patch",
+)
+
+# Coordinator Codex CLI pin (0.177.3). Distinct from the worker pin in
+# tools/boss/engine/core/codex_cli_version.bzl (codex_test_archives).
+codex_acp_cli = use_repo_rule("//tools/boss/engine/core:codex_release_archive.bzl", "codex_release_archive")
+
+codex_acp_cli(
+    name = "codex_acp_cli_darwin_aarch64",
+    asset = "codex-aarch64-apple-darwin",
+    build_visibility = ["@@//tools/boss/codex-agent-acp:__pkg__"],
+    cli_target = "cli",
+    host_sha256 = "088606fb46287cc3e1ee976e4ec15f31c6c9b6e260d7823cc72bd00a5f744cd6",
+    license_sha256 = "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+    notice_sha256 = "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
+    sha256 = "f6b0aa9a547a3e51c160103e7bc75d5070842e8986d9b134b52d25ee4b70ba34",
+    version = "0.177.3",
+)
+
+codex_acp_cli(
+    name = "codex_acp_cli_darwin_x64",
+    asset = "codex-x86_64-apple-darwin",
+    build_visibility = ["@@//tools/boss/codex-agent-acp:__pkg__"],
+    cli_target = "cli",
+    host_sha256 = "9c51c3e2c5f7cde62d08e6da65347c42e726f36b904a9b43823685e6c510230c",
+    license_sha256 = "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+    notice_sha256 = "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
+    sha256 = "01a5ec94887b2ae908799de10a68f9f7e5555e725a970e7b255f3eb74adcbef4",
+    version = "0.177.3",
 )
 
 gc_store_repositories = use_extension("//tools/cube:testdata/gc_store_repository.bzl", "gc_store_repositories")

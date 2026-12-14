@@ -1,0 +1,246 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/boss/claude-agent-acp:compile.bzl", "compile_binary")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(
+    [
+        "source.BUILD",
+        "boss.patch",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
+# Unmodified LICENSE from agentclientprotocol/codex-acp v2.14.1.
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)
+
+# Unmodified LICENSE and NOTICE from openai/codex rust-v0.177.3, fetched with
+# the matching CLI/host archive.
+filegroup(
+    name = "cli_license",
+    srcs = select({
+        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:license"],
+        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:license"],
+    }),
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)
+
+filegroup(
+    name = "cli_notice",
+    srcs = select({
+        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:notice"],
+        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:notice"],
+    }),
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)
+
+config_setting(
+    name = "darwin_aarch64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_x64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "linux_x64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+# Resolved in the execution configuration when used as a genrule tool.
+alias(
+    name = "bun",
+    actual = select({
+        ":darwin_aarch64": "@acp_bun_darwin_aarch64//:bun",
+        ":darwin_x64": "@acp_bun_darwin_x64//:bun",
+        ":linux_aarch64": "@acp_bun_linux_aarch64//:bun",
+        ":linux_x64": "@acp_bun_linux_x64//:bun",
+    }),
+)
+
+compile_binary(
+    name = "compiled_adapter",
+    entry = "@codex_agent_acp_source//:src/index.ts",
+    mac_only = True,
+    source_repo = "@codex_agent_acp_source",
+)
+
+compile_binary(
+    name = "compiled_patch_test",
+    testonly = True,
+    entry = ":patch_test.ts",
+    overlay_entry = True,
+    overlay_filename = "patch_test.ts",
+    source_repo = "@codex_agent_acp_source",
+)
+
+# No network/package-manager steps in build actions. Bun compiles with its
+# own pinned runtime. The matching Codex CLI is a sibling `codex-cli`, never
+# a binary named `codex` (that name is the worker CLI at a different pin).
+genrule(
+    name = "adapter",
+    srcs = [":compiled_adapter"],
+    outs = ["codex-agent-acp"],
+    cmd = "cp $(SRCS) $@ && chmod 755 $@",
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/installer:__pkg__",
+    ],
+)
+
+genrule(
+    name = "codex_cli",
+    srcs = select({
+        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:cli"],
+        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:cli"],
+    }),
+    outs = ["codex-cli"],
+    cmd = "cp $(SRCS) $@ && chmod 755 $@",
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/installer:__pkg__",
+    ],
+)
+
+genrule(
+    name = "codex_code_mode_host",
+    srcs = select({
+        ":darwin_aarch64": ["@codex_acp_cli_darwin_aarch64//:code_mode_host"],
+        ":darwin_x64": ["@codex_acp_cli_darwin_x64//:code_mode_host"],
+    }),
+    outs = ["codex-code-mode-host"],
+    cmd = "cp $(SRCS) $@ && chmod 755 $@",
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/installer:__pkg__",
+    ],
+)
+
+genrule(
+    name = "patch_test_binary",
+    testonly = True,
+    srcs = [":compiled_patch_test"],
+    outs = ["patch-test"],
+    cmd = "cp $(SRCS) $@ && chmod 755 $@",
+)
+
+# Bun transpiles without type checking; check the patched production sources too.
+genrule(
+    name = "typecheck",
+    srcs = [
+        "@codex_agent_acp_source//:sources",
+        "@codex_agent_acp_source//:node_modules/typescript/bin/tsc",
+        "@codex_agent_acp_source//:tsconfig.boss.json",
+    ],
+    outs = ["typecheck.ok"],
+    cmd = "$(location :bun) $(location @codex_agent_acp_source//:node_modules/typescript/bin/tsc) --project $(location @codex_agent_acp_source//:tsconfig.boss.json) --noEmit && touch $@",
+    tools = [":bun"],
+)
+
+sh_test(
+    name = "patch_test",
+    size = "small",
+    srcs = ["patch_test.sh"],
+    args = ["$(location :patch_test_binary)"],
+    data = [":patch_test_binary"],
+)
+
+sh_test(
+    name = "adapter_test",
+    size = "medium",
+    srcs = ["adapter_test.sh"],
+    args = [
+        "$(location :signed_adapter)",
+        "$(location :signed_cli)",
+        "$(location :signed_code_mode_host)",
+        "$(location //tools/boss/acp_client:boss-acp-probe)",
+    ],
+    data = [
+        ":signed_adapter",
+        ":signed_cli",
+        ":signed_code_mode_host",
+        "//tools/boss/acp_client:boss-acp-probe",
+    ],
+    target_compatible_with = ["@platforms//os:osx"],
+)
+
+# Signing is a build step, as it is for Boss.app. The test sandbox intentionally
+# disallows executing codesign; it runs only the resulting signed executable.
+genrule(
+    name = "signed_adapter",
+    testonly = True,
+    srcs = [
+        ":adapter",
+        "//tools/boss/installer:entitlements/adapter.entitlements",
+    ],
+    outs = ["signed/codex-agent-acp"],
+    cmd = "cp $(location :adapter) $@ && chmod u+w $@ && " +
+          "/usr/bin/codesign --force --sign - --options runtime " +
+          "--entitlements $(location //tools/boss/installer:entitlements/adapter.entitlements) $@ && " +
+          "/usr/bin/codesign --verify --strict $@",
+    tags = ["requires-darwin"],
+    target_compatible_with = ["@platforms//os:osx"],
+)
+
+genrule(
+    name = "signed_cli",
+    testonly = True,
+    srcs = [
+        ":codex_cli",
+        "//tools/boss/installer:entitlements/codex-cli.entitlements",
+    ],
+    outs = ["signed/codex-cli"],
+    cmd = "cp $(location :codex_cli) $@ && chmod u+w $@ && " +
+          "/usr/bin/codesign --force --sign - --options runtime " +
+          "--entitlements $(location //tools/boss/installer:entitlements/codex-cli.entitlements) $@ && " +
+          "/usr/bin/codesign --verify --strict $@",
+    tags = ["requires-darwin"],
+    target_compatible_with = ["@platforms//os:osx"],
+)
+
+genrule(
+    name = "signed_code_mode_host",
+    testonly = True,
+    srcs = [
+        ":codex_code_mode_host",
+        "//tools/boss/installer:entitlements/codex-cli.entitlements",
+    ],
+    outs = ["signed/codex-code-mode-host"],
+    cmd = "cp $(location :codex_code_mode_host) $@ && chmod u+w $@ && " +
+          "/usr/bin/codesign --force --sign - --options runtime " +
+          "--entitlements $(location //tools/boss/installer:entitlements/codex-cli.entitlements) $@ && " +
+          "/usr/bin/codesign --verify --strict $@",
+    tags = ["requires-darwin"],
+    target_compatible_with = ["@platforms//os:osx"],
+)

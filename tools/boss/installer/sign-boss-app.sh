@@ -93,6 +93,8 @@ readonly IMPORT_KEYCHAIN_NAME="boss-signing.keychain-db"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 readonly APP_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/app.entitlements"
+readonly ADAPTER_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/adapter.entitlements"
+readonly CODEX_CLI_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/codex-cli.entitlements"
 
 WORK=""
 IDENTITY=""
@@ -732,6 +734,8 @@ sign_app() {
   resolve_identity
   inspect_app "${app}"
   [[ -f "${APP_ENTITLEMENTS}" ]] || die "missing entitlements file: ${APP_ENTITLEMENTS}"
+  [[ -f "${ADAPTER_ENTITLEMENTS}" ]] || die "missing entitlements file: ${ADAPTER_ENTITLEMENTS}"
+  [[ -f "${CODEX_CLI_ENTITLEMENTS}" ]] || die "missing entitlements file: ${CODEX_CLI_ENTITLEMENTS}"
   build_plan "${app}"
 
   log "signing ${#PLAN[@]} nested Mach-O file(s), then the bundle, as team ${TEAM} (certificate SHA-1 ${IDENTITY_HASH})"
@@ -741,8 +745,11 @@ sign_app() {
     identifier="${entry%%$'\t'*}"
     rel="${entry#*$'\t'}"
     entitlement_args=()
-    if [[ "${rel}" == "Contents/Resources/bin/claude-agent-acp" ]]; then
-      entitlement_args=(--entitlements "${SCRIPT_DIR}/entitlements/adapter.entitlements")
+    if [[ "${rel}" == Contents/Resources/bin/*-agent-acp ]]; then
+      entitlement_args=(--entitlements "${ADAPTER_ENTITLEMENTS}")
+    elif [[ "${rel}" == Contents/Resources/bin/codex-cli || \
+            "${rel}" == Contents/Resources/bin/codex-code-mode-host ]]; then
+      entitlement_args=(--entitlements "${CODEX_CLI_ENTITLEMENTS}")
     fi
     codesign --force --options runtime --timestamp \
       --identifier "${identifier}" \

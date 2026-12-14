@@ -1,0 +1,58 @@
+# Bundled Codex ACP adapter
+
+Boss ships `2.14.1-boss.1`, a maintained patch of upstream
+`agentclientprotocol/codex-acp` v2.14.1, together with the matching native
+Codex CLI `0.177.3`. Claude remains the default coordinator driver; this
+package is the optional Codex runtime.
+
+`MODULE.bazel` pins the source archive, Bun 1.4.5, and the Darwin CLI /
+code-mode-host assets with SHA-256 digests. `repositories.bzl` applies
+`boss.patch` and downloads runtime dependencies using the exact URLs,
+SHA-512 integrity values and nested paths in the pinned upstream npm
+lockfile. It runs no install scripts and excludes optional
+`@openai/codex-{os}` packages. Build actions have all source/dependency
+inputs declared and require no downloads.
+
+The compiled adapter looks for a sibling `codex-cli` next to
+`process.execPath` (the installed `Resources/bin` layout and engine
+runfiles). `CODEX_PATH` still overrides that lookup. The bundled CLI is
+named `codex-cli`, never `codex`: the worker Codex binary is a different
+pin and already occupies that name.
+
+`boss.patch` also stamps the adapter version and makes
+`CodexSubagentEventRouter.wait()` return `"settled"` immediately, matching
+the standard subagent router, so native subagent rows can stay without
+holding `session/prompt` open. Spawn and state reporting are unchanged.
+
+The `adapter` target compiles upstream's `src/index.ts` with Bun, disabling
+project dotenv and bunfig autoload as upstream does. Compilation requires
+an executor matching the target OS and CPU; it never downloads a
+cross-runtime. The adapter, CLI, and code-mode host are macOS-only, like
+the bundled Claude adapter.
+
+The signed adapter smoke test verifies ad-hoc signing with the installer's
+adapter JIT entitlements, re-signs `codex-cli` and `codex-code-mode-host`
+with `codex-cli.entitlements` (JIT and unsigned executable memory) and
+launches the host, checks the patched version, ACP `initialize` /
+`session/new` without a production login, waits for a `session/close`
+JSON-RPC result, and then requires exit 0 with no `shutdown_timed_out`.
+
+## Validation and maintenance
+
+Run through Bazel:
+
+```sh
+bazel build //tools/boss/codex-agent-acp:adapter //tools/boss/codex-agent-acp:typecheck
+bazel test //tools/boss/codex-agent-acp:adapter_test //tools/boss/codex-agent-acp:patch_test
+```
+
+The packaged executable tests run on macOS.
+
+On upgrade, update the source URL/digest, CLI asset checksums, and Bun pins
+deliberately, rebase `boss.patch` against upstream, review lockfile
+dependencies and licenses, update the patched version and smoke-test
+expectation, and rerun the packaging tests. Keep `LICENSE` in sync with
+upstream. openai/codex LICENSE and NOTICE are fetched with the CLI archive
+and bundled under `Resources/licenses/codex-cli`. Remove the wait() patch
+only once an upstream release settles native subagents without holding the
+prompt open.

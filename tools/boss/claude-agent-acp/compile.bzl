@@ -1,6 +1,14 @@
 """Compile with the pinned native Bun runtime, without cross-runtime downloads."""
 
-def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entry = False, overlay_sources = []):
+def compile_binary(
+        name,
+        entry,
+        mac_only = False,
+        testonly = False,
+        overlay_entry = False,
+        overlay_sources = [],
+        source_repo = "@claude_agent_acp_source",
+        overlay_filename = "boss-contract.ts"):
     """Select a build action whose execution OS/CPU matches the output platform.
 
     Args:
@@ -10,10 +18,12 @@ def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entr
             is True.
         mac_only: Restrict the executable to supported macOS platforms.
         testonly: Mark the generated targets as test-only.
-        overlay_entry: Stage `@claude_agent_acp_source` in a temporary directory
-            and copy `entry` into `src/` so test-only entry points stay out of
-            the production source repository and adapter inputs.
+        overlay_entry: Stage `source_repo` in a temporary directory and copy
+            `entry` into `src/` so test-only entry points stay out of the
+            production source repository and adapter inputs.
         overlay_sources: Additional test helpers copied alongside the entry.
+        source_repo: External repository containing the patched adapter sources.
+        overlay_filename: Name of the copied entry under `src/` when overlaying.
     """
     choices = {}
     for os in (["darwin"] if mac_only else ["darwin", "linux"]):
@@ -25,9 +35,9 @@ def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entr
             ]
             target = name + "_" + platform
             if overlay_entry:
-                srcs = ["@claude_agent_acp_source//:sources", "@claude_agent_acp_source//:package.json", entry] + overlay_sources
+                srcs = [source_repo + "//:sources", source_repo + "//:package.json", entry] + overlay_sources
                 cmd = (
-                    "repo_root=$$(cd $$(dirname $(location @claude_agent_acp_source//:package.json)) && pwd) && " +
+                    "repo_root=$$(cd $$(dirname $(location " + source_repo + "//:package.json)) && pwd) && " +
                     "tmp=$$(mktemp -d) && " +
                     "trap 'rm -rf \"$$tmp\"' EXIT && " +
                     "ln -s \"$$repo_root/node_modules\" \"$$tmp/node_modules\" && " +
@@ -35,12 +45,12 @@ def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entr
                     "ln -s \"$$repo_root/tsconfig.json\" \"$$tmp/tsconfig.json\" && " +
                     "mkdir \"$$tmp/src\" && " +
                     "for f in \"$$repo_root\"/src/*; do ln -s \"$$f\" \"$$tmp/src/\"; done && " +
-                    "cp $(location " + entry + ") \"$$tmp/src/boss-contract.ts\" && " +
+                    "cp $(location " + entry + ") \"$$tmp/src/" + overlay_filename + "\" && " +
                     "".join(["cp $(location " + source + ") \"$$tmp/src/\" && " for source in overlay_sources]) +
-                    "$(location :bun) build \"$$tmp/src/boss-contract.ts\" --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
+                    "$(location :bun) build \"$$tmp/src/" + overlay_filename + "\" --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
                 )
             else:
-                srcs = ["@claude_agent_acp_source//:sources", entry]
+                srcs = [source_repo + "//:sources", entry]
                 cmd = "$(location :bun) build $(location " + entry + ") --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
             native.genrule(
                 name = target,

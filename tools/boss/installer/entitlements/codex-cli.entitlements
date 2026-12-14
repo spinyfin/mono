@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- The bundled openai/codex CLI and code-mode host (0.177.3) generate
+     executable memory: the host embeds V8 with JIT enabled by default.
+     Apply this only to Contents/Resources/bin/codex-cli and
+     Contents/Resources/bin/codex-code-mode-host. Keys match upstream
+     .github/scripts/macos-signing/*.entitlements.plist at rust-v0.177.3. -->
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+</dict>
+</plist>
