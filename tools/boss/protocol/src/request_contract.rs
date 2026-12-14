@@ -736,6 +736,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::SetDriverPacingOverride { .. } => {
+            ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+        }
         R::SetDriverTrafficSplit { .. } => {
             ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }

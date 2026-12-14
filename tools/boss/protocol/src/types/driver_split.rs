@@ -83,6 +83,9 @@ pub struct DriverEffectiveRouting {
     /// change configured shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kiro_concurrency: Option<KiroConcurrencyLimit>,
+    /// Per-driver short-window concurrency pacing state and reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pacing: Vec<super::DriverPacingStatus>,
 }
 
 /// Default proxy base URL compiled into the Grok CLI.

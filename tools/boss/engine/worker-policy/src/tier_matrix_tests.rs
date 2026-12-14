@@ -398,6 +398,10 @@ fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
             "type": "set_driver_traffic_split",
             "split": {"claude": 25, "codex": 25, "grok": 25, "agy": 25},
         })),
+        req(json!({
+            "type": "set_driver_pacing_override",
+            "driver": "claude",
+        })),
         req(json!({"type": "set_codex_sol_percentage", "percentage": 50})),
     ]
 }
@@ -419,7 +423,7 @@ fn every_frontend_request_variant_has_an_explicit_decision_for_both_tiers() {
     let sanctioned: BTreeSet<String> = sanctioned_write_fixtures().iter().map(variant_name).collect();
     let worker_allowed: BTreeSet<String> = progression_allowed.union(&sanctioned).cloned().collect();
     let coordinator_human_only: BTreeSet<String> = coordinator_human_only_fixtures().iter().map(variant_name).collect();
-    assert_eq!(coordinator_human_only.len(), 6);
+    assert_eq!(coordinator_human_only.len(), 7);
     for verb in worker_allowed.iter().chain(coordinator_human_only.iter()) {
         assert!(
             classified.contains(verb),

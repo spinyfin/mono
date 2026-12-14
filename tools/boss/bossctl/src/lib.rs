@@ -529,6 +529,11 @@ enum DispatchAction {
         #[arg(long)]
         bedrock: Option<u8>,
     },
+    /// Show or override per-driver short-window concurrency pacing caps.
+    Pacing {
+        #[command(flatten)]
+        args: traffic_split::PacingArgs,
+    },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
         #[arg(long, default_value = "7d")]
@@ -1673,6 +1678,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Command::Dispatch {
+            action: DispatchAction::Pacing { args },
+        } => traffic_split::run_pacing(&cli.socket_path, cli.json, args).await,
         Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
         Command::Ci { action } => ci::run(&cli.socket_path, cli.json, action).await,
         Command::Automation {
