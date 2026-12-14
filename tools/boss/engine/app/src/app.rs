@@ -1479,6 +1479,12 @@ impl ServerState {
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
         )?;
+        work_db.set_metadata(
+            boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG)
+                .to_string(),
+        )?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
         work_db.set_bg_coordinator_resume_answers(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),

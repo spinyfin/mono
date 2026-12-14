@@ -963,6 +963,7 @@ fn human_only_coordinator_policy_covers_flag_and_traffic_split_mutations() {
                 agy: 25,
                 agy_3p: 0,
                 kiro: 0,
+                bedrock: 0,
             },
         },
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },

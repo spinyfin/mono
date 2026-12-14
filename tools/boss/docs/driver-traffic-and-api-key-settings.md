@@ -5,7 +5,7 @@ document is where the detail that used to live in those captions moved to.
 
 ## Driver traffic split
 
-The six shares (Codex / Claude / Grok / Antigravity / Antigravity (Claude) / Kiro)
+The seven shares (Codex / Claude / Grok / Antigravity / Antigravity (Claude) / Kiro / Bedrock)
 control what percentage of new work is sent to each driver. They always sum
 to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
@@ -15,7 +15,7 @@ available for a registered driver at 0%. A kind whose capability gate permits
 only one driver also uses that driver at 0%, provided it can launch and meets
 the model requirements. Kiro is registered with zero default allocation and can run only on the local Mac, including when pinned.
 
-`bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p`/`--kiro` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
+`bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p`/`--kiro`/`--bedrock` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
 `execution_driver_decisions.split_at_decision` include an `exclusions` array
 such as `agy excluded: 0% share` when a driver holds no share, including when
 allocation is refused because every eligible driver is at 0%.
@@ -37,11 +37,11 @@ allocation is refused because every eligible driver is at 0%.
 - **Allocation is deterministic per work item** — the same row under the
   same split always lands on the same driver.
 - **Raising a share drains Claude first, then Codex, then Grok, then
-  Antigravity, then Antigravity (Claude), then Kiro, each only as far as zero; lowering a share hands the whole
-  surplus to Claude (or to Codex when Claude itself is lowered).** The six
+  Antigravity, then Antigravity (Claude), then Kiro, then Bedrock, each only as far as zero; lowering a share hands the whole
+  surplus to Claude (or to Codex when Claude itself is lowered).** The seven
   shares therefore always sum to 100% at every intermediate step, so the
   split is never in a state the engine would reject mid-edit.
-- **Up to five drivers may sit at 0%.** A driver at zero receives no split-selected work,
+- **Up to six drivers may sit at 0%.** A driver at zero receives no split-selected work,
   and every such state is reachable by repeated single-share edits.
   Fresh installations start both Antigravity shares at 0%. If every eligible driver is
   at 0%, allocation fails visibly rather than selecting a driver at zero,
@@ -105,7 +105,7 @@ review pairs.
 When a driver reports quota exhaustion, the engine withholds it from
 allocated work until the provider reset (or a short re-probe hold). The
 configured split in Settings and `bossctl dispatch traffic-split` is
-unchanged. Allocation renormalises those same six shares over the
+unchanged. Allocation renormalises those same seven shares over the
 drivers that remain available, using the same cumulative-flooring rule
 already used when a work-kind cannot run on every driver. That
 renormalised split is the **effective** routing shown beside the
@@ -156,10 +156,10 @@ exhaustion does not spill over automatically; allocation snapshots record
 - **Enabling (funding a share).** Raise the **Antigravity (Claude)**
   stepper in **Settings → Engine → Driver Traffic** (the Settings stepper
   drains `claude`, then `codex`, then `grok`, then `agy` down to zero so all
-  six shares sum to 100%). From the CLI, read the current split first with
-  `bossctl dispatch traffic-split`, then apply a full six-driver split that
+  seven shares sum to 100%). From the CLI, read the current split first with
+  `bossctl dispatch traffic-split`, then apply a full seven-driver split that
   sums to 100 with
-  `bossctl dispatch traffic-split --set claude=...,codex=...,grok=...,agy=...,agy-3p=...,kiro=...`
+  `bossctl dispatch traffic-split --set claude=...,codex=...,grok=...,agy=...,agy-3p=...,kiro=...,bedrock=...`
   (omitted drivers default to `0` and totals other than `100` are rejected).
   Once both `claude` and `agy-3p` hold positive shares, effective routing
   automatically redistributes `claude`'s share across the remaining available
@@ -286,8 +286,25 @@ inspecting Keychain Access, or finding the Application Support file).
 `bedrock` runs the Codex CLI against Amazon Bedrock's OpenAI-compatible
 runtime (`global.amazon.ergo-1.0` in `us-east-2`). It is a provider
 variant of the Codex driver, not a forked launcher: pin work with
-`--driver bedrock`. It is not a traffic-split share, so allocated
-dispatch never selects it.
+`--driver bedrock`, or fund its share in Settings → Engine → Driver traffic split.
+The Bedrock share defaults to **0%**, including when reading older saved splits.
+Appending its bucket after Kiro preserves every existing percentage and bucket assignment.
+No database migration or automatic share change is needed.
+
+To allocate Bedrock work, the repo owner saves a bearer token in Settings and
+explicitly raises its share. CLI users can supply `--bedrock <pct>` or
+`--set bedrock=<pct>,claude=<remainder>`; omitted drivers become zero, so read
+and preserve the other desired shares when setting a full split.
+No Bedrock quota probe is available: Settings displays **Not tracked**, and
+absence of a probe never marks Bedrock exhausted. Budget limits are enforced
+on the AWS side; observed provider refusals still use normal routing holds.
+
+The runtime kill switch `bedrock_traffic_allocation` defaults **on**.
+`bossctl flags set bedrock_traffic_allocation false` excludes Bedrock from
+new and queued percentage allocations and renormalises the remaining funded
+eligible shares, without rewriting the saved split or blocking explicit pins.
+If no eligible funded share remains, allocation fails visibly.
+Unsetting the flag or setting it to true restores its saved allocation.
 
 On every Bedrock launch, the engine reads the bearer token fresh from
 the app's `APIKeyStore` file backend

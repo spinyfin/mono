@@ -403,19 +403,19 @@ struct AmazonBedrockSettingsSection: View {
 /// The driver traffic split control in the "Engine" Settings tab: a
 /// proportional bar plus one stepper per driver.
 ///
-/// Six interdependent values that must total 100 do not decompose into
-/// six independent steppers: independent steppers would require manual
+/// Seven interdependent values that must total 100 do not decompose into
+/// seven independent steppers: independent steppers would require manual
 /// enforcement of the sum constraint. They are not modelled as independent
 /// here either: each stepper moves ONE share and
-/// `DriverTrafficSplit.adjusting(_:to:)` makes the other five absorb the
+/// `DriverTrafficSplit.adjusting(_:to:)` makes the other six absorb the
 /// difference (Claude gives way first — it is the engine's default driver,
 /// so it holds the traffic nobody has deliberately claimed). The sum
 /// invariant therefore holds at every intermediate step, which means:
 ///
 /// - there is no "apply" button and no rejected intermediate state;
 /// - every valid split is reachable by repeated single-share edits,
-///   including up to five shares at 0 — raising a driver to 100 drains
-///   the other five to zero in donor order;
+///   including up to six shares at 0 — raising a driver to 100 drains
+///   the other six to zero in donor order;
 /// - the engine's hard "shares must sum to exactly 100" rejection is a
 ///   backstop against a hand-written RPC, not something this UI can trip.
 ///
@@ -489,7 +489,7 @@ struct DriverTrafficSplitRow: View {
 }
 
 /// The split rendered as one 100%-wide bar, segments in the same
-/// `codex | claude | grok | agy | agy-3p | kiro` order the engine lays its bucket line out in, so
+/// `codex | claude | grok | agy | agy-3p | kiro | bedrock` order the engine lays its bucket line out in, so
 /// the picture matches the mechanism. A driver at 0 has a zero-width segment
 /// — visibly absent, which is the point.
 private struct DriverTrafficSplitBar: View {
@@ -529,6 +529,7 @@ extension DriverSlug {
         case .agy: return .green
         case .agy3p: return .teal
         case .kiro: return .brown
+        case .bedrock: return .pink
         }
     }
 }

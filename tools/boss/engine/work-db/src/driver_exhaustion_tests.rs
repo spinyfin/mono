@@ -1090,7 +1090,10 @@ fn availability_names_the_all_drivers_unavailable_case() {
     let availability = db.driver_availability().unwrap();
     assert!(availability.all_unavailable);
     assert_eq!(availability.effective, None);
-    assert_eq!(availability.blocked.len(), 6);
+    assert_eq!(
+        availability.blocked.len(),
+        boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len()
+    );
     assert!(
         availability
             .blocked
@@ -1924,6 +1927,7 @@ fn incident_split() -> boss_protocol::DriverTrafficSplit {
         agy: 0,
         agy_3p: 10,
         kiro: 30,
+        bedrock: 0,
     }
 }
 
@@ -2754,4 +2758,27 @@ fn clearing_live_refusal_requires_ownership_and_restores_quota_hold() {
     assert_eq!(restored.source, DriverExhaustionSource::QuotaRead);
     assert_eq!(restored.until_epoch_s, prior.until_epoch_s);
     assert_eq!(restored.provider_message, prior.provider_message);
+}
+
+#[test]
+fn bedrock_without_a_quota_probe_remains_available_and_renormalises_over_exhausted_peers() {
+    let (_dir, db) = open_db();
+    let configured = boss_protocol::DriverTrafficSplit {
+        bedrock: 50,
+        ..boss_protocol::DriverTrafficSplit::new(0, 50, 0, 0)
+    };
+    db.set_driver_traffic_split(configured).unwrap();
+    assert_driver_available(&db, "bedrock");
+    assert_eq!(db.driver_availability().unwrap().effective, Some(configured));
+    db.record_driver_exhaustion("claude", "quota-observation", &quota(Some(now() + 3600)), now())
+        .unwrap();
+    let status = db.driver_availability().unwrap();
+    assert_eq!(status.effective.unwrap().bedrock, 100);
+    assert!(!status.all_unavailable);
+    assert!(status.blocked.iter().all(|block| block.driver != "bedrock"));
+    db.set_metadata("bedrock_traffic_allocation", "false").unwrap();
+    assert!(db.driver_availability().unwrap().all_unavailable);
+    assert_driver_available(&db, "bedrock"); // Explicit pins still use ordinary provider availability.
+    db.set_metadata("bedrock_traffic_allocation", "true").unwrap();
+    assert_eq!(db.driver_availability().unwrap().effective.unwrap().bedrock, 100);
 }

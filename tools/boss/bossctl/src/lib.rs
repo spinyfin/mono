@@ -503,10 +503,10 @@ enum LiveStatusAction {
 
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
-    /// Show or set the six-way driver traffic split. 0% is off for allocated work.
+    /// Show or set the seven-way driver traffic split. 0% is off for allocated work.
     TrafficSplit {
-        /// Set the six-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
-        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro"])]
+        /// Set the seven-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
+        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock"])]
         set: Option<String>,
         /// Set the Grok share percentage (omitted drivers default to 0).
         #[arg(long)]
@@ -522,9 +522,12 @@ enum DispatchAction {
         agy: Option<u8>,
         #[arg(long = "agy-3p", help = format!("Set the {} share percentage (omitted drivers default to 0).", boss_protocol::DRIVER_LABEL_AGY_3P))]
         agy_3p: Option<u8>,
-        /// Kiro share (driver registration is pending).
+        /// Set the Kiro share percentage (omitted drivers default to 0).
         #[arg(long)]
         kiro: Option<u8>,
+        /// Set the Bedrock share percentage (omitted drivers default to 0).
+        #[arg(long)]
+        bedrock: Option<u8>,
     },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
@@ -1651,6 +1654,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     agy,
                     agy_3p,
                     kiro,
+                    bedrock,
                 },
         } => {
             traffic_split::run(
@@ -1664,6 +1668,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .maybe_agy(agy)
                     .maybe_agy_3p(agy_3p)
                     .maybe_kiro(kiro)
+                    .maybe_bedrock(bedrock)
                     .build(),
             )
             .await

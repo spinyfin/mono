@@ -1,9 +1,9 @@
-//! Six-way driver traffic allocation (experiment, configured through Settings).
+//! Seven-way driver traffic allocation (experiment, configured through Settings).
 //!
-//! One persisted [`DriverTrafficSplit`] — six shares summing to exactly
+//! One persisted [`DriverTrafficSplit`] — seven shares summing to exactly
 //! 100 — decides how work that dispatches on its own row's driver is divided
-//! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, and `kiro` shares.
-//! Kiro defaults to zero allocated traffic. This generalises the earlier
+//! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, and `bedrock` shares.
+//! Kiro and Bedrock default to zero allocated traffic. This generalises the earlier
 //! single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
 //! for why the split is modelled as explicit integers with a hard sum
 //! constraint rather than an implied remainder or normalised weights.
@@ -110,6 +110,18 @@ pub(super) mod traffic_split_migration;
 /// operator edit is a single atomic write, so a concurrent dispatch can
 /// never read a half-applied edit that transits through an invalid split.
 const METADATA_KEY_DRIVER_TRAFFIC_SPLIT: &str = "driver_traffic_split";
+
+/// Live feature-flag mirror, read in the same transaction as allocation.
+pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key='bedrock_traffic_allocation'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
 
 /// `execution_driver_decisions.reason`: the row (or its product) pinned a
 /// driver; the split was not consulted.
@@ -770,7 +782,10 @@ pub(crate) fn decide_execution_driver_for_probe(
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty());
-    let eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
+    let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
+    if !bedrock_traffic_allocation_enabled(conn)? {
+        eligible.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
+    }
     // Inspect the capability gate alone: a model override, tier restriction,
     // disabled launch, or quota exhaustion must not turn ordinary work into
     // a pin to a zero-share driver. Never substitute an incapable driver.

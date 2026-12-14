@@ -66,7 +66,7 @@ extension EngineClient {
 
     /// Ask the engine for the current driver traffic split — how eligible,
     /// `standard`-reasoning implementation work is allocated between the
-    /// `grok`, `claude`, `codex`, `agy`, `agy-3p`, and `kiro` drivers. Replies with
+    /// `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, and `bedrock` drivers. Replies with
     /// `driver_traffic_split_result`.
     func sendGetDriverTrafficSplit() {
         sendLine(["type": "get_driver_traffic_split"], queueIfDisconnected: true)
@@ -120,6 +120,7 @@ extension EngineClient {
                 "agy": split.agy,
                 "agy-3p": split.agy3p,
                 "kiro": split.kiro,
+                "bedrock": split.bedrock,
             ],
         ])
     }

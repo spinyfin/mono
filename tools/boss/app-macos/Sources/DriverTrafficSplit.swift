@@ -1,8 +1,8 @@
 import Foundation
 
-/// The six driver shares in global traffic allocation, in the order they
+/// The seven driver shares in global traffic allocation, in the order they
 /// occupy the engine's `[0, 100)` bucket line
-/// (`codex | claude | grok | agy | agy-3p | kiro`, low to high — see the engine's
+/// (`codex | claude | grok | agy | agy-3p | kiro | bedrock`, low to high — see the engine's
 /// `work::driver_allocation`). The Settings bar and stepper list render in
 /// this order so the on-screen bar reads left to right as the same line the
 /// engine compares its hash against.
@@ -13,6 +13,7 @@ enum DriverSlug: String, CaseIterable, Sendable {
     case agy
     case agy3p = "agy-3p"
     case kiro
+    case bedrock
 
     var displayName: String {
         switch self {
@@ -22,11 +23,12 @@ enum DriverSlug: String, CaseIterable, Sendable {
         case .agy: return "Antigravity"
         case .agy3p: return DriverRoutingLabels.agy3p
         case .kiro: return "Kiro"
+        case .bedrock: return DriverRoutingLabels.bedrock
         }
     }
 }
 
-/// Mirror of the engine's `DriverTrafficSplit`: six whole-percentage shares
+/// Mirror of the engine's `DriverTrafficSplit`: seven whole-percentage shares
 /// that must sum to exactly 100.
 ///
 /// The engine *rejects* a split that does not sum to 100 rather than repairing
@@ -35,7 +37,7 @@ enum DriverSlug: String, CaseIterable, Sendable {
 /// driver's share and the others absorb the difference, so the sum invariant
 /// holds by construction at every intermediate step. There is no "apply"
 /// button, no rejected intermediate, and every valid state — including any
-/// up to five shares at zero — is reachable by repeated single-share
+/// up to six shares at zero — is reachable by repeated single-share
 /// edits.
 struct DriverTrafficSplit: Equatable, Sendable {
     var grok: Int
@@ -44,13 +46,14 @@ struct DriverTrafficSplit: Equatable, Sendable {
     var agy: Int
     var agy3p: Int = 0
     var kiro: Int = 0
+    var bedrock: Int = 0
 
     /// The engine's default and the behaviour-preserving state: everything on
     /// `claude` (the engine's default driver), nothing on the other drivers.
     /// A share of 0 is off for allocated work.
     static let engineDefault = DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 0)
 
-    var total: Int { grok + claude + codex + agy + agy3p + kiro }
+    var total: Int { grok + claude + codex + agy + agy3p + kiro + bedrock }
 
     var isValid: Bool {
         DriverSlug.allCases.allSatisfy { (0...100).contains(share(for: $0)) } && total == 100
@@ -64,6 +67,7 @@ struct DriverTrafficSplit: Equatable, Sendable {
         case .agy: return agy
         case .agy3p: return agy3p
         case .kiro: return kiro
+        case .bedrock: return bedrock
         }
     }
 
@@ -76,24 +80,25 @@ struct DriverTrafficSplit: Equatable, Sendable {
         case .agy: next.agy = value
         case .agy3p: next.agy3p = value
         case .kiro: next.kiro = value
+        case .bedrock: next.bedrock = value
         }
         return next
     }
 
     /// Which drivers give way when `driver`'s share moves, in priority order.
     ///
-    /// `claude` is first for the other five because it is the engine's default
+    /// `claude` is first for the other six because it is the engine's default
     /// driver — the safest place for traffic nobody has deliberately claimed,
     /// and therefore both the natural donor when a share is raised and the
     /// natural recipient when one is lowered. Lowering `claude` itself has to
     /// go somewhere, and it goes to `codex` before `grok`, `agy`, or `agy-3p`:
-    /// Grok, both Antigravity shares, and Kiro receive traffic only when explicitly increased.
+    /// Grok, both Antigravity shares, Kiro, and Bedrock receive traffic only when explicitly increased.
     private static func donors(for driver: DriverSlug) -> [DriverSlug] {
-        [.claude, .codex, .grok, .agy, .agy3p, .kiro].filter { $0 != driver }
+        [.claude, .codex, .grok, .agy, .agy3p, .kiro, .bedrock].filter { $0 != driver }
     }
 
     /// This split with `driver` set to `value`, the difference taken from (or
-    /// given back to) the other five in `donors(for:)` order. The result always
+    /// given back to) the other six in `donors(for:)` order. The result always
     /// sums to 100, so it can always be sent to the engine as-is.
     ///
     /// Raising a share drains the donors in order, each only as far as zero.
@@ -119,8 +124,8 @@ struct DriverTrafficSplit: Equatable, Sendable {
         return next
     }
 
-    /// Decode the nested six-share object. Missing `agy-3p` and `kiro` shares
-    /// default to 0 so stored four- and five-share payloads still decode. Missing or invalid original
+    /// Decode the nested seven-share object. Missing `agy-3p`, `kiro`, and `bedrock` shares
+    /// default to 0 so stored older payloads still decode. Missing or invalid original
     /// shares return `nil` so a partial payload cannot look like a real 0%.
     static func decode(_ raw: [String: Any]) -> DriverTrafficSplit? {
         guard let grok = raw["grok"] as? Int,
@@ -143,7 +148,14 @@ struct DriverTrafficSplit: Equatable, Sendable {
         } else {
             kiro = 0
         }
-        let decoded = DriverTrafficSplit(grok: grok, claude: claude, codex: codex, agy: agy, agy3p: agy3p, kiro: kiro)
+        let bedrock: Int
+        if let value = raw["bedrock"] {
+            guard let parsed = value as? Int else { return nil }
+            bedrock = parsed
+        } else {
+            bedrock = 0
+        }
+        let decoded = DriverTrafficSplit(grok: grok, claude: claude, codex: codex, agy: agy, agy3p: agy3p, kiro: kiro, bedrock: bedrock)
         return decoded.isValid ? decoded : nil
     }
 }

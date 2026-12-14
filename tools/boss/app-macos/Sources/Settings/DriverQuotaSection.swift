@@ -126,6 +126,8 @@ enum DriverQuotaOutcome: Equatable, Sendable {
     /// The engine has not completed a probe cycle in this process yet.
     /// Distinct from `.unavailable(.probeFailed, …)`: nothing has failed.
     case pending
+    /// This driver has no provider quota probe; AWS enforces its budget.
+    case notTracked
 }
 
 extension DriverQuotaOutcome {
@@ -136,6 +138,8 @@ extension DriverQuotaOutcome {
             return "\(reading.usedPercentText) used"
         case .unavailable(let kind, _):
             return kind.shortLabel
+        case .notTracked:
+            return "Not tracked"
         case .pending:
             return checking ? "Checking…" : "Not checked yet"
         }
@@ -477,20 +481,23 @@ struct DriverQuotaSection: View {
     /// the engine has stopped refreshing and this reading is genuinely old.
     static let staleThreshold: TimeInterval = 2 * 60 * 60
 
-    /// Every driver with a quota probe, in a stable order, with the engine's
+    /// Every allocatable driver, in a stable order, with the engine's
     /// entry where there is one.
     ///
     /// A driver the engine omitted entirely still gets a row, marked as
     /// having produced no result. Silently dropping it would be exactly the
     /// "quietly skip a driver that failed" behaviour this pane exists to
     /// prevent — the roster is the app's own guarantee that the reader sees
-    /// six drivers or is told why they do not.
+    /// seven drivers or is told why they do not.
     static func roster(from snapshot: DriverQuotaSnapshot) -> [DriverQuotaEntry] {
         let known = Dictionary(uniqueKeysWithValues: snapshot.entries.map { ($0.driver, $0) })
-        return [DriverSlug.agy, .agy3p, .claude, .codex, .grok, .kiro]
+        return DriverSlug.allCases
             .map(\.rawValue)
             .sorted()
             .map { slug in
+                if slug == DriverSlug.bedrock.rawValue {
+                    return DriverQuotaEntry(driver: slug, observedAtEpochS: 0, outcome: .notTracked)
+                }
                 if let known = known[slug] {
                     return known
                 }
@@ -551,7 +558,7 @@ struct DriverQuotaRow: View {
                             .disabled(checking)
                             .accessibilityLabel("Retry \(entry.displayName) quota check")
                     }
-                case .pending:
+                case .pending, .notTracked:
                     Text(entry.outcome.headline(checking: checking))
                         .font(.body)
                         .foregroundStyle(.secondary)
@@ -593,6 +600,10 @@ struct DriverQuotaRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            case .notTracked:
+                Text("Budget is enforced on AWS; no quota probe is available.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             case .pending:
                 Text("waiting for the engine")
                     .font(.caption)
@@ -654,7 +665,7 @@ struct DriverQuotaRow: View {
             return "\(note)\(blocked)\(windows), read \(observedText)"
         case .unavailable(let kind, let reason):
             return "unavailable: \(kind.shortLabel), \(reason)"
-        case .pending:
+        case .pending, .notTracked:
             return entry.outcome.headline(checking: checking)
         }
     }

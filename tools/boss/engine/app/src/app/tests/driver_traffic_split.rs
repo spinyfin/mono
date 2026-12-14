@@ -135,7 +135,8 @@ async fn set_driver_traffic_split_replies_and_publishes_to_subscribers() {
     };
 
     let incoming = boss_protocol::DriverTrafficSplit {
-        kiro: 10,
+        kiro: 5,
+        bedrock: 5,
         ..boss_protocol::DriverTrafficSplit::with_agy_3p(0, 30, 30, 20, 10)
     };
     crate::app::engine_meta::handle_set_driver_traffic_split(
@@ -499,4 +500,52 @@ fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
         issues[0].body
     );
     assert!(!issues[0].body.contains("Quota resets"), "{}", issues[0].body);
+}
+
+#[tokio::test]
+async fn bedrock_allocation_flag_updates_live_routing_and_unset_restores_it() {
+    let (state, _dir) = test_server_state();
+    let configured = boss_protocol::DriverTrafficSplit {
+        bedrock: 50,
+        ..boss_protocol::DriverTrafficSplit::new(0, 50, 0, 0)
+    };
+    state.work_db.set_driver_traffic_split(configured).unwrap();
+    let caller = make_session_sink();
+    let dispatch = || {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(caller.clone())
+            .session_id("caller")
+            .request_id("flag")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build()
+    };
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch(),
+        FrontendRequest::SetFeatureFlag {
+            name: boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG.to_owned(),
+            enabled: false,
+            source: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        state.work_db.driver_availability().unwrap().effective.unwrap().bedrock,
+        0
+    );
+    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), configured);
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(),
+        FrontendRequest::UnsetFeatureFlag {
+            name: boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG.to_owned(),
+            source: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        state.work_db.driver_availability().unwrap().effective.unwrap().bedrock,
+        50
+    );
 }
