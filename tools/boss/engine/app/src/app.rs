@@ -1498,6 +1498,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG)
+                .to_string(),
+        )?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
         work_db.set_merge_review_standing_request_readmission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),

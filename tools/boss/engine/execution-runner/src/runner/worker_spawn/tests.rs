@@ -148,11 +148,11 @@ async fn review_guide_prompt_falls_back_when_comparison_is_missing() {
 
 #[cfg(test)]
 mod reviewer_pool_policy_tests {
-    //! Verifies review/automation dispatch policy is decoupled from the
-    //! reviewed/automated row's own `driver` column — the single resolution
-    //! point is `boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`,
+    //! Verifies review-pool dispatch policy is decoupled from the reviewed
+    //! row's own `driver` column — the single resolution point is
+    //! `boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`,
     //! and `SpawnResolutionInput::pool_policy_driver` applies it ahead of
-    //! row and product driver sources.
+    //! row and product driver sources. Automation-pool slots have no policy.
     #[test]
     fn reviewer_policy_is_a_distinct_driver_source() {
         let policy = boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id("review-1")
@@ -215,6 +215,19 @@ mod reviewer_pool_policy_tests {
         let cfg = resolve_reviewer_spawn(None, None, None, None, false);
         assert_eq!(cfg.driver, "claude");
         assert_eq!(cfg.model, "opus");
+    }
+
+    #[test]
+    fn automation_pool_slot_has_no_dispatch_policy() {
+        assert_eq!(
+            boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id("auto-worker-1"),
+            None
+        );
+        let pinned =
+            boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id_with("auto-worker-1", false)
+                .expect("kill switch off restores the Claude/Opus pin");
+        assert_eq!(pinned.driver, "claude");
+        assert_eq!(pinned.model_tier, crate::effort::PoolModelTier::Strong);
     }
 
     #[test]
@@ -396,8 +409,8 @@ mod model_driver_gate_tests {
 
     #[test]
     fn rejects_a_claude_alias_dispatched_on_the_codex_driver() {
-        // The exact bug this gate exists to catch: the review/automation
-        // pool override used to hand "opus" straight to whatever driver the
+        // The exact bug this gate exists to catch: the review-pool
+        // override used to hand "opus" straight to whatever driver the
         // row resolved to, so a codex-driver reviewer 400'd before emitting
         // a token. The gate must refuse to dispatch that pair.
         let registry = crate::driver::DriverRegistry::default();
@@ -433,7 +446,7 @@ mod model_driver_gate_tests {
     #[test]
     fn accepts_the_reviewer_pools_strong_tier_for_every_registered_driver() {
         // Mirrors what `compose_worker_spawn` actually resolves for a
-        // review/automation-pool row: `PoolModelTier::Strong` through each
+        // review-pool row: `PoolModelTier::Strong` through each
         // driver's own `model_for_reasoning(Investigation)`.
         let registry = crate::driver::DriverRegistry::default();
         for slug in registry.slugs() {
@@ -1568,10 +1581,17 @@ mod compose_worker_spawn_tests {
             .unwrap();
             assert_bazel_caching_rule(&composed.prompt_text);
 
-            assert!(
-                composed.spawn_config.prompt_addendum.is_some(),
-                "{kind:?}: resolution still populates the addendum from the row's large effort",
-            );
+            if kind == ExecutionKind::AutomationTriage {
+                assert_eq!(
+                    composed.spawn_config.prompt_addendum, None,
+                    "{kind:?}: triage spawn uses small/standard defaults, which have no addendum",
+                );
+            } else {
+                assert!(
+                    composed.spawn_config.prompt_addendum.is_some(),
+                    "{kind:?}: resolution still populates the addendum from the row's large effort",
+                );
+            }
             assert!(
                 !prompt_carries_implementation_addendum(&composed.prompt_text),
                 "{kind:?}: must not prepend the implementation addendum; first line: {:?}",
@@ -2571,14 +2591,18 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
                 assert_eq!(cfg.persisted_effort_value(), Some("high"), "{kind:?}");
                 assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel, "{kind:?}");
             }
-            ExecutionKind::ProductDesign
-            | ExecutionKind::ProjectDesign
-            | ExecutionKind::AutomationTriage
-            | ExecutionKind::AnswerAgent => {
+            ExecutionKind::ProductDesign | ExecutionKind::ProjectDesign | ExecutionKind::AnswerAgent => {
                 let cfg = resolve_kind(kind.clone(), None, None, None, Some("claude"), false);
                 assert_eq!(cfg.effort_value, None, "{kind:?}");
                 assert_eq!(cfg.persisted_effort_value(), Some("default"), "{kind:?}");
                 assert_eq!(cfg.effort_source, EffortResolutionSource::DriverDefault, "{kind:?}");
+            }
+            ExecutionKind::AutomationTriage => {
+                let cfg = resolve_kind(kind.clone(), None, None, None, Some("claude"), false);
+                assert_eq!(cfg.effort_value, Some("medium"), "{kind:?}");
+                assert_eq!(cfg.persisted_effort_value(), Some("medium"), "{kind:?}");
+                assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel, "{kind:?}");
+                assert_eq!(cfg.model, "sonnet", "{kind:?}");
             }
             ExecutionKind::PrReview | ExecutionKind::PrReviewGuide => {
                 // Covered by the dedicated review-batch and review-guide spawn
@@ -2668,4 +2692,56 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
     let guide = resolve_review_guide_spawn_config(&registry, REVIEW_GUIDE_PROFILE).unwrap();
     assert_eq!(guide.persisted_effort_value(), Some("medium"));
     assert_eq!(guide.effort_source, EffortResolutionSource::ReviewGuideProfile);
+}
+
+#[test]
+fn automation_triage_spawn_resolves_the_cheap_tier_on_each_allocated_driver() {
+    let registry = crate::driver::DriverRegistry::default();
+    let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
+    assert_eq!(effort, EffortLevel::Small);
+    assert_eq!(reasoning, ReasoningMode::Standard);
+    let product = boss_protocol::Product::builder()
+        .id("prod_1")
+        .name("P")
+        .slug("p")
+        .description("")
+        .status("active")
+        .created_at("1")
+        .updated_at("1")
+        .build();
+    let work_item = WorkItem::Product(product);
+    let execution = WorkExecution::builder()
+        .id("exec_1")
+        .work_item_id("auto_1")
+        .kind(ExecutionKind::AutomationTriage)
+        .status(boss_protocol::ExecutionStatus::Ready)
+        .repo_remote_url("https://github.com/org/repo.git")
+        .created_at("1")
+        .build();
+    for slug in registry.slugs() {
+        let params = MainPoolSpawnParams::builder()
+            .execution(&execution)
+            .work_item(&work_item)
+            .maybe_row_driver(Some("claude"))
+            .maybe_product_default_driver(Some("claude"))
+            .maybe_allocated_driver(Some(slug))
+            .build();
+        let cfg = resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap();
+        assert_eq!(
+            cfg.driver, slug,
+            "{slug}: a product/task Claude pin must not override triage's allocated driver"
+        );
+        let menu = registry.get(slug).unwrap().descriptor().model_menu;
+        let cheap = menu
+            .work_type_policy
+            .and_then(|policy| policy.execution_model(Some(&ExecutionKind::AutomationTriage), None))
+            .unwrap_or_else(|| (menu.model_for_reasoning)(ReasoningMode::Standard));
+        assert!(
+            cfg.model == cheap || cfg.model.starts_with(cheap),
+            "{slug}: {} should be the cheap tier ({cheap})",
+            cfg.model
+        );
+        assert_eq!(cfg.effort_level, Some(EffortLevel::Small), "{slug}");
+        assert_eq!(cfg.reasoning, Some(ReasoningMode::Standard), "{slug}");
+    }
 }

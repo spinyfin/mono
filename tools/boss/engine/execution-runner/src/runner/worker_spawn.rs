@@ -31,7 +31,7 @@ use crate::work::{
     REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution,
     WorkItem, pin_is_honourable,
 };
-use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
+use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id_with};
 use boss_protocol::{
     EffortLevel, ExecutionKind, ProposalKind, ProposalState, ReasoningMode, ReviewBatchMember, ReviewBatchMemberRole,
     ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewModelTier, ReviewReportProposalPayload,
@@ -453,7 +453,7 @@ fn model_selection_inputs<'a>(
 /// for `(task_kind, execution_kind)`, returning the next-precedence pin (or
 /// `None`) so spawn falls through to allocation / the engine default.
 ///
-/// Same substitution shape the review/automation pool pin already uses:
+/// Same substitution shape the review-pool pin already uses:
 /// a source that cannot honour the dispatch is dropped rather than hard-
 /// failing the worker. Without this, a product whose `default_driver` is
 /// codex/grok (or a row with an explicit `--driver` pin) would refuse to
@@ -749,7 +749,7 @@ fn resolve_batch_reviewer_spawn_with_evidence(
     Ok(config)
 }
 
-/// Shared inputs for the main-pool (and legacy review/automation pool) spawn
+/// Shared inputs for the main-pool (and review-pool) spawn
 /// resolution pipeline in [`compose_worker_spawn`].
 #[derive(bon::Builder)]
 struct MainPoolSpawnParams<'a> {
@@ -835,16 +835,22 @@ fn resolve_main_pool_spawn_config(
     // tier and reasoning. Applying the step-down here, from the arm this same
     // launch records, keeps the launch record and executed effort in lockstep
     // across flag flips and kill-switch stops on retry.
+    let (row_effort, row_reasoning) = if params.execution.kind == ExecutionKind::AutomationTriage {
+        let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
+        (Some(effort), Some(reasoning))
+    } else {
+        (params.row_effort, params.row_reasoning)
+    };
     let ci_fix_v2_matches = run_matches_experiment_predicate(
         crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning,
         &params.execution.kind,
         work_item_created_via(params.work_item),
-        params.row_reasoning,
+        row_reasoning,
     );
     let effective_effort = if ci_fix_standard_tier_v2 && ci_fix_v2_matches {
-        params.row_effort.map(lower_effort_floored_at_small)
+        row_effort.map(lower_effort_floored_at_small)
     } else {
-        params.row_effort
+        row_effort
     };
     let ci_fix_v2_applied = ci_fix_standard_tier_v2 && ci_fix_v2_matches && effective_effort != params.row_effort;
     let ci_fix_v2_reason = if !ci_fix_v2_matches {
@@ -864,13 +870,18 @@ fn resolve_main_pool_spawn_config(
         params.pool_policy.map(|p| p.model_tier),
         params.row_model_override,
         params.work_item_kind,
-        params.row_reasoning,
+        row_reasoning,
     );
     // Main-pool only: a live pin that the capability gate will refuse for
     // this execution kind yields to allocation / the engine default rather
     // than hard-failing `compose_worker_spawn`. Pool workers already ignore
     // row pins via `pool_policy_driver`, so they skip this yield.
-    let (effective_task_driver, effective_product_default_driver) = if params.pool_policy.is_some() {
+    // Automation triage has no task pin and must not inherit a product
+    // default: the traffic split picked its driver.
+    let is_triage = params.execution.kind == ExecutionKind::AutomationTriage;
+    let (effective_task_driver, effective_product_default_driver) = if is_triage {
+        (None, None)
+    } else if params.pool_policy.is_some() {
         (params.row_driver, params.product_default_driver)
     } else {
         yield_pins_that_fail_capability_gate(
@@ -886,7 +897,7 @@ fn resolve_main_pool_spawn_config(
         .execution_kind(&params.execution.kind)
         .maybe_created_via(work_item_created_via(params.work_item))
         // Effort always comes from the owning row, for pool and main-pool workers alike.
-        // For review/automation pools this is deliberate: capability comes from the pool's
+        // For the review pool this is deliberate: capability comes from the pool's
         // strong model tier below, while effort stays proportional to the likely material to
         // inspect instead of raising every small review's spend. The automated-reviewer
         // design §5 defines that override; §10 keeps production effort/model selection unchanged.
@@ -894,11 +905,12 @@ fn resolve_main_pool_spawn_config(
         // `pool_override_does_not_change_effort_or_addendum` pins the separation.
         // For PR reviews this is only a size proxy, not a claim that small
         // diffs are low risk: the rubric applies the same correctness bar at
-        // every level.
+        // every level. Automation triage uses the cheap-tier defaults
+        // (`automation_triage_model_defaults`) instead of a pool model tier.
         .maybe_effort_level(effective_effort)
         .maybe_model_override(model_inputs.model_override)
         .maybe_pool_model_override(model_inputs.pool_model_tier)
-        .maybe_product_default_model(params.product_default_model)
+        .maybe_product_default_model((!is_triage).then_some(params.product_default_model).flatten())
         .maybe_task_driver(effective_task_driver)
         .maybe_product_default_driver(effective_product_default_driver)
         .maybe_pool_policy_driver(params.pool_policy.map(|policy| policy.driver))
@@ -1219,12 +1231,14 @@ pub async fn compose_worker_spawn(
     };
     let work_item_kind = work_item_task_kind_enum(work_item);
     let registry = crate::driver::DriverRegistry::default();
-    // Single resolution point for review/automation dispatch policy — see
+    // Single resolution point for review-pool dispatch policy — see
     // `pool_dispatch_policy_for_worker_id`'s doc comment. `None` for
-    // main-pool workers, which dispatch on the row's own `driver` column.
+    // main-pool and automation-pool workers, which dispatch on the row's
+    // own `driver` column / allocated driver.
+    let unpin_automation = work_db.unpin_automation_triage_enabled().unwrap_or(true);
     let pool_policy = batch_member
         .is_none()
-        .then(|| pool_dispatch_policy_for_worker_id(worker_id))
+        .then(|| pool_dispatch_policy_for_worker_id_with(worker_id, unpin_automation))
         .flatten();
     // Fail closed when persisted batch ownership and this execution disagree.
     // Legacy admission rejects live batches transactionally, but retain this

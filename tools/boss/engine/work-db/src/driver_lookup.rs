@@ -32,10 +32,27 @@ enum ResolvedDriverSlug {
     AnswerAgent { work_item_id: String },
 }
 
-fn claimed_worker_pool_driver(claimed_worker_id: Option<&str>) -> Option<String> {
+fn claimed_worker_pool_driver(claimed_worker_id: Option<&str>, unpin_automation: bool) -> Option<String> {
     claimed_worker_id
-        .and_then(boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id)
+        .and_then(|worker_id| {
+            boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id_with(
+                worker_id,
+                unpin_automation,
+            )
+        })
         .map(|policy| policy.driver.to_owned())
+}
+
+fn is_automation_pool_worker(claimed_worker_id: Option<&str>) -> bool {
+    claimed_worker_id.is_some_and(|worker_id| {
+        worker_id.starts_with(boss_engine_storage_values::pool_policy::AUTOMATION_WORKER_ID_PREFIX)
+    })
+}
+
+fn launched_driver_from_columns(driver: Option<&str>, model: Option<&str>) -> Option<String> {
+    let driver = driver.filter(|value| !value.is_empty())?;
+    model.filter(|value| !value.is_empty())?;
+    Some(driver.to_owned())
 }
 
 /// Task-bound half of [`WorkDb::get_execution_driver_slug`]: pool short-circuit,
@@ -45,6 +62,7 @@ fn resolve_task_bound_driver(
     claimed_worker_id: Option<&str>,
     row: &ExecutionDriverRow,
     allocation: Option<&DriverDecision>,
+    unpin_automation: bool,
 ) -> Result<String> {
     let exec_kind: ExecutionKind = row.exec_kind_raw.parse().map_err(|err| {
         anyhow::anyhow!(
@@ -56,8 +74,10 @@ fn resolve_task_bound_driver(
     // pool. Once a slot exists, the caller used its actual policy instead: a
     // spill into an ordinary worker must honour the row's own driver.
     if claimed_worker_id.is_none()
-        && let Some(pool_driver) =
-            boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&exec_kind)
+        && let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(
+            &exec_kind,
+            unpin_automation,
+        )
     {
         return Ok(pool_driver.to_owned());
     }
@@ -157,6 +177,8 @@ fn resolve_taskless_driver(
     kind: ExecutionKind,
     work_item_id: String,
     launched_driver: Option<String>,
+    is_launched: bool,
+    unpin_automation: bool,
 ) -> ResolvedDriverSlug {
     match kind {
         ExecutionKind::AnswerAgent => ResolvedDriverSlug::AnswerAgent { work_item_id },
@@ -166,19 +188,40 @@ fn resolve_taskless_driver(
         // dispatch at all — see `resolve_review_guide_spawn_config`.
         ExecutionKind::PrReviewGuide => ResolvedDriverSlug::Slug(Some(REVIEW_GUIDE_DRIVER.to_owned())),
         // A triage execution has no task row to supply a pin/allocation
-        // ladder. If it spilled into an ordinary worker, its frozen launch
-        // configuration is the only truthful driver source; do not reassert
-        // the automation pool's driver from provenance.
-        ExecutionKind::AutomationTriage if claimed_worker_id.is_some() => ResolvedDriverSlug::Slug(launched_driver),
-        // `automation_triage` binds to an `automations.id`, so the tasks join
-        // never matches. Its driver is still the automation pool's fixed pin
-        // — return that rather than `None`, which would drop every hook event
-        // the triage worker sends.
+        // ladder. Once launched, its frozen launch driver always wins across
+        // kill-switch toggles. Before launch, an unclaimed triage row honours
+        // the restored Claude pin when the kill switch is off; otherwise it
+        // uses the driver stamped from traffic allocation at insert.
+        ExecutionKind::AutomationTriage => {
+            if !is_launched
+                && claimed_worker_id.is_none()
+                && let Some(pool_driver) =
+                    boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(
+                        &kind,
+                        unpin_automation,
+                    )
+            {
+                ResolvedDriverSlug::Slug(Some(pool_driver.to_owned()))
+            } else {
+                ResolvedDriverSlug::Slug(launched_driver)
+            }
+        }
+        // Unclaimed review-pool kinds still resolve to the home pool's
+        // fixed driver so hook events before a slot exists use the same
+        // dialect spawn will. Claimed slots already took the pool-policy
+        // short-circuit above.
         kind if claimed_worker_id.is_none()
-            && boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver(&kind) =>
+            && boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver_with(
+                &kind,
+                unpin_automation,
+            ) =>
         {
             ResolvedDriverSlug::Slug(
-                boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind).map(str::to_owned),
+                boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(
+                    &kind,
+                    unpin_automation,
+                )
+                .map(str::to_owned),
             )
         }
         _ => ResolvedDriverSlug::Slug(None),
@@ -206,17 +249,26 @@ impl WorkDb {
     ///    after the review was delivered. The member row is written in the
     ///    same transaction as the leaf's execution row, so it is present
     ///    before any hook can arrive.
-    /// 2. A claimed review/automation worker slot resolves to that pool's
-    ///    fixed driver via [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`].
-    ///    A claimed ordinary `worker-N` slot deliberately has no pool policy,
-    ///    including work that spilled from automation, and therefore falls
-    ///    through to its own driver resolution.
-    /// 3. Before a worker slot is claimed, `pr_review` and
-    ///    `automation_triage` resolve to their home pool's fixed driver.
-    /// 4. A live pin (`tasks.driver`, then `products.default_driver`) that
+    /// 2. A launched execution (non-empty `work_executions.model`) on an
+    ///    `auto-worker-N` slot resolves to its frozen launch driver. That
+    ///    stamp wins over a live pin, a recorded allocation, and the
+    ///    `unpin_automation_triage` kill switch, so in-flight and historical
+    ///    auto-pool runs keep the driver they actually started with across
+    ///    upgrades and flag toggles while `review-N` and `worker-N` slots
+    ///    preserve their live-policy resolution contract.
+    /// 3. A claimed review-pool worker slot resolves to that pool's
+    ///    fixed driver via [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id_with`].
+    ///    A claimed ordinary `worker-N` slot has no pool policy. A claimed
+    ///    `auto-worker-N` slot has none while `unpin_automation_triage` is
+    ///    on, and restores the Claude/Opus pin when that flag is off.
+    /// 4. Before a worker slot is claimed, `pr_review` resolves to the
+    ///    review pool's fixed driver. `automation_triage` uses the driver
+    ///    stamped at insert (traffic allocation) while unpinned, or Claude
+    ///    when the kill switch is off.
+    /// 5. A live pin (`tasks.driver`, then `products.default_driver`) that
     ///    clears the capability gate for this execution kind.
-    /// 5. A recorded traffic-allocation decision.
-    /// 6. [`boss_engine_effort::ENGINE_DEFAULT_DRIVER`] via
+    /// 6. A recorded traffic-allocation decision.
+    /// 7. [`boss_engine_effort::ENGINE_DEFAULT_DRIVER`] via
     ///    [`boss_engine_effort::resolve_driver`].
     ///
     /// Returns `Ok(None)` only when the execution row itself cannot be found,
@@ -231,13 +283,13 @@ impl WorkDb {
     /// `tasks` join can never match it; see
     /// [`Self::answer_agent_driver_slug`] for how it resolves instead.
     /// An `automation_triage` execution binds to an automation id; the
-    /// non-task path still returns the pool driver.
+    /// non-task path returns the driver stamped at insert or spawn.
     pub fn get_execution_driver_slug(&self, execution_id: &str) -> Result<Option<String>> {
         // Resolve inside a single connection hold so inbound hook connections
         // do not acquire and release the shared `WorkDb` mutex three separate
         // times per hook event. Released before `answer_agent_driver_slug`,
         // which takes its own connection holds on the rare `answer_agent` path.
-        let (claimed_worker_id, binding) = {
+        let (claimed_worker_id, binding, unpin_automation) = {
             let conn = self.connect()?;
             let member_driver = crate::review_batches::member_for_execution_in(&conn, execution_id)?
                 .map(|member| member.requested_driver);
@@ -246,7 +298,22 @@ impl WorkDb {
             }
 
             let claimed_worker_id = crate::run_rows::latest_run_agent_id_for_execution_in(&conn, execution_id)?;
-            if let Some(pool_driver) = claimed_worker_pool_driver(claimed_worker_id.as_deref()) {
+            let unpin_automation = crate::driver_allocation::unpin_automation_triage_enabled(&conn)?;
+            if is_automation_pool_worker(claimed_worker_id.as_deref()) {
+                let launched: Option<(Option<String>, Option<String>)> = conn
+                    .query_row(
+                        "SELECT driver, model FROM work_executions WHERE id = ?1",
+                        [execution_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((driver, model)) = launched.as_ref()
+                    && let Some(slug) = launched_driver_from_columns(driver.as_deref(), model.as_deref())
+                {
+                    return Ok(Some(slug));
+                }
+            }
+            if let Some(pool_driver) = claimed_worker_pool_driver(claimed_worker_id.as_deref(), unpin_automation) {
                 return Ok(Some(pool_driver));
             }
 
@@ -280,19 +347,29 @@ impl WorkDb {
                     claimed_worker_id.as_deref(),
                     &row,
                     allocation.as_ref(),
+                    unpin_automation,
                 )?));
             }
 
             // No `tasks` row. Either the execution does not exist at all, or it
             // is one of the kinds that binds to something other than a task.
-            let binding = query_execution(&conn, execution_id)?
-                .map(|execution| (execution.kind, execution.work_item_id, execution.driver));
-            (claimed_worker_id, binding)
+            let binding = query_execution(&conn, execution_id)?.map(|execution| {
+                let is_launched = execution.model.as_deref().is_some_and(|model| !model.is_empty());
+                (execution.kind, execution.work_item_id, execution.driver, is_launched)
+            });
+            (claimed_worker_id, binding, unpin_automation)
         };
-        let Some((kind, work_item_id, launched_driver)) = binding else {
+        let Some((kind, work_item_id, launched_driver, is_launched)) = binding else {
             return Ok(None);
         };
-        match resolve_taskless_driver(claimed_worker_id.as_deref(), kind, work_item_id, launched_driver) {
+        match resolve_taskless_driver(
+            claimed_worker_id.as_deref(),
+            kind,
+            work_item_id,
+            launched_driver,
+            is_launched,
+            unpin_automation,
+        ) {
             ResolvedDriverSlug::Slug(slug) => Ok(slug),
             ResolvedDriverSlug::AnswerAgent { work_item_id } => Ok(Some(self.answer_agent_driver_slug(&work_item_id))),
         }
@@ -316,12 +393,14 @@ impl WorkDb {
 
         let mut review_drivers: HashMap<String, String> = HashMap::new();
         let mut claimed_agents: HashMap<String, Option<String>> = HashMap::new();
+        let mut launched_drivers: HashMap<String, String> = HashMap::new();
         let mut task_bound: HashMap<String, ExecutionDriverRow> = HashMap::new();
         let mut taskless: HashMap<String, (String, String, Option<String>)> = HashMap::new();
         let mut decisions: HashMap<String, DriverDecision> = HashMap::new();
 
-        {
+        let unpin_automation = {
             let conn = self.connect()?;
+            let unpin_automation = crate::driver_allocation::unpin_automation_triage_enabled(&conn)?;
             let mut stmt = conn.prepare(
                 "SELECT execution_id, requested_driver
                  FROM pr_review_batch_members
@@ -358,7 +437,7 @@ impl WorkDb {
 
             let mut stmt = conn.prepare(
                 "SELECT e.id, e.kind, t.kind, t.driver, t.reasoning, p.default_driver,
-                        e.work_item_id, e.driver
+                        e.work_item_id, e.driver, e.model
                    FROM work_executions e
                    LEFT JOIN tasks t ON t.id = e.work_item_id
                    LEFT JOIN products p ON p.id = t.product_id
@@ -373,6 +452,7 @@ impl WorkDb {
                 let product_default_driver: Option<String> = row.get(5)?;
                 let work_item_id: String = row.get(6)?;
                 let launched_driver: Option<String> = row.get(7)?;
+                let launched_model: Option<String> = row.get(8)?;
                 Ok((
                     id,
                     exec_kind_raw,
@@ -382,6 +462,7 @@ impl WorkDb {
                     product_default_driver,
                     work_item_id,
                     launched_driver,
+                    launched_model,
                 ))
             })?;
             for row in rows {
@@ -394,7 +475,12 @@ impl WorkDb {
                     product_default_driver,
                     work_item_id,
                     launched_driver,
+                    launched_model,
                 ) = row?;
+                if let Some(slug) = launched_driver_from_columns(launched_driver.as_deref(), launched_model.as_deref())
+                {
+                    launched_drivers.insert(id.clone(), slug);
+                }
                 if let Some(task_kind_raw) = task_kind_raw {
                     task_bound.insert(
                         id,
@@ -424,7 +510,8 @@ impl WorkDb {
                 let (id, decision) = row?;
                 decisions.insert(id, decision);
             }
-        }
+            unpin_automation
+        };
 
         let mut out: HashMap<String, Option<String>> = HashMap::with_capacity(unique.len());
         let mut answer_agents: Vec<(String, String)> = Vec::new();
@@ -434,12 +521,18 @@ impl WorkDb {
                 continue;
             }
             let claimed = claimed_agents.get(id).and_then(|v| v.as_deref());
-            if let Some(pool_driver) = claimed_worker_pool_driver(claimed) {
+            if is_automation_pool_worker(claimed)
+                && let Some(driver) = launched_drivers.get(id)
+            {
+                out.insert(id.to_owned(), Some(driver.clone()));
+                continue;
+            }
+            if let Some(pool_driver) = claimed_worker_pool_driver(claimed, unpin_automation) {
                 out.insert(id.to_owned(), Some(pool_driver));
                 continue;
             }
             if let Some(row) = task_bound.get(id) {
-                match resolve_task_bound_driver(id, claimed, row, decisions.get(id)) {
+                match resolve_task_bound_driver(id, claimed, row, decisions.get(id), unpin_automation) {
                     Ok(slug) => {
                         out.insert(id.to_owned(), Some(slug));
                     }
@@ -472,7 +565,15 @@ impl WorkDb {
                     continue;
                 }
             };
-            match resolve_taskless_driver(claimed, kind, work_item_id, launched_driver) {
+            let is_launched = launched_drivers.contains_key(id);
+            match resolve_taskless_driver(
+                claimed,
+                kind,
+                work_item_id,
+                launched_driver,
+                is_launched,
+                unpin_automation,
+            ) {
                 ResolvedDriverSlug::Slug(slug) => {
                     out.insert(id.to_owned(), slug);
                 }
@@ -1013,6 +1114,75 @@ mod tests {
         assert_eq!(
             db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
             Some("claude"),
+        );
+    }
+
+    /// An auto-worker run that actually launched Claude must keep that
+    /// driver even when the live pin and recorded allocation name another
+    /// driver. Launch evidence updates the decision's model, not its driver,
+    /// so lookup must read `work_executions.driver` once `model` is set.
+    #[test]
+    fn launched_auto_worker_run_keeps_frozen_driver_when_pin_and_allocation_differ() {
+        use boss_protocol::{CreateRunInput, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK};
+
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "automation-produced");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                driver: Some(DRIVER_SLUG_GROK.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        assert_eq!(
+            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+            Some(DRIVER_SLUG_GROK),
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET driver = 'claude', model = 'opus' WHERE id = ?1",
+                [&execution.id],
+            )
+            .unwrap();
+        let run = db
+            .create_run(CreateRunInput {
+                execution_id: execution.id.clone(),
+                agent_id: "auto-worker-1".to_owned(),
+                status: Some("active".to_owned()),
+                error_text: None,
+                result_summary: None,
+                transcript_path: None,
+                artifacts_path: None,
+                started_at: Some("100".to_owned()),
+                finished_at: None,
+            })
+            .unwrap();
+        db.set_run_agent_id(&run.id, "auto-worker-1").unwrap();
+        db.set_metadata("unpin_automation_triage", "false").unwrap();
+
+        assert_eq!(
+            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+            Some("claude"),
+            "launched driver wins over the grok pin, the allocation, and the restored auto-worker pin"
+        );
+        let batch = db.get_execution_driver_slugs_lenient(&[&execution.id]).unwrap();
+        assert_eq!(batch.get(&execution.id).cloned().flatten().as_deref(), Some("claude"));
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET driver = ?1, model = NULL WHERE id = ?2",
+                rusqlite::params![DRIVER_SLUG_CODEX, &execution.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+            Some("claude"),
+            "unlaunched auto-worker slot restores the Claude pin when the kill switch is off"
         );
     }
 

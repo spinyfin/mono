@@ -32,6 +32,24 @@ fn set_task_kind(db: &WorkDb, work_item_id: &str, kind: &TaskKind) {
     .unwrap();
 }
 
+fn create_test_automation(db: &WorkDb, product_id: &str) -> boss_protocol::Automation {
+    db.create_automation(boss_protocol::CreateAutomationInput {
+        product_id: product_id.to_owned(),
+        name: "Fix clippy".to_owned(),
+        repo_remote_url: None,
+        trigger: boss_protocol::AutomationTrigger::Schedule {
+            cron: "0 14 * * 1-5".to_owned(),
+            timezone: "America/Los_Angeles".to_owned(),
+        },
+        standing_instruction: "Fix any new clippy warnings.".to_owned(),
+        open_task_limit: 1,
+        catch_up_window_secs: None,
+        enabled: true,
+        created_via: None,
+    })
+    .unwrap()
+}
+
 /// Every driver an eligible row was allocated to across `count` fresh chores.
 pub(super) fn allocated_drivers(db: &WorkDb, product_id: &str, count: usize) -> Vec<Option<String>> {
     (0..count)
@@ -614,10 +632,10 @@ fn automation_sourced_rows_record_their_own_driver_decision() {
 }
 
 /// A live `tasks.driver = codex` pin still wins the durable decision for an
-/// automation-sourced row. A claimed `auto-worker-N` slot, however, is the
-/// authoritative evidence that the worker ran on the automation pool.
+/// automation-sourced row. A claimed `auto-worker-N` slot has no pool
+/// dispatch policy, so lookup keeps the row's own driver.
 #[test]
-fn automation_sourced_rows_use_pool_driver_when_claimed_by_automation_worker() {
+fn automation_sourced_rows_keep_row_driver_when_claimed_by_automation_worker() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, &product.id, "automation-sourced pinned chore");
@@ -668,8 +686,8 @@ fn automation_sourced_rows_use_pool_driver_when_claimed_by_automation_worker() {
     .unwrap();
     assert_eq!(
         db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
-        Some(DRIVER_SLUG_CLAUDE),
-        "the claimed automation slot overrides the row pin at lookup",
+        Some(DRIVER_SLUG_CODEX),
+        "an automation-pool slot does not override the row's own driver",
     );
 }
 
@@ -727,6 +745,122 @@ fn automation_sourced_rows_use_live_pin_when_spilled_to_ordinary_worker() {
         db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
         Some(DRIVER_SLUG_CODEX),
         "a spilled automation execution must resolve like compose_worker_spawn for worker-N",
+    );
+}
+
+/// Automation triage has no tasks row and is not pool-pinned. The traffic
+/// split allocates it like other unpinned work; a PR review on the same
+/// split still records the review pool's Claude pin.
+#[test]
+fn automation_triage_is_allocated_from_the_traffic_split() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
+        .unwrap();
+    let product = create_test_product(&db);
+    let automation = create_test_automation(&db, &product.id);
+    let triage = db
+        .create_automation_triage_execution(&automation.id, "git@github.com:spinyfin/mono.git")
+        .unwrap();
+    let decision = db.get_execution_driver_decision(&triage.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_ALLOCATION);
+    assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CODEX));
+    assert_eq!(
+        db.get_execution_driver_slug(&triage.id).unwrap().as_deref(),
+        Some(DRIVER_SLUG_CODEX),
+        "unclaimed triage lookup uses the driver stamped at insert",
+    );
+
+    let chore = create_test_chore(&db, &product.id, "reviewed chore");
+    let review = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let review_decision = db.get_execution_driver_decision(&review.id).unwrap().unwrap();
+    assert_eq!(review_decision.reason, REASON_POOL);
+    assert_eq!(review_decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+}
+
+/// A claimed `auto-worker-N` slot must not relabel a triage run as Claude.
+/// Lookup uses the driver stamped from traffic allocation.
+#[test]
+fn automation_triage_lookup_uses_allocated_driver_on_an_automation_pool_slot() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
+        .unwrap();
+    let product = create_test_product(&db);
+    let automation = create_test_automation(&db, &product.id);
+    let triage = db
+        .create_automation_triage_execution(&automation.id, "git@github.com:spinyfin/mono.git")
+        .unwrap();
+    db.create_run(CreateRunInput {
+        execution_id: triage.id.clone(),
+        agent_id: "auto-worker-1".to_owned(),
+        status: Some("active".to_owned()),
+        error_text: None,
+        result_summary: None,
+        transcript_path: None,
+        artifacts_path: None,
+        started_at: None,
+        finished_at: None,
+    })
+    .unwrap();
+    assert_eq!(
+        db.get_execution_driver_slug(&triage.id).unwrap().as_deref(),
+        Some(DRIVER_SLUG_CODEX),
+        "a claimed automation-pool slot must not override triage's allocated driver",
+    );
+}
+
+/// When Claude is quota-exhausted, triage follows ordinary allocated work
+/// onto remaining funded drivers instead of waiting for Claude. Exhausting
+/// every funded driver parks it with the same wait as ordinary work.
+#[test]
+fn automation_triage_reroutes_when_its_driver_is_quota_exhausted() {
+    use crate::driver_exhaustion_tests::{now, quota};
+
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit::new(0, 50, 50, 0))
+        .unwrap();
+    let product = create_test_product(&db);
+    let reset = now() + 3600;
+    db.record_driver_exhaustion("claude", "other", &quota(Some(reset)), now())
+        .unwrap();
+
+    let automation = create_test_automation(&db, &product.id);
+    let triage = db
+        .create_automation_triage_execution(&automation.id, "git@github.com:spinyfin/mono.git")
+        .unwrap();
+    let decision = db.get_execution_driver_decision(&triage.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_ALLOCATION);
+    assert_eq!(
+        decision.driver.as_deref(),
+        Some(DRIVER_SLUG_CODEX),
+        "triage must leave an exhausted Claude share for remaining funded drivers",
+    );
+    assert_eq!(db.get_execution(&triage.id).unwrap().dispatch_wait_reason, None);
+
+    db.record_driver_exhaustion("codex", "other", &quota(Some(reset)), now())
+        .unwrap();
+    let waiting_automation = create_test_automation(&db, &product.id);
+    let waiting = db
+        .create_automation_triage_execution(&waiting_automation.id, "git@github.com:spinyfin/mono.git")
+        .unwrap();
+    let wait_decision = db.get_execution_driver_decision(&waiting.id).unwrap().unwrap();
+    assert_eq!(wait_decision.reason, REASON_ALLOCATION_WAIT);
+    let parked = db.get_execution(&waiting.id).unwrap();
+    assert_eq!(parked.status, ExecutionStatus::Ready);
+    assert!(
+        parked
+            .dispatch_wait_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("quota")),
+        "triage must wait like ordinary work when every funded driver is exhausted, got {:?}",
+        parked.dispatch_wait_reason,
     );
 }
 

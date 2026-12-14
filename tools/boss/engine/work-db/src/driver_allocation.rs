@@ -48,12 +48,13 @@
 //!
 //! **Review-batch members and pool-pinned kinds are decided first.** A bound
 //! review-batch member (when the probe names that execution) records that
-//! member's `requested_driver` with reason `pool`. Unbound reviewers and
-//! automation triage then dispatch on
+//! member's `requested_driver` with reason `pool`. Unbound reviewers then
+//! dispatch on
 //! [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`]'s fixed
 //! driver. Both checks run before the tasks-row lookup, so pool-routed
-//! kinds, including automation triage attached to a task, record `pool`.
-//! See [`decide_execution_driver`]
+//! kinds record `pool`. Automation triage is not pool-pinned: it is
+//! allocated from the traffic split like other unpinned work, even though
+//! it prefers the automation pool for slots. See [`decide_execution_driver`]
 //! for the full order.
 //!
 //! One thing allocation itself still declines, and it is not a claim about
@@ -113,12 +114,18 @@ const METADATA_KEY_DRIVER_TRAFFIC_SPLIT: &str = "driver_traffic_split";
 
 /// Live feature-flag mirror, read in the same transaction as allocation.
 pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "bedrock_traffic_allocation")
+}
+
+/// Live kill switch for unpinned automation triage. Absent or anything other
+/// than `"false"` is on (the registry default), matching Bedrock's mirror.
+pub(crate) fn unpin_automation_triage_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "unpin_automation_triage")
+}
+
+fn metadata_flag_enabled(conn: &Connection, key: &str) -> Result<bool> {
     let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key='bedrock_traffic_allocation'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
         .optional()?;
     Ok(value.as_deref() != Some("false"))
 }
@@ -447,6 +454,12 @@ impl WorkDb {
         load_driver_traffic_split_conn(&conn)
     }
 
+    /// Live `unpin_automation_triage` kill switch. Missing metadata is on.
+    pub fn unpin_automation_triage_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        unpin_automation_triage_enabled(&conn)
+    }
+
     /// Persist `split`, or fail without writing anything when it does not
     /// sum to exactly 100. Nothing is clamped, redistributed, or normalised
     /// — an invalid split is the caller's error to surface, and
@@ -622,11 +635,10 @@ pub fn pin_is_honourable(
 /// 1. A bound review-batch member, when `probe` names that execution,
 ///    records the member's `requested_driver` with reason `pool`.
 /// 2. If the execution kind dispatches on a pool with a fixed driver
-///    (`pr_review`, `pr_review_guide`, `automation_triage`), record that driver.
-///    This check runs before the tasks-row lookup, so pool-routed kinds,
-///    including automation triage attached to a task, record `pool`.
+///    (`pr_review`, `pr_review_guide`), record that driver. This check runs
+///    before the tasks-row lookup, so pool-routed kinds record `pool`.
 ///    [`boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver`]
-///    covers the pool-routed kinds; review guides use their fixed Codex pin.
+///    covers the review-pool kinds; review guides use their fixed Codex pin.
 ///    Their `pool` decision names the driver the
 ///    worker actually runs on, matching what the events-socket resolver
 ///    ([`crate::driver_lookup::WorkDb::get_execution_driver_slug`])
@@ -642,6 +654,12 @@ pub fn pin_is_honourable(
 ///    and the reviewer-model choice with it. Reviews participating is a
 ///    change to reviewer dispatch policy — one function, deliberately — not
 ///    a change to allocation.
+///
+///    Automation triage is the opposite decision: it is not tied to a
+///    reviewer identity, so it is allocated from the traffic split (and
+///    rerouted on quota like other unpinned work) rather than recorded as
+///    `pool`. It has no `tasks` row, so this check runs before the tasks
+///    lookup and uses [`TaskKind::Chore`] as the capability stand-in.
 /// 3. Otherwise the work item's own explicit `driver` column wins **when
 ///    that driver clears the capability gate for this execution kind**.
 /// 4. Otherwise the product's `default_driver` wins under the same gate
@@ -695,11 +713,13 @@ pub(crate) fn decide_execution_driver_for_probe(
     // Guides have a fixed Codex profile, including when their comparison id
     // has no task row. Revalidate that driver instead of clearing its hold
     // through the missing-task default path.
-    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind)
-        .or_else(|| {
-            (kind == ExecutionKind::PrReviewGuide)
-                .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
-        })
+    let unpin_automation = unpin_automation_triage_enabled(conn)?;
+    if let Some(pool_driver) =
+        boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(&kind, unpin_automation)
+            .or_else(|| {
+                (kind == ExecutionKind::PrReviewGuide)
+                    .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
+            })
     {
         let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
             super::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
@@ -714,6 +734,13 @@ pub(crate) fn decide_execution_driver_for_probe(
             probe,
             ProbeDriverRouting::new(DriverDecision::pool(pool_driver), available.exhausted),
         );
+    }
+    // Triage is not bound to a `tasks` row and is not pool-pinned. Allocate
+    // it from the traffic split with `TaskKind::Chore` as the capability
+    // stand-in (no extra required-strict capabilities), so quota exhaustion
+    // reroutes it like other unpinned work.
+    if kind == ExecutionKind::AutomationTriage {
+        return allocate_from_task_kind(conn, work_item_id, kind, TaskKind::Chore, None, false, probe);
     }
     let row = conn
         .query_row(
@@ -809,6 +836,29 @@ pub(crate) fn decide_execution_driver_for_probe(
              refusing to allocate a driver for a kind whose capability requirements this engine cannot resolve",
         ))
     })?;
+    allocate_from_task_kind(
+        conn,
+        work_item_id,
+        kind,
+        task_kind,
+        model_override,
+        design_or_investigation_tier,
+        probe,
+    )
+}
+
+/// Place unpinned work on the traffic split among drivers eligible for
+/// `(task_kind, execution_kind)`. Shared by ordinary task-bound rows and
+/// automation triage (which has no `tasks` row).
+fn allocate_from_task_kind(
+    conn: &Connection,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    task_kind: TaskKind,
+    model_override: Option<&str>,
+    design_or_investigation_tier: bool,
+    probe: Option<&str>,
+) -> Result<ProbeDriverRouting> {
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
     if !bedrock_traffic_allocation_enabled(conn)? {
         eligible.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
@@ -1251,7 +1301,7 @@ pub(super) mod sol_selection {
                 "INSERT INTO execution_sol_decisions VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![execution_id, eligible, bucket, percentage, escalated, arm, selected],
             )?;
-            if eligible {
+            if eligible && execution.kind != ExecutionKind::AutomationTriage {
                 enroll(&tx, &execution.work_item_id)?;
             }
             tx.commit()?;

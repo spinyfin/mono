@@ -1441,9 +1441,8 @@ async fn force_dispatch_pr_review_claims_review_pool_worker_and_preserves_review
 
 /// Equivalent of the test above for an automation-pool kind: a regular
 /// task execution whose owning task carries `source_automation_id` must
-/// force-dispatch to an `auto-worker-` id (never `worker-`), resolve the
-/// same pinned Claude/Opus pool policy, and leave the interactive pool
-/// untouched.
+/// force-dispatch to an `auto-worker-` id (never `worker-`), carry no
+/// pool dispatch policy, and leave the interactive pool untouched.
 #[tokio::test]
 async fn force_dispatch_automation_sourced_task_claims_automation_pool_worker() {
     use crate::work::CreateAutomationInput;
@@ -1503,10 +1502,8 @@ async fn force_dispatch_automation_sourced_task_claims_automation_pool_worker() 
     );
     assert_eq!(
         pool_dispatch_policy_for_worker_id(&worker_id),
-        Some(PoolDispatchPolicy {
-            driver: "claude",
-            model_tier: PoolModelTier::Strong,
-        }),
+        None,
+        "automation-pool slots have no pinned driver or model",
     );
     assert_eq!(
         coordinator.worker_pool().busy_count().await,

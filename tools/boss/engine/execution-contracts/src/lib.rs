@@ -1219,8 +1219,9 @@ pub fn slot_id_from_worker_id(worker_id: &str) -> Option<u8> {
 }
 
 pub use boss_engine_storage_values::pool_policy::{
-    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, pool_dispatch_policy_for_worker_id,
-    pool_driver_slug_for_execution_kind,
+    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, kind_always_dispatches_on_pool_driver_with,
+    pool_dispatch_policy_for_worker_id, pool_dispatch_policy_for_worker_id_with, pool_driver_slug_for_execution_kind,
+    pool_driver_slug_for_execution_kind_with,
 };
 
 /// Format a valid legacy slot using the shared protocol codec, or `None` for
@@ -2578,12 +2579,12 @@ mod tests {
     }
 
     #[test]
-    fn pool_dispatch_policy_for_worker_id_pins_review_and_automation_to_claude_opus() {
-        // Review and automation pools always dispatch on Claude at the strong
-        // tier (Opus) per the automated-reviewer design §5 — independent of
-        // whatever driver the reviewed/automated row itself carries. Main-pool
-        // workers have no policy and fall through to the row's own driver /
-        // the effort-driven default.
+    fn pool_dispatch_policy_for_worker_id_pins_review_only_to_claude_opus() {
+        // The review pool always dispatches on Claude at the strong tier
+        // (Opus) per the automated-reviewer design §5 — independent of
+        // whatever driver the reviewed row itself carries. Automation-pool
+        // and main-pool workers have no policy and fall through to the
+        // row's own driver / the effort-driven default.
         let expected = PoolDispatchPolicy {
             driver: "claude",
             model_tier: boss_engine_effort::PoolModelTier::Strong,
@@ -2600,8 +2601,8 @@ mod tests {
             let wid = format!("auto-worker-{ordinal}");
             assert_eq!(
                 pool_dispatch_policy_for_worker_id(&wid),
-                Some(expected),
-                "automation pool worker {wid:?} must dispatch on Claude/Opus"
+                None,
+                "automation pool worker {wid:?} must have no pool dispatch policy"
             );
         }
         for ordinal in 1u8..=MAX_WORKER_POOL_SIZE as u8 {
@@ -2616,25 +2617,27 @@ mod tests {
 
     /// The kind-side companion of the policy above must agree with it: a kind
     /// this reports as pool-pinned really does land on a pool whose worker ids
-    /// carry a dispatch policy, and an ordinary implementation kind does not.
-    /// Traffic allocation declines the former on the strength of this claim
-    /// (`work::driver_allocation::decide_execution_driver`), so the two must not
-    /// drift apart.
+    /// carry a dispatch policy. Traffic allocation declines those kinds on that
+    /// claim (`work::driver_allocation::decide_execution_driver`).
     #[test]
     fn kind_always_dispatches_on_pool_driver_matches_the_pinned_pools() {
-        for (kind, worker_id) in [
-            (boss_protocol::ExecutionKind::PrReview, "review-1"),
-            (boss_protocol::ExecutionKind::AutomationTriage, "auto-worker-1"),
-        ] {
-            assert!(
-                kind_always_dispatches_on_pool_driver(&kind),
-                "{kind} runs on {worker_id}, whose driver is pinned"
-            );
-            assert!(
-                pool_dispatch_policy_for_worker_id(worker_id).is_some(),
-                "{worker_id} must carry a pinned dispatch policy"
-            );
-        }
+        assert!(
+            kind_always_dispatches_on_pool_driver(&boss_protocol::ExecutionKind::PrReview),
+            "pr_review runs on review-1, whose driver is pinned"
+        );
+        assert!(
+            pool_dispatch_policy_for_worker_id("review-1").is_some(),
+            "review-1 must carry a pinned dispatch policy"
+        );
+        assert!(
+            !kind_always_dispatches_on_pool_driver(&boss_protocol::ExecutionKind::AutomationTriage),
+            "automation_triage is allocated from the traffic split, not pinned to the automation pool"
+        );
+        assert_eq!(
+            pool_dispatch_policy_for_worker_id("auto-worker-1"),
+            None,
+            "auto-worker-1 must have no pool dispatch policy"
+        );
         for kind in [
             boss_protocol::ExecutionKind::TaskImplementation,
             boss_protocol::ExecutionKind::ChoreImplementation,

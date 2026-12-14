@@ -27,6 +27,7 @@ mod sol_spawn {
     use super::super::worker_spawn::{ComposedWorkerSpawn, WorkerSpawnOpts, compose_worker_spawn};
     use crate::effort::{ModelResolutionSource, SpawnConfig};
     use crate::work::{WorkDb, WorkExecution, WorkItem};
+    use boss_protocol::ExecutionKind;
     use std::path::Path;
 
     pub(crate) async fn prepare_worker_spawn(
@@ -77,15 +78,20 @@ mod sol_spawn {
         if !automatic_codex {
             return Ok(());
         }
-        let eligible = match work_item {
-            WorkItem::Task(task) | WorkItem::Chore(task) => boss_engine_effort::sol::eligible(
-                task.effort_level,
-                task.reasoning,
-                Some(task.kind.clone()),
-                &execution.kind,
-                &task.created_via,
-            ),
-            _ => false,
+        let eligible = if execution.kind == ExecutionKind::AutomationTriage {
+            let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
+            boss_engine_effort::sol::eligible(Some(effort), Some(reasoning), None, &execution.kind, "")
+        } else {
+            match work_item {
+                WorkItem::Task(task) | WorkItem::Chore(task) => boss_engine_effort::sol::eligible(
+                    task.effort_level,
+                    task.reasoning,
+                    Some(task.kind.clone()),
+                    &execution.kind,
+                    &task.created_via,
+                ),
+                _ => false,
+            }
         };
         if !eligible {
             return Ok(());
@@ -184,6 +190,71 @@ mod sol_spawn {
                 .query_row("SELECT COUNT(*) FROM execution_sol_decisions", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(rows, 0);
+        }
+
+        #[tokio::test]
+        async fn composed_codex_triage_selects_sol_at_full_share_without_enrolling() {
+            use crate::runner::worker_spawn::WorkerSpawnOpts;
+            use boss_protocol::{
+                AutomationTrigger, CreateAutomationInput, DriverTrafficSplit, EffortLevel, ReasoningMode, TaskKind,
+            };
+
+            let workspace = tempfile::TempDir::new().unwrap();
+            let (_dir, db) = open_db();
+            db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
+                .unwrap();
+            db.set_codex_sol_percentage(100).unwrap();
+            let product_id = create_product(&db);
+            let automation = db
+                .create_automation(
+                    CreateAutomationInput::builder()
+                        .product_id(product_id.clone())
+                        .name("triage")
+                        .standing_instruction("look for work")
+                        .trigger(AutomationTrigger::Schedule {
+                            cron: "0 14 * * 1-5".to_owned(),
+                            timezone: "UTC".to_owned(),
+                        })
+                        .build(),
+                )
+                .unwrap();
+            let execution = db
+                .create_automation_triage_execution(&automation.id, "git@github.com:org/repo.git")
+                .unwrap();
+            let synthetic = WorkItem::Chore(
+                boss_protocol::Task::builder()
+                    .id(automation.id.clone())
+                    .product_id(product_id)
+                    .kind(TaskKind::Chore)
+                    .name("Automation triage")
+                    .description("")
+                    .status(boss_protocol::TaskStatus::Active)
+                    .created_at("1")
+                    .updated_at("1")
+                    .build(),
+            );
+            let mut composed = compose_worker_spawn(
+                &db,
+                "auto-worker-1",
+                &execution,
+                &synthetic,
+                workspace.path(),
+                None,
+                WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(composed.spawn_config.driver, "codex");
+            assert_eq!(composed.spawn_config.effort_level, Some(EffortLevel::Small));
+            assert_eq!(composed.spawn_config.reasoning, Some(ReasoningMode::Standard));
+            apply_sol_policy(&db, &execution, &synthetic, &mut composed.spawn_config).unwrap();
+            assert_eq!(composed.spawn_config.model, boss_engine_effort::sol::SOL_MODEL);
+            let enrolled: i64 = db
+                .connect()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM sol_pr_outcomes", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(enrolled, 0, "taskless triage must not enroll in sol_pr_outcomes");
         }
     }
 }

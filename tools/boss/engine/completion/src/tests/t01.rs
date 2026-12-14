@@ -690,13 +690,13 @@ async fn on_stop_recovers_pr_url_from_the_driver_final_message_producer() {
 ///
 /// This is sound only because `fixture()` spawns a main-pool worker
 /// (`"worker-1"`) on a chore with no `source_automation_id` — the row's own
-/// `driver` column genuinely governs a main-pool run, unlike a `pr_review` or
-/// `automation_triage` execution, which always runs on the review/automation
-/// pool and so always resolves to that pool's fixed driver regardless of the
-/// row's `driver` column (see `driver_transcript::driver_for_execution`).
-/// Assert that precondition here so this test does not silently start
-/// asserting the wrong invariant if `fixture()` ever gains automation
-/// provenance.
+/// `driver` column genuinely governs a main-pool run, unlike a `pr_review`
+/// execution, which always runs on the review pool and so always resolves
+/// to that pool's fixed driver regardless of the row's `driver` column
+/// (see `driver_transcript::driver_for_execution`). Automation triage is
+/// allocated from the traffic split rather than a pool pin. Assert that
+/// precondition here so this test does not silently start asserting the
+/// wrong invariant if `fixture()` ever gains automation provenance.
 #[tokio::test]
 async fn on_stop_ignores_claude_shaped_driver_fallback_for_non_claude_driver() {
     let workspace = tempdir().unwrap();
