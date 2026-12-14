@@ -195,6 +195,8 @@ rust_test(
         "@jj_test_tools//:jj",
     ] + select({
         "@platforms//os:osx": [
+            # Coordinator-qualified CLI, distinct from the worker pin.
+            "//tools/boss/codex-agent-acp:codex_cli",
             "//tools/boss/codex-agent-acp:signed_adapter",
             "//tools/boss/codex-agent-acp:signed_cli",
             "//tools/boss/codex-agent-acp:signed_code_mode_host",
@@ -212,10 +214,13 @@ rust_test(
         "HOME": "/tmp",
     } | select({
         "@platforms//os:osx": {
+            "BOSS_TEST_CODEX_ACP_CLI": "$(rootpath //tools/boss/codex-agent-acp:codex_cli)",
             "BOSS_TEST_COORDINATOR_CODEX_ADAPTER": "$(rootpath //tools/boss/codex-agent-acp:signed_adapter)",
             "BOSS_TEST_COORDINATOR_CODEX_CLI": "$(rootpath //tools/boss/codex-agent-acp:signed_cli)",
         },
-        "//conditions:default": {},
+        "//conditions:default": {
+            "BOSS_TEST_CODEX_ACP_CLI": "",
+        },
     }),
     experimental_enable_sharding = True,
     proc_macro_deps = all_crate_deps(
