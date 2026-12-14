@@ -262,40 +262,69 @@ pub(crate) fn close_candidates_for_task(
 
 /// Complete acceptance in the same transaction that creates the ordinary task.
 ///
-/// Candidates carrying a `deferred-scope:` origin must pass background-reviewer
-/// triage (`state = 'kept'`) before any task can be accepted for them, and
+/// When classified deferred-scope routing is on, candidates carrying a
+/// `deferred-scope:` origin must pass background-reviewer triage
+/// (`state = 'kept'`) before any task can be accepted for them, and
 /// automatically receive `blocks` dependency edges onto any unfinished
 /// deferral-origin chain root so kept deferred work still waits for its
-/// originating PR chain to finish.
+/// originating PR chain to finish. When that kill switch is off, deferral
+/// origins use the same unreviewed-or-kept acceptance as ordinary
+/// follow-up candidates and do not grow origin-chain edges.
 pub fn accept_candidate_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     candidate_id: &str,
     task_id: &str,
 ) -> Result<bool> {
+    accept_candidate_in_transaction_with_classified_routing(tx, candidate_id, task_id, true)
+}
+
+/// [`accept_candidate_in_transaction`] with the classified-routing kill switch.
+pub fn accept_candidate_in_transaction_with_classified_routing(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_id: &str,
+    task_id: &str,
+    classified_routing: bool,
+) -> Result<bool> {
     let now = now_string();
     let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);
-    let updated = tx.execute(
-        "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
-         closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
-         WHERE id = ?1
-         AND (
-             state = 'kept'
-             OR (
-                 state = 'unreviewed'
-                 AND NOT EXISTS (
-                     SELECT 1 FROM candidate_origins o
-                     WHERE o.candidate_id = candidate_tasks.id
-                       AND o.source_key LIKE ?4
+    let updated = if classified_routing {
+        tx.execute(
+            "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
+             closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
+             WHERE id = ?1
+             AND (
+                 state = 'kept'
+                 OR (
+                     state = 'unreviewed'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM candidate_origins o
+                         WHERE o.candidate_id = candidate_tasks.id
+                           AND o.source_key LIKE ?4
+                     )
                  )
              )
-         )
-         AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
-         AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
-                     AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
-        params![candidate_id, task_id, now, deferral_prefix],
-    )? > 0;
+             AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
+             AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
+                         AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
+            params![candidate_id, task_id, now, deferral_prefix],
+        )? > 0
+    } else {
+        tx.execute(
+            "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
+             closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
+             WHERE id = ?1
+             AND state IN ('unreviewed', 'kept')
+             AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
+             AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
+                         AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
+            params![candidate_id, task_id, now],
+        )? > 0
+    };
     if !updated {
         return Ok(false);
+    }
+    if !classified_routing {
+        return Ok(true);
     }
     let mut prereqs = std::collections::BTreeSet::new();
     for origin in candidate_origins_in_tx(tx, candidate_id)? {

@@ -841,6 +841,46 @@ fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>
 }
 
 #[test]
+fn classified_routing_off_covers_a_named_finding_without_creating_a_record() {
+    let (db, revision, execution, _) = fixture_for_review("audit-only-cover", &stall_timeout_review());
+    let payload = serde_json::to_string(
+        &boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .finding("C1")
+            .summary("remaining groups")
+            .reason("Split review")
+            .build(),
+    )
+    .unwrap();
+    let applied = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &revision,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &payload,
+                idempotency_key: "audit-only-cover",
+            },
+            crate::ProposalApplyFlags::default().with_deferred_scope_classified_routing(false),
+        )
+        .unwrap()
+        .expect("deferred_scope proposal must apply")
+        .proposal
+        .applied_ref
+        .expect("audit-only apply records the origin");
+    assert_eq!(applied, revision);
+    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    assert!(followups(&db, &revision).is_empty());
+    let (records, _, untracked) =
+        resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
+    assert!(
+        untracked.is_empty(),
+        "audit-only declaration must cover the named finding"
+    );
+    assert!(records.is_empty(), "kill switch off must not invent a candidate or gap");
+}
+
+#[test]
 fn followup_cited_from_an_earlier_run_is_reused() {
     let (db, revision, execution, _) = fixture_for_review("cited-earlier-run", &stall_timeout_review());
     let earlier = file_scope_record(&db, &execution, "earlier");

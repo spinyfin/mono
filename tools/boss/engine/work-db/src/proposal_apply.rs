@@ -249,6 +249,7 @@ pub(super) fn apply_in_transaction(
             proposal_id,
             payload_json,
             ctx.flags.background_coordinator,
+            ctx.flags.deferred_scope_classified_routing,
             ctx.flags.major_deferred_scope_owner_gate,
             ctx.preserved_attentions,
         ),
@@ -1061,11 +1062,6 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
     Ok(ApplyOutcome::default())
 }
 
-/// `deferred_scope` proposals auto-apply a gated follow-up work item
-/// (in-transaction, atomic with the proposal row) plus a durable
-/// `[deferred-scope] epoch …: summary="…" reason="…"` audit line appended to
-/// the work item's description (best-effort, after commit — see the module
-/// doc). A proposal naming a review `finding` that already has a follow-up
 /// Route a classified `deferred_scope` proposal without creating a work item:
 /// - `later`: stores a candidate in `candidate_tasks` (preserving origin and
 ///   review-finding provenance via `deferred-scope:` source keys) and enqueues
@@ -1073,7 +1069,13 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
 /// - `blocked`: records a durable `origin_gaps` row (and opens one compact
 ///   decision request on the origin when `blocker_kind == OwnerDecision`).
 ///
-/// The payload's fields cannot contain `"` or a newline —
+/// When classified routing is off, the declaration is still recorded as an
+/// audit line on the origin and is never dropped and never auto-creates a
+/// task, candidate, or origin gap.
+///
+/// A durable `[deferred-scope] epoch …: summary="…" reason="…"` audit line is
+/// appended to the work item's description (best-effort, after commit — see
+/// the module doc). The payload's fields cannot contain `"` or a newline —
 /// `boss_engine_proposal_validation::validate_payload` rejects those for
 /// `deferred_scope` because they would corrupt the quoted, single-line marker.
 fn apply_deferred_scope(
@@ -1082,15 +1084,36 @@ fn apply_deferred_scope(
     proposal_id: &str,
     payload_json: &str,
     background_coordinator_enabled: bool,
+    classified_routing: bool,
     major_owner_gate_enabled: bool,
     preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 ) -> Result<ApplyDecision> {
-    let payload: DeferredScopeProposalPayload =
-        serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
     let execution =
         crate::query_execution(tx, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
-    let marker_line = payload.marker_line();
     let mut pending_events = PendingEvents::new();
+
+    if !classified_routing {
+        let marker_line = unclassified_deferred_scope_marker(payload_json)?;
+        let item = crate::deferred_scope::DeferredScopeItem {
+            marker_line,
+            parse_warning: None,
+        };
+        let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+        return Ok(ApplyDecision::Applied(
+            ApplyOutcome::builder()
+                .applied_ref(execution.work_item_id)
+                .decision_reason(
+                    "Recorded deferred-scope declaration; classified routing is off so no task, candidate, or origin gap was created",
+                )
+                .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
+                .pending_events(pending_events)
+                .build(),
+        ));
+    }
+
+    let payload: DeferredScopeProposalPayload =
+        serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
+    let marker_line = payload.marker_line();
     let item = crate::deferred_scope::DeferredScopeItem {
         marker_line: marker_line.clone(),
         parse_warning: None,
@@ -1256,6 +1279,44 @@ Marker (verbatim):
             .build(),
     ))
 }
+
+/// Audit-line marker when classified routing is off. Classified payloads keep
+/// their marker; unclassified historical payloads still record summary/reason
+/// (and an optional finding) so the declaration is never dropped.
+fn unclassified_deferred_scope_marker(payload_json: &str) -> Result<String> {
+    if let Ok(payload) = serde_json::from_str::<DeferredScopeProposalPayload>(payload_json) {
+        return Ok(payload.marker_line());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
+    let summary = value
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let reason = value
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut line = format!(
+        "{} summary=\"{}\" reason=\"{}\"",
+        crate::deferred_scope::DEFERRED_SCOPE_MARKER,
+        crate::deferred_scope::sanitize_marker_field(summary),
+        crate::deferred_scope::sanitize_marker_field(reason),
+    );
+    if let Some(finding) = value
+        .get("finding")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        line.push_str(&format!(
+            " finding=\"{}\"",
+            crate::deferred_scope::sanitize_marker_field(finding)
+        ));
+    }
+    Ok(line)
 }
 
 /// `followup_task` is [`ProposalApplyPolicy::Gated`] — task creation always

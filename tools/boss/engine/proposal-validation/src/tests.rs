@@ -612,6 +612,29 @@ fn deferred_scope_requires_explicit_category_and_validates_blocked_fields() {
     assert!(parsed_decision.question.is_some());
 }
 
+#[test]
+fn deferred_scope_without_category_is_accepted_when_classified_routing_is_off() {
+    let canonical = validate_payload_with_options(
+        ProposalKind::DeferredScope,
+        &json!({"summary": "historical remainder", "reason": "legacy marker", "finding": "C1"}),
+        PayloadValidationOptions {
+            deferred_scope_classified_routing: false,
+        },
+    )
+    .expect("unclassified payload must be accepted when the kill switch is off")
+    .canonical_json;
+    let parsed: DeferredScopeProposalPayload = serde_json::from_str(&canonical).unwrap();
+    assert_eq!(parsed.summary, "historical remainder");
+    assert_eq!(parsed.reason, "legacy marker");
+    assert_eq!(parsed.finding.as_deref(), Some("C1"));
+
+    let classified_still_required = errs(ProposalKind::DeferredScope, json!({"summary": "s", "reason": "r"}));
+    assert!(
+        message_for(&classified_still_required, "category").contains("missing"),
+        "{classified_still_required:?}"
+    );
+}
+
 // ── Rate caps ───────────────────────────────────────────────────────────────
 
 #[test]

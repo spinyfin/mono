@@ -1769,6 +1769,42 @@ fn is_tracked_origin_gap(gap: &crate::origin_gaps::OriginGap) -> bool {
     matches!(gap.state.as_str(), "pending" | "open" | "answered")
 }
 
+/// Classified routing off records the declaration against the origin itself
+/// (`applied_ref` is the work item) instead of a candidate or gap. That still
+/// covers the named finding so confirmation does not demand a follow-up task.
+fn audit_only_deferral_covers_finding(conn: &Connection, work_item_id: &str, finding_id: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM worker_proposals
+         WHERE work_item_id = ?1 AND kind = 'deferred_scope' AND state = 'applied'
+           AND applied_ref = ?1",
+    )?;
+    let payloads = stmt
+        .query_map([work_item_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for payload_json in payloads {
+        if let Ok(payload) = serde_json::from_str::<boss_protocol::DeferredScopeProposalPayload>(&payload_json) {
+            if payload.finding.as_deref() == Some(finding_id) {
+                return Ok(true);
+            }
+            continue;
+        }
+        if serde_json::from_str::<serde_json::Value>(&payload_json)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("finding")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some(finding_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn origin_gap_status_label(gap: &crate::origin_gaps::OriginGap) -> String {
     format!("blocked gap ({}), {}", gap.blocker_kind.as_str(), gap.state)
 }
@@ -1854,62 +1890,7 @@ fn linked_origin_gaps(
 ) -> Result<Vec<crate::origin_gaps::OriginGap>> {
     let (root, _) = chain_task_ids(conn, work_item_id)?;
     let cited = cited_tokens(evidence);
-    let mut stmt = conn.prepare(
-        "SELECT id, source_key, product_id, origin_task_id, chain_root_id,
-                blocker_kind, summary, reason, unblock_condition, execution_id, proposal_id,
-                review_finding_id, state, question_id, delta_q.question_json, decision, decision_json,
-                decision_note, decided_by, decided_at, closure_reason, created_at, updated_at
-         FROM (
-             SELECT g.* FROM origin_gaps g WHERE g.chain_root_id = ?1
-         ) AS delta_q
-         ORDER BY created_at, id",
-    )?;
-    let gaps = stmt
-        .query_map([&root], |row| {
-            let kind_raw: String = row.get(5)?;
-            let blocker_kind = kind_raw.parse::<crate::origin_gaps::BlockerKind>().map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    5,
-                    rusqlite::types::Type::Text,
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, err).into(),
-                )
-            })?;
-            let q_json: Option<String> = row.get(14)?;
-            let question = q_json.as_deref().map(serde_json::from_str).transpose().map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    14,
-                    rusqlite::types::Type::Text,
-                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
-                )
-            })?;
-            Ok(crate::origin_gaps::OriginGap {
-                id: row.get(0)?,
-                source_key: row.get(1)?,
-                product_id: row.get(2)?,
-                origin_task_id: row.get(3)?,
-                chain_root_id: row.get(4)?,
-                blocker_kind,
-                summary: row.get(6)?,
-                reason: row.get(7)?,
-                unblock_condition: row.get(8)?,
-                execution_id: row.get(9)?,
-                proposal_id: row.get(10)?,
-                review_finding_id: row.get(11)?,
-                state: row.get(12)?,
-                question_id: row.get(13)?,
-                question,
-                decision: row.get(15)?,
-                decision_json: row.get(16)?,
-                decision_note: row.get(17)?,
-                decided_by: row.get(18)?,
-                decided_at: row.get(19)?,
-                closure_reason: row.get(20)?,
-                created_at: row.get(21)?,
-                updated_at: row.get(22)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(gaps
+    Ok(crate::origin_gaps::origin_gaps_for_chain_in_tx(conn, &root)?
         .into_iter()
         .filter(|gap| {
             cited.contains(gap.id.as_str())
@@ -1955,6 +1936,9 @@ fn resolve_scope_deferral_records(
                 covered = true;
                 push_origin_gap_record(&mut records, &mut seen, &gap);
             }
+        }
+        if !covered && audit_only_deferral_covers_finding(conn, work_item_id, &finding.finding_id)? {
+            covered = true;
         }
         if !covered && !untracked.contains(&finding.finding_id) {
             untracked.push(finding.finding_id.clone());
@@ -2564,13 +2548,6 @@ pub(crate) struct ScopeDecisionAnswerInput<'a> {
     pub decision_note: Option<&'a str>,
 }
 
-/// Apply the follow-up lifecycle side effect of answering a scope-disposition
-/// question:
-/// - `Confirm` leaves the gated, triage-held engine-created follow-up work
-///   items as-is; triage and the originating PR merge still govern scheduling.
-/// - `Reject` archives the unshipped follow-ups recorded on the card (and no
-///   others) with the reason recorded, and stamps `archived_task_ids` onto the
-///   stored question.
 fn retire_rejected_deferral_record_in_tx(
     db: &WorkDb,
     pending: &mut PendingEvents,
@@ -2579,49 +2556,12 @@ fn retire_rejected_deferral_record_in_tx(
     reason: &str,
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<Option<Task>> {
-    let now = now_string();
     if record_id.starts_with("cand_") {
-        tx.execute(
-            "UPDATE candidate_tasks
-             SET state = 'rejected', rejection_reason = ?2, rejected_at = ?3, updated_at = ?3
-             WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
-            params![record_id, reason, now],
-        )?;
-        tx.execute(
-            "UPDATE gatekeeper_events
-             SET state = 'resolved', disposition = 'superseded_by_operator',
-                 decision_summary = ?2, resolved_at = ?3
-             WHERE id = (SELECT event_id FROM candidate_reviews WHERE candidate_id = ?1)
-               AND state IN ('queued', 'evaluating')",
-            params![record_id, reason, now],
-        )?;
+        crate::candidate_review::retire_candidate_review_in_transaction(pending, tx, record_id, reason)?;
         return Ok(None);
     }
     if record_id.starts_with("gap_") {
-        let gap_info: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT origin_task_id, question_id FROM origin_gaps WHERE id = ?1",
-                [record_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        tx.execute(
-            "UPDATE origin_gaps
-             SET state = 'closed', closure_reason = ?2, updated_at = ?3
-             WHERE id = ?1 AND state IN ('pending', 'open')",
-            params![record_id, reason, now],
-        )?;
-        if let Some((origin_task_id, question_id)) = gap_info {
-            if let Some(qid) = question_id {
-                tx.execute(
-                    "UPDATE operator_questions
-                     SET status = 'withdrawn', withdrawn_reason = 'scope_disposition_rejected'
-                     WHERE id = ?1 AND status = 'open'",
-                    [qid],
-                )?;
-            }
-            stage_task_board_change(pending, tx, &origin_task_id)?;
-        }
+        crate::origin_gaps::retire_origin_gap_in_transaction(pending, tx, record_id, reason)?;
         return Ok(None);
     }
     db.update_task_in_tx(
@@ -2640,6 +2580,13 @@ fn retire_rejected_deferral_record_in_tx(
     query_task(tx, record_id)
 }
 
+/// Apply the follow-up lifecycle side effect of answering a scope-disposition
+/// question:
+/// - `Confirm` leaves the gated, triage-held engine-created follow-up work
+///   items as-is; triage and the originating PR merge still govern scheduling.
+/// - `Reject` archives the unshipped follow-ups recorded on the card (and no
+///   others) with the reason recorded, and stamps `archived_task_ids` onto the
+///   stored question.
 pub(crate) fn apply_scope_decision_answer_in_tx(
     db: &WorkDb,
     pending: &mut PendingEvents,
