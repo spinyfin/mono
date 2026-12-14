@@ -36,6 +36,7 @@ mod review_scope_gate_tests;
 mod review_stage_metadata;
 mod review_verdict_apply_tests;
 mod stalled_reviewer;
+#[cfg(boss_scale_tests)]
 mod sweep_reads;
 mod work_item_lifecycle;
 
