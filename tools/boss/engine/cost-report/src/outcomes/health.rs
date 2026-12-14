@@ -104,20 +104,33 @@ pub(super) fn build(
             .flatten()
             .map(|event| event.run.driver.as_deref().unwrap_or(UNKNOWN_DRIVER)),
     );
+    let by_driver: Vec<_> = drivers
+        .into_iter()
+        .map(|driver| {
+            let rows: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|f| f.first_driver.as_deref().unwrap_or(UNKNOWN_DRIVER) == driver)
+                .collect();
+            cohort(&rows, Some(driver), options, scope, days, end)
+        })
+        .collect();
+    let by_first_driver = by_driver
+        .iter()
+        .filter(|cohort| cohort.sample_ratio.treatment_families > 0 || cohort.sample_ratio.control_families > 0)
+        .map(|cohort| boss_protocol::ExperimentBalanceGroup {
+            key: cohort.driver.clone().filter(|driver| driver != UNKNOWN_DRIVER),
+            label: cohort.driver.clone().unwrap_or_else(|| UNKNOWN_DRIVER.into()),
+            sample_ratio: cohort.sample_ratio.clone(),
+        })
+        .collect();
     ExperimentHealth {
-        balance: Some(super::balance::build(families, options)),
+        balance: Some(boss_protocol::ExperimentBalance {
+            by_first_driver,
+            by_product: super::balance::build_products(families, options),
+        }),
         overall: cohort(&all, None, options, scope, days, end),
-        by_driver: drivers
-            .into_iter()
-            .map(|driver| {
-                let rows: Vec<_> = all
-                    .iter()
-                    .copied()
-                    .filter(|f| f.first_driver.as_deref().unwrap_or(UNKNOWN_DRIVER) == driver)
-                    .collect();
-                cohort(&rows, Some(driver), options, scope, days, end)
-            })
-            .collect(),
+        by_driver,
     }
 }
 

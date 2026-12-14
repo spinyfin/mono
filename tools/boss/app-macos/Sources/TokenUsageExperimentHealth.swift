@@ -138,7 +138,7 @@ struct TokenUsageExperimentHealthView: View {
                             Text("No health data for this driver").foregroundStyle(.secondary)
                         }
                     } else {
-                        cohortView(health.overall)
+                        cohortView(health.overall, showSampleRatio: true)
                         ForEach(health.byDriver.filter(\.hasEnrolledFamilies), id: \.driver) { cohort in
                             Divider()
                             Text(TokenUsageFormatter.driverLabel(cohort.driver)).font(.subheadline.weight(.semibold))
@@ -183,19 +183,21 @@ struct TokenUsageExperimentHealthView: View {
         }
     }
 
-    private func cohortView(_ cohort: ExperimentCohortHealth) -> some View {
+    private func cohortView(_ cohort: ExperimentCohortHealth, showSampleRatio: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if let verdict = cohort.verdict {
                 Text("Verdict sample: Treatment \(verdict.treatmentMeasuredFamilies) / Control \(verdict.controlMeasuredFamilies) measured families")
                     .font(.caption)
             }
-            let ratio = cohort.sampleRatio
-            let p = ratio.twoSidedPValue.map { String(format: "%.6f", $0) } ?? "unknown"
-            Text("Treatment \(ratio.treatmentFamilies) / Control \(ratio.controlFamilies) families · expected \(String(format: "%.0f%%", ratio.expectedTreatmentShare * 100)) treatment · two-sided binomial p=\(p)")
-                .font(.caption).textSelection(.enabled)
-            if ratio.warning {
-                Label("Sample-ratio mismatch (p < 0.01)", systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+            if showSampleRatio || health.balance == nil {
+                let ratio = cohort.sampleRatio
+                let p = ratio.twoSidedPValue.map { String(format: "%.6f", $0) } ?? "unknown"
+                Text("Treatment \(ratio.treatmentFamilies) / Control \(ratio.controlFamilies) families · expected \(String(format: "%.0f%%", ratio.expectedTreatmentShare * 100)) treatment · two-sided binomial p=\(p)")
+                    .font(.caption).textSelection(.enabled)
+                if ratio.warning {
+                    Label("Sample-ratio mismatch (p < 0.01)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                }
             }
             if !cohort.excluded.isEmpty {
                 Text("Left out: " + cohort.excluded.map { "\($0.families) \($0.arm) (\($0.reason.replacingOccurrences(of: "_", with: " ")))" }.joined(separator: "; "))

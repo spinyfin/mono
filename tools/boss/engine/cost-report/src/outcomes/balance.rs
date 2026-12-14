@@ -1,10 +1,12 @@
 //! Standing sample-ratio checks, independent of PR publication and stage reach.
 use super::{CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, TREATMENT, enrolment};
-use boss_protocol::{ExperimentBalance, ExperimentBalanceGroup};
+use boss_protocol::ExperimentBalanceGroup;
 use std::collections::BTreeMap;
 
-pub(super) fn build(families: &[FamilyOutcomeRecord], options: &ExperimentOutcomesOptions<'_>) -> ExperimentBalance {
-    let mut drivers = BTreeMap::new();
+pub(super) fn build_products(
+    families: &[FamilyOutcomeRecord],
+    options: &ExperimentOutcomesOptions<'_>,
+) -> Vec<ExperimentBalanceGroup> {
     let mut products = BTreeMap::new();
     for family in families {
         let index = match enrolment(family, options.applicable_drivers) {
@@ -12,10 +14,6 @@ pub(super) fn build(families: &[FamilyOutcomeRecord], options: &ExperimentOutcom
             Enrolment::Arm(CONTROL) => 1,
             _ => continue,
         };
-        let driver = family.first_driver.clone();
-        let label = driver.clone().unwrap_or_else(|| "unknown".into());
-        let (_, counts) = drivers.entry(driver).or_insert((label, [0u64; 2]));
-        counts[index] += 1;
         let label = family
             .product_name
             .clone()
@@ -27,20 +25,14 @@ pub(super) fn build(families: &[FamilyOutcomeRecord], options: &ExperimentOutcom
     let p = options
         .expected_treatment_share
         .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
-    let groups = |counts: BTreeMap<Option<String>, (String, [u64; 2])>| {
-        counts
-            .into_iter()
-            .map(|(key, (label, counts))| ExperimentBalanceGroup {
-                key,
-                label,
-                sample_ratio: super::health::sample_ratio(counts[0], counts[1], p),
-            })
-            .collect()
-    };
-    ExperimentBalance {
-        by_first_driver: groups(drivers),
-        by_product: groups(products),
-    }
+    products
+        .into_iter()
+        .map(|(key, (label, counts))| ExperimentBalanceGroup {
+            key,
+            label,
+            sample_ratio: super::health::sample_ratio(counts[0], counts[1], p),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -118,25 +110,14 @@ mod tests {
                 families.push(f);
             }
         }
-        let result = build(&families, &ExperimentOutcomesOptions::default());
-        let one = result
-            .by_product
-            .iter()
-            .find(|g| g.key.as_deref() == Some("one"))
-            .unwrap();
+        let result = build_products(&families, &ExperimentOutcomesOptions::default());
+        let one = result.iter().find(|g| g.key.as_deref() == Some("one")).unwrap();
         assert!(one.sample_ratio.warning);
-        let two = result
-            .by_product
-            .iter()
-            .find(|g| g.key.as_deref() == Some("two"))
-            .unwrap();
+        let two = result.iter().find(|g| g.key.as_deref() == Some("two")).unwrap();
         assert_eq!(two.sample_ratio.treatment_families, 0);
         assert_eq!(two.sample_ratio.control_families, 12);
         assert!(two.sample_ratio.warning);
-        assert_eq!(
-            result.by_product.iter().find(|g| g.key.is_none()).unwrap().label,
-            "unknown"
-        );
+        assert_eq!(result.iter().find(|g| g.key.is_none()).unwrap().label, "unknown");
     }
 
     #[test]
@@ -164,16 +145,59 @@ mod tests {
     }
 
     #[test]
+    fn driver_balance_reuses_health_and_omits_unenrolled_cohorts() {
+        let mut unenrolled = family(Some("claude"), None, CONTROL);
+        unenrolled.launch_arms.clear();
+        let rows = vec![
+            family(None, None, CONTROL),
+            family(Some("codex"), None, TREATMENT),
+            unenrolled,
+        ];
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("example"),
+            ..Default::default()
+        };
+        let report = build_experiment_outcomes_with_options(&rows, &options);
+        let health = report.health.unwrap();
+        let balance = health.balance.unwrap();
+        assert!(
+            !balance
+                .by_first_driver
+                .iter()
+                .any(|g| g.key.as_deref() == Some("claude"))
+        );
+        for group in &balance.by_first_driver {
+            let driver = group.key.as_deref().unwrap_or("unknown");
+            let cohort = health
+                .by_driver
+                .iter()
+                .find(|c| c.driver.as_deref() == Some(driver))
+                .unwrap();
+            assert_eq!(group.sample_ratio, cohort.sample_ratio);
+        }
+        assert_eq!(
+            balance
+                .by_first_driver
+                .iter()
+                .find(|g| g.key.is_none())
+                .unwrap()
+                .sample_ratio
+                .control_families,
+            1
+        );
+    }
+
+    #[test]
     fn empty_and_declared_share_are_not_false_warnings() {
         let options = ExperimentOutcomesOptions {
             expected_treatment_share: Some(0.25),
             ..Default::default()
         };
-        assert!(build(&[], &options).by_product.is_empty());
+        assert!(build_products(&[], &options).is_empty());
         let families: Vec<_> = (0..40)
             .map(|i| family(Some("codex"), None, if i < 10 { TREATMENT } else { CONTROL }))
             .collect();
-        let ratio = &build(&families, &options).by_first_driver[0].sample_ratio;
+        let ratio = &build_products(&families, &options)[0].sample_ratio;
         assert_eq!(ratio.two_sided_p_value, Some(1.0));
         assert!(!ratio.warning);
         assert!(
