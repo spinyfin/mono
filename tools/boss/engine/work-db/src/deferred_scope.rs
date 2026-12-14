@@ -28,7 +28,10 @@
 
 use anyhow::{Context, Result, bail};
 use boss_engine_utils::quoted_field::extract_quoted;
-use boss_protocol::{CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, Task, TaskKind, WorkAttentionItem};
+use boss_protocol::{
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, DeferredScopeProposalPayload, Task, TaskKind,
+    WorkAttentionItem,
+};
 use rusqlite::{Connection, params};
 
 /// `[deferred-scope]` marker prefix.
@@ -36,30 +39,22 @@ pub use boss_engine_storage_values::audit_text::DEFERRED_SCOPE_MARKER;
 
 pub use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND;
 
-/// Collapse whitespace and strip double quotes so a `[deferred-scope]` marker
-/// stays a single well-formed line.
+/// Collapse whitespace and replace double quotes with single quotes so a
+/// `[deferred-scope]` marker stays a single well-formed line.
 pub(crate) fn sanitize_marker_field(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
+    DeferredScopeProposalPayload::sanitize_marker_field(raw)
 }
 
 /// `[deferred-scope] summary="…" reason="…"` line shared by proposal apply
 /// and scope-disposition follow-ups.
 pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
-    format!(
-        "{DEFERRED_SCOPE_MARKER} summary=\"{}\" reason=\"{}\"",
-        sanitize_marker_field(summary),
-        sanitize_marker_field(reason),
-    )
+    DeferredScopeProposalPayload::format_marker_line(summary, reason, None)
 }
 
 /// [`marker_line`] for the deferral of one review finding. The `finding`
 /// field is what binds the follow-up to that finding.
 pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
-    format!(
-        "{} finding=\"{}\"",
-        marker_line(summary, reason),
-        sanitize_marker_field(finding_id)
-    )
+    DeferredScopeProposalPayload::format_marker_line(summary, reason, Some(finding_id))
 }
 
 /// The review finding named by the first `[deferred-scope]` marker in `text`.
@@ -540,5 +535,41 @@ mod tests {
         let (summary, reason) = summary_and_reason("summary=\"a\" reason=\"b\"");
         assert_eq!(summary.as_deref(), Some("a"));
         assert_eq!(reason.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn legacy_marker_helpers_delegate_to_protocol_formatter_and_roundtrip() {
+        let summary = "  wire \"third\"\n\tdata   source ";
+        let reason = "needs\n\"new\"  pipeline";
+        let finding = "  F-9 \"scope\"\tcheck ";
+
+        let plain = marker_line(summary, reason);
+        let expected_plain = DeferredScopeProposalPayload {
+            finding: None,
+            summary: summary.to_owned(),
+            reason: reason.to_owned(),
+        }
+        .marker_line();
+        assert_eq!(plain, expected_plain);
+
+        let with_finding = finding_marker_line(summary, reason, finding);
+        let expected_with_finding = DeferredScopeProposalPayload {
+            finding: Some(finding.to_owned()),
+            summary: summary.to_owned(),
+            reason: reason.to_owned(),
+        }
+        .marker_line();
+        assert_eq!(with_finding, expected_with_finding);
+
+        let parsed = detect_deferred_scope_items(&with_finding);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].is_well_formed(), "warning: {:?}", parsed[0].parse_warning);
+        let (parsed_summary, parsed_reason) = summary_and_reason(&parsed[0].marker_line);
+        assert_eq!(parsed_summary.as_deref(), Some("wire 'third' data source"));
+        assert_eq!(parsed_reason.as_deref(), Some("needs 'new' pipeline"));
+        assert_eq!(
+            marker_finding_id(&parsed[0].marker_line).as_deref(),
+            Some("F-9 'scope' check")
+        );
     }
 }
