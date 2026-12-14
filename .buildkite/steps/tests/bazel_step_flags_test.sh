@@ -2,7 +2,8 @@
 #
 # Tests for .buildkite/steps/bazel-step-flags.sh, the library ci-env.sh uses
 # to pick analysis-affecting flags that tool-install shares with the step's
-# main bazel command. Also greps the step scripts that source ci-env.sh so a
+# main bazel command. Calls ci_export_bazel_step_flags and bazel_verify_only
+# to check that wiring. Also greps the step scripts that source ci-env.sh so a
 # verify-only step cannot forget CI_BAZEL_VERIFY_ONLY=1 and a checkleft or
 # release step cannot forget --compilation_mode=opt.
 
@@ -65,44 +66,95 @@ expect_resolve "--compilation_mode=opt" \
   "CI_BAZEL_CHECKLEFT=1" "CI_BAZEL_STEP_FLAGS=--compilation_mode=opt"
 
 # --- ci-env.sh wiring ---------------------------------------------------------
+# Execute the real flag block in a fresh bash, including its helper source.
+# Also call the real bazel_verify_only body to check its opt-in guard.
 
 steps="${workspace}/.buildkite/steps"
 env_sh="${steps}/ci-env.sh"
 
-if ! grep -q 'bazel-step-flags.sh' "$env_sh"; then
-  fail "ci-env.sh does not source bazel-step-flags.sh"
-fi
-if ! grep -Fq 'CI_BAZEL_STEP_FLAGS="$(ci_resolve_bazel_step_flags)"' "$env_sh"; then
-  fail "ci-env.sh does not assign CI_BAZEL_STEP_FLAGS from ci_resolve_bazel_step_flags"
-fi
-if ! grep -Fq 'export CI_BAZEL_FLAGS="$CI_BAZEL_FLAGS${CI_BAZEL_STEP_FLAGS:+ ${CI_BAZEL_STEP_FLAGS}}"' "$env_sh"; then
-  fail "ci-env.sh does not append CI_BAZEL_STEP_FLAGS to CI_BAZEL_FLAGS"
-fi
-if ! grep -Fq 'export REPOBIN_BAZEL_FLAGS="$CI_BAZEL_FLAGS"' "$env_sh"; then
-  fail "ci-env.sh does not set REPOBIN_BAZEL_FLAGS from the query-safe CI_BAZEL_FLAGS"
-fi
-if ! grep -Fq 'export REPOBIN_BAZEL_BUILD_FLAGS="$CI_BAZEL_STEP_FLAGS"' "$env_sh"; then
-  fail "ci-env.sh does not export the step flags as REPOBIN_BAZEL_BUILD_FLAGS"
-fi
-# REPOBIN_BAZEL_FLAGS is passed to `bazel query`, so it must be set before the
-# step flags are appended to CI_BAZEL_FLAGS.
-repobin_line="$(grep -n '^export REPOBIN_BAZEL_FLAGS=' "$env_sh" | head -1 | cut -d: -f1)"
-append_line="$(grep -n 'export CI_BAZEL_FLAGS="\$CI_BAZEL_FLAGS\${CI_BAZEL_STEP_FLAGS' "$env_sh" | head -1 | cut -d: -f1)"
-if [[ -z "$repobin_line" || -z "$append_line" || "$repobin_line" -ge "$append_line" ]]; then
-  fail "REPOBIN_BAZEL_FLAGS must be assigned before the step flags are appended (query-safe)"
-fi
+flag_fixture="$(mktemp -d "${TEST_TMPDIR:?}/flag-block.XXXXXX")"
+cp "$flags_sh" "${flag_fixture}/bazel-step-flags.sh"
+{
+  printf '%s\n' 'set -euo pipefail'
+  sed -n '/^export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE}/,/^ci_export_bazel_step_flags$/p' "$env_sh"
+  printf '%s\n' \
+    'printf "ci=%s\n" "$CI_BAZEL_FLAGS"' \
+    'printf "repobin=%s\n" "$REPOBIN_BAZEL_FLAGS"' \
+    'printf "build=%s\n" "$REPOBIN_BAZEL_BUILD_FLAGS"' \
+    'printf "step=%s\n" "$CI_BAZEL_STEP_FLAGS"'
+} > "${flag_fixture}/ci-env.sh"
+
+base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
+verify_step_flags="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
+default_step_flags="--compilation_mode=fastbuild"
+
+# env -i prevents inherited functions or flags from masking missing wiring.
+# The child shell enforces errexit independently of expect_exports' conditional.
+export_with() {
+  env -i PATH="$PATH" OS_TYPE=linux CI_DISK_CACHE_GC_MAX_SIZE=100G \
+    "$@" bash "${flag_fixture}/ci-env.sh"
+}
+
+expect_exports() {
+  local what="$1" expected_ci="$2" expected_repobin="$3" expected_build="$4" expected_step="$5"
+  shift 5
+  local output actual_ci actual_repobin actual_build actual_step
+  if ! output="$(export_with "$@")"; then
+    fail "${what}: ci-env.sh flag block failed"
+    return
+  fi
+  actual_ci="$(printf '%s\n' "$output" | sed -n 's/^ci=//p')"
+  actual_repobin="$(printf '%s\n' "$output" | sed -n 's/^repobin=//p')"
+  actual_build="$(printf '%s\n' "$output" | sed -n 's/^build=//p')"
+  actual_step="$(printf '%s\n' "$output" | sed -n 's/^step=//p')"
+  if [[ "$actual_ci" != "$expected_ci" ]]; then
+    fail "${what}: CI_BAZEL_FLAGS expected '${expected_ci}', got '${actual_ci}'"
+  fi
+  if [[ "$actual_repobin" != "$expected_repobin" ]]; then
+    fail "${what}: REPOBIN_BAZEL_FLAGS expected '${expected_repobin}', got '${actual_repobin}'"
+  fi
+  if [[ "$actual_build" != "$expected_build" ]]; then
+    fail "${what}: REPOBIN_BAZEL_BUILD_FLAGS expected '${expected_build}', got '${actual_build}'"
+  fi
+  if [[ "$actual_step" != "$expected_step" ]]; then
+    fail "${what}: CI_BAZEL_STEP_FLAGS expected '${expected_step}', got '${actual_step}'"
+  fi
+}
+
+# VERIFY_ONLY appends ci-strip to the build flags; query-safe REPOBIN_BAZEL_FLAGS
+# keeps the pre-append set so `bazel query` does not see a build-only config.
+expect_exports "VERIFY_ONLY exports" \
+  "${base_flags} ${verify_step_flags}" \
+  "$base_flags" \
+  "$verify_step_flags" \
+  "$verify_step_flags" \
+  "CI_BAZEL_VERIFY_ONLY=1"
+
+# Default (no opt-in) must not inject ci-strip: release steps share CI_BAZEL_FLAGS.
+expect_exports "default exports" \
+  "${base_flags} ${default_step_flags}" \
+  "$base_flags" \
+  "$default_step_flags" \
+  "$default_step_flags"
 
 # bazel_verify_only must refuse to run unless the step opted in before source.
-if ! grep -A20 '^bazel_verify_only()' "$env_sh" | grep -q 'CI_BAZEL_VERIFY_ONLY'; then
-  fail "bazel_verify_only does not require CI_BAZEL_VERIFY_ONLY"
+eval "$(sed -n '/^bazel_verify_only()/,/^}/p' "$env_sh")"
+verify_only_stderr="$(mktemp "${TEST_TMPDIR:?}/verify-only-stderr.XXXXXX")"
+bazel_called=0
+bazel() {
+  bazel_called=1
+}
+unset CI_BAZEL_VERIFY_ONLY
+if bazel_verify_only test //... > /dev/null 2> "$verify_only_stderr"; then
+  fail "bazel_verify_only must return non-zero when CI_BAZEL_VERIFY_ONLY is unset"
 fi
-
-# The first CI_BAZEL_FLAGS assignment (OS config + GC cap + remote) must still
-# omit ci-strip; the append from ci_resolve_bazel_step_flags is per-step.
-first_flags="$(grep -n '^export CI_BAZEL_FLAGS=' "$env_sh" | head -1 || true)"
-if printf '%s\n' "$first_flags" | grep -q 'ci-strip'; then
-  fail "first CI_BAZEL_FLAGS assignment must not hard-code ci-strip: ${first_flags}"
+if (( bazel_called != 0 )); then
+  fail "bazel_verify_only invoked bazel without the opt-in"
 fi
+if ! grep -q 'CI_BAZEL_VERIFY_ONLY=1' "$verify_only_stderr"; then
+  fail "bazel_verify_only without opt-in: stderr must name the missing opt-in, got $(cat "$verify_only_stderr")"
+fi
+unset -f bazel
 
 assert_before_source() {
   local script="$1" pattern="$2" what="$3"

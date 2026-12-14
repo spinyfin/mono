@@ -47,6 +47,18 @@ ci_resolve_bazel_step_flags() {
   printf '%s\n' "--compilation_mode=fastbuild"
 }
 
+# Fold the resolved step flags into the CI bazel exports. REPOBIN_BAZEL_FLAGS
+# is what repobin passes to every command, including `bazel query`, so it
+# captures CI_BAZEL_FLAGS before the step flags are appended. The step flags
+# go on CI_BAZEL_FLAGS and REPOBIN_BAZEL_BUILD_FLAGS (build / cquery only).
+ci_export_bazel_step_flags() {
+  CI_BAZEL_STEP_FLAGS="$(ci_resolve_bazel_step_flags)"
+  export CI_BAZEL_STEP_FLAGS
+  export REPOBIN_BAZEL_FLAGS="$CI_BAZEL_FLAGS"
+  export CI_BAZEL_FLAGS="$CI_BAZEL_FLAGS${CI_BAZEL_STEP_FLAGS:+ ${CI_BAZEL_STEP_FLAGS}}"
+  export REPOBIN_BAZEL_BUILD_FLAGS="$CI_BAZEL_STEP_FLAGS"
+}
+
 # Both Mac release steps use exactly this configuration. Credentials use
 # --define because rules_rust includes them in the rustc action cache key and
 # environment for option_env!; --action_env alone does not. A remote failure

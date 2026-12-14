@@ -227,7 +227,7 @@ def slice_block(src, start_marker, end_marker, include_end=True):
 flags_block = slice_block(
     ci_env_src,
     'export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE}',
-    'export REPOBIN_BAZEL_BUILD_FLAGS="$CI_BAZEL_STEP_FLAGS"\n',
+    'ci_export_bazel_step_flags\n',
 )
 startup_block = slice_block(
     ci_env_src,
