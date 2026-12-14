@@ -2204,7 +2204,12 @@ fn deferred_scope_payload_roundtrips() {
         "summary": "s",
         "reason": "r"
     });
-    assert!(serde_json::from_value::<DeferredScopeProposalPayload>(missing_category).is_err());
+    let unclassified: DeferredScopeProposalPayload = serde_json::from_value(missing_category).unwrap();
+    assert_eq!(unclassified.category, None);
+    assert_eq!(
+        unclassified.marker_line(),
+        "[deferred-scope] summary=\"s\" reason=\"r\""
+    );
 }
 
 #[test]

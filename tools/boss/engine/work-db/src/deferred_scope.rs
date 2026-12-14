@@ -80,14 +80,12 @@ pub(crate) fn sanitize_marker_field(raw: &str) -> String {
     DeferredScopeProposalPayload::sanitize_marker_field(raw)
 }
 
-/// Historical `[deferred-scope] summary="…" reason="…"` test fixture helper.
-#[cfg(test)]
+/// Historical `[deferred-scope] summary="…" reason="…"` marker.
 pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
     DeferredScopeProposalPayload::format_marker_line(summary, reason, None)
 }
 
-/// Historical [`marker_line`] test fixture helper naming one review finding.
-#[cfg(test)]
+/// Historical [`marker_line`] naming one review finding.
 pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
     DeferredScopeProposalPayload::format_marker_line(summary, reason, Some(finding_id))
 }
@@ -295,9 +293,7 @@ pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
     format!("\n{DEFERRED_SCOPE_MARKER} epoch {epoch}: {fields}")
 }
 
-/// Test helper for historical engine-owned deferred-scope follow-up fixtures;
-/// live declarations route through candidates or origin gaps instead.
-#[cfg(test)]
+/// Create an engine-owned follow-up for an unclassified (legacy) deferral.
 pub(crate) fn create_followup_in_tx(
     conn: &Connection,
     pending: Option<&mut crate::event_publish::PendingEvents>,
@@ -313,6 +309,27 @@ pub(crate) fn create_followup_in_tx(
         marker_line,
         FollowupStart::Live,
     )
+}
+
+pub(crate) fn finding_followup_id(conn: &Connection, execution_id: &str, marker_line: &str) -> Result<Option<String>> {
+    let Some(finding_id) = marker_finding_id(marker_line) else {
+        return Ok(None);
+    };
+    let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
+    let source_id = &execution.work_item_id;
+    let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
+    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:%");
+    let mut stmt = conn.prepare(
+        "SELECT id, description FROM tasks
+         WHERE deleted_at IS NULL AND status != 'archived' AND created_via LIKE ?1",
+    )?;
+    let followups = stmt
+        .query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(followups
+        .into_iter()
+        .find(|(_, description)| marker_finding_id(description).as_deref() == Some(finding_id.as_str()))
+        .map(|(id, _)| id))
 }
 
 /// Create a follow-up with an explicit [`FollowupStart`]. Data migrations pass

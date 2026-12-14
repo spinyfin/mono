@@ -1168,7 +1168,26 @@ fn apply_deferred_scope(
     }
 
     let (applied_ref, decision_reason) = match payload.category {
-        DeferredScopeCategory::Later => {
+        None => {
+            let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
+                Some(existing) => existing,
+                None => {
+                    crate::deferred_scope::create_followup_in_tx(
+                        tx,
+                        Some(&mut pending_events),
+                        execution_id,
+                        proposal_id,
+                        &marker_line,
+                    )?
+                    .id
+                }
+            };
+            (
+                followup_id,
+                "Recorded as an engine-owned follow-up on the originating item".to_owned(),
+            )
+        }
+        Some(DeferredScopeCategory::Later) => {
             let trimmed_summary = payload.summary.trim();
             let name = if trimmed_summary.starts_with("Deferred: ") {
                 crate::workitems::truncate_chars(trimmed_summary, 110)
@@ -1178,9 +1197,13 @@ fn apply_deferred_scope(
             let finding_line = payload
                 .finding
                 .as_deref()
-                .map(|id| format!("**Review finding:** `{id}`
+                .map(|id| {
+                    format!(
+                        "**Review finding:** `{id}`
 
-"))
+"
+                    )
+                })
                 .unwrap_or_default();
             let description = format!(
                 "{finding_line}**Deferred:** {}
@@ -1229,7 +1252,7 @@ Marker (verbatim):
                 ),
             }
         }
-        DeferredScopeCategory::Blocked => {
+        Some(DeferredScopeCategory::Blocked) => {
             let raw_kind = payload
                 .blocker_kind
                 .context("blocked deferred_scope proposal requires blocker_kind")?;

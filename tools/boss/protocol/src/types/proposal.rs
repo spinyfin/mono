@@ -536,7 +536,10 @@ impl std::str::FromStr for DeferredScopeBlockerKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct DeferredScopeProposalPayload {
-    pub category: DeferredScopeCategory,
+    /// Classified later/blocked routing. Absent on historical owner-gate
+    /// payloads, which still take the major-deferral question or follow-up path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<DeferredScopeCategory>,
     pub reason: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,7 +565,10 @@ impl DeferredScopeProposalPayload {
         fn clean(raw: &str) -> String {
             raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
         }
-        let mut out = format!("[deferred-scope] category=\"{}\"", self.category.as_str());
+        let mut out = String::from("[deferred-scope]");
+        if let Some(category) = self.category {
+            out.push_str(&format!(" category=\"{}\"", category.as_str()));
+        }
         if let Some(kind) = self.blocker_kind {
             out.push_str(&format!(" blocker_kind=\"{}\"", kind.as_str()));
         }

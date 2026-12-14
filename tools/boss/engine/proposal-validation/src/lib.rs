@@ -87,10 +87,10 @@ pub struct ValidatedPayload {
 /// Optional engine flags that change which payload fields are required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PayloadValidationOptions {
-    /// When on (the registry default), deferred-scope payloads must name
-    /// `later` or `blocked` and blocked rows need their structured fields.
-    /// When off, unclassified historical payloads are accepted so a kill
-    /// switch never silently drops a declaration.
+    /// Kill switch mirrored from apply. Validation always admits unclassified
+    /// historical payloads (summary + reason) so the major-deferral owner gate
+    /// can still see them; classified `later`/`blocked` keep their structured
+    /// fields. Apply is what routes or records-only when this is off.
     pub deferred_scope_classified_routing: bool,
 }
 
@@ -118,6 +118,7 @@ pub fn validate_payload_with_options(
     payload: &Value,
     options: PayloadValidationOptions,
 ) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
+    let _ = options;
     let Some(object) = payload.as_object() else {
         return Err(vec![ProposalFieldError::new(
             "payload",
@@ -177,11 +178,11 @@ pub fn validate_payload_with_options(
             })
         }
         ProposalKind::DeferredScope => {
-            let category = if options.deferred_scope_classified_routing {
-                reader.required_enum::<DeferredScopeCategory>("category")
-            } else {
-                reader.optional_enum::<DeferredScopeCategory>("category")
-            };
+            // Category stays optional even when classified routing is on so
+            // historical owner-gate payloads (summary + reason only) still
+            // admit. Classified `later`/`blocked` take the new routing;
+            // unclassified rows keep the major-deferral question / follow-up path.
+            let category = reader.optional_enum::<DeferredScopeCategory>("category");
             let reason = reader.required_text("reason", MAX_SHORT_FIELD_CHARS);
             let summary = reader.required_text("summary", MAX_SHORT_FIELD_CHARS);
             let finding = reader.optional_text("finding", MAX_SHORT_FIELD_CHARS);
@@ -240,7 +241,7 @@ pub fn validate_payload_with_options(
             }
             reader.finish()?;
             to_json(&DeferredScopeProposalPayload {
-                category: category.unwrap_or(DeferredScopeCategory::Later),
+                category,
                 blocker_kind,
                 finding,
                 question,

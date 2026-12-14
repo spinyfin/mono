@@ -512,14 +512,12 @@ fn deferred_scope_rejects_an_embedded_newline_in_summary_or_reason() {
 
 #[test]
 fn deferred_scope_requires_explicit_category_and_validates_blocked_fields() {
-    let missing_category = errs(
+    let missing_category = ok(
         ProposalKind::DeferredScope,
         json!({"summary": "s", "reason": "needs access"}),
     );
-    assert!(
-        message_for(&missing_category, "category").contains("missing"),
-        "{missing_category:?}"
-    );
+    let parsed_missing: DeferredScopeProposalPayload = serde_json::from_str(&missing_category).unwrap();
+    assert_eq!(parsed_missing.category, None);
 
     let unknown_category = errs(
         ProposalKind::DeferredScope,
@@ -561,7 +559,7 @@ fn deferred_scope_requires_explicit_category_and_validates_blocked_fields() {
         }),
     );
     let parsed: DeferredScopeProposalPayload = serde_json::from_str(&capability_canonical).unwrap();
-    assert_eq!(parsed.category, DeferredScopeCategory::Blocked);
+    assert_eq!(parsed.category, Some(DeferredScopeCategory::Blocked));
     assert_eq!(parsed.blocker_kind, Some(DeferredScopeBlockerKind::HardwareEnvironment));
 
     let capability_with_question = errs(
@@ -628,11 +626,9 @@ fn deferred_scope_without_category_is_accepted_when_classified_routing_is_off() 
     assert_eq!(parsed.reason, "legacy marker");
     assert_eq!(parsed.finding.as_deref(), Some("C1"));
 
-    let classified_still_required = errs(ProposalKind::DeferredScope, json!({"summary": "s", "reason": "r"}));
-    assert!(
-        message_for(&classified_still_required, "category").contains("missing"),
-        "{classified_still_required:?}"
-    );
+    let classified_legacy = ok(ProposalKind::DeferredScope, json!({"summary": "s", "reason": "r"}));
+    let parsed_legacy: DeferredScopeProposalPayload = serde_json::from_str(&classified_legacy).unwrap();
+    assert_eq!(parsed_legacy.category, None);
 }
 
 // ── Rate caps ───────────────────────────────────────────────────────────────

@@ -1539,7 +1539,7 @@ fn deferred_scope_payload_from_args(
                 ));
             }
             Ok(DeferredScopeProposalPayload {
-                category,
+                category: Some(category),
                 blocker_kind: None,
                 finding: args.finding,
                 question: None,
@@ -1635,7 +1635,7 @@ fn deferred_scope_payload_from_args(
             };
 
             Ok(DeferredScopeProposalPayload {
-                category,
+                category: Some(category),
                 blocker_kind: Some(blocker_kind),
                 finding: args.finding,
                 question,
