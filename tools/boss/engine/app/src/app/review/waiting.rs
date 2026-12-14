@@ -77,9 +77,7 @@ pub(super) async fn accept_retry(
             pr_url,
             error.head_sha.as_deref().unwrap_or(""),
             confirmation,
-            now,
-            not_before,
-            error.retry_reason(),
+            (now, not_before, error.retry_reason()),
         )
     });
     match saved {

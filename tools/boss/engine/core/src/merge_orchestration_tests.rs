@@ -37,7 +37,7 @@ impl MergeClient for Script {
     async fn checks(&self, _: &str) -> Result<Vec<serde_json::Value>> {
         match self.next() {
             Step::ChecksUnanswered(message) => Err(MergeFailure::NotAnswered(message.into()).into()),
-            Step::Checks(bucket) if bucket == "none" => parse_required_checks(b"", b"no required checks reported"),
+            Step::Checks("none") => parse_required_checks(b"", b"no required checks reported"),
             Step::Checks(bucket) => Ok(vec![serde_json::json!({"bucket": bucket})]),
             _ => panic!("expected checks"),
         }

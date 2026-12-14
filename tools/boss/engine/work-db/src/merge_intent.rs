@@ -920,6 +920,13 @@ pub(crate) fn trace_kept_through_fix_revision(conn: &Connection, revision: &Task
     Ok(())
 }
 
+struct MergeRequestWrite<'a> {
+    waiting: bool,
+    rearmed_intent: Option<&'a str>,
+    confirmation: Option<&'a str>,
+    retry: Option<(i64, i64, &'a str)>,
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Record that a person asked for this item's PR to be merged. A request
@@ -932,8 +939,18 @@ impl WorkDb {
         pr_url: &str,
         approved_head_sha: Option<&str>,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None, None, None)
-            .map(|(intent, _)| intent)
+        self.record_merge_request(
+            work_item_id,
+            pr_url,
+            approved_head_sha,
+            MergeRequestWrite {
+                waiting: false,
+                rearmed_intent: None,
+                confirmation: None,
+                retry: None,
+            },
+        )
+        .map(|(intent, _)| intent)
     }
 
     /// [`Self::record_merge_intent`] for a request that a Merge press on a
@@ -970,8 +987,18 @@ impl WorkDb {
     /// Hold a merge locally when GitHub cannot queue it. The waiting marker
     /// and approved head commit atomically, so restart cannot lose the request.
     pub fn record_waiting_merge_intent(&self, work_item_id: &str, pr_url: &str, head_sha: &str) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None, None, None)
-            .map(|(intent, _)| intent)
+        self.record_merge_request(
+            work_item_id,
+            pr_url,
+            Some(head_sha),
+            MergeRequestWrite {
+                waiting: true,
+                rearmed_intent: None,
+                confirmation: None,
+                retry: None,
+            },
+        )
+        .map(|(intent, _)| intent)
     }
 
     /// Transfer the precise submission a disarm raced with to a local wait.
@@ -987,10 +1014,12 @@ impl WorkDb {
             work_item_id,
             pr_url,
             Some(head_sha),
-            true,
-            Some(github_intent_id),
-            None,
-            None,
+            MergeRequestWrite {
+                waiting: true,
+                rearmed_intent: Some(github_intent_id),
+                confirmation: None,
+                retry: None,
+            },
         )
         .map(|(intent, _)| intent)
     }
@@ -1007,10 +1036,12 @@ impl WorkDb {
             work_item_id,
             pr_url,
             Some(head_sha),
-            true,
-            None,
-            Some(confirmation),
-            None,
+            MergeRequestWrite {
+                waiting: true,
+                rearmed_intent: None,
+                confirmation: Some(confirmation),
+                retry: None,
+            },
         )
         .map(|(intent, _)| intent)
     }
@@ -1023,18 +1054,18 @@ impl WorkDb {
         pr_url: &str,
         head_sha: &str,
         confirmation: &str,
-        now: i64,
-        not_before: i64,
-        reason: &str,
+        retry: (i64, i64, &str),
     ) -> Result<bool> {
         self.record_merge_request(
             work_item_id,
             pr_url,
             Some(head_sha),
-            true,
-            None,
-            Some(confirmation),
-            Some((now, not_before, reason)),
+            MergeRequestWrite {
+                waiting: true,
+                rearmed_intent: None,
+                confirmation: Some(confirmation),
+                retry: Some(retry),
+            },
         )
         .map(|(_, kept)| kept)
     }
@@ -1044,11 +1075,14 @@ impl WorkDb {
         work_item_id: &str,
         pr_url: &str,
         approved_head_sha: Option<&str>,
-        waiting: bool,
-        rearmed_intent: Option<&str>,
-        confirmation: Option<&str>,
-        retry: Option<(i64, i64, &str)>,
+        write: MergeRequestWrite<'_>,
     ) -> Result<(MergeIntent, bool)> {
+        let MergeRequestWrite {
+            waiting,
+            rearmed_intent,
+            confirmation,
+            retry,
+        } = write;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if waiting {

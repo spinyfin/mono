@@ -174,7 +174,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            db.record_confirmed_waiting_merge_retry(&task.id, url, "head", "conf-1", 100, 400, "GitHub rate limit")
+            db.record_confirmed_waiting_merge_retry(&task.id, url, "head", "conf-1", (100, 400, "GitHub rate limit"))
                 .unwrap()
         );
         let intent = db.active_merge_intent(&task.id, url).unwrap().unwrap();
