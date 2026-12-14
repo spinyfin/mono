@@ -737,6 +737,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = interception_config(|c| {
             c.data_dir = Some(tmp.path().to_path_buf());
+            c.feature_flags_path = Some(tmp.path().join("feature-flags.toml"));
             c.is_standard_worker = false;
         });
         let guards = guard_commands(&config);

@@ -115,7 +115,6 @@ pub struct PermissionInput {
     /// Ignored (no sandbox installed) when `is_remote = true`.
     pub events_socket_path: PathBuf,
     /// Resolved feature-flags override file. Not forwarded to remote workers.
-    #[builder(default)]
     pub feature_flags_path: Option<PathBuf>,
     /// Exact frontend socket allowed for a sandboxed guide's proposal submission.
     pub frontend_socket_path: Option<PathBuf>,
@@ -1640,7 +1639,6 @@ pub struct ToolUseInterceptionConfig {
     /// `None` for remote workers, which have no local Boss data to sandbox.
     pub data_dir: Option<PathBuf>,
     /// Resolved feature-flags override file for runtime guard toggles.
-    #[builder(default)]
     pub feature_flags_path: Option<PathBuf>,
     /// Absolute path to the `boss-path-guard.py` script materialised next to
     /// the worker settings file. `None` for remote workers (the script is
