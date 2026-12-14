@@ -617,14 +617,18 @@ async fn exercise_throttled_turn_end(native: &str) {
     );
     *state.pane.delivery_tmux_override.write().unwrap() =
         Some(super::super::tmux_stub::tmux_with_runner(runner.clone()));
+    let legacy = boss_engine_driver::KiroDriver::default()
+        .boundary_control_with_options(
+            &run,
+            boss_engine_driver::BoundaryControlOptions {
+                attribute_native_turns: false,
+            },
+        )
+        .unwrap();
+    assert!(!legacy.input_ready().unwrap());
+    assert!(legacy.unsettled_detail().unwrap().contains("pending user record: true"));
     let control = state.boundary_control_for_run(&run).unwrap();
-    assert!(!control.input_ready().unwrap());
-    assert!(
-        control
-            .unsettled_detail()
-            .unwrap()
-            .contains("pending user record: true")
-    );
+    assert!(control.input_ready().unwrap());
 
     assert_eq!(pass(&state, now).await.nudged, 0);
     assert!(state.work_db.list_driver_exhaustion().unwrap().contains_key("kiro"));

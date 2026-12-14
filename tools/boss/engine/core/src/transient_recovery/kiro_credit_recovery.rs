@@ -397,22 +397,22 @@ pub(super) async fn recover(
                 throttle::Resume::Failed => {}
             }
         } else {
-        recovery.resume_at = Some(now);
-        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
-        let interrupted = if recovery.identity.starts_with("kiro-retry-turn:")
-            && retry_log::open_turn(&inspection.lines)
-        {
-            match cx.nudger.interrupt_credit_worker(&execution.id).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(execution_id = execution.id, %error, "Kiro silent retry interrupt failed; trying in-place resume");
-                    false
+            recovery.resume_at = Some(now);
+            cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+            let interrupted = if recovery.identity.starts_with("kiro-retry-turn:")
+                && retry_log::open_turn(&inspection.lines)
+            {
+                match cx.nudger.interrupt_credit_worker(&execution.id).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(execution_id = execution.id, %error, "Kiro silent retry interrupt failed; trying in-place resume");
+                        false
+                    }
                 }
-            }
-        } else {
-            false
-        };
-        match cx.nudger.resume_failed_turn_worker(&execution.id,
+            } else {
+                false
+            };
+            match cx.nudger.resume_failed_turn_worker(&execution.id,
             "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into(), interrupted).await {
             Ok(()) => {
                 outcome.nudged += 1;

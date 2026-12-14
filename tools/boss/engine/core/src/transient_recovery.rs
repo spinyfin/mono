@@ -170,7 +170,6 @@ pub(crate) const TRANSCRIPT_TAIL_MAX_BYTES: u64 = 256 * 1024;
 /// dispatch event or attention item.
 const ERROR_CLIP_BYTES: usize = 240;
 
-
 /// Counts from one pass; logged at `info` when anything happened.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TransientRecoveryOutcome {

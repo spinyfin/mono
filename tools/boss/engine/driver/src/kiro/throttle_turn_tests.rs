@@ -129,25 +129,33 @@ async fn throttled_turn_placeholder_prompt_no_longer_wedges_input_after_acknowle
     for row in rows(REQUESTS) {
         fx.append(&row);
     }
-    let control = KiroDriver::default().boundary_control(&fx.run).unwrap();
-    // The recorded wedge: settled native turn, one hook admission, and an
-    // empty trailing user record that never starts a turn.
-    assert!(!control.input_ready().unwrap());
-    assert!(
-        control
-            .unsettled_detail()
-            .unwrap()
-            .contains("pending user record: true")
-    );
-    control.prepare_throttled_turn_retry().unwrap();
-    assert!(control.input_ready().unwrap());
+    // With native turn attribution off, the empty trailing user record
+    // wedges input until prepare_throttled_turn_retry acknowledges it.
+    let legacy = KiroDriver::default()
+        .boundary_control_with_options(
+            &fx.run,
+            crate::BoundaryControlOptions {
+                attribute_native_turns: false,
+            },
+        )
+        .unwrap();
+    assert!(!legacy.input_ready().unwrap());
+    assert!(legacy.unsettled_detail().unwrap().contains("pending user record: true"));
+    legacy.prepare_throttled_turn_retry().unwrap();
+    assert!(legacy.input_ready().unwrap());
     // The acknowledgement is durable across a fresh ledger read.
     super::super::native_records::forget(&fx.run);
-    assert!(control.input_ready().unwrap());
+    assert!(legacy.input_ready().unwrap());
     // Idempotent once nothing is pending.
+    legacy.prepare_throttled_turn_retry().unwrap();
+
+    // With native turn attribution on (default), blank user records are
+    // already non-pending, and a real prompt afterwards still blocks input.
+    let control = KiroDriver::default().boundary_control(&fx.run).unwrap();
+    assert!(control.input_ready().unwrap());
     control.prepare_throttled_turn_retry().unwrap();
-    // A real prompt afterwards is pending again until its turn starts.
     fx.append(&json!({"id":"real", "payload":{"type":"user", "content":[{"type":"text","text":"continue"}]}}));
+    assert!(!legacy.input_ready().unwrap());
     assert!(!control.input_ready().unwrap());
     assert!(control.prepare_throttled_turn_retry().is_err());
 }
@@ -164,10 +172,19 @@ async fn refused(name: &str, rows: Vec<Value>, admitted: u64) -> bool {
         Ok(())
     })
     .unwrap();
+    let legacy = KiroDriver::default()
+        .boundary_control_with_options(
+            &fx.run,
+            crate::BoundaryControlOptions {
+                attribute_native_turns: false,
+            },
+        )
+        .unwrap();
+    let legacy_refused = legacy.prepare_throttled_turn_retry().is_err();
+    assert!(!legacy.input_ready().unwrap(), "{name} must stay closed");
     let control = KiroDriver::default().boundary_control(&fx.run).unwrap();
-    let refused = control.prepare_throttled_turn_retry().is_err();
-    assert!(!control.input_ready().unwrap(), "{name} must stay closed");
-    refused
+    let default_refused = control.prepare_throttled_turn_retry().is_err();
+    legacy_refused && default_refused
 }
 
 #[tokio::test]
