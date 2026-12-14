@@ -2244,6 +2244,7 @@ mod provenance_tests {
             .create_product(
                 boss_protocol::CreateProductInput::builder()
                     .name("RPC provenance")
+                    .repo_remote_url("git@github.com:acme/widget.git")
                     .build(),
             )
             .unwrap();

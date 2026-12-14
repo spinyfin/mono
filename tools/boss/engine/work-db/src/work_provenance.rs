@@ -114,6 +114,14 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             ))?;
         }
     }
+    if table_exists(conn, "task_status_audit")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_task_status_audit_creation_provenance
+             ON task_status_audit (work_item_id, id, actor)
+             WHERE property = 'status' AND old_value IS NULL
+               AND age_is_lower_bound = 0 AND basis != 'unknown_legacy';",
+        )?;
+    }
     crate::board_projection_schema::refine_triggers(conn)
 }
 

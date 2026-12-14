@@ -905,7 +905,7 @@ fn upgrade_replaces_old_metadata_triggers_and_uses_indexed_history_lookups() {
             before, 0,
             "old metadata triggers must reproduce the missing invalidation"
         );
-        conn.execute_batch("DROP INDEX idx_pr_review_batches_provenance_final_verdict_proposal_id; DROP INDEX idx_pr_review_verdicts_provenance_revision_task_id; DROP INDEX idx_followup_materializations_provenance_task_id;").unwrap();
+        conn.execute_batch("DROP INDEX idx_pr_review_batches_provenance_final_verdict_proposal_id; DROP INDEX idx_pr_review_verdicts_provenance_revision_task_id; DROP INDEX idx_followup_materializations_provenance_task_id; DROP INDEX idx_task_status_audit_creation_provenance;").unwrap();
         conn.execute(
             "DELETE FROM schema_migrations WHERE id = ?1",
             [crate::work_provenance::MIGRATION_ID],

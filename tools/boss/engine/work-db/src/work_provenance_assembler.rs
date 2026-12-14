@@ -179,13 +179,10 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
     if !legacy_ids.is_empty() && table_exists(conn, "task_status_audit")? {
         let mut stmt = conn.prepare_cached(
             "SELECT work_item_id, actor FROM task_status_audit
-             WHERE id IN (
-                 SELECT (SELECT id FROM task_status_audit
-                         WHERE work_item_id = requested.value AND property = 'status'
-                           AND old_value IS NULL AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'
-                         ORDER BY id LIMIT 1)
-                 FROM json_each(?1) requested
-             )",
+             WHERE work_item_id IN (SELECT value FROM json_each(?1))
+               AND property = 'status' AND old_value IS NULL
+               AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'
+             ORDER BY id",
         )?;
         for row in stmt.query_map([id_array(&legacy_ids)], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
