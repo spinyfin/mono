@@ -243,42 +243,40 @@ These are validation and implementation responsibilities under the chosen design
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 10 entries (10 in-scope, 0 deferred) — the work separates fleet feasibility, service transport, owned execution, generic GUI capture, durable jobs, deployment, routing, the worker command, real fleet acceptance and the requested guidance migration into reviewable capabilities.
-
-The enforced PR limit is 30 files; these estimates target at most 25 and at most 1,500 changed lines including tests and build plumbing. Existing paths below were inspected; paths under the new capture directories are proposed. New crates include manifests and generated lockfile maintenance, with `MODULE.bazel.lock` changed only if dependency facts change. No task relies on a bypass. Entries 6 and 7 can run in parallel after entry 5: their release/host files and router files are separate. Entries 2–5 deliberately serialize their shared service integration files; later work must preserve and forward-port earlier changes. Entry 8 follows entry 7; entry 9 joins deployment and the worker path; entry 10 follows acceptance. No implementation work is scheduled by this design PR itself.
+Breakdown size: 10 entries (10 in-scope, 0 deferred) — Ten entries, one per reviewable capability: fleet feasibility, service transport, owned execution and cleanup, generic window capture, durable jobs, fleet deployment, routing, the worker command, real fleet acceptance, and the guidance migration. Every entry stays at or under 25 files and 1,500 changed lines including tests and build plumbing; the worker-command entry is the tightest at 24 files. Paths under tools/capture-service/ and tools/boss/capture-client/ are proposed; other paths exist today. New crates include their manifests and Cargo.lock updates, with MODULE.bazel.lock changed only if dependency facts change. No entry relies on a check bypass. The feasibility investigation gates all implementation because a failed premise requires a design amendment first. After the runner lands, window capture and durable jobs run in parallel; after durable jobs, fleet release and the client router run in parallel. Acceptance joins deployment and the worker command, and guidance follows acceptance. Confidence is medium because the feasibility study may change host-session or cleanup assumptions that later entries build on.
 
 ### Validate fleet GUI and cleanup prerequisites
 
-Scope: validate the selected architecture on the real fleet using existing Boss capture, Cube and signing tooling; record what each Mac supports and whether path-specific cleanup is observable. This is a validation study, with failure requiring a design amendment before the dependent implementation, not a paper simulation or an alternative-selection experiment.
+Validate the selected remote-screenshot architecture on the real CI fleet before implementation starts, following tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. For every darwin-arm64 host in tools/remote-execution/nativelink/release/hosts.json, record the console user, whether an unlocked GUI session and usable display survive lock, sleep and reboot, macOS/Xcode versions, display scale and color profile, and which privacy grants exist for which signed identities. Using existing Boss capture (`--capture-to` with an isolated socket and `BOSS_ENGINE_AUTOSTART=0`), Cube and signing tooling, take real Boss captures on each host and measure cold/warm Bazel build time, per-state capture time and image/log sizes. Validate that `lsregister` can unregister a single recorded bundle path, including launcher-created copies and duplicate bundle identifiers, and that absence can be read back without resetting the global LaunchServices database. Write the dated results to tools/boss/docs/investigations/remote-screenshot-fleet-feasibility.md with an explicit pass/fail per premise. If a premise fails, amend the design doc's reasoning in the same PR. This is a validation study, not an alternative-selection experiment.
 
-**Major deliverables:**
+Task kind: investigation
 
-1. Per-host GUI/display/login/permission and tool-version matrix, real Boss captures, build/capture timing and byte measurements, and a verified LaunchServices unregister/recovery procedure.
-2. Explicit pass/fail evidence and any required amendment to the chosen design; do not claim an Apple utility proves permissions for the future signed helper.
+Major deliverables:
 
-**Likely changed files:**
+1. Per-host GUI/display/login/permission and tool-version matrix for every darwin-arm64 host in tools/remote-execution/nativelink/release/hosts.json, with real Boss captures, build/capture timing and byte measurements, and a verified path-specific LaunchServices unregister and readback procedure.
+2. Explicit pass/fail evidence for each premise of the chosen design, plus any required amendment to the design doc; do not claim an Apple utility proves permissions for the future signed helper.
+   Likely changed files:
 
 - `tools/boss/docs/investigations/remote-screenshot-fleet-feasibility.md` (new)
 - `tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md`
+  Estimated size: ~2 files / ~300 changed lines
 
-Estimated size: ~2 files / ~300 changed lines
-
-Effort hint: medium
-
-Dependencies: none
-
+Reasoning: Only two documents change, but the work is hands-on measurement across eight fleet Macs with OS-specific uncertainty (Aqua session after reboot, display emulation, lsregister readback). Medium rather than large because it validates a chosen architecture instead of comparing alternatives. It gates every implementation entry because a failed premise requires a design amendment first.
 Scope: in-scope
+Effort: medium
+Dependencies: none
 
 ### Establish the independent capture API and authenticated service
 
-Scope: create the protocol crate and its minimal service consumer with a working authenticated Health endpoint and operator diagnostic caller. They form one exercised transport boundary; job methods return explicit unavailable until the durable runner is connected, and it has no worker guidance or fleet rollout yet.
+Create the capture service's protocol crate and minimal service, following the gRPC contract, authentication and boundaries sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Add a new `capture.v1` protobuf package under tools/capture-service/protocol/ generated with the same Bazel prost/tonic rules used by tools/boss/protocol-spoke, plus versioned capture-plan types and validation (executable-plus-argv commands, workspace-relative paths, structured substitutions, rejection of secret-bearing environment variables). Add tools/capture-service/ with a service binary and an operator diagnostic subcommand: mutual TLS with per-host server certificates and an allowed client-identity policy, an authenticated Health RPC reporting version, capabilities, slot state and effective limits, and the job RPCs (UploadSource, SubmitJob, GetJob/WatchJob, ReadArtifact, CancelJob) returning an explicit unavailable status until the durable runner is connected. Do not import boss.spoke.v1 types or Boss engine crates. Test real loopback mTLS (valid, expired, wrong-name and unauthorized clients) and protobuf/plan compatibility through `bazel test`. Use minimal Bazel visibility. Add the crates to the root Cargo workspace and keep Cargo.lock in step using the hermetic Cargo wrapper.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Capture contract, plan validation and generated tonic/prost bindings, built using the existing toolchain and minimal visibility.
-2. Service/diagnostic command with mutual TLS identity validation and capability negotiation, proven with real loopback transport and compatibility tests.
+Major deliverables:
 
-**Likely changed files:**
+1. `capture.v1` protobuf contract, versioned capture-plan types with validation, and generated tonic/prost bindings built with the existing Bazel toolchain and minimal visibility.
+2. Capture service binary and operator diagnostic command with mutual TLS identity validation, an authenticated Health RPC with capability negotiation, and job RPCs that return an explicit unavailable status, proven with real loopback mTLS and schema compatibility tests.
+   Likely changed files:
 
 - `tools/capture-service/Cargo.toml` (new)
 - `tools/capture-service/BUILD.bazel` (new)
@@ -295,25 +293,24 @@ Scope: create the protocol crate and its minimal service consumer with a working
 - `Cargo.toml`
 - `Cargo.lock`
 - `MODULE.bazel.lock` (only if dependency facts change)
+  Estimated size: ~15 files / ~1050 changed lines
 
-Estimated size: ~15 files / ~1,050 changed lines
-
-Effort hint: large
-
-Dependencies: Validate fleet GUI and cleanup prerequisites
-
+Reasoning: One exercised transport boundary: the protocol crate and its minimal service consumer land together so the contract is tested end to end. The patterns already exist in the repo (tonic/prost codegen in tools/boss/protocol-spoke, tonic TLS dependencies), so this is medium. The care points are mTLS identity checks and plan path-confinement validation. Fifteen files, mostly new, well under the 25-file target.
 Scope: in-scope
+Effort: medium
+Dependencies: Validate fleet GUI and cleanup prerequisites
 
 ### Implement the owned Cube capture runner and watchdog
 
-Scope: build a reusable host lifecycle crate with an installed run-once diagnostic entry that performs real Cube acquisition, source positioning, Bazel artifact launch, app-produced capture and verified cleanup. The watchdog and durable ownership records are part of this capability; a runner that only cleans up on normal return is not complete.
+Build the host lifecycle crate at tools/capture-service/runner/ described in the 'Build, lifecycle and recovery' section of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Before each effect, fsync a job ownership record (lease id, workspace and output roots, process identities as pid plus start time, launchd labels, staged bundle paths, deadlines, cleanup progress). Acquire a lease from a service-owned Cube pool (separate CUBE_DATA_DIR) using `cube workspace lease <repo> --task <owner> --release-on-setup-failure --json`, recover an existing lease for the same owner after a crash, position with `cube workspace goto --revision <sha>`, build with Bazel using the repo's cache configuration and `--remote_download_outputs=toplevel` only for launch artifacts, stage the built Boss bundle in a job-owned directory and launch it under supervision with the isolated capture profile (job-private socket, `BOSS_ENGINE_AUTOSTART=0`, no inherited BOSS_EVENTS_SOCKET). Implement the ordered cleanup: TERM then KILL tracked identities using lib/rust/workspace_procs, never global name matches; unregister each recorded bundle path with the lsregister procedure validated by the fleet feasibility investigation; remove job state; release the exact lease and verify lease absence and no survivors; quarantine on any unverified step. Add an independent watchdog process that enforces absolute deadlines when the supervisor is wedged, sharing one idempotent cleanup routine under a per-job lock. Provide a run-once diagnostic entry point. Test crashes at each ownership transition, hangs, reparented processes, PID reuse and Cube setup failure through `bazel test`. Widen visibility of lib/rust/workspace_procs and lib/rust/process_runner only to the new crate.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Cube ownership/reconciliation, pinned-source build and tracked app/fixture execution, including the isolated Boss profile.
-2. Independent watchdog, identity-fenced termination, bundle unregister, lease verification and quarantine, with crash/hang/restart tests and an operational real-capture check.
+Major deliverables:
 
-**Likely changed files:**
+1. Reusable runner crate with durable ownership records, Cube lease acquisition and crash reconciliation in a service-owned pool, pinned-source positioning, cached Bazel build and tracked launch of the built artifact, including the isolated Boss app-produced capture profile.
+2. Independent watchdog, identity-fenced termination, per-path LaunchServices unregister, lease and survivor verification, and host quarantine, with crash/hang/restart lifecycle tests and an operational run-once real-capture check.
+   Likely changed files:
 
 - `tools/capture-service/runner/Cargo.toml` (new)
 - `tools/capture-service/runner/BUILD.bazel` (new)
@@ -331,54 +328,53 @@ Scope: build a reusable host lifecycle crate with an installed run-once diagnost
 - `Cargo.toml`
 - `Cargo.lock`
 - `MODULE.bazel.lock` (only if dependency facts change)
+  Estimated size: ~16 files / ~1400 changed lines
 
-Estimated size: ~16 files / ~1,400 changed lines
-
-Effort hint: large
-
-Dependencies: Establish the independent capture API and authenticated service
-
+Reasoning: This is the cleanup invariant the whole design rests on. It needs crash-safe ownership records written before each effect, PID-reuse-safe termination, a watchdog that still acts when the supervisor is wedged, and verification that goes beyond Cube's exit code. That correctness reasoning justifies large. A runner without the watchdog and verified cleanup would not be a complete capability, so they stay together at 16 files.
 Scope: in-scope
+Effort: large
+Dependencies: Establish the independent capture API and authenticated service
 
 ### Add generic driven window capture
 
-Scope: implement the signed macOS helper and runner adapter for a repository-owned state driver followed by capture of the tracked app's selected window. Exercise the adapter with a real small GUI fixture; retain Boss's existing app-produced image path.
+Implement the second v1 capture mode from the 'Source and capture plan' and 'GUI session and permissions' sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Add a small signed Swift helper under tools/capture-service/macos/ that uses ScreenCaptureKit to capture only the window belonging to a tracked app process, selected by an explicit window identifier or title rule; ambiguous or missing windows fail, and it never falls back to whole-desktop capture. Report Screen Recording denial or signature mismatch as a named, actionable capability failure. Add a runner driver adapter (tools/capture-service/runner/src/driver.rs) that runs a bounded repository-owned driver command, waits for its readiness signal on a job control pipe, then invokes the helper and validates the PNG. Never automate consent dialogs. Add a small real GUI fixture app and tests through `bazel test` covering correct state, ambiguity, denial and timeout. Document which grants (Screen Recording, Accessibility, Apple Events) each driver mode needs. Keep Boss's existing app-produced `--capture-to` path as the default for Boss.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Window selection, ScreenCaptureKit output and permission/readiness diagnostics with stable helper identity.
-2. Driver/control-pipe integration and GUI fixture tests for correct state, ambiguity, denial and timeout; document the exact grants required by each driver mode.
+Major deliverables:
 
-**Likely changed files:**
+1. Signed macOS capture helper that selects the tracked app's window by explicit identifier/title rule and writes a PNG through ScreenCaptureKit, with permission and readiness diagnostics and a stable signing identity.
+2. Runner driver adapter with a job control pipe for readiness, proven by GUI fixture tests for correct state, ambiguous or missing window, permission denial and timeout, with documentation of the exact grants each driver mode needs.
+   Likely changed files:
 
 - `tools/capture-service/macos/BUILD.bazel` (new)
 - `tools/capture-service/macos/Sources/CaptureHelper.swift` (new)
 - `tools/capture-service/macos/Info.plist` (new)
+- `tools/capture-service/macos/CaptureHelper.entitlements` (new)
 - `tools/capture-service/macos/Tests/CaptureHelperTests.swift` (new)
 - `tools/capture-service/macos/Fixtures/CaptureFixture.swift` (new)
 - `tools/capture-service/runner/src/driver.rs` (new)
 - `tools/capture-service/runner/src/lib.rs`
 - `tools/capture-service/runner/BUILD.bazel`
 - `tools/capture-service/runner/tests/driver.rs` (new)
+  Estimated size: ~10 files / ~1050 changed lines
 
-Estimated size: ~9 files / ~1,050 changed lines
-
-Effort hint: large
-
-Dependencies: Implement the owned Cube capture runner and watchdog
-
+Reasoning: The logic is bounded: find one window owned by a tracked pid, capture it and write a PNG, plus a driver readiness pipe. Most of the uncertainty is environmental (TCC grants, signing identity), and the feasibility investigation settles that before this starts, so medium. This is an additive capture mode, so it runs in parallel with the durable-jobs entry once the runner exists. Ten files.
 Scope: in-scope
+Effort: medium
+Dependencies: Implement the owned Cube capture runner and watchdog
 
 ### Connect durable capture jobs and artifact transfer
 
-Scope: connect the runner to the gRPC service with single-slot atomic admission, durable idempotency, source uploads, restart reconciliation and resumable results. The service's diagnostic caller exercises a complete remote job and recovery; this remains independent of the Boss engine.
+Connect the runner crate to the capture gRPC service, following the gRPC contract and lifecycle sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Implement SubmitJob with one host slot claimed atomically for acquisition, build, all states and cleanup; return RESOURCE_EXHAUSTED with a retry delay when busy, with no hidden queue. Persist the acceptance record keyed by authenticated client identity plus request UUID and canonical request hash before any effect; identical resubmission returns the original job, and changed content under the same UUID is rejected; keep tombstones through the advertised retry window. Implement GetJob/WatchJob with a monotonic event cursor and gap reporting, CancelJob as an idempotent transition to cleaning, and state progression accepted -> preparing -> building -> capturing -> cleaning -> succeeded/failed/cancelled, with recovering/quarantined after a crash or cleanup failure. A job is only successful after the runner verifies cleanup. Implement UploadSource for workspace overlays (changed files with bytes, mode and digest, safe relative symlinks, deletions; reject traversal, symlink escape, submodules and unsupported entries) and verify the applied tree on the host. Implement ReadArtifact streaming by manifest name and offset with size and digest, never by filesystem path. Add bounded spool retention, restart reconciliation of in-flight jobs, and tracing events and textfile metrics at lifecycle boundaries. Health must advertise only the capture modes the installed runner implements, so a plan that needs window capture fails as unsupported until that mode lands. Test duplicate submission, lost replies, restart at each transition, oversized uploads and interrupted downloads through `bazel test`. The service stays independent of the Boss engine.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Submit/status/watch/cancel lifecycle with persisted acceptance, busy handling, measured bounds and cleanup-aware terminal states.
-2. Validated source overlay ingestion and artifact/log streaming with bounded retention, plus failure-injection tests and tracing/metrics at lifecycle boundaries.
+Major deliverables:
 
-**Likely changed files:**
+1. Submit/status/watch/cancel lifecycle on the gRPC service with single-slot atomic admission, persisted acceptance and idempotency, explicit busy rejection, measured phase bounds and cleanup-aware terminal states.
+2. Verified source overlay ingestion and resumable artifact/log streaming with bounded retention, plus failure-injection tests and tracing/metrics at lifecycle boundaries.
+   Likely changed files:
 
 - `tools/capture-service/src/jobs.rs` (new)
 - `tools/capture-service/src/spool.rs` (new)
@@ -393,25 +389,24 @@ Scope: connect the runner to the gRPC service with single-slot atomic admission,
 - `tools/capture-service/tests/jobs.rs` (new)
 - `tools/capture-service/tests/source.rs` (new)
 - `Cargo.lock`
+  Estimated size: ~13 files / ~1450 changed lines
 
-Estimated size: ~13 files / ~1,450 changed lines
-
-Effort hint: large
-
-Dependencies: Add generic driven window capture
-
+Reasoning: Durable distributed state is the hard part here. Acceptance must be persisted before effects, a lost reply must reconcile on the same host, the original failure must survive a cleanup failure, and overlay bytes must be verified rather than trusting a caller hash. That justifies large. At ~1,450 lines this is the entry closest to the line limit, so the implementer should keep metrics thin and land nothing beyond the listed capability.
 Scope: in-scope
+Effort: large
+Dependencies: Implement the owned Cube capture runner and watchdog
 
 ### Release and install the capture service across the fleet
 
-Scope: add capture as a second consumer of existing release and fleet installation mechanisms, with its own LaunchAgents, identity and recovery state. Generalize only the narrow installation seam needed for both services; this is not a rewrite of the NativeLink controller. The PR includes the signed release and approved rollout procedure, with live rollout evidence when available and explicit inert disclosure otherwise.
+Deploy the capture service to every fleet Mac as a second consumer of the existing release and installation tooling, following the 'Deployment and updates' and authentication sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Add a capture product release manifest for tools/release and a thin Buildkite release pipeline that publishes a signed darwin-arm64 bundle (service, runner, watchdog and capture helper) with pinned Cube, jj, Bazel and helper versions, reusing the existing signing and verification scripts and keeping one verified rollback version. Read Darwin hosts from tools/remote-execution/nativelink/release/hosts.json through its existing validation; a separate capture config supplies port, repository allowlist, render requirements, capacity and retention. Extract only the narrow service-installation seam NativeLink's controller.py and install.py need to share (tools/remote-execution/nativelink/release/service_install.py), leaving NativeLink's drain, scheduler and health adapters unchanged and its regression tests passing. Install `com.brianduff.capture-service` and `com.brianduff.capture-watchdog` GUI LaunchAgents with their own labels, install root and transaction state; roll out to a canary then one host at a time (stage, verify, drain, install, restart, reconcile, smoke capture, roll back on failure). Provision capture-specific mTLS material through the existing protected deployment channel with overlap rotation, generate the engine's endpoint manifest and trust bundle from the same inventory, and preflight GUI session and privacy grants as named prerequisites. Write the operator runbook. The live rollout is gated on the repo owner's existing Buildkite rollout approval; if it has not run, state in the PR that the change ships inert and name that approval as the action that makes it live.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Versioned signed bundle publication and inventory-derived capture deployment/endpoints using shared checksum/signature/SSH mechanics.
-2. Canary and rolling install/drain/rollback/recovery, credential provisioning/rotation, permission preflight and runbook, covered by existing NativeLink regression tests and new capture deployment tests.
+Major deliverables:
 
-**Likely changed files:**
+1. Versioned signed darwin-arm64 service/runner/helper bundle published with tools/release and a capture release pipeline, with deployment hosts and engine endpoint inventory derived from the NativeLink hosts.json through a shared, narrowly generalized installation seam.
+2. Canary then one-at-a-time rolling install with drain, verification smoke capture, rollback and recovery, capture-specific mTLS credential provisioning and rotation, permission preflight, and an operator runbook, covered by existing NativeLink regression tests and new capture deployment tests.
+   Likely changed files:
 
 - `tools/capture-service/release.toml` (new)
 - `tools/capture-service/PROJECT.yaml` (new)
@@ -424,32 +419,31 @@ Scope: add capture as a second consumer of existing release and fleet installati
 - `tools/capture-service/deploy/tests/deploy_test.py` (new)
 - `tools/remote-execution/nativelink/release/controller.py`
 - `tools/remote-execution/nativelink/release/install.py`
-- `tools/remote-execution/nativelink/release/service_install.py` (new shared seam)
+- `tools/remote-execution/nativelink/release/service_install.py` (new)
 - `tools/remote-execution/BUILD.bazel`
 - `tools/remote-execution/tests/release_test.py`
 - `.buildkite/pipeline-capture-release.yml` (new)
 - `.buildkite/steps/capture-release.sh` (new)
 - `.buildkite/pipeline.yml`
 - `tools/boss/docs/runbooks/remote-screenshot-service.md` (new)
+  Estimated size: ~18 files / ~1400 changed lines
 
-Estimated size: ~18 files / ~1,400 changed lines
-
-Effort hint: large
-
-Dependencies: Connect durable capture jobs and artifact transfer
-
+Reasoning: This edits live NativeLink deployment code to extract a shared installation seam. A regression there takes down the build fleet, not just screenshots. It also adds signing, credential rotation and rollback for a second service. Large because the blast radius reaches existing CI capacity. It needs both the durable service and the signed helper because the release bundle ships both. Eighteen files.
 Scope: in-scope
+Effort: large
+Dependencies: Add generic driven window capture, Connect durable capture jobs and artifact transfer
 
 ### Implement the portable capture client and router
 
-Scope: implement the engine-independent client/router library and operator diagnostic caller against the real service API, with generated endpoint configuration, engine credential loading, least-busy selection and durable acceptance reconciliation. The diagnostic caller is for service integration tests and operators; workers will use only the Boss command.
+Create tools/boss/capture-client/, an engine-independent library plus operator diagnostic binary, following the 'Router, health and kill switch' section of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. It must not import Boss engine state, worker types or spoke protocols; the engine will be its consumer. Load the generated endpoint inventory and the engine's client certificate, and reload both on change. Probe hosts lazily only while requests are pending, with jitter, deadlines and backoff (no permanent idle polling loop). Filter by readiness, capabilities, repository authorization and render profile, choose the least busy host with rotating ties, and on a busy rejection retry another compatible host within the caller's queue deadline. Write the chosen host and request mapping to a small durable journal owned by this crate before SubmitJob. After a lost reply, query the same host with the same idempotency key, and if that host is unreachable return OUTCOME_UNKNOWN with the request id. Never submit an accepted job to a second host. Implement source upload, WatchJob reconnect from cursor, cancel, and resumable artifact download with digest verification. Test against real loopback capture services with dead, busy, restarted and profile-mismatched hosts through `bazel test`. Widen capture-service and protocol Bazel visibility only to this crate.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Health/profile filtering, atomic-admission retry and durable request-to-host mapping with no duplicate execution after ambiguous acceptance.
-2. Source/result streaming, reconnect/cancel behavior and bounded telemetry, exercised against real loopback services with dead/busy/restarted hosts.
+Major deliverables:
 
-**Likely changed files:**
+1. Engine-independent client/router crate with lazy health probing, readiness/capability/render-profile filtering, least-busy selection with rotating ties, busy-rejection retry on another host, and a durable request-to-host journal that never runs one accepted job on two hosts.
+2. Source upload and result download streaming with reconnect, cancel and bounded telemetry, plus an operator diagnostic caller, exercised against real loopback services with dead, busy and restarted hosts.
+   Likely changed files:
 
 - `tools/boss/capture-client/Cargo.toml` (new)
 - `tools/boss/capture-client/BUILD.bazel` (new)
@@ -464,25 +458,24 @@ Scope: implement the engine-independent client/router library and operator diagn
 - `Cargo.toml`
 - `Cargo.lock`
 - `MODULE.bazel.lock` (only if dependency facts change)
+  Estimated size: ~13 files / ~1200 changed lines
 
-Estimated size: ~13 files / ~1,200 changed lines
-
-Effort hint: large
-
-Dependencies: Connect durable capture jobs and artifact transfer
-
+Reasoning: The client side relies on idempotency semantics the durable-jobs entry already defines and tests on the server. Its own rules are narrow: journal before submit, query the same host after a lost reply, report OUTCOME_UNKNOWN otherwise. That makes it medium rather than large. It needs only the service API, not the fleet deployment, so it runs in parallel with the release entry. Thirteen files, all in new or capture-owned paths.
 Scope: in-scope
+Effort: medium
+Dependencies: Connect durable capture jobs and artifact transfer
 
 ### Expose boss capture through the authenticated engine
 
-Scope: integrate the portable router with a compact Boss request family and implement the concrete worker CLI, including immutable workspace snapshots, progress, downloads and deliberate fallback. Keep engine handlers thin and request chunks bounded; route orchestration remains in the client crate. Include the default-on runtime kill switch in this same capability.
+Add the worker-facing `boss capture` path described in the 'Worker command' and 'Authentication and trust' sections of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. In the engine, add a compact capture request family (submit, status, wait/watch, cancel, source upload chunks, result download chunks) that derives the worker and workspace identity from the existing authenticated worker connection, checks repository, source, plan and output-path confinement and job ownership on every operation, and delegates routing to the tools/boss/capture-client crate. Never return fleet credentials or host identities to the worker; route responses through the worker sanitization policy. Add the `remote_screenshot_capture` engine feature flag, default ON: when off, new remote admissions and health probing stop and an explicit disabled result is returned, while status, cancel and cleanup for existing jobs keep working; it never triggers a local launch. In the CLI, implement `boss capture` with `--repo`, `--branch`/`--commit`, `--source remote|workspace`, `--profile boss`, `--plan`, repeatable `--state`, `--appearance`, `--size`, `--arg`, `--out-dir`, the three timeouts and `--json`, plus `status`, `wait` and `cancel` subcommands. Encode workspace mode from one frozen jj working-copy tree against a fetchable base. Report phase progress, and map outcomes to the documented exit codes 0, 2-8 and 130. Download into partial files, verify size, digest and dimensions, then rename atomically into the output directory. Implement `--local --after-unavailable <request-id>`, which the engine authorizes only after a matching remote-unavailable result and which runs a version-pinned installed runner locally. Test authorization, confinement, kill-switch behavior and CLI exit codes through `bazel test`. Name the flag and its default in the PR body.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Authenticated worker submit/status/cancel/transfer operations with source/job/output confinement, response sanitization, replay classification and the runtime kill switch.
-2. `boss capture` arguments/defaults, source snapshot encoding, wait/reconnect and exit codes, atomic image download and explicit local fallback, proven through CLI/engine behavior tests.
+Major deliverables:
 
-**Likely changed files:**
+1. Authenticated worker submit/status/wait/cancel/transfer requests in the Boss engine with source, job and output confinement, response sanitization, replay classification and the default-on `remote_screenshot_capture` kill switch.
+2. `boss capture` CLI with the documented arguments and defaults, frozen jj working-copy snapshot encoding, progress, reconnect, exit codes, atomic verified image download and the explicit `--local --after-unavailable` fallback, proven through CLI and engine behavior tests.
+   Likely changed files:
 
 - `tools/boss/protocol/src/capture.rs` (new)
 - `tools/boss/protocol/src/lib.rs`
@@ -508,25 +501,24 @@ Scope: integrate the portable router with a compact Boss request family and impl
 - `tools/boss/cli/BUILD.bazel`
 - `tools/boss/capture-client/BUILD.bazel`
 - `Cargo.lock`
+  Estimated size: ~24 files / ~1450 changed lines
 
-Estimated size: ~24 files / ~1,450 changed lines
-
-Effort hint: large
-
-Dependencies: Implement the portable capture client and router
-
+Reasoning: This is the security boundary between workers and fleet credentials. It also touches the Boss wire protocol, request contract, worker policy and CLI. The worker-facing pieces are a single capability, and splitting the engine request family from the CLI would ship an engine API with no caller. Large because of the authorization surface and the breadth of shared files. At 24 files it is under the 25-file target with no headroom; the implementer must keep engine handlers thin and leave routing in the client crate.
 Scope: in-scope
+Effort: large
+Dependencies: Implement the portable capture client and router
 
 ### Verify the real worker-to-fleet capture path
 
-Scope: add and execute the fleet acceptance job through the actual Boss CLI and isolated engine, exercising both Boss and the generic GUI fixture against installed services. This is a separate integration campaign because mocks cannot validate GUI grants, launch attribution, host recovery or the complete artifact round trip.
+Add and run the end-to-end fleet acceptance campaign from the 'Observability and acceptance' section of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. Exercise the genuine path `boss capture` -> isolated engine -> mTLS capture service -> real Cube -> cached Bazel -> real Boss capture -> cleanup -> worker download -> `boss attach`, and separately drive the small GUI fixture through the generic driver and helper path. Cover cold and warm builds without cache busting, pushed-commit and workspace-overlay before/after provenance, every requested state, permission denial, dead-host routing, concurrent workers, app hang, service and watchdog restart, engine restart, cancelled transfer and reboot recovery. After each destructive case verify zero remaining job leases, processes, bundles and LaunchServices registrations, then run another successful request on that host. Keep an unrelated app instance running to prove cleanup does not kill by bundle name. Repeat success/hang/recovery at least ten times per tested configuration and smoke-capture every inventory Mac. Run tests through `bazel test` where the sandbox allows it. Where real host access is required, use the installed service's bounded operational canary through the normal CLI in a gated Buildkite acceptance job, never an unsandboxed test binary. Record dated counts, measured peaks and the chosen production margins in tools/boss/docs/investigations/remote-screenshot-fleet-acceptance.md, keeping operational measurements separate from Bazel test results. If an invariant fails, report it and fix it in the owning component before the guidance migration proceeds.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Genuine end-to-end and failure/restart campaign, with ten repeated cleanup cycles per tested configuration, smoke coverage of every Mac and verified before/after provenance.
-2. Dated measurements, effective production margins, registered image evidence and rollout verdict; a failed invariant blocks the guidance migration and is fixed in the owning capability.
+Major deliverables:
 
-**Likely changed files:**
+1. Gated fleet acceptance job that drives the real `boss capture` CLI through an isolated engine to installed fleet services for both Boss and the generic GUI fixture, covering failure, restart and reboot cases with at least ten repeated cleanup cycles per tested configuration and a smoke capture on every inventory Mac.
+2. Dated acceptance report with measured peaks, chosen production margins, before/after provenance checks, registered image evidence and a rollout verdict; a failed invariant blocks the guidance migration and is fixed in the owning capability.
+   Likely changed files:
 
 - `tools/capture-service/tests/fleet_acceptance.py` (new)
 - `tools/capture-service/tests/BUILD.bazel` (new)
@@ -534,38 +526,38 @@ Scope: add and execute the fleet acceptance job through the actual Boss CLI and 
 - `.buildkite/steps/capture-acceptance.sh` (new)
 - `tools/boss/docs/investigations/remote-screenshot-fleet-acceptance.md` (new)
 - `tools/boss/docs/runbooks/remote-screenshot-service.md`
+  Estimated size: ~6 files / ~650 changed lines
 
-Estimated size: ~6 files / ~650 changed lines
-
-Effort hint: large
-
-Dependencies: Release and install the capture service across the fleet; Expose boss capture through the authenticated engine
-
+Reasoning: The code is a moderate harness plus a pipeline. Most of the effort is running the campaign on real hosts and interpreting results, and defects it finds are fixed in the owning entry rather than here, so medium. It is separate because mocks cannot validate GUI grants, launch attribution, host recovery or the full artifact round trip. It joins the deployment and worker-command paths.
 Scope: in-scope
+Effort: medium
+Dependencies: Expose boss capture through the authenticated engine, Release and install the capture service across the fleet
 
 ### Make remote capture the worker guidance default
 
-Scope: replace the local-first recipes in repository worker/coordinator guidance with `boss capture`, including unpublished source capture, output inspection, `boss attach`, actionable failures and the explicitly authorized unavailable-service fallback. This is the requested dedicated worker-interaction guidance PR, after the real path is accepted.
+Switch repository worker and coordinator guidance from local-first app capture to `boss capture`, after the fleet acceptance report records a passing verdict, following the 'Worker command' section of tools/boss/docs/designs/remote-screenshot-service-capture-app-screenshots-on-ci-fleet-macs-instead-of-the-owner-s-laptop.md. In BOSS.md, replace the isolated `bazel run //tools/boss/app-macos:Boss -- --capture-to` recipe with `boss capture` examples for a pushed branch, a pinned before commit and the unpublished working copy (`--source workspace`), how to read `.boss-captures/<request>/` and `manifest.json`, how to act on each exit code, and `boss attach`. Keep local capture only as the explicit `--local --after-unavailable` fallback, with its warning. Update BOSS_COORDINATOR.md so briefs point at the BOSS.md recipe. It currently cites a `.claude/CLAUDE.md` that does not exist. Reconcile AGENTS.md's 'Running Boss itself' section and the 'Agent capture' section of tools/boss/app-macos/README.md so neither presents the local launch as the routine path. Update the usage comment in tools/boss/app-macos/Sources/BossCapture.swift and the service runbook's worker section. Verify that rendered worker guidance includes the canonical BOSS.md recipe and that no remaining instruction triggers a routine laptop app launch.
 
-**Major deliverables:**
+Task kind: project_task
 
-1. Consistent remote-first worker guidance and before/after examples, with local capture retained only as an explicit fallback and no instructions that trigger routine laptop app launches.
-2. Reconciled coordinator/app capture notes and fixture examples so an older recipe does not silently override the new default; verify rendered worker guidance includes the canonical `BOSS.md` recipe.
+Major deliverables:
 
-**Likely changed files:**
+1. Remote-first worker guidance in BOSS.md with `boss capture` before/after examples for pushed and unpublished source, output inspection, `boss attach` and actionable failures, with local capture retained only as the explicitly authorized unavailable-service fallback.
+2. Reconciled coordinator, repository and app capture notes so no older recipe silently overrides the new default, with rendered worker guidance verified to include the canonical BOSS.md recipe.
+   Likely changed files:
 
 - `BOSS.md`
 - `AGENTS.md`
-- `CLAUDE.md`
-- `.claude/CLAUDE.md`
 - `BOSS_COORDINATOR.md`
+- `tools/boss/app-macos/README.md`
 - `tools/boss/app-macos/Sources/BossCapture.swift` (usage comment only)
 - `tools/boss/docs/runbooks/remote-screenshot-service.md`
+  Estimated size: ~6 files / ~230 changed lines
 
-Estimated size: ~7 files / ~230 changed lines
-
-Effort hint: small
-
+Reasoning: Documentation and one usage comment, consistent across six files. Small because the behavior already exists and was accepted on the fleet. It must land last so that guidance never points workers at an unverified path. This is a dedicated guidance PR rather than a footnote on the engine change.
+Scope: in-scope
+Effort: small
 Dependencies: Verify the real worker-to-fleet capture path
 
-Scope: in-scope
+Non-blocking merge-order hints:
+
+- Add generic driven window capture / Connect durable capture jobs and artifact transfer: Both edit tools/capture-service/runner/BUILD.bazel (the window-capture entry also adds a module to runner/src/lib.rs). Either order works; whichever lands second rebases a small mechanical conflict in that BUILD file.
