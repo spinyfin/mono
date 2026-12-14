@@ -1253,7 +1253,7 @@ async fn assess_for_ready_with_main_aware_disabled_uses_two_patch_review() {
         .unwrap(),
     );
     assert!(ending::missing_main(&comparison, true, false).is_none());
-    let escalated = maybe_escalate_out_of_scope(Decision::NeedsReview("changed".into()), &comparison, false);
+    let escalated = maybe_escalate_out_of_scope(Decision::NeedsReview("changed".into()), &comparison, false, true);
     let Decision::NeedsOwnerJudgement(escalation) = escalated else {
         panic!("expected OutsideScope escalation, got {escalated:?}");
     };
@@ -1290,6 +1290,31 @@ async fn unrelated_hunk_in_main_touched_file_ends_request_as_outside_scope() {
         )
         .unwrap(),
     );
+    // The flag-off continuation uses the legacy merge-intent assessment policy:
+    // main's path-level exemption leaves this decision with delta AI review.
+    let model = reviewer_with_differences(
+        "needs_review",
+        "The caller changes behavior.",
+        vec![Difference {
+            file: "src/caller.rs".into(),
+            kind: DifferenceKind::BehaviorChange,
+            detail: "Changed an unrelated caller.".into(),
+        }],
+        "Caller behavior changed.",
+        &["src/caller.rs"],
+    );
+    let legacy = assess_comparison_with_context_and_main_aware(
+        &comparison,
+        &model,
+        &RepairReviewContext::default(),
+        true,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(legacy, Decision::StructuredNeedsReview(_)), "got {legacy:?}");
+    assert_eq!(model.prompts.lock().unwrap().len(), 1);
     let Decision::NeedsOwnerJudgement(escalation) = ending::outside_scope(&comparison).unwrap() else {
         panic!("unrelated hunk in main-touched file must end request as OutsideScope");
     };
@@ -1474,4 +1499,36 @@ async fn assess_for_ready_with_orders_missing_main_outside_scope_and_model() {
         .unwrap();
     assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
     assert_eq!(model.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn ready_preserves_approved_edit_when_main_renames_and_edits_another_region() {
+    let approved_patch = "@@ -1 +1 @@\n-a\n+b";
+    let mut main = files_diff(
+        "base-old",
+        &[("src/moved.rs", "@@ -50 +50 @@\n-old_main()\n+new_main()")],
+    );
+    main["files"][0]["status"] = json!("renamed");
+    main["files"][0]["previous_filename"] = json!("src/feature.rs");
+    let fetcher = ReadyTestFetcher {
+        before_diff: files_diff("base-old", &[("src/feature.rs", approved_patch)]),
+        after_diff: files_diff("base-new", &[("src/moved.rs", approved_patch)]),
+        main_diff: Ok(main),
+        main_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let model = reviewer("equivalent", "Preserves approved behavior.", &["src/moved.rs"]);
+    let decision = LiveRepairReview::new()
+        .with_lockfile_verification_enabled(|| false)
+        .assess_for_ready_with_reviewer(
+            &fetcher,
+            &model,
+            "https://github.com/acme/widget/pull/1",
+            "approved",
+            "repaired",
+            &RepairReviewContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
+    assert_eq!(fetcher.main_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

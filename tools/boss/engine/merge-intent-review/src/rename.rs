@@ -335,7 +335,7 @@ fn coalesced_rename(removed: &AuthoredFile, added: &AuthoredFile) -> AuthoredFil
     }
 }
 
-fn applicable_main_renames(comparison: &RangeDiff) -> HashMap<String, String> {
+pub(super) fn applicable_main_renames(comparison: &RangeDiff) -> HashMap<String, String> {
     let Some(main) = &comparison.current_main else {
         return HashMap::new();
     };
@@ -362,7 +362,7 @@ fn rename_map(main: Option<&[FilePatch]>) -> HashMap<String, String> {
     map
 }
 
-fn apply_map(path: &str, map: &HashMap<String, String>) -> String {
+pub(super) fn apply_map(path: &str, map: &HashMap<String, String>) -> String {
     let mut current = path.to_owned();
     let mut seen = HashSet::new();
     while let Some(next) = map.get(&current) {

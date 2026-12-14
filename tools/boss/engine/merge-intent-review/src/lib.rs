@@ -296,6 +296,7 @@ impl LiveRepairReview {
                     context,
                     rename_comparison_enabled,
                     main_aware_enabled,
+                    false,
                 )
                 .await
             }
@@ -359,7 +360,7 @@ impl LiveRepairReview {
         if let Some(ending) = ending::outside_scope(&comparison) {
             return Ok(ending);
         }
-        assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware).await
+        assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware, true).await
     }
 
     #[cfg(test)]
@@ -613,7 +614,8 @@ async fn assess_comparison_with_context(
     context: &RepairReviewContext,
     rename_comparison_enabled: bool,
 ) -> Result<Decision, TransientFailure> {
-    assess_comparison_with_context_and_main_aware(comparison, reviewer, context, rename_comparison_enabled, true).await
+    assess_comparison_with_context_and_main_aware(comparison, reviewer, context, rename_comparison_enabled, true, true)
+        .await
 }
 
 async fn assess_comparison_with_context_and_main_aware(
@@ -622,6 +624,7 @@ async fn assess_comparison_with_context_and_main_aware(
     context: &RepairReviewContext,
     rename_comparison_enabled: bool,
     main_aware_enabled: bool,
+    strict_scope: bool,
 ) -> Result<Decision, TransientFailure> {
     let decision = assess_comparison_inner(
         comparison,
@@ -631,7 +634,12 @@ async fn assess_comparison_with_context_and_main_aware(
     )
     .await?;
     let decision = binary::record_changes(decision, comparison);
-    Ok(maybe_escalate_out_of_scope(decision, comparison, main_aware_enabled))
+    Ok(maybe_escalate_out_of_scope(
+        decision,
+        comparison,
+        main_aware_enabled,
+        strict_scope,
+    ))
 }
 
 fn hunk_line_range(start: u64, count: u64) -> (u64, u64) {
@@ -663,7 +671,12 @@ fn patch_hunk_ranges(patch: &str, use_new: bool) -> Option<Vec<(u64, u64)>> {
 /// in `file` overlaps a hunk that `main` touched in the same base coordinates.
 /// When base coordinates differ or positioned patches are unavailable, falls
 /// back to path-level matching so semantic review can inspect the file.
-fn repair_hunks_explained_by_main(comparison: &RangeDiff, main: &source::PrDiff, file: &source::FilePatch) -> bool {
+fn repair_hunks_explained_by_main(
+    comparison: &RangeDiff,
+    main: &source::PrDiff,
+    file: &source::FilePatch,
+    strict_scope: bool,
+) -> bool {
     let Some(main_file) = main.files.iter().find(|entry| {
         entry.path == file.path
             || entry.previous_path.as_deref() == Some(file.path.as_str())
@@ -674,7 +687,7 @@ fn repair_hunks_explained_by_main(comparison: &RangeDiff, main: &source::PrDiff,
     }) else {
         return false;
     };
-    if main.merge_base != comparison.before.merge_base || main.head != comparison.after.merge_base {
+    if !strict_scope || main.merge_base != comparison.before.merge_base || main.head != comparison.after.merge_base {
         return true;
     }
     let (Some(main_patch), Some(after_patch)) = (
@@ -696,6 +709,22 @@ fn repair_hunks_explained_by_main(comparison: &RangeDiff, main: &source::PrDiff,
     })
 }
 
+/// Include incorporated main renames so an approved edit follows its file.
+fn original_scope_paths(comparison: &RangeDiff, map_renames: bool) -> HashSet<String> {
+    let mut paths: HashSet<String> = comparison
+        .before
+        .files
+        .iter()
+        .flat_map(|file| std::iter::once(file.path.clone()).chain(file.previous_path.clone()))
+        .chain(comparison.verified_lockfiles.iter().cloned())
+        .collect();
+    if map_renames {
+        let renames = rename::applicable_main_renames(comparison);
+        paths.extend(paths.clone().iter().map(|path| rename::apply_map(path, &renames)));
+    }
+    paths
+}
+
 fn main_touched_outside_original_paths(comparison: &RangeDiff) -> HashSet<&str> {
     if comparison.before.merge_base == comparison.after.merge_base {
         return HashSet::new();
@@ -703,13 +732,7 @@ fn main_touched_outside_original_paths(comparison: &RangeDiff) -> HashSet<&str> 
     let Some(main) = &comparison.current_main else {
         return HashSet::new();
     };
-    let original_paths: HashSet<&str> = comparison
-        .before
-        .files
-        .iter()
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
-        .chain(comparison.verified_lockfiles.iter().map(String::as_str))
-        .collect();
+    let original_paths = original_scope_paths(comparison, true);
     let main_paths: HashSet<&str> = main
         .files
         .iter()
@@ -743,19 +766,17 @@ fn main_touched_outside_original_paths(comparison: &RangeDiff) -> HashSet<&str> 
 /// hunks on a rebase. When the repair rebased and `current_main` is unavailable,
 /// files outside the original PR are treated as out of scope rather than skipped.
 pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
+    out_of_scope_repair_files_with_policy(comparison, true)
+}
+
+fn out_of_scope_repair_files_with_policy(comparison: &RangeDiff, strict_scope: bool) -> Vec<String> {
     let rebased = comparison.before.merge_base != comparison.after.merge_base;
     if rebased && comparison.current_main.is_none() {
         tracing::info!(
             "merge-intent-review: current_main unavailable for rebased repair; treating files outside the original PR as out of scope"
         );
     }
-    let original_paths: HashSet<&str> = comparison
-        .before
-        .files
-        .iter()
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
-        .chain(comparison.verified_lockfiles.iter().map(String::as_str))
-        .collect();
+    let original_paths = original_scope_paths(comparison, strict_scope);
     let mut out_of_scope = BTreeSet::new();
     for file in &comparison.after.files {
         if patch::is_generated_lockfile(&file.path) {
@@ -773,7 +794,7 @@ pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
             && comparison
                 .current_main
                 .as_ref()
-                .is_some_and(|main| repair_hunks_explained_by_main(comparison, main, file));
+                .is_some_and(|main| repair_hunks_explained_by_main(comparison, main, file, strict_scope));
         if !explained_by_main {
             out_of_scope.insert(file.path.clone());
         }
@@ -781,12 +802,19 @@ pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
     out_of_scope.into_iter().collect()
 }
 
-fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_aware: bool) -> Decision {
+fn maybe_escalate_out_of_scope(
+    decision: Decision,
+    comparison: &RangeDiff,
+    main_aware: bool,
+    strict_scope: bool,
+) -> Decision {
     if matches!(decision, Decision::Equivalent(_) | Decision::NeedsOwnerJudgement(_)) {
         return decision;
     }
-    let mut out_of_scope: BTreeSet<String> = out_of_scope_repair_files(comparison).into_iter().collect();
-    if let Decision::StructuredNeedsReview(review) = &decision {
+    let mut out_of_scope: BTreeSet<String> = out_of_scope_repair_files_with_policy(comparison, strict_scope)
+        .into_iter()
+        .collect();
+    if strict_scope && let Decision::StructuredNeedsReview(review) = &decision {
         let main_touched = main_touched_outside_original_paths(comparison);
         for item in &review.items {
             if main_touched.contains(item.file.as_str()) {
@@ -829,15 +857,9 @@ fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_
         end_reason,
         out_of_scope,
         comparison,
-        reason
-            .replace(
-                "Confirm whether these out-of-scope edits belong in this pull request.",
-                "Review these files before requesting the merge again.",
-            )
-            .replace(
-                "Confirm whether to accept this change.",
-                "Review the recorded decision before requesting the merge again.",
-            ),
+        format!(
+            "An automatic fix modified files outside the pull request's original scope beyond what conflict resolution requires: {files_list}. Review these files before requesting the merge again."
+        ),
     );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
@@ -1319,15 +1341,9 @@ fn maybe_escalate_reversed_owner_decision(
         boss_protocol::MergeRequestEndReason::ReversedOwnerDecision,
         reversed.iter().map(|diff| diff.file.clone()).collect(),
         comparison,
-        reason
-            .replace(
-                "Confirm whether these out-of-scope edits belong in this pull request.",
-                "Review these files before requesting the merge again.",
-            )
-            .replace(
-                "Confirm whether to accept this change.",
-                "Review the recorded decision before requesting the merge again.",
-            ),
+        format!(
+            "An automatic fix appears to reverse an explicit owner decision recorded on this item ({changes}). Review the recorded decision before requesting the merge again."
+        ),
     );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
