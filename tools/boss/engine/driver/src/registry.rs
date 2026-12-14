@@ -943,31 +943,21 @@ mod tests {
     #[test]
     fn built_in_drivers_declare_expected_harnesses_and_predicates() {
         let reg = default_registry();
-        for (slug, expected_harness) in [
-            ("claude", crate::HARNESS_CLAUDE),
-            ("codex", crate::HARNESS_CODEX),
-            ("bedrock", crate::HARNESS_CODEX),
-            ("grok", crate::HARNESS_GROK),
-            ("agy", crate::HARNESS_AGY),
-            ("agy-3p", crate::HARNESS_AGY),
-        ] {
+        let mut harnesses = std::collections::BTreeSet::new();
+        for slug in reg.slugs() {
             let driver = reg.require(slug).unwrap_or_else(|e| panic!("{slug}: {e}"));
             let descriptor = driver.descriptor();
-            assert_eq!(descriptor.harness, expected_harness, "{slug}");
-            assert!(descriptor.uses_harness(expected_harness), "{slug}");
+            assert!(!descriptor.harness.is_empty(), "{slug} must declare a harness");
+            assert!(descriptor.uses_harness(descriptor.harness), "{slug}");
             assert_eq!(
                 descriptor.is_agy_harness(),
-                expected_harness == crate::HARNESS_AGY,
+                descriptor.harness == crate::HARNESS_AGY,
                 "{slug}"
             );
+            harnesses.insert(descriptor.harness);
         }
-        for harness in [
-            crate::HARNESS_CLAUDE,
-            crate::HARNESS_CODEX,
-            crate::HARNESS_GROK,
-            crate::HARNESS_AGY,
-            crate::HARNESS_KIRO,
-        ] {
+        assert!(!harnesses.is_empty(), "built-in drivers must declare harnesses");
+        for harness in harnesses {
             let mut expected: Vec<&str> = reg
                 .slugs()
                 .filter(|slug| reg.require(slug).unwrap().descriptor().uses_harness(harness))

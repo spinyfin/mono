@@ -124,7 +124,9 @@ rust_test(
     deps = all_crate_deps(
         normal = True,
         normal_dev = True,
-    ),
+    ) + [
+        "//tools/boss/protocol",
+    ],
 )
 
 # Doc examples include compile_fail checks that a retired experiment has no
@@ -189,7 +191,9 @@ rust_test(
     deps = all_crate_deps(
         normal = True,
         normal_dev = True,
-    ),
+    ) + [
+        "//tools/boss/protocol",
+    ],
 )
 
 rust_test(

@@ -73,7 +73,9 @@ async fn guide_no_op_attention_matches_outstanding_dispositions() {
 
 #[tokio::test]
 async fn revision_no_op_survives_unavailable_head_lookup_with_verified_mergeability_for_every_driver() {
-    for slug in ["claude", "codex", "grok"] {
+    let mut slugs: Vec<&str> = crate::driver::DriverRegistry::default().slugs().collect();
+    slugs.sort_unstable();
+    for slug in slugs {
         let workspace = tempdir().unwrap();
         let pr = "https://github.com/spinyfin/mono/pull/1613";
         let (_dir, db, product_id, revision_id, execution_id) =

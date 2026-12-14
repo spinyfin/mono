@@ -1749,6 +1749,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bon",
+ "boss-protocol",
  "serde",
  "tempfile",
  "toml",

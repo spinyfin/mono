@@ -408,6 +408,11 @@ pub enum ExperimentArm {
 }
 
 impl ExperimentArm {
+    /// Every stored arm. Round-trip tests iterate this so a new variant is
+    /// covered the day it is added rather than the day someone extends a
+    /// hand-typed list.
+    pub const ALL: [Self; 4] = [Self::Control, Self::Treatment, Self::Stopped, Self::NotApplicable];
+
     /// Stable value in the launch record.
     pub fn as_str(self) -> &'static str {
         match self {

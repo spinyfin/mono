@@ -1172,19 +1172,15 @@ fn tmux_session_config_is_codex_only_and_session_scoped() {
 
 #[test]
 fn agent_rules_preamble_with_options_respects_skip_prepush_checkleft_gate_for_every_driver() {
-    let drivers: [&dyn AgentDriver; 4] = [
-        &ClaudeDriver,
-        &CodexDriver::default(),
-        &GrokDriver::default(),
-        &AgyDriver::default(),
-    ];
+    let registry = registry::DriverRegistry::default();
     let control_options = LaunchOptions::default();
     let treated_options = LaunchOptions {
         skip_prepush_checkleft_gate: true,
         ..LaunchOptions::default()
     };
 
-    for driver in drivers {
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).expect("slug came from the registry");
         let name = driver.descriptor().name;
         for pinned in [true, false] {
             let control = driver.agent_rules_preamble_with_options(pinned, &control_options);

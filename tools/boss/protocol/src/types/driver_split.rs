@@ -1052,13 +1052,32 @@ mod tests {
     }
 
     #[test]
-    fn share_for_covers_exactly_the_five_drivers() {
-        let split = DriverTrafficSplit::with_agy_3p(10, 40, 30, 15, 5);
-        assert_eq!(split.share_for(DRIVER_SLUG_GROK), Some(10));
-        assert_eq!(split.share_for(DRIVER_SLUG_CLAUDE), Some(40));
-        assert_eq!(split.share_for(DRIVER_SLUG_CODEX), Some(30));
-        assert_eq!(split.share_for(DRIVER_SLUG_AGY), Some(15));
-        assert_eq!(split.share_for(DRIVER_SLUG_AGY_3P), Some(5));
+    fn share_for_covers_every_bucket_driver() {
+        let split = DriverTrafficSplit {
+            grok: 10,
+            claude: 40,
+            codex: 20,
+            agy: 15,
+            agy_3p: 5,
+            kiro: 6,
+            bedrock: 4,
+        };
+        let expected_by_slug = [
+            (DRIVER_SLUG_CODEX, split.codex),
+            (DRIVER_SLUG_CLAUDE, split.claude),
+            (DRIVER_SLUG_GROK, split.grok),
+            (DRIVER_SLUG_AGY, split.agy),
+            (DRIVER_SLUG_AGY_3P, split.agy_3p),
+            (DRIVER_SLUG_KIRO, split.kiro),
+            (DRIVER_SLUG_BEDROCK, split.bedrock),
+        ];
+        assert_eq!(
+            expected_by_slug.map(|(slug, _)| slug),
+            DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        );
+        for (slug, share) in expected_by_slug {
+            assert_eq!(split.share_for(slug), Some(share), "{slug}");
+        }
         assert_eq!(split.share_for("copilot"), None);
     }
 

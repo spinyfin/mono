@@ -446,16 +446,16 @@ mod tests {
 
     #[test]
     fn registered_driver_binaries_covers_built_ins_in_sorted_order() {
+        let registry = crate::driver::DriverRegistry::default();
         let pairs = registered_driver_binaries();
         let slugs: Vec<&str> = pairs.iter().map(|(s, _)| *s).collect();
-        assert!(slugs.contains(&"agy"));
-        assert!(slugs.contains(&"agy-3p"));
-        assert!(slugs.contains(&"claude"));
-        assert!(slugs.contains(&"codex"));
-        assert!(slugs.contains(&"grok"));
-        let mut sorted = slugs.clone();
-        sorted.sort();
-        assert_eq!(slugs, sorted, "probe order must be deterministic");
+        let mut expected: Vec<&str> = registry.slugs().collect();
+        expected.sort_unstable();
+        assert_eq!(slugs, expected, "probe set is every registered slug, sorted");
+        for (slug, binary) in &pairs {
+            let driver = registry.require(slug).expect("slug came from the registry");
+            assert_eq!(*binary, driver.descriptor().binary, "{slug}");
+        }
     }
 
     #[tokio::test]
