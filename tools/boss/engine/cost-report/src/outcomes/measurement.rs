@@ -15,14 +15,11 @@ pub(super) fn run_is_settled(run: &CostRunRecord) -> bool {
         .is_ok_and(|status| status.is_terminal())
 }
 
-/// True when a family has at least one terminal execution, or has no recorded
-/// run rows at all (e.g. unmeasured/historical fixtures with no live runs).
+/// True when a family has at least one terminal execution, either recorded
+/// directly on the family (covering excluded `no_pr`/`deleted` families whose
+/// run rows are not loaded) or observed on its loaded run rows.
 pub(super) fn family_has_settled_execution(family: &FamilyOutcomeRecord) -> bool {
-    let mut all_runs = family.runs.iter().chain(&family.post_merge_runs);
-    let Some(first) = all_runs.next() else {
-        return true;
-    };
-    run_is_settled(first) || all_runs.any(run_is_settled)
+    family.has_terminal_execution || family.runs.iter().chain(&family.post_merge_runs).any(run_is_settled)
 }
 
 pub(super) struct MeasuredFamily {

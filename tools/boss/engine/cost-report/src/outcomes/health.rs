@@ -60,11 +60,14 @@ pub(super) fn sample_ratio(treatment: u64, control: u64, p: f64) -> ExperimentSa
     }
 }
 
-pub(super) fn ratio_warning(treatment: u64, control: u64, options: &ExperimentOutcomesOptions<'_>) -> bool {
-    let p = options
+fn expected_treatment_share(options: &ExperimentOutcomesOptions<'_>) -> f64 {
+    options
         .expected_treatment_share
-        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
-    binomial_p(treatment, control, p).is_some_and(|p| p < SAMPLE_RATIO_WARNING_P_VALUE)
+        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0)
+}
+
+pub(super) fn ratio_warning(treatment: u64, control: u64, options: &ExperimentOutcomesOptions<'_>) -> bool {
+    sample_ratio(treatment, control, expected_treatment_share(options)).warning
 }
 pub(super) fn build(
     families: &[FamilyOutcomeRecord],
@@ -376,10 +379,7 @@ fn cohort(
         };
         *excluded.entry((arm, reason)).or_insert(0) += 1;
     }
-    let p = options
-        .expected_treatment_share
-        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
-    let sample_ratio = sample_ratio(counts[0], counts[1], p);
+    let sample_ratio = sample_ratio(counts[0], counts[1], expected_treatment_share(options));
     let ratio_warning = sample_ratio.warning;
     ExperimentCohortHealth {
         verdict: Some(super::verdict::build(families, options, scope, ratio_warning)),
@@ -440,6 +440,7 @@ mod tests {
         FamilyOutcomeRecord::builder()
             .family_root("root")
             .launch_arms(vec![RecordedLaunchArm::Arm(TREATMENT.into())])
+            .has_terminal_execution(true)
             .opened_at_epoch_s(0)
             .merged(merged)
             .revisions(0)

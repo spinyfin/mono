@@ -787,3 +787,122 @@ fn large_duration_ledgers_load_keyless_members_and_count_off_stage_executions() 
     assert_eq!(loaded_ids, expected_ids);
     assert_eq!(off_stage, 1);
 }
+
+#[test]
+fn live_no_pr_first_launch_from_comparison_records_does_not_move_verdict_or_families_guardrail() {
+    use crate::cost_report::outcomes::{ExperimentOutcomesOptions, build_experiment_outcomes_with_options};
+    use boss_protocol::ExperimentVerdictState;
+
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let exp = "slim_worker_brief";
+    let treated_json = r#"{"slim_worker_brief":"treatment"}"#;
+    let control_json = r#"{"slim_worker_brief":"control"}"#;
+
+    // Seed 15 settled merged families per arm with a clear token difference
+    // (treatment cheaper than control) so the baseline verdict is Promising.
+    for i in 0..15 {
+        for (arm_label, arms_json, tokens) in [
+            ("t", treated_json, 1_000 + i * 17),
+            ("c", control_json, 10_000 + i * 17),
+        ] {
+            let f = family(&db, &product, &format!("{arm_label}-{i}"), "claude", arms_json);
+            run(&db, &f.first, 100, Some(tokens));
+            raw(&db)
+                .execute(
+                    "UPDATE work_runs SET cache_creation_tokens = 0, cache_read_tokens = 0 WHERE execution_id = ?1",
+                    params![f.first.id],
+                )
+                .unwrap();
+            raw(&db)
+                .execute(
+                    "UPDATE work_executions SET status = 'completed', started_at = '100', finished_at = '110' WHERE id = ?1",
+                    params![f.first.id],
+                )
+                .unwrap();
+            merged(&db, &f);
+            raw(&db)
+                .execute(
+                    "UPDATE pr_family_outcomes SET merged_at = '200' WHERE work_item_id = ?1",
+                    params![f.root.id],
+                )
+                .unwrap();
+        }
+    }
+
+    // Add 40 new tasks whose first launch is still running and has no PR yet
+    // (`exclusion = Some("no_pr")`, no loaded runs).
+    let mut live_exec_ids = Vec::new();
+    for i in 0..40 {
+        let task = create_test_chore(&db, &product, &format!("live-no-pr-{i}"));
+        let exec = create_ready_chore_execution(&db, &task.id);
+        launch(&db, &exec, "claude", treated_json);
+        raw(&db)
+            .execute(
+                "UPDATE work_executions SET status = 'running', started_at = '150' WHERE id = ?1",
+                params![exec.id],
+            )
+            .unwrap();
+        live_exec_ids.push(exec.id);
+    }
+
+    let options = ExperimentOutcomesOptions {
+        experiment: Some(exp),
+        guardrail: Some(boss_feature_flags::GuardrailSample::Families),
+        ..Default::default()
+    };
+
+    let (records, _) = db.experiment_comparison_records(exp, None, None).unwrap();
+    let live_no_pr_records: Vec<_> = records
+        .iter()
+        .filter(|r| r.exclusion.as_deref() == Some("no_pr"))
+        .collect();
+    assert_eq!(live_no_pr_records.len(), 40);
+    assert!(
+        live_no_pr_records
+            .iter()
+            .all(|r| r.runs.is_empty() && !r.has_terminal_execution)
+    );
+
+    let live_health = build_experiment_outcomes_with_options(&records, &options)
+        .health
+        .unwrap()
+        .overall;
+    assert!(live_health.sample_ratio.warning);
+    assert_eq!(live_health.arms[0].guardrail_projection.as_ref().unwrap().observed, 15);
+    assert_eq!(
+        live_health.verdict.as_ref().unwrap().state,
+        ExperimentVerdictState::Promising
+    );
+
+    // Once those `no_pr` executions terminate (e.g. failed before opening a PR),
+    // `experiment_comparison_records` marks `has_terminal_execution = true`,
+    // advancing the Families guardrail and triggering the settled ratio veto.
+    for exec_id in &live_exec_ids {
+        raw(&db)
+            .execute(
+                "UPDATE work_executions SET status = 'failed', finished_at = '180' WHERE id = ?1",
+                params![exec_id],
+            )
+            .unwrap();
+    }
+
+    let (settled_records, _) = db.experiment_comparison_records(exp, None, None).unwrap();
+    assert!(
+        settled_records
+            .iter()
+            .filter(|r| r.exclusion.as_deref() == Some("no_pr"))
+            .all(|r| r.runs.is_empty() && r.has_terminal_execution)
+    );
+    let settled_health = build_experiment_outcomes_with_options(&settled_records, &options)
+        .health
+        .unwrap()
+        .overall;
+    assert_eq!(
+        settled_health.arms[0].guardrail_projection.as_ref().unwrap().observed,
+        55
+    );
+    let settled_verdict = settled_health.verdict.unwrap();
+    assert_eq!(settled_verdict.state, ExperimentVerdictState::NoClearDifference);
+    assert!(settled_verdict.detail.contains("Sample-ratio mismatch"));
+}

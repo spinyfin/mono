@@ -472,3 +472,98 @@ fn settled_enrolment_ratio_mismatch_withholds_verdict_even_when_headline_is_bala
     assert_eq!(balanced_verdict.control_measured_families, 30);
     assert_eq!(balanced_verdict.state, ExperimentVerdictState::Promising);
 }
+
+#[test]
+fn live_no_pr_families_do_not_change_verdict_ratio_until_terminal() {
+    let mut families = families();
+    let options = options();
+    let baseline = verdict(&families, &options);
+    assert_eq!(baseline.state, ExperimentVerdictState::Promising);
+
+    // New tasks whose first launch is still running arrive as excluded (`no_pr`)
+    // with an enrolled arm, no run rows, and `has_terminal_execution = false`.
+    for i in 30..130 {
+        families.push(
+            FamilyOutcomeRecord::builder()
+                .family_root(format!("live-no-pr-{i}"))
+                .first_driver("claude")
+                .exclusion("no_pr")
+                .launch_arms(vec![RecordedLaunchArm::Arm(TREATMENT.into())])
+                .has_terminal_execution(false)
+                .merged(false)
+                .revisions(0)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .runs(Vec::new())
+                .build(),
+        );
+    }
+
+    let report = super::super::build_experiment_outcomes_with_options(&families, &options);
+    let health = report.health.unwrap().overall;
+    assert!(health.sample_ratio.warning);
+    assert_eq!(health.verdict.unwrap(), baseline);
+
+    // Once those `no_pr` executions reach a terminal status (still with no PR
+    // and no loaded run rows), settled enrolment counts them and the ratio veto
+    // withholds the directional verdict.
+    for family in families.iter_mut().filter(|f| f.exclusion.as_deref() == Some("no_pr")) {
+        family.has_terminal_execution = true;
+    }
+    let settled = super::super::build_experiment_outcomes_with_options(&families, &options)
+        .health
+        .unwrap()
+        .overall
+        .verdict
+        .unwrap();
+    assert_eq!(settled.state, ExperimentVerdictState::NoClearDifference);
+    assert!(settled.detail.contains("Sample-ratio mismatch"));
+}
+
+#[test]
+fn families_guardrail_excludes_live_no_pr_family_and_counts_it_once_terminal() {
+    let mut settled = family(TREATMENT, 0);
+    settled.runs = vec![run("settled-filed".into(), 100)];
+    settled.runs[0].pipeline_stage = Some("filed_work".into());
+    settled.post_merge_runs.clear();
+    settled.has_terminal_execution = true;
+
+    let live_no_pr = FamilyOutcomeRecord::builder()
+        .family_root("live-no-pr")
+        .first_driver("claude")
+        .exclusion("no_pr")
+        .launch_arms(vec![RecordedLaunchArm::Arm(TREATMENT.into())])
+        .has_terminal_execution(false)
+        .merged(false)
+        .revisions(0)
+        .review_batches(0)
+        .findings(0)
+        .followups(0)
+        .runs(Vec::new())
+        .build();
+
+    let mut families = vec![settled, live_no_pr];
+    let options = ExperimentOutcomesOptions {
+        experiment: Some("slim_worker_brief"),
+        guardrail: Some(boss_feature_flags::GuardrailSample::Families),
+        since_epoch_s: Some(0),
+        until_epoch_s: Some(1_000),
+        ..Default::default()
+    };
+
+    let live_arm = &super::super::build_experiment_outcomes_with_options(&families, &options)
+        .health
+        .unwrap()
+        .overall
+        .arms[0];
+    assert_eq!(live_arm.guardrail_projection.as_ref().unwrap().observed, 1);
+
+    families[1].has_terminal_execution = true;
+    let settled_arm = &super::super::build_experiment_outcomes_with_options(&families, &options)
+        .health
+        .unwrap()
+        .overall
+        .arms[0];
+    assert_eq!(settled_arm.guardrail_projection.as_ref().unwrap().observed, 2);
+}

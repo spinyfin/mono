@@ -346,6 +346,12 @@ pub struct FamilyOutcomeRecord {
     /// experiment is being read, or when no execution launched before merge.
     #[builder(default)]
     pub launch_arms: Vec<RecordedLaunchArm>,
+    /// Whether at least one launched execution of the family up to merge has
+    /// reached a terminal execution status. Populated for every family root
+    /// (including excluded `no_pr` / `deleted` families whose run rows are not
+    /// loaded) when reading experiment outcomes.
+    #[builder(default)]
+    pub has_terminal_execution: bool,
     /// The PR has merged.
     pub merged: bool,
     /// Epoch seconds of the family's merge (`pr_family_outcomes.merged_at`).
