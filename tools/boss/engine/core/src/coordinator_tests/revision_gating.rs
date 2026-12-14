@@ -2073,6 +2073,206 @@ async fn workspace_state_spawn_failure_triage_redispatches_to_another_workspace_
     assert_eq!(after.cube_workspace_id.as_deref(), Some("isse-agent-003"));
 }
 
+/// Repeated pre-start spawn failures on a single defective workspace activate
+/// `PreStartStreakTracker` (threshold = 2) because the tracker is keyed by
+/// `(driver, worker_kind)` without workspace ID. The first workspace-excluding
+/// retry must still succeed despite that active same-workspace streak, dispatch
+/// onto a healthy workspace with `--exclude`, and clear the streak on spawn.
+#[tokio::test]
+async fn workspace_state_spawn_failure_retries_despite_same_workspace_streak_and_clears_alert() {
+    use boss_execution_contracts::StreakKey;
+    use boss_protocol::{GatekeeperResolution, OperatorAnswerType, OperatorQuestion};
+    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    seed_local_claude_driver(&db);
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Same-workspace streak chore");
+    db.reconcile_product_executions(&product.id).unwrap();
+    let failed_exec = db.list_executions(Some(&chore.id)).unwrap().pop().unwrap();
+
+    // Two pre-start spawn failures on the same bad workspace activate the streak.
+    let mut last_failed_exec_id = failed_exec.id.clone();
+    for attempt in 1..=2 {
+        let exec_id = if attempt == 1 {
+            failed_exec.id.clone()
+        } else {
+            db.create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Ready)
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap()
+            .id
+        };
+        let (_, bad_run) = db
+            .start_execution_run(
+                &exec_id,
+                "worker-0",
+                "isse",
+                &format!("lease-bad-{attempt}"),
+                "isse-agent-002",
+                "/workspaces/isse-agent-002",
+            )
+            .unwrap();
+        db.finish_execution_run(
+            crate::work::FinishExecutionRunInput::builder()
+                .execution_id(&exec_id)
+                .run_id(&bad_run.id)
+                .execution_status(ExecutionStatus::Failed)
+                .run_status("failed")
+                .error_text("foreign workspace Kiro directory isse-agent-002/.kiro/agents")
+                .increment_pre_start_failure_count(true)
+                .record_last_error(true)
+                .build(),
+        )
+        .unwrap();
+        assert!(
+            db.claim_execution_workspace_release(&exec_id, &format!("lease-bad-{attempt}"))
+                .unwrap()
+        );
+        last_failed_exec_id = exec_id;
+    }
+
+    let cube = Arc::new(FakeCubeClient::default().with_next_workspace_id("isse-agent-003"));
+    let runner = Arc::new(FakeExecutionRunner::default());
+    let coordinator = Arc::new(ExecutionCoordinator::new(
+        db.clone(),
+        WorkerPool::new(1),
+        cube.clone(),
+        runner,
+    ));
+
+    // Mirror the two same-workspace pre-start failures in PreStartStreakTracker so
+    // `driver_spawn_failure_streak` is already active before the first retry.
+    let streak_key = StreakKey::for_execution(Some("claude"), &ExecutionKind::ChoreImplementation);
+    for attempt in 1..=2 {
+        coordinator.pre_start_streaks().record_failure(
+            streak_key.clone(),
+            &last_failed_exec_id,
+            "foreign workspace Kiro directory isse-agent-002/.kiro/agents",
+            1_700_000_000 + attempt,
+        );
+    }
+    assert_eq!(
+        coordinator.pre_start_streaks().active_alerts().len(),
+        1,
+        "precondition: two same-workspace failures must activate driver_spawn_failure_streak"
+    );
+
+    // Progression raises a Yes/No card with bound `yes=start <chore.id>`.
+    let prog_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url("git@github.com:spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    db.start_execution_run(
+        &prog_exec.id,
+        "prog-w",
+        "prog-s",
+        "prog-lease",
+        "prog-ws",
+        "/tmp/prog-ws",
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET progression_neighbourhood = ?2 WHERE id = ?1",
+            rusqlite::params![&prog_exec.id, serde_json::json!([chore.id]).to_string()],
+        )
+        .unwrap();
+    let question = OperatorQuestion {
+        text: "Retry the job on a different workspace?".to_owned(),
+        explanation:
+            "Context:\nisse-agent-002 failed twice.\n\nYes:\nRetry.\n\nNo:\nStay blocked.\n\nRecommendation:\nRetry."
+                .to_owned(),
+        answer_type: OperatorAnswerType::YesNo,
+    };
+    let mut payload = serde_json::to_value(boss_protocol::RunDoneProposalPayload {
+        outcome: boss_protocol::RunDoneOutcome::Blocked,
+        summary: "Blocked on leftover .kiro/agents in isse-agent-002".to_owned(),
+        question: Some(question),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    payload["criterion"] = serde_json::json!("2");
+    payload["answer_actions"] = serde_json::json!([
+        {"answer": "yes", "action": {"kind": "start", "item": chore.id}}
+    ]);
+    db.submit_worker_proposal_with_apply_flags(
+        crate::work::SubmitWorkerProposalInput {
+            execution_id: &prog_exec.id,
+            work_item_id: &chore.id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: &payload.to_string(),
+            idempotency_key: "ws-same-streak",
+        },
+        crate::work::ProposalApplyFlags {
+            background_coordinator: true,
+            ..crate::work::ProposalApplyFlags::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("bg-session"))
+        .unwrap()
+        .unwrap();
+
+    let outcome = boss_protocol::GatekeeperOutcome {
+        situation: "Two spawn failures on isse-agent-002 activated the streak.".to_owned(),
+        decision: "Perform the first workspace-excluding retry onto a different workspace.".to_owned(),
+        reason: "Both failures happened on isse-agent-002; no healthy workspace has been tried yet.".to_owned(),
+        actions: vec!["Excluded isse-agent-002 and re-queued execution.".to_owned()],
+    };
+    db.resolve_structured_gatekeeper_event(
+        &GatekeeperBinding {
+            event_id: event.id.clone(),
+            spawn_token: "bg-session".into(),
+        },
+        &outcome,
+        GatekeeperResolution::RetryWorkspace {
+            exclude_workspace_id: "isse-agent-002".to_owned(),
+            reason: "foreign workspace Kiro directory isse-agent-002/.kiro/agents".to_owned(),
+        },
+    )
+    .unwrap();
+
+    let retried_exec = db.latest_execution_for_work_item(&chore.id).unwrap().unwrap();
+    assert_eq!(retried_exec.status, ExecutionStatus::Ready);
+
+    let mut streak_rx = coordinator.pre_start_streaks().subscribe();
+    coordinator.kick();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !coordinator.pre_start_streaks().active_alerts().is_empty() {
+            streak_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("successful spawn on healthy workspace must clear the same-workspace streak alert");
+
+    let calls = cube.lease_calls.lock().await;
+    assert!(!calls.is_empty(), "expected cube lease call for retried execution");
+    assert!(
+        calls[0].4.iter().any(|id| id == "isse-agent-002"),
+        "retried lease call must pass --exclude isse-agent-002; got {:?}",
+        calls[0].4
+    );
+    let after = db.get_execution(&retried_exec.id).unwrap();
+    assert_eq!(after.cube_workspace_id.as_deref(), Some("isse-agent-003"));
+}
+
 /// Two revision writers on the same PR never run concurrently even when the
 /// worker pool has spare capacity and both executions are `ready`; once the
 /// first writer pushes and reaches `in_review`, the second writer dispatches.

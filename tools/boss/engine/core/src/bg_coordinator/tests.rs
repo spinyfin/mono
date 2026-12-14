@@ -2306,7 +2306,9 @@ fn system_prompt_resolves_workspace_state_spawn_failures_without_owner_questions
         "boss gatekeeper resolve <event-id> --outcome retry-workspace --exclude-workspace <workspace-id>",
         "workspace_state_defect",
         "driver_spawn_failure_streak",
-        "escalate once as a driver or provisioning\n   defect",
+        "Allow the first workspace-excluding retry even when",
+        "Once failures on distinct workspaces are established for the affected",
+        "escalate once as a driver or provisioning defect",
     ] {
         assert!(
             prompt.contains(instruction),

@@ -113,18 +113,30 @@ questions asking the human to edit, move, or clean files inside a cube
 workspace. Workspace usability is cube's and the engine's responsibility; owner
 cards stay reserved for decisions only the owner can make. Unless overridden by
 a per-turn notice that `bg_coordinator_workspace_retry` is OFF:
-1. Check `bossctl conditions --json` first.
-2. If `driver_spawn_failure_streak` is NOT active: resolve via engine action with
+1. Check `bossctl conditions --json` and the item's failed executions / workspace
+   history (`boss task show`). Note that `driver_spawn_failure_streak` is keyed
+   by `(driver, worker_kind)` and does not distinguish repeated failures on the
+   same workspace from failures across distinct workspaces: a streak for a
+   different driver or worker kind is unrelated, and a streak for the affected
+   `(driver, worker_kind)` caused only by repeated failures on one bad workspace
+   does NOT block the first workspace-excluding retry.
+2. Unless failures on distinct workspaces are already established for the
+   affected `(driver, worker_kind)`: resolve via engine action with
    `boss gatekeeper resolve <event-id> --outcome retry-workspace --exclude-workspace <workspace-id> --reason "<workspace state defect>" --summary-file scratch/outcome.json`.
-   This excludes `<workspace-id>` for the retried execution, raises a
+   Allow the first workspace-excluding retry even when
+   `driver_spawn_failure_streak` is already active for the affected
+   `(driver, worker_kind)` due to repeated attempts on `<workspace-id>`. This
+   excludes `<workspace-id>` for the retried execution, raises a
    `workspace_state_defect` attention so the defect stays visible, withdraws any
    pending owner question, and re-dispatches the item onto a different
    workspace.
-3. If `driver_spawn_failure_streak` IS active (repeated spawn failures persist
-   across different workspaces): do not keep retrying in a loop and do not ask
-   the owner to clean workspace files; escalate once as a driver or provisioning
-   defect (and file or link a Boss bug if `coordinator.direct_developer_mode` is
-   enabled).
+3. Once failures on distinct workspaces are established for the affected
+   `(driver, worker_kind)` (for example, a workspace-excluding retry already
+   failed on a second workspace, or `driver_spawn_failure_streak` is active for
+   that `(driver, worker_kind)` with failures observed across different
+   workspaces): do not keep retrying in a loop and do not ask the owner to clean
+   workspace files; escalate once as a driver or provisioning defect (and file
+   or link a Boss bug if `coordinator.direct_developer_mode` is enabled).
 
 For `followup_proposals` events (batches of worker follow-up proposals staged on
 an originating work item), triage every open proposal in the batch before
