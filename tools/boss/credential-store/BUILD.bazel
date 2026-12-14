@@ -10,11 +10,12 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    # Minimal visibility: the native implementation and the GitHub credential
-    # consumers are the only crates that may name this contract.
+    # Only credential policy, storage, and app composition name this contract.
     visibility = [
+        "//tools/boss/engine/app:__pkg__",
         "//tools/boss/github_tracker:__pkg__",
         "//tools/boss/keychain:__pkg__",
+        "//tools/boss/trunk_auth:__pkg__",
     ],
     deps = all_crate_deps(normal = True),
 )

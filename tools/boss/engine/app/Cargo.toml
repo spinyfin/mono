@@ -21,7 +21,7 @@ boss-engine-comment-classifier = { path = "../comment-classifier" }
 boss-gh-telemetry = { path = "../../gh_telemetry" }
 boss-github = { path = "../../github" }
 boss-http-retry = { path = "../../http_retry" }
-boss-keychain = { path = "../../keychain" }
+boss-credential-store = { path = "../../credential-store" }
 boss-trunk-auth = { path = "../../trunk_auth" }
 boss-trunk-client = { path = "../../trunk_client" }
 boss-transcript-markdown = { path = "../transcript-markdown" }

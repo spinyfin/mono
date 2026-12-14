@@ -10,6 +10,8 @@ path = "src/facade.rs"
 test-support = ["boss-engine-runtime/test-support"]
 
 [dependencies]
+boss-keychain = { path = "../../keychain" }
+boss-trunk-auth = { path = "../../trunk_auth" }
 boss-engine-app = { path = "../app" }
 boss-engine-runtime = { path = "runtime" }
 anyhow = { workspace = true }

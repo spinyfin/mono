@@ -1,17 +1,16 @@
 //! Shared OS-keychain-backed secret storage: macOS Data Protection Keychain
-//! in release builds, a 0600-mode file fallback in ad-hoc dev builds, and a
-//! plain `keyring` backend on other platforms.
+//! when the process has its entitlement, a 0600-mode file fallback otherwise,
+//! and a plain `keyring` backend on other platforms.
 //!
 //! This crate owns *storage* only — callers decide what to store (a raw
 //! token string, a JSON-serialized record, etc.) via [`KeychainStore::get_raw`]
 //! / [`KeychainStore::set_raw`]. [`KeystoreBackend`] is exposed so tests can
 //! inject an in-memory fake instead of touching the real keychain.
 //!
-//! Runtime and GitHub tracker code must stay on the `boss_credential_store`
-//! contract; only the app composition root and the Trunk token store
-//! (`boss_trunk_auth`) depend on this native implementation. A source change
-//! in this crate is a native leaf: it must not appear in runtime,
-//! runtime_test_support, or engine_lib_test compile inputs.
+//! Runtime, app, GitHub, and Trunk policy stay on the `boss_credential_store`
+//! contract. The thin engine facade constructs this native implementation.
+//! A source change in this crate is a native leaf: it must not appear in
+//! runtime, runtime_test_support, or engine_lib_test compile inputs.
 
 pub use boss_credential_store::{CredentialStore, CredentialStoreError};
 
@@ -22,6 +21,7 @@ pub type TokenStoreError = CredentialStoreError;
 pub use boss_credential_store::CredentialStore as KeystoreBackend;
 
 fn keychain_error(error: keyring::Error) -> CredentialStoreError {
+    // Preserve native diagnostics behind the contract without exposing a native error type.
     CredentialStoreError::with_source(format!("keychain error: {error}"), error)
 }
 
@@ -124,7 +124,7 @@ mod macos_backends {
     }
 
     /// Returns `true` when the `keychain-access-groups` entitlement is present
-    /// in the running process (i.e. this is a Developer ID release build).
+    /// in the running process. Signing alone does not grant the entitlement.
     ///
     /// Mirrors `APIKeyStore.dataProtectionKeychainAvailable()` in the Swift app.
     pub(super) fn data_protection_keychain_available() -> bool {
