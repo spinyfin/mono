@@ -5,7 +5,7 @@ use boss_work_db::deferred_scope_owner_gate::{
 };
 
 #[tokio::test]
-async fn major_deferred_scope_flag_defaults_on_and_kill_switch_restores_followup_at_runtime() {
+async fn major_deferred_scope_flag_defaults_on_and_kill_switch_restores_candidate_routing_at_runtime() {
     let spec = boss_feature_flags::REGISTRY
         .iter()
         .find(|spec| spec.name == MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG)
@@ -25,6 +25,7 @@ async fn major_deferred_scope_flag_defaults_on_and_kill_switch_restores_followup
             &fx,
             ProposalKind::DeferredScope,
             json!({
+                "category": "later",
                 "summary": "97 of 102 comparison slots remain unfilled",
                 "reason": "revises the two-per-skill coverage requirement",
             }),
@@ -71,8 +72,8 @@ async fn major_deferred_scope_flag_defaults_on_and_kill_switch_restores_followup
         .collect();
     assert!(followups_before.is_empty(), "no automatic follow-up when gate is ON");
 
-    // Flip the runtime kill switch OFF and verify a new major deferral restores
-    // today's automatic follow-up creation without restarting the engine.
+    // Flip the owner gate OFF and verify later work reaches candidate review
+    // without restarting the engine or automatically creating a task.
     fx.server_state
         .feature_flags
         .set(MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG, false)
@@ -82,6 +83,7 @@ async fn major_deferred_scope_flag_defaults_on_and_kill_switch_restores_followup
             &fx,
             ProposalKind::DeferredScope,
             json!({
+                "category": "later",
                 "summary": "90 of 100 entries deferred",
                 "reason": "kill switch test",
             }),
@@ -101,13 +103,14 @@ async fn major_deferred_scope_flag_defaults_on_and_kill_switch_restores_followup
                 .starts_with(boss_protocol::CREATED_VIA_DEFERRED_SCOPE_PREFIX)
         })
         .collect();
-    assert_eq!(
-        followups_after.len(),
-        1,
-        "flipping the kill switch off at runtime must restore automatic follow-up creation"
-    );
-    assert_eq!(
-        flag_off_proposal.applied_ref.as_deref(),
-        Some(followups_after[0].id.as_str())
-    );
+    assert!(followups_after.is_empty(), "later work must not auto-create a task");
+    let candidate_id = flag_off_proposal.applied_ref.expect("candidate reference");
+    let candidate = fx
+        .server_state
+        .work_db
+        .get_candidate(&candidate_id)
+        .unwrap()
+        .expect("later declaration must be stored for candidate review");
+    assert_eq!(candidate.state, "unreviewed");
+    assert_eq!(candidate.name, "Deferred: 90 of 100 entries deferred");
 }
