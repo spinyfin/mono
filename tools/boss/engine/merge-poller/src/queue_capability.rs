@@ -150,7 +150,7 @@ impl CommandMergeProbe {
 }
 
 /// Whether `$branch` of `$owner/$repo` has a GitHub merge queue.
-pub(crate) const MERGE_QUEUE_CAPABILITY_QUERY: &str = "query($owner:String!,$repo:String!,$branch:String!) { rateLimit { cost limit remaining resetAt } repository(owner:$owner,name:$repo) { mergeQueue(branch:$branch) { id } } }";
+pub(crate) const MERGE_QUEUE_CAPABILITY_QUERY: &str = "query($owner:String!,$repo:String!,$branch:String!) { rateLimit { cost limit remaining used resetAt } repository(owner:$owner,name:$repo) { mergeQueue(branch:$branch) { id } } }";
 
 pub(crate) fn parse_capability(body: &serde_json::Value) -> Option<bool> {
     if body

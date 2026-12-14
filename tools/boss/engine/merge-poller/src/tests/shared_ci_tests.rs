@@ -875,10 +875,6 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
             }
 
             let is_full = query_arg.contains("statusCheckRollup");
-            assert!(
-                !query_arg.contains("__typename isRequired"),
-                "union selection regression in benchmark query"
-            );
             let grouped = extract_aliased_repos_and_prs(query_arg);
             let total_prs: usize = grouped.iter().map(|(_, _, _, prs)| prs.len()).sum();
             let cost = if is_full {
@@ -1057,7 +1053,8 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
     command_probe.test_runner = Some(probe_runner);
     let command_probe = Arc::new(command_probe);
     let ci_service = CiObservations::default();
-    let ci_interests: Vec<_> = (42..=47).map(|n| ci_service.subscribe(&url_for(n))).collect();
+    let mut pr42_interest = Some(ci_service.subscribe(&url_for(42)));
+    let _ongoing_ci_interests: Vec<_> = (43..=47).map(|n| ci_service.subscribe(&url_for(n))).collect();
     let probe = CiObservationProbe::new(command_probe.clone(), ci_service.clone());
     let publisher = RecordingPublisher::default();
     let state = PassState::default();
@@ -1140,9 +1137,13 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
                     pr54_detected_at = Some(tokio::time::Instant::now() - pr54_merged_at);
                 }
                 if pr42_ci_settled_at.is_none()
-                    && matches!(ci_interests[0].current("head-42"), CiReading::Observed(ref obs) if obs.result.as_ref().is_ok_and(|c| c.settled()))
+                    && pr42_interest
+                        .as_ref()
+                        .is_some_and(|i| matches!(i.current("head-42"), CiReading::Observed(ref obs) if obs.result.as_ref().is_ok_and(|c| c.settled())))
                 {
                     pr42_ci_settled_at = Some(tokio::time::Instant::now() - pr42_green_at);
+                    // Drop the subscriber handle once CI settles, matching a worker finishing its CI wait.
+                    pr42_interest = None;
                 }
 
                 if step < 720 {
@@ -1165,24 +1166,24 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
         })
         .await;
 
-    // Pre-fix baseline simulation over the exact same 85-PR fixture and 3,600s virtual clock:
-    // Executes the pre-PR behaviour step-by-step on the same 5-second clock (720 ticks)
-    // and records both API call/unit/error counts and actual merge/CI detection latencies:
-    // - Full sweeps every 60s: broken union-selection query triggers recursive bisection
-    //   (`2*K - 1` failed GraphQL calls per chunk) -> `K` per-PR `gh pr view` CLI fallbacks
-    //   (1 hidden GraphQL unit each; PR 60 in `locked-org` fails CLI too; PR 57 `NOT_FOUND`
-    //   retires on pass 0 via CLI 404) + `pr_merge_queue_entry` GraphQL per open PR.
-    // - PR 58 (`stranded_blocked` already merged) and PR 59 (`human_driven` closed unmerged)
-    //   stay in Full every pass; `locked-org/secret` capability lookup has no failure backoff.
+    // Post-#4819 `main` baseline simulation over the exact same 85-PR fixture and 3,600s virtual clock:
+    // `#4819` already fixed the `StatusCheckRollupContext` union `isRequired` selection and rejected-query
+    // bisection on `main`, so batched GraphQL queries execute without bisection. What remained on `main`
+    // before this PR:
+    // - Full sweeps every 60s: partial-batch `NOT_FOUND` (PR 57 on pass 0) and `FORBIDDEN` (PR 60 in
+    //   `locked-org/secret` on every pass, with no per-URL backoff) make that chunk exit non-zero
+    //   (where `GhCallTimer` dropped `rateLimit.cost`) and spawn per-PR `gh pr view` CLI fallbacks.
+    // - PR 58 (`stranded_blocked` already merged) never retires, and PR 59 (`human_driven` closed
+    //   unmerged) stays in `Full` every pass instead of demoting to `Shallow`.
     // - Adaptive wakes: uncoalesced 40s `PrPollSchedule` (`Hot` for all 15 active PRs:
     //   6 subscribed CI + 6 unsubscribed CI + 3 queued) AND separate `CiObservations` wakes
-    //   (30s -> 60s -> 120s -> 240s exponential cadence for the 6 subscribed PRs).
-    // - `merge_poller.merge_queue`: queries all active mono PRs on every full pass and every
-    //   adaptive/CI batch without idle-unchanged throttling.
+    //   (30s -> 60s -> 120s -> 240s while in-flight; 30s once PR 42 settles at t = 195s).
+    // - `merge_poller.merge_queue`: queries all active mono `in_review` PRs on every full pass and
+    //   every adaptive/CI batch without idle-unchanged throttling or non-merging CI-wake filtering.
     let mut before_sweep = BucketStats::default();
     let mut before_sweep_cli = BucketStats::default();
     let mut before_adaptive = BucketStats::default();
-    let mut before_adaptive_cli = BucketStats::default();
+    let before_adaptive_cli = BucketStats::default();
     let mut before_mq = BucketStats::default();
 
     let mut before_pr54_merged_detected_at: Option<Duration> = None;
@@ -1190,7 +1191,7 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
     let mut before_pr57_retired = false;
     let mut before_next_adaptive_at: u64 = 40;
     let mut before_ci_interval: u64 = 30;
-    let mut before_next_ci_at: u64 = 30;
+    let mut before_next_ci_at: u64 = 0;
     let mut before_pr42_settled = false;
 
     for step in 0..=720_u64 {
@@ -1207,59 +1208,69 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
             if before_pr54_merged_detected_at.is_some() {
                 active_full -= 1;
             }
-            // Chunk into 25-PR batches and run recursive bisection + CLI fallback + merge-queue entry query.
+            // Chunk into 25-PR GraphQL batches (`((4 * chunk_len) / 100).max(1)` units/chunk).
+            // The chunk carrying PR 60 (and PR 57 on pass 0) returns partial `errors` (non-zero exit,
+            // previously unrecorded by `GhCallTimer`) and triggers per-PR `gh pr view` CLI fallbacks.
             let mut remaining = active_full;
             let mut pr57_in_pass = !before_pr57_retired;
             let mut pr60_in_pass = true;
             while remaining > 0 {
                 let chunk_len = remaining.min(25);
                 remaining -= chunk_len;
-                let bisect_errors = 2 * chunk_len - 1;
-                before_sweep.calls += bisect_errors;
-                before_sweep.errors += bisect_errors;
-                before_sweep_cli.calls += chunk_len;
-                before_sweep_cli.hidden_cli_units += chunk_len;
-                let mut cli_errs = 0_u64;
-                if pr60_in_pass {
-                    cli_errs += 1;
+                let chunk_cost = ((4 * chunk_len) / 100).max(1);
+                let mut cli_fallbacks = 0_u64;
+                if pr60_in_pass && remaining == 0 {
+                    cli_fallbacks += 1;
                     pr60_in_pass = false;
                 }
-                if pr57_in_pass {
-                    cli_errs += 1;
+                if pr57_in_pass && remaining == 0 {
+                    cli_fallbacks += 1;
                     pr57_in_pass = false;
                 }
-                before_sweep_cli.errors += cli_errs;
-                let cli_ok = chunk_len.saturating_sub(cli_errs);
-                before_sweep.calls += cli_ok;
-                before_sweep.units += cli_ok;
+                before_sweep.calls += 1;
+                if cli_fallbacks > 0 {
+                    before_sweep.errors += 1;
+                    before_sweep.hidden_cli_units += chunk_cost;
+                    before_sweep_cli.calls += cli_fallbacks;
+                    before_sweep_cli.hidden_cli_units += cli_fallbacks;
+                    before_sweep_cli.errors += cli_fallbacks;
+                } else {
+                    before_sweep.units += chunk_cost;
+                }
             }
             before_pr57_retired = true;
             if pr54_merged && before_pr54_merged_detected_at.is_none() {
                 before_pr54_merged_detected_at = Some(Duration::from_secs(elapsed_secs - 135));
             }
-            if pr42_green && before_pr42_ci_settled_at.is_none() {
-                before_pr42_ci_settled_at = Some(Duration::from_secs(elapsed_secs - 195));
-                before_pr42_settled = true;
+            // `CiObservationProbe` claims and publishes during a sweep only when `elapsed_secs >= due`.
+            if elapsed_secs >= before_next_ci_at {
+                if pr42_green && before_pr42_ci_settled_at.is_none() {
+                    before_pr42_ci_settled_at = Some(Duration::from_secs(elapsed_secs - 195));
+                    before_pr42_settled = true;
+                }
+                if pass_idx > 0 {
+                    before_ci_interval = (before_ci_interval * 2).min(240);
+                }
+                before_next_ci_at = elapsed_secs + before_ci_interval;
             }
-            // `locked-org/secret` cold-cache capability failure had no backoff -> 1 failed GraphQL call/pass;
             // `spinyfin/mono` capability cached every 5m + 1 shallow batch for 25 archived PRs every 5m.
-            before_sweep.calls += 1;
-            before_sweep.errors += 1;
             if pass_idx % 5 == 0 {
                 before_sweep.calls += 2;
                 before_sweep.units += 2;
             }
-            // Unthrottled dequeue timeline query for all open mono PRs (excluding PR 60 locked-org).
-            let mq_prs = active_full.saturating_sub(1);
-            let mq_chunks = mq_prs.div_ceil(25);
-            before_mq.calls += mq_chunks;
-            before_mq.units += ((21 * mq_prs) / 100).max(mq_chunks);
-            // Sweep resets next adaptive Hot timer to +40s and updates CiObservations.
-            before_next_adaptive_at = elapsed_secs + 40;
-            before_next_ci_at = elapsed_secs + before_ci_interval;
-            before_ci_interval = (before_ci_interval * 2).min(240);
+            // Unthrottled dequeue timeline query for all active mono `in_review` PRs
+            // (excluding PR 58 `stranded_blocked` and PR 60 `locked-org`).
+            let mq_prs = active_full.saturating_sub(2);
+            let mut mq_rem = mq_prs;
+            while mq_rem > 0 {
+                let c = mq_rem.min(25);
+                mq_rem -= c;
+                before_mq.calls += 1;
+                before_mq.units += ((21 * c) / 100).max(1);
+            }
         } else {
             // Uncoalesced `PrPollSchedule` Hot wake (40s) for all 15 Hot PRs (6 subscribed CI + 6 unsubscribed CI + 3 queued).
+            // Note: `service.claim` only publishes to `CiObservations` when `elapsed_secs >= before_next_ci_at`.
             if elapsed_secs >= before_next_adaptive_at {
                 let mut hot_count = 15_u64;
                 if before_pr54_merged_detected_at.is_some() {
@@ -1268,40 +1279,38 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
                 if before_pr42_settled {
                     hot_count -= 1;
                 }
-                let bisect_errors = 2 * hot_count - 1;
-                before_adaptive.calls += bisect_errors + hot_count;
-                before_adaptive.errors += bisect_errors;
-                before_adaptive.units += hot_count;
-                before_adaptive_cli.calls += hot_count;
-                before_adaptive_cli.hidden_cli_units += hot_count;
+                let cost = ((4 * hot_count) / 100).max(1);
+                before_adaptive.calls += 1;
+                before_adaptive.units += cost;
                 before_mq.calls += 1;
                 before_mq.units += ((21 * hot_count) / 100).max(1);
                 if pr54_merged && before_pr54_merged_detected_at.is_none() {
                     before_pr54_merged_detected_at = Some(Duration::from_secs(elapsed_secs - 135));
                 }
-                if pr42_green && before_pr42_ci_settled_at.is_none() {
-                    before_pr42_ci_settled_at = Some(Duration::from_secs(elapsed_secs - 195));
-                    before_pr42_settled = true;
+                if elapsed_secs >= before_next_ci_at {
+                    if pr42_green && before_pr42_ci_settled_at.is_none() {
+                        before_pr42_ci_settled_at = Some(Duration::from_secs(elapsed_secs - 195));
+                        before_pr42_settled = true;
+                    }
+                    before_ci_interval = (before_ci_interval * 2).min(240);
+                    before_next_ci_at = elapsed_secs + before_ci_interval;
                 }
-                before_next_adaptive_at = elapsed_secs + 40;
+                before_next_adaptive_at += 40;
             }
-            // Separate uncoalesced `CiObservations` wake for the 6 subscribed PRs.
+            // Separate uncoalesced `CiObservations` wake for due subscribed PRs (6 before PR 42 settles, 5 ongoing after).
             if elapsed_secs >= before_next_ci_at {
-                let ci_count = 6_u64;
-                let bisect_errors = 2 * ci_count - 1;
-                before_adaptive.calls += bisect_errors + ci_count;
-                before_adaptive.errors += bisect_errors;
-                before_adaptive.units += ci_count;
-                before_adaptive_cli.calls += ci_count;
-                before_adaptive_cli.hidden_cli_units += ci_count;
+                let ci_count = if before_pr42_settled { 5_u64 } else { 6_u64 };
+                let cost = ((4 * ci_count) / 100).max(1);
+                before_adaptive.calls += 1;
+                before_adaptive.units += cost;
                 before_mq.calls += 1;
                 before_mq.units += ((21 * ci_count) / 100).max(1);
                 if pr42_green && before_pr42_ci_settled_at.is_none() {
                     before_pr42_ci_settled_at = Some(Duration::from_secs(elapsed_secs - 195));
                     before_pr42_settled = true;
                 }
-                before_next_ci_at = elapsed_secs + before_ci_interval;
                 before_ci_interval = (before_ci_interval * 2).min(240);
+                before_next_ci_at = elapsed_secs + before_ci_interval;
             }
         }
     }
@@ -1342,15 +1351,22 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
         }
     };
 
+    let before_total_units = before_sweep.units
+        + before_sweep.hidden_cli_units
+        + before_sweep_cli.hidden_cli_units
+        + before_adaptive.units
+        + before_adaptive_cli.hidden_cli_units
+        + before_mq.units;
+    let after_total_units = after_sweep.units + after_adaptive.units + after_mq.units;
     eprintln!(
-        "\n=== 85-PR Representative 1-Hour Load Benchmark (Simulated Before vs After) ===\n\
-         BEFORE:\n\
-         - merge_poller.sweep (graphql): calls={}, recorded_units/hr={}, errors={} ({:.1}%)\n\
+        "\n=== 85-PR Representative 1-Hour Load Benchmark (Post-#4819 main vs After) ===\n\
+         BEFORE (post-#4819 main):\n\
+         - merge_poller.sweep (graphql): calls={}, recorded_units/hr={}, unrecorded_partial_units/hr={}, errors={} ({:.1}%)\n\
          - merge_poller.sweep (cli):     calls={}, hidden_graphql_units/hr={}, errors={} ({:.1}%)\n\
          - merge_poller.adaptive (gql):  calls={}, recorded_units/hr={}, errors={} ({:.1}%)\n\
          - merge_poller.adaptive (cli):  calls={}, hidden_graphql_units/hr={}, errors={} ({:.1}%)\n\
          - merge_poller.merge_queue:     calls={}, recorded_units/hr={}, errors={} ({:.1}%)\n\
-         - TOTAL GraphQL units/hr (recorded + hidden CLI): {}\n\
+         - TOTAL GraphQL units/hr (recorded + unrecorded/CLI): {}\n\
          - Detection latency: merge={}s (queued Hot PR 54), shared-CI={}s (subscribed PR 42)\n\
          AFTER:\n\
          - merge_poller.sweep (graphql): calls={}, units/hr={}, errors={} ({:.2}%)\n\
@@ -1362,6 +1378,7 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
          - Detection latency: merge={}s (delta={}s), shared-CI={}s (delta={}s)\n",
         before_sweep.calls,
         before_sweep.units,
+        before_sweep.hidden_cli_units,
         before_sweep.errors,
         pct(before_sweep.errors, before_sweep.calls),
         before_sweep_cli.calls,
@@ -1380,11 +1397,7 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
         before_mq.units,
         before_mq.errors,
         pct(before_mq.errors, before_mq.calls),
-        before_sweep.units
-            + before_sweep_cli.hidden_cli_units
-            + before_adaptive.units
-            + before_adaptive_cli.hidden_cli_units
-            + before_mq.units,
+        before_total_units,
         before_merge_latency.as_secs(),
         before_ci_latency.as_secs(),
         after_sweep.calls,
@@ -1405,7 +1418,7 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
         after_mq.units,
         after_mq.errors,
         pct(after_mq.errors, after_mq.calls),
-        after_sweep.units + after_adaptive.units + after_mq.units,
+        after_total_units,
         merge_latency.as_secs(),
         merge_latency.as_secs() as i64 - before_merge_latency.as_secs() as i64,
         ci_latency.as_secs(),
@@ -1419,21 +1432,15 @@ async fn representative_85_pr_hour_benchmark_before_vs_after() {
     assert_eq!(after_adaptive_cli.calls, 0, "zero adaptive CLI fallbacks");
     assert_eq!(after_adaptive.errors, 0, "zero adaptive GraphQL errors");
     // PR 57 (`NOT_FOUND`) retires on pass 1 (1 partial-batch error); PR 60 (`FORBIDDEN`) backs off
-    // exponentially 5m -> 10m -> 20m -> 40m -> 60m (~4-5 batch checks + 1 cold capability check across 1h).
+    // exponentially 5m -> 10m -> 20m -> 40m -> 60m (~4-5 batch checks across 1h).
     assert!(
         after_sweep.errors <= 12,
         "expected <= 12 backed-off partial-batch errors across 1h, got {}",
         after_sweep.errors
     );
-    let before_total_units = before_sweep.units
-        + before_sweep_cli.hidden_cli_units
-        + before_adaptive.units
-        + before_adaptive_cli.hidden_cli_units
-        + before_mq.units;
-    let after_total_units = after_sweep.units + after_adaptive.units + after_mq.units;
     assert!(
-        after_total_units * 10 < before_total_units,
-        "expected >90% total GraphQL quota reduction: before={before_total_units}, after={after_total_units}"
+        after_total_units * 2 < before_total_units,
+        "expected >50% further GraphQL quota reduction on top of #4819: before={before_total_units}, after={after_total_units}"
     );
     assert!(
         merge_latency <= before_merge_latency,

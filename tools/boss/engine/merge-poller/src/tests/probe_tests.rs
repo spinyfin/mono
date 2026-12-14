@@ -1645,64 +1645,10 @@ async fn command_merge_probe_is_pr_behind_base_fast_paths_behind_and_falls_back_
 }
 
 #[test]
-fn full_and_paginated_rollup_queries_scope_is_required_to_member_fragments_with_pr_number() {
-    let urls = vec![
-        "https://github.com/spinyfin/mono/pull/4798".to_owned(),
-        "https://github.com/spinyfin/mono/pull/4799".to_owned(),
-    ];
-    let parsed = HashMap::from([
-        (urls[0].clone(), ("spinyfin".to_owned(), "mono".to_owned(), 4798)),
-        (urls[1].clone(), ("spinyfin".to_owned(), "mono".to_owned(), 4799)),
-    ]);
-
-    let (batch_query, _) = build_batch_query(&urls, &parsed, PR_PROBE_FIELDS);
-    assert!(
-        !batch_query.contains("__typename isRequired"),
-        "union StatusCheckRollupContext cannot select bare isRequired: {batch_query}",
-    );
-    assert!(!batch_query.contains(crate::probe::PR_NUMBER_PLACEHOLDER));
-    assert!(batch_query.contains("isRequired(pullRequestNumber: 4798) } ... on StatusContext"));
-    assert!(batch_query.contains("isRequired(pullRequestNumber: 4799) } ... on StatusContext"));
-    boss_github_graphql_schema::validate_query(&batch_query)
-        .unwrap_or_else(|err| panic!("batch query must validate against GitHub schema:\n{err}\nquery: {batch_query}"));
-
-    let cursors = HashMap::from([
-        (urls[0].clone(), "cur-a".to_owned()),
-        (urls[1].clone(), "cur-b".to_owned()),
-    ]);
-    let (page_query, _) = crate::probe::build_context_page_query(&urls, &parsed, &cursors);
-    assert!(!page_query.contains("__typename isRequired"));
-    assert!(!page_query.contains(crate::probe::PR_NUMBER_PLACEHOLDER));
-    assert!(page_query.contains("isRequired(pullRequestNumber: 4798)"));
-    assert!(page_query.contains("isRequired(pullRequestNumber: 4799)"));
-    boss_github_graphql_schema::validate_query(&page_query)
-        .unwrap_or_else(|err| panic!("page query must validate against GitHub schema:\n{err}\nquery: {page_query}"));
-}
-
-#[test]
-fn graphql_error_classifier_covers_all_failure_classes() {
+fn graphql_error_classifier_covers_partial_and_access_failure_classes() {
     use crate::probe::{GraphqlErrorClass, classify_graphql_error_entry};
 
     let alias_map = two_repo_alias_map();
-
-    let union_mismatch = serde_json::json!({
-        "message": "Selections can't be made directly on unions (see selections on StatusCheckRollupContext)",
-        "extensions": { "code": "selectionMismatch", "nodeName": "StatusCheckRollupContext" }
-    });
-    assert_eq!(
-        classify_graphql_error_entry(&union_mismatch, &alias_map),
-        GraphqlErrorClass::MalformedOrAuth
-    );
-
-    let missing_pr_arg = serde_json::json!({
-        "type": "UNPROCESSABLE",
-        "path": ["repo0", "pr0", "commits", "nodes", 0, "commit", "statusCheckRollup", "contexts", "nodes", 0, "isRequired"],
-        "message": "A pull request ID or pull request number is required."
-    });
-    assert_eq!(
-        classify_graphql_error_entry(&missing_pr_arg, &alias_map),
-        GraphqlErrorClass::MalformedOrAuth
-    );
 
     let bad_scopes = serde_json::json!({
         "type": "INSUFFICIENT_SCOPES",
@@ -1710,7 +1656,7 @@ fn graphql_error_classifier_covers_all_failure_classes() {
     });
     assert_eq!(
         classify_graphql_error_entry(&bad_scopes, &alias_map),
-        GraphqlErrorClass::MalformedOrAuth
+        GraphqlErrorClass::Inaccessible
     );
 
     let rate_limited = serde_json::json!({
@@ -1763,59 +1709,15 @@ fn graphql_error_classifier_covers_all_failure_classes() {
 }
 
 #[tokio::test]
-async fn batched_probe_handles_validation_rate_limit_and_partial_errors_without_bisect_or_cli_storms() {
+async fn batched_probe_handles_json_rate_limit_and_partial_errors_without_cli_storms() {
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // 1. Static validation error (`selectionMismatch`) on a 30-PR batch (2 chunks: 25 + 5)
-    // must fail fast in 1 GraphQL call with 0 bisections and 0 `gh pr view` CLI calls.
-    let graphql_calls = Arc::new(AtomicUsize::new(0));
-    let cli_calls = Arc::new(AtomicUsize::new(0));
-    let gql_ref = graphql_calls.clone();
-    let cli_ref = cli_calls.clone();
-    let mut probe = CommandMergeProbe::new();
-    probe.test_runner = Some(Arc::new(move |args| {
-        if args.first().map(String::as_str) == Some("pr") {
-            cli_ref.fetch_add(1, Ordering::SeqCst);
-        } else if args.get(1).map(String::as_str) == Some("graphql") {
-            gql_ref.fetch_add(1, Ordering::SeqCst);
-        }
-        Box::pin(async move {
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(1 << 8),
-                stdout: serde_json::json!({
-                    "errors": [{
-                        "message": "Selections can't be made directly on unions (see selections on StatusCheckRollupContext)",
-                        "extensions": { "code": "selectionMismatch" }
-                    }]
-                })
-                .to_string()
-                .into_bytes(),
-                stderr: b"gh: Selections can't be made directly on unions\n".to_vec(),
-            })
-        })
-    }));
     let thirty_urls: Vec<String> = (1..=30)
         .map(|n| format!("https://github.com/acme/repo/pull/{n}"))
         .collect();
-    let out = probe.probe_batch_via_graphql(&thirty_urls).await;
-    assert_eq!(out.len(), 30);
-    assert_eq!(
-        graphql_calls.load(Ordering::SeqCst),
-        1,
-        "selectionMismatch must not bisect (would be 49 calls/chunk) or send chunk 2"
-    );
-    assert_eq!(
-        cli_calls.load(Ordering::SeqCst),
-        0,
-        "must never spawn gh pr view on validation error"
-    );
-    assert!(out.values().all(|res| {
-        res.as_ref()
-            .is_err_and(|e| crate::probe::is_non_retryable_query_error(e))
-    }));
 
-    // 2. HTTP-200 JSON `RATE_LIMITED` error (empty stderr) must stop immediately without bisecting.
+    // 1. HTTP-200 JSON `RATE_LIMITED` error (empty stderr) must stop immediately without bisecting.
     let rate_calls = Arc::new(AtomicUsize::new(0));
     let rate_ref = rate_calls.clone();
     let mut rate_probe = CommandMergeProbe::new();
@@ -1845,7 +1747,7 @@ async fn batched_probe_handles_validation_rate_limit_and_partial_errors_without_
         })
         .await;
 
-    // 3. Partial-batch response with 1 healthy PR, 1 deleted PR (`NOT_FOUND`), and 1 SAML `FORBIDDEN` repo:
+    // 2. Partial-batch response with 1 healthy PR, 1 deleted PR (`NOT_FOUND`), and 1 SAML `FORBIDDEN` repo:
     // resolves all three directly from the batch response with 0 `gh pr view` CLI calls!
     let partial_cli = Arc::new(AtomicUsize::new(0));
     let partial_cli_ref = partial_cli.clone();

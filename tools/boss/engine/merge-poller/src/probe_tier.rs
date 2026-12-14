@@ -179,7 +179,7 @@ impl ProbeMemory {
         }
         let Some(entry) = self.by_url.get_mut(url) else { return };
         let permanent = crate::probe::is_inaccessible_probe_error(err)
-            || crate::probe::is_non_retryable_query_error(err)
+            || err.starts_with(crate::query_rejection::QUERY_REJECTED)
             || err.contains("not a canonical GitHub PR URL");
         if permanent {
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
