@@ -137,6 +137,7 @@ mod ideas;
 /// Public so `tests/isolation_guard.rs` can drive `IsolationPaths::derive*`
 /// directly.
 pub mod isolation;
+mod kiro_resume;
 mod launch_environment;
 mod live_status;
 mod live_worker_board_projection;
@@ -2340,9 +2341,12 @@ impl ServerState {
             .work_db
             .get_execution(run_id)
             .is_ok_and(|execution| execution.status.is_terminal())
-            && let Err(error) = self.work_db.delete_metadata(&format!("kiro_credit_recovery.{run_id}"))
         {
-            tracing::warn!(run_id, %error, "could not clean settled Kiro recovery");
+            for prefix in ["kiro_credit_recovery", "kiro_pending_resume"] {
+                if let Err(error) = self.work_db.delete_metadata(&format!("{prefix}.{run_id}")) {
+                    tracing::warn!(run_id, %error, "could not clean settled Kiro recovery");
+                }
+            }
         }
     }
 
@@ -2375,26 +2379,56 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
             .map_err(|e| e.to_string())
     }
 
-    async fn resume_failed_turn_worker(&self, run_id: &str, text: String, skip_interrupt: bool) -> Result<(), String> {
+    fn verified_kiro_resume_enabled(&self) -> bool {
+        self.feature_flags.is_enabled("kiro_verified_resume")
+    }
+
+    async fn resume_failed_turn_worker(
+        &self,
+        run_id: &str,
+        text: String,
+        skip_interrupt: bool,
+    ) -> Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
+        use boss_engine_runtime::transient_recovery::ResumeTurnError;
+        if self.verified_kiro_resume_enabled() {
+            return self.resume_kiro_turn_verified(run_id, text, skip_interrupt).await;
+        }
         let control = self
             .boundary_control_for_run(run_id)
-            .ok_or("no native boundary control")?;
-        if !control.input_ready().map_err(|error| error.to_string())? {
-            let mut pane = self.capture_worker(run_id).await?;
+            .ok_or_else(|| ResumeTurnError::WorkerLost("no native boundary control".into()))?;
+        if !control
+            .input_ready()
+            .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?
+        {
+            let mut pane = self.capture_worker(run_id).await.map_err(ResumeTurnError::Resumable)?;
             if !skip_interrupt && boss_engine_driver::kiro::turn_failure::from_pane(&pane).is_none() {
                 self.interrupt_worker_pane(run_id)
                     .await
-                    .map_err(|error| error.to_string())?;
-                if control.input_ready().map_err(|error| error.to_string())? {
-                    return self.nudge_worker(run_id, text).await;
+                    .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?;
+                if control
+                    .input_ready()
+                    .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?
+                {
+                    return self
+                        .nudge_worker(run_id, text)
+                        .await
+                        .map_err(ResumeTurnError::Resumable);
                 }
-                pane = self.capture_worker(run_id).await?;
+                pane = self.capture_worker(run_id).await.map_err(ResumeTurnError::Resumable)?;
             }
             control
                 .prepare_failed_turn_retry(&pane)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?;
         }
-        self.nudge_worker(run_id, text).await
+        self.nudge_worker(run_id, text)
+            .await
+            .map_err(ResumeTurnError::Resumable)
+    }
+
+    async fn settle_failed_turn_worker(&self, run_id: &str) -> Result<(), String> {
+        self.settle_pending_kiro_resume(run_id)
+            .await
+            .map_err(|error| format!("{error:#}"))
     }
 
     async fn interrupt_credit_worker(&self, run_id: &str) -> Result<(), String> {

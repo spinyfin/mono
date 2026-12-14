@@ -1,6 +1,7 @@
 //! Bounded in-place retries for a corroborated Kiro network turn failure.
 
 use super::*;
+use boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND;
 
 pub(super) struct Observation {
     pub evidence: Option<(String, String)>,
@@ -56,10 +57,12 @@ pub(super) async fn recover(
     };
     if evidence.is_none() && inspection.trailing_error.is_some() {
         // A different structured failure belongs to normal driver classification.
+        super::resolve_recovery_attention(cx, &execution.id, &mut recovery);
         cx.work_db.delete_metadata(&key)?;
         return Ok(RecoveryResult::Unhandled);
     }
     if evidence.is_none() && progress != recovery.progress && !progress.is_empty() {
+        super::resolve_recovery_attention(cx, &execution.id, &mut recovery);
         recovery.recovered = true;
         recovery.progress = progress.clone();
     }
@@ -88,15 +91,50 @@ pub(super) async fn recover(
         }
     }
     cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+    let in_flight = recovery
+        .resume_at
+        .is_some_and(|started| now < started + super::RESUME_GRACE_SECS);
+    if !in_flight
+        && now < recovery.retry_at
+        && let Err(error) = cx.nudger.settle_failed_turn_worker(&execution.id).await
+    {
+        tracing::warn!(
+            execution_id = execution.id,
+            %error,
+            "Kiro network recovery cleanup remains unconfirmed; retrying before the next backoff"
+        );
+        recovery.delivery_error = Some(format!("Retry text cleanup remains unconfirmed: {error}"));
+        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+    }
     if recovery.recovered || now < recovery.retry_at {
         return Ok(RecoveryResult::Handled);
     }
     let RecoveryDecision::Resume { attempt, .. } = cx.policy.decide(ErrorClass::Transient, recovery.network_attempts)
     else {
-        return Ok(RecoveryResult::RetryableFailure(recovery.evidence));
+        if !cx.nudger.verified_kiro_resume_enabled() {
+            return Ok(RecoveryResult::RetryableFailure(recovery.evidence));
+        }
+        if let Err(error) = cx.nudger.settle_failed_turn_worker(&execution.id).await {
+            recovery.delivery_error = Some(format!("Retry text cleanup remains unconfirmed: {error}"));
+        }
+        if !recovery.network_escalated {
+            cx.work_db.upsert_execution_attention(
+                &execution.id,
+                KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+                "Kiro network recovery needs inspection",
+                &format!("Kiro did not make progress after {} in-place retry attempts. Automatic retries have stopped; the same worker and workspace are preserved. Inspect its pane before continuing manually.\n\nLast network error: {}\n\nLast delivery result: {}",
+                    recovery.network_attempts, recovery.evidence,
+                    recovery.delivery_error.as_deref().unwrap_or("A native turn started, but no subsequent progress was observed.")),
+            )?;
+            recovery.network_escalated = true;
+            cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+            outcome.escalated += 1;
+        }
+        return Ok(RecoveryResult::Handled);
     };
     recovery.network_attempts = attempt;
     recovery.resume_at = Some(now);
+    recovery.delivery_error = Some("No native turn confirmation was recorded for the latest delivery attempt.".into());
     recovery.network_turn = turn;
     // Persist the attempt before delivery, including failed delivery, so an
     // engine restart cannot reset the bound or repeatedly inject a prompt.
@@ -109,9 +147,17 @@ pub(super) async fn recover(
     cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
     match cx.nudger.resume_failed_turn_worker(&execution.id,
         "Kiro could not reach the network on the previous turn. Try again. Continue your unfinished task in this session, retrying the interrupted step.".into(), true).await {
-        Ok(()) => outcome.nudged += 1,
-        Err(error) => tracing::warn!(execution_id = execution.id, attempt, %error, "Kiro network retry delivery failed"),
+        Ok(()) => {
+            recovery.delivery_error = None;
+            outcome.nudged += 1;
+        }
+        Err(error) => {
+            tracing::warn!(execution_id = execution.id, attempt, %error, "Kiro network retry delivery failed");
+            recovery.delivery_error = Some(error.into_message());
+        }
+
     }
+    cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
     tracing::info!(
         execution_id = execution.id,
         attempt,

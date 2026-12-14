@@ -133,7 +133,7 @@ impl ServerState {
                 self.drain_pending_probes_matching(
                     run,
                     ProbeDeliveryState::Dropped,
-                    "suppressed: worker resumed or is covered by a wait/hold",
+                    "suppressed: no current hung verdict; this does not confirm worker resumption",
                     |probe| matches!(probe.origin, super::probes::ProbeOrigin::HungWait),
                 );
             }

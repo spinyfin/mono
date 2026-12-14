@@ -28,9 +28,9 @@ async fn network_error_then_progress_resumes_same_worker_without_holding_kiro() 
 }
 
 #[tokio::test]
-async fn repeated_network_failures_exhaust_in_place_backoff_then_use_transient_requeue() {
+async fn repeated_network_failures_exhaust_in_place_backoff_then_escalate_without_requeue() {
     let f = Fixture::new(&[]).await;
-    let nudger = network_nudger(&f, false);
+    let mut nudger = network_nudger(&f, false);
     f.pass(&nudger, 0).await;
     for (attempt, due) in [30, 210, 570].into_iter().enumerate() {
         assert_eq!(f.pass(&nudger, due - 1).await.nudged, 0);
@@ -46,18 +46,36 @@ async fn repeated_network_failures_exhaust_in_place_backoff_then_use_transient_r
         assert!(f.reaper.reaped_ids().await.is_empty());
     }
     assert_eq!(f.pass(&nudger, 629).await.resumed, 0);
-    assert_eq!(f.pass(&nudger, 630).await.resumed, 1);
+    assert_eq!(f.pass(&nudger, 630).await.escalated, 1);
+    assert_eq!(f.pass(&nudger, 900).await.escalated, 0);
     assert_eq!(nudger.nudged.lock().await.len(), 3);
-    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
-    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
     assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
     let executions =
         f.db.list_executions(Some(&f.db.get_execution(&f.exec).unwrap().work_item_id))
             .unwrap();
+    assert_eq!(executions.len(), 1, "recovery preserves the original execution");
+    let attention =
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap();
+    assert_eq!(attention.len(), 1);
     assert!(
-        executions
-            .iter()
-            .any(|e| e.status == ExecutionStatus::Ready && e.transient_failure_count == 3)
+        attention[0]
+            .body_markdown
+            .contains("same worker and workspace are preserved")
+    );
+    std::fs::write(&f.transcript, NORMAL_LINE).unwrap();
+    nudger.pane = "Kiro is working".into();
+    f.pass(&nudger, 960).await;
+    assert!(
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -68,7 +86,8 @@ async fn delivery_failures_are_bounded_even_without_a_native_transcript_error() 
     for time in [0, 30, 210, 570] {
         assert_eq!(f.pass(&nudger, time).await.resumed, 0);
     }
-    assert_eq!(f.pass(&nudger, 630).await.resumed, 1);
+    assert_eq!(f.pass(&nudger, 630).await.escalated, 1);
+    assert_eq!(f.pass(&nudger, 900).await.escalated, 0);
     assert_eq!(nudger.nudged.lock().await.len(), 3);
 }
 
@@ -93,7 +112,7 @@ async fn admitted_retry_is_not_killed_while_still_working_without_a_new_error() 
 }
 
 #[tokio::test]
-async fn admitted_retry_that_returns_to_idle_without_progress_is_retried_then_requeued() {
+async fn admitted_retry_that_returns_to_idle_without_progress_is_retried_then_escalated() {
     let f = Fixture::new(&[]).await;
     let mut nudger = network_nudger(&f, false);
     f.pass(&nudger, 0).await;
@@ -109,10 +128,11 @@ async fn admitted_retry_that_returns_to_idle_without_progress_is_retried_then_re
     assert_eq!(f.pass(&nudger, 569).await.resumed, 0);
     assert_eq!(f.pass(&nudger, 570).await.nudged, 1);
     assert_eq!(f.pass(&nudger, 629).await.resumed, 0);
-    assert_eq!(f.pass(&nudger, 630).await.resumed, 1);
+    assert_eq!(f.pass(&nudger, 630).await.escalated, 1);
+    assert_eq!(f.pass(&nudger, 900).await.escalated, 0);
     assert_eq!(nudger.nudged.lock().await.len(), 3);
-    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
-    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
 }
 
 #[tokio::test]
@@ -174,4 +194,113 @@ async fn recovered_network_record_does_not_bypass_the_pane_capture_throttle() {
     assert_eq!(f.pass(&nudger, 100).await.nudged, 0);
     assert_eq!(f.pass(&nudger, 130).await.nudged, 1);
     assert_eq!(nudger.nudged.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn interrupted_connection_with_a_completed_native_turn_recovers_even_when_waiting_for_input() {
+    let f = Fixture::new(&[
+        r#"{"id":"start","payload":{"type":"turn_start","turnId":"first"}}"#,
+        r#"{"id":"end","payload":{"type":"turn_end","turnId":"first"}}"#,
+    ])
+    .await;
+    let nudger = KiroNudger {
+        pane: "ran 105 commands · read 28 files · +3 more · 13 failed      2476.5s\nYour connection was interrupted. Please try again in a moment.\nCredits: turn 24.04 · session 24.04 | Time: 41m 41s\n> ask a question or describe a task".into(),
+        ..f.nudger(false)
+    };
+    let slot = f.live.snapshot()[0].slot_id;
+    f.live.apply_event(slot, &stop_event());
+    f.db.set_execution_awaiting_human(&f.exec, true).unwrap();
+    assert_eq!(
+        f.db.get_execution(&f.exec).unwrap().status,
+        ExecutionStatus::WaitingHuman
+    );
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.pass(&nudger, 30).await.nudged, 1);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_claim_held(&f.coordinator, &f.exec).await;
+}
+
+#[tokio::test]
+async fn network_attention_resolves_after_a_later_credit_refusal_and_progress() {
+    let f = Fixture::new(&[]).await;
+    let mut nudger = network_nudger(&f, false);
+    f.pass(&nudger, 0).await;
+    for due in [30, 210, 570] {
+        assert_eq!(f.pass(&nudger, due).await.nudged, 1);
+        let rows = format!(
+            "{}\n{}\n",
+            serde_json::json!({"id":format!("start-{due}"), "payload":{"type":"turn_start", "turnId":format!("turn-{due}")}}),
+            serde_json::json!({"id":format!("error-{due}"), "payload":{"type":"error", "message":NETWORK_MESSAGE}})
+        );
+        std::fs::write(&f.transcript, rows).unwrap();
+    }
+    assert_eq!(f.pass(&nudger, 630).await.escalated, 1);
+    assert_eq!(
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    std::fs::write(
+        &f.transcript,
+        serde_json::json!({"id":"credit", "payload":{"type":"error", "message": MESSAGE}}).to_string(),
+    )
+    .unwrap();
+    nudger.pane = refusal_pane();
+    f.pass(&nudger, 631).await;
+    std::fs::write(&f.transcript, NORMAL_LINE).unwrap();
+    nudger.pane = "Kiro is working".into();
+    f.pass(&nudger, 640).await;
+    assert!(
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn flag_off_structured_connection_reset_uses_generic_transient_path() {
+    let row = serde_json::json!({"id":"network", "payload":{"type":"error", "message":"connection reset"}}).to_string();
+    let f = Fixture::new(&[&row]).await;
+    let nudger = KiroNudger {
+        verified: false,
+        pane: String::new(),
+        ..f.nudger(false)
+    };
+    let result = f.pass(&nudger, 0).await;
+    assert_eq!(result.nudged, 1);
+    assert!(
+        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    assert!(
+        f.db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn kill_switch_restores_the_strict_detector() {
+    let f = Fixture::new(&[NORMAL_LINE]).await;
+    let nudger = KiroNudger {
+        verified: false,
+        pane: "Your connection was interrupted. Please try again in a moment.\nCredits: turn 24.04 · session 24.04 | Time: 41m 41s\n> ask a question or describe a task".into(),
+        ..f.nudger(false)
+    };
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.pass(&nudger, 30).await.nudged, 0);
+    assert!(
+        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .is_none()
+    );
 }

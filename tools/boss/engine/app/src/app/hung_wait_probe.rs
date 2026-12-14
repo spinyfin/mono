@@ -18,7 +18,7 @@ impl ServerState {
                 item,
                 None,
                 Outcome::Skipped,
-                "suppressed: worker resumed or is covered by a wait/hold",
+                "suppressed: no current hung verdict; this does not confirm worker resumption",
             )
             .await;
             return;
