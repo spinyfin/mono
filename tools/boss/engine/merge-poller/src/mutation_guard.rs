@@ -171,8 +171,7 @@ static MERGE_COOLDOWN: Cooldown = Cooldown::new();
 
 /// Whether a failed GitHub command message indicates a rate limit or abuse throttle.
 pub fn is_rate_limit_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("abuse detection")
+    boss_gh_telemetry::classify::is_rate_limited(message)
 }
 
 static DISARM_BACKOFF: OnceLock<DisarmBackoff> = OnceLock::new();

@@ -11,7 +11,7 @@ pub const PR_REDIRECT_REVISION_ENV: &str = "BOSS_REVISION_WORKER";
 /// branches or opening PRs via bare VCS commands (`gh pr create`, `jj git push`,
 /// `git push`), and from issuing GitHub merge mutations directly (`gh pr merge`,
 /// `enqueuePullRequest`, `enablePullRequestAutoMerge`, `dequeuePullRequest`,
-/// `disablePullRequestAutoMerge`, or REST PR merge writes). Uses `shlex.split()`
+/// `disablePullRequestAutoMerge`, or REST PR merge writes). Uses the shared shell tokenizer
 /// so phrases inside quoted arguments do NOT trigger the block.
 ///
 /// Applies to ALL `WorkerKind::Standard` workers (local and remote). The
@@ -24,29 +24,11 @@ pub const PR_REDIRECT_REVISION_ENV: &str = "BOSS_REVISION_WORKER";
 /// `cube pr create`. Merge mutations always redirect to the engine's merge path
 /// via `"$BOSS_BIN" propose done --outcome delivered`.
 pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
-    "DELIMS={'&&','||',';','|','&'}\n",
-    "try:\n",
-    "    toks=shlex.split(cmd,posix=True)\n",
-    "except Exception:\n",
-    "    toks=cmd.split()\n",
-    "groups=[]\n",
-    "cur=[]\n",
-    "for t in toks:\n",
-    "    if t in DELIMS:\n",
-    "        if cur:\n",
-    "            groups.append(cur[:])\n",
-    "        cur=[]\n",
-    "    else:\n",
-    "        cur.append(t)\n",
-    "if cur:\n",
-    "    groups.append(cur)\n",
+    crate::render_command_tokenizer!("", ""),
     "matched=None\n",
     "merge_matched=None\n",
-    "for g in groups:\n",
-    "    i=0\n",
-    "    while i<len(g) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=',g[i]):\n",
-    "        i+=1\n",
-    "    rest=g[i:]\n",
+    "for g in command_groups(cmd):\n",
+    "    rest=strip_prefixes(g)\n",
     "    prog=os.path.basename(rest[0]) if rest else ''\n",
     "    if prog=='gh':\n",
     "        j=1\n",
@@ -56,6 +38,11 @@ pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
     "            else:\n",
     "                j+=1\n",
     "        sub=rest[j:]\n",
+    "        if sub and sub[0]=='pr':\n",
+    "            k=1\n",
+    "            while k<len(sub) and sub[k].startswith('-'):\n",
+    "                k+=2 if sub[k] in ('-R','--repo') else 1\n",
+    "            sub=['pr']+sub[k:]\n",
     "        if len(sub)>=2 and sub[0]=='pr' and sub[1]=='create':\n",
     "            matched='gh pr create'\n",
     "            break\n",
@@ -64,11 +51,24 @@ pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
     "            break\n",
     "        if len(sub)>=1 and sub[0]=='api':\n",
     "            api_text=' '.join(rest[1:])\n",
-    "            m=re.search(r'(?<![A-Za-z0-9_])(enqueuePullRequest|enablePullRequestAutoMerge|dequeuePullRequest|disablePullRequestAutoMerge)(?![A-Za-z0-9_])',api_text)\n",
+    "            m=re.search(r'(?<![A-Za-z0-9_])(mergePullRequest|enqueuePullRequest|enablePullRequestAutoMerge|dequeuePullRequest|disablePullRequestAutoMerge)(?![A-Za-z0-9_])',api_text)\n",
     "            if m:\n",
     "                merge_matched='gh api '+m.group(1)\n",
     "                break\n",
-    "            if re.search(r'/pulls/[0-9]+/merge(?![A-Za-z0-9_/-])',api_text) and any(a in ('-X','--method','PUT','POST','-f','-F','--field','--raw-field','--input') or a.startswith(('-X=','--method=','-f=','-F=','--field=','--raw-field=','--input=')) for a in rest[1:]):\n",
+    "            method=None\n",
+    "            body=False\n",
+    "            args=sub[1:]\n",
+    "            for i,arg in enumerate(args):\n",
+    "                if arg in ('-X','--method') and i+1<len(args):\n",
+    "                    method=args[i+1]\n",
+    "                elif arg.startswith('--method='):\n",
+    "                    method=arg.split('=',1)[1]\n",
+    "                elif arg.startswith('-X') and len(arg)>2:\n",
+    "                    method=arg[2:].lstrip('=')\n",
+    "                if arg in ('-f','-F','--field','--raw-field','--input') or arg.startswith(('-f','-F','--field=','--raw-field=','--input=')):\n",
+    "                    body=True\n",
+    "            method=(method or ('POST' if body else 'GET')).upper()\n",
+    "            if re.search(r'/pulls/[0-9]+/merge(?![A-Za-z0-9_/-])',api_text) and method not in ('GET','HEAD','OPTIONS'):\n",
     "                merge_matched='gh api pulls/merge'\n",
     "                break\n",
     "    if len(rest)>=3 and prog=='jj' and rest[1]=='git' and rest[2]=='push':\n",
@@ -81,7 +81,7 @@ pub const PR_REDIRECT_GUARD_COMMAND: &str = python_command_guard!(
     "    q=chr(34)\n",
     "    cub=q+chr(36)+'CUBE_BIN'+q\n",
     "    bos=q+chr(36)+'BOSS_BIN'+q\n",
-    "    msg='Workers must not run GitHub merge mutations directly (blocked: '+merge_matched+'). Every merge or merge-queue submission must go through the engine merge path so it is metered, guarded against rate limits, and recorded in merge-intent history. Push any changes with '+cub+' pr update --branch <branch> and hand the verified PR head to the engine with '+bos+' propose done --outcome delivered (including --queue-ci-evidence-file <path> for merge-queue CI repairs).'\n",
+    "    msg='Workers must not run GitHub merge mutations directly (blocked: '+merge_matched+'). Every merge or merge-queue submission must go through the engine merge path so it is metered, guarded against rate limits, and recorded in merge-intent history. Push any changes with '+cub+' pr update --branch <branch> and hand the verified PR head to the engine with '+bos+' propose done --outcome delivered --summary <summary> (including --queue-ci-evidence-file <path> for merge-queue CI repairs).'\n",
     "    _block(msg)\n",
     "if matched:\n",
     "    q=chr(34)\n",
@@ -109,7 +109,7 @@ pub fn pr_redirect_guard_command(is_revision: bool) -> String {
 }
 
 /// Inline Python decision hook that guards revision tasks from opening new PRs.
-/// Uses `shlex.split()` to tokenise the Bash command so PR-creation phrases
+/// Uses the shared shell tokenizer to tokenise the Bash command so PR-creation phrases
 /// inside quoted arguments do NOT trigger the block. Blocks `gh pr create`,
 /// `cube pr create`, and the deprecated `cube pr ensure`; allows `cube pr update`.
 /// A block names `cube pr update` for in-scope commits and

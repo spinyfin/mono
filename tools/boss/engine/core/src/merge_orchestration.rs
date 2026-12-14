@@ -75,8 +75,12 @@ async fn orchestrate_probed(
     validate_probe(probe, head_sha)?;
     if !ready(probe) {
         // Do not arm auto-merge over known failed required checks.
-        if let Ok(checks) = client.checks(pr_url).await {
-            reject_failed_checks(&checks)?;
+        match client.checks(pr_url).await {
+            Ok(checks) => reject_failed_checks(&checks)?,
+            Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::NotAnswered(_))) => {
+                return Err(err);
+            }
+            Err(_) => {}
         }
     }
     let accepted = match command_error::attempt_merge(ready(probe), |mode| client.merge(pr_url, head_sha, mode)).await {

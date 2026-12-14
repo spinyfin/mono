@@ -1,6 +1,7 @@
 use super::super::DirectMergeSuccess;
 use super::*;
 use crate::work::WorkItemPatch;
+use boss_engine_merge_poller::Cooldown;
 use boss_execution_contracts::NoopExecutionPublisher;
 use boss_observation_contracts::OpenPrStatus;
 use std::sync::Mutex;
@@ -20,7 +21,7 @@ impl DirectMergeExecutor for Executor {
         self.heads.lock().unwrap().push(head.into());
         if let Some(failure) = self.failure {
             return Err(match failure {
-                "rate_limit" => super::super::MergeNotAnswered::new("API rate limit already exceeded").into(),
+                "rate_limit" => super::super::MergeNotAnswered::new("HTTP 429: API rate limit already exceeded").into(),
                 "permission" => super::super::MergeFailure::Permission.into(),
                 "conflict" => super::super::MergeFailure::Conflict.into(),
                 "policy" => super::super::MergeFailure::BranchRules.into(),
@@ -1060,7 +1061,10 @@ async fn rate_limit_retains_intent_waits_for_deadline_and_merges_on_retry() {
     let (dir, db, candidate, mut executor) = fixture();
     executor.failure = Some("rate_limit");
     let probe = probe(&candidate, OpenPrStatus::clean());
-    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
+    let cooldown = Cooldown::new();
+    resume(&db, &candidate, &probe, &executor, true, &cooldown)
+        .await
+        .unwrap();
     let intent = db
         .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
         .unwrap()
@@ -1075,12 +1079,16 @@ async fn rate_limit_retains_intent_waits_for_deadline_and_merges_on_retry() {
     drop(db);
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     executor.failure = None;
-    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
+    resume(&db, &candidate, &probe, &executor, true, &cooldown)
+        .await
+        .unwrap();
     assert_eq!(executor.heads.lock().unwrap().len(), 1, "no attempt before deadline");
     // Move the persisted deadline into the past without bypassing the poller.
     db.schedule_github_merge_retry(&intent.id, 0, 0, "GitHub rate limit")
         .unwrap();
-    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
+    resume(&db, &candidate, &probe, &executor, true, &cooldown)
+        .await
+        .unwrap();
     assert_eq!(
         executor.heads.lock().unwrap().as_slice(),
         ["approved-head", "approved-head"]
@@ -1175,7 +1183,10 @@ async fn exhausted_github_retries_pause_with_the_rate_limit_reason() {
     }
     executor.failure = Some("rate_limit");
     let observed = probe(&candidate, OpenPrStatus::clean());
-    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    let cooldown = Cooldown::new();
+    resume(&db, &candidate, &observed, &executor, true, &cooldown)
+        .await
+        .unwrap();
     assert!(
         db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
             .unwrap()
@@ -1265,11 +1276,13 @@ async fn waiting_resume_does_not_schedule_retry_when_kill_switch_is_off() {
         .unwrap();
     executor.failure = Some("rate_limit");
     let observed = probe(&candidate, OpenPrStatus::clean());
+    let cooldown = Cooldown::new();
     super::super::with_merge_transient_retry_enabled(
         false,
-        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor),
+        resume(&db, &candidate, &observed, &executor, true, &cooldown),
     )
-    .await;
+    .await
+    .unwrap();
     assert!(
         db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())
             .unwrap(),
@@ -1289,3 +1302,6 @@ async fn waiting_resume_does_not_schedule_retry_when_kill_switch_is_off() {
         current.detail
     );
 }
+
+#[path = "merge_waiting_backoff_tests.rs"]
+mod backoff;

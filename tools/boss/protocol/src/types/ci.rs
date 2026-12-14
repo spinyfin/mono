@@ -782,7 +782,8 @@ pub struct QueueCiEvidence {
     pub queue_sha: String,
     pub queue_base_sha: String,
     pub runs: Vec<QueueCiRun>,
-    /// GitHub enqueuePullRequest receipt, required for an unchanged-head delivery.
+    /// Legacy GitHub enqueuePullRequest receipt, retained for post-hoc audits.
+    /// Workers do not supply a receipt; the engine owns resubmission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_entry_id: Option<String>,
     /// RFC 3339 `mergeQueueEntry.enqueuedAt` from the same receipt. Anchors

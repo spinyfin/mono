@@ -3,6 +3,7 @@ use std::{collections::VecDeque, sync::Mutex};
 
 enum Step {
     Probe(&'static str),
+    ProbeFailure(&'static str),
     /// `(mergeStateStatus, mergeable)`.
     ProbeMergeable(&'static str, &'static str),
     ProbeUnanswered(&'static str),
@@ -21,6 +22,14 @@ impl MergeClient for Script {
     async fn probe(&self, _: &str) -> Result<MergeProbe> {
         let (status, mergeable) = match self.next() {
             Step::Probe(status) => (status, "MERGEABLE"),
+            Step::ProbeFailure(stderr) => {
+                use std::os::unix::process::ExitStatusExt;
+                return parse_merge_probe(&std::process::Output {
+                    status: std::process::ExitStatus::from_raw(256),
+                    stdout: vec![],
+                    stderr: stderr.as_bytes().to_vec(),
+                });
+            }
             Step::ProbeMergeable(status, mergeable) => (status, mergeable),
             Step::ProbeUnanswered(message) => return Err(MergeNotAnswered::new(message).into()),
             _ => panic!("expected probe"),
@@ -364,4 +373,30 @@ async fn unanswered_verification_keeps_the_probed_head() {
         let temporary = error.downcast_ref::<MergeNotAnswered>().unwrap();
         assert_eq!(temporary.head_sha.as_deref(), Some("head"));
     }
+}
+
+#[tokio::test]
+async fn rate_limited_probe_stops_before_any_merge_command() {
+    for message in [
+        "API rate limit exceeded",
+        "GraphQL: RATE_LIMITED",
+        "HTTP 429",
+        "abuse detection",
+    ] {
+        let err = run(vec![Step::ProbeFailure(message)]).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<MergeNotAnswered>()
+                .is_some_and(|temporary| temporary.to_string().contains(message)),
+            "{err:#}"
+        );
+    }
+}
+
+#[test]
+fn rate_limited_required_check_read_is_unanswered() {
+    let err = parse_required_checks(b"", b"HTTP 429").unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<MergeFailure>(),
+        Some(MergeFailure::NotAnswered(_))
+    ));
 }

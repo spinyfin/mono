@@ -56,7 +56,11 @@ pub fn observe_output(result: &std::io::Result<std::process::Output>) {
 /// try such a request again; a refusal (a head that moved, a PR that is not
 /// mergeable) is GitHub's answer and is not matched.
 pub fn is_unanswered_failure(message: &str) -> bool {
-    if is_transport_error(message) || is_rate_limit_failure(message) || crate::is_github_paused_message(message) {
+    if is_transport_error(message)
+        || is_rate_limit_failure(message)
+        || boss_gh_telemetry::classify::is_rate_limited(message)
+        || crate::is_github_paused_message(message)
+    {
         return true;
     }
     let message = message.to_ascii_lowercase();

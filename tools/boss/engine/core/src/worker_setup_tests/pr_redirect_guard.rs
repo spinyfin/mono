@@ -265,3 +265,25 @@ fn pr_redirect_allows_read_only_gh_and_prose_mentioning_merge_mutations() {
         assert_eq!(decision, "approve", "guard must allow non-mutating command: {cmd}");
     }
 }
+
+#[test]
+fn pr_redirect_blocks_merge_command_shell_and_option_forms() {
+    for command in [
+        "gh pr checks 42\ngh pr merge 42 --auto",
+        "gh pr view 42;gh pr merge 42",
+        "env GH_PROMPT_DISABLED=1 gh pr merge 42",
+        "gh pr -R spinyfin/mono merge 42",
+        "gh pr --repo spinyfin/mono merge 42",
+        "gh api graphql -f 'query=mutation { mergePullRequest(input:{pullRequestId: \"id\"}) { clientMutationId } }'",
+        "gh api -XPUT repos/o/r/pulls/42/merge",
+        "gh api -X=PUT repos/o/r/pulls/42/merge",
+        "gh api --method=PUT repos/o/r/pulls/42/merge",
+        "gh api repos/o/r/pulls/42/merge -fsha=head",
+    ] {
+        assert_eq!(run_pr_redirect_guard(command), "block", "{command}");
+    }
+    for method in ["-X GET", "-XGET", "-X=GET", "--method GET", "--method=GET"] {
+        let command = format!("gh api {method} repos/o/r/pulls/42/merge -f sha=head");
+        assert_eq!(run_pr_redirect_guard(&command), "approve", "{command}");
+    }
+}
