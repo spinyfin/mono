@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::*;
+use crate::*;
 
 pub(crate) const RUN_EXPERIMENT_MATCHES_MIGRATION_ID: &str = "20261203_0653_run_experiment_matches";
 pub(crate) const EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID: &str = "20261209_2358_execution_and_coordinator_effort";

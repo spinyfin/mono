@@ -76,7 +76,7 @@
 //! references. Live (or otherwise surviving) owners of the same path are
 //! never reclaimed.
 
-use super::*;
+use crate::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
 

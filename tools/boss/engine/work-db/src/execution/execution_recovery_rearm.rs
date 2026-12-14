@@ -17,11 +17,11 @@
 
 use boss_engine_recovery::execution_bookmark::NOT_DESCENDED_MESSAGE;
 
-use super::*;
+use crate::*;
 
 /// The schema-39 recognizer: exactly the not-descended message followed by
 /// the engine-created baseline `boss-base/exec_<id>`.
-pub(super) fn is_false_not_descended_blocker(detail: &str) -> bool {
+pub(crate) fn is_false_not_descended_blocker(detail: &str) -> bool {
     detail
         .strip_prefix(NOT_DESCENDED_MESSAGE)
         .and_then(|rest| rest.strip_prefix(" boss-base/exec_"))
@@ -31,7 +31,7 @@ pub(super) fn is_false_not_descended_blocker(detail: &str) -> bool {
 /// The schema-59 recognizer: exact legacy failures about the local `pr/<n>`
 /// alias that can be repaired once on upgrade. New repair failures
 /// deliberately use different text, so they cannot re-arm forever.
-pub(super) fn is_legacy_pr_anchor_blocker(detail: &str) -> bool {
+pub(crate) fn is_legacy_pr_anchor_blocker(detail: &str) -> bool {
     let Some((number, suffix)) = detail
         .strip_prefix("PR head bookmark pr/")
         .and_then(|s| s.split_once(' '))
@@ -49,7 +49,7 @@ pub(super) fn is_legacy_pr_anchor_blocker(detail: &str) -> bool {
 /// stay blocked: this step makes no claim that dispatch can repair them.
 /// Historical steps use narrow recognizers. The fresh-start migration below
 /// re-arms every recovery failure now that dispatch can archive unsafe work.
-pub(super) fn migrate(conn: &Connection, recognizes: fn(&str) -> bool) -> Result<usize> {
+pub(crate) fn migrate(conn: &Connection, recognizes: fn(&str) -> bool) -> Result<usize> {
     let candidates: Vec<(String, String)> = {
         let mut statement = conn.prepare(
             "SELECT id, blocked_detail FROM tasks
@@ -137,7 +137,7 @@ pub(super) fn migrate(conn: &Connection, recognizes: fn(&str) -> bool) -> Result
 
 /// All recovery checks now have an archive-and-start-fresh fallback. Re-arm
 /// legacy recovery blockers without touching human decisions or other failures.
-pub(super) fn migrate_fresh_start(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_fresh_start(conn: &Connection) -> Result<()> {
     conn.execute(
         "UPDATE tasks SET blocked_detail = 'Recovery could not be established'
          WHERE status = 'blocked' AND blocked_reason = 'execution_recovery_failed'
@@ -715,6 +715,6 @@ mod tests {
         };
         let db = WorkDb::open(path).unwrap();
         assert_eq!(state(&db, &wedged), ("todo".to_owned(), None, None, 1));
-        super::super::schema_init::assert_all_migrations_applied(&db.connect().unwrap());
+        crate::schema_init::assert_all_migrations_applied(&db.connect().unwrap());
     }
 }

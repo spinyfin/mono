@@ -1,9 +1,9 @@
 //! Execution-scoped human waits, independent of task-property auditing.
-use super::*;
+use crate::*;
 
-pub(super) const MIGRATION_ID: &str = "20261103_1800_execution_wait_history";
+pub(crate) const MIGRATION_ID: &str = "20261103_1800_execution_wait_history";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS execution_wait_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

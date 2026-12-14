@@ -19,7 +19,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use super::*;
+use crate::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261204_1729_execution_guardrails";
 

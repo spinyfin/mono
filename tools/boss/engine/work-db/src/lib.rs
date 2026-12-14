@@ -849,15 +849,7 @@ mod engine_rebase_hold;
 pub mod event_publish;
 mod exec_status_helpers;
 mod exec_tail;
-mod execution_bookmarks;
-mod execution_experiments;
-mod execution_guardrails;
-mod execution_launch_config;
-mod execution_query;
-mod execution_recovery_rearm;
-mod execution_retention;
-mod execution_wait_history;
-mod executions_runs;
+mod execution;
 mod explicit_start_queue;
 mod family_outcomes;
 mod feedback_target;
@@ -1052,21 +1044,7 @@ pub use event_publish::set_engine_audit_sink;
 pub use exec_status_helpers::*;
 pub use exec_tail::ClearedExecutionWorkspace;
 pub use exec_tail::content_checksum;
-pub use execution_bookmarks::RecoverySource;
-pub use execution_experiments::LaunchPromptView;
-pub use execution_guardrails::{
-    DeclareDurableWaitInput, DurableWaitRow, DurableWaitState, EXECUTION_GUARDRAILS_SINCE_METADATA_KEY,
-    ExecutionGuardrailEvent, ExecutionGuardrailEventKind, ExecutionGuardrailSummary, GuardrailWaitReconcileOutcome,
-    RecordedDurableWait, StaleReapCleanupFailureInput, StaleReapCleanupStage, StaleReapGuardrailInput, StaleReapPath,
-    WaitExpiryTransition, WaitSettleOutcome, stale_reap_cleanup_failed_event_key, stale_reap_event_key,
-    wait_expired_event_key,
-};
-pub use execution_launch_config::{ExecutionLaunchRecord, StoredExperimentArms};
-pub use execution_retention::{
-    DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
-    ExecutionRetentionPolicy,
-};
-pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
+pub use execution::*;
 pub use feedback_target::FeedbackTarget;
 pub use finding_confirmation::{ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS};
 pub use finding_dispositions::FindingDispositionRecord;
@@ -1247,8 +1225,6 @@ mod dispatch_review_recovery_tests;
 mod driver_credentials_tests;
 #[cfg(test)]
 mod driver_exhaustion_tests;
-#[cfg(test)]
-mod execution_guardrails_tests;
 #[cfg(test)]
 mod read_only_tests;
 #[cfg(test)]

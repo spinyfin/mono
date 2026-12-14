@@ -1,5 +1,5 @@
 //! Read-only cross-item diagnostics, filtered and grouped in SQLite.
-use super::*;
+use crate::*;
 use boss_protocol::{ExecutionQuery, ExecutionQueryGroup, ExecutionQueryResult, ExecutionQueryRow};
 use rusqlite::types::Value;
 

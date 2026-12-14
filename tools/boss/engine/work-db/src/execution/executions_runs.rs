@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 
 /// Options for [`WorkDb::cancel_execution_with`].
 ///
@@ -59,7 +59,7 @@ impl ProviderLimitRequeue {
 }
 
 /// Column list `map_execution` reads, qualified with the `we` alias.
-pub(super) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition";
+pub(crate) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition";
 
 #[work_db_boundary::instrument]
 impl WorkDb {
@@ -276,7 +276,7 @@ impl WorkDb {
             reason = %reason,
             "execution terminalized: orphan reap",
         );
-        super::finding_confirmation::raise_engine_decision_in_tx(
+        crate::finding_confirmation::raise_engine_decision_in_tx(
             &tx,
             execution_id,
             "engine:finding_confirmation",
@@ -496,7 +496,7 @@ impl WorkDb {
         // the attempt back with the execution, or the live worker has no
         // running attempt to submit its guide to.
         let reopened_review_guide_attempt = if existing.kind == ExecutionKind::PrReviewGuide {
-            super::review_guide_jobs::reopen_review_guide_attempt_for_readoption(&tx, execution_id, &now, false)?
+            crate::review_guide_jobs::reopen_review_guide_attempt_for_readoption(&tx, execution_id, &now, false)?
         } else {
             None
         };
@@ -664,22 +664,22 @@ impl WorkDb {
             }
             new_count = dead.transient_failure_count;
             if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
-                super::driver_exhaustion::record_exhaustion(&tx, driver, dead_execution_id, signal, now)?;
+                crate::driver_exhaustion::record_exhaustion(&tx, driver, dead_execution_id, signal, now)?;
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
             } else {
-                super::driver_exhaustion::clear_own_probe(&tx, driver, dead_execution_id)?;
+                crate::driver_exhaustion::clear_own_probe(&tx, driver, dead_execution_id)?;
                 dispatch_not_before_epoch =
                     now.saturating_add(i64::try_from(signal.wait_secs(now).unwrap_or(60)).unwrap_or(60));
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
             }
-            if super::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
+            if crate::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
                 // Per-attempt retry hold. Allocation still admits other Kiro
                 // work up to the cap; this source is not cleared when that
                 // allocation succeeds.
-                dispatch_not_before_epoch = super::kiro_concurrency::successor_not_before(signal, now);
+                dispatch_not_before_epoch = crate::kiro_concurrency::successor_not_before(signal, now);
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
                 if provider.observe_kiro_concurrency {
-                    super::kiro_concurrency::observe_in(&tx, dead_execution_id, &signal.provider_message, now)?;
+                    crate::kiro_concurrency::observe_in(&tx, dead_execution_id, &signal.provider_message, now)?;
                 }
             }
             tx.execute(
@@ -741,12 +741,12 @@ impl WorkDb {
         // policy. The generic resume INSERT has no member row; orphan the
         // stopped predecessor and let review recovery retry it instead.
         if dead.kind == ExecutionKind::PrReview {
-            let cycle_root = super::chain_helpers::chain_root(&tx, &dead.work_item_id)?;
-            if super::review_batches::member_for_execution_in(&tx, dead_execution_id)?.is_some()
-                || super::review_batches::has_live_pre_merge_review_batch_in(&tx, &cycle_root)?
+            let cycle_root = crate::chain_helpers::chain_root(&tx, &dead.work_item_id)?;
+            if crate::review_batches::member_for_execution_in(&tx, dead_execution_id)?.is_some()
+                || crate::review_batches::has_live_pre_merge_review_batch_in(&tx, &cycle_root)?
             {
                 let mut pending = PendingEvents::new();
-                super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+                crate::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
                     &tx,
                     self.review_pool_size,
                     &mut pending,
@@ -797,7 +797,7 @@ impl WorkDb {
                         params![id, new_count, dispatch_not_before_epoch.to_string(), source],
                     )?;
                     if let Some(provider) = provider.as_ref() {
-                        super::driver_exhaustion::link_provider_resume(
+                        crate::driver_exhaustion::link_provider_resume(
                             &tx,
                             &dead,
                             &id,
@@ -852,7 +852,7 @@ impl WorkDb {
             &now,
         )?;
         if let Some(provider) = provider.as_ref() {
-            super::driver_exhaustion::link_provider_resume(
+            crate::driver_exhaustion::link_provider_resume(
                 &tx,
                 &dead,
                 &new_id,
@@ -1064,7 +1064,7 @@ impl WorkDb {
         // and the critical-priority exemption. Admission of unminted overflow
         // uses `dispatch_task_queue_order_sql`, which shares the class CASE
         // and ranks TEXT task priority numerically.
-        let order = super::dispatch_class::dispatch_queue_order_sql("we", "t");
+        let order = crate::dispatch_class::dispatch_queue_order_sql("we", "t");
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let sql = format!(
             "SELECT {EXECUTION_COLUMNS} \
@@ -1135,7 +1135,7 @@ impl WorkDb {
              JOIN tasks t ON t.id = we.work_item_id
              WHERE we.status = 'ready' AND t.priority = ?1",
         )?;
-        let rows = stmt.query_map([super::critical_priority::PRIORITY_CRITICAL], |row| {
+        let rows = stmt.query_map([crate::critical_priority::PRIORITY_CRITICAL], |row| {
             row.get::<_, String>(0)
         })?;
         rows.collect::<rusqlite::Result<HashSet<String>>>().map_err(Into::into)
@@ -1156,7 +1156,7 @@ impl WorkDb {
         // was minted while it sat in the queue.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        let outcome = super::dispatch_claim::claim_execution_in_tx(&tx, &mut pending, execution_id);
+        let outcome = crate::dispatch_claim::claim_execution_in_tx(&tx, &mut pending, execution_id);
         match outcome {
             Ok(outcome) => {
                 commit_and_publish(tx, pending, self.event_bus())?;
@@ -1306,7 +1306,7 @@ impl WorkDb {
         let conn = self.connect()?;
         // Read once a minute: unfinished executions are sought through the
         // status index rather than found by walking every execution.
-        let unfinished = super::recurring_read_indexes::unfinished_execution_statuses_sql();
+        let unfinished = crate::recurring_read_indexes::unfinished_execution_statuses_sql();
         let mut stmt = conn.prepare(&format!(
             "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                     cube_workspace_id, workspace_path, priority, preferred_workspace_id,
@@ -1338,7 +1338,7 @@ impl WorkDb {
         let conn = self.connect()?;
         // Read once a minute, through the status index: see
         // `list_non_terminal_executions_with_workspace`.
-        let unfinished = super::recurring_read_indexes::unfinished_execution_statuses_sql();
+        let unfinished = crate::recurring_read_indexes::unfinished_execution_statuses_sql();
         let mut stmt = conn.prepare(&format!(
             "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                     cube_workspace_id, workspace_path, priority, preferred_workspace_id,
@@ -1594,7 +1594,7 @@ impl WorkDb {
         }
 
         let mut pending = PendingEvents::new();
-        if super::dispatch_claim::demote_gated_execution(&tx, &mut pending, execution_id)? {
+        if crate::dispatch_claim::demote_gated_execution(&tx, &mut pending, execution_id)? {
             commit_and_publish(tx, pending, self.event_bus())?;
             return Err(PrerequisiteDispatchHold.into());
         }
@@ -2601,7 +2601,7 @@ impl WorkDb {
             reason = %error_text,
             "execution terminalized: driver-reported fatal error",
         );
-        super::finding_confirmation::raise_engine_decision_in_tx(
+        crate::finding_confirmation::raise_engine_decision_in_tx(
             &tx,
             execution_id,
             "engine:finding_confirmation",
@@ -2616,7 +2616,7 @@ impl WorkDb {
 
 /// Cancel within a caller's transaction, staging terminal events for publication after commit.
 /// Unattributed: columns stay NULL and no decision-audit record is staged.
-pub(super) fn cancel_execution_in_tx(
+pub(crate) fn cancel_execution_in_tx(
     tx: &Connection,
     pending: &mut PendingEvents,
     execution_id: &str,
@@ -2629,7 +2629,7 @@ pub(super) fn cancel_execution_in_tx(
 /// same `UPDATE` stamps `cancel_source` / `cancel_actor` / `cancel_reason`
 /// and stages a decision-terminal audit; when `None`, those columns stay
 /// NULL so existing callers keep compiling until they migrate.
-pub(super) fn cancel_execution_in_tx_with_provenance(
+pub(crate) fn cancel_execution_in_tx_with_provenance(
     tx: &Connection,
     pending: &mut PendingEvents,
     execution_id: &str,
