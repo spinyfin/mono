@@ -38,6 +38,36 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertFalse(GatekeeperOutcomePresentation.hasStructuredOutcome(in: #"{"summary":"legacy"}"#))
     }
 
+    func testStructuredResolutionPreservesContentWithoutRawSummary() throws {
+        let cases: [(String, [String: Any]?, String?)] = [
+            ("plan review", nil, nil),
+            ("push back", ["outcome": "push_back", "feedback": "Split the badge into a prerequisite."], "Split the badge into a prerequisite."),
+            ("re-brief", ["outcome": "re_brief", "description": "Use the coverage figures in the brief."], "Use the coverage figures in the brief."),
+            ("answer", ["outcome": "answer", "answer": ["value": "Yes"]], "Answered: Yes"),
+            ("empty feedback", ["outcome": "push_back", "feedback": ""], nil),
+            ("empty description", ["outcome": "re_brief", "description": ""], nil),
+            ("missing answer", ["outcome": "answer"], nil),
+        ]
+        for (name, resolution, expected) in cases {
+            for structured in [false, true] {
+                var object: [String: Any] = ["summary": "Raw decision summary"]
+                object["resolution"] = resolution
+                if structured {
+                    object["outcome"] = ["situation": "A worker needs guidance.", "decision": "Proceed.", "reason": "The path is clear.", "actions": ["Reviewed the request."]]
+                }
+                let data = try JSONSerialization.data(withJSONObject: object)
+                let action = GatekeeperAction(
+                    id: "action_resolution", gatekeeperEventID: "event_resolution",
+                    actionKind: .resolveEvent, createdAt: "1",
+                    detailJSON: String(decoding: data, as: UTF8.self), targetID: "task_resolution"
+                )
+                let legacy = name == "answer" ? "Answered: Yes — Raw decision summary" : expected ?? "Raw decision summary"
+                XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: action).summaryText,
+                               structured ? expected : legacy, "\(name), structured=\(structured)")
+            }
+        }
+    }
+
     func testCandidateReviewOutcomeUsesTheSharedStructuredLayout() {
         let actionDetail = #"{"verdict":"keep","summary":"KEEP: Keep the parser repair.","outcome":{"situation":"A follow-up candidate needs triage.","decision":"Keep the candidate for a later capability.","reason":"The work is coherent and still absent from the codebase.","actions":["Kept [the candidate](https://example.com/candidates/candidate_1)."]}}"#
         let sections = GatekeeperOutcomePresentation.sections(

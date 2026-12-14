@@ -12,7 +12,8 @@ import SwiftUI
 ///   --capture-gatekeeper-digest-scene=window \
 ///   --capture-to /tmp/gatekeeper-window.png
 /// ```
-/// Scenes: `window` (default, full window with expanded before/after event),
+/// Scenes: `resolutions` (plan review, push back, re-brief, and answer inspectors),
+/// `window` (default, full window with expanded before/after event),
 /// `window-collapsed` (full window with every event card collapsed),
 /// `popover` (titlebar button + summary popover), `degraded` (orange
 /// degraded-passthrough titlebar button + popover),
@@ -23,6 +24,7 @@ import SwiftUI
 enum BossGatekeeperDigestCapture {
     enum Scene: String {
         case window
+        case resolutions
         case windowCollapsed = "window-collapsed"
         case popover
         case degraded
@@ -85,6 +87,9 @@ enum BossGatekeeperDigestCapture {
                     )
                     .environmentObject(model)
                 )
+            case .resolutions:
+                rect = NSRect(x: 0, y: 0, width: 680, height: 800)
+                rootView = AnyView(resolutionsScene(model: model, now: now))
             case .popover, .degraded:
                 rect = NSRect(x: 0, y: 0, width: 520, height: captureScene == .degraded ? 580 : 560)
                 rootView = AnyView(popoverScene(
@@ -131,6 +136,36 @@ enum BossGatekeeperDigestCapture {
                 }
             }
         }
+    }
+
+    private static func resolutionsScene(model: ChatViewModel, now: Date) -> some View {
+        let event = model.gatekeeperDigest.events[0].event
+        let resolutions = [
+            #"{"verdict":"approve"}"#,
+            #"{"resolution":{"outcome":"push_back","feedback":"Split the shared badge primitive into a prerequisite PR."}}"#,
+            #"{"resolution":{"outcome":"re_brief","description":"Use the driver coverage figures already included in the brief."}}"#,
+            #"{"resolution":{"outcome":"answer","answer":{"value":"Use the shared component"}}}"#,
+        ]
+        return VStack(alignment: .leading, spacing: 24) {
+            ForEach(Array(resolutions.enumerated()), id: \.offset) { index, resolution in
+                let detailJSON = String(resolution.dropLast()) + #", "summary":"Raw decision summary", "outcome":{"situation":"The worker needs guidance.","decision":"Proceed with the reviewed approach.","reason":"The path is clear.","actions":["Reviewed the request."]}}"#
+                let action = GatekeeperAction(
+                    id: "capture_resolution", gatekeeperEventID: event.id,
+                    actionKind: .resolveEvent, createdAt: event.createdAt,
+                    detailJSON: detailJSON, targetID: event.workItemID
+                )
+                Text(["Plan review", "Push back", "Re-brief", "Answer"][index]).font(.headline)
+                GatekeeperBeforeAfterInspector(
+                    detail: GatekeeperEventDetail(event: event, actions: [action]),
+                    workerInput: .parse(payloadJSON: "{}", triggerKind: .operatorQuestion),
+                    isLoadingDetail: false, detailError: nil, now: now,
+                    targetLabel: { _ in "Reviewed work" }, onRevealWorkItem: { _ in }
+                )
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private static func popoverScene(caption: String, model: ChatViewModel, now: Date) -> some View {
@@ -654,7 +689,7 @@ enum BossGatekeeperDigestCapture {
             ownerPendingCount = 0
         case .degraded:
             ownerPendingCount = 1
-        case .window, .windowCollapsed, .popover, .titlebarPending, .titlebarStates:
+        case .window, .windowCollapsed, .resolutions, .popover, .titlebarPending, .titlebarStates:
             ownerPendingCount = 2
         }
         model.gatekeeperDigest = GatekeeperDigest(

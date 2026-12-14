@@ -836,6 +836,11 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
             )
         }
 
+        // Structured outcomes already present the raw summary; resolution-specific
+        // feedback, descriptions, and answers still belong in the inspector.
+        let rawSummary = GatekeeperOutcomePresentation.hasStructuredOutcome(in: action.detailJSON)
+            ? nil : nonEmpty(object["summary"] as? String)
+
         // Resolution actions carry `resolution: { outcome, ... }`.
         if let resolution = object["resolution"] as? [String: Any] {
             let outcome = resolution["outcome"] as? String
@@ -844,7 +849,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(object["summary"] as? String),
+                    summaryText: rawSummary,
                     rewrittenQuestionText: nonEmpty(resolution["text"] as? String),
                     rewrittenExplanation: nonEmpty(resolution["explanation"] as? String)
                 )
@@ -853,7 +858,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(object["summary"] as? String),
+                    summaryText: rawSummary,
                     rewrittenQuestionText: nonEmpty(question?["text"] as? String),
                     rewrittenExplanation: nonEmpty(question?["explanation"] as? String)
                 )
@@ -861,7 +866,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(resolution["feedback"] as? String) ?? nonEmpty(object["summary"] as? String),
+                    summaryText: nonEmpty(resolution["feedback"] as? String) ?? rawSummary,
                     rewrittenQuestionText: nil,
                     rewrittenExplanation: nil
                 )
@@ -869,14 +874,13 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(resolution["description"] as? String) ?? nonEmpty(object["summary"] as? String),
+                    summaryText: nonEmpty(resolution["description"] as? String) ?? rawSummary,
                     rewrittenQuestionText: nil,
                     rewrittenExplanation: nil
                 )
             case "answer":
                 let answerText = describeAnswer(resolution["answer"])
-                let summary = nonEmpty(object["summary"] as? String)
-                let combined = [answerText, summary].compactMap { $0 }.joined(separator: " — ")
+                let combined = [answerText, rawSummary].compactMap { $0 }.joined(separator: " — ")
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
@@ -1001,7 +1005,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
             return GatekeeperActionDetailPresentation(
                 chipLabel: chipLabel,
                 systemImage: systemImage,
-                summaryText: nonEmpty(object["summary"] as? String) ?? nonEmpty(object["reason"] as? String),
+                summaryText: rawSummary ?? nonEmpty(object["reason"] as? String),
                 rewrittenQuestionText: nil,
                 rewrittenExplanation: nil
             )
