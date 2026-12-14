@@ -1236,8 +1236,8 @@ fn render_project_plan(args: &ProjectPlanArgs) -> Result<(), CliError> {
 fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Value, Option<String>), CliError> {
     use boss_protocol::{
         AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
-        DeferredScopeProposalPayload, EffortEscalationProposalPayload, EffortLevel, FollowupTaskProposalPayload,
-        PrCreatedProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload, RunDoneProposalPayload,
+        EffortEscalationProposalPayload, EffortLevel, FollowupTaskProposalPayload, PrCreatedProposalPayload,
+        ReviewReportProposalPayload, ReviewVerdictProposalPayload, RunDoneProposalPayload,
     };
 
     Ok(match command {
