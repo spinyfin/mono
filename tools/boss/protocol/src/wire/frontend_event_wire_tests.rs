@@ -817,6 +817,7 @@ fn tag_cases() -> Vec<TagCase> {
             label: "ExecutionTranscriptResult",
             event: FrontendEvent::ExecutionTranscriptResult {
                 execution_id: "exec_1".into(),
+                run_id: None,
                 segments: vec![],
                 is_live: true,
                 complete: false,
@@ -827,6 +828,7 @@ fn tag_cases() -> Vec<TagCase> {
             label: "ExecutionTranscriptUnavailable",
             event: FrontendEvent::ExecutionTranscriptUnavailable {
                 execution_id: "exec_1".into(),
+                run_id: None,
                 reason: "no transcript".into(),
             },
             expected_tag: "execution_transcript_unavailable",

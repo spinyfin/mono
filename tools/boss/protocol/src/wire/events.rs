@@ -979,6 +979,8 @@ pub enum FrontendEvent {
     #[worker(passthrough)]
     ExecutionTranscriptResult {
         execution_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         segments: Vec<TranscriptSegment>,
         /// True when the execution status is still running / waiting_human.
         is_live: bool,
@@ -990,7 +992,12 @@ pub enum FrontendEvent {
     /// was rotated or GC'd, or no `transcript_path` row was ever
     /// recorded. `reason` is a human-readable explanation.
     #[worker(passthrough)]
-    ExecutionTranscriptUnavailable { execution_id: String, reason: String },
+    ExecutionTranscriptUnavailable {
+        execution_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        reason: String,
+    },
     /// Response to [`FrontendRequest::GetExperimentOutcomes`].
     #[worker(passthrough)]
     ExperimentOutcomesReport { report: crate::ExperimentOutcomesReport },

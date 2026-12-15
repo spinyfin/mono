@@ -93,6 +93,7 @@ extension ChatViewModel {
             openingReviewTerminalIDs.removeAll()
             openingLiveWorkspaceTerminalIDs.removeAll()
             failTokenUsageOnDisconnect()
+            disconnectWorkItemHistories()
             // The engine ends a capture with its session.
             remotePaneViewer.connectionLost()
             coordinatorChat.connectionLost()
@@ -346,6 +347,7 @@ extension ChatViewModel {
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
+            if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -506,6 +508,7 @@ extension ChatViewModel {
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
+            if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -674,6 +677,8 @@ extension ChatViewModel {
             receiveTopCostConsumers(report, requestId: requestId)
         case .workItemCostReport(let report, let requestId):
             receiveWorkItemCost(report, requestId: requestId)
+        case .workItemHistory(let history, let requestId):
+            receiveWorkItemHistory(history, requestId: requestId)
         case .projectDesignDocResolved(let output):
             applyResolvedProjectDesignDoc(output)
         case .executionLabelsResolved(let labels):
@@ -967,8 +972,9 @@ extension ChatViewModel {
             attachmentsByTaskID[taskId] = attachments
             attachmentsInFlightTaskIDs.remove(taskId)
             attachmentsLoadFailureByTaskID.removeValue(forKey: taskId)
-        case .executionTranscriptResult(let executionId, let segments, let isLive, let complete):
-            transcriptsByExecutionID[executionId] = .loaded(
+        case .executionTranscriptResult(let executionId, let runId, let segments, let isLive, let complete):
+            let key = Self.transcriptCacheKey(executionId: executionId, runId: runId)
+            transcriptsByExecutionID[key] = .loaded(
                 TranscriptDoc(
                     executionId: executionId,
                     segments: segments,
@@ -976,8 +982,9 @@ extension ChatViewModel {
                     complete: complete
                 )
             )
-        case .executionTranscriptUnavailable(let executionId, let reason):
-            transcriptsByExecutionID[executionId] = .unavailable(reason: reason)
+        case .executionTranscriptUnavailable(let executionId, let runId, let reason):
+            let key = Self.transcriptCacheKey(executionId: executionId, runId: runId)
+            transcriptsByExecutionID[key] = .unavailable(reason: reason)
         // MARK: Automation events
         case .automationsList(let productID, let automations, let openTaskCounts, let lastRuns):
             automationsByProductID[productID] = automations

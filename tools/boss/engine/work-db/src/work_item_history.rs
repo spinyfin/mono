@@ -25,6 +25,15 @@ const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason
     doc_path, doc_repo_remote_url, doc_branch";
 
 fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
+    let external_ref_kind: Option<String> = row.get(19)?;
+    let external_ref_canonical_id: Option<String> = row.get(20)?;
+    let external_ref_web_url = match (external_ref_kind.as_deref(), external_ref_canonical_id.as_deref()) {
+        (Some(kind), Some(canonical_id)) => {
+            let url = crate::mappers::derive_external_ref_web_url(kind, canonical_id);
+            (!url.is_empty()).then_some(url)
+        }
+        _ => None,
+    };
     Ok(HistoryTaskRecord {
         id: row.get(0)?,
         short_id: row.get(1)?,
@@ -45,9 +54,10 @@ fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskReco
         pr_head_sha: row.get(16)?,
         ci_required_state: row.get(17)?,
         ci_required_detail: row.get(18)?,
-        external_ref_kind: row.get(19)?,
-        external_ref_canonical_id: row.get(20)?,
+        external_ref_kind,
+        external_ref_canonical_id,
         external_ref_raw: row.get(21)?,
+        external_ref_web_url,
         external_ref_upstream_title: row.get(22)?,
         origin_task_short_id: row.get(23)?,
         origin_pr_number: row.get(24)?,
@@ -566,6 +576,19 @@ impl WorkDb {
             .flatten()
         });
 
+        let origin = match root.origin_task_short_id {
+            Some(short_id) => {
+                let sql = format!(
+                    "SELECT {TASK_SELECT_COLS} FROM tasks \
+                     WHERE short_id = ?1 AND product_id = (SELECT product_id FROM tasks WHERE id = ?2)"
+                );
+                conn.query_row(&sql, rusqlite::params![short_id, &root.id], map_history_task)
+                    .optional()?
+            }
+            None => None,
+        };
+        let family_refs: Vec<&str> = family_ids.iter().map(String::as_str).collect();
+        let pr_title = crate::review_scope_gate::recorded_pr_title(&conn, &family_refs)?;
         let executions = load_executions(&conn, &family_ids)?;
         let execution_ids: Vec<String> = executions.iter().map(|e| e.id.clone()).collect();
         let runs = load_runs(&conn, &execution_ids)?;
@@ -592,6 +615,8 @@ impl WorkDb {
         Ok(WorkItemHistorySnapshot {
             requested_work_item_id: work_item_id.to_owned(),
             root,
+            origin,
+            pr_title,
             revisions,
             source_automation_name,
             executions,
@@ -608,5 +633,104 @@ impl WorkDb {
             cost_records,
             cost_revisions_included,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use boss_protocol::CreateChoreInput;
+
+    use crate::test_support::{create_test_product_named, open_db};
+
+    #[test]
+    fn origin_lookup_scopes_short_id_to_root_product() {
+        let (_dir, db) = open_db();
+        let product_a = create_test_product_named(&db, "Product A");
+        let product_b = create_test_product_named(&db, "Product B");
+
+        let origin_a = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_a.id.clone())
+                    .name("Origin in A")
+                    .build(),
+            )
+            .unwrap();
+        let origin_b = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_b.id.clone())
+                    .name("Origin in B")
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(origin_a.short_id, origin_b.short_id);
+        let shared_short_id = origin_b.short_id.expect("short_id assigned");
+
+        let followup_b = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_b.id.clone())
+                    .name("Follow-up in B")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET origin_task_short_id = ?1 WHERE id = ?2",
+                rusqlite::params![shared_short_id, &followup_b.id],
+            )
+            .unwrap();
+        }
+
+        let snapshot = db.work_item_history_snapshot(&followup_b.id).unwrap();
+        let origin = snapshot.origin.expect("origin resolved in same product");
+        assert_eq!(origin.id, origin_b.id);
+        assert_eq!(origin.name, "Origin in B");
+    }
+
+    #[test]
+    fn external_ref_web_url_is_derived_from_kind_and_canonical_id() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_named(&db, "Tracker Product");
+        let gh_item = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id.clone())
+                    .name("GitHub linked")
+                    .build(),
+            )
+            .unwrap();
+        let unknown_item = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id.clone())
+                    .name("Unknown tracker linked")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET external_ref_kind = 'github', external_ref_canonical_id = 'spinyfin/mono#12', external_ref_raw = '{\"issue_number\":12}' WHERE id = ?1",
+                [&gh_item.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET external_ref_kind = 'jira', external_ref_canonical_id = 'BOSS-42', external_ref_raw = 'null' WHERE id = ?1",
+                [&unknown_item.id],
+            )
+            .unwrap();
+        }
+
+        let gh_snapshot = db.work_item_history_snapshot(&gh_item.id).unwrap();
+        assert_eq!(
+            gh_snapshot.root.external_ref_web_url.as_deref(),
+            Some("https://github.com/spinyfin/mono/issues/12")
+        );
+
+        let unknown_snapshot = db.work_item_history_snapshot(&unknown_item.id).unwrap();
+        assert_eq!(unknown_snapshot.root.external_ref_web_url, None);
     }
 }

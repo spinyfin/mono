@@ -1,75 +1,83 @@
 import SwiftUI
 
-/// Revision, execution and dependency history for the selected root.
+/// One server-assembled timeline for the work item, revision family and PR.
 struct WorkNavigatorHistory: View {
     let context: NavigatorDetailContext
-
+    var initiallyExpandedEventID: String? = nil
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openURL) private var openURL
     private var model: ChatViewModel { context.model }
-    private var root: WorkTask { context.root }
-    private var family: [WorkTask] { model.navigatorFamily(of: root) }
 
-    // The detail owns a data-only prefetch consumer while History is hidden.
-    // This visible consumer enables live invalidations until the tab closes.
-    var executionsList: WorkExecutionsList {
-        WorkExecutionsList(
-            model: model,
-            taskIDs: family.map(\.id),
-            transcriptTaskID: root.id,
-            isActive: model.navigator.tab == .history
-        )
+    private struct Value: Equatable {
+        let state: WorkItemHistoryState
+        let connected: Bool
     }
 
     var body: some View {
         let _ = NavigatorWorkCounters.shared.record(.historyBody)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let origin = root.followupOriginDescription {
-                    LabeledContent("Origin", value: origin)
-                }
-                revisionList
-                NavigatorReviewHistory(model: model, root: root)
-                WorkDependenciesSection(model: model, taskID: root.id) { row in
-                    model.navigateNavigatorDependency(row)
-                }
-                WorkItemCostSection(model: model, workItemId: root.id)
-                executionsList
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 4)
-        }
-    }
-
-    @ViewBuilder
-    private var revisionList: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Revisions").font(.headline)
-            ForEach(family, id: \.id) { member in
-                Button {
-                    model.selectNavigatorRoot(root.id, askID: member.id != root.id ? member.id : nil)
-                    if member.id == root.id {
-                        model.setNavigatorDocument(.original, rootID: root.id)
-                    }
-                    model.navigator.tab = .activity
-                } label: {
-                    HStack {
-                        Text(member.id == root.id ? "Original" : member.name)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(member.status.replacingOccurrences(of: "_", with: " ").capitalized)
-                            .font(.caption)
+        WorkPresentationContent(model: model, read: {
+            Value(state: model.workItemHistories[context.root.id] ?? WorkItemHistoryState(), connected: model.isConnected)
+        }) { value in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    if value.state.loading {
+                        ProgressView().controlSize(.small)
+                        Text("Updating history…").foregroundStyle(.secondary)
+                    } else if !value.connected {
+                        Label("Offline · reconnect to update history", systemImage: "wifi.slash")
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
+                        .buttonStyle(.borderless)
+                        .disabled(!value.connected || value.state.loading)
                 }
-                .buttonStyle(.plain)
-                if !member.description.isEmpty, member.id != root.id {
-                    Text(member.description)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                .font(.callout)
+                if let error = value.state.error {
+                    Label("History could not be updated. Try refreshing.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .help(error)
+                }
+                if let history = value.state.report {
+                    WorkHistoryTimeline(history: history, initiallyExpandedEventID: initiallyExpandedEventID, openLink: open)
+                        .opacity(value.state.error == nil ? 1 : 0.6)
+                } else if !value.state.loading, value.connected, value.state.error == nil {
+                    ContentUnavailableView("History has not loaded", systemImage: "clock",
+                                           description: Text("Refresh to load this item's history."))
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .onChange(of: value.connected) { _, connected in if connected { refresh() } }
         }
-        .accessibilityIdentifier("navigator-history-revisions")
+        .id(context.root.id)
+        .onAppear { refresh() }
     }
 
+    func refresh() { model.requestWorkItemHistory(context.root.id) }
+
+    private func open(_ link: WorkItemHistoryLink, event: WorkItemHistoryEvent) {
+        switch link.kind {
+        case "transcript":
+            let executionId = event.metadata["execution_id"]?.text
+            let runId = event.metadata["run_id"]?.text
+            if let executionId {
+                model.requestTranscriptSelection(taskId: event.workItemId, executionId: executionId, runId: runId)
+            }
+            openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
+                taskId: event.workItemId,
+                preselectExecutionId: executionId,
+                preselectRunId: runId
+            ))
+        case "review_guide":
+            model.openReviewGuide(versionId: link.target, rootTaskId: context.root.id)
+        case "work_item":
+            model.engine.sendRevealWorkItem(id: link.target)
+        case "origin", "pull_request":
+            if let url = URL(string: link.target), let scheme = url.scheme, ["https", "http"].contains(scheme) { openURL(url) }
+            else { model.engine.sendRevealWorkItem(id: link.target) }
+        case "document":
+            model.openWorkItemDoc(context.root)
+        default: break
+        }
+    }
 }

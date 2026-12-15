@@ -146,44 +146,40 @@ final class NavigatorLifecycleTests: XCTestCase {
         XCTAssertTrue(model.executionsConsumerTokensByTaskID.isEmpty)
     }
 
-    func testHistoryPrefetchSurvivesTabSwitchAndSharedConsumer() {
+    func testHistoryOnlyRefreshesWhileVisibleAndForItsProduct() {
         let model = NavigatorTestFixture.model([root()])
         model.selectWorkCard("root")
-        model.navigator.tab = .activity
+        model.navigationMode = .work
+        model.setWorkViewMode(.navigator)
+        model.isConnected = true
         var requests = 0
         model.engine.outboundRecorder = { payload in
-            if payload["type"] as? String == "list_executions" { requests += 1 }
+            if payload["type"] as? String == "get_work_item_history" { requests += 1 }
         }
-        let history = WorkNavigatorHistory(context: NavigatorDetailContext(
-            model: model, root: model.navigatorSelectedTask!, ask: nil, isReadOnly: false
-        ))
-        let consumer = WorkExecutionsConsumer()
-        history.executionsList.updateConsumer(consumer)
-        XCTAssertEqual(requests, 1, "Prefetch before History is selected")
-        XCTAssertFalse(model.hasLiveExecutionsConsumer(taskID: "root"))
-        let viewer = UUID()
-        model.beginExecutionsConsumer(taskID: "root", token: viewer)
-        XCTAssertEqual(requests, 1, "Share the pending request")
-        model.applyEventForTest(.executionsList(taskId: "root", executions: []))
-        for tab in [NavigatorDetailSlot.history, .activity, .history] {
-            model.navigator.tab = tab
-            history.executionsList.updateConsumer(consumer)
-            XCTAssertNotNil(model.executionsByTaskID["root"])
-        }
-        XCTAssertEqual(requests, 1, "Switching tabs must retain the loaded result")
-        model.endExecutionsConsumer(taskID: "root", token: viewer)
-        consumer.update(taskIDs: [], model: model)
-        XCTAssertNil(model.executionsByTaskID["root"], "Closing the detail releases its cache")
+        let productID = model.navigatorSelectedTask!.productID
+        model.navigator.tab = .activity
+        model.refreshVisibleWorkItemHistory(productID: productID)
+        XCTAssertEqual(requests, 0, "Brief does not request hidden history")
+        model.navigator.tab = .history
+        model.refreshVisibleWorkItemHistory(productID: "another-product")
+        XCTAssertEqual(requests, 0, "Unrelated products do not refresh history")
+        model.refreshVisibleWorkItemHistory(productID: productID)
+        XCTAssertEqual(requests, 1)
+        model.navigator.tab = .agent
+        model.refreshVisibleWorkItemHistory(productID: productID)
+        XCTAssertEqual(requests, 1, "Leaving History stops refreshes")
+        XCTAssertFalse(model.hasOpenExecutionsConsumer(taskID: "root"))
     }
 
-    func testHistoryPrefetchMountsWhileActivitySelected() {
+    func testBriefPrefetchesExecutionsWithoutPrefetchingHistory() {
         let model = NavigatorTestFixture.model([root()])
         model.selectWorkCard("root")
         model.setWorkViewMode(.navigator)
         model.navigator.tab = .activity
-        var requests = 0
+        var requests: [String] = []
         model.engine.outboundRecorder = { payload in
-            if payload["type"] as? String == "list_executions" { requests += 1 }
+            if let type = payload["type"] as? String,
+               ["list_executions", "get_work_item_history"].contains(type) { requests.append(type) }
         }
         let host = NSHostingView(rootView: WorkNavigatorDetail(
             model: model, registry: .navigator(workspace: nil)
@@ -192,9 +188,44 @@ final class NavigatorLifecycleTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(requests, 1, "The mounted History body must prefetch while Activity is selected")
+        XCTAssertEqual(requests, ["list_executions"])
         XCTAssertTrue(model.hasOpenExecutionsConsumer(taskID: "root"))
         XCTAssertFalse(model.hasLiveExecutionsConsumer(taskID: "root"))
+        withExtendedLifetime(host) {}
+    }
+
+    func testAgentTabLoadsLastRunWithoutPreseedingExecutionsCache() {
+        let model = NavigatorTestFixture.model([root()])
+        model.selectWorkCard("root")
+        model.setWorkViewMode(.navigator)
+        model.navigator.tab = .agent
+        var requests: [String] = []
+        model.engine.outboundRecorder = { payload in
+            if let type = payload["type"] as? String,
+               ["list_executions", "get_work_item_history"].contains(type) { requests.append(type) }
+        }
+        let workspace = WorkersWorkspaceModel()
+        let host = NSHostingView(rootView: WorkNavigatorDetail(
+            model: model, registry: .navigator(workspace: workspace)
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(requests, ["list_executions"])
+        XCTAssertTrue(model.hasOpenExecutionsConsumer(taskID: "root"))
+        let finished = ExecutionVM(
+            id: "exec_last", workItemId: "root", kind: "task_implementation", status: "succeeded",
+            driver: "claude", model: "claude-opus-4-6", effortLevel: nil, runId: "run_last",
+            startedAt: "1790000100", endedAt: "1790000400",
+            startedDate: Date(timeIntervalSince1970: 1_790_000_100),
+            endedDate: Date(timeIntervalSince1970: 1_790_000_400)
+        )
+        model.applyEventForTest(.executionsList(taskId: "root", executions: [finished]))
+        XCTAssertEqual(
+            view(model, workspace: workspace).state,
+            .ended(transcript: TranscriptViewerRef(taskId: "root", preselectExecutionId: "exec_last"))
+        )
         withExtendedLifetime(host) {}
     }
 

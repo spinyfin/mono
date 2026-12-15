@@ -154,6 +154,39 @@ enum FriendlyDate {
         return formatter.string(from: date)
     }
 
+    /// Day-section header omitting the current year: `"Today"`, `"Yesterday"`,
+    /// `"Tomorrow"`, `"December 10"` (same year), or `"December 10, 2025"`
+    /// (different year).
+    static func dayHeader(
+        _ date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let dayDelta = calendar.dateComponents(
+            [.day],
+            from: calendar.startOfDay(for: now),
+            to: calendar.startOfDay(for: date)
+        ).day ?? 0
+        if dayDelta == 0 { return "Today" }
+        if dayDelta == -1 { return "Yesterday" }
+        if dayDelta == 1 { return "Tomorrow" }
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = sameYear ? "MMMM d" : "MMMM d, yyyy"
+        return formatter.string(from: date)
+    }
+
+    /// Local clock time without a date prefix (`"7:16 PM"`). Pair with
+    /// ``absolute(_:calendar:)`` in `.help(...)`.
+    static func timeOnly(
+        _ date: Date,
+        calendar: Calendar = .current
+    ) -> String {
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = "h:mm a"
+        return formatter.string(from: date)
+    }
+
     static func dateOnly(
         epochSeconds: Int?,
         now: Date = Date(),

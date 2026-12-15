@@ -63,6 +63,10 @@ enum BossRevealCapture {
             BossCoordinatorChatHistoryCapture.start(path: path, updateModel: updateModel)
             return
         }
+        if state.hasPrefix("history-") {
+            BossHistoryCapture.start(path: path, state: state)
+            return
+        }
         if state == "coordinator-chat-live" {
             BossCoordinatorChatLiveCapture.start(path: path, updateModel: updateModel)
             return

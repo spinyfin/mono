@@ -1732,6 +1732,12 @@ final class EngineClient: @unchecked Sendable {
             } else {
                 emit(.error(message: "received invalid work_item_cost_report payload", requestId: envelopeRequestId))
             }
+        case "work_item_history":
+            if let raw = payload["history"], let history = WorkItemHistory.parse(raw) {
+                emit(.workItemHistory(history: history, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "Could not read the history response.", requestId: envelopeRequestId))
+            }
         case "attention_items_for_work_item_list":
             let workItemID = payload["work_item_id"] as? String ?? ""
             let raw = payload["items"] as? [[String: Any]] ?? []
@@ -1936,6 +1942,7 @@ final class EngineClient: @unchecked Sendable {
             }
         case "execution_transcript_result":
             let executionId = payload["execution_id"] as? String ?? ""
+            let runId = (payload["run_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let raw = payload["segments"] as? [[String: Any]] ?? []
             let segments = raw.compactMap(parseTranscriptSegment)
             let isLive = (payload["is_live"] as? NSNumber)?.boolValue ?? false
@@ -1943,6 +1950,7 @@ final class EngineClient: @unchecked Sendable {
             if !executionId.isEmpty {
                 emit(.executionTranscriptResult(
                     executionId: executionId,
+                    runId: runId,
                     segments: segments,
                     isLive: isLive,
                     complete: complete
@@ -1950,10 +1958,12 @@ final class EngineClient: @unchecked Sendable {
             }
         case "execution_transcript_unavailable":
             let executionId = payload["execution_id"] as? String ?? ""
+            let runId = (payload["run_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let reason = payload["reason"] as? String ?? "Transcript unavailable."
             if !executionId.isEmpty {
                 emit(.executionTranscriptUnavailable(
                     executionId: executionId,
+                    runId: runId,
                     reason: reason
                 ))
             }

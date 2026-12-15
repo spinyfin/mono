@@ -164,6 +164,8 @@ struct TranscriptViewerView: View {
 
     @EnvironmentObject private var chatModel: ChatViewModel
     @State private var selectedExecutionId: String?
+    @State private var selectedRunId: String?
+    @State private var selectedRunExecutionId: String?
     /// Identifies this window to `ChatViewModel` as a consumer of the task's
     /// execution history; see `WorkCardPopoverView.executionsConsumerToken`.
     @State private var executionsConsumerToken = UUID()
@@ -201,20 +203,49 @@ struct TranscriptViewerView: View {
         }
         .onAppear {
             chatModel.beginExecutionsConsumer(taskID: ref.taskId, token: executionsConsumerToken)
-            if let preselect = ref.preselectExecutionId {
-                selectedExecutionId = preselect
-                chatModel.loadTranscript(executionId: preselect)
-            }
+            applyInitialOrPendingSelection()
         }
         .onDisappear {
             chatModel.endExecutionsConsumer(taskID: ref.taskId, token: executionsConsumerToken)
         }
+        .onChange(of: ref.preselectExecutionId) { _, _ in applyInitialOrPendingSelection() }
+        .onChange(of: ref.preselectRunId) { _, _ in applyInitialOrPendingSelection() }
+        .onChange(of: chatModel.pendingTranscriptSelectionByTaskID[ref.taskId]) { _, pending in
+            guard pending != nil else { return }
+            consumeAndApplyPendingSelection()
+        }
         .onChange(of: selectedExecutionId) { _, newValue in
             if let execId = newValue {
-                chatModel.loadTranscript(executionId: execId)
+                if execId != selectedRunExecutionId {
+                    selectedRunId = nil
+                    selectedRunExecutionId = nil
+                }
+                chatModel.loadTranscript(executionId: execId, runId: selectedRunId)
             }
         }
         .navigationTitle("Transcripts")
+    }
+
+    private func applyInitialOrPendingSelection() {
+        if consumeAndApplyPendingSelection() { return }
+        guard let preselect = ref.preselectExecutionId else { return }
+        applySelection(executionId: preselect, runId: ref.preselectRunId)
+    }
+
+    @discardableResult
+    private func consumeAndApplyPendingSelection() -> Bool {
+        guard let pending = chatModel.consumePendingTranscriptSelection(taskId: ref.taskId) else {
+            return false
+        }
+        applySelection(executionId: pending.executionId, runId: pending.runId)
+        return true
+    }
+
+    private func applySelection(executionId: String, runId: String?) {
+        selectedExecutionId = executionId
+        selectedRunId = runId
+        selectedRunExecutionId = runId != nil ? executionId : nil
+        chatModel.loadTranscript(executionId: executionId, runId: runId)
     }
 
     // MARK: Left pane — execution list
@@ -269,11 +300,11 @@ struct TranscriptViewerView: View {
     @ViewBuilder
     private var transcriptDetail: some View {
         if let execId = selectedExecutionId {
-            switch chatModel.transcriptsByExecutionID[execId] {
+            switch chatModel.transcriptState(executionId: execId, runId: selectedRunId) {
             case .loaded(let doc):
                 TranscriptView(
                     doc: doc,
-                    onRefresh: { chatModel.refreshTranscript(executionId: execId) }
+                    onRefresh: { chatModel.refreshTranscript(executionId: execId, runId: selectedRunId) }
                 )
                 .navigationTitle(transcriptTitle(for: execId))
                 .task(id: doc.isLive) {
@@ -281,7 +312,7 @@ struct TranscriptViewerView: View {
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(5))
                         guard !Task.isCancelled else { return }
-                        chatModel.refreshTranscript(executionId: execId)
+                        chatModel.refreshTranscript(executionId: execId, runId: selectedRunId)
                     }
                 }
             case .unavailable(let reason):

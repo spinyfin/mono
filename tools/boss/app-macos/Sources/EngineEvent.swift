@@ -347,6 +347,7 @@ enum EngineEvent {
     case topCostConsumers(report: TopCostReport, requestId: String?)
     /// Reply to `get_work_item_cost_report`; same request-id rule as the rows reply.
     case workItemCostReport(report: TaskCostReport, requestId: String?)
+    case workItemHistory(history: WorkItemHistory, requestId: String?)
     /// Response to `list_attention_items_for_work_item` — open and
     /// resolved attention items for a given product/work-item id.
     case attentionItemsForWorkItemList(workItemID: String, items: [WorkAttentionItem])
@@ -424,6 +425,7 @@ enum EngineEvent {
     /// transcript viewer's right pane (transcript-viewer.md task 4).
     case executionTranscriptResult(
         executionId: String,
+        runId: String? = nil,
         segments: [TranscriptSegmentVM],
         isLive: Bool,
         complete: Bool
@@ -431,7 +433,7 @@ enum EngineEvent {
     /// Reply to `execution_transcript` when the transcript file is absent
     /// (rotated, GC'd, or never recorded). `reason` is human-readable and
     /// surfaced as a "transcript unavailable" state, never an error.
-    case executionTranscriptUnavailable(executionId: String, reason: String)
+    case executionTranscriptUnavailable(executionId: String, runId: String? = nil, reason: String)
     // MARK: Automation events
     /// Response to `list_automations` — all automations for a product.
     /// `openTaskCounts` maps automation id → open-task count, batched inline.

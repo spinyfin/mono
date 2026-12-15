@@ -24,7 +24,7 @@ enum NavigatorSection: String, CaseIterable, Identifiable, Decodable {
 enum NavigatorDetailSlot: String, CaseIterable, Identifiable {
     case activity, agent, review, attention, history
     var id: String { rawValue }
-    var title: String { rawValue.capitalized }
+    var title: String { self == .activity ? "Brief" : rawValue.capitalized }
     func title(actionCount: Int) -> String {
         if self == .attention, actionCount > 0 { return "Attention \(actionCount)" }
         return title

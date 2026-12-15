@@ -41,6 +41,15 @@ pub fn build_work_item_history(
         &snapshot.root,
         snapshot.source_automation_name.as_deref(),
     ));
+    if let Some(origin) = &snapshot.origin {
+        let created = &mut events[0];
+        created.title = format!("Created from {}", origin.name);
+        created.links.push(WorkItemHistoryLink {
+            kind: WorkItemHistoryLinkKind::WorkItem,
+            label: origin.name.clone(),
+            target: origin.id.clone(),
+        });
+    }
 
     // 2. Actual run starts & finishes.
     for run in &snapshot.runs {
@@ -292,6 +301,40 @@ pub fn build_work_item_history(
             ))
     });
 
+    // Prefer recorded titles over numeric PR labels. Legacy records may not
+    // have a PR title; the owning work item's title still identifies the work.
+    let costs_by_run: HashMap<&str, _> = snapshot
+        .cost_records
+        .iter()
+        .map(|row| (row.run_id.as_str(), row))
+        .collect();
+    for event in &mut events {
+        if let Some(cost) = event
+            .metadata
+            .get("run_id")
+            .and_then(Value::as_str)
+            .and_then(|id| costs_by_run.get(id))
+        {
+            event.metadata.insert(
+                "effort".into(),
+                json!(cost.effort_value.as_ref().or(cost.effort_level.as_ref())),
+            );
+            event.metadata.insert("input_tokens".into(), json!(cost.input_tokens));
+            event.metadata.insert("output_tokens".into(), json!(cost.output_tokens));
+            event
+                .metadata
+                .insert("cache_read_tokens".into(), json!(cost.cache_read_tokens));
+            event
+                .metadata
+                .insert("cache_creation_tokens".into(), json!(cost.cache_creation_tokens));
+        }
+        for link in &mut event.links {
+            if link.kind == WorkItemHistoryLinkKind::PullRequest {
+                link.label = snapshot.pr_title.as_deref().unwrap_or(&snapshot.root.name).to_owned();
+            }
+        }
+    }
+
     // Summary & cost aggregation (reusing boss-cost-report).
     let created_at_epoch_s = parse_timestamp(&snapshot.root.created_at).map(|t| t.epoch_s);
     let completed_at_epoch_s = snapshot
@@ -418,37 +461,33 @@ fn build_created_event(root: &HistoryTaskRecord, automation_name: Option<&str>) 
     metadata.insert("kind".into(), json!(root.kind));
     metadata.insert("created_via".into(), json!(root.created_via));
 
-    let title = if let Some(raw_ref) = root
-        .external_ref_raw
-        .as_deref()
-        .or(root.external_ref_canonical_id.as_deref())
-        .filter(|s| !s.is_empty())
-    {
+    let external_upstream = root.external_ref_upstream_title.as_deref().filter(|s| !s.is_empty());
+    let external_canonical = root.external_ref_canonical_id.as_deref().filter(|s| !s.is_empty());
+    let external_web_url = root.external_ref_web_url.as_deref().filter(|s| !s.is_empty());
+
+    let title = if let Some(origin_label) = external_upstream.or(external_canonical) {
         if let Some(ref_kind) = &root.external_ref_kind {
             metadata.insert("external_ref_kind".into(), json!(ref_kind));
         }
-        if let Some(canon) = &root.external_ref_canonical_id {
+        if let Some(canon) = external_canonical {
             metadata.insert("external_ref_canonical_id".into(), json!(canon));
         }
-        let origin_label = root
-            .external_ref_upstream_title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(raw_ref);
-        links.push(WorkItemHistoryLink {
-            kind: WorkItemHistoryLinkKind::Origin,
-            label: origin_label.to_owned(),
-            target: raw_ref.to_owned(),
-        });
-        match root.external_ref_upstream_title.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(web_url) = external_web_url {
+            links.push(WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::Origin,
+                label: origin_label.to_owned(),
+                target: web_url.to_owned(),
+            });
+        }
+        match external_upstream {
             Some(upstream) => format!("Created from origin: {upstream}"),
-            None => format!("Created from {raw_ref}"),
+            None => format!("Created from {origin_label}"),
         }
     } else if let Some(aid) = root.source_automation_id.as_deref().filter(|s| !s.is_empty()) {
         metadata.insert("source_automation_id".into(), json!(aid));
         match automation_name {
             Some(name) => format!("Created by automation \"{name}\""),
-            None => format!("Created by automation {aid}"),
+            None => "Created by automation".to_owned(),
         }
     } else if let Some(pr_num) = root.origin_pr_number {
         metadata.insert("origin_pr_number".into(), json!(pr_num));
@@ -464,10 +503,8 @@ fn build_created_event(root: &HistoryTaskRecord, automation_name: Option<&str>) 
             target: doc_path.to_owned(),
         });
         format!("Created for document {doc_path}")
-    } else if !root.created_via.is_empty() && root.created_via != "unknown" {
-        format!("Work item created via {}", root.created_via)
     } else {
-        "Work item created".to_owned()
+        human_created_via_sentence(&root.created_via)
     };
 
     let (ts, raw_bad) = parse_timestamp_or_record_bad(&root.created_at);
@@ -566,7 +603,8 @@ fn append_run_events(
                 .kind(WorkItemHistoryEventKind::RunFinished)
                 .actor(driver_label)
                 .title(format!(
-                    "{driver_label} {kind_label} run finished ({outcome}{duration_suffix})"
+                    "{driver_label} {kind_label} run finished ({}{duration_suffix})",
+                    humanize_code(outcome)
                 ))
                 .maybe_detail(detail)
                 .outcome(outcome)
@@ -754,7 +792,7 @@ fn build_audit_event(
             let detail = row.detail.clone().or_else(|| row.failure_error.clone());
             (
                 WorkItemHistoryEventKind::ExecutionAbandoned,
-                format!("Execution abandoned ({reason})"),
+                format!("Execution abandoned ({})", humanize_code(reason)),
                 detail,
                 Some("abandoned".to_owned()),
                 Vec::new(),
@@ -1105,7 +1143,7 @@ fn build_guide_failed_event(
         .maybe_work_item_short_id(short_id)
         .kind(WorkItemHistoryEventKind::ReviewGuideFailed)
         .maybe_actor(attempt.driver.clone())
-        .title(format!("Review guide generation {}", attempt.status))
+        .title(format!("Review guide generation {}", humanize_code(&attempt.status)))
         .maybe_detail(attempt.error.clone())
         .outcome(&attempt.status)
         .links(vec![pr_link(&attempt.pr_url)])
@@ -1441,6 +1479,77 @@ fn human_execution_kind(kind: &str) -> String {
     }
 }
 
+fn human_created_via_sentence(created_via: &str) -> String {
+    let trimmed = created_via.trim();
+    if trimmed.is_empty() || trimmed == "unknown" {
+        return "Work item created".to_owned();
+    }
+    if trimmed == "cli" || trimmed == "bossctl" {
+        return "Work item created from the command line".to_owned();
+    }
+    if trimmed == "mac_app" {
+        return "Work item created in the Boss app".to_owned();
+    }
+    if trimmed == "engine_auto" {
+        return "Work item created automatically".to_owned();
+    }
+    if trimmed == "external_tracker_sync" {
+        return "Work item created from an external tracker".to_owned();
+    }
+    if trimmed == "attention" {
+        return "Work item created from an attention item".to_owned();
+    }
+    if trimmed == "explicit-start" {
+        return "Work item created by explicit start".to_owned();
+    }
+    if trimmed == "engine:revision-reconcile" {
+        return "Work item created by revision reconciliation".to_owned();
+    }
+    if trimmed.starts_with("idea-graduation:") {
+        return "Work item created from an idea".to_owned();
+    }
+    if trimmed.starts_with("deferred-scope:") {
+        return "Work item created from deferred scope".to_owned();
+    }
+    if trimmed.starts_with("doc-comment:") {
+        return "Work item created from a document comment".to_owned();
+    }
+    if trimmed.starts_with("guide-comment:") {
+        return "Work item created from a review guide comment".to_owned();
+    }
+    if trimmed.starts_with("feature-flag-cleanup:") {
+        return "Work item created for feature flag cleanup".to_owned();
+    }
+    if trimmed.starts_with("merge-conflict:") || trimmed.starts_with("attention_conflict_recovery:") {
+        return "Work item created for merge conflict resolution".to_owned();
+    }
+    if trimmed.starts_with("ci-fix:") {
+        return "Work item created for CI repair".to_owned();
+    }
+    if trimmed.starts_with("pr_review:") {
+        return "Work item created from a review".to_owned();
+    }
+    if trimmed.starts_with("boothby:") {
+        return "Work item created from Boothby".to_owned();
+    }
+    if trimmed.starts_with("progression:") {
+        return "Work item created by progression".to_owned();
+    }
+    if trimmed.starts_with("bg_coordinator:followup_proposal:") {
+        return "Work item created from a follow-up proposal".to_owned();
+    }
+    if trimmed.starts_with("bg_coordinator:followup_card:") {
+        return "Work item created from a follow-up card".to_owned();
+    }
+    let base = trimmed.split(':').next().unwrap_or(trimmed).trim();
+    if base.is_empty() || base == "unknown" {
+        "Work item created".to_owned()
+    } else {
+        let plain = base.replace(['_', '-'], " ");
+        format!("Work item created via {plain}")
+    }
+}
+
 fn humanize_code(code: &str) -> String {
     code.replace('_', " ")
 }
@@ -1506,10 +1615,111 @@ mod tests {
             .updated_at("1790003600")
             .created_via("cli")
             .pr_url("https://github.com/spinyfin/mono/pull/999")
-            .external_ref_kind("github_issue")
-            .external_ref_raw("https://github.com/spinyfin/mono/issues/12")
+            .external_ref_kind("github")
+            .external_ref_canonical_id("spinyfin/mono#12")
+            .external_ref_raw(r#"{"issue_number":12,"project_item_id":"PVTI_1"}"#)
+            .external_ref_web_url("https://github.com/spinyfin/mono/issues/12")
             .external_ref_upstream_title("Add history timeline")
             .build()
+    }
+
+    #[test]
+    fn tracker_origin_uses_title_or_canonical_id_and_derived_web_url_never_raw_json() {
+        let with_title = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(base_root())
+            .build();
+        let history = build_work_item_history(&with_title, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from origin: Add history timeline");
+        assert_eq!(
+            created.links,
+            vec![WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::Origin,
+                label: "Add history timeline".into(),
+                target: "https://github.com/spinyfin/mono/issues/12".into(),
+            }]
+        );
+
+        let mut without_title = base_root();
+        without_title.external_ref_upstream_title = None;
+        without_title.external_ref_raw = Some("null".into());
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(without_title)
+            .build();
+        let history = build_work_item_history(&snapshot, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from spinyfin/mono#12");
+        assert!(!created.title.contains("null"));
+        assert_eq!(
+            created.links,
+            vec![WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::Origin,
+                label: "spinyfin/mono#12".into(),
+                target: "https://github.com/spinyfin/mono/issues/12".into(),
+            }]
+        );
+
+        let mut without_url = base_root();
+        without_url.external_ref_kind = Some("jira".into());
+        without_url.external_ref_canonical_id = Some("BOSS-42".into());
+        without_url.external_ref_upstream_title = None;
+        without_url.external_ref_web_url = None;
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(without_url)
+            .build();
+        let history = build_work_item_history(&snapshot, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from BOSS-42");
+        assert!(created.links.is_empty());
+    }
+
+    #[test]
+    fn origin_and_pr_links_use_titles_without_changing_event_times() {
+        let mut origin = base_root();
+        origin.id = "origin".into();
+        origin.name = "Improve keyboard routing".into();
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(base_root())
+            .origin(origin)
+            .pr_title("Make keyboard navigation consistent")
+            .pr_family_opened_at("1790000100")
+            .build();
+        let history = build_work_item_history(&snapshot, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from Improve keyboard routing");
+        assert_eq!(created.occurred_at_epoch_s, Some(1_790_000_000));
+        assert!(
+            created
+                .links
+                .iter()
+                .any(|link| link.target == "origin" && link.label == "Improve keyboard routing")
+        );
+        let opened = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::PrOpened)
+            .unwrap();
+        assert_eq!(opened.links[0].label, "Make keyboard navigation consistent");
     }
 
     #[test]
@@ -1842,6 +2052,110 @@ mod tests {
         assert!(
             history.summary.cost.overall.estimated_usd.is_some_and(|usd| usd > 0.0),
             "expected positive USD estimate for priced model"
+        );
+    }
+
+    #[test]
+    fn created_via_and_interpolated_codes_emit_plain_language_without_ids() {
+        for (created_via, expected) in [
+            ("cli", "Work item created from the command line"),
+            ("bossctl", "Work item created from the command line"),
+            ("mac_app", "Work item created in the Boss app"),
+            ("idea-graduation:idea_42", "Work item created from an idea"),
+            ("deferred-scope:ds_99", "Work item created from deferred scope"),
+            ("custom_source:id_123", "Work item created via custom source"),
+        ] {
+            let root = HistoryTaskRecord::builder()
+                .id("wrk_plain")
+                .name("Plain item")
+                .kind("task")
+                .status("todo")
+                .created_at("1790000000")
+                .updated_at("1790000000")
+                .created_via(created_via)
+                .build();
+            let snapshot = WorkItemHistorySnapshot::builder()
+                .requested_work_item_id("wrk_plain")
+                .root(root)
+                .build();
+            let history = build_work_item_history(&snapshot, false, 1_790_000_100);
+            assert_eq!(history.events[0].title, expected);
+        }
+
+        let root = HistoryTaskRecord::builder()
+            .id("wrk_codes")
+            .name("Fix P99 latency in task_status_audit")
+            .kind("task")
+            .status("active")
+            .created_at("1790000000")
+            .updated_at("1790000000")
+            .created_via("unknown")
+            .source_automation_id("auto_123")
+            .build();
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_codes")
+            .root(root)
+            .runs(vec![
+                HistoryRunRecord::builder()
+                    .id("run_1")
+                    .execution_id("exec_1")
+                    .work_item_id("wrk_codes")
+                    .execution_kind("task_implementation")
+                    .status("timed_out")
+                    .driver("codex")
+                    .created_at("1790000100")
+                    .started_at("1790000100")
+                    .finished_at("1790000400")
+                    .build(),
+            ])
+            .audit_rows(vec![
+                HistoryAuditRow::builder()
+                    .id(1)
+                    .work_item_id("wrk_codes")
+                    .property("execution_abandoned")
+                    .actor("engine")
+                    .changed_at("1790000500")
+                    .basis("watchdog")
+                    .reason_code("worker_exited")
+                    .build(),
+            ])
+            .guide_failed_attempts(vec![
+                HistoryGuideFailedAttemptRecord::builder()
+                    .id("rga_1")
+                    .series_id("rgs_1")
+                    .comparison_id("rgc_1")
+                    .pr_url("https://github.com/spinyfin/mono/pull/1")
+                    .status("timed_out")
+                    .created_at("1790000600")
+                    .finished_at("1790000700")
+                    .build(),
+            ])
+            .build();
+
+        let history = build_work_item_history(&snapshot, false, 1_790_000_800);
+        let title_of = |kind| {
+            history
+                .events
+                .iter()
+                .find(|e| e.kind == kind)
+                .map(|e| e.title.as_str())
+                .unwrap()
+        };
+        assert_eq!(
+            title_of(WorkItemHistoryEventKind::WorkItemCreated),
+            "Created by automation"
+        );
+        assert_eq!(
+            title_of(WorkItemHistoryEventKind::RunFinished),
+            "codex implementation run finished (timed out, 5m)"
+        );
+        assert_eq!(
+            title_of(WorkItemHistoryEventKind::ExecutionAbandoned),
+            "Execution abandoned (worker exited)"
+        );
+        assert_eq!(
+            title_of(WorkItemHistoryEventKind::ReviewGuideFailed),
+            "Review guide generation timed out"
         );
     }
 }

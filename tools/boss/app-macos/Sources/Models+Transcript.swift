@@ -14,9 +14,25 @@ import Foundation
 struct TranscriptViewerRef: Codable, Hashable {
     var taskId: String
     var preselectExecutionId: String?
+    var preselectRunId: String?
 
     func hash(into hasher: inout Hasher) { hasher.combine(taskId) }
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.taskId == rhs.taskId }
+}
+
+/// Pending execution/run selection delivered via `ChatViewModel` to an
+/// already-open `TranscriptViewerView` for `taskId`. Carries a unique `id`
+/// so re-selecting the same run still triggers observation.
+struct TranscriptSelectionRequest: Equatable {
+    let id: UUID
+    let executionId: String
+    let runId: String?
+
+    init(id: UUID = UUID(), executionId: String, runId: String? = nil) {
+        self.id = id
+        self.executionId = executionId
+        self.runId = runId
+    }
 }
 
 /// Role/origin of a rendered transcript segment. Mirrors

@@ -751,6 +751,20 @@ boss_short_version_plist(
     visibility = ["//visibility:private"],
 )
 
+# Uses the real app and capture routes without bundling the engine or CLIs.
+# Run only with an isolated BOSS_SOCKET_PATH, BOSS_ENGINE_AUTOSTART=0 and --capture-to.
+macos_application(
+    name = "BossCapture",
+    testonly = True,
+    bundle_id = "dev.spinyfin.bossmacapp.capture",
+    infoplists = [
+        "Info.plist",
+        ":boss_version_plist",
+    ],
+    minimum_os_version = "15.0",
+    deps = [":boss_mac_app_lib"],
+)
+
 macos_application(
     name = "Boss",
     # Bundle the engine and the Boss CLIs into Contents/Resources/bin/ so that
