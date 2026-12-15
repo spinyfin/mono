@@ -42,7 +42,7 @@ new ResizeObserver(() => {
   resize();
 }).observe(viewport);
 new ResizeObserver(() => {
-  if (naturalWidth) report();
+  if (naturalWidth && diagram.querySelector("svg")) report();
 }).observe(diagram);
 
 window.renderDiagram = async (source, dark, request) => {
@@ -74,12 +74,14 @@ window.renderDiagram = async (source, dark, request) => {
     if (current !== generation) return;
     diagram.innerHTML = svg;
     const bounds = diagram.querySelector("svg").viewBox.baseVal;
+    if (!(bounds.width > 0 && bounds.height > 0)) throw new Error("Empty diagram");
     naturalWidth = bounds.width;
     naturalHeight = bounds.height;
-    if (!(naturalWidth > 0 && naturalHeight > 0)) throw new Error("Empty diagram");
     resize();
   } catch {
     if (current !== generation) return;
+    naturalWidth = 0;
+    naturalHeight = 0;
     diagram.replaceChildren();
     report("Could not render this Mermaid diagram. Check its syntax.");
   }

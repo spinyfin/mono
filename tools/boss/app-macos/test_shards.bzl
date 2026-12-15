@@ -47,25 +47,26 @@ def app_test_shards(srcs, principal_srcs, linkopts):
             visibility = ["//visibility:private"],
         )
 
-def navigator_performance_test_shards(name, principal_srcs, support_srcs, linkopts):
+def navigator_performance_test_shards(name, shards, fixture_srcs, principal_srcs, support_srcs, linkopts):
     """Runs each expensive board scenario in its own small XCTest bundle.
 
     Args:
         name: Name of the aggregate test suite and prefix for its bundles.
+        shards: Dict mapping each scenario suffix to its test source file.
+        fixture_srcs: Shared performance fixture sources compiled into every shard.
         principal_srcs: Shared XCTest bundle initialization sources.
         support_srcs: Shared navigator model fixtures.
         linkopts: Linker options, including coverage configuration.
     """
-    for scenario in ["", "Interactions", "Scroll", "Detail", "Attention"]:
-        bundle = name + (scenario or "Model")
+    suite_tests = []
+    for scenario, test_src in shards.items():
+        bundle = name + scenario
         library = bundle + "_lib"
+        suite_tests.append(":" + bundle)
         swift_library(
             name = library,
             testonly = True,
-            srcs = principal_srcs + support_srcs + [
-                "Tests/BossTests/NavigatorPerformanceFixture.swift",
-                "Tests/BossTests/NavigatorPerformance" + scenario + "Tests.swift",
-            ],
+            srcs = principal_srcs + support_srcs + fixture_srcs + [test_src],
             copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
             linkopts = linkopts,
             module_name = bundle,
@@ -85,9 +86,6 @@ def navigator_performance_test_shards(name, principal_srcs, support_srcs, linkop
 
     native.test_suite(
         name = name,
-        tests = [
-            ":" + name + scenario
-            for scenario in ["Model", "Interactions", "Scroll", "Detail", "Attention"]
-        ],
+        tests = suite_tests,
         visibility = ["//visibility:private"],
     )
