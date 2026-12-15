@@ -249,41 +249,34 @@ async fn registered_drivers_submit_primary_revision_no_change_and_blocked_over_a
             state.feature_flags.set("pr_created_proposals_seam", false).unwrap();
             state.feature_flags.set("run_done_proposals_seam", false).unwrap();
             let driver = registry.require(slug).unwrap();
-            for slim in [false, true] {
-                // Kiro rules are immutable after attestation, so each brief is a fresh preparation.
-                let rules_run = format!("{}-{slim}", fx.execution_id);
-                if slug == "kiro" {
-                    prepare_kiro_rules(fx._dir.path(), &rules_run);
-                }
-                let input = WorkerSetupInput::builder()
-                    .run_id(&rules_run)
-                    .lease_id("lease")
-                    .workspace_path(fx._dir.path().to_path_buf())
-                    .events_socket_path(fx._dir.path().join("events.sock"))
-                    .boss_event_path(fx._dir.path().join("boss-event"))
-                    .execution_kind(if flow == "revision" {
-                        "revision_implementation"
-                    } else {
-                        "chore_implementation"
-                    })
-                    .worker_terminal_protocol(if state.feature_flags.worker_terminal_policy().normal_instructions {
-                        boss_execution_runner::worker_setup::WorkerTerminalProtocol::Normal
-                    } else {
-                        boss_execution_runner::worker_setup::WorkerTerminalProtocol::Legacy
-                    })
-                    .slim_worker_brief(slim)
-                    .build();
-                let written = write_workspace_files(&input, driver.as_ref()).unwrap();
-                let rules = std::fs::read_to_string(written.claude_md_path).unwrap();
-                assert!(
-                    rules.contains("propose pr-created --url <PR URL>"),
-                    "{slug} slim={slim}"
-                );
-                assert!(rules.contains("propose done --outcome delivered"));
-                assert!(!rules.contains("$BOSS_PR_URL_OUTPUT"));
-                if slug == "codex" {
-                    assert!(rules.contains("write_stdin") && rules.contains("exit_code"));
-                }
+            let rules_run = fx.execution_id.clone();
+            if slug == "kiro" {
+                prepare_kiro_rules(fx._dir.path(), &rules_run);
+            }
+            let input = WorkerSetupInput::builder()
+                .run_id(&rules_run)
+                .lease_id("lease")
+                .workspace_path(fx._dir.path().to_path_buf())
+                .events_socket_path(fx._dir.path().join("events.sock"))
+                .boss_event_path(fx._dir.path().join("boss-event"))
+                .execution_kind(if flow == "revision" {
+                    "revision_implementation"
+                } else {
+                    "chore_implementation"
+                })
+                .worker_terminal_protocol(if state.feature_flags.worker_terminal_policy().normal_instructions {
+                    boss_execution_runner::worker_setup::WorkerTerminalProtocol::Normal
+                } else {
+                    boss_execution_runner::worker_setup::WorkerTerminalProtocol::Legacy
+                })
+                .build();
+            let written = write_workspace_files(&input, driver.as_ref()).unwrap();
+            let rules = std::fs::read_to_string(written.claude_md_path).unwrap();
+            assert!(rules.contains("propose pr-created --url <PR URL>"), "{slug}");
+            assert!(rules.contains("propose done --outcome delivered"));
+            assert!(!rules.contains("$BOSS_PR_URL_OUTPUT"));
+            if slug == "codex" {
+                assert!(rules.contains("write_stdin") && rules.contains("exit_code"));
             }
             let socket = fx._dir.path().join("engine.sock");
             let _server = listen(state.clone(), &socket);
