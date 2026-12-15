@@ -16,7 +16,7 @@ rust_library(
     visibility = ["//visibility:private"],
     deps = [
         "//tools/boss/acp_client",
-        "//tools/boss/agent-host:agent_host",
+        "//tools/boss/engine/agent-host-client",
         "//tools/boss/protocol",
     ] + all_crate_deps(normal = True),
 )
@@ -51,6 +51,7 @@ rust_test(
     deps = [
         "//tools/boss/acp_client",
         "//tools/boss/agent-host:agent_host",
+        "//tools/boss/engine/agent-host-client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         normal = True,

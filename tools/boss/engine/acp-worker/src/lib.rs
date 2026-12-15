@@ -28,9 +28,10 @@ pub mod session;
 mod tests;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use boss_acp_client::connection::{Connection, Incoming, PendingResponse};
+use boss_acp_client::request_ids_equal;
 use boss_acp_client::schema::{
     CancelNotification, ContentBlock, PromptRequest, PromptResponse, RequestId, TextContent,
 };
@@ -143,6 +144,11 @@ struct ControllerInner {
     session: AcpSessionInfo,
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<AcpWorkerEvent>,
+    /// Pre-subscribed receiver created before spawning the actor so events
+    /// emitted immediately after takeover (e.g. a coalesced post-boundary
+    /// `TurnCompleted`) are buffered until the first [`AcpWorkerController::subscribe`]
+    /// call rather than dropped.
+    initial_events: Mutex<Option<broadcast::Receiver<AcpWorkerEvent>>>,
     status: watch::Receiver<AcpControllerStatus>,
     last_seq: watch::Receiver<u64>,
     replay_completed_turns: Vec<AcpTurnOutcome>,
@@ -166,8 +172,7 @@ impl AcpWorkerController {
         session_config: &AcpSessionConfig,
         tuning: AcpControllerTuning,
     ) -> Result<Self, AcpWorkerError> {
-        let mut host =
-            HostSocket::connect(&endpoint.socket_path, 1, tuning.connect_timeout, tuning.write_timeout).await?;
+        let mut host = HostSocket::connect(endpoint, 1, tuning.connect_timeout, tuning.write_timeout).await?;
         let replayed = host.drain_until_takeover(tuning.takeover_timeout).await?;
         let initial_seq = replayed.iter().map(|record| record.seq).max().unwrap_or(0);
         let (last_seq_tx, last_seq_rx) = watch::channel(initial_seq);
@@ -209,22 +214,29 @@ impl AcpWorkerController {
     ///
     /// Drains journal records up to `boss-agent-host`'s takeover boundary,
     /// reconstructs session metadata and any unanswered `session/prompt`
-    /// requests (combining an optional on-disk journal prefix when
-    /// `replay_from > 1`), registers those in-flight request ids via
-    /// `PreparedConnection::expect_response` before reading live frames, and
-    /// resumes single-flight control without interrupting the worker.
+    /// requests (requiring an on-disk `journal_path` whenever
+    /// `replay_from > 1` so earlier in-flight prompts and request-id
+    /// high-water marks are never lost), registers those in-flight request ids
+    /// via `PreparedConnection::expect_response` before reading live frames,
+    /// and resumes single-flight control without interrupting the worker.
     pub async fn takeover(
         endpoint: &AcpHostEndpoint,
         takeover: &AcpTakeoverConfig,
         tuning: AcpControllerTuning,
     ) -> Result<Self, AcpWorkerError> {
-        let prefix = match &takeover.journal_path {
-            Some(path) if takeover.replay_from > 1 => read_journal_prefix(path, Some(takeover.replay_from))?,
-            _ => Vec::new(),
+        let prefix = if takeover.replay_from > 1 {
+            let Some(path) = &takeover.journal_path else {
+                return Err(AcpWorkerError::JournalRequiredForIncrementalTakeover {
+                    replay_from: takeover.replay_from,
+                });
+            };
+            read_journal_prefix(path, Some(takeover.replay_from))?
+        } else {
+            Vec::new()
         };
 
         let mut host = HostSocket::connect(
-            &endpoint.socket_path,
+            endpoint,
             takeover.replay_from,
             tuning.connect_timeout,
             tuning.write_timeout,
@@ -286,7 +298,7 @@ impl AcpWorkerController {
             closed: false,
         };
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
-        let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (events_tx, initial_events_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (status_tx, status_rx) = watch::channel(initial_status);
 
         let session = start.session.clone();
@@ -311,6 +323,7 @@ impl AcpWorkerController {
                 session,
                 commands: commands_tx,
                 events: events_tx,
+                initial_events: Mutex::new(Some(initial_events_rx)),
                 status: status_rx,
                 last_seq: start.last_seq_rx,
                 replay_completed_turns,
@@ -351,7 +364,16 @@ impl AcpWorkerController {
     }
 
     /// Subscribes to lifecycle and streaming events emitted by this session.
+    ///
+    /// The first subscriber receives a channel pre-subscribed before the actor
+    /// task was spawned so immediate post-takeover events (such as a coalesced
+    /// `TurnCompleted`) are never dropped.
     pub fn subscribe(&self) -> broadcast::Receiver<AcpWorkerEvent> {
+        if let Ok(mut guard) = self.inner.initial_events.lock()
+            && let Some(rx) = guard.take()
+        {
+            return rx;
+        }
         self.inner.events.subscribe()
     }
 
@@ -593,7 +615,7 @@ impl ControllerActor {
             let prompt_id = self
                 .queue
                 .in_flight()
-                .filter(|active| crate::queue::request_ids_equal(&active.request_id, &id))
+                .filter(|active| request_ids_equal(&active.request_id, &id))
                 .and_then(|active| active.prompt_id);
             if let Some(pid) = prompt_id
                 && let Some(watcher) = self.watchers.get_mut(&pid)
@@ -636,8 +658,10 @@ impl ControllerActor {
                 if outcome.should_cancel_active_turn
                     && let Err(error) = self.send_cancel_notification().await
                 {
+                    self.queue.clear_cancel_requested();
                     self.queue.withdraw(outcome.prompt_id);
                     self.watchers.remove(&outcome.prompt_id);
+                    self.publish_status(true, false);
                     let _ = reply.send(Err(error));
                     return true;
                 }
@@ -665,7 +689,13 @@ impl ControllerActor {
                     let _ = reply.send(Ok(false));
                     return true;
                 }
-                let result = self.send_cancel_notification().await.map(|()| true);
+                let result = match self.send_cancel_notification().await {
+                    Ok(()) => Ok(true),
+                    Err(error) => {
+                        self.queue.clear_cancel_requested();
+                        Err(error)
+                    }
+                };
                 self.publish_status(true, false);
                 let _ = reply.send(result);
                 true
@@ -719,33 +749,32 @@ impl ControllerActor {
     }
 
     async fn try_dispatch_next(&mut self) {
-        let Some(next) = self.queue.pop_next_for_dispatch() else {
-            return;
-        };
-        let prompt_id = next.prompt_id;
-        let request = PromptRequest::new(
-            self.session.session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new(&next.text))],
-        );
-        match self.connection.send_request(&request).await {
-            Ok(pending) => {
-                let request_id = pending.id().clone();
-                self.queue.mark_in_flight(next, request_id.clone());
-                self.pending_prompts.push(PendingPrompt {
-                    request_id,
-                    prompt_id: Some(prompt_id),
-                    pending,
-                });
-            }
-            Err(error) => {
-                self.queue.restore_failed_dispatch(next);
-                let reason = error.to_string();
-                if let Some(mut watcher) = self.watchers.remove(&prompt_id) {
-                    if let Some(tx) = watcher.dispatched.take() {
-                        let _ = tx.send(Err(AcpWorkerError::Connection(reason.clone())));
-                    }
-                    if let Some(tx) = watcher.completed.take() {
-                        let _ = tx.send(Err(AcpWorkerError::Connection(reason)));
+        while let Some(next) = self.queue.pop_next_for_dispatch() {
+            let prompt_id = next.prompt_id;
+            let request = PromptRequest::new(
+                self.session.session_id.clone(),
+                vec![ContentBlock::Text(TextContent::new(&next.text))],
+            );
+            match self.connection.send_request(&request).await {
+                Ok(pending) => {
+                    let request_id = pending.id().clone();
+                    self.queue.mark_in_flight(next, request_id.clone());
+                    self.pending_prompts.push(PendingPrompt {
+                        request_id,
+                        prompt_id: Some(prompt_id),
+                        pending,
+                    });
+                    return;
+                }
+                Err(error) => {
+                    let reason = error.to_string();
+                    if let Some(mut watcher) = self.watchers.remove(&prompt_id) {
+                        if let Some(tx) = watcher.dispatched.take() {
+                            let _ = tx.send(Err(AcpWorkerError::Connection(reason.clone())));
+                        }
+                        if let Some(tx) = watcher.completed.take() {
+                            let _ = tx.send(Err(AcpWorkerError::Connection(reason)));
+                        }
                     }
                 }
             }
@@ -759,7 +788,7 @@ impl ControllerActor {
                 let Some(pos) = self
                     .pending_prompts
                     .iter()
-                    .position(|entry| crate::queue::request_ids_equal(&entry.request_id, &id))
+                    .position(|entry| request_ids_equal(&entry.request_id, &id))
                 else {
                     return true;
                 };

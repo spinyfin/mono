@@ -11,6 +11,7 @@ bon = { workspace = true }
 boss-acp-client = { path = "../../acp_client" }
 boss-agent-host = { path = "../../agent-host" }
 boss-backoff = { path = "../../backoff" }
+boss-engine-agent-host-client = { path = "../agent-host-client" }
 boss-engine-attachments = { path = "../attachments" }
 boss-engine-driver-home-retention = { path = "../driver-home-retention" }
 boss-engine-live-status-redact = { path = "../live-status-redact" }

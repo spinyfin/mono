@@ -1,0 +1,25 @@
+[package]
+name = "boss-engine-agent-host-client"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-acp-client = { path = "../../acp_client" }
+boss-agent-host = { path = "../../agent-host" }
+boss-engine-utils = { path = "../utils" }
+libc = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "time",
+] }

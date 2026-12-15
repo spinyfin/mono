@@ -1,22 +1,36 @@
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use boss_acp_client::JsonRpcMessage;
+use boss_acp_client::connection::{Connection, ConnectionOptions};
 use boss_acp_client::journal::{Direction, WireRecord, read_records};
 use boss_acp_client::schema::RequestId;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::session::LiveBridge;
 use crate::{
     AcpControllerTuning, AcpHostEndpoint, AcpSessionConfig, AcpSessionInfo, AcpStopReason, AcpTakeoverConfig,
-    AcpWorkerController, AcpWorkerError, AcpWorkerEvent, CloseOutcome, PromptPriority, WorkerPromptQueue,
+    AcpWorkerController, AcpWorkerError, AcpWorkerEvent, ActorStart, CloseOutcome, PromptPriority, WorkerPromptQueue,
     build_initialize_request, build_new_session_request, replay_journal_records,
 };
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn current_pid() -> libc::pid_t {
+    libc::pid_t::try_from(std::process::id()).expect("current pid fits in pid_t")
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700 tempdir");
+    dir
+}
 
 fn mock_agent_bin() -> PathBuf {
     PathBuf::from(
@@ -45,7 +59,7 @@ struct RunningHost {
 
 impl RunningHost {
     async fn start(agent_args: &[&str]) -> Self {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = private_tempdir();
         let socket = dir.path().join("acp.sock");
         let journal = dir.path().join("acp-journal.jsonl");
         let transcript = dir.path().join("agent-transcript.jsonl");
@@ -81,7 +95,7 @@ impl RunningHost {
     }
 
     fn endpoint(&self) -> AcpHostEndpoint {
-        AcpHostEndpoint::new(&self.socket)
+        AcpHostEndpoint::new(&self.socket, current_pid())
     }
 
     fn cwd(&self) -> &Path {
@@ -1095,7 +1109,7 @@ async fn takeover_times_out_when_host_never_emits_boundary() {
     use tokio::io::AsyncBufReadExt;
     use tokio::net::UnixListener;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let socket = dir.path().join("stalled.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
@@ -1111,7 +1125,7 @@ async fn takeover_times_out_when_host_never_emits_boundary() {
         .takeover_timeout(Duration::from_millis(120))
         .build();
     let err = AcpWorkerController::takeover(
-        &AcpHostEndpoint::new(&socket),
+        &AcpHostEndpoint::new(&socket, current_pid()),
         &AcpTakeoverConfig::default(),
         short_tuning,
     )
@@ -1127,7 +1141,7 @@ async fn takeover_delivers_in_flight_response_bundled_after_boundary_in_same_rea
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let socket = dir.path().join("bundled.sock");
     let listener = UnixListener::bind(&socket).unwrap();
 
@@ -1189,7 +1203,7 @@ async fn takeover_delivers_in_flight_response_bundled_after_boundary_in_same_rea
     });
 
     let controller = AcpWorkerController::takeover(
-        &AcpHostEndpoint::new(&socket),
+        &AcpHostEndpoint::new(&socket, current_pid()),
         &AcpTakeoverConfig::default(),
         fast_tuning(),
     )
@@ -1205,6 +1219,393 @@ async fn takeover_delivers_in_flight_response_bundled_after_boundary_in_same_rea
         .unwrap();
     assert_eq!(controller.last_seq(), 6);
 
+    // Even when subscribing AFTER wait_idle has already observed completion,
+    // the pre-subscribed initial event receiver must deliver TurnCompleted.
+    let mut events = controller.subscribe();
+    let completed = tokio::time::timeout(STEP_TIMEOUT, async {
+        loop {
+            if let AcpWorkerEvent::TurnCompleted(outcome) = events.recv().await.expect("event stream open") {
+                break outcome;
+            }
+        }
+    })
+    .await
+    .expect("TurnCompleted must not be dropped before first subscribe");
+    assert_eq!(completed.request_id, RequestId::Number(3));
+    assert_eq!(completed.prompt_id, None);
+    assert_eq!(completed.stop_reason, AcpStopReason::EndTurn);
+    assert_eq!(completed.seq, 6);
+
     controller.disconnect().await;
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn takeover_rejects_incremental_replay_without_journal_path() {
+    let dir = private_tempdir();
+    let socket = dir.path().join("unused.sock");
+    let known = AcpSessionInfo::builder().session_id("sess-known").build();
+
+    let err = AcpWorkerController::takeover(
+        &AcpHostEndpoint::new(&socket, current_pid()),
+        &AcpTakeoverConfig::builder().replay_from(5).known_session(known).build(),
+        fast_tuning(),
+    )
+    .await
+    .err()
+    .expect("replay_from > 1 without journal_path must be rejected");
+    assert!(
+        matches!(
+            err,
+            AcpWorkerError::JournalRequiredForIncrementalTakeover { replay_from: 5 }
+        ),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn takeover_past_unanswered_prompt_with_disk_journal_preserves_in_flight_turn_and_request_ids() {
+    let mut host = RunningHost::start(&["--agent-version", "6.2.0"]).await;
+    let config = AcpSessionConfig::builder()
+        .cwd(host.cwd().to_path_buf())
+        .session_title("boss-takeover-unanswered-incremental")
+        .expected_agent_version("6.2.0")
+        .build();
+
+    let client1 = AcpWorkerController::connect_and_initialize(&host.endpoint(), &config, fast_tuning())
+        .await
+        .unwrap();
+    let gate_file = host.cwd().join("release-unanswered-incremental");
+    let mut turn1 = client1
+        .send_brief(format!("gate:{}", gate_file.display()))
+        .await
+        .unwrap();
+    let dispatched1 = turn1.wait_dispatched().await.unwrap();
+    let pre_restart_id = dispatched1.request_id.clone();
+    let persisted_seq = dispatched1.wire_seq.expect("wire_seq recorded");
+
+    // Disconnect client 1 while turn 1 is still unanswered (gate closed).
+    client1.disconnect().await;
+
+    // Client 2 takes over with replay_from strictly past the session/prompt
+    // request, supplying the on-disk journal so the unanswered prompt and
+    // request-id high-water mark are reconstructed.
+    let client2 = AcpWorkerController::takeover(
+        &host.endpoint(),
+        &AcpTakeoverConfig::builder()
+            .replay_from(persisted_seq + 1)
+            .journal_path(host.journal.clone())
+            .build(),
+        fast_tuning(),
+    )
+    .await
+    .expect("incremental takeover past unanswered prompt succeeds");
+
+    assert!(
+        client2.is_busy(),
+        "in-flight prompt before replay_from must keep queue busy"
+    );
+    let mut events = client2.subscribe();
+
+    let mut followup = client2
+        .enqueue_prompt("after-unanswered-incremental", PromptPriority::Normal)
+        .await
+        .unwrap();
+    assert_eq!(client2.queued_len(), 1);
+
+    // Release turn 1; client 2 must receive turn 1's completion first and then
+    // dispatch the follow-up with a strictly higher, non-colliding request id.
+    fs::write(&gate_file, b"go").unwrap();
+    let pre_restart_outcome = tokio::time::timeout(STEP_TIMEOUT, async {
+        loop {
+            match events.recv().await.expect("event stream open") {
+                AcpWorkerEvent::TurnCompleted(outcome) if outcome.request_id == pre_restart_id => {
+                    break outcome;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("pre-restart unanswered prompt completes on client2");
+    assert_eq!(pre_restart_outcome.stop_reason, AcpStopReason::EndTurn);
+    assert_eq!(pre_restart_outcome.prompt_id, None);
+
+    let dispatched2 = tokio::time::timeout(STEP_TIMEOUT, followup.wait_dispatched())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(dispatched2.request_id, pre_restart_id);
+    let out2 = tokio::time::timeout(STEP_TIMEOUT, followup.wait_completed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out2.stop_reason, AcpStopReason::EndTurn);
+
+    assert_eq!(client2.close().await.unwrap(), CloseOutcome::SessionClosed);
+    assert_eq!(host.finish().await, 0);
+}
+
+#[tokio::test]
+async fn connect_refuses_non_private_socket_directory_and_wrong_peer_pid() {
+    use tokio::net::UnixListener;
+
+    // 1. World-readable socket directory is refused immediately (no retry timeout).
+    let open_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(open_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let open_socket = open_dir.path().join("open.sock");
+    let _open_listener = UnixListener::bind(&open_socket).unwrap();
+
+    let config = AcpSessionConfig::builder()
+        .cwd(open_dir.path().to_path_buf())
+        .session_title("boss-peer-check")
+        .build();
+    let err = AcpWorkerController::connect_and_initialize(
+        &AcpHostEndpoint::new(&open_socket, current_pid()),
+        &config,
+        fast_tuning(),
+    )
+    .await
+    .err()
+    .expect("must refuse non-private socket directory");
+    assert!(matches!(err, AcpWorkerError::PeerRefused(_)), "got {err}");
+
+    // 2. Wrong peer PID is refused immediately.
+    let priv_dir = private_tempdir();
+    let priv_socket = priv_dir.path().join("priv.sock");
+    let _priv_listener = UnixListener::bind(&priv_socket).unwrap();
+    let err = AcpWorkerController::takeover(
+        &AcpHostEndpoint::new(&priv_socket, current_pid().saturating_add(1)),
+        &AcpTakeoverConfig::default(),
+        fast_tuning(),
+    )
+    .await
+    .err()
+    .expect("must refuse wrong peer pid");
+    assert!(matches!(err, AcpWorkerError::PeerRefused(_)), "got {err}");
+}
+
+#[tokio::test]
+async fn dropping_controller_closes_host_socket_and_aborts_bridge_tasks() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let dir = private_tempdir();
+    let socket = dir.path().join("drop.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        // Handshake
+        let _ = lines.next_line().await.unwrap().unwrap();
+        write
+            .write_all(format!("{}\n", boss_agent_host::TAKEOVER_BOUNDARY_LINE).as_bytes())
+            .await
+            .unwrap();
+        // initialize
+        let init_line = lines.next_line().await.unwrap().unwrap();
+        let init_msg: Value = serde_json::from_str(&init_line).unwrap();
+        let init_resp = serde_json::to_string(&wire_record(
+            1,
+            Direction::FromAgent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": init_msg["id"],
+                "result": {"protocolVersion": 1, "agentCapabilities": {}}
+            }),
+        ))
+        .unwrap();
+        write.write_all(format!("{init_resp}\n").as_bytes()).await.unwrap();
+        // session/new
+        let new_line = lines.next_line().await.unwrap().unwrap();
+        let new_msg: Value = serde_json::from_str(&new_line).unwrap();
+        let new_resp = serde_json::to_string(&wire_record(
+            2,
+            Direction::FromAgent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": new_msg["id"],
+                "result": {"sessionId": "sess-drop"}
+            }),
+        ))
+        .unwrap();
+        write.write_all(format!("{new_resp}\n").as_bytes()).await.unwrap();
+        write.flush().await.unwrap();
+
+        // Wait for the client to close the socket when the controller is dropped.
+        let next = lines.next_line().await.expect("read until EOF");
+        assert!(next.is_none(), "expected EOF after controller drop, got {next:?}");
+    });
+
+    let config = AcpSessionConfig::builder()
+        .cwd(dir.path().to_path_buf())
+        .session_title("boss-drop-test")
+        .build();
+    let controller = AcpWorkerController::connect_and_initialize(
+        &AcpHostEndpoint::new(&socket, current_pid()),
+        &config,
+        fast_tuning(),
+    )
+    .await
+    .expect("connect succeeds");
+
+    // Drop without calling close() or disconnect().
+    drop(controller);
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("server observes socket EOF promptly on controller drop")
+        .expect("server task finishes cleanly");
+}
+
+#[tokio::test]
+async fn cancelling_connect_and_initialize_closes_host_socket() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let dir = private_tempdir();
+    let socket = dir.path().join("cancel-init.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (init_seen_tx, init_seen_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        write
+            .write_all(format!("{}\n", boss_agent_host::TAKEOVER_BOUNDARY_LINE).as_bytes())
+            .await
+            .unwrap();
+        write.flush().await.unwrap();
+        // Read `initialize` and intentionally stall without replying.
+        let _ = lines.next_line().await.unwrap().unwrap();
+        let _ = init_seen_tx.send(());
+        let next = lines.next_line().await.expect("read until EOF");
+        assert!(next.is_none(), "expected EOF after init cancellation, got {next:?}");
+    });
+
+    let config = AcpSessionConfig::builder()
+        .cwd(dir.path().to_path_buf())
+        .session_title("boss-cancel-init")
+        .build();
+    let endpoint = AcpHostEndpoint::new(&socket, current_pid());
+    {
+        let init_fut = AcpWorkerController::connect_and_initialize(&endpoint, &config, fast_tuning());
+        tokio::pin!(init_fut);
+
+        tokio::select! {
+            _ = &mut init_fut => panic!("init should not complete while server stalls"),
+            res = init_seen_rx => res.expect("server received initialize"),
+        }
+        // Exiting this block drops `init_fut`, which must drop `LiveBridge` and
+        // abort its tasks.
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("server observes socket EOF promptly on init cancellation")
+        .expect("server task finishes cleanly");
+}
+
+#[tokio::test]
+async fn failed_prompt_dispatch_does_not_remain_queued_or_wedge_wait_idle() {
+    let (_from_agent_tx, from_agent_rx) = tokio::io::duplex(4096);
+    let (to_agent_tx, to_agent_rx) = tokio::io::duplex(4096);
+    // Drop the read end of `to_agent` so `Connection::send_request` fails with
+    // a broken-pipe write error while `from_agent` remains open.
+    drop(to_agent_rx);
+
+    let (connection, incoming) = Connection::prepare(
+        from_agent_rx,
+        to_agent_tx,
+        None,
+        ConnectionOptions { first_request_id: 1 },
+    )
+    .start();
+    let (_from_seq_tx, from_agent_seq_rx) = mpsc::unbounded_channel();
+    let (_echo_tx, to_agent_echo_rx) = mpsc::unbounded_channel();
+    let (_last_seq_tx, last_seq_rx) = watch::channel(0u64);
+    let live_bridge = LiveBridge::for_test(from_agent_seq_rx, to_agent_echo_rx);
+
+    let controller = AcpWorkerController::spawn_actor(
+        ActorStart::builder()
+            .session(AcpSessionInfo::builder().session_id("sess-broken-writer").build())
+            .connection(connection)
+            .incoming(incoming)
+            .live_bridge(live_bridge)
+            .last_seq_rx(last_seq_rx)
+            .tuning(fast_tuning())
+            .build(),
+    );
+
+    let mut handle = controller.send_brief("will-fail-to-send").await.unwrap();
+    assert!(matches!(
+        handle.wait_dispatched().await,
+        Err(AcpWorkerError::Connection(_))
+    ));
+    assert!(matches!(
+        handle.wait_completed().await,
+        Err(AcpWorkerError::Connection(_))
+    ));
+    assert_eq!(controller.queued_len(), 0, "failed dispatch must not remain queued");
+    assert!(!controller.is_busy());
+    tokio::time::timeout(Duration::from_secs(2), controller.wait_idle())
+        .await
+        .expect("wait_idle must not hang after failed dispatch")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_cancel_notification_rolls_back_cancel_requested() {
+    let (_from_agent_tx, from_agent_rx) = tokio::io::duplex(4096);
+    let (to_agent_tx, to_agent_rx) = tokio::io::duplex(4096);
+    drop(to_agent_rx);
+
+    let (connection, incoming) = Connection::prepare(
+        from_agent_rx,
+        to_agent_tx,
+        None,
+        ConnectionOptions { first_request_id: 2 },
+    )
+    .start();
+    let (_from_seq_tx, from_agent_seq_rx) = mpsc::unbounded_channel();
+    let (_echo_tx, to_agent_echo_rx) = mpsc::unbounded_channel();
+    let (_last_seq_tx, last_seq_rx) = watch::channel(0u64);
+    let live_bridge = LiveBridge::for_test(from_agent_seq_rx, to_agent_echo_rx);
+
+    let mut queue = WorkerPromptQueue::new();
+    queue.track_external_in_flight(RequestId::Number(1), Some(1), false);
+
+    let controller = AcpWorkerController::spawn_actor(
+        ActorStart::builder()
+            .session(AcpSessionInfo::builder().session_id("sess-broken-cancel").build())
+            .connection(connection)
+            .incoming(incoming)
+            .live_bridge(live_bridge)
+            .last_seq_rx(last_seq_rx)
+            .tuning(fast_tuning())
+            .queue(queue)
+            .build(),
+    );
+
+    // 1. Explicit cancel_active_turn fails to send -> cancel_requested must roll back to false.
+    let err = controller.cancel_active_turn().await.unwrap_err();
+    assert!(matches!(err, AcpWorkerError::Connection(_)), "got {err}");
+    assert!(
+        !controller.status().cancel_requested,
+        "cancel_requested must be cleared when session/cancel fails"
+    );
+
+    // 2. Urgent enqueue fails to send cancel -> prompt is withdrawn and cancel_requested rolls back.
+    let err = controller
+        .enqueue_prompt("urgent-fail", PromptPriority::Urgent)
+        .await
+        .err()
+        .expect("urgent enqueue must fail when cancel notification fails");
+    assert!(matches!(err, AcpWorkerError::Connection(_)), "got {err}");
+    assert!(!controller.status().cancel_requested);
+    assert_eq!(controller.queued_len(), 0);
 }

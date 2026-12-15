@@ -1,7 +1,7 @@
 //! ACP v1 transport over `boss-agent-host` Unix sockets, session handshake,
 //! and wire-journal takeover replay.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,22 +11,21 @@ use boss_acp_client::common_schema::ProtocolVersion;
 use boss_acp_client::connection::{
     Connection, ConnectionOptions, Incoming, PendingResponse, PreparedConnection, RequestError,
 };
-use boss_acp_client::framing::{Frame, LineFramer};
 use boss_acp_client::journal::{Direction, UnansweredRequest, WireRecord, read_records, unanswered_requests};
+use boss_acp_client::request_ids_equal;
 use boss_acp_client::schema::{
     ClientCapabilities, CloseSessionRequest, Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
     NewSessionResponse, RequestId, RequestPermissionOutcome, RequestPermissionResponse, SessionConfigId,
     SessionConfigOption, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason as SchemaStopReason,
 };
+use boss_engine_agent_host_client::{
+    ConnectError, HostConnection, HostEndpoint, HostFrame, HostReader, HostWriter, LinkError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-
-use crate::queue::request_ids_equal;
 
 /// Default client implementation name sent in ACP `initialize`.
 pub const DEFAULT_CLIENT_NAME: &str = "boss-acp-worker";
@@ -49,24 +48,13 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bound for waiting on `session/close` during orderly shutdown.
 pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
-const READ_CHUNK_BYTES: usize = 64 * 1024;
 const BRIDGE_BUFFER_BYTES: usize = 256 * 1024;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
 const MODEL_CONFIG_ID: &str = "model";
 
-/// Where the `boss-agent-host` Unix domain socket is listening.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcpHostEndpoint {
-    pub socket_path: PathBuf,
-}
-
-impl AcpHostEndpoint {
-    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
-        Self {
-            socket_path: socket_path.into(),
-        }
-    }
-}
+/// Where the `boss-agent-host` Unix domain socket is listening and which
+/// process must be serving it.
+pub type AcpHostEndpoint = HostEndpoint;
 
 /// Caller-supplied, runtime-agnostic configuration for initializing a new ACP
 /// v1 worker session.
@@ -118,13 +106,14 @@ pub struct AcpTakeoverConfig {
     /// (`Handshake::takeover(replay_from)`). Defaults to `1` (full replay).
     #[builder(default = 1)]
     pub replay_from: u64,
-    /// Optional path to `boss-agent-host`'s on-disk `acp-journal.jsonl`. When
-    /// `replay_from > 1`, earlier records (`seq < replay_from`) are read from
-    /// this file and merged with socket-replayed records before reconstructing
-    /// session metadata and unanswered in-flight prompts.
+    /// Path to `boss-agent-host`'s on-disk `acp-journal.jsonl`. Required
+    /// whenever `replay_from > 1` so earlier records (`seq < replay_from`) can
+    /// be merged with socket-replayed records to reconstruct session metadata,
+    /// unanswered in-flight prompts, and the JSON-RPC request-id high-water mark.
     pub journal_path: Option<PathBuf>,
-    /// Optional known session metadata used as fallback when replaying from an
-    /// offset past `initialize`/`session/new` without an on-disk journal.
+    /// Optional known session metadata used as fallback for session fields
+    /// absent from the replayed records. Does not substitute for `journal_path`
+    /// when `replay_from > 1`.
     pub known_session: Option<AcpSessionInfo>,
 }
 
@@ -248,8 +237,14 @@ pub enum AcpWorkerError {
         #[source]
         source: io::Error,
     },
+    #[error("refused boss-agent-host socket: {0}")]
+    PeerRefused(String),
     #[error("timed out after {timeout:?} waiting for boss-agent-host socket {}", path.display())]
     ConnectTimeout { path: PathBuf, timeout: Duration },
+    #[error(
+        "incremental takeover from seq {replay_from} requires a journal_path to reconstruct in-flight prompts and request ids"
+    )]
+    JournalRequiredForIncrementalTakeover { replay_from: u64 },
     #[error("timed out after {timeout:?} waiting for boss-agent-host takeover boundary")]
     TakeoverTimeout { timeout: Duration },
     #[error("boss-agent-host closed the socket")]
@@ -300,72 +295,64 @@ impl From<RequestError> for AcpWorkerError {
     }
 }
 
-/// One framed line received from `boss-agent-host`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HostFrame {
-    Record(WireRecord),
-    TakeoverBoundary,
+impl From<LinkError> for AcpWorkerError {
+    fn from(error: LinkError) -> Self {
+        match error {
+            LinkError::Closed => Self::HostClosed,
+            LinkError::Read(source) | LinkError::Write(source) => Self::HostIo(source),
+            LinkError::Protocol(reason) => Self::HostProtocol(reason),
+        }
+    }
 }
 
-/// Low-level `boss-agent-host` Unix socket past its `Handshake::takeover`.
-#[derive(bon::Builder)]
+/// Verified `boss-agent-host` Unix socket past its `Handshake::takeover`,
+/// preserving any records coalesced immediately after `TAKEOVER_BOUNDARY_LINE`.
 pub(crate) struct HostSocket {
-    reader: OwnedReadHalf,
-    writer: OwnedWriteHalf,
-    #[builder(default)]
-    framer: LineFramer,
-    #[builder(default = vec![0; READ_CHUNK_BYTES])]
-    chunk: Vec<u8>,
-    write_timeout: Duration,
+    connection: HostConnection,
     /// Records that arrived in the same socket read immediately after
     /// `TAKEOVER_BOUNDARY_LINE`, preserved for the live bridge so nothing is lost.
-    #[builder(default)]
     buffered_post_boundary: Vec<WireRecord>,
 }
 
 impl HostSocket {
-    /// Connects to `socket_path` (retrying transient connect errors until
-    /// `connect_timeout`) and sends `Handshake::takeover(replay_from)`.
+    /// Connects to `endpoint` with directory/peer verification (retrying
+    /// transient connect errors until `connect_timeout`, never retrying peer
+    /// refusals) and sends `Handshake::takeover(replay_from)`.
     pub(crate) async fn connect(
-        socket_path: &Path,
+        endpoint: &AcpHostEndpoint,
         replay_from: u64,
         connect_timeout: Duration,
         write_timeout: Duration,
     ) -> Result<Self, AcpWorkerError> {
         let deadline = Instant::now() + connect_timeout;
-        let stream = loop {
-            match UnixStream::connect(socket_path).await {
-                Ok(stream) => break stream,
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+        let connection = loop {
+            match HostConnection::connect_with_write_timeout(endpoint, replay_from, None, Some(write_timeout)).await {
+                Ok(connection) => break connection,
+                Err(ConnectError::Refused(reason)) => return Err(AcpWorkerError::PeerRefused(reason)),
+                Err(ConnectError::Io(error))
+                    if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) =>
+                {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(AcpWorkerError::ConnectTimeout {
-                            path: socket_path.to_path_buf(),
+                            path: endpoint.socket_path.clone(),
                             timeout: connect_timeout,
                         });
                     }
                     let sleep_for = CONNECT_RETRY_DELAY.min(deadline.saturating_duration_since(now));
                     tokio::time::sleep(sleep_for).await;
                 }
-                Err(source) => {
+                Err(ConnectError::Io(source)) => {
                     return Err(AcpWorkerError::Connect {
-                        path: socket_path.to_path_buf(),
+                        path: endpoint.socket_path.clone(),
                         source,
                     });
                 }
             }
         };
 
-        let (reader, mut writer) = stream.into_split();
-        let handshake = format!("{}\n", boss_agent_host::Handshake::takeover(replay_from).line());
-        write_with_timeout(&mut writer, handshake.as_bytes(), write_timeout).await?;
-
         Ok(Self {
-            reader,
-            writer,
-            framer: LineFramer::new(),
-            chunk: vec![0; READ_CHUNK_BYTES],
-            write_timeout,
+            connection,
             buffered_post_boundary: Vec::new(),
         })
     }
@@ -378,7 +365,7 @@ impl HostSocket {
     ) -> Result<Vec<WireRecord>, AcpWorkerError> {
         let mut replayed = Vec::new();
         loop {
-            let frames = tokio::time::timeout(inactivity_timeout, self.read_frames())
+            let frames = tokio::time::timeout(inactivity_timeout, self.connection.read_frames())
                 .await
                 .map_err(|_| AcpWorkerError::TakeoverTimeout {
                     timeout: inactivity_timeout,
@@ -397,10 +384,6 @@ impl HostSocket {
         }
     }
 
-    async fn read_frames(&mut self) -> Result<Vec<HostFrame>, AcpWorkerError> {
-        read_host_frames(&mut self.reader, &mut self.framer, &mut self.chunk).await
-    }
-
     /// Splits this post-takeover socket into a `PreparedConnection` bridge and
     /// background reader/writer tasks.
     ///
@@ -416,15 +399,13 @@ impl HostSocket {
         let (to_agent_tx, to_agent_rx) = tokio::io::duplex(BRIDGE_BUFFER_BYTES);
         let (from_agent_seq_tx, from_agent_seq_rx) = mpsc::unbounded_channel();
         let (to_agent_echo_tx, to_agent_echo_rx) = mpsc::unbounded_channel();
+        let (reader, writer) = self.connection.into_split();
 
         let prepared = Connection::prepare(from_agent_rx, to_agent_tx, None, ConnectionOptions { first_request_id });
 
         let starter = BridgeStarter {
-            reader: self.reader,
-            writer: self.writer,
-            framer: self.framer,
-            chunk: self.chunk,
-            write_timeout: self.write_timeout,
+            reader,
+            writer,
             buffered_post_boundary: self.buffered_post_boundary,
             from_agent_tx,
             to_agent_rx,
@@ -449,11 +430,8 @@ pub(crate) struct WireEcho {
 /// until `PreparedConnection::expect_response` registrations finish.
 #[derive(bon::Builder)]
 pub(crate) struct BridgeStarter {
-    reader: OwnedReadHalf,
-    writer: OwnedWriteHalf,
-    framer: LineFramer,
-    chunk: Vec<u8>,
-    write_timeout: Duration,
+    reader: HostReader,
+    writer: HostWriter,
     buffered_post_boundary: Vec<WireRecord>,
     from_agent_tx: DuplexStream,
     to_agent_rx: DuplexStream,
@@ -465,6 +443,10 @@ pub(crate) struct BridgeStarter {
 }
 
 /// Running bridge tasks and sideband channels for host sequence numbers.
+///
+/// Dropping `LiveBridge` aborts both bridge tasks so the underlying Unix socket
+/// and duplex halves are closed even when the owning controller or init future
+/// is dropped without calling [`Self::abort`].
 pub(crate) struct LiveBridge {
     pub(crate) from_agent_seq_rx: mpsc::UnboundedReceiver<u64>,
     pub(crate) to_agent_echo_rx: mpsc::UnboundedReceiver<WireEcho>,
@@ -476,6 +458,25 @@ impl LiveBridge {
     /// Immediately aborts both bridge tasks, dropping the underlying Unix
     /// socket without sending `session/close`.
     pub(crate) fn abort(self) {
+        drop(self);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        from_agent_seq_rx: mpsc::UnboundedReceiver<u64>,
+        to_agent_echo_rx: mpsc::UnboundedReceiver<WireEcho>,
+    ) -> Self {
+        Self {
+            from_agent_seq_rx,
+            to_agent_echo_rx,
+            reader_task: tokio::spawn(std::future::pending()),
+            writer_task: tokio::spawn(std::future::pending()),
+        }
+    }
+}
+
+impl Drop for LiveBridge {
+    fn drop(&mut self) {
         self.reader_task.abort();
         self.writer_task.abort();
     }
@@ -486,9 +487,6 @@ impl BridgeStarter {
         let Self {
             mut reader,
             mut writer,
-            mut framer,
-            mut chunk,
-            write_timeout,
             buffered_post_boundary,
             mut from_agent_tx,
             to_agent_rx,
@@ -514,7 +512,7 @@ impl BridgeStarter {
                 }
             }
             loop {
-                let frames = match read_host_frames(&mut reader, &mut framer, &mut chunk).await {
+                let frames = match reader.read_frames().await {
                     Ok(frames) => frames,
                     Err(_) => break,
                 };
@@ -540,10 +538,7 @@ impl BridgeStarter {
         let writer_task = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(to_agent_rx).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let mut framed = Vec::with_capacity(line.len() + 1);
-                framed.extend_from_slice(line.as_bytes());
-                framed.push(b'\n');
-                if write_with_timeout(&mut writer, &framed, write_timeout).await.is_err() {
+                if writer.write_line(&line).await.is_err() {
                     return;
                 }
             }
@@ -593,58 +588,6 @@ async fn forward_host_record(
             from_agent_tx.write_all(&framed).await.is_ok()
         }
     }
-}
-
-async fn read_host_frames(
-    reader: &mut OwnedReadHalf,
-    framer: &mut LineFramer,
-    chunk: &mut [u8],
-) -> Result<Vec<HostFrame>, AcpWorkerError> {
-    loop {
-        let read = reader.read(chunk).await?;
-        if read == 0 {
-            return Err(AcpWorkerError::HostClosed);
-        }
-        let mut frames = Vec::new();
-        for frame in framer.push(&chunk[..read]) {
-            match frame {
-                Frame::Line(line) => match serde_json::from_str::<WireRecord>(&line) {
-                    Ok(record) => frames.push(HostFrame::Record(record)),
-                    Err(err) => {
-                        if boss_agent_host::is_takeover_boundary_line(&line) {
-                            frames.push(HostFrame::TakeoverBoundary);
-                        } else {
-                            return Err(AcpWorkerError::HostProtocol(err.to_string()));
-                        }
-                    }
-                },
-                Frame::Invalid { error, .. } => return Err(AcpWorkerError::HostProtocol(error.to_string())),
-            }
-        }
-        if !frames.is_empty() {
-            return Ok(frames);
-        }
-    }
-}
-
-async fn write_with_timeout(
-    writer: &mut OwnedWriteHalf,
-    bytes: &[u8],
-    timeout: Duration,
-) -> Result<(), AcpWorkerError> {
-    let write = async {
-        writer.write_all(bytes).await?;
-        writer.flush().await
-    };
-    tokio::time::timeout(timeout, write)
-        .await
-        .map_err(|_| {
-            AcpWorkerError::HostIo(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out writing frame to boss-agent-host",
-            ))
-        })?
-        .map_err(AcpWorkerError::HostIo)
 }
 
 /// Runs the ACP v1 worker startup handshake (`initialize`, `session/new`, and
@@ -998,7 +941,6 @@ pub fn merge_records_by_seq(prefix: Vec<WireRecord>, tail: Vec<WireRecord>) -> V
 pub fn replay_journal_records(records: &[WireRecord]) -> JournalReplayState {
     let mut state = JournalReplayState::default();
     let mut client_methods: HashMap<String, String> = HashMap::new();
-    let mut prompt_request_keys: HashSet<String> = HashSet::new();
     let mut last_cancel_seq: Option<u64> = None;
 
     for record in records {
@@ -1027,10 +969,7 @@ pub fn replay_journal_records(records: &[WireRecord]) -> JournalReplayState {
                 if let Some(method_name) = method {
                     if let Some(req_id) = &id {
                         let key = canonical_request_id(req_id);
-                        client_methods.insert(key.clone(), method_name.to_owned());
-                        if method_name == "session/prompt" {
-                            prompt_request_keys.insert(key);
-                        }
+                        client_methods.insert(key, method_name.to_owned());
                     }
                     if method_name == "session/cancel" {
                         last_cancel_seq = Some(record.seq);
@@ -1106,20 +1045,11 @@ pub fn replay_journal_records(records: &[WireRecord]) -> JournalReplayState {
                             state.selected_model = Some(model);
                         }
                     }
-                    Some("session/prompt") => {
-                        if let Some(raw_stop) = result.get("stopReason").and_then(Value::as_str) {
-                            state.completed_turns.push(AcpTurnOutcome {
-                                request_id: req_id,
-                                prompt_id: None,
-                                stop_reason: AcpStopReason::from_wire_str(raw_stop),
-                                seq: record.seq,
-                            });
-                        }
-                    }
-                    None if !prompt_request_keys.contains(&key) => {
-                        // Fallback when replaying a tail after a prompt was sent
-                        // before the replay window: a result with `stopReason`
-                        // is unambiguously a `session/prompt` response.
+                    Some("session/prompt") | None => {
+                        // Matches both recorded `session/prompt` requests and
+                        // tail-only replays where the prompt preceded the window
+                        // (a result carrying `stopReason` is unambiguously a
+                        // `session/prompt` response).
                         if let Some(raw_stop) = result.get("stopReason").and_then(Value::as_str) {
                             state.completed_turns.push(AcpTurnOutcome {
                                 request_id: req_id,

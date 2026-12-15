@@ -7,14 +7,15 @@ workspace = "../../../.."
 [dependencies]
 bon = { workspace = true }
 boss-acp-client = { path = "../../acp_client" }
-boss-agent-host = { path = "../../agent-host" }
+boss-engine-agent-host-client = { path = "../agent-host-client" }
 boss-protocol = { path = "../../protocol" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tracing = { workspace = true }
 
 [dev-dependencies]
+boss-agent-host = { path = "../../agent-host" }
+libc = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

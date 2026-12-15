@@ -12,6 +12,7 @@
 //!   JSON-RPC response arrives, preventing a restarted client from overlapping
 //!   a new prompt on top of a running turn.
 
+use boss_acp_client::request_ids_equal;
 use boss_acp_client::schema::RequestId;
 
 /// Scheduling priority of a prompt queued for an ACP worker session.
@@ -170,20 +171,6 @@ impl WorkerPromptQueue {
         active
     }
 
-    /// Re-inserts a prompt whose send failed before reaching the wire, keeping
-    /// it ahead of later prompts in its priority group.
-    pub fn restore_failed_dispatch(&mut self, prompt: QueuedPrompt) {
-        let idx = match prompt.priority {
-            PromptPriority::Urgent => 0,
-            PromptPriority::Normal => self
-                .queued
-                .iter()
-                .take_while(|existing| existing.priority == PromptPriority::Urgent)
-                .count(),
-        };
-        self.queued.insert(idx, prompt);
-    }
-
     /// Tracks an in-flight `session/prompt` reconstructed from a `boss-agent-host`
     /// journal on client takeover.
     pub fn track_external_in_flight(&mut self, request_id: RequestId, wire_seq: Option<u64>, cancel_requested: bool) {
@@ -231,6 +218,12 @@ impl WorkerPromptQueue {
         true
     }
 
+    /// Clears `cancel_requested` when transmitting `session/cancel` failed so
+    /// the queue does not record a cancel that never reached the agent.
+    pub fn clear_cancel_requested(&mut self) {
+        self.cancel_requested = false;
+    }
+
     /// Records that `session/cancel` was observed going out on the wire.
     pub fn note_wire_cancel_sent(&mut self) {
         if self.in_flight.is_some() {
@@ -248,14 +241,5 @@ impl WorkerPromptQueue {
     /// Drains all queued prompts (used during close/disconnect teardown).
     pub fn drain_queued(&mut self) -> Vec<QueuedPrompt> {
         std::mem::take(&mut self.queued)
-    }
-}
-
-/// Compares two ACP JSON-RPC request ids by canonical JSON representation so
-/// numeric `1` never equals string `"1"`.
-pub(crate) fn request_ids_equal(a: &RequestId, b: &RequestId) -> bool {
-    match (serde_json::to_string(a), serde_json::to_string(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => a == b,
     }
 }
