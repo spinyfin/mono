@@ -996,6 +996,7 @@ async fn disabled_absorption_mints_dedicated_fifo_revision() {
             prerequisites.iter().any(|edge| edge.prerequisite_id == findings.id),
             "dedicated conflict revision must wait behind earlier findings"
         );
+        drop(conn);
         assert_eq!(
             db.list_executions(Some(&findings.id)).unwrap()[0].status,
             if running {
