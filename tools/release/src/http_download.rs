@@ -7,11 +7,16 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use tempfile::NamedTempFile;
+
+// Healthy 375 MB release verifications finish in 17–27 seconds. Allow ample
+// headroom, but reconnect when a slow body would otherwise consume minutes
+// under the size-based overall deadline while avoiding the no-data timeout.
+const MIN_DOWNLOAD_BYTES_PER_SECOND: u64 = 1_000_000;
 
 /// Timeout and retry bounds for one asset download.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +24,10 @@ pub struct DownloadConfig {
     pub connect_timeout: Duration,
     pub stall_timeout: Duration,
     pub overall_timeout: Duration,
+    /// Retry connections that deliver data but stay below this rate for a window.
+    pub min_bytes_per_second: u64,
+    /// Also the interval between progress reports while receiving a body.
+    pub low_speed_window: Duration,
     pub max_attempts: usize,
     pub base_backoff: Duration,
 }
@@ -29,6 +38,8 @@ impl Default for DownloadConfig {
             connect_timeout: Duration::from_secs(30),
             stall_timeout: Duration::from_secs(30),
             overall_timeout: Duration::from_secs(300),
+            min_bytes_per_second: MIN_DOWNLOAD_BYTES_PER_SECOND,
+            low_speed_window: Duration::from_secs(30),
             max_attempts: 3,
             base_backoff: Duration::from_secs(5),
         }
@@ -76,11 +87,35 @@ fn ensure_rustls_provider() {
 /// directory and atomically persists it on success, so failed or partial
 /// attempts never pollute retries or leave truncated files behind.
 pub fn download_with_retry(request: &DownloadRequest) -> std::result::Result<(), String> {
+    if request.config.low_speed_window.is_zero() {
+        return Err("download low_speed_window must be positive".to_owned());
+    }
     let attempts = request.config.max_attempts.max(1);
     let mut last_error = String::new();
 
     for attempt in 1..=attempts {
-        match tokio_runtime().block_on(download_once(request)) {
+        let started = Instant::now();
+        eprintln!(
+            "download {} attempt {attempt}/{attempts} started: connect={:.1}s stall={:.1}s overall={:.1}s minimum={} B/s over {:.1}s",
+            request.url,
+            request.config.connect_timeout.as_secs_f64(),
+            request.config.stall_timeout.as_secs_f64(),
+            request.config.overall_timeout.as_secs_f64(),
+            request.config.min_bytes_per_second,
+            request.config.low_speed_window.as_secs_f64(),
+        );
+        let outcome = tokio_runtime().block_on(download_once(request));
+        eprintln!(
+            "download {} attempt {attempt}/{attempts} {} after {:.1}s",
+            request.url,
+            if matches!(outcome, AttemptOutcome::Success) {
+                "completed"
+            } else {
+                "failed"
+            },
+            started.elapsed().as_secs_f64(),
+        );
+        match outcome {
             AttemptOutcome::Success => return Ok(()),
             AttemptOutcome::Permanent(error) => {
                 return Err(format!(
@@ -145,9 +180,19 @@ async fn download_once(request: &DownloadRequest) -> AttemptOutcome {
         builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
     }
 
+    let started = Instant::now();
+    let mut received = 0_u64;
     let transfer = async {
         let mut response = builder.send().await.map_err(classify_reqwest_error)?;
         let status = response.status();
+        eprintln!(
+            "download {} response: status={status} host={} protocol={:?} content_length={:?} after {:.1}s",
+            request.url,
+            response.url().host_str().unwrap_or("unknown"),
+            response.version(),
+            response.content_length(),
+            started.elapsed().as_secs_f64(),
+        );
         if !status.is_success() {
             let message = format!("HTTP {status}");
             if is_transient_status(status) {
@@ -156,19 +201,51 @@ async fn download_once(request: &DownloadRequest) -> AttemptOutcome {
             return Err(AttemptOutcome::Permanent(message));
         }
 
+        let mut window_start = tokio::time::Instant::now();
+        let mut window_bytes = 0_u64;
+        let mut last_data = window_start;
         loop {
-            let chunk = tokio::time::timeout(request.config.stall_timeout, response.chunk())
-                .await
-                .map_err(|_| {
-                    AttemptOutcome::Transient(format!(
-                        "stalled: no data received for {}ms",
-                        request.config.stall_timeout.as_millis()
-                    ))
-                })?
-                .map_err(classify_reqwest_error)?;
+            let now = tokio::time::Instant::now();
+            let elapsed = now.duration_since(window_start);
+            if elapsed >= request.config.low_speed_window {
+                let rate = (received - window_bytes) as f64 / elapsed.as_secs_f64();
+                eprintln!(
+                    "download {} progress: {received} bytes in {:.1}s; last {:.1}s: {rate:.0} B/s",
+                    request.url,
+                    started.elapsed().as_secs_f64(),
+                    elapsed.as_secs_f64(),
+                );
+                if rate < request.config.min_bytes_per_second as f64 {
+                    return Err(AttemptOutcome::Transient(format!(
+                        "slow transfer: {rate:.0} B/s over {:.1}s, below {} B/s minimum",
+                        elapsed.as_secs_f64(),
+                        request.config.min_bytes_per_second,
+                    )));
+                }
+                window_start = now;
+                window_bytes = received;
+            }
+            if now.duration_since(last_data) >= request.config.stall_timeout {
+                return Err(AttemptOutcome::Transient(format!(
+                    "stalled: no data received for {}ms",
+                    request.config.stall_timeout.as_millis(),
+                )));
+            }
+            // A timer must inspect throughput even while waiting for the next
+            // chunk. A trickle resets the stall timer but not this window.
+            let deadline =
+                (window_start + request.config.low_speed_window).min(last_data + request.config.stall_timeout);
+            let chunk = match tokio::time::timeout_at(deadline, response.chunk()).await {
+                Ok(chunk) => chunk.map_err(classify_reqwest_error)?,
+                Err(_) => continue,
+            };
             let Some(bytes) = chunk else {
                 break;
             };
+            received += bytes.len() as u64;
+            if !bytes.is_empty() {
+                last_data = tokio::time::Instant::now();
+            }
             temp.write_all(&bytes)
                 .map_err(|error| AttemptOutcome::Permanent(format!("write failed: {error}")))?;
         }
@@ -178,7 +255,13 @@ async fn download_once(request: &DownloadRequest) -> AttemptOutcome {
         Ok::<(), AttemptOutcome>(())
     };
 
-    match tokio::time::timeout(request.config.overall_timeout, transfer).await {
+    let result = tokio::time::timeout(request.config.overall_timeout, transfer).await;
+    eprintln!(
+        "download {} transfer ended: {received} bytes in {:.1}s",
+        request.url,
+        started.elapsed().as_secs_f64(),
+    );
+    match result {
         Ok(Ok(())) => match temp.persist(&request.destination) {
             Ok(_) => AttemptOutcome::Success,
             Err(error) => AttemptOutcome::Permanent(format!(
@@ -196,6 +279,9 @@ async fn download_once(request: &DownloadRequest) -> AttemptOutcome {
 }
 
 fn classify_reqwest_error(error: reqwest::Error) -> AttemptOutcome {
+    // Redirect URLs can contain signed credentials; the original asset URL is
+    // already included in every diagnostic.
+    let error = error.without_url();
     if error.is_timeout() {
         AttemptOutcome::Transient(format!("request timed out: {error}"))
     } else {
@@ -225,6 +311,8 @@ mod tests {
             overall_timeout: Duration::from_millis(500),
             max_attempts,
             base_backoff: Duration::from_millis(10),
+            min_bytes_per_second: 10_000,
+            low_speed_window: Duration::from_millis(200),
         }
     }
 
@@ -380,6 +468,7 @@ mod tests {
                 overall_timeout: Duration::from_millis(120),
                 max_attempts: 2,
                 base_backoff: Duration::from_millis(10),
+                ..fast_config(2)
             },
         };
 
@@ -387,5 +476,118 @@ mod tests {
         assert!(error.contains("2 attempts"), "{error}");
         assert!(error.contains("timed out"), "{error}");
         server.abort();
+    }
+
+    async fn trickle_body(mut stream: tokio::net::TcpStream, initial_burst: bool) {
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+            .await;
+        if initial_burst {
+            let _ = stream.write_all(&[b'x'; 16_384]).await;
+        }
+        loop {
+            if stream.write_all(b"x").await.is_err() {
+                break;
+            }
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn throughput_request(url: String, destination: PathBuf, max_attempts: usize) -> DownloadRequest {
+        DownloadRequest {
+            url,
+            destination,
+            auth_token: None,
+            accept: None,
+            config: DownloadConfig {
+                stall_timeout: Duration::from_secs(2),
+                overall_timeout: Duration::from_secs(5),
+                ..fast_config(max_attempts)
+            },
+        }
+    }
+
+    #[test]
+    fn slow_trickle_retries_without_waiting_for_the_overall_deadline() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (url, server) = rt.block_on(spawn_test_server(|mut stream, attempt| async move {
+            read_request_headers(&mut stream).await;
+            if attempt == 1 {
+                trickle_body(stream, false).await;
+            } else {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\npayload")
+                    .await;
+            }
+        }));
+        let dir = tempdir().expect("tempdir");
+        let request = throughput_request(url, dir.path().join("asset"), 2);
+        let started = Instant::now();
+        download_with_retry(&request).expect("fresh connection succeeds");
+        assert_eq!(std::fs::read(&request.destination).expect("asset"), b"payload");
+        assert!(
+            started.elapsed() < request.config.overall_timeout,
+            "must retry before the overall deadline"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn fast_initial_burst_does_not_hide_a_slow_remaining_body() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (url, server) = rt.block_on(spawn_test_server(|mut stream, _| async move {
+            read_request_headers(&mut stream).await;
+            trickle_body(stream, true).await;
+        }));
+        let dir = tempdir().expect("tempdir");
+        let request = throughput_request(url, dir.path().join("asset"), 2);
+        std::fs::write(&request.destination, b"previous complete file").expect("existing file");
+        let error = download_with_retry(&request).expect_err("slow tail must exhaust retries");
+        assert!(error.contains("2 attempts"), "{error}");
+        assert!(error.contains("slow transfer:"), "{error}");
+        assert!(error.contains("below 10000 B/s minimum"), "{error}");
+        assert_eq!(
+            std::fs::read(&request.destination).expect("asset"),
+            b"previous complete file"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("directory").count(),
+            1,
+            "partial files are removed"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn healthy_transfer_can_span_multiple_throughput_windows() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (url, server) = rt.block_on(spawn_test_server(|mut stream, _| async move {
+            read_request_headers(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 163840\r\n\r\n")
+                .await;
+            for _ in 0..10 {
+                let _ = stream.write_all(&[b'x'; 16_384]).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }));
+        let dir = tempdir().expect("tempdir");
+        let request = throughput_request(url, dir.path().join("asset"), 1);
+        download_with_retry(&request).expect("healthy connection stays open across windows");
+        assert_eq!(std::fs::read(&request.destination).expect("asset"), vec![b'x'; 163_840]);
+        server.abort();
+    }
+
+    #[test]
+    fn zero_throughput_window_is_rejected_before_connecting() {
+        let dir = tempdir().expect("tempdir");
+        let mut request = throughput_request("http://127.0.0.1:1/asset".to_owned(), dir.path().join("asset"), 1);
+        request.config.low_speed_window = Duration::ZERO;
+        assert_eq!(
+            download_with_retry(&request).expect_err("invalid window"),
+            "download low_speed_window must be positive"
+        );
     }
 }
