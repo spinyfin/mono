@@ -140,6 +140,70 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn private_home_with_log(text: &str) -> tempfile::TempDir {
+        let home = tempfile::TempDir::new().unwrap();
+        let logs = home.path().join("logs/20261211T000000-1");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("kiro.log"), text).unwrap();
+        home
+    }
+
+    fn current_turn() -> Vec<Value> {
+        vec![json!({"subtype":"turn_start", "turnId":"current", "timestamp":"2026-12-11T09:00:00Z"})]
+    }
+
+    fn credit_failure(timestamp: &str) -> String {
+        json!({
+            "turnId": "current",
+            "timestamp": timestamp,
+            "event": "q.create_response.http_error",
+            "reason": "CREDIT_CONSUMPTION_RATE_EXCEEDED",
+            "statusCode": 429,
+            "retryAfterHintMs": 300000
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn from_home_ignores_failures_outside_the_retained_tail() {
+        let first = credit_failure("2026-12-11T09:01:00Z");
+        let second = credit_failure("2026-12-11T09:02:00Z");
+        // These failures belong to the open turn, but a newer large log row
+        // pushes them entirely outside the retained 512 KiB.
+        let padding = json!({"message": "x".repeat(512 * 1024)});
+        let home = private_home_with_log(&format!("{first}\n{second}\n{padding}\n"));
+
+        assert_eq!(from_home(home.path(), &current_turn()), None);
+    }
+
+    #[test]
+    fn from_home_preserves_retries_after_a_partial_tail_boundary_line() {
+        // The tail begins inside this large row; complete failure rows after
+        // its newline must still contribute evidence.
+        let padding = json!({"message": "x".repeat(512 * 1024)});
+        let first = credit_failure("2026-12-11T09:14:52Z");
+        let second = credit_failure("2026-12-11T09:14:53Z");
+        let home = private_home_with_log(&format!("{padding}\n{first}\n{second}\n"));
+
+        assert_eq!(
+            from_home(home.path(), &current_turn()),
+            Some(RetryEvidence {
+                evidence: "CREDIT_CONSUMPTION_RATE_EXCEEDED (repeated structured Kiro HTTP 429 retries) retryAfterHintMs: 300000".to_owned(),
+                identity: "kiro-retry-turn:current:2026-12-11T09:00:00Z".to_owned(),
+                latest_failure_at: "2026-12-11T09:14:53Z".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn from_home_has_no_evidence_for_absent_or_empty_logs() {
+        let missing = tempfile::TempDir::new().unwrap();
+        assert_eq!(from_home(missing.path(), &current_turn()), None);
+
+        let empty = private_home_with_log("");
+        assert_eq!(from_home(empty.path(), &current_turn()), None);
+    }
+
     #[test]
     fn repeated_structured_retries_require_the_current_open_turn() {
         let lines = vec![json!({"subtype":"turn_start", "turnId":"current", "timestamp":"2026-12-11T09:00:00Z"})];
