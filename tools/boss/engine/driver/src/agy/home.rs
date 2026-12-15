@@ -482,7 +482,17 @@ pub fn provision_agy_home_with_kind(
     run_id: &str,
     kind: ExecutionWorkspaceKind,
 ) -> anyhow::Result<AgyRuntimeState> {
-    provision_home(workspace, prompt_text, run_id, kind, true, true)
+    provision_agy_home_with_credit_policy(workspace, prompt_text, run_id, kind, true)
+}
+
+pub(super) fn provision_agy_home_with_credit_policy(
+    workspace: &Path,
+    prompt_text: &str,
+    run_id: &str,
+    kind: ExecutionWorkspaceKind,
+    credit_aware: bool,
+) -> anyhow::Result<AgyRuntimeState> {
+    provision_home(workspace, prompt_text, run_id, kind, true, true, credit_aware)
 }
 
 /// Probes sharing a homes root hold an exclusive file lock while using this
@@ -495,7 +505,7 @@ pub(super) const QUOTA_PROBE_RUN_ID: &str = "quota-probe";
 pub(super) const CREDENTIAL_PROBE_RUN_ID: &str = "credential-probe";
 
 /// The quota command itself exercises authentication; avoid a redundant models request.
-pub(super) fn provision_quota_home(workspace: &Path) -> anyhow::Result<AgyRuntimeState> {
+pub(super) fn provision_quota_home(workspace: &Path, credit_aware: bool) -> anyhow::Result<AgyRuntimeState> {
     provision_home(
         workspace,
         "unused",
@@ -503,6 +513,7 @@ pub(super) fn provision_quota_home(workspace: &Path) -> anyhow::Result<AgyRuntim
         ExecutionWorkspaceKind::Cube,
         false,
         false,
+        credit_aware,
     )
 }
 
@@ -517,6 +528,7 @@ pub(super) fn provision_credential_probe_home(workspace: &Path) -> anyhow::Resul
         ExecutionWorkspaceKind::Cube,
         true,
         false,
+        false,
     )
 }
 
@@ -527,6 +539,7 @@ fn provision_home(
     kind: ExecutionWorkspaceKind,
     probe_models: bool,
     durable_brain: bool,
+    credit_aware: bool,
 ) -> anyhow::Result<AgyRuntimeState> {
     let container = agy_run_container_for_run(run_id)?;
     crate::runtime_location::outside_workspace(&container, workspace)?;
@@ -564,7 +577,7 @@ fn provision_home(
     // enableTelemetry is not written, and the Terms checkbox is not ticked.
     fs::write(antigravity.join("cache/onboarding.json"), render_onboarding_json())
         .with_context(|| format!("writing onboarding.json under {}", antigravity.display()))?;
-    let settings = write_private_cli_settings(&process_home, workspace)?;
+    let settings = write_private_cli_settings(&process_home, workspace, credit_aware)?;
     fs::write(&session_settings_path, settings)
         .with_context(|| format!("writing session settings {}", session_settings_path.display()))?;
     // SessionStart `true` canary so the global-root file exists before
@@ -628,8 +641,11 @@ fn provision_home(
 }
 
 /// Snapshot the owner's preference once for both private and pinned settings.
-fn write_private_cli_settings(process_home: &Path, workspace: &Path) -> anyhow::Result<String> {
-    let settings = render_private_cli_settings_json(workspace);
+fn write_private_cli_settings(process_home: &Path, workspace: &Path, credit_aware: bool) -> anyhow::Result<String> {
+    let settings = render_private_settings(
+        workspace,
+        credit_aware.then(super::credit_preference::owner_preference).flatten(),
+    );
     fs::write(private_cli_settings_path(process_home), &settings).context("writing private CLI settings")?;
     Ok(settings)
 }

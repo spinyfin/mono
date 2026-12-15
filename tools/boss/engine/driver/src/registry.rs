@@ -226,6 +226,15 @@ pub(crate) fn refuse_inconsistent_interrupt_declaration(slug: &str, driver: &dyn
 }
 
 impl DriverRegistry {
+    /// Apply the current credit policy to both Antigravity quota groups.
+    pub fn with_agy_credit_preference(self, enabled: bool) -> Self {
+        self.with_driver("agy", Arc::new(AgyDriver::default().with_credit_preference(enabled)))
+            .with_driver(
+                "agy-3p",
+                Arc::new(AgyDriver::new(crate::agy::AgyQuotaGroup::ThirdParty).with_credit_preference(enabled)),
+            )
+    }
+
     /// Process-wide default registry, built once on first use.
     ///
     /// Per-event call sites (hook handling, transcript lookup) use this

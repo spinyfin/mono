@@ -24,11 +24,18 @@ fn read_settings(path: &Path) -> Option<bool> {
     // parser errors, file contents, or credential/account fields.
     #[derive(Deserialize)]
     struct Preference {
-        #[serde(rename = "useG1Credits")]
+        #[serde(rename = "useG1Credits", default, deserialize_with = "explicit_boolean")]
         enabled: Option<bool>,
+    }
+    fn explicit_boolean<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+        bool::deserialize(deserializer).map(Some)
     }
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("agy credit preference unspecified: settings missing");
+            return None;
+        }
         Err(_) => {
             tracing::warn!("agy credit preference unknown: settings unavailable");
             return None;
@@ -36,8 +43,12 @@ fn read_settings(path: &Path) -> Option<bool> {
     };
     match serde_json::from_reader::<_, Preference>(file) {
         Ok(Preference { enabled: Some(enabled) }) => Some(enabled),
-        _ => {
-            tracing::warn!("agy credit preference unknown: missing or invalid boolean");
+        Ok(Preference { enabled: None }) => {
+            tracing::debug!("agy credit preference unspecified: boolean absent");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("agy credit preference unknown: invalid settings or boolean");
             None
         }
     }
@@ -90,6 +101,55 @@ mod tests {
             assert_eq!(read_session(&runtime.control_dir), expected);
             home::restore_private_cli_settings_after_cli_start(&runtime.process_home, &workspace).unwrap();
             assert_eq!(read(&runtime.process_home), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_credit_policy_omits_preference_from_worker_and_probe_settings() {
+        use super::super::{home, permissions, test_environment};
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let _home = crate::test_support::home_override(&host);
+        let homes = tmp.path().join("homes");
+        let _env = test_environment::env_for_provision_with_home_override(&homes);
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let preference = host.join(".gemini/antigravity-cli/settings.json");
+        std::fs::create_dir_all(preference.parent().unwrap()).unwrap();
+        std::fs::write(&preference, r#"{"useG1Credits":true}"#).unwrap();
+        let flags = boss_feature_flags::FeatureFlagsStore::new(tmp.path().join("flags.toml"));
+        flags.set(boss_feature_flags::AGY_CREDIT_AWARE_FLAG, false).unwrap();
+        let enabled = super::super::credit_preference_enabled(flags.path());
+        let registry = crate::DriverRegistry::default().with_agy_credit_preference(enabled);
+        for slug in ["agy", "agy-3p"] {
+            let state = registry
+                .require(slug)
+                .unwrap()
+                .provision_workspace(&workspace, "unused", slug)
+                .await
+                .unwrap()
+                .unwrap();
+            let runtime = home::AgyRuntimeState::from_driver_runtime_state(&state).unwrap();
+            assert_settings_omit_preference(&runtime, &workspace, &homes);
+        }
+        let runtime = home::provision_quota_home(&workspace, enabled).unwrap();
+        assert_settings_omit_preference(&runtime, &workspace, &homes);
+        fn assert_settings_omit_preference(runtime: &home::AgyRuntimeState, workspace: &Path, homes: &Path) {
+            let private = runtime.process_home.join(".gemini/antigravity-cli/settings.json");
+            assert!(!std::fs::read_to_string(&private).unwrap().contains("useG1Credits"));
+            let settings = permissions::render_settings(
+                &permissions::SettingsPlan::builder()
+                    .worker_kind(crate::WorkerKind::Standard)
+                    .workspace(workspace)
+                    .hooks_dir(&runtime.process_home.join(".gemini/config"))
+                    .control_dir(&runtime.control_dir)
+                    .rules_root(&homes.join("rules-root"))
+                    .build(),
+            )
+            .unwrap();
+            assert!(!settings.to_json().unwrap().contains("useG1Credits"));
+            home::restore_private_cli_settings_after_cli_start(&runtime.process_home, workspace).unwrap();
+            assert!(!std::fs::read_to_string(private).unwrap().contains("useG1Credits"));
         }
     }
 

@@ -47,7 +47,7 @@ impl DriverQuotaProbe for AgyQuotaProbe {
 
     fn timeout(&self) -> Option<std::time::Duration> {
         // Two bounded local commands in one isolated home.
-        Some(std::time::Duration::from_secs(50))
+        self.credit_aware().then_some(std::time::Duration::from_secs(50))
     }
 
     async fn probe(&self) -> DriverQuotaOutcome {
@@ -300,11 +300,13 @@ mod admission_tests {
             )),
         };
         assert!(probe.credit_aware());
+        assert_eq!(probe.timeout(), Some(std::time::Duration::from_secs(50)));
         probe
             .flags
             .set(boss_feature_flags::AGY_CREDIT_AWARE_FLAG, false)
             .unwrap();
         assert!(!probe.credit_aware());
+        assert_eq!(probe.timeout(), None);
         let report = probe.probe_admission("gpt-oss-120b-medium").await;
         assert_eq!(report.requests, 0);
         assert_eq!(

@@ -160,7 +160,7 @@ fn quota_in(
     })?;
     let container = agy_run_container_for_run(QUOTA_PROBE_RUN_ID)?;
     reclaim_quota_probe_container(&container)?;
-    let runtime = match provision_quota_home(workspace) {
+    let runtime = match provision_quota_home(workspace, credit_aware()) {
         Ok(runtime) => runtime,
         Err(err) => {
             let err = match capture {
@@ -190,7 +190,9 @@ fn quota_in(
             runtime.agy_binary.clone(),
         )?;
         // Capture before the CLI normalizes false/default values out of its file.
-        let credits_enabled = super::credit_preference::read_session(&runtime.control_dir);
+        let credits_enabled = credit_aware()
+            .then(|| super::credit_preference::read_session(&runtime.control_dir))
+            .flatten();
         let usage_json = local_command(&environment, workspace, capture, "usage")?;
         let credits_json = if credit_aware() {
             match local_command(&environment, workspace, capture, "credits") {

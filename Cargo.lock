@@ -1169,6 +1169,7 @@ dependencies = [
  "boss-engine-transient-error",
  "boss-engine-utils",
  "boss-engine-worker-bin",
+ "boss-feature-flags",
  "boss-log-files",
  "boss-pr-review",
  "boss-protocol",

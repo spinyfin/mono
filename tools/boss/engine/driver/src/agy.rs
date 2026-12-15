@@ -84,8 +84,8 @@ pub use home::{
     contains_agy_transcripts,
 };
 use home::{
-    agy_homes_root, control_dir_for_run, log_file_for_run, process_home_for_run, provision_agy_home_with_kind,
-    read_workspace_path_stamp, session_settings_path_for_run,
+    agy_homes_root, control_dir_for_run, log_file_for_run, process_home_for_run, read_workspace_path_stamp,
+    session_settings_path_for_run,
 };
 
 pub use hooks::{
@@ -147,11 +147,27 @@ const AGY_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
 #[derive(Default)]
 pub struct AgyDriver {
     quota_group: AgyQuotaGroup,
+    quota_only: bool,
+}
+
+/// Resolve the persisted runtime switch using the engine feature store.
+pub fn credit_preference_enabled(path: &Path) -> bool {
+    boss_feature_flags::FeatureFlagsStore::new(path.to_path_buf())
+        .peek_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG)
 }
 
 impl AgyDriver {
+    /// Snapshot the live credit switch when provisioning a new isolated home.
+    pub fn with_credit_preference(mut self, enabled: bool) -> Self {
+        self.quota_only = !enabled;
+        self
+    }
+
     pub const fn new(quota_group: AgyQuotaGroup) -> Self {
-        Self { quota_group }
+        Self {
+            quota_group,
+            quota_only: false,
+        }
     }
 }
 
@@ -463,8 +479,15 @@ impl AgentDriver for AgyDriver {
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
         let (workspace_owned, prompt_owned, run_id_owned) =
             (workspace.to_path_buf(), prompt_text.to_owned(), run_id.to_owned());
+        let credit_aware = !self.quota_only;
         let runtime = tokio::task::spawn_blocking(move || {
-            provision_agy_home_with_kind(&workspace_owned, &prompt_owned, &run_id_owned, kind)
+            home::provision_agy_home_with_credit_policy(
+                &workspace_owned,
+                &prompt_owned,
+                &run_id_owned,
+                kind,
+                credit_aware,
+            )
         })
         .await
         .context("agy workspace provisioning task did not complete")?
