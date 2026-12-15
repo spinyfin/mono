@@ -2,6 +2,16 @@ use crate::*;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ReportCommand {
+    /// Attention health across card questions, attention groups, engine
+    /// signals, automation-created tasks, and the background reviewer filter.
+    Attention {
+        /// Scope flow and outcome metrics to events at or after this time
+        /// (for example `7d`, `28d`, `90d`, RFC3339, `YYYY-MM-DD`, or Unix
+        /// epoch). Point-in-time open backlog counts always reflect current
+        /// state. Omitted: all-time.
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
         /// Only include items that entered their current stuck or parked state
@@ -50,6 +60,7 @@ pub(crate) struct FindingsArgs {
 
 pub(crate) async fn run(command: ReportCommand, ctx: &RunContext) -> Result<(), CliError> {
     let (since, min_age) = match command {
+        ReportCommand::Attention { since } => return run_attention(since, ctx).await,
         ReportCommand::Stuck { since, min_age } => (since, min_age),
         ReportCommand::Findings(args) => return run_findings(args, ctx).await,
     };
@@ -65,6 +76,19 @@ pub(crate) async fn run(command: ReportCommand, ctx: &RunContext) -> Result<(), 
         .map_err(CliError::internal)?;
     print_entity(ctx, &report, || {
         print!("{}", boss_client::stuck_report::render(&report))
+    })
+}
+
+async fn run_attention(since: Option<String>, ctx: &RunContext) -> Result<(), CliError> {
+    if let Some(raw) = since.as_deref() {
+        boss_client::attention_report::parse_since(raw).map_err(|error| CliError::usage(error.to_string()))?;
+    }
+    let mut client = connect_for_work(ctx).await?;
+    let report = boss_client::attention_report::fetch(&mut client, since.as_deref())
+        .await
+        .map_err(CliError::internal)?;
+    print_entity(ctx, &report, || {
+        print!("{}", boss_client::attention_report::render(&report))
     })
 }
 
@@ -100,6 +124,27 @@ async fn run_findings(args: FindingsArgs, ctx: &RunContext) -> Result<(), CliErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_accepts_default_window_since_and_global_json() {
+        let default = Cli::try_parse_from(["boss", "report", "attention"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Commands::Report {
+                command: ReportCommand::Attention { since: None }
+            }
+        ));
+        assert!(!default.global.json);
+
+        let windowed = Cli::try_parse_from(["boss", "report", "attention", "--since", "28d", "--json"]).unwrap();
+        assert!(windowed.global.json);
+        assert!(matches!(
+            windowed.command,
+            Commands::Report {
+                command: ReportCommand::Attention { since: Some(ref s) }
+            } if s == "28d"
+        ));
+    }
 
     #[test]
     fn stuck_accepts_default_window_and_global_json_after_subcommand() {

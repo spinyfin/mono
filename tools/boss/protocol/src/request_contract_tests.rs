@@ -736,6 +736,7 @@ R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, P
 R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetAttentionItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetAttentionReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetAutomation { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetAutomationOpenTaskCount { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetAutomationState => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -1053,7 +1054,6 @@ fn conditional_coordinator_policy_covers_flag_and_allocation_mutations() {
         CoordinatorAccess::Allow
     );
 }
-
 #[test]
 fn coordinator_access_classifies_flag_and_allocation_rpcs() {
     use crate::CoordinatorAccess;
@@ -1091,4 +1091,24 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
         .coordinator,
         CoordinatorAccess::HumanOnly
     );
+}
+
+#[test]
+fn attention_report_is_a_replayable_bulk_coordinator_read() {
+    for since_epoch_s in [None, Some(1_790_000_000)] {
+        let request = FrontendRequest::GetAttentionReport { since_epoch_s };
+        let contract = request_contract(&request);
+        assert_eq!(contract.replay, ReplayContract::Always);
+        assert_eq!(contract.admission, AdmissionLane::Bulk);
+        assert_eq!(contract.worker, WorkerAccess::Coordinator);
+        assert_eq!(contract.progression, ProgressionAccess::Deny);
+        assert_eq!(contract.coordinator, CoordinatorAccess::Allow);
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["type"], "get_attention_report");
+        let restored: FrontendRequest = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            restored,
+            FrontendRequest::GetAttentionReport { since_epoch_s: s } if s == since_epoch_s
+        ));
+    }
 }

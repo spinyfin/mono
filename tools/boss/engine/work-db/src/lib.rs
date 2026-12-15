@@ -780,6 +780,7 @@ mod answer_agent_runs;
 mod attachments;
 mod attention_filing;
 mod attention_reconcile;
+mod attention_report;
 mod attentions;
 mod audit_misc;
 mod auto_merge;

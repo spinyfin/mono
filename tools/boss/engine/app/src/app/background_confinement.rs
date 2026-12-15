@@ -204,6 +204,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::FindWorkItemsByPr { .. }
             | R::GetAttentionGroup { .. }
             | R::GetAttentionItem { .. }
+            | R::GetAttentionReport { .. }
             | R::GetDecision { .. }
             | R::GetExecution { .. }
             | R::GetConflictRules { .. }
