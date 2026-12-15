@@ -9,6 +9,110 @@ import XCTest
 /// closures so `.equatable()` can skip unchanged slot bodies.
 @MainActor
 final class WorkerSlotSnapshotTests: XCTestCase {
+    func testMergeRetryClockRefreshPreservesHigherPriorityGuidance() {
+        let now = Date(timeIntervalSince1970: 1_797_260_400)
+        let deadline = Int64(now.timeIntervalSince1970) + 1500
+        let retry = "GitHub rate limit; Boss will retry automatically"
+        var card = WorkTask(
+            id: "retry", productID: "product", projectID: nil, kind: "chore",
+            name: "Merge retry", description: "", status: "in_review", priority: "medium",
+            ordinal: nil, prURL: "https://github.com/example/repo/pull/42",
+            deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        func mergeStatus(_ task: WorkTask) -> WorkCardStatus {
+            WorkCardSnapshot.build(task: task, context: .init(column: .review))
+                .statuses.first { $0.id == .merge }!
+        }
+        card.mergeIntent = WorkMergeIntent(status: "active", detail: retry, retryAt: deadline)
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: GitHub rate limit", "detail": retry, "tone": "progress",
+        ])
+        let merge = mergeStatus(card)
+        XCTAssertEqual(merge.detailCaption(now: now), "GitHub rate limit; retries in 25 min")
+        XCTAssertEqual(merge.detailCaption(now: now.addingTimeInterval(1501)),
+                       "GitHub rate limit; retrying now")
+
+        for detail in ["Approve the changes on GitHub.", "Resolve the review findings.", "Waiting in the merge queue."] {
+            card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+                "summary": "Merge: action required", "detail": detail, "tone": "attention",
+            ])
+            let higherPriority = mergeStatus(card)
+            XCTAssertEqual(higherPriority.detailCaption(now: now), detail)
+            XCTAssertEqual(higherPriority.detailCaption(now: now.addingTimeInterval(1501)), detail)
+            XCTAssertNil(higherPriority.retryAt)
+        }
+    }
+
+    func testRecoveryDeadlineChangesTheFormattedHeaderCaption() {
+        let now: Int64 = 1_797_260_400
+        let near = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now + 1530)
+        let far = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now + 7200)
+        let elapsed = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now - 300)
+        XCTAssertEqual(WorkerSlotLiveSlice(near).recoveryCaption(now: Date(timeIntervalSince1970: Double(now))), "provider wait; resumes in 25 min")
+        XCTAssertNotEqual(WorkerSlotLiveSlice(near), WorkerSlotLiveSlice(far))
+        let slice = WorkerSlotLiveSlice(near)
+        XCTAssertEqual(slice.recoveryCaption(now: Date(timeIntervalSince1970: Double(now + 1600))),
+                       "provider wait; resuming now")
+        XCTAssertEqual(Self.makeLiveState(recoveryStatus: "provider wait").recoveryStatus, "provider wait")
+        XCTAssertEqual(WorkerSlotLiveSlice(elapsed).recoveryCaption(now: Date(timeIntervalSince1970: Double(now))), "provider wait; resuming now")
+    }
+
+    func testReviewOwnerQuotaDeadlineRefreshesLocallyAndRetainsItsInstant() throws {
+        let client = EngineClient(socketPath: "/tmp/review-wait-format.sock")
+        let now = Date()
+        let deadline = Int64(now.timeIntervalSince1970) + 7200
+        let payload: [String: Any] = [
+            "work_item_id": "review-owner", "execution_status": "completed",
+            "dispatch_wait_reason": "driver_quota", "dispatch_wait_label": "reviewer quota wait",
+            "dispatch_not_before": String(deadline),
+        ]
+        let runtime = try XCTUnwrap(client.parseTaskRuntime(payload))
+        XCTAssertEqual(runtime.dispatchNotBefore, String(deadline))
+        let task = WorkTask(
+            id: "review-owner", productID: "product", projectID: nil, kind: "chore",
+            name: "Review waiting for provider", description: "", status: "in_review",
+            priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+            column: .review, runtime: runtime, liveStatus: runtime.dispatchWaitLabel
+        ))
+        let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: snapshot))
+        XCTAssertEqual(row.caption(now: now),
+                       FriendlyDate.scheduledAction(reason: "reviewer quota wait", epochSeconds: deadline, action: "retries", now: now))
+        XCTAssertEqual(row.caption(now: now.addingTimeInterval(8100)), "reviewer quota wait; retrying now")
+    }
+
+    func testPendingQuotaDeadlineRetainsQueueAndRestartWordingAsClockAdvances() throws {
+        let client = EngineClient(socketPath: "/tmp/pending-quota-format.sock")
+        let now = Date(timeIntervalSince1970: 1_797_260_400)
+        let deadline = Int64(now.timeIntervalSince1970) + 172800
+        let lead = "Restarting after the previous run failed. Queued — reviewer quota wait"
+        let caption = lead + " — next attempt in 2880 min"
+        let runtime = try XCTUnwrap(client.parseTaskRuntime([
+            "work_item_id": "quota-owner", "execution_status": "ready",
+            "dispatch_wait_reason": "driver_quota", "dispatch_wait_label": "reviewer quota wait",
+            "dispatch_not_before": String(deadline),
+            "queued_display": ["text": caption, "tooltip_times": [
+                ["label": "Next dispatch attempt:", "epoch": deadline],
+            ]],
+        ]))
+        let task = WorkTask(
+            id: "quota-owner", productID: "product", projectID: nil, kind: "chore",
+            name: "Waiting for quota", description: "", status: "active",
+            priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: WorkCardSnapshot.build(
+            task: task, context: WorkCardSnapshotContext(column: .doing, runtime: runtime, liveStatus: caption)
+        )))
+        XCTAssertEqual(row.caption(now: now), FriendlyDate.scheduledAction(
+            reason: lead, epochSeconds: deadline, action: "retries", now: now))
+        XCTAssertFalse(row.caption(now: now).contains("2880"))
+        XCTAssertEqual(row.caption(now: Date(timeIntervalSince1970: Double(deadline - 1500))),
+                       lead + "; retries in 25 min")
+        XCTAssertEqual(row.caption(now: Date(timeIntervalSince1970: Double(deadline))),
+                       lead + "; retrying now")
+    }
+
     func testTerminatedHeaderOverridesStaleGerundAndWorkingFallback() {
         for summary in [nil, "working", "running tests"] as [String?] {
             let live = Self.makeLiveState(name: "Dax", activity: .terminated)
@@ -177,7 +281,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         "name",
         "activity",
         "liveStatus",
-        "recoveryStatus",
+        "recoveryReason",
+        "recoveryResumeAt",
         "hungSince",
         "lastEventAt",
         "waitReason",
@@ -382,7 +487,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             ("name", Self.makeLiveState(name: "Worf")),
             ("activity", Self.makeLiveState(activity: .idle)),
             ("liveStatus", Self.makeLiveState(liveStatus: "something else")),
-            ("recoveryStatus", Self.makeLiveState(recoveryStatus: "recovering from API error")),
+            ("recoveryReason", Self.makeLiveState(recoveryStatus: "recovering from API error")),
+            ("recoveryResumeAt", Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: 1_800_000_000)),
             ("lastEventAt", Self.makeLiveState(lastEventAt: "2026-09-01T00:00:00Z")),
             ("waitReason", Self.makeLiveState(waitReason: "CI build")),
             ("waitExpiresAt", Self.makeLiveState(waitExpiresAt: "2026-09-01T00:00:00Z")),
@@ -1133,6 +1239,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         liveStatus: String? = "Building",
         liveStatusAt: String? = "t",
         recoveryStatus: String? = nil,
+        recoveryResumeAt: Int64? = nil,
         tmuxHosted: Bool? = nil,
         waitReason: String? = nil,
         waitExpiresAt: String? = nil,
@@ -1169,6 +1276,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             liveStatusAt: liveStatusAt,
             recoveryStatus: recoveryStatus,
             tmuxHosted: tmuxHosted,
+            recoveryResumeAt: recoveryResumeAt,
             waitReason: waitReason,
             waitExpiresAt: waitExpiresAt,
             agentType: agentType,

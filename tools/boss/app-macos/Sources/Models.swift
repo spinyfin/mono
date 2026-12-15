@@ -890,6 +890,7 @@ struct WorkMergeIntent: Hashable {
     var detail: String? = nil
     /// Merges the engine re-requested under this request on its own.
     var automaticMerges: Int = 0
+    var retryAt: Int64? = nil
 
     /// Parse the engine's `merge_intent` object. `nil` for a missing key or a
     /// payload without a status, so an older engine simply shows nothing.
@@ -904,11 +905,19 @@ struct WorkMergeIntent: Hashable {
             staleHeadSha: object["stale_head_sha"] as? String,
             reason: object["reason"] as? String,
             detail: object["detail"] as? String,
-            automaticMerges: (object["automatic_merges"] as? NSNumber)?.intValue ?? 0
+            automaticMerges: (object["automatic_merges"] as? NSNumber)?.intValue ?? 0,
+            retryAt: (object["retry_at"] as? NSNumber)?.int64Value
         )
     }
 
     var isActive: Bool { status == "active" }
+
+    var friendlyDetail: String? {
+        guard let detail else { return nil }
+        guard retryAt != nil else { return detail }
+        let reason = detail.replacingOccurrences(of: "; Boss will retry automatically", with: "")
+        return FriendlyDate.scheduledAction(reason: reason, epochSeconds: retryAt, action: "retries")
+    }
 
     /// The engine's explanation of a request that ended. A live worker or
     /// dispatch status outranks it on the card; it still outranks a leftover
@@ -918,7 +927,7 @@ struct WorkMergeIntent: Hashable {
     /// The fallback line for a request that still stands on a card that is
     /// not in the Merging section, where the section itself already says so.
     func standingLabel(inMergingSection: Bool) -> String? {
-        isActive && !inMergingSection ? (detail ?? "Merge requested") : nil
+        isActive && !inMergingSection ? (friendlyDetail ?? "Merge requested") : nil
     }
 
     /// Short SHAs compared when an ended merge intent evaluated a newer head.
@@ -969,6 +978,7 @@ struct WorkMergeIntent: Hashable {
     /// `shaComparison` separately.
     var popoverDetailLinesWithoutShaComparison: [String] {
         var lines: [String] = []
+        if retryAt != nil, let friendlyDetail { lines.append(friendlyDetail) }
         if automaticMerges > 0 {
             lines.append("Re-merged automatically \(automaticMerges)×")
         }

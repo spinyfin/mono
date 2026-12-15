@@ -262,6 +262,22 @@ enum FriendlyDate {
         return relative(date, now: now)
     }
 
+    /// A scheduled action stays truthful even while the engine is still retrying.
+    static func scheduledAction(
+        reason: String, epochSeconds: Int64?, action: String,
+        now: Date = Date(), calendar: Calendar = .current
+    ) -> String {
+        guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return reason }
+        let ahead = date.timeIntervalSince(now)
+        if ahead <= 0 {
+            return "\(reason); \(action == "resumes" ? "resuming now" : "retrying now")"
+        }
+        if ahead < 60 { return "\(reason); \(action) in less than a minute" }
+        let prefix = calendar.isDate(date, inSameDayAs: now) ? "at " : ""
+        let when = ahead < 3600 ? relative(date, now: now) : prefix + format(date, now: now, calendar: calendar)
+        return "\(reason); \(action) \(when)"
+    }
+
     // MARK: - Exact local hover tooltip
 
     /// Exact local timestamp for `.help(...)` tooltips, including year, seconds,

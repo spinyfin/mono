@@ -12,6 +12,9 @@ import SwiftUI
 /// non-empty live status; `nil` collapses the row.
 struct WorkBoardCardLiveStatusRowSlice: Equatable {
     let liveStatus: String
+    let scheduledReason: String?
+    let scheduledAt: Int64?
+    let scheduledAction: String
     let tooltip: String
     let lineLimit: Int
     let liveStatusActivity: WorkerActivity?
@@ -24,12 +27,21 @@ struct WorkBoardCardLiveStatusRowSlice: Equatable {
             return nil
         }
         self.liveStatus = liveStatus
+        self.scheduledReason = snapshot.scheduledAt != nil ? snapshot.scheduledReason : nil
+        self.scheduledAt = snapshot.scheduledAt
+        self.scheduledAction = snapshot.scheduledAction
         self.tooltip = snapshot.liveStatusTooltip ?? liveStatus
-        self.lineLimit = snapshot.liveStatusTooltip == nil ? 2 : 4
+        self.lineLimit = snapshot.scheduledAt != nil || snapshot.liveStatusTooltip != nil ? 4 : 2
         self.liveStatusActivity = snapshot.liveStatusActivity
         self.liveStatusLastEventAt = snapshot.liveStatusLastEventAt
         self.blocker = snapshot.dispatchWaitBlocker
         self.failures = snapshot.dispatchFailures
+    }
+
+    func caption(now: Date = Date()) -> String {
+        scheduledReason.map {
+            FriendlyDate.scheduledAction(reason: $0, epochSeconds: scheduledAt, action: scheduledAction, now: now)
+        } ?? liveStatus
     }
 
     var latestFailure: DispatchFailureAttempt? { failures.last }
@@ -67,8 +79,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
                     .foregroundStyle(liveStatusColor)
                     .lineLimit(slice.lineLimit)
                     .truncationMode(.tail)
-                    .help(slice.tooltip)
-                    .accessibilityLabel("Live status: \(slice.liveStatus)")
+                    .help(FriendlyDate.absolute(epochSeconds: slice.scheduledAt) ?? slice.tooltip)
                 if let latest = slice.latestFailure {
                     Button { showingFailures = true } label: {
                         Text(failureCaption(latest))
@@ -97,13 +108,26 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
         return latest.errorText
     }
 
-    private var statusText: Text {
-        var text = AttributedString(slice.liveStatus)
+    private var statusText: some View {
+        Group {
+            if slice.scheduledAt != nil {
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    formattedStatus(now: context.date)
+                }
+            } else {
+                formattedStatus(now: Date())
+            }
+        }
+    }
+
+    private func formattedStatus(now: Date) -> some View {
+        let caption = slice.caption(now: now)
+        var text = AttributedString(caption)
         if let blocker = slice.blocker, let range = text.range(of: blocker.label) {
             text[range].foregroundColor = .accentColor
             text[range].underlineStyle = .single
         }
-        return Text(text)
+        return Text(text).accessibilityLabel("Live status: \(caption)")
     }
 
     /// Tint for the live-status subtitle. Red for errored runs, a dimmer

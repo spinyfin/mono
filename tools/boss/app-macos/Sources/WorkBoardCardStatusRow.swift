@@ -628,7 +628,16 @@ struct WorkCardStatusDetail: View {
     }
 
     private var detailText: some View {
-        Text(status.detail)
+        Group {
+            if status.retryAt != nil {
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    Text(status.detailCaption(now: context.date))
+                }
+            } else {
+                Text(status.detail)
+            }
+        }
+            .help(FriendlyDate.absolute(epochSeconds: status.retryAt) ?? status.detail)
             .font(.caption)
             .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
             .textSelection(.enabled)

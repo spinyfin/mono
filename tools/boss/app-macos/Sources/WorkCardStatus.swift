@@ -164,6 +164,15 @@ struct WorkCardStatus: Equatable, Identifiable {
     var prCheck: LiveWorkerStateStore.CheckState? = nil
     var position: Int? = nil
     var detail: String = ""
+    var retryReason: String?
+    var retryAt: Int64?
+    var retrySupplement: String?
+
+    func detailCaption(now: Date = Date()) -> String {
+        guard let retryReason, let retryAt else { return detail }
+        return [FriendlyDate.scheduledAction(reason: retryReason, epochSeconds: retryAt, action: "retries", now: now),
+                retrySupplement].compactMap { $0 }.joined(separator: "\n")
+    }
     var shaComparison: WorkMergeIntent.ShaComparison? = nil
     var findingSummary: String? = nil
     var findingDetails: [String] = []
@@ -846,7 +855,11 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "progress": .progress
             default: .neutral
             }
-            let detail = [status.detail, task.fileCountAllowance?.summary]
+            let retryIntent = task.mergeIntent.flatMap {
+                $0.isActive && $0.retryAt != nil && status.detail == $0.detail ? $0 : nil
+            }
+            let retryDetail = retryIntent?.friendlyDetail
+            let detail = [retryDetail ?? status.detail, task.fileCountAllowance?.summary]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
@@ -857,6 +870,9 @@ struct WorkCardStatus: Equatable, Identifiable {
             var result = Self(id: .merge, tone: tone, symbol: symbol,
                               summary: status.summary, detail: sanitizedDetail,
                               repairReview: status.repairReview, link: pr)
+            result.retryAt = retryIntent?.retryAt
+            result.retryReason = retryIntent?.detail?.replacingOccurrences(of: "; Boss will retry automatically", with: "")
+            result.retrySupplement = task.fileCountAllowance?.summary
             result.requestMerge = status.requestMerge
             result.nextStep = status.nextStep
             result.waitsOnPerson = status.nextActor == "human"

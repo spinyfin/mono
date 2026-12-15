@@ -16,6 +16,25 @@ final class FriendlyDateTests: XCTestCase {
         return formatter.date(from: iso)!
     }
 
+    func testScheduledActionUsesRelativeAndGrammaticalLocalDays() {
+        let now = dateFrom("2026-12-14T09:00:00-06:00")
+        let cases = [
+            ("2026-12-14T08:59:00-06:00", "retrying now"),
+            ("2026-12-14T09:00:30-06:00", "retries in less than a minute"),
+            ("2026-12-14T09:25:00-06:00", "retries in 25 min"),
+            ("2026-12-14T14:00:00-06:00", "retries at 2:00 PM"),
+            ("2026-12-15T14:00:00-06:00", "retries Tomorrow 2 PM"),
+            ("2026-12-17T14:00:00-06:00", "retries Thursday 2 PM"),
+            ("2026-12-28T14:00:00-06:00", "retries Dec 28, 2 PM"),
+        ]
+        for (instant, expected) in cases {
+            XCTAssertEqual(FriendlyDate.scheduledAction(
+                reason: "Provider wait", epochSeconds: Int64(dateFrom(instant).timeIntervalSince1970),
+                action: "retries", now: now, calendar: chicagoCalendar()
+            ), "Provider wait; " + expected)
+        }
+    }
+
     // MARK: - Friendly buckets
 
     func testFriendlyDateBucketsCoverTodayYesterdayTomorrowWeekdaysAndBeyond() {
