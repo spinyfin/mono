@@ -1,6 +1,6 @@
 //! Transactional thread storage. Runtime callers enforce the coordinator_threads switch;
 //! durable reads and migrations remain available when the switch is off.
-use super::*;
+use crate::*;
 use boss_protocol::{
     CoordinatorChatItemThreadTags, CoordinatorThreadCreationTrigger, CoordinatorThreadLink, CoordinatorThreadLinkKind,
     CoordinatorThreadStatus, CoordinatorThreadSummary,

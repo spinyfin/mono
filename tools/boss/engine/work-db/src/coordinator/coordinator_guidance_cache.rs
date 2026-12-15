@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-use super::WorkDb;
+use crate::WorkDb;
 
 /// Metadata-key namespace for `BOSS_COORDINATOR.md`.
 pub const COORDINATOR_GUIDANCE_CACHE_NAMESPACE: &str = "coordinator_guidance_cache.";
