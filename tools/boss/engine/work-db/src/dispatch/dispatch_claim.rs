@@ -1,5 +1,5 @@
 //! Durable ready-to-claimed admission shared by queued and board launches.
-use super::*;
+use crate::*;
 
 /// A prerequisite arrived while workspace setup was in progress. This is an
 /// admission hold, not a failed spawn attempt.

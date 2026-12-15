@@ -1,5 +1,5 @@
-use super::*;
 use crate::test_support::{create_active_chore, create_product, open_db};
+use crate::*;
 
 fn bounced(db: &WorkDb, status: &str) -> String {
     let id = create_active_chore(db, &create_product(db), "interrupted review");

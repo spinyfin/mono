@@ -45,21 +45,21 @@
 use anyhow::Context;
 use boss_protocol::{DispatchFocus, DispatchFocusTarget, DispatchFocusTargetKind, ExecutionKind, TaskKind};
 
-use super::feedback_target::resolve_feedback_target_on;
-use super::review_guide_sources::comparison_root_and_head_on;
-use super::*;
+use crate::feedback_target::resolve_feedback_target_on;
+use crate::review_guide_sources::comparison_root_and_head_on;
+use crate::*;
 
 /// Metadata KV key holding the JSON-encoded [`DispatchFocus`].
 const METADATA_KEY_DISPATCH_FOCUS: &str = "dispatch_focus";
 
 /// Persist explicit launch intent inside the caller's admission transaction.
-pub(super) fn record_explicit_launch_on(conn: &Connection, work_item_id: &str) -> Result<()> {
+pub(crate) fn record_explicit_launch_on(conn: &Connection, work_item_id: &str) -> Result<()> {
     conn.execute("UPDATE tasks SET explicitly_launched = 1 WHERE id = ?1", [work_item_id])?;
     Ok(())
 }
 
-pub(super) fn migrate_explicit_launch(conn: &Connection) -> Result<()> {
-    if !super::schema_init::table_has_column(conn, "tasks", "explicitly_launched")? {
+pub(crate) fn migrate_explicit_launch(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "tasks", "explicitly_launched")? {
         conn.execute_batch("ALTER TABLE tasks ADD COLUMN explicitly_launched INTEGER NOT NULL DEFAULT 0")?;
     }
     Ok(())

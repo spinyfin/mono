@@ -10,8 +10,8 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
-use super::query_ensure::id_array;
-use super::*;
+use crate::query_ensure::id_array;
+use crate::*;
 
 /// Occupancy memo for one reconcile/admission pass. Off outside
 /// [`with_main_pool_occupancy_memo`]: each count hits the database. On
@@ -128,7 +128,7 @@ pub(crate) fn automatic_ready_admission_available(
     if source_automation_id.is_some() {
         return Ok(true);
     }
-    if priority == super::critical_priority::PRIORITY_CRITICAL {
+    if priority == crate::critical_priority::PRIORITY_CRITICAL {
         return Ok(true);
     }
     if let Some(existing) = query_latest_execution_for_work_item(conn, work_item_id)?
@@ -202,7 +202,7 @@ fn admitted_main_pool_count_from_db(conn: &Connection) -> Result<usize> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let focus = super::dispatch_focus::load_dispatch_focus_on(conn)?;
+    let focus = crate::dispatch_focus::load_dispatch_focus_on(conn)?;
     let mut count = 0usize;
     for (work_item_id, status, not_before) in rows {
         match status.as_str() {
@@ -216,7 +216,7 @@ fn admitted_main_pool_count_from_db(conn: &Connection) -> Result<usize> {
                     continue;
                 }
                 if focus.is_active()
-                    && !super::dispatch_focus::work_item_in_dispatch_focus_on(conn, &work_item_id, &focus)?
+                    && !crate::dispatch_focus::work_item_in_dispatch_focus_on(conn, &work_item_id, &focus)?
                 {
                     continue;
                 }
@@ -436,13 +436,13 @@ fn displace_lower_class_ready(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let focus = super::dispatch_focus::load_dispatch_focus_on(conn)?;
+    let focus = crate::dispatch_focus::load_dispatch_focus_on(conn)?;
     let candidate_ordinal = candidate_class.as_ordinal();
     for (execution_id, work_item_id, ordinal) in rows {
         if ordinal <= candidate_ordinal {
             continue;
         }
-        if focus.is_active() && !super::dispatch_focus::work_item_in_dispatch_focus_on(conn, &work_item_id, &focus)? {
+        if focus.is_active() && !crate::dispatch_focus::work_item_in_dispatch_focus_on(conn, &work_item_id, &focus)? {
             continue;
         }
         let Some(updated) = update_execution_status(conn, &execution_id, ExecutionStatus::Queued)? else {
@@ -456,7 +456,7 @@ fn displace_lower_class_ready(
             displaced_execution_id = %updated.id,
             "admit: demoting a lower-class unstarted ready row so higher-class work can take the slot",
         );
-        super::board_notifications::stage_task_board_change(pending, conn, &work_item_id)?;
+        crate::board_notifications::stage_task_board_change(pending, conn, &work_item_id)?;
         return Ok(Some(work_item_id));
     }
     Ok(None)
@@ -698,7 +698,7 @@ pub(crate) fn resolve_deliberate_park_attention(conn: &Connection, work_item_id:
             "UPDATE work_attention_items SET status = 'resolved', resolved_at = ?1
              WHERE status = 'open' AND kind = ?2 AND execution_id IN
                  (SELECT id FROM work_executions WHERE work_item_id = ?3)",
-            params![super::now_string(), kind, work_item_id],
+            params![crate::now_string(), kind, work_item_id],
         )?;
     }
     Ok(())
@@ -1103,7 +1103,7 @@ pub(crate) fn dispatch_admission_facts_on(conn: &Connection, work_item_id: &str)
     };
     let (exempt_from_operator_pause, targets_main_pool) = pause_exemption_facts(raw.kind, || {
         matches!(
-            super::automations::source_automation_id_on(conn, &raw.resolved_work_item_id),
+            crate::automations::source_automation_id_on(conn, &raw.resolved_work_item_id),
             Ok(Some(_))
         )
     });
@@ -1187,7 +1187,7 @@ impl PersistedPause {
             return Ok(tasks.iter().map(|task| task.id.clone()).collect());
         }
         let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-        let ids_json = super::query_ensure::id_array(&ids);
+        let ids_json = crate::query_ensure::id_array(&ids);
 
         // The governing execution of `dispatch_admission_facts_on`: the
         // newest live run, else the newest run if it is not terminal.
@@ -1234,7 +1234,7 @@ impl PersistedPause {
                 });
                 let kind = match governing {
                     Some(kind) => kind.clone(),
-                    None => super::exec_status_helpers::execution_kind_for_task_kind(&task.kind),
+                    None => crate::exec_status_helpers::execution_kind_for_task_kind(&task.kind),
                 };
                 let (review, targets_main) = pause_exemption_facts(Some(kind), || from_automation.contains(&task.id));
                 !exempts_work(

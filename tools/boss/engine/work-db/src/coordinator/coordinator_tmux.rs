@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use boss_protocol::CoordinatorBackend;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::WorkDb;
+use crate::WorkDb;
 
 const SESSION_NAME_KEY: &str = "coordinator.tmux_session_name";
 const HANDOFF_AUTHORIZATION_KEY: &str = "coordinator.handoff_authorization";

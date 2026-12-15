@@ -1,7 +1,7 @@
-use super::dispatch_admission::{
+use crate::dispatch_admission::{
     primary_pr_awaits_review, revision_implementation_completed, work_item_is_deliberately_parked,
 };
-use super::*;
+use crate::*;
 
 mod runtime;
 
@@ -277,7 +277,7 @@ pub(crate) fn clear_positioning_hold_in_tx(conn: &Connection, work_item_id: &str
 
 /// Mark every open attention item of `kind` for `work_item_id` as
 /// resolved, against an already-open connection/transaction. Shared by
-/// [`super::workitems::WorkDb::resolve_external_tracker_attention`]
+/// [`crate::workitems::WorkDb::resolve_external_tracker_attention`]
 /// (opens its own connection) and
 /// [`request_execution_in_tx_with_live_check`] (already inside a
 /// transaction, so it can't call back through a `WorkDb` method that
@@ -1720,7 +1720,7 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     // clears, and flag writes share an `operation_id`.
     let operation = crate::task_status_audit::begin_operation_on(conn)?;
     let restore_review =
-        input.explicit_start && super::dispatch_review_recovery::is_bounced_review_in(conn, &input.work_item_id)?;
+        input.explicit_start && crate::dispatch_review_recovery::is_bounced_review_in(conn, &input.work_item_id)?;
     let work_item_id = input.work_item_id.clone();
     let explicit_start = input.explicit_start;
     let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false, pr_checker)?;
@@ -1733,7 +1733,7 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
         stamp_owner_or_board_start(conn, &execution.id)?;
     }
     if restore_review && execution.kind == ExecutionKind::PrReview {
-        super::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;
+        crate::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;
     }
     if execution.kind == ExecutionKind::RevisionImplementation {
         let mode = if explicit_start {
@@ -1852,7 +1852,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
 
     // Remember the legacy state before explicit-start effects clear its stamp.
     let bounced_todo_with_pr =
-        explicit_start && super::dispatch_review_recovery::is_bounced_review_in(conn, &work_item_id)?;
+        explicit_start && crate::dispatch_review_recovery::is_bounced_review_in(conn, &work_item_id)?;
 
     // Every successful request can clear blocks or change revision readiness.
     // Failed transactions drop this event together with their writes.
@@ -2019,14 +2019,14 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
         // acknowledges a deliberate park. The recovery sweeps also reach this
         // function and must never clear a park they did not evaluate.
         if explicit_start {
-            super::dispatch_admission::resolve_deliberate_park_attention(conn, &work_item_id)?;
+            crate::dispatch_admission::resolve_deliberate_park_attention(conn, &work_item_id)?;
         }
 
         // An explicit retry acknowledges the failed attempt. Its run history
         // retains the explanation, while the new attempt starts without a stale
         // failure blocker. Automatic reconciliation cannot reach this clear.
-        super::pr_flow::withdraw_questions(conn, &work_item_id, "restarted_without_answer")?;
-        super::attentions::lifecycle::withdraw_open_worker_question_groups_for_task_in_tx(
+        crate::pr_flow::withdraw_questions(conn, &work_item_id, "restarted_without_answer")?;
+        crate::attentions::lifecycle::withdraw_open_worker_question_groups_for_task_in_tx(
             conn,
             &work_item_id,
             "restarted_without_answer",
@@ -2158,7 +2158,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     // review and repair work after its implementation execution completes.
     // This write shares the request transaction, so refusals roll it back.
     if force && !defer_start_effects {
-        super::dispatch_focus::record_explicit_launch_on(conn, &work_item_id)?;
+        crate::dispatch_focus::record_explicit_launch_on(conn, &work_item_id)?;
     }
 
     // Idempotency / re-dispatch-storm guard.
@@ -2204,7 +2204,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             || explicit_start
             || defer_start_effects
             || audit_basis.as_deref() == Some("dispatch_failure_recovery");
-        super::dispatch::requeue_ci_remediation_in_place(
+        crate::dispatch::requeue_ci_remediation_in_place(
             conn,
             existing,
             preferred_workspace_id.clone(),
@@ -2349,7 +2349,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                 // because start_execution_run stamps fresh lease info; the
                 // old lease was released by the worker on clean exit. If the
                 // worker crashed, the orphan reaper eventually reconciles.
-                super::dispatch::requeue_ci_remediation_in_place(
+                crate::dispatch::requeue_ci_remediation_in_place(
                     conn,
                     &existing,
                     preferred_workspace_id.clone(),
@@ -2409,7 +2409,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             let batch_owns_recovery: bool = conn.query_row(
                 &format!(
                     "SELECT {}",
-                    super::review_batches::pre_merge_batch_owns_review_recovery_sql("?1")
+                    crate::review_batches::pre_merge_batch_owns_review_recovery_sql("?1")
                 ),
                 [&work_item_id],
                 |row| row.get(0),
@@ -2478,8 +2478,8 @@ impl std::error::Error for LiveReviewBatchOwnsCycle {}
 /// Legacy admission must check batch ownership under the same write lock as
 /// insertion. Sweep-level checks alone race a concurrent batch admission.
 pub(crate) fn ensure_no_live_review_batch(conn: &Connection, work_item_id: &str) -> Result<()> {
-    let cycle_root = super::chain_helpers::chain_root(conn, work_item_id)?;
-    if super::review_batches::has_live_pre_merge_review_batch_in(conn, &cycle_root)? {
+    let cycle_root = crate::chain_helpers::chain_root(conn, work_item_id)?;
+    if crate::review_batches::has_live_pre_merge_review_batch_in(conn, &cycle_root)? {
         return Err(LiveReviewBatchOwnsCycle(cycle_root).into());
     }
     Ok(())

@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 
 /// Dispatch priority class for a `ready` execution, per the operator
 /// directive: revisions before tasks/chores, ordered by revision kind
@@ -138,7 +138,7 @@ pub(crate) fn dispatch_queue_order_sql(we_alias: &str, task_alias: &str) -> Stri
          {class} ASC, {we}.priority DESC, {we}.created_at ASC, {we}.id ASC",
         we = we_alias,
         t = task_alias,
-        critical = super::critical_priority::PRIORITY_CRITICAL,
+        critical = crate::critical_priority::PRIORITY_CRITICAL,
         class = dispatch_class_order_sql(we_alias, task_alias),
     )
 }
@@ -159,7 +159,7 @@ pub(crate) fn dispatch_task_priority_rank_sql(task_alias: &str) -> String {
            ELSE 0 \
          END",
         t = task_alias,
-        critical = super::critical_priority::PRIORITY_CRITICAL,
+        critical = crate::critical_priority::PRIORITY_CRITICAL,
     )
 }
 
@@ -177,7 +177,7 @@ pub(crate) fn dispatch_task_queue_order_sql(task_alias: &str) -> String {
          CASE WHEN {t}.priority = '{critical}' THEN {t}.created_at END ASC, \
          {class} ASC, {rank} DESC, {t}.created_at ASC, {t}.id ASC",
         t = task_alias,
-        critical = super::critical_priority::PRIORITY_CRITICAL,
+        critical = crate::critical_priority::PRIORITY_CRITICAL,
         class = dispatch_task_class_order_sql(task_alias),
         rank = dispatch_task_priority_rank_sql(task_alias),
     )
