@@ -78,6 +78,40 @@ fn task_status_arg_maps_board_names_to_stored() {
 }
 
 #[test]
+fn dependency_display_distinguishes_hints_from_unfinished_blockers() {
+    let edge = |relation: &str, status: &str| DependencyEdge {
+        id: format!("task_{relation}"),
+        short_id: None,
+        product_slug: None,
+        kind: "task".to_owned(),
+        name: format!("Work with {relation}"),
+        relation: relation.to_owned(),
+        status: status.to_owned(),
+        archived_by: None,
+        archived_at: None,
+        archived_reason: None,
+    };
+    let detail = boss_protocol::WorkItemDependencyDetail {
+        work_item_id: "task_dependent".to_owned(),
+        prerequisites: vec![edge("merge_order", "active"), edge("blocks", "active")],
+        dependents: vec![edge("blocks", "todo")],
+    };
+    let lines = super::format_dependency_section(&detail);
+    let hint = lines.iter().find(|line| line.contains("task_merge_order")).unwrap();
+    assert!(hint.contains("merge_order: merge-order hint (non-blocking)"));
+    assert!(!hint.contains("INCOMPLETE"));
+    let blocker = lines.iter().find(|line| line.contains("task_blocks")).unwrap();
+    assert!(blocker.contains("[blocks]  ← INCOMPLETE"));
+    assert!(!lines.last().unwrap().contains("INCOMPLETE"));
+    for status in ["done", "archived"] {
+        assert!(!format_dependency_edge_line(&edge("blocks", status), true).contains("INCOMPLETE"));
+    }
+    let json = serde_json::to_value(&detail).unwrap();
+    assert_eq!(json["prerequisites"][0]["relation"], "merge_order");
+    assert_eq!(json["prerequisites"][1]["relation"], "blocks");
+}
+
+#[test]
 fn archived_dependency_edge_renders_its_provenance() {
     let line = format_dependency_edge_line(
         &DependencyEdge {

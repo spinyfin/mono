@@ -1604,7 +1604,9 @@ pub(crate) async fn run_depend_command(
                 if !ctx.quiet {
                     println!(
                         "Declared dependency: {} → {} ({})",
-                        edge.dependent_id, edge.prerequisite_id, edge.relation
+                        edge.dependent_id,
+                        edge.prerequisite_id,
+                        dependency_relation_label(&edge.relation)
                     );
                 }
             })
@@ -2050,15 +2052,23 @@ pub(crate) fn print_dependency_view(view: &WorkItemDependencyView) {
         return;
     }
     if !view.prerequisites.is_empty() {
-        println!("  Prerequisites ({}):", view.prerequisites.len());
+        println!("  Incoming dependencies ({}):", view.prerequisites.len());
         for edge in &view.prerequisites {
-            println!("    {} ({})", edge.prerequisite_id, edge.relation);
+            println!(
+                "    {} ({})",
+                edge.prerequisite_id,
+                dependency_relation_label(&edge.relation)
+            );
         }
     }
     if !view.dependents.is_empty() {
         println!("  Dependents ({}):", view.dependents.len());
         for edge in &view.dependents {
-            println!("    {} ({})", edge.dependent_id, edge.relation);
+            println!(
+                "    {} ({})",
+                edge.dependent_id,
+                dependency_relation_label(&edge.relation)
+            );
         }
     }
 }
@@ -2086,7 +2096,7 @@ pub(crate) fn format_dependency_section(detail: &WorkItemDependencyDetail) -> Ve
     let mut lines = Vec::new();
     lines.push("Dependencies:".to_owned());
     if !detail.prerequisites.is_empty() {
-        lines.push(format!("  Prerequisites ({}):", detail.prerequisites.len()));
+        lines.push(format!("  Incoming dependencies ({}):", detail.prerequisites.len()));
         for edge in &detail.prerequisites {
             lines.push(format_dependency_edge_line(edge, true));
         }
@@ -2100,13 +2110,20 @@ pub(crate) fn format_dependency_section(detail: &WorkItemDependencyDetail) -> Ve
     lines
 }
 
+fn dependency_relation_label(relation: &str) -> &str {
+    match relation {
+        "merge_order" => "merge_order: merge-order hint (non-blocking)",
+        other => other,
+    }
+}
+
 pub(crate) fn format_dependency_edge_line(edge: &DependencyEdge, mark_incomplete: bool) -> String {
     let name = if edge.name.is_empty() {
         String::new()
     } else {
         format!(" \"{}\"", edge.name)
     };
-    let suffix = if mark_incomplete && !dependency_status_is_satisfied(&edge.status) {
+    let suffix = if mark_incomplete && edge.relation == "blocks" && !dependency_status_is_satisfied(&edge.status) {
         "  ← INCOMPLETE"
     } else {
         ""
@@ -2119,7 +2136,8 @@ pub(crate) fn format_dependency_edge_line(edge: &DependencyEdge, mark_incomplete
         status_vocab::to_ui(&edge.status)
     };
     let id = boss_protocol::short_id_label(edge.short_id).unwrap_or_else(|| edge.id.clone());
-    let mut line = format!("    {id:<32}  {status:<10}{name}{suffix}");
+    let relation = dependency_relation_label(&edge.relation);
+    let mut line = format!("    {id:<32}  {status:<10}{name} [{relation}]{suffix}");
     if edge.status == "archived" {
         let mechanism = edge.archived_by.as_deref().unwrap_or("unknown");
         let timestamp = edge
