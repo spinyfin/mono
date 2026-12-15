@@ -51,6 +51,7 @@ pub mod classify_error;
 mod composer_text;
 pub mod credit_rate_limit;
 pub mod environment;
+pub mod error_turn;
 pub mod home;
 pub mod integrity;
 mod model_menu;

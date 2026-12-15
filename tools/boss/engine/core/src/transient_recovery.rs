@@ -121,6 +121,7 @@
 
 mod kiro_credit_recovery;
 mod provider_requeue;
+mod sweep_deadline;
 mod workers;
 
 pub use kiro_credit_recovery::CreditRecoveryThrottle;
@@ -264,9 +265,13 @@ pub fn spawn_loop(
             // TransientErrorIdle event naming one execution to reconcile
             // immediately. The event arm never resets the sweep timer —
             // a targeted reconcile is not a full pass.
+            let deadline = tokio::time::Instant::now() + interval;
             'wait: loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(interval) => {
+                    biased;
+                    _ = sweep_deadline::wait(deadline, interval, workers.nudger.feature_enabled(
+                        crate::feature_flags::TRANSIENT_RECOVERY_SWEEP_DEADLINE_FLAG,
+                    )) => {
                         break 'wait;
                     }
                     event = transient_error_idle.recv(), if !subscription_closed => {

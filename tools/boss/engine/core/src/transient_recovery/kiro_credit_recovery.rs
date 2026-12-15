@@ -33,6 +33,7 @@ const IO_THROTTLE_CAP: usize = 128;
 pub struct CreditRecoveryThrottle {
     capture: BTreeMap<String, i64>,
     log: BTreeMap<String, i64>,
+    observations: BTreeMap<String, Value>,
 }
 
 /// Persist before delivery so restart never repeatedly injects the same retry.
@@ -126,6 +127,18 @@ pub(super) async fn recover(
     // only a fallback when the native tail supplies no error at all.
     // Recovered records must not keep forcing pane captures or metadata writes.
     let verified = cx.nudger.verified_kiro_resume_enabled();
+    if !verified
+        && recovery
+            .as_ref()
+            .is_some_and(|previous| previous.identity.starts_with("kiro-network-turn:"))
+    {
+        cx.work_db.delete_metadata(&key)?;
+        tracing::info!(
+            execution_id = execution.id,
+            "Kiro structured network recovery disabled; retiring pending retry"
+        );
+        recovery = None;
+    }
     let network_pending = recovery
         .as_ref()
         .is_some_and(|previous| structured_network_failure(verified, &previous.evidence) && !previous.recovered);
@@ -135,12 +148,38 @@ pub(super) async fn recover(
     };
     // A structured throttle turn end is definitive; no pane text is needed.
     let throttled = throttle::observe(cx, &inspection.lines);
+    let network = verified
+        .then(|| crate::driver::kiro::error_turn::network_failure(&inspection.lines))
+        .flatten();
+    let display = inspection.lines.iter().rev().find(|line| line["key"] == "displayError");
+    let decision = serde_json::json!({
+        "throttle_enabled": cx.nudger.feature_enabled(crate::feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG),
+        "verified_resume": verified,
+        "transcript_available": !inspection.lines.is_empty(),
+        "error_type": display.map(|line| &line["value"]["errorType"]),
+        "retry_error_type": display.map(|line| &line["value"]["retryErrorType"]),
+        "structured_throttle": throttled.is_some(),
+        "structured_network": network.is_some(),
+        "trailing_error": inspection.trailing_error.is_some(),
+        "pending_retry_at": recovery.as_ref().filter(|r| !r.recovered).map(|r| r.retry_at),
+    });
+    {
+        let mut throttle = cx.throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if throttle.observations.get(&execution.id) != Some(&decision) {
+            tracing::info!(execution_id = execution.id, %decision, "Kiro turn recovery decision");
+            if throttle.observations.len() >= IO_THROTTLE_CAP && !throttle.observations.contains_key(&execution.id) {
+                throttle.observations.pop_first();
+            }
+            throttle.observations.insert(execution.id.clone(), decision);
+        }
+    }
     let mut pane_absent = false;
     let mut pane_busy = false;
     let evidence = match retry {
         _ if throttled.is_some() => throttled
             .as_ref()
             .map(|turn| (turn.evidence(), turn.identity(), turn.at.clone().unwrap_or_default())),
+        _ if network.is_some() => network.map(|(message, identity)| (message, identity, String::new())),
         RetryLook::Hit(hit) => Some((hit.evidence, hit.identity, hit.latest_failure_at)),
         RetryLook::Skipped
             if !should_inspect(state.activity) && !network_pending && inspection.trailing_error.is_none() =>

@@ -167,6 +167,11 @@ enum BossRevealCapture {
             BossMergeRepairCapture.start(path: path)
             return
         }
+        if state == "conditions",
+           let fixture = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-card-json=") }) {
+            BossConditionsCapture.start(path: path, fixture: String(fixture.dropFirst("--capture-card-json=".count)))
+            return
+        }
         if state == "merge-popover" {
             if let fixture = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-card-json=") }) {
                 BossEngineCardCapture.start(path: path, fixture: String(fixture.dropFirst("--capture-card-json=".count)))

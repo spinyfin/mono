@@ -467,7 +467,7 @@ pub(super) fn build_engine_health_report_with_post_start(
         review_guide_reenqueue: server_state.review_guide_reenqueue_summary(),
         issues,
         spawn_failure_streaks,
-        conditions: conditions::build_current_conditions(server_state),
+        conditions: conditions::build_current_conditions_with_post_start(server_state, post_start),
         conditions_enabled: conditions::conditions_feed_enabled(server_state),
         post_bind_startup: server_state.post_bind_startup_ledger(),
         background_startup: server_state

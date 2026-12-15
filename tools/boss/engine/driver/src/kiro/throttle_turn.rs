@@ -85,10 +85,6 @@ fn is_throttle_display_error(line: &Value) -> bool {
     value["errorType"] == CLIENT_THROTTLE_ERROR || value["retryErrorType"] == THROTTLING_RETRY
 }
 
-fn is_progress(line: &Value) -> bool {
-    line["isApiErrorMessage"] != true && matches!(line["type"].as_str(), Some("assistant" | "tool_result"))
-}
-
 fn retry_after_secs(value: &Value) -> Option<u64> {
     let ms = ["retryAfterHintMs", "retryAfterMs"]
         .into_iter()
@@ -103,24 +99,11 @@ fn retry_after_secs(value: &Value) -> Option<u64> {
 /// and a throttle `displayError` from that turn with no model progress after
 /// it. A later `turn_start` supersedes the refusal.
 pub fn from_transcript(lines: &[Value]) -> Option<ThrottledTurn> {
-    let end = lines
-        .iter()
-        .rposition(|line| matches!(line["subtype"].as_str(), Some("turn_start" | "turn_end")))?;
-    let boundary = &lines[end];
-    if boundary["subtype"] != "turn_end" || boundary["stopReason"] != "error" {
+    let (boundary, row) = super::error_turn::display_error(lines)?;
+    if !is_throttle_display_error(row) {
         return None;
     }
     let turn_id = boundary["turnId"].as_str().filter(|turn| !turn.is_empty())?;
-    let start = lines[..end]
-        .iter()
-        .rposition(|line| line["subtype"] == "turn_start")
-        .map_or(0, |index| index + 1);
-    let turn = &lines[start..];
-    let display = turn.iter().rposition(is_throttle_display_error)?;
-    if turn[display..].iter().any(is_progress) {
-        return None;
-    }
-    let row = &turn[display];
     let value = &row["value"];
     let text = |key: &str| value[key].as_str().map(str::to_owned);
     let record = row["id"]

@@ -581,6 +581,7 @@ fn card_status(state: &ServerState, run: &str) -> Option<String> {
 /// control: native attribution settles the placeholder by default; legacy
 /// attribution requires releasing it before verified delivery without Escape.
 async fn exercise_throttled_turn_end(native: &str, attribute_native_turns: bool, starts: bool) {
+    let network = native.contains("ClientNetworkError");
     let (state, dir) = test_server_state();
     state
         .feature_flags
@@ -633,12 +634,20 @@ async fn exercise_throttled_turn_end(native: &str, attribute_native_turns: bool,
     }
 
     assert_eq!(pass(&state, now).await.nudged, 0);
-    assert!(state.work_db.list_driver_exhaustion().unwrap().contains_key("kiro"));
-    let waiting = card_status(&state, &run).expect("card shows the provider wait");
-    assert!(waiting.starts_with("waiting on Kiro rate limit"), "{waiting}");
+    assert_eq!(
+        state.work_db.list_driver_exhaustion().unwrap().contains_key("kiro"),
+        !network
+    );
+    if !network {
+        let waiting = card_status(&state, &run).expect("card shows the provider wait");
+        assert!(waiting.starts_with("waiting on Kiro rate limit"), "{waiting}");
+    }
     assert!(runner.recording.text_writes().is_empty());
 
-    assert_eq!(pass(&state, now + 300).await.nudged, usize::from(starts));
+    assert_eq!(
+        pass(&state, now + if network { 30 } else { 300 }).await.nudged,
+        usize::from(starts)
+    );
     let writes = runner.recording.text_writes();
     assert_eq!(writes.len(), 1, "continuation reached the same pane");
     assert!(writes[0].contains("Continue your unfinished task"));
@@ -647,12 +656,12 @@ async fn exercise_throttled_turn_end(native: &str, attribute_native_turns: bool,
         0,
         "the throttled turn had already ended"
     );
-    if starts {
+    if starts && !network {
         assert_eq!(
             card_status(&state, &run).as_deref(),
             Some("resuming after Kiro rate limit (attempt 1/3)")
         );
-    } else {
+    } else if !starts {
         assert!(runner.composer_text().is_empty(), "unsubmitted engine text is cleared");
         assert_eq!(pass(&state, now + 361).await.resumed, 0);
         assert!(
@@ -686,4 +695,14 @@ async fn throttled_turn_releases_placeholder_with_native_attribution_disabled() 
 #[tokio::test(start_paused = true)]
 async fn throttled_turn_without_native_start_keeps_worker() {
     exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn structured_network_turn_end_resumes_with_empty_placeholder_and_no_escape() {
+    let native = include_str!(env!("KIRO_THROTTLE_TURN_END_CREDITS"))
+        .replace("ClientThrottleError", "ClientNetworkError")
+        .replace("THROTTLING", "NETWORK");
+    // Keep the throttle wording deliberately: structured fields alone select
+    // network recovery and its shorter backoff, with no quota hold.
+    exercise_throttled_turn_end(&native, false, true).await;
 }

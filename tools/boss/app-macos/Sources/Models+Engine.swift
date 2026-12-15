@@ -230,6 +230,8 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
         case "driver_credential_failure": return "Driver Credential Failure"
         case "driver_cli_admission_refused": return "Driver CLI Admission Refused"
         case "driver_spawn_failure_streak": return "Driver Spawn Failure Streak"
+        case "driver_run_failure_streak": return "Driver Run Failure Streak"
+        case "driver_rate_limited": return "Driver Rate Limited"
         case "ci_infrastructure_failure": return "CI Infrastructure Failure"
         case "host_disk_headroom": return "Host Disk Headroom Low"
         default: return kind.replacingOccurrences(of: "_", with: " ").capitalized
@@ -238,7 +240,7 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
 
     var isErrorSeverity: Bool {
         switch kind {
-        case "ci_infrastructure_failure", "driver_credential_failure", "driver_spawn_failure_streak", "driver_cli_admission_refused":
+        case "ci_infrastructure_failure", "driver_credential_failure", "driver_spawn_failure_streak", "driver_run_failure_streak", "driver_cli_admission_refused":
             return true
         default:
             return false
