@@ -29,7 +29,7 @@ fn fleet_episode_upgrade_preserves_existing_data_and_reopens_idempotently() {
     );
     assert!(super::super::table_exists(&conn, "fleet_episodes").unwrap());
     assert!(super::super::table_exists(&conn, "fleet_episode_actions").unwrap());
-    assert!(applied(&conn).unwrap().contains(&id.to_owned()));
+    assert!(applied(&conn).unwrap().contains(id));
     assert!(
         conn.execute(
             "INSERT INTO fleet_episodes (id, condition_kind, scope_json, condition_json, opened_at, review_state)
