@@ -132,6 +132,18 @@ impl FakeBackend {
 
 #[async_trait]
 impl ChatBackend for FakeBackend {
+    async fn handle_with_acceptance(
+        &self,
+        operation: CoordinatorChatOperation,
+        on_accept: Box<dyn FnOnce() + Send>,
+    ) -> Result<CoordinatorChatOutcome, ChatError> {
+        let result = self.handle(operation).await;
+        if matches!(result, Ok(CoordinatorChatOutcome::Sent { .. })) {
+            on_accept();
+        }
+        result
+    }
+
     async fn handle(&self, operation: CoordinatorChatOperation) -> Result<CoordinatorChatOutcome, ChatError> {
         let answer = (self.answer)(&operation);
         self.asked.lock().unwrap().push(operation);
@@ -494,6 +506,11 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
             .status,
         boss_protocol::CoordinatorThreadStatus::Active
     );
+    // The live worker is the only writer; sending never fetches or archives.
+    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    archive.replace_items(vec![prompt.clone()]);
+    drop(archive);
+    worker.await.unwrap();
     let page = state
         .work_db
         .fetch_coordinator_thread_history_page(None, None, Some(&thread.id), 50)
@@ -577,7 +594,7 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
 }
 
 #[tokio::test]
-async fn coordinator_rejected_send_does_not_reopen_thread_and_invalid_thread_never_reaches_backend() {
+async fn coordinator_rejected_send_does_not_reopen_thread_and_stale_filter_reaches_backend() {
     let backend = FakeBackend::answering(Box::new(|_| Err(ChatError::Rejected("rejected".into()))));
     let (state, _dir) = app_state_with(Some(backend.clone())).await;
     let thread = seed_thread(&state);
@@ -599,7 +616,14 @@ async fn coordinator_rejected_send_does_not_reopen_thread_and_invalid_thread_nev
         .await;
         assert!(matches!(reply, FrontendEvent::Error { .. }));
     }
-    assert_eq!(backend.asked().len(), 1);
+    assert_eq!(backend.asked().len(), 2);
+    assert!(matches!(
+        &backend.asked()[0],
+        CoordinatorChatOperation::Send {
+            active_thread_id: None,
+            ..
+        }
+    ));
     assert_eq!(
         state
             .work_db
@@ -804,4 +828,319 @@ async fn coordinator_duplicate_send_preserves_binding_and_disabled_send_uses_ori
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn coordinator_disabled_history_sends_without_filter() {
+    let backend = FakeBackend::answering(Box::new(|op| {
+        let CoordinatorChatOperation::Send {
+            client_message_id,
+            active_thread_id,
+            ..
+        } = op
+        else {
+            unreachable!()
+        };
+        assert!(active_thread_id.is_none());
+        Ok(CoordinatorChatOutcome::Sent {
+            client_message_id: client_message_id.clone(),
+        })
+    }));
+    let (state, _dir) = app_state_with(Some(backend)).await;
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG, false)
+        .unwrap();
+    assert!(matches!(
+        ask(
+            &state,
+            "session-app",
+            CoordinatorChatOperation::Send {
+                text: "hello".into(),
+                client_message_id: "disabled-history".into(),
+                attachments: Vec::new(),
+                active_thread_id: Some("stale".into()),
+            }
+        )
+        .await,
+        FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::Sent { .. }
+        }
+    ));
+}
+
+#[tokio::test]
+async fn coordinator_cancel_returns_drafts_without_thread_bindings() {
+    let backend = FakeBackend::answering(Box::new(|op| {
+        Ok(match op {
+            CoordinatorChatOperation::Cancel => CoordinatorChatOutcome::Cancelled {
+                returned_to_composer: vec![boss_protocol::CoordinatorChatReturnedDraft {
+                    client_message_id: Some("queued".into()),
+                    text: "draft".into(),
+                    images: Vec::new(),
+                }],
+            },
+            CoordinatorChatOperation::Send { client_message_id, .. } => CoordinatorChatOutcome::Sent {
+                client_message_id: client_message_id.clone(),
+            },
+            _ => unreachable!(),
+        })
+    }));
+    let (state, _dir) = app_state_with(Some(backend)).await;
+    let thread = seed_thread(&state);
+    for filter in [Some(thread.id.clone()), None] {
+        state
+            .coordinator
+            .chat
+            .lock()
+            .unwrap()
+            .send_threads
+            .record("queued".into(), "abandoned".into());
+        ask(&state, "session-app", CoordinatorChatOperation::Cancel).await;
+        assert!(
+            !state
+                .coordinator
+                .chat
+                .lock()
+                .unwrap()
+                .send_threads
+                .snapshot()
+                .contains_key("queued")
+        );
+        ask(
+            &state,
+            "session-app",
+            CoordinatorChatOperation::Send {
+                text: "draft".into(),
+                client_message_id: "queued".into(),
+                attachments: Vec::new(),
+                active_thread_id: filter.clone(),
+            },
+        )
+        .await;
+        assert_eq!(
+            state
+                .coordinator
+                .chat
+                .lock()
+                .unwrap()
+                .send_threads
+                .snapshot()
+                .get("queued"),
+            filter.as_ref()
+        );
+    }
+}
+
+#[tokio::test]
+async fn coordinator_overlay_failure_preserves_live_fetch() {
+    let backend = FakeBackend::answering(Box::new(|_| Ok(fetch_outcome())));
+    let (state, _dir) = app_state_with(Some(backend)).await;
+    // A missing database parent makes even opening the optional overlay fail.
+    std::fs::remove_file(state.work_db.path()).unwrap();
+    std::fs::create_dir(state.work_db.path()).unwrap();
+    let result = ask(&state, "session-app", CoordinatorChatOperation::Fetch { after_seq: 0 }).await;
+    let FrontendEvent::CoordinatorChatResult {
+        outcome: CoordinatorChatOutcome::Fetch(fetch),
+    } = result
+    else {
+        panic!("overlay failure must preserve Fetch");
+    };
+    assert!(fetch.threads.is_empty() && fetch.item_threads.is_empty());
+}
+
+#[tokio::test]
+async fn coordinator_filtered_send_cannot_overwrite_newer_live_history() {
+    let prompt = threaded_message("prompt-1", 1, Some("filtered-send"));
+    let stale = threaded_message("reply", 2, None);
+    let backend = FakeBackend::answering(Box::new(move |op| {
+        Ok(match op {
+            CoordinatorChatOperation::Send { client_message_id, .. } => CoordinatorChatOutcome::Sent {
+                client_message_id: client_message_id.clone(),
+            },
+            CoordinatorChatOperation::Fetch { .. } => {
+                let CoordinatorChatOutcome::Fetch(mut fetch) = fetch_outcome() else {
+                    unreachable!()
+                };
+                fetch.items = vec![stale.clone()];
+                CoordinatorChatOutcome::Fetch(fetch)
+            }
+            _ => unreachable!(),
+        })
+    }));
+    let (state, _dir) = app_state_with(Some(backend.clone())).await;
+    let thread = seed_thread(&state);
+    let mut newer = threaded_message("reply", 2, None);
+    if let boss_protocol::CoordinatorChatItemKind::Message(message) = &mut newer.kind {
+        message.text = "completed newer reply".into();
+    }
+    newer.updated_seq = 3;
+    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    archive.replace_items(vec![prompt, newer]);
+    drop(archive);
+    worker.await.unwrap();
+    // The newer version is already committed when a send could fetch the stale
+    // snapshot. No second writer is allowed to archive that snapshot.
+    ask(
+        &state,
+        "session-app",
+        CoordinatorChatOperation::Send {
+            text: "continue".into(),
+            client_message_id: "filtered-send".into(),
+            attachments: Vec::new(),
+            active_thread_id: Some(thread.id),
+        },
+    )
+    .await;
+    assert_eq!(backend.asked().len(), 1);
+    let page = state
+        .work_db
+        .fetch_coordinator_thread_history_page(None, None, None, 50)
+        .unwrap();
+    let reply = page.items.iter().find(|item| item.item.id == "reply").unwrap();
+    let boss_protocol::CoordinatorChatItemKind::Message(message) = &reply.item.kind else {
+        panic!("message")
+    };
+    assert_eq!(message.text, "completed newer reply");
+}
+
+#[tokio::test]
+async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribution() {
+    use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig};
+    let (state, _dir) = app_state_with(None).await;
+    let thread = seed_thread(&state);
+    let mut other = thread.clone();
+    other.id = "thr_other".into();
+    state.work_db.save_coordinator_thread(&other).unwrap();
+    let host_dir = tempfile::Builder::new().prefix("dup").tempdir().unwrap();
+    let generation = GenerationStore::new(host_dir.path().join("chat")).create().unwrap();
+    let initial = boss_engine_coordinator_chat_mock_host::session_established_records("recovered-session");
+    let wire = initial
+        .iter()
+        .map(|record| serde_json::to_string(record).unwrap() + "\n")
+        .collect::<String>();
+    std::fs::write(generation.wire_path(), wire).unwrap();
+    std::fs::write(generation.dir().join("setup-complete"), b"").unwrap();
+    let host = boss_engine_coordinator_chat_mock_host::MockHost::start(
+        host_dir.path(),
+        generation.wire_path(),
+        initial,
+        false,
+    );
+    let config = || ServiceConfig {
+        endpoint: HostEndpoint {
+            socket_path: host.socket_path.clone(),
+            peer_pid: std::process::id() as i32,
+        },
+        generation: generation.clone(),
+        redactor: CredentialRedactor::none(),
+        tuning: Default::default(),
+    };
+    let service = ChatService::start(config()).await.unwrap();
+    state.set_coordinator_chat(Some(Arc::new(service.clone())));
+    let send = |filter| CoordinatorChatOperation::Send {
+        text: "continue".into(),
+        client_message_id: "recovered".into(),
+        attachments: Vec::new(),
+        active_thread_id: Some(filter),
+    };
+    assert!(matches!(
+        ask(&state, "session-app", send(thread.id.clone())).await,
+        FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::Sent { .. }
+        }
+    ));
+    host.wait_for_prompt_count(1).await;
+    let (mut archive, worker) =
+        crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), generation.id());
+    archive.replace_items(service.fetch(0).await.unwrap().items);
+    drop(archive);
+    worker.await.unwrap();
+    state
+        .work_db
+        .set_coordinator_thread_closed(&thread.id, true, 2)
+        .unwrap();
+    state.coordinator.chat.lock().unwrap().send_threads.remove("recovered");
+    service.shutdown().await;
+    let recovered = ChatService::start(config()).await.unwrap();
+    state.set_coordinator_chat(Some(Arc::new(recovered.clone())));
+    for filter in [thread.id.clone(), other.id.clone()] {
+        assert!(matches!(
+            ask(&state, "session-app", send(filter)).await,
+            FrontendEvent::CoordinatorChatResult {
+                outcome: CoordinatorChatOutcome::Sent { .. }
+            }
+        ));
+        assert_eq!(
+            state
+                .work_db
+                .get_coordinator_thread(&thread.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            boss_protocol::CoordinatorThreadStatus::Closed
+        );
+        assert!(
+            state
+                .coordinator
+                .chat
+                .lock()
+                .unwrap()
+                .send_threads
+                .snapshot()
+                .is_empty()
+        );
+    }
+    let page = state
+        .work_db
+        .fetch_coordinator_thread_history_page(None, None, Some(&thread.id), 50)
+        .unwrap();
+    assert!(!page.items.is_empty());
+    assert!(
+        page.item_threads
+            .iter()
+            .all(|item| item.thread_ids == vec![thread.id.clone()])
+    );
+    assert!(
+        state
+            .work_db
+            .fetch_coordinator_thread_history_page(None, None, Some(&other.id), 50)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn coordinator_missing_thread_tag_does_not_abort_other_turns() {
+    let (state, _dir) = app_state_with(None).await;
+    let thread = seed_thread(&state);
+    {
+        let mut slot = state.coordinator.chat.lock().unwrap();
+        slot.send_threads.record("deleted".into(), "missing-thread".into());
+        slot.send_threads.record("valid".into(), thread.id.clone());
+    }
+    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    archive.replace_items(vec![
+        threaded_message("prompt-1", 1, Some("deleted")),
+        threaded_message("prompt-2", 2, Some("valid")),
+    ]);
+    drop(archive);
+    worker.await.unwrap();
+    let page = state
+        .work_db
+        .fetch_coordinator_thread_history_page(None, None, Some(&thread.id), 50)
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].item.id, "prompt-2");
+    assert_eq!(
+        state
+            .work_db
+            .fetch_coordinator_thread_history_page(None, None, None, 50)
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
 }

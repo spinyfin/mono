@@ -334,6 +334,26 @@ impl WorkDb {
         )?.query_map([turn_uid], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Read recovered active-filter bindings with one connection and query.
+    pub fn coordinator_active_filter_threads_batch(
+        &self,
+        turn_uids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT turn_uid,thread_id FROM coordinator_thread_items WHERE turn_uid IN (SELECT value FROM json_each(?1)) AND tag_source='active_filter' ORDER BY turn_uid,thread_id",
+        )?;
+        let rows = stmt.query_map([serde_json::to_string(turn_uids)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut result = std::collections::HashMap::<String, Vec<String>>::new();
+        for row in rows {
+            let (turn, thread) = row?;
+            result.entry(turn).or_default().push(thread);
+        }
+        Ok(result)
+    }
+
     /// Batch badge lookup over a history page, including closed thread membership.
     pub fn coordinator_chat_item_thread_tags(
         &self,

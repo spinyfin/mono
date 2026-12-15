@@ -46,9 +46,11 @@ pub(super) struct CoordinatorChatSlot {
     /// Product selected in the app at `CoordinatorChatOperation::Send` time,
     /// keyed by `client_message_id`, for live history attribution.
     #[builder(default)]
-    pub(super) send_products: super::coordinator_history::SendProductTracker,
+    pub(super) send_products: super::coordinator_history::SendAttributionTracker,
     #[builder(default)]
-    pub(super) send_threads: super::coordinator_history::SendProductTracker,
+    /// Newly accepted sends' active filters, consumed by the live history worker.
+    /// Durable prompt tags preserve attribution after cache eviction or recovery.
+    pub(super) send_threads: super::coordinator_history::SendAttributionTracker,
     /// Test-only transcript source overrides for startup history import tests.
     #[cfg(test)]
     pub(super) test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
@@ -576,14 +578,27 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
                     return;
                 }
             };
-            let result = backend.handle(operation).await;
-            let accepted = matches!(result, Ok(CoordinatorChatOutcome::Sent { .. }));
-            if let Err(err) =
-                super::coordinator_threads::finish_send(&server_state, backend.as_ref(), binding, accepted).await
+            let thread_id = binding.as_ref().map(|binding| binding.thread_id.clone());
+            let newly_accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let callback =
+                super::coordinator_threads::acceptance_callback(server_state.clone(), binding, newly_accepted.clone());
+            let result = backend.handle_with_acceptance(operation, callback).await;
+            if let Ok(CoordinatorChatOutcome::Cancelled { returned_to_composer }) = &result {
+                let mut slot = server_state.coordinator.chat.lock().expect("coordinator_chat lock");
+                for draft in returned_to_composer {
+                    if let Some(id) = &draft.client_message_id {
+                        slot.send_threads.remove(id);
+                    }
+                }
+            }
+            if let Err(err) = super::coordinator_threads::finish_send(
+                &server_state,
+                thread_id,
+                newly_accepted.load(std::sync::atomic::Ordering::Acquire),
+            )
+            .await
             {
-                // The send is already durable; preserve its acknowledgement instead
-                // of inviting the client to submit the prompt twice.
-                tracing::error!(?err, "active-filter send archival failed");
+                tracing::warn!(?err, "active-filter thread reopen failed");
             }
             match result {
                 Ok(CoordinatorChatOutcome::Fetch(fetch)) => {

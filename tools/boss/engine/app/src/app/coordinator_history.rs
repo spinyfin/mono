@@ -44,31 +44,29 @@ use super::*;
 /// Durable content-addressed media directory name under `<state_root>`.
 pub(super) const COORDINATOR_CHAT_MEDIA_DIR_NAME: &str = "coordinator-chat-media";
 
-/// Bounded cache of `client_message_id -> selected_product_id` captured at
-/// `CoordinatorChatOperation::Send` time.
-const MAX_TRACKED_SEND_PRODUCTS: usize = 512;
+/// Bound the send-time attribution caches independently of the durable intent log.
+const MAX_TRACKED_SEND_ATTRIBUTIONS: usize = 512;
 
-/// In-memory map capturing `selected_product_state()` at `Send` time keyed by
-/// `client_message_id`, so live turn archival records the product the owner was
-/// looking at when they submitted the prompt.
+/// Bounded send-time attribution cache keyed by client message id.
+/// Used for selected products and active thread filters; never an acceptance ledger.
 #[derive(Default)]
-pub(super) struct SendProductTracker {
+pub(super) struct SendAttributionTracker {
     by_client_msg: HashMap<String, String>,
     order: VecDeque<String>,
 }
 
-impl SendProductTracker {
-    pub(super) fn record(&mut self, client_message_id: String, product_id: String) {
-        if client_message_id.is_empty() || product_id.is_empty() {
+impl SendAttributionTracker {
+    pub(super) fn record(&mut self, client_message_id: String, attribution: String) {
+        if client_message_id.is_empty() || attribution.is_empty() {
             return;
         }
         if self
             .by_client_msg
-            .insert(client_message_id.clone(), product_id)
+            .insert(client_message_id.clone(), attribution)
             .is_none()
         {
             self.order.push_back(client_message_id);
-            while self.order.len() > MAX_TRACKED_SEND_PRODUCTS {
+            while self.order.len() > MAX_TRACKED_SEND_ATTRIBUTIONS {
                 if let Some(oldest) = self.order.pop_front() {
                     self.by_client_msg.remove(&oldest);
                 }
@@ -474,44 +472,18 @@ impl ArchiveSnapshot {
         )?;
         if enabled() {
             work_db.persist_coordinator_history_session(&self.session, &inputs)?;
-            let tags = super::coordinator_threads::tag_active_turns(server_state, &changed_turns)?;
             progress.turns = turns;
             progress.session = Some(self.session.clone());
-            return Ok(tags);
+            return match super::coordinator_threads::tag_active_turns(server_state, &changed_turns) {
+                Ok(tags) => Ok(tags),
+                Err(err) => {
+                    tracing::warn!(?err, "coordinator thread tagging failed after archival");
+                    Ok(Vec::new())
+                }
+            };
         }
         Ok(Vec::new())
     }
-}
-
-pub(super) async fn archive_snapshot_now(
-    state: Arc<ServerState>,
-    fetch: boss_protocol::CoordinatorChatFetchOutcome,
-) -> Result<()> {
-    let state_for_db = state.clone();
-    let tags = tokio::task::spawn_blocking(move || {
-        let state = state_for_db;
-        if !state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-        {
-            return Ok(Vec::new());
-        }
-        let mut session = live_session_metadata(&state, &fetch.generation);
-        session.provider_session_id = fetch.state.session_id;
-        let snapshot = ArchiveSnapshot {
-            session,
-            items: fetch.items,
-            generation_dir: state
-                .coordinator_chat_store_root()
-                .map(|root| root.join(&fetch.generation)),
-        };
-        snapshot.archive(&state, &mut ArchiveProgress::default())
-    })
-    .await??;
-    if !tags.is_empty() {
-        super::coordinator_threads::publish(&state, Vec::new(), tags).await;
-    }
-    Ok(())
 }
 
 pub(super) fn mark_generation_ended_now(server_state: &ServerState, generation_id: String) {

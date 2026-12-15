@@ -135,19 +135,29 @@ pub(super) async fn hydrate(
     }
     let product = state.selected_product_state().await.product_id().map(str::to_owned);
     let state = state.clone();
-    tokio::task::spawn_blocking(move || {
-        if enabled(&state) {
-            let ids = fetch
-                .items
-                .iter()
-                .map(|item| format!("gen:{}:{}", fetch.generation, item.id))
-                .collect::<Vec<_>>();
-            fetch.threads = list(&state.work_db, product.as_deref(), true, None)?;
-            fetch.item_threads = state.work_db.coordinator_chat_item_thread_tags(&ids)?;
+    let ids = fetch
+        .items
+        .iter()
+        .map(|item| format!("gen:{}:{}", fetch.generation, item.id))
+        .collect::<Vec<_>>();
+    let overlay = tokio::task::spawn_blocking(move || {
+        if !enabled(&state) {
+            return Ok((Vec::new(), Vec::new()));
         }
-        Ok(fetch)
+        Ok::<_, anyhow::Error>((
+            list(&state.work_db, product.as_deref(), true, None)?,
+            state.work_db.coordinator_chat_item_thread_tags(&ids)?,
+        ))
     })
-    .await?
+    .await;
+    match overlay {
+        Ok(Ok((threads, item_threads))) => {
+            fetch.threads = threads;
+            fetch.item_threads = item_threads;
+        }
+        result => tracing::warn!(?result, "coordinator thread overlay unavailable"),
+    }
+    Ok(fetch)
 }
 
 pub(super) fn error(err: impl std::fmt::Display) -> FrontendEvent {
@@ -176,6 +186,9 @@ pub(super) fn tag_active_turns(
         .expect("coordinator_chat lock")
         .send_threads
         .snapshot();
+    let mut recovered = state
+        .work_db
+        .coordinator_active_filter_threads_batch(&turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>())?;
     let mut changed_items = Vec::new();
     for turn in turns {
         let mut thread_ids = std::collections::BTreeSet::new();
@@ -183,17 +196,19 @@ pub(super) fn tag_active_turns(
             thread_ids.insert(thread_id.clone());
         }
         let item_ids = turn.items.iter().map(|item| item.item_uid.clone()).collect::<Vec<_>>();
-        thread_ids.extend(state.work_db.coordinator_active_filter_threads(&turn.turn_uid)?);
+        thread_ids.extend(recovered.remove(&turn.turn_uid).unwrap_or_default());
         let mut changed = false;
         for thread_id in thread_ids {
             if !enabled(state) {
                 return Ok(Vec::new());
             }
-            changed |=
-                state
-                    .work_db
-                    .tag_coordinator_thread_turn(&thread_id, &turn.turn_uid, "active_filter", now_ms())?
-                    > 0;
+            match state
+                .work_db
+                .tag_coordinator_thread_turn(&thread_id, &turn.turn_uid, "active_filter", now_ms())
+            {
+                Ok(count) => changed |= count > 0,
+                Err(err) => tracing::warn!(?err, %thread_id, turn = %turn.turn_uid, "skipping unavailable thread tag"),
+            }
         }
         if changed {
             changed_items.extend(item_ids);
@@ -204,8 +219,7 @@ pub(super) fn tag_active_turns(
 
 pub(super) struct ThreadSendBinding {
     client_message_id: String,
-    thread_id: String,
-    new_binding: bool,
+    pub(super) thread_id: String,
 }
 
 pub(super) async fn prepare_send(
@@ -220,77 +234,69 @@ pub(super) async fn prepare_send(
     else {
         return Ok(None);
     };
-    if !enabled(state) {
+    if !enabled(state)
+        || !state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+    {
+        if active_thread_id.is_some() {
+            tracing::warn!("sending without thread attribution because thread history is disabled");
+        }
         *active_thread_id = None;
         return Ok(None);
     }
     let Some(thread_id) = active_thread_id.clone() else {
         return Ok(None);
     };
-    anyhow::ensure!(
-        state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG),
-        "thread sends require persistent history"
-    );
     let db = state.work_db.clone();
     let lookup = thread_id.clone();
-    tokio::task::spawn_blocking(move || {
-        anyhow::ensure!(
-            db.get_coordinator_thread(&lookup)?.is_some(),
-            "unknown thread: {lookup}"
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-    let mut slot = state.coordinator.chat.lock().expect("coordinator_chat lock");
-    let bindings = slot.send_threads.snapshot();
-    if let Some(existing) = bindings.get(client_message_id) {
-        anyhow::ensure!(
-            existing == &thread_id,
-            "client_message_id already belongs to another thread"
-        );
+    match tokio::task::spawn_blocking(move || db.get_coordinator_thread(&lookup)).await {
+        Ok(Ok(Some(_))) => {}
+        result => {
+            tracing::warn!(?result, %thread_id, "sending without unavailable thread filter");
+            *active_thread_id = None;
+            return Ok(None);
+        }
     }
-    slot.send_threads.record(client_message_id.clone(), thread_id.clone());
     Ok(Some(ThreadSendBinding {
         client_message_id: client_message_id.clone(),
         thread_id,
-        new_binding: !bindings.contains_key(client_message_id),
     }))
+}
+
+/// Installed by the service only after a new intent is durable, before its
+/// first item can reach the sole live history worker. Duplicate sends never
+/// change recovered attribution, even after this cache has been evicted.
+pub(super) fn acceptance_callback(
+    state: Arc<ServerState>,
+    binding: Option<ThreadSendBinding>,
+    accepted: Arc<std::sync::atomic::AtomicBool>,
+) -> Box<dyn FnOnce() + Send> {
+    Box::new(move || {
+        if let Some(binding) = binding {
+            state
+                .coordinator
+                .chat
+                .lock()
+                .expect("coordinator_chat lock")
+                .send_threads
+                .record(binding.client_message_id, binding.thread_id);
+        }
+        accepted.store(true, std::sync::atomic::Ordering::Release);
+    })
 }
 
 pub(super) async fn finish_send(
     state: &Arc<ServerState>,
-    backend: &dyn boss_engine_coordinator_chat::ChatBackend,
-    binding: Option<ThreadSendBinding>,
-    accepted: bool,
+    thread_id: Option<String>,
+    newly_accepted: bool,
 ) -> Result<()> {
-    let Some(ThreadSendBinding {
-        client_message_id,
-        thread_id,
-        new_binding,
-    }) = binding
-    else {
+    if !newly_accepted || !enabled(state) {
+        return Ok(());
+    }
+    let Some(thread_id) = thread_id else {
         return Ok(());
     };
-    // A duplicate request must not erase an accepted send's attribution or
-    // reopen a thread that was deliberately closed since that send.
-    if !new_binding {
-        return Ok(());
-    }
-    if !accepted {
-        state
-            .coordinator
-            .chat
-            .lock()
-            .expect("coordinator_chat lock")
-            .send_threads
-            .remove(&client_message_id);
-        return Ok(());
-    }
-    if !enabled(state) {
-        return Ok(());
-    }
     let state_for_db = state.clone();
     let thread = tokio::task::spawn_blocking(move || {
         if !enabled(&state_for_db) {
@@ -304,11 +310,6 @@ pub(super) async fn finish_send(
     .await??;
     if let Some(thread) = thread {
         publish(state, vec![thread], Vec::new()).await;
-    }
-    if let CoordinatorChatOutcome::Fetch(fetch) =
-        backend.handle(CoordinatorChatOperation::Fetch { after_seq: 0 }).await?
-    {
-        super::coordinator_history::archive_snapshot_now(state.clone(), *fetch).await?;
     }
     Ok(())
 }

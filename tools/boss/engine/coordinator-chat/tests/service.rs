@@ -1043,6 +1043,23 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
         "the queued one is not sent yet"
     );
     wait_live(&second).await;
+    // Recovered intent ids are duplicates even when a caller supplies a different
+    // active filter. They must never run new-acceptance attribution callbacks.
+    for active_thread_id in [Some("original".to_owned()), Some("different".to_owned()), None] {
+        let result = second
+            .handle_with_acceptance(
+                CoordinatorChatOperation::Send {
+                    text: "retry".into(),
+                    client_message_id: "cm-1".into(),
+                    attachments: Vec::new(),
+                    active_thread_id,
+                },
+                Box::new(|| panic!("a recovered duplicate cannot change attribution")),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, CoordinatorChatOutcome::Sent { .. }));
+    }
     second.answer_permission("0", "allow-once").await.unwrap();
 
     let done = wait_fetch(&second, "both turns", |fetched| turns_ended(fetched) == 2).await;

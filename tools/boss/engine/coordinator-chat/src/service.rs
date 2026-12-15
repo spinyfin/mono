@@ -406,6 +406,15 @@ pub trait ChatBackend: Send + Sync {
     /// "chat backend is not running" outcome; any other error is a request
     /// that failed.
     async fn handle(&self, operation: CoordinatorChatOperation) -> Result<CoordinatorChatOutcome, ChatError>;
+    /// Runs a callback only for a newly durable send, before publishing its items.
+    /// Recovered and repeated client ids never invoke it.
+    async fn handle_with_acceptance(
+        &self,
+        operation: CoordinatorChatOperation,
+        _on_accept: Box<dyn FnOnce() + Send>,
+    ) -> Result<CoordinatorChatOutcome, ChatError> {
+        self.handle(operation).await
+    }
 }
 
 /// A handle to the task that serves one generation. Cheap to clone; the task
@@ -504,7 +513,19 @@ impl ChatService {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
     ) -> Result<(), ChatError> {
+        self.send_with_acceptance(text, client_message_id, attachments, Box::new(|| {}))
+            .await
+    }
+
+    async fn send_with_acceptance(
+        &self,
+        text: String,
+        client_message_id: String,
+        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        on_accept: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), ChatError> {
         self.ask(|reply| Command::SendOperator {
+            on_accept,
             attachments,
             text,
             client_message_id,
@@ -689,6 +710,33 @@ impl ChatService {
 
 #[async_trait]
 impl ChatBackend for ChatService {
+    async fn handle_with_acceptance(
+        &self,
+        operation: CoordinatorChatOperation,
+        on_accept: Box<dyn FnOnce() + Send>,
+    ) -> Result<CoordinatorChatOutcome, ChatError> {
+        let CoordinatorChatOperation::Send {
+            text,
+            client_message_id,
+            attachments,
+            ..
+        } = operation
+        else {
+            return self.handle(operation).await;
+        };
+        match self
+            .send_with_acceptance(text, client_message_id.clone(), attachments, on_accept)
+            .await
+        {
+            Ok(()) => Ok(CoordinatorChatOutcome::Sent { client_message_id }),
+            Err(ChatError::AttachmentsRejected(rejections)) => Ok(CoordinatorChatOutcome::AttachmentsRejected {
+                client_message_id,
+                rejections,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn handle(&self, operation: CoordinatorChatOperation) -> Result<CoordinatorChatOutcome, ChatError> {
         match operation {
             CoordinatorChatOperation::Send {
@@ -738,7 +786,7 @@ impl ChatBackend for ChatService {
             | CoordinatorChatOperation::CloseThread { .. }
             | CoordinatorChatOperation::ReopenThread { .. }
             | CoordinatorChatOperation::MarkThreadSeen { .. } => Err(ChatError::Rejected(
-                "fetch_history is served by the engine's WorkDb history store, not a single live generation".to_owned(),
+                "this operation is served by the engine's WorkDb stores, not a live generation".to_owned(),
             )),
         }
     }
