@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use boss_event_bus::{Event, EventBus};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::cancel_records::{CancelProvenance, stage_cancel_provenance};
 use crate::event_publish::{PendingEvents, commit_and_publish};
 
 /// How long sqlite will internally retry on `SQLITE_BUSY` before
@@ -970,8 +971,6 @@ mod work_item_history;
 pub mod work_provenance;
 mod work_provenance_assembler;
 mod workitems;
-
-use cancel_records::{CancelProvenance, stage_cancel_provenance};
 
 // ---- local re-exports ----
 
