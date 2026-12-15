@@ -66,6 +66,12 @@ impl ServerStateProbeQueuer {
     }
 
     fn worker_is_busy(server: &ServerState, run_id: &str) -> bool {
+        if server.acp_interrupt_declared(run_id) {
+            return server
+                .acp_workers
+                .controller(run_id)
+                .is_some_and(|controller| controller.is_busy());
+        }
         server
             .worker_registry
             .slot_for_run(run_id)

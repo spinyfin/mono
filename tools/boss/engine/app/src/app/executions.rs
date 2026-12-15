@@ -712,11 +712,14 @@ pub(super) async fn handle_probe_run(ctx: Dispatch, req: FrontendRequest) {
         // reported as waiting for its first tool boundary — an interrupting
         // answer there would have to invent an outcome for something that
         // never happened.
+        let acp_interrupt_ready =
+            server_state.acp_interrupt_declared(&run_id) && server_state.acp_workers.controller(&run_id).is_some();
         let boundary_ready_or_active = server_state.kiro_probe_delivery_enabled()
             && server_state.boundary_control_for_run(&run_id).is_some_and(|control| {
                 control.input_ready().unwrap_or(false) || control.interrupt_generation().ok().flatten().is_some()
             });
-        let interrupt_worthy = boundary_ready_or_active
+        let interrupt_worthy = acp_interrupt_ready
+            || boundary_ready_or_active
             || server_state
                 .worker_registry
                 .slot_for_run(&run_id)
@@ -862,7 +865,10 @@ pub(super) async fn handle_probe_run(ctx: Dispatch, req: FrontendRequest) {
 ///
 /// A `Spawning` worker is not refused either: it has a pane and will reach a
 /// boundary, so the probe legitimately waits.
-fn probe_delivery_expectation(server_state: &ServerState, run_id: &str) -> Result<ProbeDeliveryExpectation, String> {
+pub(super) fn probe_delivery_expectation(
+    server_state: &ServerState,
+    run_id: &str,
+) -> Result<ProbeDeliveryExpectation, String> {
     if server_state
         .work_db
         .spoke_assignment_for_execution(run_id)
@@ -887,6 +893,12 @@ fn probe_delivery_expectation(server_state: &ServerState, run_id: &str) -> Resul
             "run {run_id} (slot {slot_id}) is {}; a probe would never be read",
             activity.as_str(),
         ));
+    }
+    if server_state.acp_probe_declared(run_id) {
+        return match server_state.acp_workers.controller(run_id) {
+            Some(controller) if !controller.is_busy() => Ok(ProbeDeliveryExpectation::Immediate),
+            Some(_) | None => Ok(ProbeDeliveryExpectation::NextTurnBoundary),
+        };
     }
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
     match posture {

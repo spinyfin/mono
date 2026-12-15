@@ -241,6 +241,34 @@ pub fn classify_contradiction(
     }
 }
 
+/// Engine-restart takeover parameters for an ACP-backed worker.
+///
+/// The driver reconstructs where its `boss-agent-host` session lives; the
+/// engine supplies the live peer pid and asks `boss_engine_acp_worker` to
+/// replay the host journal before resuming single-flight control. A full
+/// replay (`replay_from = 1`) is deliberate: the in-memory seq cursor is not
+/// durable, and the host journal is the authoritative record of which
+/// prompts are still unanswered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpWorkerTakeover {
+    pub endpoint: boss_engine_acp_worker::AcpHostEndpoint,
+    pub takeover: boss_engine_acp_worker::AcpTakeoverConfig,
+}
+
+/// Build the takeover plan for `launch`, using `peer_pid` as the fallback
+/// expected `boss-agent-host` process when `launch.peer_pid` is unset.
+/// Always requests a full replay (`replay_from = 1`) from the host socket,
+/// forwarding `launch.journal_path` when recorded.
+pub fn acp_worker_takeover(launch: &crate::driver::AcpWorkerLaunch, peer_pid: libc::pid_t) -> AcpWorkerTakeover {
+    AcpWorkerTakeover {
+        endpoint: launch.endpoint(peer_pid),
+        takeover: boss_engine_acp_worker::AcpTakeoverConfig::builder()
+            .replay_from(1)
+            .maybe_journal_path(launch.journal_path.clone())
+            .build(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +377,33 @@ mod tests {
             },
             "a hook with no live pid, no tmux pid, and no slot must not produce an unreapable running row",
         );
+    }
+
+    #[test]
+    fn acp_worker_takeover_requests_full_replay_and_resolves_peer_pid() {
+        let launch = crate::driver::AcpWorkerLaunch {
+            socket_path: std::path::PathBuf::from("/tmp/acp.sock"),
+            session_config: boss_engine_acp_worker::AcpSessionConfig::builder()
+                .cwd(std::path::PathBuf::from("/tmp/ws"))
+                .session_title("run-1")
+                .build(),
+            journal_path: Some(std::path::PathBuf::from("/tmp/acp-journal.jsonl")),
+            usage_jsonl_path: Some(std::path::PathBuf::from("/tmp/usage.jsonl")),
+            peer_pid: None,
+        };
+        let plan = acp_worker_takeover(&launch, 7777);
+        assert_eq!(plan.endpoint.socket_path, std::path::PathBuf::from("/tmp/acp.sock"));
+        assert_eq!(plan.endpoint.peer_pid, 7777);
+        assert_eq!(plan.takeover.replay_from, 1);
+        assert_eq!(
+            plan.takeover.journal_path,
+            Some(std::path::PathBuf::from("/tmp/acp-journal.jsonl"))
+        );
+
+        let pinned = crate::driver::AcpWorkerLaunch {
+            peer_pid: Some(5555),
+            ..launch
+        };
+        assert_eq!(acp_worker_takeover(&pinned, 7777).endpoint.peer_pid, 5555);
     }
 }

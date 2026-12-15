@@ -197,6 +197,7 @@ def runtime_libraries():
             "//tools/boss/engine/dispatch-events",
             "//tools/boss/engine/dispatch-reader",
             "//tools/boss/engine/driver",
+            "//tools/boss/engine/acp-worker",
             "//tools/boss/engine/driver-quota",
             "//tools/boss/engine/editorial",
             "//tools/boss/engine/effort",

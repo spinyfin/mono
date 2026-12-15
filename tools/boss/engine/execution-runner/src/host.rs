@@ -180,6 +180,14 @@ pub struct StartWorkerInput {
     pub control_token_path: Option<PathBuf>,
     pub boss_event_path: PathBuf,
     pub initial_input: String,
+    /// The exact rendered worker brief. ACP-backed drivers deliver this via
+    /// `session/prompt` rather than typing it into a pane; terminal drivers
+    /// keep using their launcher.
+    #[builder(default)]
+    pub initial_prompt: String,
+    /// Opaque per-run state returned by `provision_workspace`, passed back to
+    /// the driver so an ACP-backed launch can name its socket/journal paths.
+    pub driver_runtime_state: Option<boss_protocol::DriverRuntimeState>,
     /// Extra env vars to thread to the worker on top of the ones the
     /// worker settings template injects (`BOSS_EVENTS_SOCKET`,
     /// `BOSS_SOCKET_PATH`, `BOSS_ENGINE_CONTROL_TOKEN_PATH`,

@@ -619,6 +619,39 @@ impl ServerState {
         driver: Option<std::sync::Arc<dyn boss_engine_driver::AgentDriver>>,
     ) -> IngressReadoption {
         let run_id = execution.id.as_str();
+        // ACP-backed runs have a second, socket-based ingress in addition to
+        // the journal tail: take over the surviving boss-agent-host session
+        // before (or independently of) the file checkpoint. The registry
+        // makes this idempotent for a run already observed in this process.
+        let mut acp_takeover_failed = false;
+        if let Some(driver) = driver.as_ref()
+            && let Some(launch) = driver.acp_worker_launch(
+                execution.driver_runtime_state.as_ref(),
+                run_id,
+                std::path::Path::new(execution.workspace_path.as_deref().unwrap_or("")),
+            )
+        {
+            let peer_pid = boss_engine_runtime::durable_liveness::probe_execution_worker(&self.work_db, run_id)
+                .alive_pid()
+                .or_else(|| {
+                    self.work_db
+                        .latest_local_tmux_pane_pid_for_execution(run_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|pid| {
+                            boss_engine_runtime::durable_liveness::probe_recorded_pid(Some(pid)).alive_pid()
+                        })
+                });
+            if let Err(error) = self.readopt_acp_worker_session(run_id, launch, peer_pid).await {
+                tracing::warn!(run_id, %error, "readopt: ACP worker takeover failed; worker left running");
+                self.file_ingress_readoption_attention(
+                    execution,
+                    &format!("ACP worker socket takeover failed: {error}"),
+                )
+                .await;
+                acp_takeover_failed = true;
+            }
+        }
         let checkpoint = match self.work_db.load_ingress_checkpoint(run_id) {
             Ok(Some(checkpoint)) => checkpoint,
             Ok(None) => {
@@ -649,7 +682,11 @@ impl ServerState {
                      not tail a file (or could not be resolved to say), so there is nothing to \
                      re-establish.",
                 );
-                return IngressReadoption::Unknown;
+                return if acp_takeover_failed {
+                    IngressReadoption::Failed
+                } else {
+                    IngressReadoption::Unknown
+                };
             }
             Err(err) => {
                 self.file_ingress_readoption_attention(execution, &err).await;
@@ -672,7 +709,11 @@ impl ServerState {
             self.work_db.clone(),
         ) {
             Ok(boss_engine_runtime::agent_jsonl_progress::ResumeOutcome::NotFileIngress) => {
-                IngressReadoption::NotFileIngress
+                if acp_takeover_failed {
+                    IngressReadoption::Failed
+                } else {
+                    IngressReadoption::NotFileIngress
+                }
             }
             Ok(boss_engine_runtime::agent_jsonl_progress::ResumeOutcome::Reestablished) => {
                 tracing::info!(run_id, "readopt: file progress ingress re-established");
@@ -684,7 +725,11 @@ impl ServerState {
                     );
                 }
                 self.start_native_control_watch(run_id);
-                IngressReadoption::Reestablished
+                if acp_takeover_failed {
+                    IngressReadoption::Failed
+                } else {
+                    IngressReadoption::Reestablished
+                }
             }
             Err(err) => {
                 self.file_ingress_readoption_attention(execution, &err).await;
@@ -886,9 +931,67 @@ impl ServerState {
             .await;
     }
 
+    /// Retry ACP socket takeover for any live tmux-hosted run whose driver
+    /// declares ACP control but which has no controller in `acp_workers`
+    /// (for example after a transient connect timeout on an earlier adoption pass).
+    pub(super) async fn retry_missing_acp_takeovers(&self) {
+        let candidates: Vec<String> = self
+            .live_worker_states
+            .snapshot()
+            .into_iter()
+            .filter(|state| {
+                !state.activity.is_terminal()
+                    && state.tmux_hosted == Some(true)
+                    && !self.acp_workers.contains(&state.run_id)
+            })
+            .map(|state| state.run_id)
+            .collect();
+        for run_id in candidates {
+            let Ok(execution) = self.work_db.get_execution(&run_id) else {
+                continue;
+            };
+            let Some(driver) =
+                boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, &run_id)
+            else {
+                continue;
+            };
+            let Some(launch) = driver.acp_worker_launch(
+                execution.driver_runtime_state.as_ref(),
+                &run_id,
+                std::path::Path::new(execution.workspace_path.as_deref().unwrap_or("")),
+            ) else {
+                continue;
+            };
+            let peer_pid = boss_engine_runtime::durable_liveness::probe_execution_worker(&self.work_db, &run_id)
+                .alive_pid()
+                .or_else(|| {
+                    self.work_db
+                        .latest_local_tmux_pane_pid_for_execution(&run_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|pid| {
+                            boss_engine_runtime::durable_liveness::probe_recorded_pid(Some(pid)).alive_pid()
+                        })
+                });
+            match self.readopt_acp_worker_session(&run_id, launch, peer_pid).await {
+                Ok(()) => {
+                    tracing::info!(run_id = %run_id, "readopt: retried ACP worker takeover succeeded");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        %error,
+                        "readopt: retried ACP worker takeover failed; will retry on next adoption sweep",
+                    );
+                }
+            }
+        }
+    }
+
     /// Attach viewers only for workers newly restored to live-state by the
     /// periodic adoption pass, including terminal-handoff recoveries.
     pub(crate) async fn reattach_after_adoption(&self, previously_live: &HashSet<String>) {
+        self.retry_missing_acp_takeovers().await;
         if self.app_session.lock().await.is_none() {
             return;
         }

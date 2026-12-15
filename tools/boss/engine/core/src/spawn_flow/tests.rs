@@ -71,6 +71,7 @@ fn sample_input(workspace: &TempDir, runner: Arc<RecordingTmuxRunner>) -> StartW
         .control_token_path(PathBuf::from("/tmp/engine-control.token"))
         .boss_event_path(PathBuf::from("/tmp/boss-event"))
         .initial_input("claude\n")
+        .initial_prompt("test brief")
         .extra_env(vec![])
         .model("claude-opus-4-7")
         .execution_kind("chore_implementation")
@@ -1997,4 +1998,288 @@ async fn invalid_tmux_pid_is_a_failure_instead_of_provisional_registration() {
     assert!(matches!(result, Err(StartWorkerError::Tmux(_))), "{result:?}");
     assert_eq!(spawner.spawn_calls.load(Ordering::SeqCst), 0);
     assert!(spawner.registry.slot_for_run("run-test").is_none());
+}
+
+struct AcpStubDriver {
+    inner: crate::driver::test_support::StubDriver,
+    socket_path: PathBuf,
+}
+
+impl AcpStubDriver {
+    fn new(socket_path: PathBuf) -> Self {
+        Self {
+            inner: crate::driver::test_support::StubDriver::new(
+                crate::driver::test_support::stub_descriptor(),
+                crate::driver::CapabilitySet::new([crate::driver::Capability::ControlVerbs]),
+            ),
+            socket_path,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::driver::AgentDriver for AcpStubDriver {
+    fn descriptor(&self) -> &crate::driver::DriverDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn capabilities(&self) -> crate::driver::CapabilitySet {
+        self.inner.capabilities()
+    }
+
+    fn spawn_invocation(&self, request: crate::driver::SpawnRequest<'_>) -> crate::driver::SpawnPlan {
+        self.inner.spawn_invocation(request)
+    }
+
+    async fn provision_workspace(
+        &self,
+        workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<boss_protocol::DriverRuntimeState>> {
+        self.inner.provision_workspace(workspace, prompt_text, run_id).await
+    }
+
+    async fn teardown_workspace(
+        &self,
+        workspace: Option<&Path>,
+        run_id: &str,
+        runtime_state: Option<&boss_protocol::DriverRuntimeState>,
+    ) -> anyhow::Result<()> {
+        self.inner.teardown_workspace(workspace, run_id, runtime_state).await
+    }
+
+    async fn write_permission_config(
+        &self,
+        input: &crate::driver::PermissionInput,
+        dest_dir: &Path,
+    ) -> anyhow::Result<crate::driver::PermissionArtifacts> {
+        self.inner.write_permission_config(input, dest_dir).await
+    }
+
+    fn progress_fidelity(&self) -> crate::driver::ProgressFidelity {
+        crate::driver::ProgressFidelity::Rich
+    }
+
+    fn progress_observation_wiring(
+        &self,
+        config: &crate::driver::ProgressObservationConfig,
+    ) -> crate::driver::ProgressIngress {
+        self.inner.progress_observation_wiring(config)
+    }
+
+    fn progress_ingress_kind(&self) -> crate::driver::ProgressIngressKind {
+        self.inner.progress_ingress_kind()
+    }
+
+    fn normalize_progress_event(
+        &self,
+        raw: &serde_json::Value,
+    ) -> Result<boss_protocol::WorkerEvent, boss_protocol::NormalizeError> {
+        self.inner.normalize_progress_event(raw)
+    }
+
+    fn turn_boundary(&self, event: &boss_protocol::WorkerEvent) -> Option<crate::driver::TurnEnd> {
+        self.inner.turn_boundary(event)
+    }
+
+    fn tool_use_interception_wiring(
+        &self,
+        config: &crate::driver::ToolUseInterceptionConfig,
+    ) -> crate::driver::ToolUseInterceptionWiring {
+        self.inner.tool_use_interception_wiring(config)
+    }
+
+    fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
+        self.inner.agent_rules_preamble(checkleft_pinned)
+    }
+
+    fn transcript_path_for_session(&self, raw: &serde_json::Value) -> Option<String> {
+        self.inner.transcript_path_for_session(raw)
+    }
+
+    fn normalize_transcript_entry(&self, raw: serde_json::Value) -> serde_json::Value {
+        self.inner.normalize_transcript_entry(raw)
+    }
+
+    fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String> {
+        self.inner.extract_error_from_transcript(lines)
+    }
+
+    fn classify_error(&self, raw_output: &str) -> crate::driver::WorkerErrorClass {
+        self.inner.classify_error(raw_output)
+    }
+
+    fn structured_output_fallback(
+        &self,
+        kind: boss_engine_structured_output::StructuredOutputKind,
+        text: &str,
+    ) -> Vec<boss_engine_structured_output::fallback::FallbackCandidate> {
+        self.inner.structured_output_fallback(kind, text)
+    }
+
+    fn probe(&self) -> crate::driver::ProbeDelivery {
+        crate::driver::ProbeDelivery::AcpPrompt
+    }
+
+    fn interrupt(&self) -> crate::driver::InterruptDelivery {
+        crate::driver::InterruptDelivery::AcpCancel
+    }
+
+    fn interrupt_plan(&self) -> Option<crate::driver::InterruptPlan> {
+        Some(crate::driver::InterruptPlan {
+            gesture: None,
+            confirm_window: Duration::from_secs(5),
+            max_attempts: 1,
+            turn_end_evidence: crate::driver::TurnEndEvidence::TurnBoundarySignal,
+        })
+    }
+
+    fn stop(&self) -> crate::driver::StopDelivery {
+        crate::driver::StopDelivery::AcpClose
+    }
+
+    fn acp_worker_launch(
+        &self,
+        _runtime_state: Option<&boss_protocol::DriverRuntimeState>,
+        run_id: &str,
+        workspace: &Path,
+    ) -> Option<crate::driver::AcpWorkerLaunch> {
+        Some(crate::driver::AcpWorkerLaunch {
+            socket_path: self.socket_path.clone(),
+            session_config: boss_engine_acp_worker::AcpSessionConfig::builder()
+                .cwd(workspace.to_path_buf())
+                .session_title(run_id)
+                .build(),
+            journal_path: Some(workspace.join("acp-journal.jsonl")),
+            usage_jsonl_path: None,
+            peer_pid: None,
+        })
+    }
+}
+
+struct AcpRecordingSpawner {
+    inner: StubSpawner,
+    fail_with: Option<String>,
+    abort_fail_with: Option<String>,
+    started: Mutex<Vec<(String, crate::driver::AcpWorkerLaunch, String)>>,
+    aborted: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl WorkerSpawner for AcpRecordingSpawner {
+    async fn send_to_app_request(
+        &self,
+        request: EngineToAppRequest,
+        timeout: Duration,
+    ) -> Result<EngineToAppResponse, SendToAppError> {
+        self.inner.send_to_app_request(request, timeout).await
+    }
+
+    async fn abort_worker_spawn(&self, run_id: &str) -> Result<(), String> {
+        self.aborted.lock().unwrap().push(run_id.to_owned());
+        match &self.abort_fail_with {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn start_acp_worker(
+        &self,
+        run_id: &str,
+        launch: crate::driver::AcpWorkerLaunch,
+        initial_prompt: String,
+    ) -> Result<(), String> {
+        self.started
+            .lock()
+            .unwrap()
+            .push((run_id.to_owned(), launch, initial_prompt));
+        match &self.fail_with {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn worker_registry(&self) -> &WorkerRegistry {
+        self.inner.worker_registry()
+    }
+}
+
+#[tokio::test]
+async fn acp_worker_spawn_attaches_controller_with_tmux_pid_and_initial_prompt() {
+    let workspace = TempDir::new().unwrap();
+    let spawner = AcpRecordingSpawner {
+        inner: ok_spawner_capturing(),
+        fail_with: None,
+        abort_fail_with: None,
+        started: Mutex::new(Vec::new()),
+        aborted: Mutex::new(Vec::new()),
+    };
+    let mut input = sample_input(&workspace, spawner.inner.tmux_runner.clone());
+    input.initial_prompt = "implement the ACP task".into();
+    input.driver = Arc::new(AcpStubDriver::new(workspace.path().join("acp.sock")));
+
+    let started = start_worker(&spawner, input, StdDuration::from_secs(1))
+        .await
+        .expect("ACP spawn should succeed");
+    let recorded = spawner.started.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "run-test");
+    assert_eq!(recorded[0].1.peer_pid, Some(started.shell_pid));
+    assert_eq!(recorded[0].2, "implement the ACP task");
+    assert!(spawner.aborted.lock().unwrap().is_empty());
+    assert_eq!(spawner.inner.registry.slot_for_run("run-test"), Some(3));
+}
+
+#[tokio::test]
+async fn acp_worker_spawn_failure_aborts_tmux_process_without_leaking_slot() {
+    let workspace = TempDir::new().unwrap();
+    let spawner = AcpRecordingSpawner {
+        inner: ok_spawner_capturing(),
+        fail_with: Some("handshake timed out".into()),
+        abort_fail_with: None,
+        started: Mutex::new(Vec::new()),
+        aborted: Mutex::new(Vec::new()),
+    };
+    let mut input = sample_input(&workspace, spawner.inner.tmux_runner.clone());
+    input.driver = Arc::new(AcpStubDriver::new(workspace.path().join("acp.sock")));
+
+    let err = start_worker(&spawner, input, StdDuration::from_secs(1))
+        .await
+        .expect_err("ACP handshake failure must fail spawn");
+    assert!(matches!(err, StartWorkerError::AcpWorker(msg) if msg.contains("handshake timed out")));
+    assert_eq!(spawner.aborted.lock().unwrap().as_slice(), &["run-test"]);
+    assert!(
+        spawner.inner.last_request.lock().unwrap().is_none(),
+        "failed ACP spawn must abort before attaching a viewer surface",
+    );
+    assert!(
+        spawner.inner.registry.slot_for_run("run-test").is_none(),
+        "failed ACP spawn must not leave a slot mapping behind",
+    );
+}
+
+#[tokio::test]
+async fn acp_worker_spawn_failure_with_unconfirmed_abort_surfaces_abort_failed_error() {
+    let workspace = TempDir::new().unwrap();
+    let spawner = AcpRecordingSpawner {
+        inner: ok_spawner_capturing(),
+        fail_with: Some("handshake timed out".into()),
+        abort_fail_with: Some("tmux teardown refused".into()),
+        started: Mutex::new(Vec::new()),
+        aborted: Mutex::new(Vec::new()),
+    };
+    let mut input = sample_input(&workspace, spawner.inner.tmux_runner.clone());
+    input.driver = Arc::new(AcpStubDriver::new(workspace.path().join("acp.sock")));
+
+    let err = start_worker(&spawner, input, StdDuration::from_secs(1))
+        .await
+        .expect_err("ACP failure with refused teardown must surface unconfirmed abort");
+    assert!(matches!(
+        &err,
+        StartWorkerError::AcpWorkerAbortFailed { error, reason }
+            if error.contains("handshake timed out") && reason.contains("tmux teardown refused")
+    ));
+    assert_eq!(err.class(), "acp_worker_abort_failed");
+    assert!(spawner.inner.last_request.lock().unwrap().is_none());
 }

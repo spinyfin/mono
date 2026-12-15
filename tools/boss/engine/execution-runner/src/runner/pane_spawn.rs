@@ -1773,6 +1773,8 @@ impl ExecutionRunner for PaneSpawnRunner {
                     })
                     .boss_event_path(self.boss_event_binary())
                     .initial_input(initial_input)
+                    .initial_prompt(prompt_text.clone())
+                    .maybe_driver_runtime_state(runtime_state.clone())
                     .extra_env({
                         let mut env = structured_output_env;
                         env.push((

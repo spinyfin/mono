@@ -65,6 +65,7 @@ rust_library(
         "//lib/rust/bazel_support",
         "//tools/boss/codex_auth",
         "//tools/boss/command-runner",
+        "//tools/boss/engine/acp-worker",
         "//tools/boss/engine/codex-hook-trust",
         "//tools/boss/engine/codex-rollout",
         "//tools/boss/engine/driver-quota",

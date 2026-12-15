@@ -7,11 +7,11 @@ use crate::{BoundaryControl, BoundaryControlOptions, InterruptGesture, Interrupt
 use anyhow::ensure;
 
 pub(super) const PLAN: InterruptPlan = InterruptPlan {
-    gesture: InterruptGesture {
+    gesture: Some(InterruptGesture {
         key: "Escape",
         presses: 1,
         press_interval: Duration::ZERO,
-    },
+    }),
     // The terminal evidence took about two seconds to unwind cancellation.
     // Each attempt allows five seconds; none fabricates a Stop on expiry.
     confirm_window: Duration::from_secs(5),

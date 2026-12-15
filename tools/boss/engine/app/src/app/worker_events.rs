@@ -291,6 +291,9 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     let pre_probe_interrupt_boundary = incoming.is_turn_boundary()
         && incoming.run_id.as_deref().is_some_and(|run_id| {
             server_state.consume_pre_probe_interrupt_boundary(run_id, fanout_seq, stale_boundary, boundary_seq)
+                || server_state
+                    .acp_workers
+                    .consume_socket_probe_boundary(run_id, boundary_seq)
         });
     on_heap(|| dispatch_probe_reply_on_stop_for_boundary(server_state, incoming, pre_probe_interrupt_boundary)).await;
     // **Probe dispatch runs on both sides of completion, and that is
@@ -340,12 +343,32 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     // post-completion pass did before, since a pre-existing probe already sat
     // ahead of the nudge in the queue.
     let pre_pass = on_heap(|| dispatch_probe_on_stop(server_state, incoming)).await;
+    let stop_reason = match &incoming.event {
+        boss_protocol::WorkerEvent::Stop { stop_reason, .. } => Some(*stop_reason),
+        _ => None,
+    };
+    let acp_continuation_deferred = incoming.is_turn_boundary()
+        && incoming.run_id.as_deref().is_some_and(|run_id| {
+            let can_auto_continue =
+                !server_state.execution_is_terminal(run_id) && !server_state.probe_delivery_slot_blocked(run_id);
+            server_state
+                .acp_workers
+                .consume_continuation_boundary(run_id, boundary_seq, stop_reason, can_auto_continue)
+        });
+    if incoming.is_turn_boundary()
+        && let Some(run_id) = incoming.run_id.as_deref()
+    {
+        server_state
+            .acp_workers
+            .note_stop_boundary_observed(run_id, boundary_seq);
+    }
     // A boundary that lands while an interrupting delivery holds its claim
     // and has not written yet is the engine's own interrupt taking effect,
     // not the worker stopping, and the probe is about to be written. The
     // worker is owed the same turn, for the same reason.
     let defer_finalization = pre_pass_delivered_a_probe(pre_pass)
         || pre_probe_interrupt_boundary
+        || acp_continuation_deferred
         || (incoming.is_turn_boundary()
             && incoming
                 .run_id
@@ -1856,6 +1879,11 @@ pub(super) async fn dispatch_probe_on_stop(
         tracing::warn!(run_id, queued, "probe ready but no slot mapping; leaving probe queued",);
         return ProbeDispatchOutcome::NoSlotMapping;
     };
+    if server_state.acp_probe_declared(run_id) {
+        return server_state
+            .deliver_queued_probe_via_acp(run_id, "probe delivered via ACP session/prompt")
+            .await;
+    }
     // Fail closed before the claim: no injectable posture must not write
     // bytes to the pane. Captured once so the recorded delivery state below
     // can tell a parked write from a mid-turn buffered one.
@@ -2010,6 +2038,11 @@ pub(super) async fn dispatch_probe_on_post_tool_use(
     // interactive-TUI driver and `Refused` for one that does not read
     // mid-turn stdin. A refusal defers silently to Stop rather than
     // escalating once per tool call.
+    if server_state.acp_probe_declared(run_id) {
+        return server_state
+            .deliver_queued_probe_via_acp(run_id, "probe queued via ACP session/prompt")
+            .await;
+    }
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
     if posture_blocks_probe(server_state, run_id, slot_id, posture) {
         tracing::debug!(
@@ -2162,6 +2195,11 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
              next turn boundary",
         );
         return ProbeDispatchOutcome::AlreadyInFlight;
+    }
+    if server_state.acp_probe_declared(run_id) {
+        return server_state
+            .deliver_queued_probe_via_acp(run_id, "probe delivered via ACP session/prompt (immediate dispatch)")
+            .await;
     }
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
     if posture_blocks_probe(server_state, run_id, slot_id, posture) {
@@ -2434,6 +2472,199 @@ mod editorial_gate_tests {
             stop_reason: boss_protocol::StopReason::Completed,
         };
         assert_eq!(editorial_pretooluse_candidate(true, &event, Some("exec_1")), None);
+    }
+}
+
+/// How many consecutive `max_tokens` turns the engine will auto-continue
+/// before failing closed into normal unfinished-run handling.
+pub(crate) const MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS: u8 = 3;
+
+/// The continuation prompt sent after a truncated ACP turn. It is a normal
+/// in-session prompt through the same single-flight queue as any other probe,
+/// not a fresh worker or a new terminal session.
+pub(crate) const ACP_MAX_TOKENS_CONTINUATION_PROMPT: &str = "[engine] Your previous turn ended because it reached the model's maximum output-token limit (stopReason=max_tokens), so it may be incomplete. Continue exactly where you stopped: finish the interrupted action, verify any partial work, and then carry on with the task. Do not restart from the beginning.";
+
+impl ServerState {
+    /// Subscribe to an ACP worker's ordered lifecycle events and drive the
+    /// engine-side reactions that must not depend on terminal scraping:
+    /// max-token continuation and controller-loss cleanup.
+    pub(crate) fn start_acp_event_pump(
+        &self,
+        run_id: &str,
+        controller: boss_engine_acp_worker::AcpWorkerController,
+        mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let server_weak = self._self_weak.clone();
+        if server_weak.upgrade().is_none() {
+            tracing::debug!(run_id, "ACP event pump not started: ServerState already dropped");
+            return;
+        }
+        let run_id = run_id.to_owned();
+        let mut events = controller.subscribe();
+        boss_task_scope::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    recv = events.recv() => match recv {
+                        Ok(event) => {
+                            let Some(server) = server_weak.upgrade() else {
+                                break;
+                            };
+                            if server.handle_acp_worker_event(&run_id, &controller, event).await {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                skipped,
+                                "ACP event pump lagged; continuing from the newest event",
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+            tracing::debug!(run_id = %run_id, "ACP event pump stopped");
+        });
+    }
+
+    async fn handle_acp_worker_event(
+        &self,
+        run_id: &str,
+        controller: &boss_engine_acp_worker::AcpWorkerController,
+        event: boss_engine_acp_worker::AcpWorkerEvent,
+    ) -> bool {
+        use boss_engine_acp_worker::AcpWorkerEvent;
+        match event {
+            AcpWorkerEvent::TurnCompleted(outcome) => {
+                self.handle_acp_turn_completed(run_id, controller, outcome).await;
+                false
+            }
+            AcpWorkerEvent::TurnFailed { error, .. } => {
+                tracing::warn!(run_id, %error, "ACP worker turn failed");
+                false
+            }
+            AcpWorkerEvent::CancelSent { session_id } => {
+                tracing::info!(run_id, session_id, "ACP session/cancel sent");
+                false
+            }
+            AcpWorkerEvent::Disconnected { reason } => {
+                tracing::warn!(run_id, %reason, "ACP worker controller disconnected");
+                self.acp_workers.remove(run_id);
+                true
+            }
+            AcpWorkerEvent::SessionClosed(outcome) => {
+                tracing::info!(run_id, ?outcome, "ACP worker session closed");
+                self.acp_workers.remove(run_id);
+                true
+            }
+            AcpWorkerEvent::PromptDispatched { .. } | AcpWorkerEvent::SessionUpdate { .. } => false,
+        }
+    }
+
+    /// Detect output-token truncation on an unfinished ACP turn and queue a
+    /// bounded in-session continuation.
+    ///
+    /// Truncation is signalled either directly via ACP `stopReason == max_tokens`
+    /// (runtimes such as Goose) or via a newly recorded root-session
+    /// `usage.jsonl` step-finish with `finish_reason == "length"` when the
+    /// ACP result reports `end_turn` (opencode 1.19.6 on Bedrock).
+    ///
+    /// The counter belongs to the run's controller entry. A non-truncated turn
+    /// resets it, and once the third continuation has been queued no further
+    /// continuation is issued until such a reset: the worker is left to the
+    /// ordinary unfinished-run path instead of looping forever and burning
+    /// provider quota.
+    pub(crate) async fn handle_acp_turn_completed(
+        &self,
+        run_id: &str,
+        controller: &boss_engine_acp_worker::AcpWorkerController,
+        outcome: boss_engine_acp_worker::AcpTurnOutcome,
+    ) {
+        let Some(decision) = self.acp_workers.record_turn_completed(
+            run_id,
+            &controller.session_info().session_id,
+            outcome.seq,
+            &outcome.stop_reason,
+        ) else {
+            return;
+        };
+        if decision.truncated {
+            tracing::warn!(
+                run_id,
+                request_id = ?outcome.request_id,
+                prompt_id = ?outcome.prompt_id,
+                journal_seq = outcome.seq,
+                stop_reason = ?outcome.stop_reason,
+                truncation_source = decision.truncation_source,
+                consecutive_max_tokens = decision.consecutive,
+                "ACP worker turn truncated at max_tokens",
+            );
+            if self.execution_is_terminal(run_id) {
+                self.acp_workers.clear_continuation_turn(run_id);
+                tracing::info!(
+                    run_id,
+                    "ACP max_tokens continuation skipped: execution is already terminal"
+                );
+                return;
+            }
+            if self.probe_delivery_slot_blocked(run_id) {
+                self.acp_workers.clear_continuation_turn(run_id);
+                tracing::info!(
+                    run_id,
+                    "ACP max_tokens continuation skipped: a probe currently holds the delivery slot"
+                );
+                return;
+            }
+            if decision.consecutive <= MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS {
+                self.acp_workers.claim_continuation_turn(run_id, outcome.seq);
+                match controller
+                    .enqueue_prompt(
+                        ACP_MAX_TOKENS_CONTINUATION_PROMPT,
+                        boss_engine_acp_worker::PromptPriority::Normal,
+                    )
+                    .await
+                {
+                    Ok(handle) => {
+                        tracing::info!(
+                            run_id,
+                            prompt_id = handle.prompt_id(),
+                            truncation_source = decision.truncation_source,
+                            continuation = decision.consecutive,
+                            "queued bounded ACP max_tokens continuation",
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        self.acp_workers.clear_continuation_turn(run_id);
+                        tracing::warn!(run_id, %error, "could not queue ACP max_tokens continuation");
+                    }
+                }
+            } else {
+                self.acp_workers.clear_continuation_turn(run_id);
+                tracing::warn!(
+                    run_id,
+                    consecutive_max_tokens = decision.consecutive,
+                    cap = MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS,
+                    truncation_source = decision.truncation_source,
+                    "ACP max_tokens continuation cap reached; leaving the run to normal unfinished-run handling",
+                );
+            }
+        }
+        // If a non-interrupting probe waited while this turn was active, flush
+        // it at the turn boundary now that the ACP session is idle.
+        if !controller.is_busy()
+            && self.has_pending_probe(run_id)
+            && !self.probe_delivery_slot_blocked(run_id)
+            && let Some(server) = self._self_weak.upgrade()
+        {
+            self.acp_workers.arm_socket_probe_boundary(run_id, outcome.seq);
+            let dispatched = dispatch_probe_now(&server, run_id).await;
+            if !matches!(dispatched, ProbeDispatchOutcome::Dispatched(_)) {
+                self.acp_workers.clear_socket_probe_boundary(run_id);
+            }
+        }
     }
 }
 
