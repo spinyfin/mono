@@ -290,7 +290,7 @@ fn run_cli(cwd: &Path, current_executable: &Path, cli: Cli) -> Result<ExitCode, 
             let repo_config = load_repo_config(cwd)?;
             let home_dir = current_home_dir();
             let bin_dir = resolve_bin_dir(args.bin_dir.bin_dir.as_deref(), cwd, home_dir.as_deref())?;
-            let report = install(
+            let mut report = install(
                 current_executable,
                 &repo_config,
                 &bin_dir,
@@ -300,6 +300,9 @@ fn run_cli(cwd: &Path, current_executable: &Path, cli: Cli) -> Result<ExitCode, 
                 !args.no_defaults,
             )?;
 
+            if args.no_path_warning {
+                report.path_warning = None;
+            }
             print_install_report(&report);
             Ok(ExitCode::SUCCESS)
         }

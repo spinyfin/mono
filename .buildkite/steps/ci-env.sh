@@ -503,7 +503,9 @@ binary_path() {
 # builds with REPOBIN_BAZEL_FLAGS plus REPOBIN_BAZEL_BUILD_FLAGS (the same
 # flag set), which override
 # repobin's hardcoded --compilation_mode=opt.
-echo "+++ installing repobin tools into bin/"
+echo "--- :package: installing repobin tools into bin/"
 bazel build --remote_download_outputs=toplevel //tools/repobin:repobin
-./bazel-bin/tools/repobin/repobin install --bin-dir bin/ --no-defaults
+./bazel-bin/tools/repobin/repobin install --bin-dir bin/ --no-defaults --no-path-warning
 
+# Close the install section even for callers that have no phase header yet.
+echo "--- :arrow_forward: [${BUILDKITE_STEP_KEY:-ci-env}] step work"

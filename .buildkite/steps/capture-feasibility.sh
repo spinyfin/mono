@@ -38,11 +38,13 @@ case "${1:-}" in
     CI_REMOTE_EXECUTION_ALLOWED=1
     source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
 
+    echo "--- :package: [capture-feasibility] preparing app packaging"
     "${repo}/tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh"
 
     build_report="$(mktemp -d "${TMPDIR:-/tmp}/capture-feasibility-bep.XXXXXX")"
     ci_set_exit_trap "rm -rf -- $(printf '%q' "${build_report}")"
 
+    echo "--- :bazel: [capture-feasibility] building Boss.app"
     bazel build --remote_download_outputs=toplevel \
       --build_event_json_file="${build_report}/events.json" \
       --nobuild_event_json_file_path_conversion \
@@ -51,6 +53,7 @@ case "${1:-}" in
     zip_path="$(python3 -B "${repo}/.buildkite/steps/boss-release-output.py" --allow-non-opt "${build_report}/events.json")"
     [[ -f "${zip_path}" ]] || { echo "Boss.zip not found at ${zip_path}" >&2; exit 1; }
 
+    echo "--- :package: [capture-feasibility] packaging capture artifacts"
     mkdir -p "${artifacts}"
     cp "${zip_path}" "${artifacts}/Boss.zip"
     python3 -B -c '

@@ -666,3 +666,29 @@ fn e2e_default_mode_checkout_advance_materializes_binary_and_rebuilds_loudly_whe
         "expected BuiltExecutableUnavailable diagnostic, got: {stderr4}"
     );
 }
+
+#[test]
+fn install_can_suppress_path_advice_without_changing_interactive_default() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    create_workspace(&ws, "install advice");
+    for suppress in [false, true] {
+        let bin_dir = ws.join(if suppress { "ci-bin" } else { "interactive-bin" });
+        let mut command = Command::new(repobin_bin());
+        command
+            .current_dir(&ws)
+            .args(["install", "--no-defaults", "--bin-dir"])
+            .arg(&bin_dir);
+        command.env("PATH", "").env("SHELL", "/bin/zsh");
+        if suppress {
+            command.arg("--no-path-warning");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("is not on PATH"), !suppress, "{stderr}");
+        assert_eq!(stderr.contains("Add this to"), !suppress, "{stderr}");
+        assert!(bin_dir.join("checkleft").exists());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Installed"));
+    }
+}

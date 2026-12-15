@@ -35,6 +35,7 @@ stamp_build_version() {
 }
 
 phase_prepare() {
+  echo "--- :rocket: [checkleft-release] prepare"
   echo "[checkleft-release] agent: $(uname -a)"
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
@@ -51,25 +52,30 @@ phase_prepare() {
 }
 
 phase_linux() {
+  echo "--- :rocket: [checkleft-release] linux"
   [[ "$(uname -s)" == "Linux" ]] || die "linux phase must run on Linux (got $(uname -s))"
   local tag version path
   release_tag || return
   tag="${RELEASE_TAG}"
   version="${tag#checkleft-v}"
   stamp_build_version "${version}"
+  echo "--- :bazel: [checkleft-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${NATIVE_TARGET}"
   path="$(binary_path "${NATIVE_TARGET}")"
+  echo "--- :arrow_up: [checkleft-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "checkleft-x86_64-unknown-linux-gnu=${path}"
 }
 
 phase_musl() {
+  echo "--- :rocket: [checkleft-release] musl"
   [[ "$(uname -s)" == "Linux" ]] || die "musl phase must run on Linux (got $(uname -s))"
   local tag version path raw reported
   release_tag || return
   tag="${RELEASE_TAG}"
   version="${tag#checkleft-v}"
   stamp_build_version "${version}"
+  echo "--- :bazel: [checkleft-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${MUSL_TARGET}"
   path="$(binary_path "${MUSL_TARGET}")"
   raw="$("${path}" --version 2>&1)" \
@@ -77,34 +83,40 @@ phase_musl() {
   reported="$(awk '{print $2}' <<<"${raw}")"
   [[ "${reported}" == "${version}" ]] \
     || die "musl version guard failed: binary reports ${reported}, expected ${version}"
+  echo "--- :arrow_up: [checkleft-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "checkleft-x86_64-unknown-linux-musl=${path}"
 }
 
 phase_darwin() {
+  echo "--- :rocket: [checkleft-release] darwin"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on macOS (got $(uname -s))"
   local tag version arm_path x86_path
   release_tag || return
   tag="${RELEASE_TAG}"
   version="${tag#checkleft-v}"
   stamp_build_version "${version}"
+  echo "--- :bazel: [checkleft-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${NATIVE_TARGET}"
   arm_path="$(binary_path "${NATIVE_TARGET}")"
   x86_path="target/x86_64-apple-darwin/release/checkleft"
   if rustup target add x86_64-apple-darwin \
       && cargo build --release --locked -p checkleft --target x86_64-apple-darwin \
       && [[ -f "${x86_path}" ]]; then
+    echo "--- :arrow_up: [checkleft-release] uploading release assets"
     bin/release upload --config "${CONFIG}" --tag "${tag}" \
       --asset "checkleft-aarch64-apple-darwin=${arm_path}" \
       --asset "checkleft-x86_64-apple-darwin=${x86_path}"
   else
     echo "[checkleft-release] warning: darwin x86_64 build failed; shipping arm64 only"
+    echo "--- :arrow_up: [checkleft-release] uploading release assets"
     bin/release upload --config "${CONFIG}" --tag "${tag}" \
       --asset "checkleft-aarch64-apple-darwin=${arm_path}"
   fi
 }
 
 phase_publish() {
+  echo "--- :rocket: [checkleft-release] publish"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"

@@ -68,7 +68,7 @@ CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-log() { echo "--- $*"; }
+log() { echo "--- :rocket: $*"; }
 
 CONFIG="tools/boss/release.toml"
 
@@ -81,6 +81,7 @@ echo "[boss-release] agent: $(uname -a)"
 
 # Also provides load_signing_settings and with_signing_env for publishing.
 source "$(dirname "${BASH_SOURCE[0]}")/boss-release-build.sh"
+log "[boss-release] preparing release build credentials"
 ci_boss_release_build_setup
 
 # ── signing identity and notary credentials ──────────────────────────────────
@@ -130,6 +131,7 @@ echo "[boss-release] release tag: ${TAG}"
 # swift_deps runs `swift package describe` during Bazel analysis, which needs a
 # GhosttyKit.xcframework at the gitignored ThirdParty/ path (see the script for
 # the full rationale). Materialize a parse-only stub if it's absent.
+log "[boss-release] preparing app packaging"
 tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 
 # BEP comes from this exact opt/release invocation, never the bazel-bin

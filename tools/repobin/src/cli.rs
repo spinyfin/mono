@@ -37,6 +37,10 @@ pub struct InstallArgs {
     /// Skip writing defaults to `repobin.yaml` next to the installed binary.
     #[arg(long)]
     pub no_defaults: bool,
+
+    /// Suppress shell PATH setup advice (for CI or explicit-path invocation).
+    #[arg(long)]
+    pub no_path_warning: bool,
 }
 
 #[derive(Debug, Clone, Args)]
