@@ -337,4 +337,105 @@ final class CoordinatorSettingsTests: XCTestCase {
                 .contains("background_coordinator")
         )
     }
+
+    func testDriverSettingsDecodePresentationAndQuotaEscapeConfirmation() async {
+        let client = EngineClient(socketPath: "/tmp/unused-codex-settings-test.sock")
+        var events: [EngineEvent] = []
+        let exp = XCTestExpectation(description: "decoded driver status")
+        client.onEvent = { event in
+            events.append(event)
+            exp.fulfill()
+        }
+        client.consumeLineForTesting("""
+        {"request_id":"req-driver","payload":{"type":"settings_list","settings":[],"string_settings":[{"key":"coordinator.driver","description":"Driver","default_value":"claude","value":"codex","allowed_values":["claude","codex"],"allows_custom":false},{"key":"coordinator.codex_model","description":"Codex model","default_value":"gpt-6.3-astra","value":"gpt-6.3-astra","allowed_values":["gpt-6.3-astra","gpt-6.2-sol"],"allows_custom":true},{"key":"coordinator.codex_effort","description":"Codex effort","default_value":"medium","value":"high","allowed_values":["default","low","medium","high","xhigh","max"],"allows_custom":false}],"coordinators":{"interactive":{"driver":"codex","configured_driver":"codex","model":"gpt-6.3-astra","effort":"high","configured_model":"gpt-6.3-astra","running":true,"running_driver":"claude","running_model":"opus","running_effort":"default","restart_pending":true,"busy":false,"enabled":true,"codex_flag_enabled":true,"native_chat_enabled":true},"background":{"model":"opus","effort":"medium","configured_model":"opus","running":false,"restart_pending":false,"busy":false,"enabled":false}}}}
+        """)
+        await fulfillment(of: [exp], timeout: 2.0)
+
+        guard case let .settingsList(_, stringSettings, coordinators) = events.first,
+              let interactive = coordinators?.interactive
+        else {
+            XCTFail("expected settingsList with interactive coordinators status")
+            return
+        }
+        XCTAssertEqual(stringSettings.map(\.key), [
+            CoordinatorSettingKey.interactiveDriver,
+            CoordinatorSettingKey.interactiveCodexModel,
+            CoordinatorSettingKey.interactiveCodexEffort,
+        ])
+        XCTAssertEqual(interactive.driver, "codex")
+        XCTAssertEqual(interactive.configuredDriver, "codex")
+        XCTAssertEqual(interactive.runningDriver, "claude")
+        XCTAssertTrue(interactive.codexFlagEnabled)
+        XCTAssertTrue(interactive.nativeChatEnabled)
+        XCTAssertTrue(interactive.restartPending)
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.desiredSummary(interactive),
+            "Codex · gpt-6.3-astra · effort: high"
+        )
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.runningSummary(interactive, lane: .interactive),
+            "Claude · opus · effort: default"
+        )
+        XCTAssertNil(CoordinatorSettingsPresentation.codexGatingNotice(interactive))
+
+        let gated = CoordinatorConfigStatus(
+            driver: "claude",
+            configuredDriver: "codex",
+            model: "opus",
+            effort: "default",
+            configuredModel: "opus",
+            envOverrideVar: nil,
+            envOverrideValue: nil,
+            running: true,
+            runningDriver: "claude",
+            runningModel: "opus",
+            runningEffort: "default",
+            restartPending: false,
+            busy: false,
+            enabled: true,
+            codexFlagEnabled: false,
+            nativeChatEnabled: true
+        )
+        XCTAssertTrue(gated.codexGatedByKillSwitch)
+        XCTAssertNotNil(CoordinatorSettingsPresentation.codexGatingNotice(gated))
+
+        // ChatViewModel stages confirmation for Claude -> Codex and supports forced quota-escape switch.
+        let vm = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        vm.engine.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        vm.outboundRecorder = { sent.append($0) }
+        vm.coordinatorPaneAttached(EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator", spawnToken: "tok-claude", model: "opus",
+            tmuxProgram: "/usr/bin/tmux", tmuxSocketPath: "/tmp/boss-test.sock",
+            newerInstalledClaudeVersion: nil, backend: .chat, effort: "default"
+        ))
+        vm.applyCoordinatorsConfigSnapshot(coordinators!)
+        XCTAssertTrue(vm.coordinatorChat.isCodexTarget)
+        let confirmation = try? XCTUnwrap(vm.pendingInteractiveConfigConfirmation)
+        XCTAssertEqual(confirmation?.driverChanged, true)
+        XCTAssertEqual(confirmation?.dialogTitle, "Switch Picard to Codex?")
+        XCTAssertTrue(confirmation?.dialogMessage.contains("zero model calls") == true)
+
+        vm.applyConfirmedInteractiveConfigChange(forceWithoutHandoff: true)
+        let recreatePayload = sent.last(where: { ($0["type"] as? String) == "recreate_coordinator" })
+        XCTAssertEqual(recreatePayload?["expected_spawn_token"] as? String, "tok-claude")
+        XCTAssertEqual(recreatePayload?["force_without_handoff"] as? Bool, true)
+
+        // Return to Claude from a failed Codex startup sends coordinator.driver = claude.
+        sent.removeAll()
+        vm.applyCoordinatorsConfigSnapshot(CoordinatorsConfigSnapshot(
+            interactive: CoordinatorConfigStatus(
+                driver: "codex", configuredDriver: "codex", model: "gpt-6.3-astra", effort: "medium",
+                configuredModel: "gpt-6.3-astra", envOverrideVar: nil, envOverrideValue: nil,
+                running: false, runningDriver: nil, runningModel: nil, runningEffort: nil,
+                restartPending: false, busy: false, enabled: true,
+                codexFlagEnabled: true, nativeChatEnabled: true
+            ),
+            background: coordinators!.background
+        ))
+        vm.returnCoordinatorToClaude()
+        let setDriverPayload = sent.last(where: { ($0["type"] as? String) == "set_setting" })
+        XCTAssertEqual(setDriverPayload?["key"] as? String, CoordinatorSettingKey.interactiveDriver)
+        XCTAssertEqual(setDriverPayload?["value"] as? String, "claude")
+    }
 }

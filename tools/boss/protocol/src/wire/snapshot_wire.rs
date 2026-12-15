@@ -96,6 +96,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_claude_driver() -> String {
+    "claude".to_owned()
+}
+
 /// Snapshot of one registered string/selection per-installation setting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -121,6 +125,15 @@ pub struct StringSettingSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorConfigStatus {
+    /// Effective desired driver (`"claude"` or `"codex"`). Falls back to
+    /// `"claude"` when the `coordinator_codex` kill switch or native chat is off.
+    #[serde(default = "default_claude_driver")]
+    #[builder(default = default_claude_driver())]
+    pub driver: String,
+    /// Persisted driver setting (`coordinator.driver`), independent of kill-switch gating.
+    #[serde(default = "default_claude_driver")]
+    #[builder(default = default_claude_driver())]
+    pub configured_driver: String,
     /// Effective desired model (environment override when active, else configured setting).
     pub model: String,
     /// Desired reasoning effort level.
@@ -137,13 +150,16 @@ pub struct CoordinatorConfigStatus {
     #[serde(default)]
     #[builder(default)]
     pub running: bool,
+    /// Driver the currently running session launched with, when `running` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_driver: Option<String>,
     /// Model the currently running session launched with, when `running` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_model: Option<String>,
     /// Effort the currently running session launched with, when `running` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_effort: Option<String>,
-    /// True when the running session's model or effort differs from desired settings.
+    /// True when the running session's driver, model, or effort differs from desired settings.
     #[serde(default)]
     #[builder(default)]
     pub restart_pending: bool,
@@ -155,6 +171,14 @@ pub struct CoordinatorConfigStatus {
     #[serde(default = "default_true")]
     #[builder(default = true)]
     pub enabled: bool,
+    /// True when the `coordinator_codex` engine feature flag is enabled.
+    #[serde(default)]
+    #[builder(default)]
+    pub codex_flag_enabled: bool,
+    /// True when `coordinator_native_chat` is enabled (required for Codex).
+    #[serde(default)]
+    #[builder(default)]
+    pub native_chat_enabled: bool,
 }
 
 /// Combined desired-vs-running configuration snapshot for both coordinators.

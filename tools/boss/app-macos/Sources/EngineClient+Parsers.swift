@@ -787,27 +787,37 @@ extension EngineClient {
         else {
             return nil
         }
+        let driver = payload["driver"] as? String ?? "claude"
+        let configuredDriver = payload["configured_driver"] as? String ?? driver
         let configuredModel = payload["configured_model"] as? String ?? model
         let envOverrideVar = payload["env_override_var"] as? String
         let envOverrideValue = payload["env_override_value"] as? String
         let running = (payload["running"] as? NSNumber)?.boolValue ?? false
+        let runningDriver = payload["running_driver"] as? String
         let runningModel = payload["running_model"] as? String
         let runningEffort = payload["running_effort"] as? String
         let restartPending = (payload["restart_pending"] as? NSNumber)?.boolValue ?? false
         let busy = (payload["busy"] as? NSNumber)?.boolValue ?? false
         let enabled = (payload["enabled"] as? NSNumber)?.boolValue ?? true
+        let codexFlagEnabled = (payload["codex_flag_enabled"] as? NSNumber)?.boolValue ?? false
+        let nativeChatEnabled = (payload["native_chat_enabled"] as? NSNumber)?.boolValue ?? false
         return CoordinatorConfigStatus(
+            driver: driver,
+            configuredDriver: configuredDriver,
             model: model,
             effort: effort,
             configuredModel: configuredModel,
             envOverrideVar: envOverrideVar,
             envOverrideValue: envOverrideValue,
             running: running,
+            runningDriver: runningDriver,
             runningModel: runningModel,
             runningEffort: runningEffort,
             restartPending: restartPending,
             busy: busy,
-            enabled: enabled
+            enabled: enabled,
+            codexFlagEnabled: codexFlagEnabled,
+            nativeChatEnabled: nativeChatEnabled
         )
     }
 

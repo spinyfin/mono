@@ -292,6 +292,8 @@ pub(super) fn prepare_session_start_brief(
                 (None, Some(format!("{error:#}")))
             }
         };
+    let switch_recovery = previous
+        .and_then(|prev| coordinator_handoff::load_switch_recovery_for_previous(working_directory, &prev.spawn_token));
     let brief = coordinator_handoff::compose_start_brief(
         StartBriefInputs::builder()
             .driver(driver)
@@ -304,6 +306,7 @@ pub(super) fn prepare_session_start_brief(
             .maybe_guidance_error(guidance_error)
             .maybe_background_activity(background_activity.as_ref())
             .maybe_background_activity_error(background_activity_error.as_deref())
+            .maybe_switch_recovery(switch_recovery.as_ref())
             .build(),
     );
     let (handoff_written_at, written_by_previous) = match &state {

@@ -32,6 +32,12 @@ extension ChatViewModel {
         coordinatorChat.switchToTerminalCoordinator = { [weak self] in
             self?.switchCoordinatorToTerminalBackend()
         }
+        coordinatorChat.retryCoordinatorStart = { [weak self] in
+            self?.retryFailedCoordinatorStart()
+        }
+        coordinatorChat.returnToClaudeCoordinator = { [weak self] in
+            self?.returnCoordinatorToClaude()
+        }
         coordinatorChat.reportDraftState = { [weak self] hasDraft in
             guard let self, self.isAppSessionRegistered else { return }
             self.engine.sendReportCoordinatorDraftState(hasDraft: hasDraft)

@@ -200,11 +200,15 @@ async fn recreate_and_record(
     // Adopt any OAuth refresh written into the retiring generation before the
     // replacement snapshots the operator source again.
     codex_backend::adopt_recorded_generation_auth(spawn.tmux, context.old_record, spawn.chat);
-    // Recovery retains the recorded runtime/model. Disabling Codex restores
-    // Claude on replacement; operator-confirmed changes use the new selection.
+    // Recovery retains the recorded runtime/model for an already-created session.
+    // An unstarted `intended` record (for example a failed Codex target startup)
+    // honors the caller's desired selection so Return-to-Claude is not pinned back
+    // to Codex. Disabling Codex restores Claude on replacement; operator-confirmed
+    // changes use the new selection.
     let mut recovery_chat = spawn.chat.cloned().unwrap_or_default();
     let mut recovery_spawn = *spawn;
     if context.path.trigger != "operator_confirmation"
+        && context.old_record.spawn_state != "intended"
         && context.old_record.driver == crate::work::CoordinatorDriver::Codex
         && spawn.backend == CoordinatorBackend::Chat
         && recovery_chat.codex_enabled
@@ -569,6 +573,46 @@ pub async fn recreate_after_confirmation(
         .map(|outcome| outcome.record)
 }
 
+/// Non-destructive target preflight called before disturbing a live coordinator
+/// during a driver switch or confirmed replacement. Validates flag/backend
+/// compatibility, binaries, instructions, and (for Codex) OAuth readiness without
+/// mutating source auth or creating a generation.
+pub async fn preflight_target_without_disturbing_source(spawn: &CoordinatorSpawn<'_>) -> Result<()> {
+    if spawn.model.trim().is_empty() {
+        bail!("coordinator model may not be empty");
+    }
+    if !spawn.working_directory.is_dir() {
+        bail!(
+            "coordinator session directory is not prepared: {}",
+            spawn.working_directory.display()
+        );
+    }
+    let driver = spawn.chat.map(|ctx| ctx.driver).unwrap_or_default();
+    codex_backend::validate_selection(driver, spawn.chat)?;
+    anyhow::ensure!(
+        driver != crate::work::CoordinatorDriver::Codex || spawn.backend == CoordinatorBackend::Chat,
+        "Codex coordinator requires the chat backend"
+    );
+    if spawn.backend == CoordinatorBackend::Chat {
+        let _ = chat_backend::resolve_host_socket_path(spawn.create_tmux, spawn.chat)?;
+        let _ = chat_backend::resolve_generation_store_root(spawn.create_tmux, spawn.chat)?;
+        match driver {
+            crate::work::CoordinatorDriver::Codex => {
+                codex_backend::preflight_target(spawn.working_directory, spawn.chat).await?;
+            }
+            crate::work::CoordinatorDriver::Claude => {
+                chat_backend::reject_claude_temp_session_dir(spawn.working_directory)?;
+                let _ = chat_backend::run_preflight(spawn.chat).await?;
+            }
+        }
+    } else {
+        crate::driver::initial_prompt::warm_preflight()
+            .await
+            .context("checking python3 for coordinator terminal input")?;
+    }
+    Ok(())
+}
+
 /// Like [`recreate_after_confirmation`], also returning the started
 /// [`ChatService`] when the replacement session runs on the chat backend.
 pub async fn recreate_after_confirmation_with_chat(
@@ -581,7 +625,11 @@ pub async fn recreate_after_confirmation_with_chat(
         .work_db
         .coordinator_tmux_record()?
         .ok_or_else(|| anyhow!("no coordinator tmux record exists"))?;
-    if record.spawn_token != expected_spawn_token {
+    let token_matches = record.spawn_token == expected_spawn_token
+        || (force_without_handoff
+            && record.spawn_state == "intended"
+            && record.previous_spawn_token.as_deref() == Some(expected_spawn_token));
+    if !token_matches {
         bail!("coordinator changed before confirmation; refresh and confirm the current session instead");
     }
     let mut kill_existing_session = false;

@@ -643,6 +643,8 @@ final class CoordinatorChatModel: ObservableObject {
     @Published private(set) var failureReason: String?
     @Published private(set) var isBackendActive = false
     @Published private(set) var isSwitchingToTerminal = false
+    @Published var isCodexTarget = false
+    @Published private(set) var isRecoveringDriverFailure = false
     @Published private(set) var isConnected = true
     @Published private(set) var isLoadingBacklog = false
     @Published private(set) var lastSeq: UInt64 = 0
@@ -696,6 +698,10 @@ final class CoordinatorChatModel: ObservableObject {
     /// Returns the request id of the feature-flag change that starts the
     /// switch (when one was sent) so its error can be routed back here.
     var switchToTerminalCoordinator: () -> String? = { nil }
+    /// Retries a failed coordinator driver startup without losing retained context.
+    var retryCoordinatorStart: () -> Void = {}
+    /// Switches the interactive coordinator driver back to Claude from a Codex failure.
+    var returnToClaudeCoordinator: () -> Void = {}
     /// Sends `(text, clientMessageId, attachments)` to the coordinator;
     /// returns the request id, or nil when the request could not be written.
     var sendMessage: (String, String, [CoordinatorChatSendAttachment]) -> String? = { _, _, _ in nil }
@@ -766,6 +772,10 @@ final class CoordinatorChatModel: ObservableObject {
     private var sendLedger = CoordinatorChatSendLedger()
     /// Backend of the latest `AttachCoordinatorPane`, if any.
     private var attachedBackend: CoordinatorBackend?
+    /// True while a user-confirmed reset or driver switch is in flight so
+    /// queued-but-unsent messages return cleanly to the composer when the new
+    /// generation arrives, while unplanned restarts continue failing them.
+    private var confirmedReplacementInFlight = false
     /// Set when a state push is applied while a fetch is in flight, so the
     /// older fetch snapshot does not overwrite the newer pushed state.
     private var statePushedSinceFetchRequest = false
@@ -813,6 +823,7 @@ final class CoordinatorChatModel: ObservableObject {
     /// Called when the engine sends `AttachCoordinatorPane`.
     func coordinatorAttached(backend: CoordinatorBackend) {
         isSwitchingToTerminal = false
+        isRecoveringDriverFailure = false
         pendingSwitchRequestId = nil
         attachedBackend = backend
         switch backend {
@@ -856,6 +867,7 @@ final class CoordinatorChatModel: ObservableObject {
         isSubscribed = false
         lastReportedDraftState = nil
         isSwitchingToTerminal = false
+        isRecoveringDriverFailure = false
         pendingSwitchRequestId = nil
         attachedBackend = nil
         isLoadingBacklog = false
@@ -898,6 +910,34 @@ final class CoordinatorChatModel: ObservableObject {
         guard !isSwitchingToTerminal else { return }
         isSwitchingToTerminal = true
         pendingSwitchRequestId = switchToTerminalCoordinator()
+    }
+
+    /// Triggered by a Codex failure card's "Retry" button.
+    func requestRetryCoordinatorStart() {
+        guard !isRecoveringDriverFailure else { return }
+        isRecoveringDriverFailure = true
+        retryCoordinatorStart()
+    }
+
+    /// Triggered by a Codex failure card's "Return to Claude" button.
+    func requestReturnToClaudeCoordinator() {
+        guard !isRecoveringDriverFailure else { return }
+        isRecoveringDriverFailure = true
+        returnToClaudeCoordinator()
+    }
+
+    /// Mark that an owner-confirmed coordinator reset or driver switch has
+    /// started so queued unsent prompts return to the composer instead of
+    /// failing when the replacement generation attaches.
+    func beginConfirmedReplacement() {
+        confirmedReplacementInFlight = true
+    }
+
+    /// Clear confirmed-replacement tracking if the reset is cancelled or fails
+    /// before reaching a new generation.
+    func cancelConfirmedReplacement() {
+        confirmedReplacementInFlight = false
+        isRecoveringDriverFailure = false
     }
 
     /// Clears the in-flight switch spinner if the engine rejects the fallback
@@ -1542,6 +1582,7 @@ final class CoordinatorChatModel: ObservableObject {
     /// The terminal backend being attached means chat is not intended, so a
     /// stale reason must not replace the terminal coordinator.
     private func noteBackendNotRunning(reason: String) {
+        isRecoveringDriverFailure = false
         if attachedBackend != .terminal, isBackendActive || reason != Self.defaultNotRunningReason {
             failureReason = reason
         }
@@ -1682,14 +1723,49 @@ final class CoordinatorChatModel: ObservableObject {
         supersedePendingFetch()
         needsFollowUpFetch = false
         failureReason = nil
+        isRecoveringDriverFailure = false
         clearStreaming()
         pendingStopRecovery = nil
-        // A message not echoed by the old generation was never sent to the new one.
-        failUndeliveredSends(
-            reason: "The coordinator restarted before this message was delivered.",
-            exceptGeneration: newGeneration
-        )
+        reconcileOutgoingAcrossGenerationChange(newGeneration: newGeneration)
         bumpScrollVersion()
+    }
+
+    private func reconcileOutgoingAcrossGenerationChange(newGeneration: String) {
+        if confirmedReplacementInFlight {
+            confirmedReplacementInFlight = false
+            returnQueuedSendsToComposer(exceptGeneration: newGeneration)
+            // Ambiguous `.pending` sends are never auto-resent into the new generation.
+            failUndeliveredSends(
+                reason: "The coordinator was replaced before delivery could be confirmed.",
+                exceptGeneration: newGeneration
+            )
+        } else {
+            // A message not echoed by the old generation was never sent to the new one.
+            failUndeliveredSends(
+                reason: "The coordinator restarted before this message was delivered.",
+                exceptGeneration: newGeneration
+            )
+        }
+    }
+
+    private func returnQueuedSendsToComposer(exceptGeneration newGeneration: String) {
+        let queued = sendLedger.queuedMessages.filter { $0.generation != newGeneration }
+        guard !queued.isEmpty else { return }
+        var restoredTexts: [String] = []
+        var restoredAttachments: [CoordinatorChatDraftAttachment] = []
+        for message in queued {
+            sendLedger.remove(clientMessageId: message.clientMessageId)
+            if !Self.isBlank(message.text) {
+                restoredTexts.append(message.text)
+            }
+            restoredAttachments.append(contentsOf: message.attachments)
+        }
+        if !restoredTexts.isEmpty {
+            let combined = restoredTexts.joined(separator: "\n\n")
+            draft = Self.prependingToDraft(combined, to: draft)
+        }
+        restoreDraftAttachments(restoredAttachments, clearingRejections: true)
+        publishOutgoing()
     }
 
     private func applyState(_ state: CoordinatorChatConnectionState, generation eventGeneration: String) {
@@ -1701,10 +1777,12 @@ final class CoordinatorChatModel: ObservableObject {
         if let reason = state.phase.failedReason {
             failureReason = reason
             isSwitchingToTerminal = false
+            isRecoveringDriverFailure = false
             pendingSwitchRequestId = nil
             clearStreaming()
         } else {
             failureReason = nil
+            isRecoveringDriverFailure = false
             if !eventGeneration.isEmpty, !isBackendActive {
                 isBackendActive = true
                 requestFetch(afterSeq: 0)
@@ -1868,10 +1946,7 @@ final class CoordinatorChatModel: ObservableObject {
         awaitingPostReconnectFetch = false
         if generationChanged {
             pendingStopRecovery = nil
-            failUndeliveredSends(
-                reason: "The coordinator restarted before this message was delivered.",
-                exceptGeneration: snapshot.generation
-            )
+            reconcileOutgoingAcrossGenerationChange(newGeneration: snapshot.generation)
         } else {
             reconcilePendingStopRecovery(for: snapshot)
             resendPendingMessages(forGeneration: snapshot.generation)

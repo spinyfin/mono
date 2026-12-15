@@ -21,6 +21,7 @@ const TOKEN: &str = "token";
 mod authorization;
 mod chat;
 mod chat_parity;
+mod codex_switch;
 mod latency;
 mod size_rotation;
 

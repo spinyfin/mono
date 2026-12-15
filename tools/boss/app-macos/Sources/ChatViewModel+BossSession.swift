@@ -2,8 +2,16 @@ import Foundation
 
 struct DeclinedCoordinatorRecreate: Equatable {
     let token: String
+    let driver: String
     let model: String
     let effort: String
+
+    init(token: String, driver: String = "claude", model: String, effort: String) {
+        self.token = token
+        self.driver = driver
+        self.model = model
+        self.effort = effort
+    }
 }
 
 /// Session-registration handshake with the engine, plus the
@@ -42,10 +50,13 @@ extension ChatViewModel {
         coordinatorsConfig = snapshot
         requestedCoordinatorModel = snapshot.interactive.model
         requestedCoordinatorEffort = snapshot.interactive.effort
+        coordinatorChat.isCodexTarget = snapshot.interactive.isCodexEffective
         refreshCoordinatorModelRecreateConfirmation()
     }
 
     func coordinatorPaneAttached(_ request: EngineCoordinatorAttachRequest) {
+        let wasPendingReset = pendingCoordinatorReset != nil
+        let tokenChanged = request.spawnToken != attachedCoordinatorSpawnToken
         if request.spawnToken != pendingCoordinatorReset?.token {
             clearCoordinatorReset()
         }
@@ -59,31 +70,45 @@ extension ChatViewModel {
         coordinatorAdapterUpdateAvailable = request.newerInstalledAdapterVersion
         if let snapshot = coordinatorsConfig {
             let prior = snapshot.interactive
-            let restartPending = request.model != prior.model || resolvedEffort != prior.effort
+            let resolvedRunningDriver: String
+            if wasPendingReset && tokenChanged && request.model == prior.model && resolvedEffort == prior.effort {
+                resolvedRunningDriver = prior.driver
+            } else {
+                resolvedRunningDriver = prior.runningDriver ?? prior.driver
+            }
+            let restartPending = resolvedRunningDriver != prior.driver
+                || request.model != prior.model
+                || resolvedEffort != prior.effort
             let updatedInteractive = CoordinatorConfigStatus(
+                driver: prior.driver,
+                configuredDriver: prior.configuredDriver,
                 model: prior.model,
                 effort: prior.effort,
                 configuredModel: prior.configuredModel,
                 envOverrideVar: prior.envOverrideVar,
                 envOverrideValue: prior.envOverrideValue,
                 running: true,
+                runningDriver: resolvedRunningDriver,
                 runningModel: request.model,
                 runningEffort: resolvedEffort,
                 restartPending: restartPending,
                 busy: prior.busy,
-                enabled: prior.enabled
+                enabled: prior.enabled,
+                codexFlagEnabled: prior.codexFlagEnabled,
+                nativeChatEnabled: prior.nativeChatEnabled
             )
             coordinatorsConfig = CoordinatorsConfigSnapshot(
                 interactive: updatedInteractive,
                 background: snapshot.background
             )
+            coordinatorChat.isCodexTarget = updatedInteractive.isCodexEffective
         }
         refreshCoordinatorModelRecreateConfirmation()
         coordinatorChat.coordinatorAttached(backend: request.backend)
     }
 
     /// Pending interactive coordinator recreate details whenever the attached
-    /// session's model or effort differs from the engine's desired config,
+    /// session's driver, model, or effort differs from the engine's desired config,
     /// regardless of whether the automatic prompt was declined earlier.
     var pendingInteractiveConfigConfirmation: CoordinatorModelRecreateConfirmation? {
         guard let requestedModel = requestedCoordinatorModel,
@@ -93,12 +118,16 @@ extension ChatViewModel {
         else {
             return nil
         }
+        let requestedDriver = coordinatorsConfig?.interactive.driver ?? "claude"
+        let attachedDriver = coordinatorsConfig?.interactive.runningDriver ?? "claude"
         let requestedEffort = requestedCoordinatorEffort ?? "default"
         let attachedEffort = attachedCoordinatorEffort ?? "default"
-        guard attachedModel != requestedModel || attachedEffort != requestedEffort else {
+        guard attachedDriver != requestedDriver || attachedModel != requestedModel || attachedEffort != requestedEffort else {
             return nil
         }
         return CoordinatorModelRecreateConfirmation(
+            currentDriver: attachedDriver,
+            requestedDriver: requestedDriver,
             currentModel: attachedModel,
             requestedModel: requestedModel,
             currentEffort: attachedEffort,
@@ -107,18 +136,23 @@ extension ChatViewModel {
         )
     }
 
-    func confirmCoordinatorModelRecreate() {
+    func confirmCoordinatorModelRecreate(forceWithoutHandoff: Bool = false) {
         guard let confirmation = coordinatorModelRecreateConfirmation else { return }
         logCoordinatorReset("confirmed", source: "model_change")
         coordinatorModelRecreateConfirmation = nil
         declinedCoordinatorRecreate = nil
-        beginCoordinatorReset(token: confirmation.expectedSpawnToken, reason: .modelMismatch)
+        beginCoordinatorReset(
+            token: confirmation.expectedSpawnToken,
+            reason: .modelMismatch,
+            forceWithoutHandoff: forceWithoutHandoff
+        )
     }
 
     func cancelCoordinatorModelRecreate() {
         if let confirmation = coordinatorModelRecreateConfirmation {
             declinedCoordinatorRecreate = DeclinedCoordinatorRecreate(
                 token: confirmation.expectedSpawnToken,
+                driver: confirmation.requestedDriver,
                 model: confirmation.requestedModel,
                 effort: confirmation.requestedEffort
             )
@@ -136,6 +170,7 @@ extension ChatViewModel {
         if let confirmation {
             declinedCoordinatorRecreate = DeclinedCoordinatorRecreate(
                 token: confirmation.expectedSpawnToken,
+                driver: confirmation.requestedDriver,
                 model: confirmation.requestedModel,
                 effort: confirmation.requestedEffort
             )
@@ -145,12 +180,42 @@ extension ChatViewModel {
 
     /// Trigger the confirmed handoff/recreate flow from Settings ▸ Workers
     /// after the user explicitly confirmed the dialog there.
-    func applyConfirmedInteractiveConfigChange() {
+    func applyConfirmedInteractiveConfigChange(forceWithoutHandoff: Bool = false) {
         guard let confirmation = pendingInteractiveConfigConfirmation else { return }
-        logCoordinatorReset("confirmed", source: "model_change")
+        logCoordinatorReset("confirmed", source: forceWithoutHandoff ? "driver_switch_forced" : "model_change")
         coordinatorModelRecreateConfirmation = nil
         declinedCoordinatorRecreate = nil
-        beginCoordinatorReset(token: confirmation.expectedSpawnToken, reason: .modelMismatch)
+        beginCoordinatorReset(
+            token: confirmation.expectedSpawnToken,
+            reason: .modelMismatch,
+            forceWithoutHandoff: forceWithoutHandoff
+        )
+    }
+
+    /// Retry a failed coordinator driver startup (for example after completing
+    /// `codex login`), keeping retained handoff and recovery context intact.
+    func retryFailedCoordinatorStart() {
+        if let token = attachedCoordinatorSpawnToken {
+            logCoordinatorReset("confirmed", source: "driver_retry")
+            beginCoordinatorReset(token: token, reason: .operatorReset, forceWithoutHandoff: true)
+        } else {
+            let target = coordinatorsConfig?.interactive.driver ?? "codex"
+            setEngineStringSetting(key: CoordinatorSettingKey.interactiveDriver, value: target)
+        }
+    }
+
+    /// Switch the interactive coordinator driver back to Claude from a Codex
+    /// failure card. If a live Codex session is still attached, replace it
+    /// immediately; if Codex startup failed before creating a session, saving
+    /// `coordinator.driver = "claude"` triggers engine attach recovery directly.
+    func returnCoordinatorToClaude() {
+        setEngineStringSetting(key: CoordinatorSettingKey.interactiveDriver, value: "claude")
+        if coordinatorsConfig?.interactive.running == true,
+           coordinatorsConfig?.interactive.runningDriver == "codex",
+           let token = attachedCoordinatorSpawnToken {
+            logCoordinatorReset("confirmed", source: "return_to_claude")
+            beginCoordinatorReset(token: token, reason: .operatorReset, forceWithoutHandoff: true)
+        }
     }
 
     /// Perform an operator-confirmed coordinator reset: destroys the current
@@ -185,6 +250,7 @@ extension ChatViewModel {
         coordinatorResetDeliveryFailed = false
         coordinatorResetDeliveryFailureReason = nil
         coordinatorResetWaiting = true
+        coordinatorChat.beginConfirmedReplacement()
         engine.sendRecreateCoordinator(
             expectedSpawnToken: token,
             reason: reason,
@@ -199,6 +265,7 @@ extension ChatViewModel {
         coordinatorResetDeliveryFailed = false
         coordinatorResetDeliveryFailureReason = nil
         coordinatorResetWaiting = true
+        coordinatorChat.beginConfirmedReplacement()
         engine.sendRecreateCoordinator(
             expectedSpawnToken: pending.token, reason: pending.reason, forceWithoutHandoff: true
         )
@@ -210,6 +277,7 @@ extension ChatViewModel {
         coordinatorResetDeliveryFailed = false
         coordinatorResetDeliveryFailureReason = nil
         pendingCoordinatorReset = nil
+        coordinatorChat.cancelConfirmedReplacement()
     }
 
     /// Leads the engine's delivery-failure error; what follows it names the
@@ -268,6 +336,7 @@ extension ChatViewModel {
         }
         let signature = DeclinedCoordinatorRecreate(
             token: confirmation.expectedSpawnToken,
+            driver: confirmation.requestedDriver,
             model: confirmation.requestedModel,
             effort: confirmation.requestedEffort
         )

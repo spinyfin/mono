@@ -201,13 +201,67 @@ struct CoordinatorChatPanel: View {
                 .textSelection(.enabled)
 
             if model.connectionState.authState == .unauthenticated {
-                Text("Run `claude login` in a terminal to sign in, or switch back to the terminal coordinator.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Group {
+                    if model.isCodexTarget {
+                        Text("Run `codex login` in a terminal to sign in, then retry or return to Claude.")
+                    } else {
+                        Text("Run `claude login` in a terminal to sign in, or switch back to the terminal coordinator.")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 8) {
+            if model.isCodexTarget {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button {
+                            model.requestRetryCoordinatorStart()
+                        } label: {
+                            if model.isRecoveringDriverFailure {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Retrying…")
+                                }
+                            } else {
+                                Label("Retry", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(model.isRecoveringDriverFailure || model.isSwitchingToTerminal || !model.isConnected)
+                        .accessibilityIdentifier("coordinator-chat-retry-start")
+
+                        Button {
+                            model.requestReturnToClaudeCoordinator()
+                        } label: {
+                            Label("Return to Claude", systemImage: "arrow.uturn.backward")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isRecoveringDriverFailure || model.isSwitchingToTerminal || !model.isConnected)
+                        .accessibilityIdentifier("coordinator-chat-return-to-claude")
+                    }
+
+                    Button {
+                        model.requestSwitchToTerminalCoordinator()
+                    } label: {
+                        if model.isSwitchingToTerminal {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Switching to terminal coordinator…")
+                            }
+                        } else {
+                            Label("Switch to terminal coordinator", systemImage: "terminal")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isSwitchingToTerminal || model.isRecoveringDriverFailure || !model.isConnected)
+                    .accessibilityIdentifier("coordinator-chat-switch-to-terminal")
+                }
+            } else {
                 Button {
                     model.requestSwitchToTerminalCoordinator()
                 } label: {
@@ -222,7 +276,7 @@ struct CoordinatorChatPanel: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(model.isSwitchingToTerminal || !model.isConnected)
+                .disabled(model.isSwitchingToTerminal || model.isRecoveringDriverFailure || !model.isConnected)
                 .accessibilityIdentifier("coordinator-chat-switch-to-terminal")
             }
         }

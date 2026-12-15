@@ -44,6 +44,20 @@ async fn codex_handoff_preserves_root_authorization_and_provider_identity() {
         )
         .unwrap();
     state
+        .settings
+        .set_string(
+            boss_engine_runtime::settings::COORDINATOR_DRIVER_SETTING,
+            boss_engine_runtime::settings::COORDINATOR_DRIVER_CODEX,
+        )
+        .unwrap();
+    state
+        .settings
+        .set_string(
+            boss_engine_runtime::settings::COORDINATOR_CODEX_MODEL_SETTING,
+            "gpt-5.3-codex",
+        )
+        .unwrap();
+    state
         .feature_flags
         .set(boss_feature_flags::COORDINATOR_CODEX_FLAG, true)
         .unwrap();

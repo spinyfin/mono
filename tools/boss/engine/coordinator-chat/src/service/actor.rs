@@ -31,7 +31,7 @@ use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{
     CancelOutcome, ChatActivitySnapshot, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason,
-    EngineWithdrawal, ReturnedDraft, ServiceTuning,
+    EngineWithdrawal, ReplacementPreparation, ReturnedDraft, ServiceTuning,
 };
 use super::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use crate::intent::{IntentLog, WithdrawReason};
@@ -98,6 +98,9 @@ pub(super) enum Command {
     },
     Unfreeze {
         reply: oneshot::Sender<()>,
+    },
+    PrepareForReplacement {
+        reply: oneshot::Sender<Result<ReplacementPreparation, ChatError>>,
     },
     AppendNotice {
         notice_kind: boss_protocol::CoordinatorChatNoticeKind,
@@ -436,6 +439,9 @@ impl Actor {
                 self.upkeep.frozen_for_upgrade = false;
                 let _ = reply.send(());
             }
+            Command::PrepareForReplacement { reply } => {
+                let _ = reply.send(self.prepare_for_replacement());
+            }
             Command::AppendNotice {
                 notice_kind,
                 text,
@@ -719,6 +725,11 @@ impl Actor {
     /// and the client's request 1 are unrelated, and a response is matched to
     /// its request by direction as well as by id.
     async fn answer_permission(&mut self, request_id: &str, option_id: &str) -> Result<(), ChatError> {
+        if self.upkeep.frozen_for_upgrade {
+            return Err(ChatError::Rejected(
+                "the coordinator is being replaced; please retry in a moment".to_owned(),
+            ));
+        }
         if self.wiring.tuning.deny_permissions {
             return Err(ChatError::Rejected(
                 "unattended sessions deny all permission requests".to_owned(),
@@ -815,6 +826,88 @@ impl Actor {
             .last_wire_seq(self.convo.reducer.last_wire_seq())
             .last_intent_seq(self.convo.reducer.last_intent_seq())
             .build()
+    }
+
+    fn prepare_for_replacement(&mut self) -> Result<ReplacementPreparation, ChatError> {
+        self.upkeep.frozen_for_upgrade = true;
+        let queue = self.convo.reducer.queue();
+        let interrupted_turn = self.convo.reducer.has_active_turn_now() || !queue.dispatched_awaiting_wire().is_empty();
+        let queued = queue.queued().to_vec();
+        let mut returned_to_composer = Vec::new();
+        for prompt in queued {
+            match prompt.origin {
+                PromptOrigin::Operator => {
+                    let record = self
+                        .convo
+                        .intent
+                        .append_withdrawn(prompt.intent_id, WithdrawReason::StopReturnedToComposer)
+                        .map_err(|error| self.storage_failed(&error))?;
+                    self.convo.reducer.apply_intent_record(&record);
+                    if let Some(id) = &prompt.client_message_id {
+                        self.convo.client_message_ids.remove(id);
+                    }
+                    returned_to_composer.push(ReturnedDraft {
+                        images: crate::images::project(prompt.images(), &self.wiring.redactor),
+                        client_message_id: prompt.client_message_id.clone(),
+                        text: self.wiring.redactor.redact_str(prompt.text()),
+                    });
+                }
+                PromptOrigin::Engine | PromptOrigin::EngineControl => {
+                    let record = self
+                        .convo
+                        .intent
+                        .append_withdrawn(prompt.intent_id, WithdrawReason::CallerWithdrawn)
+                        .map_err(|error| self.storage_failed(&error))?;
+                    self.convo.reducer.apply_intent_record(&record);
+                    self.fail_prompt_watcher(
+                        prompt.intent_id,
+                        ChatError::Rejected("coordinator session is being replaced".to_owned()),
+                    );
+                }
+            }
+        }
+        let interrupted_agents: Vec<crate::conversation::InterruptedSubagent> = self
+            .convo
+            .reducer
+            .items()
+            .iter()
+            .filter_map(|item| match &item.kind {
+                CoordinatorChatItemKind::Agent(agent)
+                    if agent.status == boss_protocol::CoordinatorChatAgentStatus::Running =>
+                {
+                    let label = match agent
+                        .latest_activity
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(activity) => format!("{} ({activity})", agent.name),
+                        None => agent.name.clone(),
+                    };
+                    Some(crate::conversation::InterruptedSubagent {
+                        session_id: agent.session_id.clone(),
+                        label,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        if !interrupted_agents.is_empty() {
+            let names: Vec<&str> = interrupted_agents.iter().map(|a| a.label.as_str()).collect();
+            let notice = format!(
+                "Coordinator session replaced while {} background subagent(s) were running; interrupted: {}",
+                interrupted_agents.len(),
+                names.join(", ")
+            );
+            let _ = self.append_notice(boss_protocol::CoordinatorChatNoticeKind::Info, notice);
+        }
+        Ok(ReplacementPreparation {
+            generation_id: self.wiring.generation.id().to_owned(),
+            items: self.convo.reducer.items().to_vec(),
+            returned_to_composer,
+            interrupted_turn,
+            interrupted_agents,
+        })
     }
 
     fn append_notice(

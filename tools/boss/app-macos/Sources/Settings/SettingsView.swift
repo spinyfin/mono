@@ -628,12 +628,30 @@ private struct WorkerSettingsPane: View {
         }
     }
 
+    private var interactiveDriverSetting: EngineStringSetting? {
+        chatModel.stringSetting(for: CoordinatorSettingKey.interactiveDriver)
+    }
+
     private var interactiveModelSetting: EngineStringSetting? {
         chatModel.stringSetting(for: CoordinatorSettingKey.interactiveModel)
     }
 
     private var interactiveEffortSetting: EngineStringSetting? {
         chatModel.stringSetting(for: CoordinatorSettingKey.interactiveEffort)
+    }
+
+    private var interactiveCodexModelSetting: EngineStringSetting? {
+        chatModel.stringSetting(for: CoordinatorSettingKey.interactiveCodexModel)
+    }
+
+    private var interactiveCodexEffortSetting: EngineStringSetting? {
+        chatModel.stringSetting(for: CoordinatorSettingKey.interactiveCodexEffort)
+    }
+
+    private var selectedInteractiveDriver: String {
+        interactiveDriverSetting?.value
+            ?? chatModel.coordinatorsConfig?.interactive.configuredDriver
+            ?? "claude"
     }
 
     private var backgroundModelSetting: EngineStringSetting? {
@@ -685,31 +703,76 @@ private struct WorkerSettingsPane: View {
                     }
                 }
                 Section {
-                    if let setting = interactiveModelSetting {
-                        CoordinatorModelPickerRow(
-                            title: "Model",
+                    if let setting = interactiveDriverSetting {
+                        CoordinatorDriverPickerRow(
+                            title: "Driver",
                             setting: setting,
-                            isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
-                            errorMessage: chatModel.stringSettingErrors[setting.key],
-                            envOverrideActive: chatModel.coordinatorsConfig?.interactive.hasEnvOverride ?? false,
-                            onApply: { value in
-                                chatModel.setEngineStringSetting(key: setting.key, value: value)
-                            },
-                            onClearError: {
-                                chatModel.clearStringSettingError(for: setting.key)
-                            }
-                        )
-                    }
-                    if let setting = interactiveEffortSetting {
-                        CoordinatorEffortPickerRow(
-                            title: "Effort",
-                            setting: setting,
+                            codexFlagEnabled: chatModel.coordinatorsConfig?.interactive.codexFlagEnabled ?? false,
+                            nativeChatEnabled: chatModel.coordinatorsConfig?.interactive.nativeChatEnabled ?? false,
                             isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
                             errorMessage: chatModel.stringSettingErrors[setting.key],
                             onSelect: { value in
                                 chatModel.setEngineStringSetting(key: setting.key, value: value)
                             }
                         )
+                    }
+                    if selectedInteractiveDriver == "codex" {
+                        if let setting = interactiveCodexModelSetting {
+                            CoordinatorModelPickerRow(
+                                title: "Codex Model",
+                                setting: setting,
+                                isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                                errorMessage: chatModel.stringSettingErrors[setting.key],
+                                envOverrideActive: false,
+                                isCodex: true,
+                                onApply: { value in
+                                    chatModel.setEngineStringSetting(key: setting.key, value: value)
+                                },
+                                onClearError: {
+                                    chatModel.clearStringSettingError(for: setting.key)
+                                }
+                            )
+                        }
+                        if let setting = interactiveCodexEffortSetting {
+                            CoordinatorEffortPickerRow(
+                                title: "Codex Effort",
+                                setting: setting,
+                                isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                                errorMessage: chatModel.stringSettingErrors[setting.key],
+                                driver: "codex",
+                                onSelect: { value in
+                                    chatModel.setEngineStringSetting(key: setting.key, value: value)
+                                }
+                            )
+                        }
+                    } else {
+                        if let setting = interactiveModelSetting {
+                            CoordinatorModelPickerRow(
+                                title: "Model",
+                                setting: setting,
+                                isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                                errorMessage: chatModel.stringSettingErrors[setting.key],
+                                envOverrideActive: chatModel.coordinatorsConfig?.interactive.hasEnvOverride ?? false,
+                                onApply: { value in
+                                    chatModel.setEngineStringSetting(key: setting.key, value: value)
+                                },
+                                onClearError: {
+                                    chatModel.clearStringSettingError(for: setting.key)
+                                }
+                            )
+                        }
+                        if let setting = interactiveEffortSetting {
+                            CoordinatorEffortPickerRow(
+                                title: "Effort",
+                                setting: setting,
+                                isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                                errorMessage: chatModel.stringSettingErrors[setting.key],
+                                driver: "claude",
+                                onSelect: { value in
+                                    chatModel.setEngineStringSetting(key: setting.key, value: value)
+                                }
+                            )
+                        }
                     }
                     if let status = chatModel.coordinatorsConfig?.interactive {
                         CoordinatorStatusSummaryView(
@@ -741,8 +804,8 @@ private struct WorkerSettingsPane: View {
                     Text("Interactive Coordinator")
                 } footer: {
                     Text(
-                        "Model and effort changes take effect on the next interactive session and require confirmation before replacing a running session. " +
-                        "Reset ends the current session and starts a fresh one with the currently installed claude binary and instructions."
+                        "Driver, model, and effort changes take effect on the next interactive session and require confirmation before replacing a running session. " +
+                        "Reset ends the current session and starts a fresh one with the current driver runtime and instructions."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -817,7 +880,13 @@ private struct WorkerSettingsPane: View {
             if let confirmation = pendingInteractiveApplyConfirmation {
                 Button(confirmation.confirmButtonTitle, role: .destructive) {
                     pendingInteractiveApplyConfirmation = nil
-                    chatModel.applyConfirmedInteractiveConfigChange()
+                    chatModel.applyConfirmedInteractiveConfigChange(forceWithoutHandoff: false)
+                }
+                if confirmation.driverChanged {
+                    Button(confirmation.forceSwitchButtonTitle, role: .destructive) {
+                        pendingInteractiveApplyConfirmation = nil
+                        chatModel.applyConfirmedInteractiveConfigChange(forceWithoutHandoff: true)
+                    }
                 }
             }
             Button("Keep current session", role: .cancel) {

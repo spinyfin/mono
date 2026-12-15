@@ -380,6 +380,25 @@ pub struct CancelOutcome {
     pub returned_to_composer: Vec<ReturnedDraft>,
 }
 
+/// Snapshot captured right before tearing down a retiring chat generation for
+/// an explicit replacement or driver switch.
+#[derive(Debug, Clone)]
+pub struct ReplacementPreparation {
+    /// Generation identifier of the retiring chat session.
+    pub generation_id: String,
+    /// Current reduced chat items for fail-closed recovery excerpt extraction.
+    pub items: Vec<boss_protocol::CoordinatorChatItem>,
+    /// Queued-but-unsent operator messages withdrawn so they are not silently
+    /// sent into the retiring generation.
+    pub returned_to_composer: Vec<ReturnedDraft>,
+    /// True when a turn was in flight or dispatched awaiting host echo at the
+    /// moment the generation was frozen for replacement.
+    pub interrupted_turn: bool,
+    /// Coordinator subagents that were still running when the generation was
+    /// frozen for replacement.
+    pub interrupted_agents: Vec<crate::conversation::InterruptedSubagent>,
+}
+
 /// What the RPC handler talks to: the chat operations of the app protocol.
 #[async_trait]
 pub trait ChatBackend: Send + Sync {
@@ -609,6 +628,15 @@ impl ChatService {
         if self.commands.send(Command::Unfreeze { reply }).await.is_ok() {
             let _ = done.await;
         }
+    }
+
+    /// Freezes the retiring chat generation immediately before teardown: stops
+    /// accepting or dispatching prompts/permissions, withdraws queued unsent
+    /// operator and engine prompts, snapshots reduced items + interrupted turn
+    /// / subagent state, and appends a durable interrupted notice when running
+    /// subagents will not complete cleanly.
+    pub async fn prepare_for_replacement(&self) -> Result<ReplacementPreparation, ChatError> {
+        self.ask(|reply| Command::PrepareForReplacement { reply }).await?
     }
 
     /// Appends a durable system notice to `intent.jsonl`, projects it into the

@@ -19,6 +19,14 @@ use anyhow::{Context, Result};
 use boss_engine_offsite_backup::{CONFIG_SECTION, OffsiteConfig};
 use serde::{Deserialize, Serialize};
 
+pub mod coordinator_driver;
+pub use coordinator_driver::{
+    CODEX_COORDINATOR_EFFORT_OPTIONS, CODEX_COORDINATOR_MODEL_OPTIONS, COORDINATOR_CODEX_EFFORT_SETTING,
+    COORDINATOR_CODEX_MODEL_SETTING, COORDINATOR_DRIVER_CLAUDE, COORDINATOR_DRIVER_CODEX, COORDINATOR_DRIVER_OPTIONS,
+    COORDINATOR_DRIVER_SETTING, DEFAULT_COORDINATOR_CODEX_EFFORT, DEFAULT_COORDINATOR_CODEX_MODEL,
+    validate_codex_coordinator_model,
+};
+
 /// One registered setting entry. Boolean-valued for v1; extend the
 /// value type if future settings need strings or numbers.
 #[derive(Debug, Clone)]
@@ -50,6 +58,8 @@ pub enum StringSettingValidation {
     /// Claude model id (`claude-<segments>` with `[a-z0-9.-]`, at least two
     /// segments after `claude-`, at least one digit, optional `[1m]`/`[200k]`).
     ClaudeCoordinatorModel,
+    /// Value must be a lowercase versioned Codex model id (`gpt-<version>...`).
+    CodexCoordinatorModel,
 }
 
 /// One registered string/selection setting.
@@ -79,6 +89,8 @@ impl StringSettingSpec {
                 }
             }
             StringSettingValidation::ClaudeCoordinatorModel => validate_claude_coordinator_model(value)
+                .with_context(|| format!("invalid value for setting {:?}", self.key)),
+            StringSettingValidation::CodexCoordinatorModel => validate_codex_coordinator_model(value)
                 .with_context(|| format!("invalid value for setting {:?}", self.key)),
         }
     }
@@ -187,6 +199,30 @@ pub const STRING_REGISTRY: &[StringSettingSpec] = &[
         description: "Reasoning effort level for the unattended background coordinator session.",
         default_value: "medium",
         allowed_values: BACKGROUND_EFFORT_OPTIONS,
+        allows_custom: false,
+        validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: COORDINATOR_DRIVER_SETTING,
+        description: "Driver for the interactive coordinator session (claude default; codex requires coordinator_codex and coordinator_native_chat).",
+        default_value: COORDINATOR_DRIVER_CLAUDE,
+        allowed_values: COORDINATOR_DRIVER_OPTIONS,
+        allows_custom: false,
+        validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: COORDINATOR_CODEX_MODEL_SETTING,
+        description: "Codex model for the interactive coordinator session when the Codex driver is selected.",
+        default_value: DEFAULT_COORDINATOR_CODEX_MODEL,
+        allowed_values: CODEX_COORDINATOR_MODEL_OPTIONS,
+        allows_custom: true,
+        validation: StringSettingValidation::CodexCoordinatorModel,
+    },
+    StringSettingSpec {
+        key: COORDINATOR_CODEX_EFFORT_SETTING,
+        description: "Reasoning effort level for the interactive coordinator session when the Codex driver is selected.",
+        default_value: DEFAULT_COORDINATOR_CODEX_EFFORT,
+        allowed_values: CODEX_COORDINATOR_EFFORT_OPTIONS,
         allows_custom: false,
         validation: StringSettingValidation::AllowedOptionsOnly,
     },
@@ -1293,6 +1329,89 @@ mod tests {
         let reloaded_offsite = reloaded.offsite_config().unwrap();
         assert!(reloaded_offsite.enabled);
         assert_eq!(reloaded_offsite.destination, Some(PathBuf::from("/mnt/sync")));
+    }
+
+    #[test]
+    fn coordinator_driver_and_codex_settings_default_validate_and_load_independently() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+
+        assert_eq!(
+            store.get_string(COORDINATOR_DRIVER_SETTING).as_deref(),
+            Some(COORDINATOR_DRIVER_CLAUDE)
+        );
+        assert_eq!(
+            store.get_string(COORDINATOR_CODEX_MODEL_SETTING).as_deref(),
+            Some(DEFAULT_COORDINATOR_CODEX_MODEL)
+        );
+        assert_eq!(
+            store.get_string(COORDINATOR_CODEX_EFFORT_SETTING).as_deref(),
+            Some(DEFAULT_COORDINATOR_CODEX_EFFORT)
+        );
+
+        // Changing Codex settings does not disturb Claude settings and vice versa.
+        store
+            .set_string(COORDINATOR_DRIVER_SETTING, COORDINATOR_DRIVER_CODEX)
+            .unwrap();
+        store
+            .set_string(COORDINATOR_CODEX_MODEL_SETTING, "gpt-6.2-sol")
+            .unwrap();
+        store.set_string(COORDINATOR_CODEX_EFFORT_SETTING, "high").unwrap();
+        store.set_string(COORDINATOR_MODEL_SETTING, "sonnet").unwrap();
+
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_DRIVER_SETTING).as_deref(),
+            Some(COORDINATOR_DRIVER_CODEX)
+        );
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_CODEX_MODEL_SETTING).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_CODEX_EFFORT_SETTING).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("sonnet")
+        );
+
+        // Invalid values are rejected without mutating memory or disk.
+        assert!(reloaded.set_string(COORDINATOR_DRIVER_SETTING, "grok").is_err());
+        assert!(reloaded.set_string(COORDINATOR_CODEX_MODEL_SETTING, "opus").is_err());
+        assert!(reloaded.set_string(COORDINATOR_CODEX_EFFORT_SETTING, "turbo").is_err());
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_DRIVER_SETTING).as_deref(),
+            Some(COORDINATOR_DRIVER_CODEX)
+        );
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_CODEX_MODEL_SETTING).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+
+        // Nested [coordinator] TOML with an invalid codex_model falls back per-key.
+        std::fs::write(
+            store.path(),
+            "[coordinator]\ndriver = 'codex'\ncodex_model = 'opus'\ncodex_effort = 'xhigh'\nmodel = 'fable'\n",
+        )
+        .unwrap();
+        store.load().unwrap();
+        assert_eq!(
+            store.get_string(COORDINATOR_DRIVER_SETTING).as_deref(),
+            Some(COORDINATOR_DRIVER_CODEX)
+        );
+        assert_eq!(
+            store.get_string(COORDINATOR_CODEX_MODEL_SETTING).as_deref(),
+            Some(DEFAULT_COORDINATOR_CODEX_MODEL)
+        );
+        assert_eq!(
+            store.get_string(COORDINATOR_CODEX_EFFORT_SETTING).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("fable"));
     }
 
     #[test]

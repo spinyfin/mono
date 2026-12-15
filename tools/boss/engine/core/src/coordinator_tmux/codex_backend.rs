@@ -46,14 +46,10 @@ pub(super) fn validate_selection(driver: CoordinatorDriver, ctx: Option<&chat::C
     Ok(())
 }
 
-pub(super) async fn prepare(
-    cwd: &Path,
-    generation: &Path,
-    ctx: Option<&chat::ChatLaunchContext>,
-) -> Result<PreparedCodex> {
-    let paths = match ctx.and_then(|ctx| ctx.codex_runtime.clone()) {
-        Some(paths) => paths,
-        None => CodexRuntimePaths {
+fn resolve_runtime_paths(ctx: Option<&chat::ChatLaunchContext>) -> Result<CodexRuntimePaths> {
+    match ctx.and_then(|ctx| ctx.codex_runtime.clone()) {
+        Some(paths) => Ok(paths),
+        None => Ok(CodexRuntimePaths {
             host: boss_engine_worker_bin::resolve_boss_agent_host_from_process()
                 .ok_or_else(|| anyhow!("packaged boss-agent-host is missing"))?,
             adapter: boss_engine_worker_bin::resolve_codex_agent_acp_from_process()
@@ -61,8 +57,40 @@ pub(super) async fn prepare(
             cli: boss_engine_worker_bin::resolve_codex_cli_from_process()
                 .ok_or_else(|| anyhow!("packaged coordinator codex-cli is missing"))?,
             auth_source: boss_codex_auth::resolve_operator_auth_path(),
-        },
-    };
+        }),
+    }
+}
+
+async fn probe_cli_version(cli: &Path) -> Result<String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(cli)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    ensure!(
+        output.status.success(),
+        "packaged codex-cli version probe failed: {}",
+        output.status
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .last()
+        .filter(|version| chat::parse_semver(version).is_some())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("packaged codex-cli returned an invalid version"))
+}
+
+/// Non-destructive preflight run before disturbing a running Claude session
+/// during a driver switch. Validates the `coordinator_codex` flag, packaged
+/// binaries, `AGENTS.md`, `codex-cli --version`, and operator Codex OAuth
+/// readiness (by snapshotting into a throwaway private directory without
+/// mutating the source auth file or creating a generation).
+pub(super) async fn preflight_target(cwd: &Path, ctx: Option<&chat::ChatLaunchContext>) -> Result<()> {
+    validate_selection(CoordinatorDriver::Codex, ctx)?;
+    let paths = resolve_runtime_paths(ctx)?;
     for (path, label) in [
         (&paths.host, "boss-agent-host"),
         (&paths.adapter, "codex-acp"),
@@ -74,25 +102,37 @@ pub(super) async fn prepare(
         cwd.join("AGENTS.md").is_file(),
         "Codex coordinator instructions AGENTS.md are not prepared"
     );
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(&paths.cli)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output(),
-    )
+    let _ = probe_cli_version(&paths.cli).await?;
+    let auth_source = paths.auth_source.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let scratch = tempfile::tempdir().context("creating temporary Codex preflight directory")?;
+        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700))?;
+        let _ = boss_codex_auth::snapshot_auth_into_codex_home(&auth_source, scratch.path())
+            .map_err(classify_snapshot_error)?;
+        Ok(())
+    })
     .await??;
+    Ok(())
+}
+
+pub(super) async fn prepare(
+    cwd: &Path,
+    generation: &Path,
+    ctx: Option<&chat::ChatLaunchContext>,
+) -> Result<PreparedCodex> {
+    let paths = resolve_runtime_paths(ctx)?;
+    for (path, label) in [
+        (&paths.host, "boss-agent-host"),
+        (&paths.adapter, "codex-acp"),
+        (&paths.cli, "codex-cli"),
+    ] {
+        chat::ensure_executable(path, label)?;
+    }
     ensure!(
-        output.status.success(),
-        "packaged codex-cli version probe failed: {}",
-        output.status
+        cwd.join("AGENTS.md").is_file(),
+        "Codex coordinator instructions AGENTS.md are not prepared"
     );
-    let version = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .last()
-        .filter(|version| chat::parse_semver(version).is_some())
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow!("packaged codex-cli returned an invalid version"))?;
+    let version = probe_cli_version(&paths.cli).await?;
     let home = generation.join("codex-home");
     fs::create_dir(&home).context("creating isolated coordinator CODEX_HOME")?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
