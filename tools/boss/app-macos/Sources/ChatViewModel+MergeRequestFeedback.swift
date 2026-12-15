@@ -6,6 +6,7 @@ private let mergeRequestLog = Logger(subsystem: "dev.spinyfin.bossmacapp", categ
 struct MergeRequestBaseline {
     let prURL: String?
     let intentID: String?
+    var startedAt: ContinuousClock.Instant = .now
 }
 
 enum MergeRequestDiagnostics {
@@ -18,6 +19,12 @@ enum MergeRequestDiagnostics {
 }
 
 extension ChatViewModel {
+    static let mergeReconciliationFlagName = "merge_request_state_reconciliation"
+
+    var mergeReconciliationEnabled: Bool {
+        featureFlags.first(where: { $0.name == Self.mergeReconciliationFlagName })?.enabled ?? true
+    }
+
     func failOutstandingMergeRequests(message: String) {
         navigator.pendingReadyMerge = nil
         var affected = mergingWhenReadyIDs.union(queuedMergeRevisionConfirmations.map(\.workItemID))
@@ -92,16 +99,20 @@ extension ChatViewModel {
     }
 
     /// A durable engine outcome also answers the local duplicate-send guard.
-    /// Keep the baseline through a timeout/disconnect so a later snapshot can
-    /// resolve that uncertainty. The previous intent or a rebound PR cannot do so.
+    /// Recovery evidence expires after two minutes so unrelated later intents
+    /// cannot answer an abandoned click.
     func reconcileMergeRequest(from task: WorkTask) {
-        guard let baseline = mergeRequestBaselines[task.id],
-              featureFlags.first(where: { $0.name == "merge_request_state_reconciliation" })?.enabled == true,
+        guard let baseline = mergeRequestBaselines[task.id] else { return }
+        guard baseline.startedAt.duration(to: .now) < .seconds(120) else {
+            mergeRequestBaselines.removeValue(forKey: task.id)
+            return
+        }
+        guard mergeReconciliationEnabled,
               let prURL = baseline.prURL, task.prURL == prURL else { return }
         let intentID = task.mergeIntent?.id
         let freshIntent = intentID.map { !$0.isEmpty && $0 != baseline.intentID } ?? false
         // Merged cards may no longer carry a standing intent at all.
-        guard freshIntent || task.mergeQueueState == "merged" else { return }
+        guard freshIntent || task.status == "done" else { return }
         MergeRequestDiagnostics.record("settled_from_intent", requestID: mergeRequestIDsByTaskID[task.id] ?? "",
                                        body: ["work_item_id": task.id, "intent_id": intentID ?? "merged"])
         let originatedInViewerWindow = mergeViewerPresentationIDsByTaskID[task.id] == reviewGuideViewerPresentationID

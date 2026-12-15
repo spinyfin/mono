@@ -55,7 +55,9 @@ extension ChatViewModel {
         guard !mergingWhenReadyIDs.contains(task.id) else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "request_in_flight"])
             recordMergeClick(for: task.id, outcome: "waiting for reply")
-            mergeErrorNoticesByTaskID[task.id] = "A merge request is still waiting for a reply. Boss will restore the control if it times out."
+            if !mergeReconciliationEnabled {
+                mergeErrorNoticesByTaskID[task.id] = "A merge request is still waiting for a reply. Boss will restore the control if it times out."
+            }
             return
         }
         // Consent outlives the RPC guard. Repeated attempts must not discard it.

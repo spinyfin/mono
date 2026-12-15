@@ -12,11 +12,13 @@ final class MergeRequestReconciliationTests: XCTestCase {
         model.mergeRequestStartedAt[task.id] = started
         model.mergeWhenReady(for: task)
         model.presentationUpdates.flush()
-        XCTAssertTrue(try XCTUnwrap(row.value?.mergeErrorMessage).contains("waiting for a reply"))
+        XCTAssertNil(row.value?.mergeErrorMessage)
+        model.applyEventForTest(.workItemUpdated(item: .chore(outcome(task)), revision: nil))
         model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: task.id, requestID: requestID,
                                                        prURL: task.prURL!, action: "merge_requested"))
         model.expireMergeRequest(for: task.id, startedAt: started)
-        model.clearMergeFeedback()
+        XCTAssertNil(model.mergeFeedbackNotice)
+        XCTAssertEqual(model.task(withID: task.id)?.mergePopoverStatus?.summary, "Merge: in queue")
         assertSettled(model, task, row)
     }
 
@@ -77,7 +79,7 @@ final class MergeRequestReconciliationTests: XCTestCase {
         model.applyEventForTest(.workItemUpdated(item: .chore(unrelated), revision: nil))
         model.presentationUpdates.flush()
         XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
-        XCTAssertNotNil(row.value?.mergeErrorMessage)
+        XCTAssertNil(row.value?.mergeErrorMessage)
         model.applyEventForTest(.workItemUpdated(item: .chore(outcome(task)), revision: nil))
         assertSettled(model, task, row)
     }
@@ -108,11 +110,33 @@ final class MergeRequestReconciliationTests: XCTestCase {
     }
 
     func testMergedCardSettlesPendingRequestAfterIntentLeavesProjection() {
-        let (model, task, row) = fixture()
+        let (model, task, _) = fixture()
         model.mergeWhenReady(for: task)
         var merged = task
-        merged.mergeQueueState = "merged"
+        merged.status = "done"
+        merged.mergeQueueState = nil
+        model.applyDoneMetadata(WorkDoneMetadata(selection: WorkDoneSelection(expanded: [])), productID: task.productID)
+        XCTAssertTrue(model.shouldOmitDoneTask(merged))
         model.applyEventForTest(.workItemUpdated(item: .chore(merged), revision: nil))
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains(task.id))
+        XCTAssertNil(model.mergeRequestBaselines[task.id])
+    }
+
+    func testExpiredRecoveryCannotSettleLaterIntent() throws {
+        let (model, task, _) = fixture()
+        model.mergeWhenReady(for: task)
+        model.expireMergeRequest(for: task.id, startedAt: try XCTUnwrap(model.mergeRequestStartedAt[task.id]))
+        model.mergeRequestBaselines[task.id]?.startedAt = .now - .seconds(121)
+        model.applyEventForTest(.workItemUpdated(item: .chore(outcome(task)), revision: nil))
+        XCTAssertNotNil(model.mergeErrorNoticesByTaskID[task.id])
+        XCTAssertNil(model.mergeRequestBaselines[task.id])
+    }
+
+    func testAbsentFlagUsesDefaultOn() {
+        let (model, task, row) = fixture()
+        model.featureFlags = []
+        model.mergeWhenReady(for: task)
+        model.applyEventForTest(.workItemUpdated(item: .chore(outcome(task)), revision: nil))
         assertSettled(model, task, row)
     }
 
@@ -141,7 +165,7 @@ final class MergeRequestReconciliationTests: XCTestCase {
     }
 
     private func flag(enabled: Bool) -> FeatureFlag {
-        FeatureFlag(name: "merge_request_state_reconciliation", description: "", category: "merge",
+        FeatureFlag(name: ChatViewModel.mergeReconciliationFlagName, description: "", category: "merge",
                     defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
     }
 

@@ -240,6 +240,7 @@ extension ChatViewModel {
             // updated task, so a second round-trip is unnecessary.
             let isChore: Bool
             if case .chore = item { isChore = true } else { isChore = false }
+            reconcileMergeRequest(from: updatedTask)
             if shouldOmitDoneTask(updatedTask) {
                 scheduleWorkTreeRefetch(productID: updatedTask.productID, flow: .itemRefetch)
             } else {

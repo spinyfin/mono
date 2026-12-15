@@ -395,6 +395,7 @@ extension ChatViewModel {
     }
 
     func applyDoneMetadata(_ metadata: WorkDoneMetadata, productID: String) {
+        for task in metadata.references { reconcileMergeRequest(from: task) }
         let previous = doneMetadataByProductID[productID]
         let referencesChanged = previous?.references != metadata.references
         let layoutChanged = referencesChanged || previous?.selection != metadata.selection

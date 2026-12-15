@@ -86,13 +86,17 @@ enum BossMergeRecoveryCapture {
 
     private static func applyIntentFixture(model: ChatViewModel, task: WorkTask, state: String) -> WorkTask {
         model.engine.onEvent = nil
-        model.featureFlags = [FeatureFlag(name: "merge_request_state_reconciliation", description: "",
+        model.featureFlags = [FeatureFlag(name: ChatViewModel.mergeReconciliationFlagName, description: "",
             category: "merge", defaultEnabled: true, enabled: state.hasSuffix("after"), capabilityPresent: nil)]
         model.engine.simulateConnectedForTesting = true
         model.mergeWhenReady(for: task)
         model.mergeWhenReady(for: task)
         if state.contains("timeout"), let started = model.mergeRequestStartedAt[task.id] {
             model.expireMergeRequest(for: task.id, startedAt: started)
+        }
+        if state.contains("pending") {
+            model.presentationUpdates.flush()
+            return task
         }
         var updated = task
         let ended = state.contains("ended")
