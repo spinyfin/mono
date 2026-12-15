@@ -575,9 +575,8 @@ fn compose_execution_prompt_body(
         // PRIMARY channel for the PR URL: an engine-owned artifact file the
         // worker writes (design: agent-driver abstraction §1.6 — file-based
         // StructuredOutput). Driver-agnostic: no transcript convention, no
-        // hook stream, just a path. The final-message line below stays as the
-        // Claude driver's fallback producer, and the `PostToolUse` capture of
-        // `gh pr create` stdout remains as its hook-derived one.
+        // hook stream, just a path. Legacy driver prose and `PostToolUse`
+        // capture remain compatibility readers; neither is a worker instruction.
         let pr_url_artifact = crate::structured_output::default_path_string(&execution.id, StructuredOutputKind::PrUrl);
         prompt.push_str("\nPublication context:\n");
         if let Some(pr_url) = existing_pr_url {
@@ -595,7 +594,7 @@ fn compose_execution_prompt_body(
             ));
         }
         prompt.push_str(&format!(
-            "- Record the PR URL in `{pr_url_artifact}` as `{{\"pr_url\": \"<the url>\"}}` (also exported as `$BOSS_PR_URL_OUTPUT`). This external artifact is the engine's primary URL channel; the final-response URL in the generated rules is its fallback.\n",
+            "- Record the PR URL in `{pr_url_artifact}` as `{{\"pr_url\": \"<the url>\"}}` (also exported as `$BOSS_PR_URL_OUTPUT`). This external artifact records the PR URL; it does not replace the terminal declaration below.\n",
         ));
         // Warn that PR creation is terminal — the engine reaps the worker
         // immediately after the PR is opened. Workers must finish everything

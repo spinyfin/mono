@@ -156,10 +156,12 @@ impl WorkerCompletionHandler {
         {
             // A boundary-only question still queued cannot be delivered
             // without the boundary; hand its strike back before re-asking.
-            self.drop_undelivered_declaration_ask(
+            if self.probe_queuer.clear_pending_turn_boundary_probes(
                 &execution.id,
                 "the driver reported no turn boundary; asking without one instead",
-            );
+            ) {
+                self.nudge_breaker.revert_undelivered(&execution.id);
+            }
             return self
                 .ask_stuck_run_without_boundary(execution, bound_pr_url, silent_secs, activity_at)
                 .await;

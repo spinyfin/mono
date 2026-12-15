@@ -466,7 +466,8 @@ impl BranchVerifier for StubBranchVerifier {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct RecordingProbeFlags {
     /// The pending nudge has been written and is waiting for its turn, rather
     /// than sitting in the queue, so it cannot be withdrawn.
@@ -476,6 +477,7 @@ struct RecordingProbeFlags {
     /// strike.
     hold_pending_turn_boundary: std::sync::atomic::AtomicBool,
     pending_turn_boundary: std::sync::atomic::AtomicBool,
+    pending_without_turn_boundary: std::sync::atomic::AtomicBool,
     /// When set, a question asked without a turn boundary is refused, as the
     /// adapter does while another probe is still queued or in flight.
     refuse_without_turn_boundary: std::sync::atomic::AtomicBool,
@@ -540,7 +542,37 @@ impl ProbeQueuer for RecordingProbeQueuer {
             return false;
         }
         self.queue_probe(run_id, text);
+        if matches!(self.nudge_delivery(run_id), NudgeDelivery::Pending { .. }) {
+            self.flags
+                .pending_without_turn_boundary
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         true
+    }
+
+    fn retry_probe_without_turn_boundary(&self, run_id: &str) {
+        if self
+            .flags
+            .pending_without_turn_boundary
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.deliver_calls.lock().unwrap().push(run_id.to_owned());
+            self.set_delivery(NudgeDelivery::Settled);
+        }
+    }
+
+    fn clear_pending_declaration_probes(&self, run_id: &str, reason: &str) -> bool {
+        let boundary = self.clear_pending_turn_boundary_probes(run_id, reason);
+        let without_boundary = self
+            .flags
+            .pending_without_turn_boundary
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if without_boundary {
+            self.set_delivery(NudgeDelivery::Withdrawn {
+                nudge_id: run_id.to_owned(),
+            });
+        }
+        boundary || without_boundary
     }
 
     fn has_pending_turn_boundary_probe(&self, _run_id: &str) -> bool {

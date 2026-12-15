@@ -779,7 +779,7 @@ pub fn spawn_loop(
             let effective_auto_reap_threshold_secs =
                 effective_auto_reap_threshold_secs(auto_reap_threshold_secs, feature_flags.as_deref());
             let before = live_states.snapshot();
-            let outcome = run_one_pass_with_terminal(
+            let outcome = run_one_pass_with_policy(
                 work_db.as_ref(),
                 live_states.as_ref(),
                 terminal_inspector.as_deref(),
@@ -790,9 +790,17 @@ pub fn spawn_loop(
                     hold_registry: hold_registry.as_ref(),
                     cube_client: cube_client.as_ref(),
                 },
-                StaleWorkerThresholds {
-                    stale_threshold_secs,
-                    auto_reap_threshold_secs: effective_auto_reap_threshold_secs,
+                StaleWorkerSweepPolicy {
+                    timing: StaleWorkerSweepTiming {
+                        thresholds: StaleWorkerThresholds {
+                            stale_threshold_secs,
+                            auto_reap_threshold_secs: effective_auto_reap_threshold_secs,
+                        },
+                        startup_grace_secs: STALE_GRACE_SECS,
+                    },
+                    preserve_undeclared: feature_flags
+                        .as_deref()
+                        .is_none_or(|flags| flags.is_enabled("run_done_stuck_run_backstop")),
                 },
             )
             .await;
@@ -883,6 +891,37 @@ pub async fn run_one_pass_with_terminal_and_grace(
     controls: StaleWorkerSweepControls<'_>,
     timing: StaleWorkerSweepTiming,
 ) -> StaleWorkerSweepOutcome {
+    run_one_pass_with_policy(
+        work_db,
+        live_states,
+        terminal_inspector,
+        coordinator,
+        dispatch_events,
+        controls,
+        StaleWorkerSweepPolicy {
+            timing,
+            preserve_undeclared: true,
+        },
+    )
+    .await
+}
+
+/// Per-pass policy keeps the emergency switch live without changing callers
+/// that use the default protection for parked undeclared workers.
+struct StaleWorkerSweepPolicy {
+    timing: StaleWorkerSweepTiming,
+    preserve_undeclared: bool,
+}
+
+async fn run_one_pass_with_policy(
+    work_db: &WorkDb,
+    live_states: &LiveWorkerStateRegistry,
+    terminal_inspector: Option<&dyn WorkerTerminalInspector>,
+    coordinator: Arc<ExecutionCoordinator>,
+    dispatch_events: &dyn DispatchEventSink,
+    controls: StaleWorkerSweepControls<'_>,
+    policy: StaleWorkerSweepPolicy,
+) -> StaleWorkerSweepOutcome {
     let StaleWorkerSweepControls {
         reaper,
         hold_registry,
@@ -895,7 +934,7 @@ pub async fn run_one_pass_with_terminal_and_grace(
                 auto_reap_threshold_secs,
             },
         startup_grace_secs,
-    } = timing;
+    } = policy.timing;
     let mut outcome = StaleWorkerSweepOutcome::default();
     let snapshot = live_states.snapshot();
 
@@ -928,6 +967,13 @@ pub async fn run_one_pass_with_terminal_and_grace(
         if execution.status.is_terminal() {
             live_states.mark_terminated(&state.run_id);
             resolve_stale_worker_attention_for_execution(work_db, &execution);
+            continue;
+        }
+
+        // Completion deliberately parks undeclared runs with their live pane
+        // and lease attached. Silence is expected while a human decides; it
+        // must not turn that park into an orphan and another dispatch.
+        if policy.preserve_undeclared && work_db.execution_run_undeclared(&state.run_id).unwrap_or(false) {
             continue;
         }
 

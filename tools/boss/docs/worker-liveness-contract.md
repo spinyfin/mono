@@ -410,7 +410,7 @@ all reset that clock. The engine queues `boss propose done` as a
 non-interrupting probe that the pane posture guard writes into a parked
 prompt or a buffering composer. Drivers that reject mid-turn input keep it
 queued for their next boundary. The ask is a normal strike on the declaration
-fingerprint only when queued; transient queue refusals are retried without a strike. The 20-minute idle-tool bound leaves time to ask and park before the stale sweep reaps at 30 minutes. Confirmed declaration asks can yield their reply slot to later questions without a Stop.
+fingerprint only when queued; transient queue refusals are retried without a strike. The 20-minute idle-tool bound leaves time to ask and park before the stale sweep can reap at 30 minutes. With the switch on, the stale sweep skips executions stamped `run_undeclared_at`, preserving the parked pane and lease until the park is lifted. Confirmed declaration asks can yield their reply slot to later questions without a Stop.
 If the driver sends nothing back within `NUDGE_DELIVERY_DEADLINE` (5 minutes),
 the question could not be queued or confirmed within that bound, or the breaker trips, the run parks in
 `waiting_human` with `run_undeclared_at` and a "Worker went silent without

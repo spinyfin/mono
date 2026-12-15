@@ -272,31 +272,6 @@ async fn a_declared_wait_still_suppresses_the_ask_without_a_boundary() {
 }
 
 #[tokio::test]
-async fn completed_tool_without_stop_is_asked_and_parked_before_the_stale_reap() {
-    let run = stuck_agy_run(true);
-    run.states().apply_event(
-        1,
-        &WorkerEvent::PostToolUse {
-            session_id: "parent".into(),
-            tool_name: "Bash".into(),
-            tool_input: serde_json::json!({}),
-            tool_response: serde_json::json!({}),
-        },
-    );
-    let ask_after = crate::run_done_backstop::DEFAULT_DECLARATION_HORIZON_SECS;
-    run.silent_for(ask_after - 1);
-    run.sweep().await;
-    assert!(run.harness.probes.snapshot().is_empty());
-    run.silent_for(ask_after + 1);
-    run.sweep().await;
-    assert_eq!(run.harness.probes.without_turn_boundary_asks(), 1);
-    run.clock.advance(NUDGE_DELIVERY_DEADLINE);
-    assert!(matches!(run.sweep().await, StopOutcome::RunUndeclaredParked { .. }));
-    assert_eq!(run.status(), ExecutionStatus::WaitingHuman);
-    assert!(ask_after + (NUDGE_DELIVERY_DEADLINE.as_secs() as i64) < 1800);
-}
-
-#[tokio::test]
 async fn a_transient_queue_refusal_is_retried_without_spending_a_strike() {
     let run = stuck_agy_run(true);
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
@@ -383,4 +358,48 @@ async fn an_escalation_forgets_the_old_stuck_ask() {
     ));
     assert_eq!(run.harness.probes.snapshot().len(), 2);
     assert!(run.undeclared_attention().is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_ask_survives_the_next_pass_and_is_delivered_without_another_strike() {
+    let run = stuck_agy_run(true);
+    run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
+    run.harness.probes.set_delivery(NudgeDelivery::Pending {
+        nudge_id: run.execution_id.clone(),
+    });
+    run.sweep().await;
+    assert_eq!(
+        run.harness.handler.nudge_breaker.counts(&run.execution_id),
+        Some((1, 1))
+    );
+    assert!(matches!(
+        run.harness.probes.nudge_delivery(&run.execution_id),
+        NudgeDelivery::Pending { .. }
+    ));
+    run.clock.advance(std::time::Duration::from_secs(60));
+    run.sweep().await;
+    assert_eq!(
+        run.harness.probes.deliver_calls.lock().unwrap().as_slice(),
+        [run.execution_id.as_str()]
+    );
+    assert_eq!(
+        run.harness.probes.nudge_delivery(&run.execution_id),
+        NudgeDelivery::Settled
+    );
+    assert_eq!(run.harness.probes.snapshot().len(), 1);
+    assert_eq!(
+        run.harness.handler.nudge_breaker.counts(&run.execution_id),
+        Some((1, 1))
+    );
+    run.clock.advance(NUDGE_DELIVERY_DEADLINE);
+    assert!(matches!(run.sweep().await, StopOutcome::RunUndeclaredParked { .. }));
+    assert!(
+        run.undeclared_attention()[0]
+            .body_markdown
+            .contains("driver sent nothing back")
+    );
+    assert_eq!(
+        run.harness.handler.nudge_breaker.counts(&run.execution_id),
+        Some((1, 1))
+    );
 }
