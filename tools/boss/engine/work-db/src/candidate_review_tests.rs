@@ -164,6 +164,45 @@ fn intake_keep_creates_no_task_or_execution() {
 }
 
 #[test]
+fn structured_candidate_review_records_the_digest_outcome() {
+    let (_dir, db, origin, _candidate_id, _product) = fixture();
+    let binding = claim(&db, &origin);
+    let outcome = boss_protocol::GatekeeperOutcome {
+        situation: "A follow-up candidate needs triage.".into(),
+        decision: "Keep the candidate for a later capability.".into(),
+        reason: "The work is coherent and still absent from the codebase.".into(),
+        actions: vec!["Kept [the candidate](https://example.com/candidates/candidate_1).".into()],
+    };
+    let detail = db
+        .resolve_structured_gatekeeper_event(
+            &binding,
+            &outcome,
+            GatekeeperResolution::CandidateReview {
+                verdict: Verdict::Keep,
+                reason: None,
+                question: None,
+            },
+        )
+        .unwrap();
+    let resolve_action = detail
+        .actions
+        .iter()
+        .find(|action| action.action_kind == boss_protocol::GatekeeperActionKind::ResolveEvent)
+        .expect("candidate review must record its resolution action");
+    let audit: serde_json::Value = serde_json::from_str(&resolve_action.detail_json).unwrap();
+    assert_eq!(audit["outcome"], serde_json::to_value(&outcome).unwrap());
+    assert_eq!(
+        detail.event.decision_summary.as_deref(),
+        Some(
+            "Keep the candidate for a later capability. — The work is coherent and still absent from the codebase.\n\
+             Situation: A follow-up candidate needs triage.\n\
+             Actions:\n\
+             - Kept [the candidate](https://example.com/candidates/candidate_1)."
+        )
+    );
+}
+
+#[test]
 fn reject_records_closed_reason_and_creates_no_task() {
     let (_dir, db, origin, candidate_id, product) = fixture();
     let before = task_count(&db, &product);

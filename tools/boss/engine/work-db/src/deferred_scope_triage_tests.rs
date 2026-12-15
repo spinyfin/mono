@@ -295,10 +295,7 @@ fn start_preserves_origin_dependency_then_dispatches() {
             },
         )
         .unwrap();
-    assert_eq!(
-        detail.event.decision_summary.as_deref(),
-        Some(format!("START: {}", outcome.summary()).as_str())
-    );
+    assert_eq!(detail.event.decision_summary, Some(outcome.summary()));
     assert_eq!(
         review_reason(&db, &task),
         "The parser change is independently useful and small."

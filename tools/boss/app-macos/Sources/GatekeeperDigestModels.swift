@@ -9,6 +9,13 @@ enum GatekeeperTriggerKind: Equatable, Hashable, Sendable {
     case declaredBlocked
     case liveBlocked
     case effortEscalation
+    case ciAmbiguousClassification
+    case ciFairTestJudgement
+    case ciExhaustedBudget
+    case followupProposals
+    case deferredScope
+    case candidateReview
+    case projectPlanReview
     case unknown(String)
 
     init(rawValue: String) {
@@ -18,6 +25,13 @@ enum GatekeeperTriggerKind: Equatable, Hashable, Sendable {
         case "declared_blocked": self = .declaredBlocked
         case "live_blocked": self = .liveBlocked
         case "effort_escalation": self = .effortEscalation
+        case "ci_ambiguous_classification": self = .ciAmbiguousClassification
+        case "ci_fair_test_judgement": self = .ciFairTestJudgement
+        case "ci_exhausted_budget": self = .ciExhaustedBudget
+        case "followup_proposals": self = .followupProposals
+        case "deferred_scope": self = .deferredScope
+        case "candidate_review": self = .candidateReview
+        case "project_plan_review": self = .projectPlanReview
         default: self = .unknown(rawValue)
         }
     }
@@ -29,6 +43,13 @@ enum GatekeeperTriggerKind: Equatable, Hashable, Sendable {
         case .declaredBlocked: return "declared_blocked"
         case .liveBlocked: return "live_blocked"
         case .effortEscalation: return "effort_escalation"
+        case .ciAmbiguousClassification: return "ci_ambiguous_classification"
+        case .ciFairTestJudgement: return "ci_fair_test_judgement"
+        case .ciExhaustedBudget: return "ci_exhausted_budget"
+        case .followupProposals: return "followup_proposals"
+        case .deferredScope: return "deferred_scope"
+        case .candidateReview: return "candidate_review"
+        case .projectPlanReview: return "project_plan_review"
         case .unknown(let raw): return raw
         }
     }
@@ -40,6 +61,13 @@ enum GatekeeperTriggerKind: Equatable, Hashable, Sendable {
         case .declaredBlocked: return "Declared blocked"
         case .liveBlocked: return "Live blocker"
         case .effortEscalation: return "Effort escalation"
+        case .ciAmbiguousClassification: return "CI failure classification"
+        case .ciFairTestJudgement: return "CI fair-test judgement"
+        case .ciExhaustedBudget: return "CI retry budget"
+        case .followupProposals: return "Follow-up proposals"
+        case .deferredScope: return "Deferred scope"
+        case .candidateReview: return "Candidate review"
+        case .projectPlanReview: return "Project plan review"
         case .unknown(let raw): return raw.replacingOccurrences(of: "_", with: " ")
         }
     }
@@ -808,6 +836,11 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
             )
         }
 
+        // Structured outcomes already present the raw summary; resolution-specific
+        // feedback, descriptions, and answers still belong in the inspector.
+        let rawSummary = GatekeeperOutcomePresentation.hasStructuredOutcome(in: action.detailJSON)
+            ? nil : nonEmpty(object["summary"] as? String)
+
         // Resolution actions carry `resolution: { outcome, ... }`.
         if let resolution = object["resolution"] as? [String: Any] {
             let outcome = resolution["outcome"] as? String
@@ -816,7 +849,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(object["summary"] as? String),
+                    summaryText: rawSummary,
                     rewrittenQuestionText: nonEmpty(resolution["text"] as? String),
                     rewrittenExplanation: nonEmpty(resolution["explanation"] as? String)
                 )
@@ -825,7 +858,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(object["summary"] as? String),
+                    summaryText: rawSummary,
                     rewrittenQuestionText: nonEmpty(question?["text"] as? String),
                     rewrittenExplanation: nonEmpty(question?["explanation"] as? String)
                 )
@@ -833,7 +866,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(resolution["feedback"] as? String) ?? nonEmpty(object["summary"] as? String),
+                    summaryText: nonEmpty(resolution["feedback"] as? String) ?? rawSummary,
                     rewrittenQuestionText: nil,
                     rewrittenExplanation: nil
                 )
@@ -841,14 +874,13 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
-                    summaryText: nonEmpty(resolution["description"] as? String) ?? nonEmpty(object["summary"] as? String),
+                    summaryText: nonEmpty(resolution["description"] as? String) ?? rawSummary,
                     rewrittenQuestionText: nil,
                     rewrittenExplanation: nil
                 )
             case "answer":
                 let answerText = describeAnswer(resolution["answer"])
-                let summary = nonEmpty(object["summary"] as? String)
-                let combined = [answerText, summary].compactMap { $0 }.joined(separator: " — ")
+                let combined = [answerText, rawSummary].compactMap { $0 }.joined(separator: " — ")
                 return GatekeeperActionDetailPresentation(
                     chipLabel: chipLabel,
                     systemImage: systemImage,
@@ -973,7 +1005,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
             return GatekeeperActionDetailPresentation(
                 chipLabel: chipLabel,
                 systemImage: systemImage,
-                summaryText: nonEmpty(object["summary"] as? String) ?? nonEmpty(object["reason"] as? String),
+                summaryText: rawSummary ?? nonEmpty(object["reason"] as? String),
                 rewrittenQuestionText: nil,
                 rewrittenExplanation: nil
             )
@@ -1028,10 +1060,7 @@ struct GatekeeperOutcomePresentation {
     }
 
     static func sections(_ summary: String, actionDetails: [String] = []) -> [Section] {
-        let outcome = actionDetails.reversed().compactMap { detail -> Outcome? in
-            guard let data = detail.data(using: .utf8) else { return nil }
-            return (try? JSONDecoder().decode(Resolution.self, from: data))?.outcome
-        }.first
+        let outcome = actionDetails.reversed().compactMap { decodeOutcome(from: $0) }.first
         guard let outcome else {
             return [Section(label: "", text: summary)]
         }
@@ -1040,5 +1069,16 @@ struct GatekeeperOutcomePresentation {
             Section(label: "Decision and reason", text: outcome.decision + "\n\n" + outcome.reason),
             Section(label: "Actions", text: outcome.actions.map { "- " + $0 }.joined(separator: "\n")),
         ]
+    }
+
+    /// True when an action carries the structured outcome. The inspector uses
+    /// this to avoid repeating the legacy summary text beside the same outcome.
+    static func hasStructuredOutcome(in actionDetail: String) -> Bool {
+        decodeOutcome(from: actionDetail) != nil
+    }
+
+    private static func decodeOutcome(from actionDetail: String) -> Outcome? {
+        guard let data = actionDetail.data(using: .utf8) else { return nil }
+        return (try? JSONDecoder().decode(Resolution.self, from: data))?.outcome
     }
 }

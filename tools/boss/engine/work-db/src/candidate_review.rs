@@ -626,6 +626,7 @@ pub(crate) fn resolve_in_tx(
     pending: &mut PendingEvents,
     event: &GatekeeperEvent,
     summary: &str,
+    outcome: Option<&boss_protocol::GatekeeperOutcome>,
     resolution: &boss_protocol::GatekeeperResolution,
 ) -> Result<(boss_protocol::GatekeeperActionKind, String, serde_json::Value)> {
     use boss_protocol::{GatekeeperActionKind as Action, GatekeeperResolution};
@@ -736,6 +737,9 @@ pub(crate) fn resolve_in_tx(
             question_id = Some(id);
         }
     }
+    let decision_summary = outcome
+        .map(boss_protocol::GatekeeperOutcome::summary)
+        .unwrap_or_else(|| format!("{}: {}", verdict.as_str(), summary.trim()));
     tx.execute(
         "UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3,
          result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
@@ -746,7 +750,7 @@ pub(crate) fn resolve_in_tx(
             } else {
                 "answered"
             },
-            format!("{}: {}", verdict.as_str(), summary.trim()),
+            decision_summary,
             question_id,
             now
         ],
@@ -763,6 +767,7 @@ pub(crate) fn resolve_in_tx(
             "verdict": verdict,
             "reason": reject_reason,
             "summary": summary.trim(),
+            "outcome": outcome,
             "question_id": question_id,
             "candidate_id": candidate.id,
         }),

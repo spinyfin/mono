@@ -12,7 +12,8 @@ import SwiftUI
 ///   --capture-gatekeeper-digest-scene=window \
 ///   --capture-to /tmp/gatekeeper-window.png
 /// ```
-/// Scenes: `window` (default, full window with expanded before/after event),
+/// Scenes: `resolutions` (plan review, push back, re-brief, and answer inspectors),
+/// `window` (default, full window with expanded before/after event),
 /// `window-collapsed` (full window with every event card collapsed),
 /// `popover` (titlebar button + summary popover), `degraded` (orange
 /// degraded-passthrough titlebar button + popover),
@@ -23,6 +24,7 @@ import SwiftUI
 enum BossGatekeeperDigestCapture {
     enum Scene: String {
         case window
+        case resolutions
         case windowCollapsed = "window-collapsed"
         case popover
         case degraded
@@ -73,7 +75,7 @@ enum BossGatekeeperDigestCapture {
             case .window, .windowCollapsed:
                 let expandedIDs: Set<String> = captureScene == .windowCollapsed
                     ? []
-                    : ["gk_forwarded_1", "gk_answered_1", "gk_pushback_1"]
+                    : ["gk_plan_review_1", "gk_forwarded_1", "gk_answered_1", "gk_pushback_1"]
                 rect = NSRect(x: 0, y: 0, width: 1020, height: captureScene == .windowCollapsed ? 1100 : 1500)
                 rootView = AnyView(
                     GatekeeperDigestWindow(
@@ -85,6 +87,9 @@ enum BossGatekeeperDigestCapture {
                     )
                     .environmentObject(model)
                 )
+            case .resolutions:
+                rect = NSRect(x: 0, y: 0, width: 680, height: 800)
+                rootView = AnyView(resolutionsScene(model: model, now: now))
             case .popover, .degraded:
                 rect = NSRect(x: 0, y: 0, width: 520, height: captureScene == .degraded ? 580 : 560)
                 rootView = AnyView(popoverScene(
@@ -131,6 +136,36 @@ enum BossGatekeeperDigestCapture {
                 }
             }
         }
+    }
+
+    private static func resolutionsScene(model: ChatViewModel, now: Date) -> some View {
+        let event = model.gatekeeperDigest.events[0].event
+        let resolutions = [
+            #"{"verdict":"approve"}"#,
+            #"{"resolution":{"outcome":"push_back","feedback":"Split the shared badge primitive into a prerequisite PR."}}"#,
+            #"{"resolution":{"outcome":"re_brief","description":"Use the driver coverage figures already included in the brief."}}"#,
+            #"{"resolution":{"outcome":"answer","answer":{"value":"Use the shared component"}}}"#,
+        ]
+        return VStack(alignment: .leading, spacing: 24) {
+            ForEach(Array(resolutions.enumerated()), id: \.offset) { index, resolution in
+                let detailJSON = String(resolution.dropLast()) + #", "summary":"Raw decision summary", "outcome":{"situation":"The worker needs guidance.","decision":"Proceed with the reviewed approach.","reason":"The path is clear.","actions":["Reviewed the request."]}}"#
+                let action = GatekeeperAction(
+                    id: "capture_resolution", gatekeeperEventID: event.id,
+                    actionKind: .resolveEvent, createdAt: event.createdAt,
+                    detailJSON: detailJSON, targetID: event.workItemID
+                )
+                Text(["Plan review", "Push back", "Re-brief", "Answer"][index]).font(.headline)
+                GatekeeperBeforeAfterInspector(
+                    detail: GatekeeperEventDetail(event: event, actions: [action]),
+                    workerInput: .parse(payloadJSON: "{}", triggerKind: .operatorQuestion),
+                    isLoadingDetail: false, detailError: nil, now: now,
+                    targetLabel: { _ in "Reviewed work" }, onRevealWorkItem: { _ in }
+                )
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private static func popoverScene(caption: String, model: ChatViewModel, now: Date) -> some View {
@@ -310,6 +345,22 @@ enum BossGatekeeperDigestCapture {
                 createdAt: "1796310000",
                 updatedAt: "1796394000",
                 shortID: 45
+            ),
+            WorkTask(
+                id: "task_plan_review",
+                productID: "prod_boss",
+                projectID: nil,
+                kind: "design",
+                name: "Design opencode-on-Bedrock worker integration",
+                description: "",
+                status: "in_review",
+                priority: "high",
+                ordinal: 5,
+                prURL: "https://github.com/spinyfin/mono/pull/4915",
+                deletedAt: nil,
+                createdAt: "1796310000",
+                updatedAt: "1796395000",
+                shortID: 46
             ),
         ]
         model.choresByProductID["prod_checkleft"] = [
@@ -491,7 +542,40 @@ enum BossGatekeeperDigestCapture {
             ]
         )
 
-        var events: [GatekeeperEventDetail] = [forwardedEvent, answeredBriefEvent, pushedBackEvent]
+        let planReviewEvent = GatekeeperEventDetail(
+            event: GatekeeperEvent(
+                id: "gk_plan_review_1",
+                workItemID: "task_plan_review",
+                productID: "prod_boss",
+                executionID: "exec_plan_review",
+                createdAt: String(epoch - 1020),
+                originalPayloadJSON: "{\"design_task_id\":\"task_plan_review\",\"review_round\":1,\"max_rounds\":3}",
+                state: .resolved,
+                taskDescriptionSHA256: "sha_plan",
+                taskSnapshotUpdatedAt: String(epoch - 1100),
+                triggerKind: .projectPlanReview,
+                decisionSummary: "Approved plan (round 1 of 3) — The rows and deliverables match the design, with every row landing in spinyfin/mono at about 18 files or fewer.\nSituation: The opencode-on-Bedrock design worker resubmitted the plan after addressing the prior findings.\nActions:\n- Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915) and approved it.",
+                disposition: .answered,
+                operatorQuestionID: nil,
+                proposalID: "prp_plan",
+                resolvedAt: String(epoch - 960),
+                resultQuestionID: nil,
+                startedAt: String(epoch - 1010),
+                statusLabel: nil
+            ),
+            actions: [
+                GatekeeperAction(
+                    id: "gka_plan_resolve",
+                    gatekeeperEventID: "gk_plan_review_1",
+                    actionKind: .resolveEvent,
+                    createdAt: String(epoch - 960),
+                    detailJSON: "{\"verdict\":\"approve\",\"review_status\":\"approved\",\"review_round\":1,\"max_rounds\":3,\"escalated\":false,\"cap_hit\":false,\"design_task_id\":\"task_plan_review\",\"target_work_item_id\":\"task_plan_review\",\"findings\":[],\"summary\":\"Approve the plan. — The rows and deliverables match the design, with every row landing in spinyfin/mono at about 18 files or fewer.\\nSituation: The opencode-on-Bedrock design worker resubmitted the plan after addressing the prior findings.\\nActions:\\n- Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915) and approved it.\",\"outcome\":{\"situation\":\"The opencode-on-Bedrock design worker resubmitted the plan after addressing the prior findings.\",\"decision\":\"Approved plan (round 1 of 3)\",\"reason\":\"The rows and deliverables match the design, with every row landing in spinyfin/mono at about 18 files or fewer.\",\"actions\":[\"Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915) and approved it.\"]},\"question_id\":null}",
+                    targetID: "task_plan_review"
+                ),
+            ]
+        )
+
+        var events: [GatekeeperEventDetail] = [planReviewEvent, forwardedEvent, answeredBriefEvent, pushedBackEvent]
 
         if scene == .degraded {
             let passthroughEvent = GatekeeperEventDetail(
@@ -605,7 +689,7 @@ enum BossGatekeeperDigestCapture {
             ownerPendingCount = 0
         case .degraded:
             ownerPendingCount = 1
-        case .window, .windowCollapsed, .popover, .titlebarPending, .titlebarStates:
+        case .window, .windowCollapsed, .resolutions, .popover, .titlebarPending, .titlebarStates:
             ownerPendingCount = 2
         }
         model.gatekeeperDigest = GatekeeperDigest(

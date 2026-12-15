@@ -22,6 +22,72 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertEqual(GatekeeperOutcomePresentation.sections(summary, actionDetails: [#"{"summary":"Old resolution"}"#]), [.init(label: "", text: summary)])
     }
 
+    func testPlanReviewOutcomeUsesTheSharedStructuredLayout() {
+        let actionDetail = #"{"verdict":"approve","review_round":1,"max_rounds":3,"summary":"Approve the plan. — Checked capability boundaries.","outcome":{"situation":"The design worker resubmitted a mechanically valid plan.","decision":"Approved plan (round 1 of 3)","reason":"Every row is independently reviewable and lands in a leaseable repository.","actions":["Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915).","Approved the stored plan."]}}"#
+        let sections = GatekeeperOutcomePresentation.sections(
+            "approve (round 1/3): Approve the plan.",
+            actionDetails: [actionDetail]
+        )
+        XCTAssertEqual(sections.map(\.label), ["Situation", "Decision and reason", "Actions"])
+        XCTAssertEqual(sections.map(\.text), [
+            "The design worker resubmitted a mechanically valid plan.",
+            "Approved plan (round 1 of 3)\n\nEvery row is independently reviewable and lands in a leaseable repository.",
+            "- Checked the [latest commits](https://github.com/spinyfin/mono/pull/4915).\n- Approved the stored plan.",
+        ])
+        XCTAssertTrue(GatekeeperOutcomePresentation.hasStructuredOutcome(in: actionDetail))
+        XCTAssertFalse(GatekeeperOutcomePresentation.hasStructuredOutcome(in: #"{"summary":"legacy"}"#))
+    }
+
+    func testStructuredResolutionPreservesContentWithoutRawSummary() throws {
+        let cases: [(String, [String: Any]?, String?)] = [
+            ("plan review", nil, nil),
+            ("push back", ["outcome": "push_back", "feedback": "Split the badge into a prerequisite."], "Split the badge into a prerequisite."),
+            ("re-brief", ["outcome": "re_brief", "description": "Use the coverage figures in the brief."], "Use the coverage figures in the brief."),
+            ("answer", ["outcome": "answer", "answer": ["value": "Yes"]], "Answered: Yes"),
+            ("empty feedback", ["outcome": "push_back", "feedback": ""], nil),
+            ("empty description", ["outcome": "re_brief", "description": ""], nil),
+            ("missing answer", ["outcome": "answer"], nil),
+        ]
+        for (name, resolution, expected) in cases {
+            for structured in [false, true] {
+                var object: [String: Any] = ["summary": "Raw decision summary"]
+                object["resolution"] = resolution
+                if structured {
+                    object["outcome"] = ["situation": "A worker needs guidance.", "decision": "Proceed.", "reason": "The path is clear.", "actions": ["Reviewed the request."]]
+                }
+                let data = try JSONSerialization.data(withJSONObject: object)
+                let action = GatekeeperAction(
+                    id: "action_resolution", gatekeeperEventID: "event_resolution",
+                    actionKind: .resolveEvent, createdAt: "1",
+                    detailJSON: String(decoding: data, as: UTF8.self), targetID: "task_resolution"
+                )
+                let legacy = name == "answer" ? "Answered: Yes — Raw decision summary" : expected ?? "Raw decision summary"
+                XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: action).summaryText,
+                               structured ? expected : legacy, "\(name), structured=\(structured)")
+            }
+        }
+    }
+
+    func testCandidateReviewOutcomeUsesTheSharedStructuredLayout() {
+        let actionDetail = #"{"verdict":"keep","summary":"KEEP: Keep the parser repair.","outcome":{"situation":"A follow-up candidate needs triage.","decision":"Keep the candidate for a later capability.","reason":"The work is coherent and still absent from the codebase.","actions":["Kept [the candidate](https://example.com/candidates/candidate_1)."]}}"#
+        let sections = GatekeeperOutcomePresentation.sections(
+            "KEEP: Keep the parser repair.",
+            actionDetails: [actionDetail]
+        )
+        XCTAssertEqual(sections.map(\.label), ["Situation", "Decision and reason", "Actions"])
+        XCTAssertEqual(sections.map(\.text), [
+            "A follow-up candidate needs triage.",
+            "Keep the candidate for a later capability.\n\nThe work is coherent and still absent from the codebase.",
+            "- Kept [the candidate](https://example.com/candidates/candidate_1).",
+        ])
+    }
+
+    func testProjectPlanReviewTriggerUsesReadableLabel() {
+        let trigger = GatekeeperTriggerKind(rawValue: "project_plan_review")
+        XCTAssertEqual(trigger, .projectPlanReview)
+        XCTAssertEqual(trigger.displayLabel, "Project plan review")
+    }
+
     func testFiledBugNamesItsTargetAndNavigatesToBossFromAnotherProduct() {
         let base = makeDetail(id: "gk_bug", createdAt: 1, disposition: .answered)
         let action = GatekeeperAction(

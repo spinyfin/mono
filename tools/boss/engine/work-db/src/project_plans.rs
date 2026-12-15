@@ -15,9 +15,10 @@ use crate::gatekeeper_guard::{ACTOR, refuse};
 use crate::review_retry::{MAX_REVIEW_ATTEMPTS, QUESTION_KIND_WORKER, insert_open_yes_no_question, retry_allowed};
 use boss_protocol::{
     DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, GatekeeperActionKind, GatekeeperEvent, GatekeeperEventState,
-    GatekeeperRefusal, GatekeeperResolution, GatekeeperTriggerKind, OperatorAnswerType, OperatorQuestion, ProjectPlan,
-    ProjectPlanEditorialReview, ProjectPlanExistingTask, ProjectPlanProposalPayload, ProjectPlanRecord,
-    ProjectPlanReviewRound, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanValidationContext,
+    GatekeeperOutcome, GatekeeperRefusal, GatekeeperResolution, GatekeeperTriggerKind, OperatorAnswerType,
+    OperatorQuestion, ProjectPlan, ProjectPlanEditorialReview, ProjectPlanExistingTask, ProjectPlanProposalPayload,
+    ProjectPlanRecord, ProjectPlanReviewRound, ProjectPlanReviewStatus, ProjectPlanReviewVerdict,
+    ProjectPlanValidationContext,
 };
 
 pub(super) const MIGRATION_ID: &str = "20261211_2132_project_plan_proposals";
@@ -1653,6 +1654,7 @@ pub(crate) fn resolve_project_plan_review_in_tx(
     pending: &mut PendingEvents,
     event: &GatekeeperEvent,
     summary: &str,
+    outcome: Option<&GatekeeperOutcome>,
     resolution: &GatekeeperResolution,
 ) -> Result<(GatekeeperActionKind, String, serde_json::Value)> {
     let GatekeeperResolution::ProjectPlanReview {
@@ -1752,6 +1754,23 @@ pub(crate) fn resolve_project_plan_review_in_tx(
     let closed_design_changes = *verdict == ProjectPlanReviewVerdict::RequestChanges && design_is_closed;
     let escalate = *verdict == ProjectPlanReviewVerdict::Escalate || cap_hit || closed_design_changes;
 
+    // The digest renders the coordinator's structured outcome. Give the
+    // decision line the same explicit verdict/round wording for every plan
+    // review, rather than leaking the CLI's `verdict.as_str()` slug.
+    let verdict_label = if escalate {
+        "Escalated plan"
+    } else {
+        match verdict {
+            ProjectPlanReviewVerdict::Approve => "Approved plan",
+            ProjectPlanReviewVerdict::RequestChanges => "Requested plan changes",
+            ProjectPlanReviewVerdict::Escalate => "Escalated plan",
+        }
+    };
+    let structured_outcome = outcome.map(|outcome| GatekeeperOutcome {
+        decision: format!("{verdict_label} (round {review_round} of {max_rounds})"),
+        ..outcome.clone()
+    });
+
     let now = now_string();
     let mut history = stored.review.history.clone();
     history.push(
@@ -1847,7 +1866,9 @@ pub(crate) fn resolve_project_plan_review_in_tx(
         ],
     )?;
 
-    let decision_summary = if cap_hit {
+    let decision_summary = if let Some(outcome) = &structured_outcome {
+        outcome.summary()
+    } else if cap_hit {
         format!(
             "request_changes (round {review_round}/{max_rounds}, cap hit -> escalated): {}",
             summary.trim()
@@ -1889,6 +1910,7 @@ pub(crate) fn resolve_project_plan_review_in_tx(
             "submitted_execution_id": stored.submitted_execution_id,
             "findings": findings,
             "summary": summary.trim(),
+            "outcome": structured_outcome,
             "question_id": question_id,
         }),
     ))
