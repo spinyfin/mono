@@ -229,7 +229,12 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
             var report = TokenUsageCapture.agy3pFixtureReport()
             report.bucketWidth = .hour
             report.bucketSecs = 3600
-            let cells = report.buckets[0].cells
+            var cells = report.buckets[0].cells
+            if count > 1 {
+                for index in cells.indices {
+                    cells[index].ratios.usdPerRun = cells[index].measurement.estimatedUsd.map { $0 / 2 }
+                }
+            }
             report.buckets = (0..<count).map { index in
                 UsageBucket(startEpochS: report.sinceEpochS + Int64(index) * 3600, cells: cells)
             }
