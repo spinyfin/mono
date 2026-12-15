@@ -46,14 +46,7 @@ pub struct BlockedPrSweepOutcome {
 }
 
 /// Diagnose every Review-lane card with a bound PR.
-///
-/// `review_fanout_enabled` is whether review-batch fanout is on, which
-/// decides whether a failed review batch will be replaced.
-pub async fn run_one_pass(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    review_fanout_enabled: bool,
-) -> BlockedPrSweepOutcome {
+pub async fn run_one_pass(work_db: &WorkDb, publisher: &dyn ExecutionPublisher) -> BlockedPrSweepOutcome {
     let mut outcome = BlockedPrSweepOutcome::default();
     let candidates = match work_db.list_blocked_pr_sweep_candidates() {
         Ok(rows) => rows,
@@ -63,7 +56,7 @@ pub async fn run_one_pass(
         }
     };
     for candidate in &candidates {
-        diagnose_one(work_db, publisher, candidate, review_fanout_enabled, &mut outcome).await;
+        diagnose_one(work_db, publisher, candidate, &mut outcome).await;
     }
     // A diagnosis only describes a card the sweep still examines; one that
     // left review ownership (a fix run resumed it, it merged, it was
@@ -100,11 +93,10 @@ pub async fn diagnose_one(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
-    review_fanout_enabled: bool,
     outcome: &mut BlockedPrSweepOutcome,
 ) {
     outcome.examined += 1;
-    let (facts, head_sha) = match work_db.blocked_pr_facts(&candidate.work_item_id, review_fanout_enabled) {
+    let (facts, head_sha) = match work_db.blocked_pr_facts(&candidate.work_item_id) {
         Ok(v) => v,
         Err(err) => {
             tracing::warn!(work_item_id = %candidate.work_item_id, ?err, "blocked-pr sweep: failed to gather facts");
@@ -307,13 +299,13 @@ mod tests {
         let publisher = Arc::new(RecordingPublisher::default());
         let c = in_review_chore(&db, "healthy");
 
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.examined, 1);
         assert_eq!(outcome.diagnosed, 0);
         assert!(task(&db, &c.work_item_id).review_blocked_reason.is_none());
 
         set_ci_failing(&db, &c.work_item_id);
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.diagnosed, 1);
         let t = task(&db, &c.work_item_id);
         assert_eq!(t.review_blocked_category.as_deref(), Some("ci_failing_no_remediation"));
@@ -343,7 +335,7 @@ mod tests {
         assert_eq!(journaled(&db), 1);
 
         // Unchanged facts: no second publish, and nothing journaled.
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.diagnosed, 0);
         assert_eq!(journaled(&db), 1);
 
@@ -354,7 +346,7 @@ mod tests {
                 [&c.work_item_id],
             )
             .unwrap();
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.cleared, 1);
         assert_eq!(journaled(&db), 2, "clearing the reason is journaled too");
         assert!(task(&db, &c.work_item_id).review_blocked_reason.is_none());
@@ -386,7 +378,7 @@ mod tests {
         };
         db.record_pr_blocked_remediation(row(REMEDIATION_OUTCOME_RETRIED, "1/2 upstream_unavailable: HTTP 504"))
             .unwrap();
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         let t = task(&db, &c.work_item_id);
         assert_eq!(t.review_blocked_category.as_deref(), Some("ci_transient_retrying"));
         assert_eq!(
@@ -396,7 +388,7 @@ mod tests {
 
         db.record_pr_blocked_remediation(row(REMEDIATION_OUTCOME_BUDGET_EXHAUSTED, "2/2 declined"))
             .unwrap();
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.needs_human, 1);
         let t = task(&db, &c.work_item_id);
         assert_eq!(t.review_blocked_category.as_deref(), Some("ci_transient_exhausted"));
@@ -410,7 +402,7 @@ mod tests {
         // A ledger row for another head does not leak onto this one.
         let c2 = in_review_chore(&db, "other-head");
         set_ci_failing(&db, &c2.work_item_id);
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(
             task(&db, &c2.work_item_id).review_blocked_category.as_deref(),
             Some("ci_failing_no_remediation")
@@ -446,7 +438,7 @@ mod tests {
             .unwrap();
         drop(conn);
 
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.redispatched, 1, "{outcome:?}");
         let t = task(&db, &c.work_item_id);
         assert_eq!(t.review_blocked_category.as_deref(), Some("revision_dead"));
@@ -482,7 +474,7 @@ mod tests {
 
         // With a live execution the revision is no longer dead: the card
         // moves to In Revision and the reason is cleared.
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.redispatched, 0);
         assert_eq!(outcome.cleared, 1);
         assert!(task(&db, &c.work_item_id).review_blocked_reason.is_none());
@@ -507,28 +499,28 @@ mod tests {
         let publisher = Arc::new(RecordingPublisher::default());
         let c = in_review_chore(&db, "batch-head");
         insert_batch(&db, "b-old", &c.work_item_id, "head-0", "failed", 2);
-        let (facts, _) = db.blocked_pr_facts(&c.work_item_id, true).unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         assert!(
             facts.review.latest_pre_merge_batch.is_none(),
             "a failed batch for an earlier head is not the current head's batch"
         );
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         assert!(task(&db, &c.work_item_id).review_blocked_reason.is_none());
 
         insert_batch(&db, "b-new", &c.work_item_id, "head-1", "failed", 1);
-        let (facts, _) = db.blocked_pr_facts(&c.work_item_id, true).unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         let batch = facts.review.latest_pre_merge_batch.unwrap();
         assert_eq!((batch.status.as_str(), batch.generation), ("failed", 1));
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(
             task(&db, &c.work_item_id).review_blocked_category.as_deref(),
             Some("review_readmission_pending")
         );
-        run_one_pass(&db, publisher.as_ref(), false).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(
             task(&db, &c.work_item_id).review_blocked_category.as_deref(),
-            Some("review_unreviewed_after_reap"),
-            "with fanout off no replacement is coming"
+            Some("review_readmission_pending"),
+            "batch admission remains available on subsequent passes"
         );
     }
 
@@ -562,13 +554,13 @@ mod tests {
                 .unwrap();
         };
         end_run(60);
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.redispatched, 0, "{outcome:?}");
         let reason = task(&db, &c.work_item_id).review_blocked_reason.unwrap_or_default();
         assert!(reason.contains("waiting for orphan recovery"), "{reason}");
 
         end_run(3600);
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         let reason = task(&db, &c.work_item_id).review_blocked_reason.unwrap_or_default();
         assert!(reason.contains("orphan recovery did not re-dispatch"), "{reason}");
     }
@@ -595,7 +587,7 @@ mod tests {
         // reservation counts like a finished request.
         ledger_row("head-1", "rev_a", REMEDIATION_OUTCOME_REQUESTED);
         ledger_row("head-1", "rev_b", REMEDIATION_OUTCOME_PENDING);
-        let (facts, _) = db.blocked_pr_facts(&c.work_item_id, true).unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         assert_eq!(facts.head_redispatches_used, 2);
         // A different head starts over.
         db.connect()
@@ -605,7 +597,7 @@ mod tests {
                 [&c.work_item_id],
             )
             .unwrap();
-        let (facts, _) = db.blocked_pr_facts(&c.work_item_id, true).unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         assert_eq!(facts.head_redispatches_used, 0);
     }
 
@@ -620,7 +612,7 @@ mod tests {
                 [&c.work_item_id],
             )
             .unwrap();
-        let (facts, _) = db.blocked_pr_facts(&c.work_item_id, true).unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         assert_eq!(facts.review.review_required_state.as_deref(), Some("required"));
         assert!(facts.review.head_known && facts.review.head_verdict.is_none());
     }
@@ -678,7 +670,7 @@ mod tests {
             candidates.iter().any(|x| x.work_item_id == c.work_item_id),
             "an active root with a live reviewer is swept"
         );
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         let t = task(&db, &c.work_item_id);
         assert_eq!(t.review_blocked_category.as_deref(), Some("review_reviewer_stalled"));
         let reason = t.review_blocked_reason.unwrap();
@@ -701,7 +693,7 @@ mod tests {
                     rusqlite::params![c.work_item_id, human],
                 )
                 .unwrap();
-            run_one_pass(&db, publisher.as_ref(), true).await;
+            run_one_pass(&db, publisher.as_ref()).await;
             let reason = task(&db, &c.work_item_id).review_blocked_category;
             // Nothing owes this card a review yet, so only the human gate speaks.
             assert_eq!(
@@ -726,7 +718,7 @@ mod tests {
                     rusqlite::params![c.work_item_id, human],
                 )
                 .unwrap();
-            run_one_pass(&db, publisher.as_ref(), true).await;
+            run_one_pass(&db, publisher.as_ref()).await;
             assert_eq!(
                 task(&db, &c.work_item_id).review_blocked_category.as_deref(),
                 Some("review_not_admitted"),
@@ -762,16 +754,16 @@ mod tests {
             )
             .unwrap();
         // Live successor: the revision owns the findings.
-        let (facts, _) = db.blocked_pr_facts(&c.work_item_id, true).unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         assert!(facts.review.head_verdict.unwrap().has_successor_revision);
         // Archived without delivering: nothing owns them any more.
         db.connect()
             .unwrap()
             .execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&revision.id])
             .unwrap();
-        let (facts, _) = db.blocked_pr_facts(&c.work_item_id, true).unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         assert!(!facts.review.head_verdict.unwrap().has_successor_revision);
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(
             task(&db, &c.work_item_id).review_blocked_category.as_deref(),
             Some("review_findings_unaddressed")
@@ -869,7 +861,7 @@ mod tests {
                 [&c.work_item_id],
             )
             .unwrap();
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         let t = task(&db, &c.work_item_id);
         assert_eq!(t.review_blocked_category.as_deref(), Some("review_not_admitted"));
         assert!(
@@ -886,7 +878,7 @@ mod tests {
         let c = in_review_chore(&db, "held-reaped");
         hold_active(&db, &c.work_item_id);
         insert_batch(&db, "b-dead", &c.work_item_id, "head-1", "failed", 2);
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         let t = task(&db, &c.work_item_id);
         assert_eq!(
             t.review_blocked_category.as_deref(),
@@ -908,7 +900,7 @@ mod tests {
         insert_batch(&db, "b-first", &c.work_item_id, "head-1", "collecting", 1);
         insert_execution(&db, "pr_review_first", &c.work_item_id, "pr_review", "claimed", 45 * 60);
         insert_member(&db, "m_first", "b-first", "pr_review_first", 1);
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         let t = task(&db, &c.work_item_id);
         assert_eq!(t.review_blocked_category.as_deref(), Some("review_reviewer_stalled"));
         assert!(t.review_blocked_reason.unwrap().contains("45m"));
@@ -924,8 +916,8 @@ mod tests {
         insert_execution(&db, "pr_review_stuck", &c.work_item_id, "pr_review", "claimed", 45 * 60);
         insert_member(&db, "m_stuck", "b-live", "pr_review_stuck", 1);
 
-        run_one_pass(&db, publisher.as_ref(), true).await;
-        run_one_pass(&db, publisher.as_ref(), true).await;
+        run_one_pass(&db, publisher.as_ref()).await;
+        run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(
             task(&db, &c.work_item_id).review_blocked_category.as_deref(),
             Some("review_reviewer_stalled"),
@@ -938,7 +930,7 @@ mod tests {
             task(&db, &c.work_item_id).review_blocked_reason.is_none(),
             "the Doing card stops showing the review reason immediately"
         );
-        let outcome = run_one_pass(&db, publisher.as_ref(), true).await;
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
         assert_eq!(outcome.cleared, 1);
         assert!(db.pr_blocked_diagnosis(&c.work_item_id).unwrap().is_none());
         assert!(

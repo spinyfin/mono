@@ -334,6 +334,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: bg_coordinator::migrate,
         },
         Migration {
+            id: blocked_pr::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: blocked_pr::migrate,
+        },
+        Migration {
             id: "20261210_0817_board_doc_pointer_index".into(),
             legacy_version: None,
             apply: |conn| {
@@ -343,11 +348,6 @@ pub(super) fn all() -> Vec<Migration> {
                 )?;
                 Ok(())
             },
-        },
-        Migration {
-            id: blocked_pr::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: blocked_pr::migrate,
         },
         Migration {
             id: "20261118_0918_board_runtime_epoch_run_finished".into(),

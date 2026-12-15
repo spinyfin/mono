@@ -1353,7 +1353,7 @@ pub async fn run_one_pass_tracked(
     // Last, after every lifecycle transition above has written its state:
     // say WHY each Review-lane card that is still blocked or stalled is so,
     // and re-kick the one path that has no owner (a dead revision).
-    let blocked = crate::blocked_pr_sweep::run_one_pass(work_db, publisher, skip_unbatched_review_holds).await;
+    let blocked = crate::blocked_pr_sweep::run_one_pass(work_db, publisher).await;
     outcome.blocked_pr_diagnosed = blocked.diagnosed;
     outcome.blocked_pr_redispatched = blocked.redispatched;
     trace.end();

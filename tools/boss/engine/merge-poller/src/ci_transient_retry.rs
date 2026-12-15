@@ -701,6 +701,7 @@ INFO: Build completed, 1 test FAILED, 2012 total actions
             logs.insert(job.id.clone(), log.to_owned());
             Self {
                 build: BuildkiteBuild {
+                    commit: String::new(),
                     number: 21619,
                     branch: branch.to_owned(),
                     state: "failed".to_owned(),
@@ -1257,7 +1258,7 @@ INFO: Build completed, 1 test FAILED, 2012 total actions
     }
 
     #[tokio::test]
-    async fn a_broken_retry_tip_is_not_in_flight_and_the_fix_path_runs() {
+    async fn terminal_retry_tips_are_classified_before_taking_the_fix_path() {
         for state in ["broken", "skipped", "waiting_failed", "blocked", "expired"] {
             let (_dir, db) = open_db();
             let pr = "https://github.com/foo/bar/pull/521";
@@ -1276,6 +1277,25 @@ INFO: Build completed, 1 test FAILED, 2012 total actions
                 &checks_failure(),
             )
             .await;
+            if state == "expired" {
+                // The shared classifier treats expiry itself as positive
+                // agent-loss evidence, even when the job never wrote a log.
+                assert!(matches!(outcome, TransientOutcome::Handled { .. }), "{outcome:?}");
+                assert_eq!(*bk.retried.lock().unwrap(), vec![RETRY_JOB.to_owned()]);
+                let rows = ledger(&db, &chore, "head-521");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].outcome, REMEDIATION_OUTCOME_RETRIED);
+                assert!(rows[0].signal.contains("job expired"));
+                assert!(
+                    rows[0]
+                        .detail
+                        .as_deref()
+                        .unwrap()
+                        .contains("buildkite job state=expired")
+                );
+                assert!(db.active_ci_remediation_for_work_item(&chore).unwrap().is_none());
+                continue;
+            }
             assert!(
                 matches!(outcome, TransientOutcome::NotApplicable { .. }),
                 "{state}: {outcome:?}"

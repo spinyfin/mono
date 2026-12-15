@@ -352,14 +352,7 @@ impl WorkDb {
 
     /// Gather everything `boss_blocked_pr_diagnosis::diagnose` needs about
     /// one card. Also returns the PR head SHA the facts were keyed on.
-    ///
-    /// `review_fanout_enabled` says whether a failed review batch is replaced
-    /// by batch admission (the reason text differs when it is not).
-    pub fn blocked_pr_facts(
-        &self,
-        work_item_id: &str,
-        review_fanout_enabled: bool,
-    ) -> Result<(BlockedFacts, Option<String>)> {
+    pub fn blocked_pr_facts(&self, work_item_id: &str) -> Result<(BlockedFacts, Option<String>)> {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         // The raw row reads hold the one shared connection guard, so they are
         // scoped: every `self.*` helper below (`count_pr_blocked_remediations`,
@@ -375,7 +368,7 @@ impl WorkDb {
                 &REDISPATCH_BUDGET_OUTCOMES,
             )?;
         }
-        self.blocked_pr_facts_from_rows(work_item_id, now, task, revisions, review_fanout_enabled)
+        self.blocked_pr_facts_from_rows(work_item_id, now, task, revisions)
     }
 
     /// The card's own `tasks` row plus its open revisions, read under one
@@ -481,7 +474,6 @@ impl WorkDb {
         now: i64,
         task: TaskRow,
         revisions: Vec<RevisionFacts>,
-        review_fanout_enabled: bool,
     ) -> Result<(BlockedFacts, Option<String>)> {
         let TaskRow {
             status,
@@ -606,7 +598,6 @@ impl WorkDb {
                 head_verdict,
                 generation_cap: review_batches::MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
                 review_required_state,
-                fanout_enabled: review_fanout_enabled,
                 reviewers,
                 admission_owed,
             },

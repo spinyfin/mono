@@ -998,6 +998,13 @@ pub use auto_merge::{
     RecordAutoMergeDecisionInput,
 };
 pub use automations::AutomationFireRecord;
+pub use blocked_pr::{
+    BlockedPrRemediation, BlockedPrRemediationInput, REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY,
+    REMEDIATION_CATEGORY_REVISION_REDISPATCH, REMEDIATION_OUTCOME_BUDGET_EXHAUSTED, REMEDIATION_OUTCOME_PENDING,
+    REMEDIATION_OUTCOME_REQUEST_FAILED, REMEDIATION_OUTCOME_REQUESTED, REMEDIATION_OUTCOME_RETRIED,
+    REMEDIATION_OUTCOME_RETRY_FAILED, REMEDIATION_OUTCOME_RETRY_UNCONFIRMED, TRANSIENT_RETRY_FALLBACK_BUDGET,
+    transient_retry_signal,
+};
 pub use board_patch::WorkRuntimePatch;
 pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
 pub use candidate_review::enqueue_candidate_review_in_transaction;
@@ -1053,7 +1060,6 @@ pub use gatekeeper::{
 };
 pub use gatekeeper_mutations::GatekeeperMutationResult;
 pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_BYTES};
-pub use blocked_pr::*;
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
 pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
 pub use guard_reasons::*;
@@ -1185,6 +1191,7 @@ pub use turn_timing::{
 pub use unverified_local_workers::INTERRUPTED_SPAWN_REASON;
 
 // ---- crate-internal re-exports ----
+use blocked_pr::attach_review_blocked_reason;
 
 // Private on purpose: only the create-path gate that needs to file an attention item
 // inside its own transaction (WorkDb::create_automation_task) reaches for the in-tx
