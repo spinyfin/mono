@@ -167,7 +167,7 @@ final class GhosttyTerminalHostView: NSView {
     private(set) var isTornDown = false
     private(set) var surface: ghostty_surface_t?
     private var reportedCoordinatorGeometry = false
-    private var reportedCoordinatorOutput = false
+    private var reportedCoordinatorVisibility = false
 
     /// What SwiftUI last asked for (`GhosttyTerminalView.isSurfaceVisible`).
     private var logicalSurfaceVisible: Bool
@@ -821,8 +821,9 @@ final class GhosttyTerminalHostView: NSView {
         // queue is serial, so hide and show stay in order, and both teardown
         // paths drain it before freeing the surface.
         let box = SurfaceBox(surface: surface)
-        if session.role == .boss {
-            CoordinatorStartupTrace.mark(desired ? "surface_visible" : "surface_hidden", session: session.id)
+        if session.role == .boss, desired, !reportedCoordinatorVisibility {
+            reportedCoordinatorVisibility = true
+            CoordinatorStartupTrace.mark("surface_visible", session: session.id)
         }
         Self.focusQueue.async {
             ghostty_surface_set_occlusion(box.surface, desired)
@@ -1357,12 +1358,7 @@ final class GhosttyTerminalHostView: NSView {
 
     var hasVisibleOutput: Bool {
         guard let surface else { return false }
-        let hasOutput = !readVisibleContents(from: surface).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if hasOutput, session.role == .boss, !reportedCoordinatorOutput {
-            reportedCoordinatorOutput = true
-            CoordinatorStartupTrace.mark("viewport_output_observed", session: session.id)
-        }
-        return hasOutput
+        return !readVisibleContents(from: surface).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Capture probes can distinguish the attached tmux viewport from the

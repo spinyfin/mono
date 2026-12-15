@@ -305,7 +305,7 @@ pub async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<Coordinat
 /// Like [`ensure_for_attach`], also returning the started or adopted
 /// [`ChatService`] when the coordinator runs on the chat backend.
 pub async fn ensure_for_attach_with_chat(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorLifecycleOutcome> {
-    let mut timing = crate::startup_timing::StartupTimeline::begin("coordinator_session_lookup");
+    let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_session_lookup");
     let record = spawn.work_db.coordinator_tmux_record()?;
     timing.mark("metadata");
     match record {
@@ -709,7 +709,7 @@ async fn reconcile_existing(
     spawn: &CoordinatorSpawn<'_>,
     mut record: CoordinatorTmuxRecord,
 ) -> Result<CoordinatorLifecycleOutcome> {
-    let mut timing = crate::startup_timing::StartupTimeline::begin("coordinator_session_adoption");
+    let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_session_adoption");
     if !session_exists(spawn.tmux, &record.session_name).await? {
         return recreate_missing_session(spawn, &record, "attach_reconcile", None).await;
     }

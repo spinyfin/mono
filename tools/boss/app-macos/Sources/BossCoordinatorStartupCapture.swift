@@ -43,7 +43,9 @@ enum BossCoordinatorStartupCapture {
                     try await wait {
                         terminal(in: window.contentView)?.containsVisibleText("Coordinator conversation restored") == true
                     }
-                    _ = terminal(in: window.contentView)?.hasVisibleOutput
+                    if let host = terminal(in: window.contentView) {
+                        CoordinatorStartupTrace.mark("viewport_output_observed", session: host.session.id)
+                    }
                 } else {
                     try await Task.sleep(for: .seconds(BossCaptureArgs.shared.captureAfter))
                     guard terminal(in: window.contentView) == nil else {

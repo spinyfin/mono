@@ -21,7 +21,12 @@ terminal and chat sessions can be adopted while import proceeds; creating a new
 chat generation still waits so retention cannot delete unarchived journals.
 The background live archive writer also waits before draining its coalesced
 snapshot, so a stale startup import cannot overwrite newer live messages.
-Topic forwarding and terminal display do not wait for that writer.
+Topic forwarding does not wait for that writer. Adoption can proceed when the
+existing chat forwarder remains active or no previous archive worker exists.
+Replacing or clearing a chat service drains its previous archive worker while
+holding the lifecycle mutex, so a finished forwarder, backend switch, or reset
+during import can still delay attachment until import completes. This preserves
+final-snapshot ordering; the switch does not remove that dependency.
 The lock order is lifecycle then history when both are needed; concurrent import
 takes only history. `coordinator_attach_during_history_import` defaults on.
 Disabling it restores the lifecycle barrier for subsequent startup imports and
@@ -73,8 +78,11 @@ removal without attributing all host load to a particular database statement.
 
 ## Reading the timings
 
-Engine `startup timing` lines include `phase`, `step`, `step_ms`, and
-`since_phase_start_ms`. Relevant phases are:
+Engine timing lines include `phase`, `step`, `step_ms`, and
+`since_phase_start_ms`. The one-shot import uses info-level `startup timing`.
+Recurring attachment, lookup, adoption, viewer requests, and generation creation
+use debug-level `coordinator lifecycle timing`; enable debug logging to inspect
+those phases. Relevant phases are:
 
 - `coordinator_history_import` and `coordinator_history_sources`: whole import
   and chat/Claude/Codex source phases.
@@ -89,7 +97,8 @@ Engine `startup timing` lines include `phase`, `step`, `step_ms`, and
 
 App unified logs in category `coordinator-startup` record registration sent,
 attach received, viewer installed, surface creation, first geometry, and
-visibility. Capture logs also record the first observed nonempty viewport.
+the first visible surface per viewer. Only capture runs emit
+`viewport_output_observed`, after the expected fixture text reaches the viewport.
 Viewport observation is not a GPU presentation callback; inspect the attached
 image to verify pixels. The probe only reads content and never forces a redraw.
 

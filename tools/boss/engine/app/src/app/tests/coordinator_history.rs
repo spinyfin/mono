@@ -1029,6 +1029,38 @@ fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
 }
 
 #[tokio::test]
+async fn clearing_chat_during_import_holds_lifecycle_until_final_archive_drains() {
+    use crate::app::coordinator_history::LiveHistoryArchiver;
+    let (state, _dir) = test_server_state();
+    let history = state.coordinator.history_import_lock.lock().await;
+    let (mut archive, worker) = LiveHistoryArchiver::new(state.clone(), "cleared-generation");
+    archive.upsert_item(history_message("reply", 2, "final reply before clear"));
+    drop(archive);
+    state.coordinator.chat.lock().unwrap().history_worker = Some(worker);
+    let lifecycle = state.coordinator.tmux_lock.lock().await;
+    let mut clear = Box::pin(state.clear_coordinator_chat_service());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut clear)
+            .await
+            .is_err(),
+        "clearing must preserve the final archive while startup import is held"
+    );
+    assert!(state.coordinator.tmux_lock.try_lock().is_err());
+    drop(history);
+    tokio::time::timeout(std::time::Duration::from_secs(5), clear)
+        .await
+        .unwrap();
+    drop(lifecycle);
+    assert!(state.coordinator.tmux_lock.try_lock().is_ok());
+    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    assert!(
+        serde_json::to_string(&page)
+            .unwrap()
+            .contains("final reply before clear")
+    );
+}
+
+#[tokio::test]
 async fn live_archive_waits_for_import_then_drains_the_latest_snapshot() {
     use crate::app::coordinator_history::LiveHistoryArchiver;
     let (state, _dir) = test_server_state();

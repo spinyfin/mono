@@ -459,7 +459,7 @@ pub(super) fn engine_pool_config_event(server_state: &ServerState) -> FrontendEv
 }
 
 pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<ServerState>) {
-    let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin("coordinator_attach");
+    let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin_runtime("coordinator_attach");
     // This is a genuine attach entry point (app launch/relaunch/reconnect),
     // not the supervisor's flat 10s unattached-retry loop that
     // `coordinator_installed_version_cache` exists to rate-limit. Clear it
@@ -639,7 +639,7 @@ pub(super) async fn request_coordinator_attachment(
     tmux: &boss_tmux::Tmux,
     record: boss_work_db::CoordinatorTmuxRecord,
 ) {
-    let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin("coordinator_viewer_request");
+    let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin_runtime("coordinator_viewer_request");
     if !server_state
         .feature_flags
         .is_enabled(boss_feature_flags::COORDINATOR_ATTACH_DURING_HISTORY_IMPORT_FLAG)

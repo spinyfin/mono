@@ -1498,7 +1498,7 @@ pub async fn create_generation_after_history_import(
     store_root: PathBuf,
     barrier: Option<&Arc<tokio::sync::Mutex<()>>>,
 ) -> Result<Generation> {
-    let mut timing = crate::startup_timing::StartupTimeline::begin("coordinator_generation_creation");
+    let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_generation_creation");
     let _history = match barrier {
         Some(barrier) => Some(barrier.lock().await),
         None => None,
