@@ -36,8 +36,8 @@ fn spawned_run() -> (WorkDb, WorkExecution, WorkRun) {
     assert!(run.finished_at.is_none());
     assert!(run.result_summary.is_none());
     assert_eq!(
-        db.active_run_ids_for_execution(&execution.id).unwrap(),
-        [run.id.clone()]
+        db.active_run_ids_for_execution(&execution.id).unwrap().as_slice(),
+        std::slice::from_ref(&run.id)
     );
     assert_eq!(db.active_runs_per_host().unwrap().get("local"), Some(&1));
     assert!(db.prompt_acceptance_recorded(&execution.id).unwrap());
