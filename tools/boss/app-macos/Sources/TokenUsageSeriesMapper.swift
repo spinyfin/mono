@@ -312,9 +312,12 @@ enum UsageSeriesGeometry {
     static func bucketLabel(
         _ start: Date,
         width: UsageBucketWidth,
+        timeZone: TimeZone? = nil,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> String {
+        var calendar = calendar
+        if let timeZone { calendar.timeZone = timeZone }
         switch width {
         case .hour:
             return FriendlyDate.format(start, now: now, calendar: calendar)
