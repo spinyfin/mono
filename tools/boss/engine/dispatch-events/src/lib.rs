@@ -1283,6 +1283,31 @@ impl DispatchEvent {
     }
 }
 
+/// The `execution_cancelled` timeline event for one cancel. `prior_status` is
+/// the status that was terminalized (read before the cancel; the row says
+/// `cancelled` afterwards) and `actor` is who decided it, in the
+/// `tasks.last_status_actor` vocabulary. `work_item_moved` records whether
+/// the cancel also moved the owning row (demoted it from Doing and/or stopped
+/// it in Backlog), so a reader can tell a stop that changed the board from one
+/// that only retired a shadowed duplicate.
+pub fn execution_cancelled_event(
+    execution_id: &str,
+    work_item_id: &str,
+    prior_status: &str,
+    actor: &str,
+    reason: &str,
+    work_item_moved: bool,
+) -> DispatchEvent {
+    DispatchEvent::new(Stage::ExecutionCancelled, Outcome::Ok, execution_id)
+        .with_work_item(work_item_id)
+        .with_details(serde_json::json!({
+            "actor": actor,
+            "reason": reason,
+            "prior_status": prior_status,
+            "work_item_moved": work_item_moved,
+        }))
+}
+
 #[async_trait]
 pub trait DispatchEventSink: Send + Sync {
     async fn emit(&self, event: DispatchEvent);
@@ -1290,6 +1315,14 @@ pub trait DispatchEventSink: Send + Sync {
     /// commit so provenance is not queued on a bounded, lossy mailbox.
     /// Every sink must explicitly implement this path to avoid losing events.
     fn emit_sync(&self, event: DispatchEvent);
+
+    /// [`Self::emit`] for a publisher that must retry a dropped write. The
+    /// default cannot observe a failure and reports success; a sink that
+    /// persists events overrides it to say whether the event was stored.
+    async fn try_emit(&self, event: DispatchEvent) -> Result<(), String> {
+        self.emit(event).await;
+        Ok(())
+    }
 }
 
 /// Default sink for tests and any caller that doesn't want the
@@ -1514,12 +1547,25 @@ fn recreate_live_file(path: &Path) -> std::io::Result<()> {
 impl DispatchEventSink for JsonlFileSink {
     async fn emit(&self, event: DispatchEvent) {
         let sink = self.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || sink.emit_sync(event)).await {
+        if let Err(err) = tokio::task::spawn_blocking(move || sink.write_event(event)).await {
             tracing::warn!(?err, "dispatch event writer failed");
         }
     }
 
     fn emit_sync(&self, event: DispatchEvent) {
+        let _ = self.write_event(event);
+    }
+
+    async fn try_emit(&self, event: DispatchEvent) -> Result<(), String> {
+        let sink = self.clone();
+        tokio::task::spawn_blocking(move || sink.write_event(event))
+            .await
+            .map_err(|err| err.to_string())?
+    }
+}
+
+impl JsonlFileSink {
+    fn write_event(&self, event: DispatchEvent) -> Result<(), String> {
         let current_path = self.current_path();
         let execution_path = self.execution_path(&event.execution_id);
 
@@ -1530,6 +1576,7 @@ impl DispatchEventSink for JsonlFileSink {
         let current_result = results.next().expect("append_to_all returns one result per input path");
         let execution_result = results.next().expect("append_to_all returns one result per input path");
 
+        let mut failure = None;
         if let Err(err) = current_result {
             tracing::warn!(
                 ?err,
@@ -1538,6 +1585,7 @@ impl DispatchEventSink for JsonlFileSink {
                 execution_id = %event.execution_id,
                 "failed to append dispatch event to current.jsonl; dropping"
             );
+            failure = Some(format!("current.jsonl: {err}"));
         } else {
             self.maybe_rotate_current(&current_path);
         }
@@ -1550,7 +1598,9 @@ impl DispatchEventSink for JsonlFileSink {
                 execution_id = %event.execution_id,
                 "failed to append dispatch event to per-execution mirror; dropping"
             );
+            failure.get_or_insert_with(|| format!("per-execution mirror: {err}"));
         }
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -1883,6 +1933,19 @@ mod tests {
     /// `Stage::as_str` is the on-disk stage identifier ledger consumers
     /// pin against; a silent rename would break them. Pin every variant
     /// to its exact snake_case string.
+    #[test]
+    fn execution_cancelled_event_carries_actor_reason_prior_status_and_board_effect() {
+        let event = execution_cancelled_event("exec_1", "task_1", "ready", "human", "cancel requested", true);
+        assert_eq!(event.stage, Stage::ExecutionCancelled.as_str());
+        assert_eq!(event.outcome, Outcome::Ok.as_str());
+        assert_eq!(event.execution_id, "exec_1");
+        assert_eq!(event.work_item_id.as_deref(), Some("task_1"));
+        assert_eq!(event.details["actor"], "human");
+        assert_eq!(event.details["reason"], "cancel requested");
+        assert_eq!(event.details["prior_status"], "ready");
+        assert_eq!(event.details["work_item_moved"], true);
+    }
+
     #[test]
     fn stage_as_str_pins_exact_snake_case_identifiers() {
         assert_eq!(Stage::StatusTransition.as_str(), "status_transition");

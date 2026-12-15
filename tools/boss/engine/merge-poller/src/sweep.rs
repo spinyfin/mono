@@ -10,70 +10,7 @@ pub(crate) use merged_transition::run as complete_merged_transition;
 #[path = "review_guide_ready.rs"]
 mod review_guide_ready;
 
-/// Cancel pending reviews of a PR on its first terminal (`Merged` or
-/// `ClosedUnmerged`) observation: live review-guide attempts, single-reviewer
-/// `pr_review` executions, and live pre-merge review batches.
-///
-/// Bound review-guide executions are cancelled (and force-released when a
-/// completion handler is wired) so an Astra-high generation does not keep
-/// burning tokens after the PR is gone. Unbound queued attempts are cancelled
-/// in the same pass. Subsequent terminal observations for the same
-/// `(chain_root, pr_url)` are no-ops for review guides so explicit
-/// Generate/Retry attempts created after the terminal observation stay live.
-pub(crate) async fn stop_live_review_guides(
-    work_db: &WorkDb,
-    completion_handler: Option<&dyn CompletionRequests>,
-    chain_root_id: &str,
-    pr_url: &str,
-    reason: &str,
-) {
-    let mut execution_ids =
-        match work_db.cancel_live_pr_review_guides_on_first_terminal_observation(chain_root_id, pr_url, reason) {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::warn!(
-                    chain_root_id,
-                    pr_url,
-                    ?err,
-                    "merge poller: failed to cancel live review-guide attempts",
-                );
-                Vec::new()
-            }
-        };
-    match work_db.cancel_single_pr_reviews_for_chain(chain_root_id, pr_url, reason) {
-        Ok(ids) => execution_ids.extend(ids),
-        Err(err) => tracing::warn!(
-            chain_root_id,
-            pr_url,
-            ?err,
-            "merge poller: failed to cancel pending single-reviewer PR reviews",
-        ),
-    }
-    // Batch members are retired (and their panes torn down by the terminal
-    // event) in the same transaction that fails the batch.
-    match work_db.fail_pre_merge_review_batches_for_ended_pr(chain_root_id, pr_url) {
-        Ok(batch_ids) if !batch_ids.is_empty() => tracing::info!(
-            chain_root_id,
-            pr_url,
-            reason,
-            batches = batch_ids.len(),
-            "merge poller: failed pre-merge review batches of an ended PR",
-        ),
-        Ok(_) => {}
-        Err(err) => tracing::warn!(
-            chain_root_id,
-            pr_url,
-            ?err,
-            "merge poller: failed to fail pre-merge review batches of an ended PR",
-        ),
-    }
-    let Some(handler) = completion_handler else {
-        return;
-    };
-    for execution_id in execution_ids {
-        handler.force_release(&execution_id).await;
-    }
-}
+pub(crate) use review_guide_ready::stop_live_review_guides;
 
 type PrObservationKey = (std::path::PathBuf, String);
 type PrApplyLock = std::sync::Arc<tokio::sync::Mutex<()>>;
@@ -823,22 +760,27 @@ pub async fn stop_active_revision_executions(
         // Now mark the obsolete revision execution terminal. The task has
         // already reached its parent-close state in the DB transaction, so
         // cancel's active-to-todo demotion does not overwrite that decision.
-        let prior_status = execution.status.clone();
         let cancel_result = work_db.cancel_execution_with(
             &execution.id,
             crate::work::CancelExecutionOpts {
+                peer_pid: None,
                 reason: Some("parent PR merged".to_owned()),
                 queued_only: false,
                 record_failure_reason: false,
-                ..crate::work::CancelExecutionOpts::default()
+                actor: boss_protocol::StatusActor::Engine,
+                // The parent-close transaction above already settled the
+                // revision's status (or converted it to a chore the
+                // reconcile below re-mints); parking it here would undo
+                // that conversion.
+                keep_work_item_schedulable: true,
             },
         );
         match &cancel_result {
             Ok(cancelled) => {
-                outcome.revision_invalidated += 1;
                 handler
-                    .record_parent_pr_merge_cancellation(cancelled, prior_status, chain_root_id)
+                    .record_parent_pr_merge_cancellation(cancelled, execution.status.clone(), chain_root_id)
                     .await;
+                outcome.revision_invalidated += 1;
             }
             Err(err) => {
                 // The execution may have already moved to a terminal state
@@ -900,7 +842,7 @@ pub async fn stop_active_revision_executions(
 /// worker slot indefinitely. We force-stop it regardless of what it is
 /// doing — cancel the execution row and release its cube lease + pane.
 ///
-/// `CompletionRequests::force_stop_execution` only demotes a task
+/// `CompletionRequests::force_stop_execution_as` only demotes a task
 /// that is still `active`; since the task is now `in_review`, that guard
 /// does not fire and the task stays in Review. Idempotent: a no-op when
 /// no live execution exists or `completion_handler` is `None` (tests /
@@ -935,7 +877,13 @@ pub(crate) async fn stop_worker_on_review_transition(
         work_item_id,
         "merge poller: stopping worker — task auto-transitioned to in_review (CI green)",
     );
-    handler.force_stop_execution(&execution.id).await;
+    handler
+        .force_stop_execution_as(
+            &execution.id,
+            boss_protocol::StatusActor::Engine,
+            "task auto-transitioned to in_review (CI green); worker stopped",
+        )
+        .await;
     outcome.worker_stopped_on_review += 1;
 }
 

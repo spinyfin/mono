@@ -103,13 +103,11 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Record the merge poller's intentional cancellation of a revision
-    /// execution after its parent PR merged. This is emitted only after the
-    /// durable cancellation succeeds.
+    /// Classify a CI repair after its parent PR merged and its execution was cancelled.
     pub(crate) async fn record_parent_pr_merge_cancellation(
         &self,
         execution: &crate::work::WorkExecution,
-        prior_status: ExecutionStatus,
+        _prior_status: ExecutionStatus,
         chain_root_id: &str,
     ) {
         if let Ok(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) =
@@ -124,17 +122,6 @@ impl WorkerCompletionHandler {
             )
             .await;
         }
-        self.dispatch_events
-            .emit(
-                DispatchEvent::new(Stage::ExecutionCancelled, DispatchOutcome::Ok, &execution.id)
-                    .with_work_item(&execution.work_item_id)
-                    .with_details(serde_json::json!({
-                        "reason": "parent_pr_merged",
-                        "prior_status": prior_status.as_str(),
-                        "chain_root_id": chain_root_id,
-                    })),
-            )
-            .await;
     }
 
     /// Point structured-output reads at `dir` instead of the process-wide
@@ -694,7 +681,7 @@ impl CompletionRequests for WorkerCompletionHandler {
 
     async fn record_parent_pr_merge_cancellation(
         &self,
-        execution: &boss_protocol::WorkExecution,
+        execution: &crate::work::WorkExecution,
         prior_status: ExecutionStatus,
         chain_root_id: &str,
     ) {
@@ -704,6 +691,10 @@ impl CompletionRequests for WorkerCompletionHandler {
 
     async fn force_stop_execution(&self, execution_id: &str) {
         WorkerCompletionHandler::force_stop_execution(self, execution_id).await;
+    }
+
+    async fn force_stop_execution_as(&self, execution_id: &str, actor: boss_protocol::StatusActor, reason: &str) {
+        WorkerCompletionHandler::force_stop_execution_as(self, execution_id, actor, reason).await;
     }
 
     async fn recheck_for_pr(&self, execution_id: &str) -> StopOutcome {

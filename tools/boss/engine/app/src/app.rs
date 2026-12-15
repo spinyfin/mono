@@ -221,7 +221,7 @@ use isolation::IsolationPaths;
 use boss_engine_utils::token::constant_time_eq;
 use process_signals::{
     current_parent_pid, is_descendant_of_any, reap_worker_process_tree, register_app_session_trust_ok,
-    resolve_status_actor, resolve_write_basis, signal_shell_pids,
+    resolve_cancel_actor, resolve_status_actor, resolve_write_basis, signal_shell_pids,
 };
 
 // Re-import pane-op error types for child test modules.

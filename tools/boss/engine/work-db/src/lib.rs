@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use boss_event_bus::{Event, EventBus};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::cancel_records::{CancelProvenance, stage_cancel_provenance};
 use crate::event_publish::{PendingEvents, commit_and_publish};
 
 /// How long sqlite will internally retry on `SQLITE_BUSY` before
@@ -798,6 +799,7 @@ pub mod board_review_cache;
 pub mod board_runtime_cache;
 mod boothby;
 mod cached_task_runtimes;
+mod cancel_records;
 pub mod candidate_decisions;
 pub mod candidate_review;
 pub mod candidate_tasks;
@@ -995,6 +997,7 @@ pub use auto_merge::{
 pub use automations::AutomationFireRecord;
 pub use board_patch::WorkRuntimePatch;
 pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
+pub use cancel_records::ExecutionCancelRecord;
 pub use candidate_review::enqueue_candidate_review_in_transaction;
 pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrigin, CandidateTask};
 pub use chain_helpers::*;

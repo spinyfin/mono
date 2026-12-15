@@ -291,6 +291,9 @@ impl WorkDb {
                     CancelExecutionOpts::builder()
                         .reason(cancel_reason)
                         .queued_only(true)
+                        // Refused admission rolls back only the throwaway
+                        // execution; preserve the card and its failure stamp.
+                        .keep_work_item_schedulable(true)
                         .build(),
                 )?;
             }

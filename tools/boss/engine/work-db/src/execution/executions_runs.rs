@@ -1,61 +1,6 @@
 use crate::*;
 
-/// Options for [`WorkDb::cancel_execution_with`].
-///
-/// Defaults match the historical `cancel_execution` contract: any
-/// non-terminal row may be cancelled, with reason `"explicit cancel"`.
-#[derive(Debug, Clone, bon::Builder)]
-#[builder(on(String, into))]
-pub struct CancelExecutionOpts {
-    /// Caller-supplied reason written into the
-    /// terminalization log line (and, at the RPC layer, the engine
-    /// audit trail). Empty/whitespace is treated as unset.
-    pub reason: Option<String>,
-    /// When true, refuse any execution that is not never-started
-    /// (`queued` / `ready` / `waiting_dependency` / `claimed` — see
-    /// [`ExecutionStatus::is_pre_run`]). A `claimed` row is still accepted
-    /// here: it is in the spawn window but no run has started, and the
-    /// requested-host pre-start cancel depends on being able to
-    /// terminalize it. Live workers must be stopped via
-    /// `bossctl agents stop` instead.
-    #[builder(default)]
-    pub queued_only: bool,
-    /// When true, a never-started cancel with a supplied reason writes that
-    /// reason onto `work_executions.last_error`. Opt-in so benign cancels
-    /// (parent PR merged, pause-only refusal, `bossctl executions cancel`)
-    /// do not stamp a pre-start failure onto a field that `boss task show`
-    /// and review-guide reconcile treat as one. Set by requested-host
-    /// pre-start failure and host-ineligible cancels.
-    #[builder(default)]
-    pub record_failure_reason: bool,
-    /// Opt-out for callers that are about to replace the cancelled execution
-    /// and want the owning work item left schedulable. Currently inert;
-    /// reserved for the cancellation-stop behavior in `mono#3247`.
-    #[builder(default)]
-    pub keep_work_item_schedulable: bool,
-    /// Who decided the cancel. Defaults to [`StatusActor::Engine`].
-    /// Currently inert; reserved for the cancellation-stop behavior in
-    /// `mono#3247`.
-    #[builder(default = StatusActor::Engine)]
-    pub actor: StatusActor,
-    /// Pid of the process that issued the cancel, when it arrived over RPC.
-    /// Currently inert; reserved for the cancellation-stop behavior in
-    /// `mono#3247`.
-    pub peer_pid: Option<i32>,
-}
-
-impl Default for CancelExecutionOpts {
-    fn default() -> Self {
-        Self {
-            reason: None,
-            queued_only: false,
-            record_failure_reason: false,
-            keep_work_item_schedulable: false,
-            actor: StatusActor::Engine,
-            peer_pid: None,
-        }
-    }
-}
+pub use crate::cancel_records::{CancelExecutionOpts, CancelledExecution, describe_cancel_actor};
 
 /// Outcome of [`WorkDb::requeue_provider_limit`]. Distinguishes a
 /// successor row from a batch member that was orphaned for role-scoped
@@ -132,7 +77,8 @@ impl WorkDb {
     /// Like [`Self::cancel_execution`], but accepts a reason and the
     /// `queued_only` gate used by `bossctl executions cancel`.
     pub fn cancel_execution_with(&self, execution_id: &str, opts: CancelExecutionOpts) -> Result<WorkExecution> {
-        self.cancel_execution_impl(execution_id, opts, None, &DecisionAuditContext::default())
+        self.cancel_execution_with_outcome(execution_id, opts)
+            .map(|outcome| outcome.execution)
     }
 
     /// Like [`Self::cancel_execution_with`], and stamps cancellation source,
@@ -147,6 +93,15 @@ impl WorkDb {
         context: DecisionAuditContext,
     ) -> Result<WorkExecution> {
         self.cancel_execution_impl(execution_id, opts, Some(&provenance), &context)
+            .map(|outcome| outcome.execution)
+    }
+
+    pub fn cancel_execution_with_outcome(
+        &self,
+        execution_id: &str,
+        opts: CancelExecutionOpts,
+    ) -> Result<CancelledExecution> {
+        self.cancel_execution_impl(execution_id, opts, None, &DecisionAuditContext::default())
     }
 
     fn cancel_execution_impl(
@@ -155,7 +110,7 @@ impl WorkDb {
         opts: CancelExecutionOpts,
         provenance: Option<&boss_protocol::CancelProvenance>,
         context: &DecisionAuditContext,
-    ) -> Result<WorkExecution> {
+    ) -> Result<CancelledExecution> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing = query_execution(&tx, execution_id).require("execution", execution_id)?;
@@ -164,7 +119,7 @@ impl WorkDb {
             .or_else(|| normalize_optional_text(opts.reason.clone()))
             .unwrap_or_else(|| "explicit cancel".to_owned());
         let mut pending = PendingEvents::new();
-        let updated =
+        let (updated, work_item_parked) =
             cancel_execution_in_tx_with_provenance(&tx, &mut pending, execution_id, opts, provenance, context)?;
         self.commit_pending(tx, pending)?;
         // `connect()` is a process-wide mutex; drop it before the review-guide
@@ -184,7 +139,10 @@ impl WorkDb {
                 "review-guide: cancelled the execution but failed to cancel the bound attempt",
             );
         }
-        Ok(updated)
+        Ok(CancelledExecution {
+            execution: updated,
+            work_item_parked,
+        })
     }
 
     /// Transition a non-terminal execution to the `orphaned` terminal
@@ -553,7 +511,7 @@ impl WorkDb {
         // signals, and publishing `ExecutionTerminal` for a row that just LEFT
         // terminal would tell every subscriber the opposite of what happened.
         // The UI refresh is the caller's job via `publish_work_item_changed`,
-        // the same layer that handles it for `force_stop_execution`.
+        // the same layer that handles it for `force_stop_execution_as`.
         commit_and_publish(tx, PendingEvents::new(), &self.event_bus)?;
         Ok((updated, liveness_age_reset))
     }
@@ -2663,6 +2621,7 @@ pub(crate) fn cancel_execution_in_tx(
     opts: CancelExecutionOpts,
 ) -> Result<WorkExecution> {
     cancel_execution_in_tx_with_provenance(tx, pending, execution_id, opts, None, &DecisionAuditContext::default())
+        .map(|(execution, _)| execution)
 }
 
 /// Cancel within a caller's transaction. When `provenance` is `Some`, the
@@ -2676,7 +2635,7 @@ pub(crate) fn cancel_execution_in_tx_with_provenance(
     opts: CancelExecutionOpts,
     provenance: Option<&boss_protocol::CancelProvenance>,
     context: &DecisionAuditContext,
-) -> Result<WorkExecution> {
+) -> Result<(WorkExecution, bool)> {
     let existing = query_execution(tx, execution_id).require("execution", execution_id)?;
     if existing.status.is_terminal() {
         bail!(
@@ -2747,6 +2706,24 @@ pub(crate) fn cancel_execution_in_tx_with_provenance(
         )?;
         demote_active_if_latest_execution(tx, &existing.work_item_id, execution_id, &now)?;
     }
+    // Cancel means stop until asked: when this was the row's governing
+    // execution, park the row on the halt surface so the board shows the
+    // stop and its reason instead of a `todo`/`autostart` phantom "Queued"
+    // card that nothing will ever dispatch. Guarded on latest-execution
+    // and no-other-live-execution inside the helper, so cancelling a stale
+    // duplicate never yanks a row a live worker still owns.
+    let work_item_parked = if opts.keep_work_item_schedulable {
+        false
+    } else {
+        park_work_item_after_cancel(
+            tx,
+            &existing.work_item_id,
+            execution_id,
+            Some(opts.actor),
+            &reason,
+            &now,
+        )?
+    };
     let updated = query_execution(tx, execution_id)?
         .with_context(|| format!("unknown execution after cancel: {execution_id}"))?;
     // Canonical terminalization trace — see `mark_execution_orphaned` for
@@ -2758,6 +2735,20 @@ pub(crate) fn cancel_execution_in_tx_with_provenance(
     // `reason` is the operator- or engine-supplied cancel reason so the
     // audit trail distinguishes deliberate cancellation from
     // `orphaned` (engine lost the run) and `abandoned`.
+    stage_cancel_provenance(
+        tx,
+        pending,
+        CancelProvenance {
+            execution_id,
+            work_item_id: &updated.work_item_id,
+            from_status: existing.status.clone(),
+            actor: opts.actor,
+            reason: &reason,
+            work_item_moved: work_item_parked,
+            queued_only: opts.queued_only,
+            peer_pid: opts.peer_pid,
+        },
+    )?;
     if let Some(provenance) = provenance {
         tracing::warn!(
             execution_id = %execution_id,
@@ -2793,7 +2784,7 @@ pub(crate) fn cancel_execution_in_tx_with_provenance(
         );
         stage_execution_terminal(pending, tx, execution_id, &updated.work_item_id)?;
     }
-    Ok(updated)
+    Ok((updated, work_item_parked))
 }
 
 /// Reconcile the execution rows of `tasks` (one product's rows, or the rows an
@@ -2982,3 +2973,17 @@ pub(crate) fn reconcile_tasks(
 
 #[cfg(test)]
 mod event_bus_tests;
+
+#[cfg(test)]
+mod cancel_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn actor_prose_uses_the_status_actor_vocabulary() {
+        assert_eq!(describe_cancel_actor(Some(StatusActor::Human)), "a human");
+        assert_eq!(describe_cancel_actor(Some(StatusActor::Boss)), "the coordinator");
+        assert_eq!(describe_cancel_actor(Some(StatusActor::Engine)), "the engine");
+        assert_eq!(describe_cancel_actor(None), "a party the engine did not record");
+        assert_eq!(CancelExecutionOpts::default().actor, StatusActor::Engine);
+    }
+}
