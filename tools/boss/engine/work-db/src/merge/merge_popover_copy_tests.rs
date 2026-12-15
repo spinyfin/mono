@@ -293,14 +293,14 @@ fn held_and_continued_requests_assign_responsibility_once() {
         "Merge: continued",
         "Waiting on Boss. Nothing is needed from you.",
     );
-    assert!(status.detail.contains(&continued));
+    assert!(status.details.contains(&continued));
     task.merge_queue_state = Some("queued".into());
     let status = rendered_copy(
         &task,
         "Merge: in queue",
         "Waiting on the merge queue. Nothing is needed from you.",
     );
-    assert!(status.detail.contains(&continued));
+    assert!(status.details.contains(&continued));
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn repair_review_copy_keeps_owner_responsibility() {
     assert!(
         status
             .detail
-            .contains("Review these changes, then request the merge again")
+            .contains("Open the pull request to inspect the changes, then request the merge again")
     );
     assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
 }

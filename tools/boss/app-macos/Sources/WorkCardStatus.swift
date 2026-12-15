@@ -174,6 +174,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                 retrySupplement].compactMap { $0 }.joined(separator: "\n")
     }
     var shaComparison: WorkMergeIntent.ShaComparison? = nil
+    /// Evidence heading, shown only inside collapsed Details.
     var findingSummary: String? = nil
     var findingDetails: [String] = []
     var repairReview: WorkMergeRepairReview? = nil
@@ -225,9 +226,9 @@ struct WorkCardStatus: Equatable, Identifiable {
     var startAIReviewPending: Bool = false
     /// Plain-language error for the last start-review attempt; shown inline.
     var startAIReviewError: String? = nil
-    /// Merge only: the engine's sentence naming who moves the merge forward.
+    /// Sentence naming who moves this status forward.
     var nextStep: String? = nil
-    /// Merge only: true when that actor is the person looking at the card.
+    /// True when that actor is the person looking at the card.
     var waitsOnPerson: Bool = false
     /// Merge only: the step the popover offers the person.
     var mergeAction: WorkMergePopoverAction? = nil
@@ -265,6 +266,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             merging.builds = checks.builds
         }
         return [checks, aiReview.status, merging, worker(task, context), revision(task, context: context, pr: pr)]
+            .map { $0.withNextStep(task: task, context: context) }
     }
 
     private struct CiRepairPresentation {
@@ -490,7 +492,9 @@ struct WorkCardStatus: Equatable, Identifiable {
             : task.ciFailureClassifications
         for classification in visibleClassifications {
             let line = classification.summaryLine
-            if !line.isEmpty && !detailLines.contains(line) {
+            if classification.matchedSignature == "bg_coordinator", !line.isEmpty {
+                result.findingDetails.append(line)
+            } else if !line.isEmpty && !detailLines.contains(line) {
                 detailLines.append(line)
             }
         }
@@ -698,7 +702,8 @@ struct WorkCardStatus: Equatable, Identifiable {
             task.aiReviewBadge?.tooltip,
             outcome: task.aiReviewBadge?.skipGateOutcome
         )
-        var detailLines = (waitDetailLines + [task.reviewBlockedReason, tooltipText].compactMap { $0 })
+        result.findingDetails = [task.reviewBlockedReason].compactMap { $0 }.filter { !$0.isEmpty }
+        var detailLines = (waitDetailLines + [tooltipText].compactMap { $0 })
             .filter { !$0.isEmpty && $0 != result.summary }
         if task.aiReviewState == "reviewed_with_findings" {
             let revisionSuffix = findingsRevisionSuffix(task)
@@ -721,7 +726,10 @@ struct WorkCardStatus: Equatable, Identifiable {
                 || task.aiReviewState == "review_not_required")
             && (task.aiReviewState == "review_not_required"
                 || (task.aiReviewState == "not_reviewed" && waitOverride == nil))
-        if isExplicitStartRequired, let prIdentity, let prNumber = Int(prIdentity.number) {
+        let focusHeld = context.runtime?.dispatchWaitReason == "focus_mode"
+            && !reviewActive && isWaitingForCurrentHeadAIReview(task)
+            && !["done", "cancelled", "archived"].contains(task.status)
+        if isExplicitStartRequired || focusHeld, let prIdentity, let prNumber = Int(prIdentity.number) {
             result.startAIReviewTarget = StartAIReviewTarget(
                 workItemID: task.id,
                 prNumber: prNumber,
@@ -863,10 +871,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
-            let sanitizedDetail = sanitizeUnshownChangesCopy(
-                detail,
-                hasShownChanges: status.repairReview?.items.isEmpty == false
-            )
+            let sanitizedDetail = sanitizeUnshownChangesCopy(detail)
             var result = Self(id: .merge, tone: tone, symbol: symbol,
                               summary: status.summary, detail: sanitizedDetail,
                               repairReview: status.repairReview, link: pr)
@@ -874,6 +879,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.retryReason = retryIntent?.detail?.replacingOccurrences(of: "; Boss will retry automatically", with: "")
             result.retrySupplement = task.fileCountAllowance?.summary
             result.requestMerge = status.requestMerge
+            result.findingDetails = status.details
             result.nextStep = status.nextStep
             result.waitsOnPerson = status.nextActor == "human"
             result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
@@ -1024,7 +1030,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let nextStepLine = blocking?.nextStep.flatMap { step -> String? in
             let trimmed = step.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed != blockDetail else { return nil }
-            return sanitizeUnshownChangesCopy(trimmed, hasShownChanges: !result.findingDetails.isEmpty)
+            return sanitizeUnshownChangesCopy(trimmed)
         }
         detailLines.append(contentsOf: [
             queue?.disarmError,
@@ -1091,11 +1097,10 @@ struct WorkCardStatus: Equatable, Identifiable {
     }
 
     /// Never refer to "the changes above" when no difference list is shown above.
-    private static func sanitizeUnshownChangesCopy(_ text: String, hasShownChanges: Bool) -> String {
-        guard !hasShownChanges, text.localizedCaseInsensitiveContains("review the changes above") else {
-            return text
-        }
-        return text
+    private static func sanitizeUnshownChangesCopy(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "Inspect the file differences below.",
+                                  with: "Open the pull request to inspect the changed files.")
             .replacingOccurrences(
                 of: "Your action: review the changes above, then merge again.",
                 with: "Your action: open the pull request’s changed files to compare the latest commits with the approved changes, then request the merge again."
@@ -1219,7 +1224,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let needsAttention = live.needsAttention
         let activity = AgentActivityState(runtime: nil, liveState: live).tooltip
         let progress = live.recoveryStatus ?? live.liveStatus ?? live.currentTool
-        let detailLines = [live.model, activity, progress]
+        let detailLines = [live.model, activity]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
         var result = Self(id: .worker, tone: needsAttention ? (live.recoveryStatus == nil ? .attention : .pending) : .progress,
@@ -1229,6 +1234,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         result.iconDescription = (["Worker: \(live.displayName)", activity, progress]
             .compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " — ")
         result.workerRunID = live.runId
+        result.findingDetails = [progress].compactMap { $0 }.filter { !$0.isEmpty }
         result.workerCheck = needsAttention ? context.workerCheck : nil
         result.attachedWorkers = presented
         return result
