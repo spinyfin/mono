@@ -353,7 +353,7 @@ fn boothby_task_update_journals_only_the_touched_columns() {
     assert_eq!(pre["status"], "todo");
     assert_eq!(post["status"], "archived");
     // The actor moved too, and undo needs it to hand the row back.
-    assert_eq!(pre["last_status_actor"], "human");
+    assert_eq!(pre["last_status_actor"], "engine");
     assert_eq!(post["last_status_actor"], "boothby");
     // Archival provenance is part of the same mutation and must restore.
     assert_eq!(pre["archived_by"], serde_json::Value::Null);

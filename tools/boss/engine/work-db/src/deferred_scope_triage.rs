@@ -165,7 +165,7 @@ pub(crate) fn hold_in_tx(conn: &Connection, task: &Task, origin_id: &str, marker
         conn,
         "deferred_scope_hold",
         "engine",
-        "UPDATE tasks SET status = 'todo', autostart = 0, blocked_reason = NULL, blocked_detail = NULL WHERE id = ?1",
+        "UPDATE tasks SET status = 'todo', last_status_actor = (SELECT actor FROM task_status_audit_context), autostart = 0, blocked_reason = NULL, blocked_detail = NULL WHERE id = ?1",
         [&task.id],
     )?;
     conn.execute(
@@ -326,6 +326,8 @@ impl WorkDb {
                 "deferred_scope_raise_withdrawn",
                 "engine",
                 "UPDATE tasks SET
+                   last_status_actor = CASE WHEN status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'
+                                 THEN (SELECT actor FROM task_status_audit_context) ELSE last_status_actor END,
                    status = CASE WHEN status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'
                                  THEN 'todo' ELSE status END,
                    blocked_detail = CASE WHEN blocked_reason = 'awaiting_operator_answer' THEN NULL ELSE blocked_detail END,
