@@ -76,6 +76,7 @@ fi
 # --build_tests_only prevents the wildcard from also building Boss.app. The
 # wildcard picks up both //tools/boss/app-macos:BossTests and
 # //tools/boss/app-macos/Tests/UpdateCore:UpdateTests.
+echo "--- :white_check_mark: [mac-app-build] testing"
 bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/...
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test

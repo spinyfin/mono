@@ -516,6 +516,7 @@ cleanup() {
 # ── phases ────────────────────────────────────────────────────────────────────
 
 phase_prepare() {
+  log "[changelog-release] preparing"
   echo "[changelog-release] agent: $(uname -a)"
   # Sync remote tags before any version resolution. Warm agent workspaces can
   # have a stale tag set, causing the resolver to compute a version that was

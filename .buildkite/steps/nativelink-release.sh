@@ -69,6 +69,7 @@ case "${1:-}" in
       source_dir="${HOME}/.cache/nativelink-verify/${target}/source"
     fi
     source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+    echo "--- :hammer: [nativelink-release] building worker and hub"
     binaries="${repo}/nativelink-build/${version}/${target}"
     mkdir -p "$(dirname "$source_dir")" "$binaries"
     if [[ "${1}" == verify ]]; then
@@ -92,6 +93,7 @@ case "${1:-}" in
       bash "${release}/../build-worker.sh" --role hub \
         --src "${source_dir}-hub" --out "${binaries}/hub"
     fi
+    echo "--- :white_check_mark: [nativelink-release] building and testing release-probe"
     bazel build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
     bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test
     [[ "${1}" != verify ]] || exit 0

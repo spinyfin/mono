@@ -37,6 +37,10 @@ pub struct InstallArgs {
     /// Skip writing defaults to `repobin.yaml` next to the installed binary.
     #[arg(long)]
     pub no_defaults: bool,
+
+    /// Suppress the PATH setup advice when `--bin-dir` is not on `PATH`.
+    #[arg(long)]
+    pub no_path_warning: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -72,6 +76,27 @@ mod tests {
                     args.bin_dir.bin_dir.as_deref(),
                     Some(std::path::Path::new("~/.local/bin"))
                 );
+                assert!(!args.no_path_warning);
+            }
+            _ => panic!("expected install command"),
+        }
+    }
+
+    #[test]
+    fn install_accepts_no_path_warning() {
+        let cli = Cli::parse_from([
+            "repobin",
+            "install",
+            "--bin-dir",
+            "bin/",
+            "--no-defaults",
+            "--no-path-warning",
+        ]);
+
+        match cli.command {
+            Command::Install(args) => {
+                assert!(args.no_defaults);
+                assert!(args.no_path_warning);
             }
             _ => panic!("expected install command"),
         }

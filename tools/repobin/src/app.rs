@@ -300,7 +300,7 @@ fn run_cli(cwd: &Path, current_executable: &Path, cli: Cli) -> Result<ExitCode, 
                 !args.no_defaults,
             )?;
 
-            print_install_report(&report);
+            print_install_report(&report, !args.no_path_warning);
             Ok(ExitCode::SUCCESS)
         }
         CliCommand::Doctor(args) => {
@@ -380,7 +380,7 @@ fn run_cli(cwd: &Path, current_executable: &Path, cli: Cli) -> Result<ExitCode, 
     }
 }
 
-fn print_install_report(report: &InstallReport) {
+fn print_install_report(report: &InstallReport, show_path_warning: bool) {
     println!("Installed repobin to {}", report.installed_binary.display());
     for tool in &report.installed_tools {
         println!("Installed {} -> repobin", report.bin_dir.join(tool).display());
@@ -392,7 +392,7 @@ fn print_install_report(report: &InstallReport) {
         eprintln!("Skipped defaults update: {notice}");
     }
 
-    if let Some(warning) = &report.path_warning {
+    if let Some(warning) = report.path_warning.as_ref().filter(|_| show_path_warning) {
         eprintln!("warning: `{}` is not on PATH", warning.bin_dir.display());
         if let Some(config_hint) = &warning.fragment.config_hint {
             eprintln!("Add this to {config_hint}:");

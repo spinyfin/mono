@@ -17,6 +17,7 @@ TARGET="//tools/repobin:repobin"
 # step scripts and live in ci-env.sh (parameterised by RELEASE_LOG_PREFIX).
 
 phase_prepare() {
+  echo "--- :package: [repobin-release] preparing"
   echo "[repobin-release] agent: $(uname -a)"
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
@@ -33,6 +34,7 @@ phase_prepare() {
 }
 
 phase_linux() {
+  echo "--- :rust: [repobin-release] building and uploading linux asset"
   [[ "$(uname -s)" == "Linux" ]] || die "linux phase must run on Linux (got $(uname -s))"
   local tag path
   release_tag || return
@@ -44,6 +46,7 @@ phase_linux() {
 }
 
 phase_darwin() {
+  echo "--- :apple: [repobin-release] building and uploading darwin asset"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on macOS (got $(uname -s))"
   local tag path
   release_tag || return
@@ -55,6 +58,7 @@ phase_darwin() {
 }
 
 phase_publish() {
+  echo "--- :white_check_mark: [repobin-release] publishing"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"
