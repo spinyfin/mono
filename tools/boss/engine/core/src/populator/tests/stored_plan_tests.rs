@@ -302,7 +302,13 @@ async fn stored_project_plan_wires_edges_to_existing_tasks() {
         &RecordingPublisher::default(),
     )
     .await;
-    assert_eq!(refused, PopulateOutcome::SkippedPreSeeded { existing: 1 });
+    assert_eq!(
+        refused,
+        PopulateOutcome::SkippedPreSeeded {
+            existing: 1,
+            tasks: vec![format!("{} ({})", existing.name, existing.id)],
+        }
+    );
 
     // With `--force`, the new task is created and wired to `existing`.
     let staged = Populator::run_operator(
@@ -491,7 +497,7 @@ async fn stored_project_plan_force_preview_and_apply_reject_cycle_through_dedupe
         .unwrap();
     match preview {
         PreviewOutcome::Terminal { outcome, message } => {
-            assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+            assert!(matches!(outcome, PopulateOutcome::RejectedBadGraph { .. }));
             assert!(
                 message.contains("dependency cycle"),
                 "unexpected preview message: {message}"
@@ -518,7 +524,7 @@ async fn stored_project_plan_force_preview_and_apply_reject_cycle_through_dedupe
     )
     .await
     .unwrap();
-    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert!(matches!(outcome, PopulateOutcome::RejectedBadGraph { .. }));
     assert_eq!(project_task_count(&db, &product_id, &project_id), 2);
     let runs = db.list_planner_runs_for_project(&project_id).unwrap();
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
@@ -579,7 +585,7 @@ async fn stored_project_plan_force_rejects_design_task_title_collision() {
     )
     .await
     .unwrap();
-    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert!(matches!(outcome, PopulateOutcome::RejectedBadGraph { .. }));
     assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
     let runs = db.list_planner_runs_for_project(&project_id).unwrap();
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
@@ -786,7 +792,7 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
         &RecordingPublisher::default(),
     )
     .await;
-    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert!(matches!(outcome, PopulateOutcome::RejectedBadGraph { .. }));
     assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
     let runs = db.list_planner_runs_for_project(&project_id).unwrap();
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_CYCLE);
@@ -827,7 +833,7 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
         &RecordingPublisher::default(),
     )
     .await;
-    assert_eq!(outcome, PopulateOutcome::RejectedInvalidBreakdown);
+    assert!(matches!(outcome, PopulateOutcome::RejectedInvalidBreakdown { .. }));
     assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
     let runs = db.list_planner_runs_for_project(&project_id).unwrap();
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN);
@@ -986,7 +992,7 @@ async fn stored_plan_merge_validation_kill_switch_still_enforces_cap_handles_and
         &RecordingPublisher::default(),
     )
     .await;
-    assert_eq!(unknown, PopulateOutcome::RejectedBadGraph);
+    assert!(matches!(unknown, PopulateOutcome::RejectedBadGraph { .. }));
 
     // 3. Cycle still rejected.
     let cyclic_plan = ProjectPlan {
@@ -1020,6 +1026,6 @@ async fn stored_plan_merge_validation_kill_switch_still_enforces_cap_handles_and
         &RecordingPublisher::default(),
     )
     .await;
-    assert_eq!(cyclic, PopulateOutcome::RejectedBadGraph);
+    assert!(matches!(cyclic, PopulateOutcome::RejectedBadGraph { .. }));
     assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
 }

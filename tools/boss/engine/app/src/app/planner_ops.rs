@@ -426,11 +426,14 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
             outcome.tag().to_owned(),
             "A planner run is already in flight or already completed for this project.".to_owned(),
         ),
-        PopulateOutcome::SkippedPreSeeded { existing } => (
+        PopulateOutcome::SkippedPreSeeded { existing, tasks } => (
             outcome.tag().to_owned(),
             format!(
-                "Skipped: project already has {existing} implementation task(s). Pass --force to add \
-                 the planner's tasks anyway (existing tasks are preserved by name dedup)."
+                "Skipped: project already has {existing} implementation task(s): {}. No approved stored plan is \
+                 eligible to merge with these tasks under the current feature flags. Inspect `boss project plan \
+                 <project> --dry-run --force` before retrying with `--force`. A stored plan is reused without \
+                 re-planning; only projects without a stored plan invoke the planner.",
+                tasks.join(", ")
             ),
         ),
         PopulateOutcome::NoBreakdown => (
@@ -448,15 +451,13 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
                  rejected. Split the project, or re-run with --cap {count} (or higher)."
             ),
         ),
-        PopulateOutcome::RejectedBadGraph => (
+        PopulateOutcome::RejectedBadGraph { reason } => (
             outcome.tag().to_owned(),
-            "The planner's proposed task graph was malformed (cycle, duplicate, or unknown handle). Rejected whole."
-                .to_owned(),
+            format!("The proposed task graph was rejected as malformed ({reason}). No tasks were created."),
         ),
-        PopulateOutcome::RejectedInvalidBreakdown => (
+        PopulateOutcome::RejectedInvalidBreakdown { reason } => (
             outcome.tag().to_owned(),
-            "The design breakdown failed validation (missing or unparseable footprint fields, or tasks that do not match design entries). No tasks were created."
-                .to_owned(),
+            format!("The design breakdown failed validation and no tasks were created:\n{reason}"),
         ),
         PopulateOutcome::RejectedStalePlan => (
             outcome.tag().to_owned(),
@@ -647,12 +648,19 @@ mod tests {
     fn describe_tag_matches_outcome_tag_for_every_variant() {
         let variants = [
             PopulateOutcome::SkippedAlreadyPopulated,
-            PopulateOutcome::SkippedPreSeeded { existing: 3 },
+            PopulateOutcome::SkippedPreSeeded {
+                existing: 3,
+                tasks: vec!["Foundation".into(), "Investigation".into(), "Cleanup".into()],
+            },
             PopulateOutcome::NoBreakdown,
             PopulateOutcome::EmptyBreakdown,
             PopulateOutcome::RejectedTooMany { count: 40, max: 25 },
-            PopulateOutcome::RejectedBadGraph,
-            PopulateOutcome::RejectedInvalidBreakdown,
+            PopulateOutcome::RejectedBadGraph {
+                reason: "dependency cycle: Foundation -> Feature -> Foundation".into(),
+            },
+            PopulateOutcome::RejectedInvalidBreakdown {
+                reason: "- entries[0].title: conflicts with existing task Foundation".into(),
+            },
             PopulateOutcome::DocMissing,
             PopulateOutcome::FetchFailed,
             PopulateOutcome::Deferred,
@@ -689,10 +697,42 @@ mod tests {
     }
 
     #[test]
-    fn describe_pre_seeded_reports_existing_count() {
-        let (tag, message) = describe_populate_outcome(&PopulateOutcome::SkippedPreSeeded { existing: 7 });
+    fn describe_pre_seeded_reports_existing_count_and_task_names() {
+        let (tag, message) = describe_populate_outcome(&PopulateOutcome::SkippedPreSeeded {
+            existing: 2,
+            tasks: vec!["Diagnose worker completion".into(), "Repair plan renderer".into()],
+        });
         assert_eq!(tag, "skipped_pre_seeded");
-        assert!(message.contains('7'), "message missing existing count: {message}");
+        assert!(message.contains('2'), "message missing existing count: {message}");
+        assert!(
+            message.contains("Diagnose worker completion") && message.contains("Repair plan renderer"),
+            "message missing task names: {message}"
+        );
+        assert!(
+            message.contains("No approved stored plan is eligible")
+                && message.contains("stored plan is reused without re-planning"),
+            "message missing aligned stored-plan guidance: {message}"
+        );
+    }
+
+    #[test]
+    fn describe_rejected_bad_graph_includes_conflict_reason() {
+        let reason = "- edges[0]: dependency cycle involving Foundation and Feature";
+        let (tag, message) = describe_populate_outcome(&PopulateOutcome::RejectedBadGraph { reason: reason.into() });
+        assert_eq!(tag, "rejected_cycle");
+        assert!(message.contains("Foundation"), "message missing task name: {message}");
+        assert!(message.contains("Feature"), "message missing task name: {message}");
+        assert!(message.contains(reason), "message missing reason: {message}");
+    }
+
+    #[test]
+    fn describe_rejected_invalid_breakdown_includes_validation_reason() {
+        let reason = "- entries[0].title: conflicts with existing task `Foundation`";
+        let (tag, message) =
+            describe_populate_outcome(&PopulateOutcome::RejectedInvalidBreakdown { reason: reason.into() });
+        assert_eq!(tag, "rejected_invalid_breakdown");
+        assert!(message.contains("Foundation"), "message missing task name: {message}");
+        assert!(message.contains(reason), "message missing reason: {message}");
     }
 
     #[test]

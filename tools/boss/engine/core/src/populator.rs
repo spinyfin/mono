@@ -221,7 +221,7 @@ pub enum PopulateOutcome {
     SkippedAlreadyPopulated,
     /// The project already has implementation tasks (operator pre-seeded).
     /// Refuse-not-merge; attention item raised.
-    SkippedPreSeeded { existing: usize },
+    SkippedPreSeeded { existing: usize, tasks: Vec<String> },
     /// The design doc had no task-breakdown section. Clean no-op.
     NoBreakdown,
     /// A breakdown section was present but yielded no tasks. No-op.
@@ -230,10 +230,10 @@ pub enum PopulateOutcome {
     RejectedTooMany { count: usize, max: usize },
     /// Proposal's graph was cyclic, or referenced an unknown/duplicate
     /// handle. Rejected whole.
-    RejectedBadGraph,
+    RejectedBadGraph { reason: String },
     /// The design doc's author-declared breakdown failed footprint
     /// validation, or the planner output did not match those entries.
-    RejectedInvalidBreakdown,
+    RejectedInvalidBreakdown { reason: String },
     /// The stored project plan was submitted for a different design PR than
     /// the one currently bound to the design task.
     RejectedStalePlan,
@@ -271,8 +271,8 @@ impl PopulateOutcome {
             PopulateOutcome::NoBreakdown => "no_breakdown",
             PopulateOutcome::EmptyBreakdown => "empty_breakdown",
             PopulateOutcome::RejectedTooMany { .. } => "rejected_too_many",
-            PopulateOutcome::RejectedBadGraph => "rejected_cycle",
-            PopulateOutcome::RejectedInvalidBreakdown => "rejected_invalid_breakdown",
+            PopulateOutcome::RejectedBadGraph { .. } => "rejected_cycle",
+            PopulateOutcome::RejectedInvalidBreakdown { .. } => "rejected_invalid_breakdown",
             PopulateOutcome::RejectedStalePlan => "rejected_stale_plan",
             PopulateOutcome::DocMissing => "doc_missing",
             PopulateOutcome::FetchFailed => "fetch_failed",
@@ -575,7 +575,8 @@ impl Populator {
             .count();
         if existing_impl > 0 && !force {
             let n = existing_impl;
-            let tasks = Self::pre_seed_task_names(&project_tasks).join(", ");
+            let task_names = Self::pre_seed_task_names(&project_tasks);
+            let tasks = task_names.join(", ");
             tracing::info!(
                 project_id = %ctx.project_id,
                 existing = n,
@@ -599,7 +600,10 @@ impl Populator {
                 publisher,
             )
             .await;
-            return Ok(PopulateOutcome::SkippedPreSeeded { existing: n });
+            return Ok(PopulateOutcome::SkippedPreSeeded {
+                existing: n,
+                tasks: task_names,
+            });
         }
 
         // 3-6. Gather context, consume stored project plan (or fall back to
@@ -972,7 +976,7 @@ impl Populator {
                 "populator: refusing to materialize unapproved stored project plan"
             );
             return Ok(PlanAttempt::Terminal {
-                outcome: PopulateOutcome::RejectedInvalidBreakdown,
+                outcome: PopulateOutcome::RejectedInvalidBreakdown { reason: reason.clone() },
                 patch: PlannerRunPatch::builder()
                     .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
                     .model(PLANNER_MODEL_PROJECT_PLAN)
@@ -1049,7 +1053,7 @@ impl Populator {
     fn bad_breakdown_attempt(reason: String) -> PlanAttempt {
         tracing::warn!(reason, "populator: rejected invalid design breakdown");
         PlanAttempt::Terminal {
-            outcome: PopulateOutcome::RejectedInvalidBreakdown,
+            outcome: PopulateOutcome::RejectedInvalidBreakdown { reason: reason.clone() },
             patch: PlannerRunPatch::builder()
                 .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
                 .result_summary(format!("rejected: {reason}"))
@@ -1077,7 +1081,7 @@ impl Populator {
     fn bad_graph_attempt(reason: String) -> PlanAttempt {
         tracing::warn!(reason, "populator: rejected malformed task graph");
         PlanAttempt::Terminal {
-            outcome: PopulateOutcome::RejectedBadGraph,
+            outcome: PopulateOutcome::RejectedBadGraph { reason: reason.clone() },
             patch: PlannerRunPatch::builder()
                 .outcome(PLANNER_OUTCOME_REJECTED_CYCLE)
                 .result_summary(format!("rejected: {reason}"))
@@ -1818,7 +1822,14 @@ mod tests {
             &publisher,
         )
         .await;
-        assert_eq!(outcome, PopulateOutcome::SkippedPreSeeded { existing: 1 });
+        assert!(
+            matches!(
+                &outcome,
+                PopulateOutcome::SkippedPreSeeded { existing: 1, tasks }
+                    if tasks.len() == 1 && tasks[0].contains("Hand-written task")
+            ),
+            "unexpected outcome: {outcome:?}"
+        );
         // The planner's task was NOT added; only the pre-seeded one remains.
         assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
         assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
@@ -2191,7 +2202,7 @@ mod tests {
             &RecordingPublisher::default(),
         )
         .await;
-        assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+        assert!(matches!(outcome, PopulateOutcome::RejectedBadGraph { .. }));
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
         assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
     }
@@ -2267,7 +2278,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(outcome, PopulateOutcome::SkippedPreSeeded { existing: 1 });
+        assert!(
+            matches!(
+                &outcome,
+                PopulateOutcome::SkippedPreSeeded { existing: 1, tasks }
+                    if tasks.len() == 1 && tasks[0].contains("Hand-written task")
+            ),
+            "unexpected outcome: {outcome:?}"
+        );
         assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
     }
 
@@ -2507,7 +2525,10 @@ mod tests {
             &RecordingPublisher::default(),
         )
         .await;
-        assert_eq!(pending_outcome, PopulateOutcome::RejectedInvalidBreakdown);
+        assert!(matches!(
+            pending_outcome,
+            PopulateOutcome::RejectedInvalidBreakdown { .. }
+        ));
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
 
         // 2. ChangesRequested stored plan is also refused without calling the LLM.
@@ -2540,7 +2561,10 @@ mod tests {
             &RecordingPublisher::default(),
         )
         .await;
-        assert_eq!(changes_outcome, PopulateOutcome::RejectedInvalidBreakdown);
+        assert!(matches!(
+            changes_outcome,
+            PopulateOutcome::RejectedInvalidBreakdown { .. }
+        ));
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
 
         // 3. Resubmit and approve -> deterministic materialisation succeeds with zero LLM calls.

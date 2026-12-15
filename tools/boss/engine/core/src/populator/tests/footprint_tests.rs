@@ -55,7 +55,7 @@ async fn rejects_bad_footprints_before_planning_and_sends_specific_corrections()
             &publisher,
         )
         .await;
-        assert_eq!(outcome, PopulateOutcome::RejectedInvalidBreakdown);
+        assert!(matches!(outcome, PopulateOutcome::RejectedInvalidBreakdown { .. }));
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
         let attention = populate_attention_member(&db, &product_id, &design_id);
         let body = attention.proposed_description.unwrap();

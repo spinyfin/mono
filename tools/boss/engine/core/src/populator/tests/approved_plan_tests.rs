@@ -75,7 +75,7 @@ fn two_row_plan() -> ProjectPlan {
 
 #[tokio::test]
 async fn approved_plan_materialises_five_rows_beside_existing_prerequisites_and_recovers_a_skip() {
-    // Exercise both design merge and operator recovery from the old refusal.
+    // Exercise both design-merge materialisation and recovery after a pre-seeded skip.
     for recover in [false, true] {
         let db = open();
         let (product, project, design) = seed(&db);
@@ -159,7 +159,15 @@ async fn approved_plan_materialises_five_rows_beside_existing_prerequisites_and_
                 &publisher,
             )
             .await;
-            assert_eq!(skipped, PopulateOutcome::SkippedPreSeeded { existing: 2 });
+            assert!(
+                matches!(
+                    &skipped,
+                    PopulateOutcome::SkippedPreSeeded { existing: 2, tasks }
+                        if tasks.iter().any(|t| t.contains(&investigation.name))
+                            && tasks.iter().any(|t| t.contains(&renderer.name))
+                ),
+                "unexpected outcome: {skipped:?}"
+            );
             let attention = populate_attention_member(&db, &product, &design);
             let message = attention.proposed_description.unwrap();
             assert!(
@@ -320,7 +328,7 @@ async fn approved_plan_rejects_conflicting_existing_graph_with_task_names() {
     assert!(matches!(
         preview,
         PreviewOutcome::Terminal {
-            outcome: PopulateOutcome::RejectedBadGraph,
+            outcome: PopulateOutcome::RejectedBadGraph { .. },
             ..
         }
     ));
@@ -332,7 +340,14 @@ async fn approved_plan_rejects_conflicting_existing_graph_with_task_names() {
         &RecordingPublisher::default(),
     )
     .await;
-    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert!(
+        matches!(
+            &outcome,
+            PopulateOutcome::RejectedBadGraph { reason }
+                if reason.contains("Foundation") && reason.contains("Feature")
+        ),
+        "unexpected outcome: {outcome:?}"
+    );
     let attention = populate_attention_member(&db, &product, &design);
     let message = attention.proposed_description.unwrap();
     assert!(
@@ -362,31 +377,40 @@ async fn unapproved_stored_plan_does_not_enable_merging_existing_tasks() {
             .unwrap(),
         PreviewOutcome::PreSeeded { existing: 1, .. }
     ));
-    assert_eq!(
-        Populator::run_operator(
-            &db,
-            &steps,
-            &project,
-            DEFAULT_MAX_TASKS,
-            false,
-            &RecordingPublisher::default()
-        )
-        .await
-        .unwrap(),
-        PopulateOutcome::SkippedPreSeeded { existing: 1 }
+    let skipped_outcome = Populator::run_operator(
+        &db,
+        &steps,
+        &project,
+        DEFAULT_MAX_TASKS,
+        false,
+        &RecordingPublisher::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &skipped_outcome,
+            PopulateOutcome::SkippedPreSeeded { existing: 1, tasks }
+                if tasks.len() == 1 && tasks[0].contains("Existing investigation")
+        ),
+        "unexpected outcome: {skipped_outcome:?}"
     );
-    assert_eq!(
-        Populator::run_operator(
-            &db,
-            &steps,
-            &project,
-            DEFAULT_MAX_TASKS,
-            true,
-            &RecordingPublisher::default()
-        )
-        .await
-        .unwrap(),
-        PopulateOutcome::RejectedInvalidBreakdown
+    let forced_outcome = Populator::run_operator(
+        &db,
+        &steps,
+        &project,
+        DEFAULT_MAX_TASKS,
+        true,
+        &RecordingPublisher::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &forced_outcome,
+            PopulateOutcome::RejectedInvalidBreakdown { reason } if reason.contains("pending")
+        ),
+        "unexpected outcome: {forced_outcome:?}"
     );
     assert!(matches!(db.get_work_item(&design).unwrap(), WorkItem::Task(_)));
     assert_eq!(project_task_count(&db, &product, &project), 1);

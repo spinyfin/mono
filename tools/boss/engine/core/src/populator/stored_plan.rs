@@ -303,7 +303,7 @@ fn stale_project_plan_attempt(
 fn stored_plan_bad_breakdown_attempt(design_task_id: &str, reason: String) -> PlanAttempt {
     tracing::warn!(reason, "populator: rejected invalid stored project plan");
     PlanAttempt::Terminal {
-        outcome: PopulateOutcome::RejectedInvalidBreakdown,
+        outcome: PopulateOutcome::RejectedInvalidBreakdown { reason: reason.clone() },
         patch: PlannerRunPatch::builder()
             .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
             .result_summary(format!("rejected: {reason}"))
@@ -322,7 +322,7 @@ fn stored_plan_bad_breakdown_attempt(design_task_id: &str, reason: String) -> Pl
 fn stored_plan_bad_graph_attempt(design_task_id: &str, reason: String) -> PlanAttempt {
     tracing::warn!(reason, "populator: rejected malformed stored project plan graph");
     PlanAttempt::Terminal {
-        outcome: PopulateOutcome::RejectedBadGraph,
+        outcome: PopulateOutcome::RejectedBadGraph { reason: reason.clone() },
         patch: PlannerRunPatch::builder()
             .outcome(PLANNER_OUTCOME_REJECTED_CYCLE)
             .result_summary(format!("rejected: {reason}"))
