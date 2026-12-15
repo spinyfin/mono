@@ -77,6 +77,10 @@ pub struct CiFailureClassification {
     #[serde(default)]
     #[builder(default)]
     pub same_host_retry: bool,
+    /// Derived from the engine recording that automatic CI repair is exhausted.
+    #[serde(default)]
+    #[builder(default)]
+    pub automatic_remedies_exhausted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refunded_attempt_id: Option<String>,
     /// Engine-formatted one-line summary for the CI popover and CLI.

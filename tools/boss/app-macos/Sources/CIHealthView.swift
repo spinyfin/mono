@@ -12,15 +12,17 @@ struct CIHealthView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @AppStorage("boss.ciHealth.visible", store: BossDefaults.store) private var isOpen = false
 
-    private struct ConditionGroup: Identifiable {
+    struct ConditionGroup: Identifiable {
         let id: String
         let title: String
         let conditions: [EngineCondition]
     }
 
-    private var groups: [ConditionGroup] {
-        let ciInfra = chatModel.engineConditions.filter { $0.kind == "ci_infrastructure_failure" }
-        let others = chatModel.engineConditions.filter { $0.kind != "ci_infrastructure_failure" }
+    private var groups: [ConditionGroup] { Self.groups(for: chatModel.engineConditions) }
+
+    static func groups(for conditions: [EngineCondition]) -> [ConditionGroup] {
+        let ciInfra = conditions.filter { $0.kind == "ci_infrastructure_failure" }
+        let others = conditions.filter { $0.kind != "ci_infrastructure_failure" }
         var result: [ConditionGroup] = []
         let byScope = Dictionary(grouping: ciInfra, by: \.scopeBadge)
         for scope in byScope.keys.sorted() {

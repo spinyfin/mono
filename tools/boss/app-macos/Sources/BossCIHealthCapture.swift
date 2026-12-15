@@ -19,7 +19,7 @@ enum BossCIHealthCapture {
             recommendedHandling: exhausted ? "Inspect the host and latest job result; a manual retry is allowed."
                 : "Wait for the automatic Buildkite retry; no code fix is needed.",
             ownerActionRequired: exhausted,
-            handlingSummary: exhausted ? "Automatic retries exhausted — manual retry or host repair may be needed"
+            handlingSummary: exhausted ? "Automatic CI repair exhausted — manual intervention required"
                 : "No action needed — retrying",
             checks: ["buildkite/mono/bazel-build-test"], affectedPRCount: 2,
             coordinatorExplanation: "The build host ran out of disk; the failure is unrelated to the code change."
@@ -38,7 +38,7 @@ enum BossCIHealthCapture {
             id: "capture", checkName: "buildkite/mono/bazel-build-test", buildId: nil,
             jobId: "job", host: "gravitas-3", verdict: "infra",
             decision: exhausted ? "fallback_retry_limit" : "retried", matchedSignature: "disk_full",
-            signalLabel: "Disk full", sameHostRetry: false, refundedAttemptId: nil, displaySummary: nil)
+            signalLabel: "Disk full", sameHostRetry: false, automaticRemediesExhausted: exhausted, refundedAttemptId: nil, displaySummary: nil)
         let root: AnyView
         let size: CGSize
         if state.contains("settings") {

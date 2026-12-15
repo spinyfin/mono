@@ -46,11 +46,10 @@ extension ChatViewModel {
         engine.sendGetEngineHealth()
     }
 
-    /// Re-read engine health after work/CI changes so conditions appear and
-    /// clear with the engine. Debounced because one CI transition can produce
-    /// several invalidations; the engine remains authoritative.
+    /// Coalesce CI transitions into a refresh within 500 ms of the first event.
+    /// Later events share the pending refresh without postponing it.
     func scheduleEngineHealthRefresh() {
-        engineHealthRefreshTask?.cancel()
+        guard engineHealthRefreshTask == nil else { return }
         engineHealthRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard let self, !Task.isCancelled else { return }
