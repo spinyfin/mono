@@ -33,6 +33,7 @@ enum BossCoordinatorChatLiveCapture {
                         && model.coordinatorChat.items.contains { if case .turnBoundary = $0.kind { true } else { false } }
                 }
                 recorder.record("ready")
+                try await selectDriver(path: path, window: window, recorder: recorder)
                 for (index, prompt) in prompts.enumerated() {
                     try await send(prompt, turn: index + 1, path: path, window: window, recorder: recorder)
                 }
@@ -48,6 +49,83 @@ enum BossCoordinatorChatLiveCapture {
                 fputs("live chat capture failed: \(error)\n", stderr)
                 exit(1)
             }
+        }
+    }
+
+    /// A batch plan can exercise both drivers in one quiet app launch. Use
+    /// the settings and confirmation bindings the owner uses, then require
+    /// an actual reply from the replacement generation before sending.
+    private static func selectDriver(path: String, window: NSWindow,
+                                     recorder: BossCoordinatorChatLiveTrace) async throws {
+        guard let argument = CommandLine.arguments.first(where: {
+            $0.hasPrefix("--capture-coordinator-driver=")
+        }) else { return }
+        let driver = String(argument.dropFirst("--capture-coordinator-driver=".count))
+        guard ["claude", "codex"].contains(driver) else {
+            throw Failure("capture coordinator driver must be claude or codex")
+        }
+        if model.coordinatorsConfig?.interactive.runningDriver == driver { return }
+        let generation = model.coordinatorChat.generation
+        let preservePending = CommandLine.arguments.contains("--capture-pending-switch")
+        var attachmentData: Data?
+        if preservePending {
+            guard CommandLine.arguments.contains("--capture-force-switch") else {
+                throw Failure("pending-message acceptance requires a forced switch")
+            }
+            let chat = model.coordinatorChat
+            chat.draft = "Run sleep 35 once, then reply SLEEP-COMPLETE. This is a disposable responsiveness scenario."
+            try requireSubmitted(chat.submitDraft(), turn: 0, reason: chat.sendUnavailableReason)
+            try await wait("source turn in progress", recorder: recorder) {
+                chat.connectionState.phase == .working && chat.outgoing.isEmpty
+            }
+            guard let image = BossCoordinatorChatCapture.writeFixturePNG() else {
+                throw Failure("could not stage pending-switch image")
+            }
+            attachmentData = try Data(contentsOf: image)
+            chat.draft = "QUEUED-ACCEPTANCE: inspect this image after the investigation."
+            chat.draftAttachments = [CoordinatorChatDraftAttachment(
+                id: "pending-switch-image", fileURL: image, filename: "pending.png", isStaged: true
+            )]
+            try requireSubmitted(chat.submitDraft(), turn: 0, reason: chat.sendUnavailableReason)
+            try await wait("queued message accepted", recorder: recorder) {
+                chat.outgoing.contains { $0.text.contains("QUEUED-ACCEPTANCE") && $0.status == .queued }
+            }
+            chat.draft = "UNSENT-ACCEPTANCE: do not publish yet."
+        }
+        model.setEngineStringSetting(key: "coordinator.driver", value: driver)
+        try await wait("staged driver \(driver)", recorder: recorder) {
+            if let error = model.stringSettingErrors["coordinator.driver"] { throw Failure(error) }
+            return model.coordinatorModelRecreateConfirmation?.requestedDriver == driver
+        }
+        recorder.record("before-switch-\(driver)")
+        try BossWindowCapture.captureWindow(window, to: stepPath(path, suffix: "before-switch"))
+        model.confirmCoordinatorModelRecreate(
+            forceWithoutHandoff: CommandLine.arguments.contains("--capture-force-switch")
+        )
+        try await wait("replacement driver \(driver)", recorder: recorder) {
+            model.coordinatorChat.generation != generation
+                && model.coordinatorsConfig?.interactive.runningDriver == driver
+                && model.coordinatorChat.connectionState.phase == .idle
+                && model.coordinatorChat.items.contains {
+                    if case .turnBoundary = $0.kind { true } else { false }
+                }
+        }
+        if preservePending {
+            let chat = model.coordinatorChat
+            guard chat.draft.contains("UNSENT-ACCEPTANCE"), chat.draft.contains("QUEUED-ACCEPTANCE"),
+                  !chat.draftAttachments.isEmpty,
+                  chat.draftAttachments.contains(where: { (try? Data(contentsOf: $0.fileURL)) == attachmentData }) else {
+                throw Failure("forced switch lost a queued message, composer draft, or staged image")
+            }
+            // Keep the evidence in the switch capture, then deliberately leave
+            // these drafts unsent. The next scenario supplies its own prompt.
+            recorder.record("pending-input-preserved")
+        }
+        recorder.record("after-switch-\(driver)")
+        try BossWindowCapture.captureWindow(window, to: stepPath(path, suffix: "after-switch"))
+        if preservePending {
+            model.coordinatorChat.draft = ""
+            model.coordinatorChat.draftAttachments = []
         }
     }
 
@@ -73,6 +151,14 @@ enum BossCoordinatorChatLiveCapture {
         let generation = chat.generation
         let afterSeq = chat.lastSeq
         chat.draft = prompt
+        if turn == 1, CommandLine.arguments.contains("--capture-chat-image") {
+            guard let image = BossCoordinatorChatCapture.writeFixturePNG() else {
+                throw Failure("could not stage acceptance image")
+            }
+            chat.draftAttachments = [CoordinatorChatDraftAttachment(
+                id: "live-acceptance-image", fileURL: image, filename: "color.png", isStaged: true
+            )]
+        }
         try requireSubmitted(chat.submitDraft(), turn: turn, reason: chat.sendUnavailableReason)
         recorder.record("send-\(turn)")
         var capturedStreaming = false
@@ -118,12 +204,49 @@ enum BossCoordinatorChatLiveCapture {
             recorder.observe()
             if let failure = model.coordinatorChat.failureReason { throw Failure(failure) }
             if model.coordinatorChat.connectionState.phase == .waitingForPermission {
-                throw Failure("permission request requires an answer; capture does not grant permissions")
+                try answerHandoffPermission(recorder: recorder)
             }
             if try predicate() { return }
             guard ContinuousClock.now < deadline else { throw Failure("timed out waiting for \(label)") }
             try await Task.sleep(for: .milliseconds(16))
         }
+    }
+
+    /// Opt-in acceptance response for the observed read-only-shell heredoc
+    /// prompt. A quoted, single heredoc cannot execute its handoff contents;
+    /// reject every other command shape and never persist an allow rule.
+    private static func answerHandoffPermission(recorder: BossCoordinatorChatLiveTrace) throws {
+        guard CommandLine.arguments.contains("--capture-allow-handoff-write") else {
+            throw Failure("permission request requires an answer; capture does not grant permissions")
+        }
+        let chat = model.coordinatorChat
+        for item in chat.items {
+            guard case let .permissionRequest(request) = item.kind, request.resolution == .pending else { continue }
+            if case .sending = chat.permissionAnswers[request.requestId] { continue }
+            guard let input = request.input?.data(using: .utf8),
+                  let object = try JSONSerialization.jsonObject(with: input) as? [String: Any],
+                  let command = object["command"] as? String,
+                  isIsolatedHandoffWrite(command),
+                  let option = request.options.first(where: { $0.optionKind == .allowOnce }) else {
+                throw Failure("acceptance permission is not a single quoted handoff write")
+            }
+            guard chat.answerPermission(requestId: request.requestId, optionId: option.optionId) else {
+                throw Failure("could not answer isolated handoff permission")
+            }
+            recorder.record("handoff-permission-allow-once")
+            print("LIVE_CHAT_CAPTURE: allowed one isolated handoff heredoc; read-only shell required permission")
+            fflush(stdout)
+        }
+    }
+
+    static func isIsolatedHandoffWrite(_ command: String) -> Bool {
+        let lines = command.components(separatedBy: "\n")
+        guard lines.count >= 3, let first = lines.first,
+              first.range(of: #"^boss handoff write --authorization \[redacted\] - <<'[A-Z_]+'$"#,
+                          options: .regularExpression) != nil,
+              let delimiter = first.split(separator: "'").last,
+              lines.last == String(delimiter) else { return false }
+        return !lines.dropFirst().dropLast().contains(String(delimiter))
     }
 
     private static func stepPath(_ path: String, suffix: String) -> String {

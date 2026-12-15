@@ -919,6 +919,7 @@ network_enabled_rust_test(
     timeout = "moderate",
     srcs = [
         "tests/coordinator_chat_handoff_live.rs",
+        "tests/coordinator_live_app.rs",
         "tests/isolated_live_engine.rs",
     ],
     crate_root = "tests/coordinator_chat_handoff_live.rs",
@@ -949,6 +950,56 @@ network_enabled_rust_test(
         "//tools/boss/tmux",
     ] + all_crate_deps(
         cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Genuine two-provider acceptance; explicit credentials, private engine state.
+network_enabled_rust_test(
+    name = "coordinator_codex_live_test",
+    size = "large",
+    timeout = "long",
+    srcs = [
+        "tests/coordinator_acceptance_scenarios.rs",
+        "tests/coordinator_codex_live.rs",
+        "tests/coordinator_live_app.rs",
+        "tests/isolated_live_engine.rs",
+    ],
+    crate_root = "tests/coordinator_codex_live.rs",
+    data = [
+        ":engine",
+        "//tools/boss/agent-host:boss-agent-host",
+        "//tools/boss/claude-agent-acp:live_test_adapter",
+        "//tools/boss/cli:boss",
+        "//tools/boss/codex-agent-acp:signed_adapter",
+        "//tools/boss/codex-agent-acp:signed_cli",
+        "//tools/boss/codex-agent-acp:signed_code_mode_host",
+        "@host_claude//:claude",
+        "@host_tmux//:tmux",
+    ],
+    edition = "2024",
+    env = {
+        "BOSS_CHAT_TEST_CODEX_ADAPTER": "$(rootpath //tools/boss/codex-agent-acp:signed_adapter)",
+        "BOSS_CHAT_TEST_CODEX_CLI": "$(rootpath //tools/boss/codex-agent-acp:signed_cli)",
+        "BOSS_CHAT_TEST_CODEX_HOST": "$(rootpath //tools/boss/codex-agent-acp:signed_code_mode_host)",
+        "BOSS_CHAT_TEST_ENGINE": "$(rootpath :engine)",
+        "BOSS_CHAT_TEST_BOSS": "$(rootpath //tools/boss/cli:boss)",
+        "BOSS_CHAT_TEST_ADAPTER": "$(rootpath //tools/boss/claude-agent-acp:live_test_adapter)",
+        "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",
+        "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
+    },
+    tags = [
+        "manual",
+        "requires-credentials",
+    ],
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":tmux_fixture",
+        "//tools/boss/protocol",
+        "//tools/boss/tmux",
+    ] + all_crate_deps(
         normal = True,
         normal_dev = True,
     ),

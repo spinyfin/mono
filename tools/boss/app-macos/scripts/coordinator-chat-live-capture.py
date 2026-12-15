@@ -42,6 +42,8 @@ def main():
     parser.add_argument("--claude", type=Path, default=shutil.which("claude"))
     parser.add_argument("--model", default="sonnet")
     parser.add_argument("--prompts", type=Path, help="JSON array of messages; defaults to three harmless scrolling checks")
+    parser.add_argument("--plan", type=Path, help="Batch capture plan, including both driver selections in one app launch")
+    parser.add_argument("--codex-auth", type=Path, help="Explicit auth.json source; copied into disposable state, never modified")
     args = parser.parse_args()
     bundle = args.bundle.resolve()
     if bundle == Path("/Applications/Boss.app") or Path("/Applications/Boss.app") in bundle.parents:
@@ -73,6 +75,18 @@ def main():
         CFFIXED_USER_HOME=str(root / "preferences"),
     )
     Path(env["CFFIXED_USER_HOME"]).mkdir()
+    if args.codex_auth:
+        if not env.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            parser.error("two-driver acceptance requires an explicit CLAUDE_CODE_OAUTH_TOKEN")
+        private_home = root / "home"
+        private_home.mkdir(mode=0o700)
+        env["HOME"] = str(private_home)
+        env["CLAUDE_CONFIG_DIR"] = str(private_home / ".claude")
+        auth_home = root / "operator-codex"
+        auth_home.mkdir(mode=0o700)
+        shutil.copyfile(args.codex_auth.resolve(), auth_home / "auth.json")
+        (auth_home / "auth.json").chmod(0o600)
+        env["CODEX_HOME"] = str(auth_home)
     print(f"LIVE_CHAT_CAPTURE: private state and logs: {root}", flush=True)
     with (root / "engine.log").open("w") as engine_log:
         engine = subprocess.Popen([str(binary_dir / "engine"), "--socket-path", str(address)],
@@ -86,7 +100,12 @@ def main():
             reply = request(address, {"type": "set_feature_flag", "name": "coordinator_native_chat", "enabled": True})
             if reply["type"] != "feature_flag_set":
                 raise RuntimeError(f"unexpected feature flag response: {reply}")
-            command = [str(app), "--capture-reveal-state=coordinator-chat-live", "--capture-to", str(output)]
+            if args.codex_auth:
+                reply = request(address, {"type": "set_feature_flag", "name": "coordinator_codex", "enabled": True})
+                if reply["type"] != "feature_flag_set":
+                    raise RuntimeError(f"unexpected Codex feature flag response: {reply}")
+            command = ([str(app), "--capture-plan", str(args.plan.resolve())] if args.plan else
+                       [str(app), "--capture-reveal-state=coordinator-chat-live", "--capture-to", str(output)])
             if args.prompts:
                 command.append(f"--capture-chat-prompts={args.prompts.resolve()}")
             with (root / "app.log").open("w") as app_log:
