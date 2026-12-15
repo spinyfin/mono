@@ -1,8 +1,9 @@
 use boss_engine_driver::{DriverRegistry, ModelMenu};
 use boss_engine_effort::{
-    PoolModelTier, SpawnConfig, SpawnResolutionError, SpawnResolutionInput, resolve_spawn_config_in,
+    PoolModelTier, ReviewSpawnRole, SpawnConfig, SpawnResolutionError, SpawnResolutionInput, resolve_spawn_config_in,
+    review_role_defaults, sol,
 };
-use boss_protocol::{EffortLevel, ReviewModelTier, ReviewProfile, TaskKind};
+use boss_protocol::{ReviewBatchPhase, ReviewModelTier, TaskKind};
 
 use crate::{Choice, OverlayRecord, PinSource, PinTarget, Rejection, RouteRequest, Tier, TierRule, WorkClass};
 
@@ -75,6 +76,7 @@ pub(crate) fn resolve(
             _ => {}
         }
     }
+    let role_defaults = review_spawn_role(rule).map(review_role_defaults);
     let role_model = match rule {
         TierRule::ReviewProfile => {
             let profile = request.review_profile.ok_or((
@@ -82,15 +84,15 @@ pub(crate) fn resolve(
                 "review classification is required".into(),
             ))?;
             Some(
-                codex_review_member_model(driver, profile)
+                sol::review_member_model(driver, ReviewBatchPhase::PreMerge, profile)
                     .unwrap_or_else(|| (menu.review_model_for_tier)(profile.model_tier())),
             )
         }
-        TierRule::ReviewSolo => Some((menu.review_model_for_tier)(ReviewModelTier::Fast)),
-        TierRule::ReviewSupervisor => Some((menu.review_model_for_tier)(ReviewModelTier::Balanced)),
-        TierRule::ReviewPostMerge => Some((menu.review_model_for_tier)(ReviewModelTier::Strong)),
-        TierRule::ReviewGuide => Some(boss_engine_driver::codex::ASTRA_MODEL),
-        _ => None,
+        _ => role_defaults.and_then(|defaults| {
+            defaults
+                .fixed_model
+                .or_else(|| defaults.model_tier.map(menu.review_model_for_tier))
+        }),
     };
     if rule == TierRule::ReviewGuide && model_pin.is_some_and(|model| Some(model.as_str()) != role_model) {
         return Err((
@@ -119,11 +121,9 @@ pub(crate) fn resolve(
         let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
         (Some(effort), Some(reasoning))
     } else {
-        let effort = match rule {
-            TierRule::ReviewGuide => Some(EffortLevel::Small),
-            TierRule::ReviewSolo | TierRule::ReviewPostMerge => Some(EffortLevel::Medium),
-            TierRule::ReviewProfile | TierRule::ReviewSupervisor => request.review_effort,
-            _ => request.signals.effort_level,
+        let effort = match role_defaults {
+            Some(defaults) => defaults.fixed_effort.or(request.review_effort),
+            None => request.signals.effort_level,
         };
         (effort, request.signals.reasoning)
     };
@@ -141,7 +141,7 @@ pub(crate) fn resolve(
             TierRule::Standard => Some(PoolModelTier::Standard),
             _ => None,
         })
-        .design_reasoning_effort_xhigh(design_xhigh_for_rule(rule, request.design_reasoning_effort_xhigh))
+        .design_reasoning_effort_xhigh(request.design_reasoning_effort_xhigh && role_defaults.is_none())
         .build();
     let mut config = resolve_spawn_config_in(registry, &input).map_err(refusal)?;
     for (overlay, record) in request.overlays.iter().zip(overlays) {
@@ -158,6 +158,9 @@ pub(crate) fn resolve(
         }
         config = updated;
     }
+    if let Some(defaults) = role_defaults {
+        defaults.apply_effort_source(&mut config);
+    }
     Ok(config)
 }
 
@@ -169,21 +172,15 @@ pub(crate) fn choice(config: &SpawnConfig) -> Choice {
     }
 }
 
-fn design_xhigh_for_rule(rule: TierRule, flagged: bool) -> bool {
-    flagged
-        && !matches!(
-            rule,
-            TierRule::ReviewProfile
-                | TierRule::ReviewSolo
-                | TierRule::ReviewSupervisor
-                | TierRule::ReviewPostMerge
-                | TierRule::ReviewGuide
-        )
-}
-
-fn codex_review_member_model(driver: &str, profile: ReviewProfile) -> Option<&'static str> {
-    (driver == "codex" && matches!(profile, ReviewProfile::Light | ReviewProfile::Standard))
-        .then_some(boss_engine_driver::codex::SOL_MODEL)
+fn review_spawn_role(rule: TierRule) -> Option<ReviewSpawnRole> {
+    match rule {
+        TierRule::ReviewProfile => Some(ReviewSpawnRole::Member),
+        TierRule::ReviewSolo => Some(ReviewSpawnRole::Solo),
+        TierRule::ReviewSupervisor => Some(ReviewSpawnRole::Supervisor),
+        TierRule::ReviewPostMerge => Some(ReviewSpawnRole::PostMerge),
+        TierRule::ReviewGuide => Some(ReviewSpawnRole::Guide),
+        TierRule::Row | TierRule::Standard | TierRule::Strong => None,
+    }
 }
 
 fn refusal(error: SpawnResolutionError) -> (Rejection, String) {

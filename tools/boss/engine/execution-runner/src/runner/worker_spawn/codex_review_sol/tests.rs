@@ -2,7 +2,9 @@ use super::*;
 use crate::feature_flags::ExperimentArmSet;
 use crate::test_support::{create_product, create_test_chore, open_db};
 use crate::work::{ReviewBatchCreateInput, ReviewBatchDispatch, WorkExecution};
-use boss_protocol::{DeltaRereviewBatchArm, ReviewClassification, ReviewLanguageBucket};
+use boss_protocol::{
+    DeltaRereviewBatchArm, ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile,
+};
 
 fn batch(
     db: &WorkDb,

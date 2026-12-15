@@ -1,8 +1,7 @@
 //! Callers perform arm assignment and flag/lane/first-driver eligibility.
 //! Only explicitly declared route effects are interpreted here.
 
-use boss_engine_effort::SpawnResolutionInput;
-use boss_protocol::{EffortLevel, ExecutionKind, ReasoningMode};
+use boss_engine_effort::{SpawnResolutionInput, is_ci_fix_standard_reasoning, lower_effort_floored_at_small};
 use serde::{Deserialize, Serialize};
 
 use crate::{Choice, WorkClass};
@@ -65,18 +64,9 @@ impl DeclaredOverlay {
         match self.effect {
             Some(RouteEffect::InvestigationRouting) => input.investigation_routing = true,
             Some(RouteEffect::CiFixEffortStepDown)
-                if matches!(input.execution_kind, Some(ExecutionKind::RevisionImplementation))
-                    && input
-                        .created_via
-                        .is_some_and(|via| via.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
-                    && input.reasoning == Some(ReasoningMode::Standard) =>
+                if is_ci_fix_standard_reasoning(input.execution_kind, input.created_via, input.reasoning) =>
             {
-                input.effort_level = input.effort_level.map(|effort| match effort {
-                    EffortLevel::Trivial | EffortLevel::Small => effort,
-                    EffortLevel::Medium => EffortLevel::Small,
-                    EffortLevel::Large => EffortLevel::Medium,
-                    EffortLevel::Max => EffortLevel::Large,
-                });
+                input.effort_level = input.effort_level.map(lower_effort_floored_at_small);
             }
             Some(RouteEffect::PostMergeBalanced)
                 if class == WorkClass::ReviewPostMerge && driver == "claude" && !owner_model =>

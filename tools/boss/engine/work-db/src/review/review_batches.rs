@@ -405,12 +405,12 @@ fn leaf_member_inputs(
 /// [`resolve_member_input`]'s shared `medium` leaf/supervisor policy, a
 /// post-merge review has no corroborating leaves to catch what it misses —
 /// it is dispatched at the driver's strongest reasoning tier available for
-/// review work (`large` resolves to Claude's `xhigh` reasoning effort; the
-/// `Deep`-only eligibility gate that creates this batch already resolves
-/// `classification.profile.model_tier()` to `Strong`, i.e. Opus).
+/// review work (`large` resolves to Claude's `xhigh` reasoning effort). The
+/// model tier comes from the shared PostMerge row
+/// ([`boss_engine_effort::review_role_defaults`]), not the persisted
+/// classification, so live launches stay aligned with the router.
 fn post_merge_member_input(
     registry: &boss_engine_driver::DriverRegistry,
-    classification: &ReviewClassification,
     execution_id: String,
 ) -> Result<ReviewBatchMemberCreateInput> {
     let driver = "claude";
@@ -418,13 +418,14 @@ fn post_merge_member_input(
         .get(driver)
         .ok_or_else(|| anyhow::anyhow!("review batch driver {driver:?} is not registered"))?
         .descriptor();
+    let model_tier = boss_engine_effort::review_role_defaults(boss_engine_effort::ReviewSpawnRole::PostMerge)
+        .model_tier
+        .ok_or_else(|| anyhow::anyhow!("post-merge role defines a review model tier"))?;
     Ok(ReviewBatchMemberCreateInput::builder()
         .attempt(1)
         .provider_effort("large")
         .requested_driver(driver)
-        .resolved_model((driver_descriptor.model_menu.review_model_for_tier)(
-            classification.profile.model_tier(),
-        ))
+        .resolved_model((driver_descriptor.model_menu.review_model_for_tier)(model_tier))
         .role(ReviewBatchMemberRole::PostMergeReviewer)
         .status(ReviewBatchMemberStatus::Pending)
         .execution_id(execution_id)
@@ -2121,7 +2122,7 @@ impl WorkDb {
                 .build(),
         )?;
         let registry = boss_engine_driver::DriverRegistry::default();
-        let member = post_merge_member_input(&registry, &input.classification, execution.id.clone())?;
+        let member = post_merge_member_input(&registry, execution.id.clone())?;
         let (batch, _) = create_review_batch_in_tx(&tx, input, std::slice::from_ref(&member), 1, false)?;
         let mut pending = PendingEvents::new();
         crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
