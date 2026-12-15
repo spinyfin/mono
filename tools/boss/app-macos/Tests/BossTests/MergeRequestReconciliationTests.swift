@@ -114,6 +114,7 @@ final class MergeRequestReconciliationTests: XCTestCase {
         model.mergeWhenReady(for: task)
         var merged = task
         merged.status = "done"
+        merged.reviewSection = nil
         merged.mergeQueueState = nil
         model.applyDoneMetadata(WorkDoneMetadata(selection: WorkDoneSelection(expanded: [])), productID: task.productID)
         XCTAssertTrue(model.shouldOmitDoneTask(merged))
