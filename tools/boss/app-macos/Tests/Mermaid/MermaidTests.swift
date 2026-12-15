@@ -50,26 +50,26 @@ final class MermaidTests: XCTestCase {
     }
 
     private func assertDiagramFits(_ web: WKWebView) async throws {
-        // Wait for the host width and its scrollbar gutter to reach the web content.
+        // Mermaid inserts its SVG before the renderer applies responsive sizing.
+        // Wait for the host width and its scrollbar gutter to reach the web content,
+        // then sample readiness and geometry after that synchronous setup.
+        var metrics: [String: Any]?
         try await wait {
-            try await web.evaluateJavaScript("""
+            metrics = try await web.evaluateJavaScript("""
                 (() => {
                     const v = document.getElementById('viewport');
-                    return v.scrollWidth <= v.clientWidth + 1;
+                    if (!naturalWidth) return null;
+                    if (v.scrollWidth > v.clientWidth + 1) return null;
+                    const s = document.querySelector('#diagram svg');
+                    const b = s.getBBox(), box = s.viewBox.baseVal;
+                    return { viewBox: [box.x, box.y, box.width, box.height],
+                        bbox: [b.x, b.y, b.width, b.height], style: s.getAttribute('style'),
+                        width: s.getBoundingClientRect().width, viewport: v.clientWidth,
+                        scrollWidth: v.scrollWidth };
                 })()
-                """) as? Bool == true
+                """) as? [String: Any]
+            return metrics != nil
         }
-        let metrics = try await web.evaluateJavaScript("""
-            (() => {
-                const s = document.querySelector('#diagram svg');
-                const v = document.getElementById('viewport');
-                const b = s.getBBox(), box = s.viewBox.baseVal;
-                return { viewBox: [box.x, box.y, box.width, box.height],
-                    bbox: [b.x, b.y, b.width, b.height], style: s.getAttribute('style'),
-                    width: s.getBoundingClientRect().width, viewport: v.clientWidth,
-                    scrollWidth: v.scrollWidth };
-            })()
-            """) as? [String: Any]
         let values = try XCTUnwrap(metrics)
         let bounds = try XCTUnwrap(values["bbox"] as? [Double])
         let viewBox = try XCTUnwrap(values["viewBox"] as? [Double])
@@ -249,7 +249,48 @@ final class MermaidTests: XCTestCase {
         XCTAssertEqual(renderer.error, "The bundled diagram renderer is unavailable.")
     }
 
-    func testResizeUsesClientWidthAndIgnoresSameWidthCallbacks() async throws {
+    func testFitAccountsForScrollbarGutter() async throws {
+        let renderer = MermaidRenderer()
+        let web = renderer.makeWebView()
+        web.frame = NSRect(x: 0, y: 0, width: 600, height: 600)
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "diagram") }
+        renderer.render(source: Self.designFlow, dark: false)
+        try await wait { renderer.ready || renderer.error != nil }
+        XCTAssertNil(renderer.error)
+        // Force a classic scrollbar gutter independently of the host's scrollbar
+        // preference. Its space is included in offsetWidth, but not clientWidth.
+        _ = try await web.evaluateJavaScript("""
+            const style = document.createElement('style');
+            style.textContent = '#viewport::-webkit-scrollbar { width: 17px; height: 17px; }';
+            document.head.append(style);
+            viewport.style.overflowY = 'scroll';
+            window.zoomDiagram(1);
+            """)
+        try await wait {
+            let gutter = try await web.evaluateJavaScript("viewport.offsetWidth - viewport.clientWidth") as? Double
+            return try XCTUnwrap(gutter) > 0
+        }
+        try await capture(web, name: "gutter-fit")
+        try await assertDiagramFits(web)
+
+        renderer.zoom(4)
+        let overflow = try await web.evaluateJavaScript("viewport.scrollWidth > viewport.clientWidth") as? Bool
+        XCTAssertEqual(overflow, true, "Zooming must still allow horizontal scrolling")
+        try await capture(web, name: "gutter-zoomed")
+        _ = try await web.evaluateJavaScript("viewport.style.overflowY = 'auto'; window.zoomDiagram(1)")
+        try await assertDiagramFits(web)
+        try await capture(web, name: "no-gutter-fit")
+    }
+
+    private func capture(_ web: WKWebView, name: String) async throws {
+        let snapshot = try await web.takeSnapshot(configuration: nil)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(snapshot.tiffRepresentation)))
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let directory = try XCTUnwrap(ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"])
+        try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("mermaid-\(name).png"))
+    }
+
+    func testResizeUsesClientWidthAndRefitsOnWidthChanges() async throws {
         let renderer = MermaidRenderer()
         let web = renderer.makeWebView()
         web.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
@@ -260,14 +301,14 @@ final class MermaidTests: XCTestCase {
 
         let rawInitialWidth = try await web.evaluateJavaScript("document.querySelector('svg').getBoundingClientRect().width") as? Double
         let initialWidth = try XCTUnwrap(rawInitialWidth)
-        // Changing height alone keeps clientWidth unchanged and should not alter SVG width.
+        // Changing height alone keeps clientWidth and the responsive SVG width unchanged.
         web.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
         try await Task.sleep(for: .milliseconds(100))
         let rawSameWidth = try await web.evaluateJavaScript("document.querySelector('svg').getBoundingClientRect().width") as? Double
         let sameWidthAfterHeightChange = try XCTUnwrap(rawSameWidth)
         XCTAssertEqual(sameWidthAfterHeightChange, initialWidth, accuracy: 0.5)
 
-        // Changing width updates the SVG width via clientWidth.
+        // Changing width refits the responsive CSS width against the client area.
         web.frame = NSRect(x: 0, y: 0, width: 320, height: 300)
         try await wait {
             let width = try await web.evaluateJavaScript(

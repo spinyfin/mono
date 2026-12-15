@@ -5,6 +5,26 @@ import XCTest
 
 @MainActor
 final class NavigatorReviewTests: XCTestCase {
+    private var windows: [NSWindow] = []
+
+    override func tearDown() {
+        // Drain focus updates while their owning windows and hosting trees are
+        // still alive, then detach explicitly before releasing the fixtures.
+        for window in windows { window.makeFirstResponder(nil) }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        for window in windows { window.contentView = nil }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        windows.removeAll()
+        super.tearDown()
+    }
+
+    private func window(contentRect: NSRect, styleMask: NSWindow.StyleMask,
+                        backing: NSWindow.BackingStoreType, defer flag: Bool) -> NSWindow {
+        let window = NSWindow(contentRect: contentRect, styleMask: styleMask, backing: backing, defer: flag)
+        windows.append(window)
+        return window
+    }
+
     func testHeaderMergeAvailabilityDoesNotDependOnGuide() {
         var task = NavigatorTestFixture.task(section: "ready")
         for lifecycle in [nil, "ready", "generating", "failed"] as [String?] {
@@ -51,8 +71,6 @@ final class NavigatorReviewTests: XCTestCase {
             model.engine.onEvent = nil
             model.isConnected = true
             let hosting = host(WorkItemMergeAction(model: model, task: task, surface: "test"))
-            let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = hosting
             settle(hosting)
             let enabled = try XCTUnwrap(AccessibilityTestHelpers.findButton(labeled: "Merge When Ready", in: hosting))
             XCTAssertTrue(AccessibilityTestHelpers.isEnabled(enabled))
@@ -65,7 +83,7 @@ final class NavigatorReviewTests: XCTestCase {
                 AccessibilityTestHelpers.value(of: $0) as? String == "Item was removed"
                     || AccessibilityTestHelpers.label(of: $0) == "Item was removed"
             })
-            withExtendedLifetime(window) {}
+
         }
     }
 
@@ -92,8 +110,6 @@ final class NavigatorReviewTests: XCTestCase {
                             inlineGuide: InlineReviewGuideHeader(versionID: hasGuide ? "guide" : nil,
                                                                  comparisonID: nil, artifact: nil, openVersion: { _ in }))
                     })
-                    let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-                    window.contentView = hosting
                     settle(hosting)
                     var buttons = 0
                     var messages = 0
@@ -105,7 +121,7 @@ final class NavigatorReviewTests: XCTestCase {
                     }
                     XCTAssertEqual(buttons, hasGuide ? 2 : 1)
                     XCTAssertEqual(messages, 1)
-                    withExtendedLifetime(window) {}
+
                 }
             }
         }
@@ -119,7 +135,7 @@ final class NavigatorReviewTests: XCTestCase {
             model.selectWorkCard(task.id)
             model.navigator.tab = .activity
             let host = NSHostingView(rootView: WorkNavigatorDetail(model: model))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            let window = self.window(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = host
             host.frame = window.contentView!.bounds
@@ -441,7 +457,7 @@ final class NavigatorReviewTests: XCTestCase {
             model.navigator.tab = active ? .review : .activity
             model.navigatorReviewGuides.load(root: task) { _ in "load" }
             model.navigatorReviewGuides.receive(versionID: "version", content: content(), requestID: "load")
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+            let window = self.window(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
                                   styleMask: [.titled], backing: .buffered, defer: false)
             let container = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
             let review = NSHostingView(rootView: WorkNavigatorReview(context: NavigatorDetailContext(
@@ -466,7 +482,7 @@ final class NavigatorReviewTests: XCTestCase {
             XCTAssertFalse(layer.handleRightClick(
                 locationInWindow: NSPoint(x: 800, y: 612), window: window))
             XCTAssertFalse(layer.isShowingPopover)
-            withExtendedLifetime(window) {}
+
         }
     }
 
@@ -476,7 +492,7 @@ final class NavigatorReviewTests: XCTestCase {
         model.navigator.tab = .review
         model.navigatorReviewGuides.load(root: task) { _ in "load" }
         model.navigatorReviewGuides.receive(versionID: "version", content: content(), requestID: "load")
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+        let window = self.window(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
                               styleMask: [.titled], backing: .buffered, defer: false)
         let review = NSHostingView(rootView: WorkNavigatorReview(context: NavigatorDetailContext(
             model: model, root: task, ask: nil, isReadOnly: false)))
@@ -502,7 +518,7 @@ final class NavigatorReviewTests: XCTestCase {
         XCTAssertTrue(layer.canHandleRightClick(locationInWindow: click, window: window))
         XCTAssertTrue(layer.shouldConsumeKeyEvent(chars: "a", mods: [], window: window))
         XCTAssertTrue(layer.isShowingPopover)
-        withExtendedLifetime(window) {}
+
     }
 
     func testOpenComposerIgnoresKeysAfterLeavingReviewOrFocusingSibling() throws {
@@ -511,7 +527,7 @@ final class NavigatorReviewTests: XCTestCase {
         model.navigator.tab = .review
         model.navigatorReviewGuides.load(root: task) { _ in "load" }
         model.navigatorReviewGuides.receive(versionID: "version", content: content(), requestID: "load")
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+        let window = self.window(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
                               styleMask: [.titled], backing: .buffered, defer: false)
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
         let review = NSHostingView(rootView: WorkNavigatorReview(context: NavigatorDetailContext(
@@ -540,7 +556,7 @@ final class NavigatorReviewTests: XCTestCase {
         XCTAssertFalse(layer.isActive)
         XCTAssertFalse(layer.isShowingPopover)
         XCTAssertFalse(layer.shouldConsumeKeyEvent(chars: "b", mods: [], window: window))
-        withExtendedLifetime(window) {}
+
     }
 
     func testTypeToCommentSurvivesTallSectionWhoseMidpointIsOffscreen() throws {
@@ -549,7 +565,7 @@ final class NavigatorReviewTests: XCTestCase {
         model.navigator.tab = .review
         model.navigatorReviewGuides.load(root: task) { _ in "load" }
         model.navigatorReviewGuides.receive(versionID: "version", content: content(), requestID: "load")
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 240),
+        let window = self.window(contentRect: NSRect(x: 0, y: 0, width: 720, height: 240),
                               styleMask: [.titled], backing: .buffered, defer: false)
         let review = NSHostingView(rootView: WorkNavigatorReview(context: NavigatorDetailContext(
             model: model, root: task, ask: nil, isReadOnly: false)))
@@ -582,7 +598,7 @@ final class NavigatorReviewTests: XCTestCase {
         layer.liveSelectionProvider = { "line" }
         XCTAssertTrue(layer.hasCurrentSelection())
         XCTAssertTrue(layer.shouldConsumeKeyEvent(chars: "a", mods: [], window: window))
-        withExtendedLifetime(window) {}
+
     }
 
     func testInactiveReviewDoesNotLoadUntilSelected() {
@@ -675,17 +691,17 @@ final class NavigatorReviewTests: XCTestCase {
             let model = NavigatorTestFixture.model([task])
             model.isConnected = true
             let hosting = host(WorkItemMergeAction(model: model, task: task, surface: "test"))
-            let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = hosting
             settle(hosting)
             XCTAssertNil(AccessibilityTestHelpers.findButton(labeled: "Merge When Ready", in: hosting), file: file, line: line)
-            withExtendedLifetime(window) {}
+
         }
     }
 
     private func host<V: View>(_ view: V) -> NSHostingView<V> {
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+        let window = window(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = hosting
         return hosting
     }
 

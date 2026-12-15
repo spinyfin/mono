@@ -132,8 +132,8 @@ final class CoordinatorChatFollowState {
 
     func geometryChanged(_ next: CoordinatorChatScrollGeometry) {
         trace("geometry next=\(next) previous=\(String(describing: geometry))")
-        defer { geometry = next }
         guard isUserScrolling else {
+            defer { geometry = next }
             // Preserve the resting baseline if a user scroll moves the clip
             // view upward before SwiftUI delivers its phase transition.
             if let baseline = nonUserBaseline {
@@ -154,7 +154,9 @@ final class CoordinatorChatFollowState {
             }
             return
         }
-        guard let previous = geometry,
+        let previous = geometry
+        geometry = next
+        guard let previous,
               previous.hasSameViewport(as: next),
               previous.offsetY != next.offsetY else { return }
         applyUserMovement(from: previous, to: next)
@@ -199,10 +201,8 @@ final class CoordinatorChatFollowState {
     func nativeLiveScrolled(_ next: CoordinatorChatScrollGeometry) {
         trace("native next=\(next)")
         let reference = isUserScrolling ? geometry : (liveScrollGeometry ?? nonUserBaseline ?? geometry)
-        defer {
-            geometry = next
-            if !isUserScrolling { liveScrollGeometry = next }
-        }
+        geometry = next
+        if !isUserScrolling { liveScrollGeometry = next }
         guard let previous = reference,
               previous.hasSameViewport(as: next),
               previous.offsetY != next.offsetY else { return }
