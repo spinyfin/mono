@@ -34,6 +34,7 @@ use tokio::process::Command;
 pub mod bandaid;
 pub mod classifier_window;
 pub mod failure_detail;
+pub mod flaky;
 pub mod incomplete_build;
 pub mod transient;
 
@@ -92,6 +93,11 @@ pub trait CiLogReader: Send + Sync {
     /// supports it. Returns `Ok(None)` for non-Buildkite providers or test
     /// readers without build metadata.
     async fn read_build_record(&self) -> Result<Option<BuildkiteBuild>> {
+        Ok(None)
+    }
+
+    /// Actual passing target results from comparable recent builds, if available.
+    async fn test_pass_evidence(&self, _job_id: &str, _targets: &[String]) -> Result<Option<String>> {
         Ok(None)
     }
 
@@ -235,6 +241,10 @@ impl CiLogReader for BuildkiteLogReader {
             ],
         )
         .await
+    }
+
+    async fn test_pass_evidence(&self, job_id: &str, targets: &[String]) -> Result<Option<String>> {
+        flaky::buildkite_pass_evidence(self, job_id, targets).await
     }
 
     async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
@@ -1294,6 +1304,8 @@ fn jobs_from_validated_ref(parsed: &ValidatedBuildkiteBuild) -> BuildkiteBuild {
         web_url: parsed.web_url.clone(),
         jobs: parsed.jobs.clone(),
         hosts: parsed.hosts.clone(),
+        default_branch: parsed.default_branch.clone(),
+        created_at: parsed.created_at.clone(),
     })
 }
 
@@ -1357,6 +1369,8 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
         })
         .collect();
     Ok(ValidatedBuildkiteBuild {
+        default_branch: build["pipeline"]["default_branch"].as_str().map(str::to_owned),
+        created_at: build["created_at"].as_str().map(str::to_owned),
         commit: build["commit"].as_str().unwrap_or_default().to_owned(),
         number: build["number"].as_u64().unwrap_or(0),
         branch: build["branch"].as_str().unwrap_or_default().to_owned(),
@@ -1370,6 +1384,8 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 struct ValidatedBuildkiteBuild {
+    default_branch: Option<String>,
+    created_at: Option<String>,
     commit: String,
     number: u64,
     branch: String,

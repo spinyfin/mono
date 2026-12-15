@@ -307,6 +307,20 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["classification"]["verdict"], "infra");
 
+        let mut flaky = log.clone();
+        flaky.classification.verdict = "flaky".into();
+        flaky.classification.signal_label = Some("flaky test failure".into());
+        flaky.classification.evidence = Some("//pkg:test passed in build 42, commit=abc".into());
+        let text = render_log(&flaky, false).unwrap();
+        assert!(text.contains("Classification: flaky (flaky test failure, source=live)"));
+        assert!(text.contains("build 42, commit=abc"));
+        let json: serde_json::Value = serde_json::from_str(&render_log(&flaky, true).unwrap()).unwrap();
+        assert_eq!(json["classification"]["verdict"], "flaky");
+        assert_eq!(
+            json["classification"]["evidence"],
+            flaky.classification.evidence.unwrap()
+        );
+
         let receipt = CiJobRetryReceipt::builder()
             .pr_url("https://github.com/spinyfin/mono/pull/4336")
             .job_name("buildkite/mono/bazel-build-test")

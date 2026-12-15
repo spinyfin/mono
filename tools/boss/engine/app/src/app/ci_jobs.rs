@@ -768,6 +768,12 @@ fn classify_resolved_job(
             .signal_label(summary)
             .evidence(evidence)
             .build(),
+        Verdict::Flaky { summary, evidence } => CiJobFailureClassification::builder()
+            .verdict("flaky")
+            .source("live")
+            .signal_label(summary)
+            .evidence(evidence)
+            .build(),
         Verdict::Indeterminate { reason } => CiJobFailureClassification::builder()
             .verdict("indeterminate")
             .source("live")
@@ -775,6 +781,33 @@ fn classify_resolved_job(
             .evidence(reason)
             .build(),
     }
+}
+
+async fn refine_classification(
+    server: &ServerState,
+    resolved: &ResolvedCiJob,
+    log: &str,
+    mut classification: CiJobFailureClassification,
+) -> CiJobFailureClassification {
+    if classification.verdict == "deterministic"
+        && server
+            .feature_flags
+            .is_enabled(boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG)
+    {
+        let verdict = Verdict::Deterministic {
+            summary: classification.signal_label.clone().unwrap_or_default(),
+            evidence: classification.evidence.clone().unwrap_or_default(),
+        };
+        if let Verdict::Flaky { summary, evidence } =
+            boss_ci_log_reader::flaky::refine_test_failure(verdict, resolved.reader.as_ref(), &resolved.job_id, log)
+                .await
+        {
+            classification.verdict = "flaky".into();
+            classification.signal_label = Some(summary);
+            classification.evidence = Some(evidence);
+        }
+    }
+    classification
 }
 
 pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) {
@@ -857,6 +890,8 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
         (!cleaned_tail.is_empty()).then_some(cleaned_tail.as_str()),
         resolved.incomplete_build.as_ref(),
     );
+
+    let classification = refine_classification(&server_state, &resolved, &cleaned_tail, classification).await;
 
     let targets = parsed
         .targets
@@ -966,6 +1001,14 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         cleaned_tail.as_deref().filter(|s| !s.is_empty()),
         resolved.incomplete_build.as_ref(),
     );
+
+    let classification = refine_classification(
+        &server_state,
+        &resolved,
+        cleaned_tail.as_deref().unwrap_or_default(),
+        classification,
+    )
+    .await;
 
     let provider_output = match resolved.retry().await {
         Ok(out) => out,

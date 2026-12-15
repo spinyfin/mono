@@ -80,7 +80,9 @@ impl InfraTriageOutcome {
 
 fn build_log_excerpt(verdict: &Verdict, cleaned_log: Option<&str>) -> Option<String> {
     let raw = match verdict {
-        Verdict::Transient { evidence, .. } | Verdict::Deterministic { evidence, .. } => {
+        Verdict::Transient { evidence, .. }
+        | Verdict::Deterministic { evidence, .. }
+        | Verdict::Flaky { evidence, .. } => {
             if let Some(log) = cleaned_log
                 && let Some(idx) = log.lines().position(|l| {
                     let t = l.trim();
@@ -504,6 +506,20 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                         &evidence,
                         publisher.feature_flag_enabled(boss_feature_flags::CI_RESOURCE_KILL_RETRY_FLAG),
                     );
+                    let verdict = if publisher.feature_flag_enabled(boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG) {
+                        provider_call(sweep_deadline, || {
+                            boss_ci_log_reader::flaky::refine_test_failure(
+                                verdict.clone(),
+                                reader.as_ref(),
+                                &job_id,
+                                cleaned_log.as_deref().unwrap_or_default(),
+                            )
+                        })
+                        .await
+                        .unwrap_or(verdict)
+                    } else {
+                        verdict
+                    };
                     let log_excerpt = build_log_excerpt(&verdict, cleaned_log.as_deref());
 
                     let prior_retry = match work_db.find_prior_infra_retry(
@@ -824,6 +840,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                 ("infra", Some(signal.as_str().to_owned()), Some(summary.clone()))
             }
             Verdict::Deterministic { summary, .. } => ("deterministic", None, Some(summary.clone())),
+            Verdict::Flaky { summary, .. } => ("flaky", None, Some(summary.clone())),
             Verdict::Indeterminate { reason } => ("indeterminate", None, Some(reason.clone())),
         };
         let (decision, retry_source_job_id, prior_host, same_host_retry) = if let Some(prior) = job.prior_retry {
@@ -1047,7 +1064,7 @@ fn record_settled_existing_verdict(
     unclear_jobs: &mut Vec<CiUnclearJobSummary>,
 ) {
     match existing.verdict.as_str() {
-        "code" | "deterministic" => {
+        "code" | "deterministic" | "flaky" => {
             *saw_concrete_code_failure = true;
         }
         "unclear" | "indeterminate" => {

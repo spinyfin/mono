@@ -18,6 +18,7 @@ use crate::{OpenPrCiStatus, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, Pr
 struct FlagPublisher {
     infra_flag_enabled: bool,
     early_failure_lines_enabled: bool,
+    test_history_enabled: bool,
 }
 
 impl FlagPublisher {
@@ -25,6 +26,7 @@ impl FlagPublisher {
         Self {
             infra_flag_enabled: on,
             early_failure_lines_enabled: false,
+            test_history_enabled: false,
         }
     }
 
@@ -43,6 +45,7 @@ impl ExecutionPublisher for FlagPublisher {
         match flag_name {
             CI_INFRA_FAILURE_RETRY_FLAG => self.infra_flag_enabled,
             CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG => self.early_failure_lines_enabled,
+            boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG => self.test_history_enabled,
             _ => false,
         }
     }
@@ -58,6 +61,7 @@ struct MockBuildkiteState {
     build_reads: usize,
     log_reads: usize,
     retry_hangs: bool,
+    passing_test_evidence: Option<String>,
 }
 
 thread_local! {
@@ -89,6 +93,9 @@ impl CiLogReader for MockBuildkiteReader {
             .get(job_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing mock log for {job_id}"))
+    }
+    async fn test_pass_evidence(&self, _: &str, _: &[String]) -> anyhow::Result<Option<String>> {
+        Ok(self.state.lock().unwrap().passing_test_evidence.clone())
     }
     async fn read_build_record(&self) -> anyhow::Result<Option<BuildkiteBuild>> {
         let mut guard = self.state.lock().unwrap();
@@ -1844,4 +1851,72 @@ fn infra_retry_flag_name_matches_the_registered_constant() {
             .any(|spec| spec.name == CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG),
         "ci_classifier_early_failure_lines must be a registered feature-flag name"
     );
+}
+
+#[tokio::test]
+async fn flaky_test_history_changes_the_label_without_granting_an_infra_retry() {
+    for enabled in [false, true] {
+        let (_dir, db) = open_temp_db();
+        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+        let candidate = setup_in_review_chore(&db, pr_url, "test-head");
+        let mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 32182,
+                jobs: vec![BuildkiteJob {
+                    id: "failed-test".into(),
+                    outcome: JobOutcome {
+                        state: "failed".into(),
+                        exit_status: Some(1),
+                        signal_reason: None,
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            logs: HashMap::from([(
+                "failed-test".into(),
+                "FAIL: //pkg:test (Exit 1)\nassertion failed".into(),
+            )]),
+            passing_test_evidence: Some("//pkg:test PASSED in build 32181, commit=base".into()),
+            ..Default::default()
+        });
+        let (probe, failures) = failing_probe(pr_url, "test-head", bk_failure(32182, "failed-test"));
+        let mut publisher = FlagPublisher::infra(true);
+        publisher.test_history_enabled = enabled;
+        assert!(
+            on_ci_failure_detected(
+                &db,
+                &publisher,
+                &StaticPrStateChecker(PrOpenState::Open),
+                &candidate,
+                &probe,
+                &failures,
+            )
+            .await
+        );
+        crate::ci_watch::ci_log_reader_hooks::reset();
+        assert!(mock.lock().unwrap().retried_jobs.is_empty());
+        assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 1);
+        let records = db
+            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+            .unwrap();
+        let record = records.iter().find(|r| r.job_id == "failed-test").unwrap();
+        assert_eq!(record.verdict, if enabled { "flaky" } else { "deterministic" });
+        assert_eq!(record.decision, "dispatch_fix");
+        if enabled {
+            assert!(
+                record
+                    .log_excerpt
+                    .as_deref()
+                    .unwrap()
+                    .contains("build 32181, commit=base")
+            );
+        }
+        let mut concrete = false;
+        let mut unclear = Vec::new();
+        record_settled_existing_verdict(record, &mut concrete, &mut unclear);
+        assert!(concrete);
+        assert!(unclear.is_empty());
+        assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+    }
 }

@@ -53,7 +53,7 @@ pub struct CiFailureClassification {
     pub job_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// `"infra"`, `"deterministic"`, or `"indeterminate"`.
+    /// `"infra"`, `"deterministic"`, `"flaky"`, or `"indeterminate"`.
     pub verdict: String,
     /// `"pending_retry"`, `"retried"`, `"retried_and_refunded"`,
     /// `"fallback_retry_limit"`, `"fallback_retry_failed"`, or `"dispatch_fix"`.
@@ -928,7 +928,7 @@ pub struct CiJobTargetDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiJobFailureClassification {
-    /// `"infra"`, `"deterministic"`, or `"indeterminate"`.
+    /// `"infra"`, `"deterministic"`, `"flaky"`, or `"indeterminate"`.
     pub verdict: String,
     /// `"stored"` when loaded from `ci_failure_classifications`, or `"live"` when
     /// evaluated directly against the provider build record and log.
