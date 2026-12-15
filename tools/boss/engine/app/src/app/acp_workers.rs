@@ -1759,9 +1759,8 @@ mod tests {
         host.wait_for_prompt_count(1).await;
 
         let controller = server.acp_workers.controller(run_id).expect("controller");
-        assert_eq!(
+        assert!(
             controller.cancel_active_turn().await.expect("first cancel"),
-            true,
             "first cancel sets cancel_requested while turn stays busy"
         );
         assert!(controller.is_busy());
