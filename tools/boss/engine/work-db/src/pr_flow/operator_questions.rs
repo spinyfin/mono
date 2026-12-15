@@ -242,7 +242,7 @@ pub(crate) fn insert_question_with_liveness_and_payload(
     // Open only when the item can actually park on the question. Shared with
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let progression_ask = execution.kind == ExecutionKind::Progression && !task.status.is_terminal();
-    let parkable = question_parkable(&task, execution.kind);
+    let parkable = question_parkable(&task, execution.kind.clone());
     if let Some(payload) = dedup_payload
         && let Some(linked) = crate::question_dedup::try_link_to_canonical_question(
             conn,

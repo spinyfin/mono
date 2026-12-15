@@ -103,6 +103,7 @@ mod classify;
 mod deferred_review_admission;
 mod disarm_drain;
 mod merge_queue;
+mod moot_revisions;
 mod pass;
 mod pass_environment;
 mod pass_trace;

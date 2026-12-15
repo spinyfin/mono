@@ -459,6 +459,7 @@ fn status_edge_and_pr_changes_withdraw_progression_cards_whose_premises_break() 
                     dependent: stuck.conflict_work.clone(),
                     prerequisite: stuck.ci_fix.clone(),
                     relation: None,
+                    reason: None,
                 })
                 .unwrap()
         );
@@ -599,11 +600,6 @@ fn a_card_whose_premise_still_holds_stays_open() {
         OperatorQuestionStatus::Open,
         "a product question that did not depend on the PR must stay open when CI finishes or the head moves"
     );
-    assert_eq!(
-        fx.task(&product_decision_item).blocked_reason.as_deref(),
-        Some("awaiting_operator_answer")
-    );
-}
     assert_eq!(
         fx.task(&product_decision_item).blocked_reason.as_deref(),
         Some("awaiting_operator_answer")
@@ -888,7 +884,7 @@ fn a_project_id_in_the_question_is_not_taken_for_a_task() {
         .unwrap();
 
     assert_eq!(only_question(&fx, &stuck.item).status, OperatorQuestionStatus::Open);
-
+}
 
 #[test]
 fn a_dependency_can_be_dropped_by_the_owners_choice() {

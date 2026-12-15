@@ -980,7 +980,7 @@ fn extract_canonical_task_tokens(haystack: &str) -> Vec<String> {
 fn question_search_text(question: &OperatorQuestion) -> String {
     let mut buf = format!("{}\n{}", question.text, question.explanation);
     match &question.answer_type {
-        OperatorAnswerType::PerItemChoice { items, choices } => {
+        OperatorAnswerType::PerItemChoice { items, choices, .. } => {
             for item in items {
                 buf.push('\n');
                 buf.push_str(&item.label);
@@ -990,7 +990,7 @@ fn question_search_text(question: &OperatorQuestion) -> String {
                 buf.push_str(choice);
             }
         }
-        OperatorAnswerType::MultipleChoice { choices, options } => {
+        OperatorAnswerType::MultipleChoice { choices, options, .. } => {
             for choice in choices {
                 buf.push('\n');
                 buf.push_str(choice);
@@ -1147,11 +1147,26 @@ pub(crate) fn capture_for_progression_run(
         && let Ok(actions) = boss_protocol::run_done_answer_actions(raw)
     {
         for bound in &actions {
+            let is_merge = matches!(bound.action, boss_protocol::OwnerAction::Merge { .. });
             for target in bound.action.targets() {
                 if let Ok(resolved) = resolve_target(conn, target)
                     && resolved != task.id
                 {
-                    target_ids.insert(resolved);
+                    // Dependency-gated `merge` actions on a blocking prerequisite are
+                    // reconciled by `prerequisite_decisions` when that prerequisite
+                    // completes or is archived (including criterion-3 policy holds).
+                    let owned_by_prerequisite_decisions = is_merge
+                        && conn
+                            .query_row(
+                                "SELECT 1 FROM work_item_dependencies WHERE dependent_id = ?1 AND prerequisite_id = ?2 LIMIT 1",
+                                params![task.id, resolved],
+                                |_| Ok(()),
+                            )
+                            .optional()?
+                            .is_some();
+                    if !owned_by_prerequisite_decisions {
+                        target_ids.insert(resolved);
+                    }
                 }
             }
         }
@@ -1480,7 +1495,7 @@ fn sqlite_missing_premises_schema(err: &rusqlite::Error) -> bool {
     let msg = err.to_string();
     msg.contains("no such table: operator_questions")
         || msg.contains("no such table: metadata")
-        || msg.contains("no such index: operator_questions_one_open_per_item")
+        || msg.contains("no such index: operator_questions_one_open_per_item_kind")
 }
 
 thread_local! {
@@ -1561,7 +1576,7 @@ fn recheck_open_progression_questions_inner(
 ) -> Result<Vec<String>> {
     let open: Vec<(String, String, String)> = match conn.prepare(
         "SELECT q.id, q.work_item_id, m.value
-         FROM operator_questions q INDEXED BY operator_questions_one_open_per_item
+         FROM operator_questions q INDEXED BY operator_questions_one_open_per_item_kind
          CROSS JOIN metadata m ON m.key = 'operator_question.premises.' || q.id
          WHERE q.status = 'open'
          ORDER BY q.work_item_id",
@@ -1683,7 +1698,7 @@ impl WorkDb {
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT q.id, m.value
-                 FROM operator_questions q INDEXED BY operator_questions_one_open_per_item
+                 FROM operator_questions q INDEXED BY operator_questions_one_open_per_item_kind
                  CROSS JOIN metadata m ON m.key = 'operator_question.premises.' || q.id
                  WHERE q.work_item_id = ?1 AND q.status = 'open'",
                 [work_item_id],

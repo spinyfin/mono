@@ -11,6 +11,7 @@ mod noop_validation;
 mod pre_triage;
 mod rebase_first;
 mod rebounce;
+mod retirement_post_commit;
 mod revision;
 mod revision_description;
 mod stale_revision;
