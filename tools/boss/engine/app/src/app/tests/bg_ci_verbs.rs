@@ -425,7 +425,8 @@ async fn attention_signal_flag_set_and_unset_reach_transactional_writers() {
     let response = fx
         .send(json!({"type": "set_feature_flag", "name": "attention_signal_clears", "enabled": true}))
         .await;
-    assert_eq!(response["type"], "feature_flags_list", "{response}");
+    assert_eq!(response["type"], "feature_flag_set", "{response}");
+    assert_eq!(response["enabled"], true);
     assert_eq!(
         db.get_metadata("attention_signal_clears").unwrap().as_deref(),
         Some("true")
@@ -433,7 +434,8 @@ async fn attention_signal_flag_set_and_unset_reach_transactional_writers() {
     let response = fx
         .send(json!({"type": "unset_feature_flag", "name": "attention_signal_clears"}))
         .await;
-    assert_eq!(response["type"], "feature_flags_list", "{response}");
+    assert_eq!(response["type"], "feature_flag_set", "{response}");
+    assert_eq!(response["enabled"], false);
     assert_eq!(
         db.get_metadata("attention_signal_clears").unwrap().as_deref(),
         Some("false")

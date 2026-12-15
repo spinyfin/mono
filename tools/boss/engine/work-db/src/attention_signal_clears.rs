@@ -175,7 +175,7 @@ impl WorkDb {
 /// their existing owners. The migration itself makes no data changes.
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
-        "CREATE TRIGGER attention_signal_item_ended
+        "CREATE TRIGGER IF NOT EXISTS attention_signal_item_ended
          AFTER UPDATE OF status, deleted_at ON tasks
          WHEN {ENABLED_SQL} AND (NEW.status IN ('done', 'archived') OR NEW.deleted_at IS NOT NULL)
          BEGIN

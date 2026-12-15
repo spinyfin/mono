@@ -311,6 +311,7 @@ fn item_end_migration_upgrades_without_clearing_until_enabled() {
         .unwrap();
     let id = signal(&db, &item, CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND, false);
     migrate(&db.connect().unwrap()).unwrap();
+    migrate(&db.connect().unwrap()).unwrap();
     assert_signal(&db, &id, false);
     db.set_attention_signal_clears(true).unwrap();
     let conn = db.connect().unwrap();
