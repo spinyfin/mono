@@ -589,7 +589,13 @@ struct BossCodeBlockStyle: StructuredText.CodeBlockStyle {
     @ViewBuilder
     func makeBody(configuration: Configuration) -> some View {
         if configuration.languageHint?.lowercased() == "mermaid" {
-            MermaidDiagramView(source: String(configuration.codeBlock.content.characters))
+            // Overflow publishes the exclusion rectangle used by Textual's selection overlay.
+            // Disable its local selection overlay: WebKit owns selection and pointer input here.
+            Overflow { state in
+                MermaidDiagramView(source: String(configuration.codeBlock.content.characters))
+                    .frame(width: state.containerWidth)
+            }
+                .textual.textSelection(.disabled)
                 .textual.blockSpacing(.init(top: 0, bottom: 16))
                 .proseMeasureClamped()
         } else if editorial {

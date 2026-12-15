@@ -1,18 +1,31 @@
 import AppKit
 import WebKit
 
-/// Forwards vertical-dominant scroll events to the enclosing document scroll view
-/// when the diagram has no vertical overflow, while keeping horizontal panning
-/// and vertically overflowing (e.g. zoomed) diagram scrolling inside the web view.
+/// Routes responder-chain wheel events through the same path as WebKit's DOM events.
 final class MermaidScrollForwardingWebView: WKWebView {
     var allowsVerticalScroll = false
 
     override func scrollWheel(with event: NSEvent) {
-        if !allowsVerticalScroll && abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
-            nextResponder?.scrollWheel(with: event)
-            return
+        let unit = event.hasPreciseScrollingDeltas ? 1.0 : 16.0
+        callAsyncJavaScript("window.scrollDiagram(dx, dy)",
+                            arguments: ["dx": -event.scrollingDeltaX * unit,
+                                        "dy": -event.scrollingDeltaY * unit],
+                            in: nil, in: .page, completionHandler: nil)
+    }
+
+    func scrollDocument(by delta: Double) {
+        // Textual's horizontal Overflow container is between us and the document.
+        var ancestor = enclosingScrollView
+        while let scroll = ancestor,
+              (scroll.documentView?.bounds.height ?? 0) <= scroll.contentView.bounds.height + 1 {
+            ancestor = scroll.superview?.enclosingScrollView
         }
-        super.scrollWheel(with: event)
+        guard let scroll = ancestor else { return }
+        let clip = scroll.contentView
+        var bounds = clip.bounds
+        bounds.origin.y += delta
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(clip)
     }
 }
 
@@ -120,8 +133,12 @@ final class MermaidRenderer: NSObject, ObservableObject, WKNavigationDelegate, W
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any],
-              body["revision"] as? String == revision,
-              let messageError = body["error"] as? String else { return }
+              body["revision"] as? String == revision else { return }
+        if let delta = body["scrollY"] as? Double, delta.isFinite {
+            webView?.scrollDocument(by: delta)
+            return
+        }
+        guard let messageError = body["error"] as? String else { return }
         if !messageError.isEmpty {
             fail(messageError)
         } else if let value = body["height"] as? Double, value.isFinite, value > 0 {

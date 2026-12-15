@@ -19,7 +19,10 @@ struct MermaidDiagramView: View {
                 }
                 .labelStyle(.iconOnly)
                 .disabled(zoom <= 0.5 || !renderer.ready)
-                Button("Fit") { zoom = 1 }
+                Button("Fit") {
+                    zoom = 1
+                    renderer.zoom(1)
+                }
                     .disabled(!renderer.ready)
                 Button("Zoom in", systemImage: "plus.magnifyingglass") {
                     zoom = min(4, zoom + 0.25)
@@ -53,7 +56,11 @@ struct MermaidDiagramView: View {
         .padding(12)
         .background(Color(nsColor: .textBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 0.5))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
         .task(id: source + "\u{0}" + String(colorScheme == .dark)) {
             copied = false
             renderer.render(source: source, dark: colorScheme == .dark)
