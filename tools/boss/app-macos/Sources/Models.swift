@@ -105,6 +105,7 @@ struct WorkTask: Identifiable, Hashable {
     /// Pre-dispatch CI failure classifications recorded for the current PR head
     /// (freshest first). Populated by the engine; rendered in the CI popover.
     var ciFailureClassifications: [WorkCiFailureClassification] = []
+    var activeCIInfraClassifications: [WorkCiFailureClassification] = []
     /// Review-gating state at last merge-poller probe. One of:
     /// `"required"`, `"approved"`, `"changes_requested"`, `"unknown"`. `nil`
     /// until the first probe completes. Only rendered when `status == "in_review"`
@@ -1070,6 +1071,7 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
     var matchedSignature: String?
     var signalLabel: String?
     var sameHostRetry: Bool
+    var automaticRemediesExhausted: Bool = false
     var refundedAttemptId: String?
     var displaySummary: String?
 
@@ -1080,15 +1082,18 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
     var isInfrastructure: Bool { verdict == "infra" }
 
     var isRetryExhausted: Bool {
-        decision == "fallback_retry_failed" || decision == "fallback_retry_limit"
+        automaticRemediesExhausted
     }
 
     /// Plain-language handling for a card row. The engine owns the decision;
     /// this maps the structured decision value to the same wording the
     /// condition feed uses, without inspecting prose.
     var handlingLabel: String {
+        if isRetryExhausted { return "Automatic CI repair exhausted" }
         if isAutoRetry { return "No action needed — retrying" }
-        if isRetryExhausted { return "Automatic retries exhausted" }
+        if decision == "fallback_retry_failed" || decision == "fallback_retry_limit" {
+            return "No action needed — automatic CI repair fallback in progress"
+        }
         return ""
     }
 
@@ -1125,6 +1130,7 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
                 matchedSignature: obj["matched_signature"] as? String,
                 signalLabel: obj["signal_label"] as? String,
                 sameHostRetry: obj["same_host_retry"] as? Bool ?? false,
+                automaticRemediesExhausted: obj["automatic_remedies_exhausted"] as? Bool ?? false,
                 refundedAttemptId: obj["refunded_attempt_id"] as? String,
                 displaySummary: obj["display_summary"] as? String
             )

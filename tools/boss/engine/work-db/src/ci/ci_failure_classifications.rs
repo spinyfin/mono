@@ -122,6 +122,7 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<CiFailureClassification> {
         retry_host: row.get(16)?,
         same_host_retry: row.get::<_, i64>(17)? != 0,
         refunded_attempt_id: row.get(18)?,
+        automatic_remedies_exhausted: false,
         display_summary: None,
         created_at: row.get(19)?,
     };
@@ -179,6 +180,18 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         }
         Ok(by_item)
     })();
+    match active_in_conn(conn, Some(&ids_json)) {
+        Ok(rows) => {
+            let mut active: HashMap<String, Vec<CiFailureClassification>> = HashMap::new();
+            for row in rows {
+                active.entry(row.work_item_id.clone()).or_default().push(row);
+            }
+            for task in tasks.iter_mut().chain(chores.iter_mut()) {
+                task.active_ci_infra_classifications = active.remove(&task.id).unwrap_or_default();
+            }
+        }
+        Err(err) => tracing::warn!(?err, "{caller}: failed to attach active CI infrastructure context"),
+    }
     match result {
         Ok(mut by_item) => {
             for task in tasks.iter_mut().chain(chores.iter_mut()) {
@@ -189,6 +202,54 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         }
         Err(err) => tracing::warn!(?err, "{caller}: failed to attach ci_failure_classifications; ignoring"),
     }
+}
+
+/// Shared active projection for cards and the fleet condition feed.
+fn active_in_conn(conn: &Connection, ids_json: Option<&str>) -> Result<Vec<CiFailureClassification>> {
+    let source = if ids_json.is_some() {
+        "json_each(?1) requested CROSS JOIN tasks t ON t.id = requested.value"
+    } else {
+        "tasks t INDEXED BY tasks_open_pr_idx"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
+                    c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
+                    c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
+                    c.created_at, t.ci_required_detail, t.blocked_reason
+               FROM {source}
+               CROSS JOIN ci_failure_classifications c
+                 ON c.work_item_id = t.id
+              WHERE t.status NOT IN ('done', 'archived')
+                AND t.deleted_at IS NULL
+                AND t.pr_url IS NOT NULL AND t.pr_url != ''
+                AND c.verdict = 'infra'
+                AND NOT EXISTS (
+                    SELECT 1 FROM ci_failure_classifications successor
+                     WHERE successor.work_item_id = c.work_item_id
+                       AND successor.head_sha = c.head_sha
+                       AND successor.job_id != c.job_id
+                       AND (successor.job_id = c.retry_job_id
+                            OR successor.retry_source_job_id = c.job_id)
+                )
+                AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
+                AND COALESCE(t.ci_required_state, '') != 'success'
+              ORDER BY c.created_at DESC, c.id DESC",
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids_json), |row| {
+        let mut item = map_row(row)?;
+        let blocked_reason: Option<String> = row.get(21)?;
+        item.automatic_remedies_exhausted = blocked_reason.as_deref() == Some("ci_failure_exhausted");
+        let ci_detail: Option<String> = row.get(20)?;
+        Ok((item, ci_detail))
+    })?;
+    let mut active = Vec::new();
+    for row in rows {
+        let (item, ci_detail) = row?;
+        if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
+            active.push(item);
+        }
+    }
+    Ok(active)
 }
 
 pub(crate) fn insert_classification_in_tx(
@@ -470,43 +531,7 @@ impl WorkDb {
     /// `ci_required_detail` lists active checks that no longer include `c.check_name`.
     pub fn list_active_ci_infra_classifications(&self) -> Result<Vec<CiFailureClassification>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
-                    c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
-                    c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
-                    c.created_at, t.ci_required_detail
-               FROM tasks t INDEXED BY tasks_open_pr_idx
-               CROSS JOIN ci_failure_classifications c
-                 ON c.work_item_id = t.id
-              WHERE t.status NOT IN ('done', 'archived')
-                AND t.deleted_at IS NULL
-                AND t.pr_url IS NOT NULL AND t.pr_url != ''
-                AND c.verdict = 'infra'
-                AND NOT EXISTS (
-                    SELECT 1 FROM ci_failure_classifications successor
-                     WHERE successor.work_item_id = c.work_item_id
-                       AND successor.head_sha = c.head_sha
-                       AND successor.job_id != c.job_id
-                       AND (successor.job_id = c.retry_job_id
-                            OR successor.retry_source_job_id = c.job_id)
-                )
-                AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
-                AND COALESCE(t.ci_required_state, '') != 'success'
-              ORDER BY c.created_at DESC, c.id DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let item = map_row(row)?;
-            let ci_detail: Option<String> = row.get(20)?;
-            Ok((item, ci_detail))
-        })?;
-        let mut active = Vec::new();
-        for row in rows {
-            let (item, ci_detail) = row?;
-            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
-                active.push(item);
-            }
-        }
-        Ok(active)
+        active_in_conn(&conn, None)
     }
 
     /// Recent classifications recorded for `check_name` across other PRs in the
@@ -916,6 +941,15 @@ mod tests {
                 assert!(active.iter().any(|row| row.job_id == "sibling"));
                 assert!(!active.iter().any(|row| row.job_id == "original"));
                 assert_eq!(active.len(), if verdict == "infra" { 2 } else { 1 });
+                let mut cards = vec![chore.clone()];
+                attach(&db.connect().unwrap(), &mut cards, &mut [], "test");
+                assert_eq!(cards[0].active_ci_infra_classifications, active);
+                assert!(
+                    cards[0]
+                        .ci_failure_classifications
+                        .iter()
+                        .any(|row| row.job_id == "original")
+                );
             }
         }
     }
@@ -972,6 +1006,24 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].job_id, "job-infra");
 
+        let assert_card_matches_feed = || {
+            let mut cards = vec![chore.clone()];
+            attach(&db.connect().unwrap(), &mut cards, &mut [], "test");
+            assert_eq!(
+                cards[0].active_ci_infra_classifications,
+                db.list_active_ci_infra_classifications().unwrap()
+            );
+        };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET ci_required_state = 'pending' WHERE id = ?1",
+                params![chore.id],
+            )
+            .unwrap();
+        assert_card_matches_feed();
+        assert_eq!(db.list_active_ci_infra_classifications().unwrap().len(), 1);
+
         // When ci_required_detail lists only another failing check, the cleared check expires.
         {
             let conn = db.connect().unwrap();
@@ -982,6 +1034,8 @@ mod tests {
             .unwrap();
         }
         assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+
+        assert_card_matches_feed();
 
         // Restoring the failing check in ci_required_detail makes it active again; green CI clears it.
         {

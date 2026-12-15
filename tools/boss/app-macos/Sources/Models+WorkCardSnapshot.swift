@@ -412,12 +412,7 @@ struct WorkCardSnapshot: Equatable {
             ? (task.ciRequiredState ?? "in_progress")
             : nil
         let ciRequiredDetail: String? = (column == .review || inMerging) ? task.ciRequiredDetail : nil
-        // Scoped to the PR's current head by `ci_failure_classifications.attach`;
-        // only surface the line while CI is actually red so a stale infra row
-        // cannot outlive a green rerun.
-        let ciInfraClassifications: [WorkCiFailureClassification] = task.ciRequiredState == "fail"
-            ? task.ciFailureClassifications.filter(\.isInfrastructure)
-            : []
+        let ciInfraClassifications = task.activeCIInfraClassifications
         let reviewRequiredState: String? = column == .review ? task.reviewRequiredState : nil
         let reviewRequiredDetail: String? = column == .review ? task.reviewRequiredDetail : nil
         let taskGuideActive = task.reviewGuideLifecycle == "queued" || task.reviewGuideLifecycle == "generating"

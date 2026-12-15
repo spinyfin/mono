@@ -141,8 +141,11 @@ struct WorkNavigatorRow: View {
     @Environment(\.dynamicTypeSize) private var textSize
 
     private var ciInfraClassifications: [WorkCiFailureClassification] {
-        guard row.task.ciRequiredState == "fail" else { return [] }
-        return row.task.ciFailureClassifications.filter(\.isInfrastructure)
+        Self.activeInfrastructure(for: row.task)
+    }
+
+    static func activeInfrastructure(for task: WorkTask) -> [WorkCiFailureClassification] {
+        task.activeCIInfraClassifications
     }
 
     var body: some View {

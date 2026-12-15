@@ -11,6 +11,74 @@ import XCTest
 @MainActor
 final class EngineHealthBannerTests: XCTestCase {
 
+    private func infra(decision: String = "retried", host: String? = "build-1",
+                       exhausted: Bool = false) -> WorkCiFailureClassification {
+        WorkCiFailureClassification(id: "infra", checkName: "build", buildId: nil,
+            jobId: "job", host: host, verdict: "infra", decision: decision,
+            matchedSignature: nil, signalLabel: nil, sameHostRetry: false,
+            automaticRemediesExhausted: exhausted, refundedAttemptId: nil, displaySummary: nil)
+    }
+
+    func testInfrastructureRowDistinguishesRetryFallbackAndRepairExhaustion() {
+        XCTAssertEqual(WorkBoardCardCIInfraRow.line(for: infra()),
+            "CI infrastructure on build-1 · build — No action needed — retrying")
+        for decision in ["fallback_retry_failed", "fallback_retry_limit"] {
+            let fallback = infra(decision: decision, host: nil)
+            XCTAssertFalse(fallback.isRetryExhausted)
+            XCTAssertEqual(WorkBoardCardCIInfraRow.line(for: fallback),
+                "CI infrastructure · build — No action needed — automatic CI repair fallback in progress")
+            let exhausted = infra(decision: decision, exhausted: true)
+            XCTAssertTrue(exhausted.isRetryExhausted)
+            XCTAssertEqual(exhausted.handlingLabel, "Automatic CI repair exhausted")
+            XCTAssertEqual(WorkBoardCardCIInfraRow.line(for: exhausted),
+                "CI infrastructure on build-1 · build — Automatic CI repair exhausted")
+        }
+    }
+
+    func testCardAndNavigatorUseActiveProjectionDuringPendingAndClearWithEngine() {
+        var task = WorkTask(id: "item", productID: "product", projectID: nil, kind: "chore",
+            name: "PR", description: "", status: "in_review", priority: "medium", ordinal: nil,
+            prURL: "https://github.com/spinyfin/mono/pull/1", deletedAt: nil, createdAt: "", updatedAt: "")
+        task.ciFailureClassifications = [infra()]
+        task.ciRequiredState = "fail"
+        let context = WorkCardSnapshotContext(column: .review)
+        XCTAssertTrue(WorkCardSnapshot.build(task: task, context: context).ciInfraClassifications.isEmpty)
+        XCTAssertTrue(WorkNavigatorRow.activeInfrastructure(for: task).isEmpty)
+        task.ciRequiredState = "pending"
+        task.activeCIInfraClassifications = [infra()]
+        XCTAssertEqual(WorkCardSnapshot.build(task: task, context: context).ciInfraClassifications, [infra()])
+        XCTAssertEqual(WorkNavigatorRow.activeInfrastructure(for: task), [infra()])
+        task.activeCIInfraClassifications = []
+        XCTAssertTrue(WorkCardSnapshot.build(task: task, context: context).ciInfraClassifications.isEmpty)
+        XCTAssertTrue(WorkNavigatorRow.activeInfrastructure(for: task).isEmpty)
+    }
+
+    func testHealthGroupsHostsInOrderBeforeOtherConditions() {
+        func condition(_ kind: String, _ host: String) -> EngineCondition {
+            EngineCondition(kind: kind, scopeKind: "host", scopeTarget: host,
+                sinceEpochS: 0, lastSeenEpochS: 0, evidence: "", recommendedHandling: "")
+        }
+        let first = condition("ci_infrastructure_failure", "alpha")
+        let second = condition("ci_infrastructure_failure", "beta")
+        let other = condition("ci_stalled", "fleet")
+        let groups = CIHealthView.groups(for: [second, other, first])
+        XCTAssertEqual(groups.map(\.title), [first.scopeBadge, second.scopeBadge, "Other conditions"])
+        XCTAssertEqual(groups.map(\.conditions), [[first], [second], [other]])
+        XCTAssertTrue(CIHealthView.groups(for: []).isEmpty)
+    }
+
+    func testContinuousHealthRefreshRequestsDoNotPostponeFirstRefresh() async throws {
+        let model = makeModel()
+        let recorder = PayloadRecorder()
+        model.outboundRecorder = { recorder.value.append($0) }
+        for _ in 0..<8 {
+            model.scheduleEngineHealthRefresh()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertTrue(recorder.value.contains { $0["type"] as? String == "get_engine_health" })
+        model.engineHealthRefreshTask?.cancel()
+    }
+
     func testConditionsFeedEnabledStateUpdatesIndependentlyOfEmptyConditions() {
         let model = makeModel()
         XCTAssertFalse(model.engineConditionsEnabled)

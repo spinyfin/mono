@@ -236,10 +236,10 @@ extension ChatViewModel {
                 itemIDs: itemIDs,
                 invalidationClass: invalidationClass
             )
-            // Conditions are derived from open PR/CI state, so any work
-            // invalidation can change them. Re-read the engine's authoritative
-            // snapshot rather than inferring condition lifetimes in the app.
-            scheduleEngineHealthRefresh()
+            if reason?.hasPrefix("ci_") == true || reason?.hasPrefix("blocked_ci_") == true
+                || reason?.hasPrefix("pr_") == true {
+                scheduleEngineHealthRefresh()
+            }
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
             if receiveRevealRuntimePatch(productID: productId, cards: cards, absent: absent, requestID: requestID, revision: revision, isComplete: isComplete) {
                 return

@@ -575,16 +575,25 @@ async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
         let conditions = build_current_conditions(&state);
         assert_eq!(conditions.len(), 1);
         assert!(conditions[0].evidence.contains(decision));
-        assert!(conditions[0].recommended_handling.contains("manual retry is allowed"));
-        assert!(conditions[0].recommended_handling.contains("escalate for host repair"));
         assert!(conditions[0].recommended_handling.contains("CI-fix fallback"));
-        assert!(!conditions[0].recommended_handling.contains("do not escalate"));
-        assert!(conditions[0].owner_action_required);
+        assert!(!conditions[0].owner_action_required);
         assert_eq!(
             conditions[0].handling_summary,
-            "Automatic retries exhausted — manual retry or host repair may be needed"
+            "No action needed — automatic CI repair fallback in progress"
         );
     }
+
+    // Only a recorded end to automatic CI repair raises the owner banner.
+    state.work_db.connect().unwrap().execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure_exhausted', ci_attempts_used = 3 WHERE id = ?1",
+        rusqlite::params![chore_a.id],
+    ).unwrap();
+    let exhausted = build_current_conditions(&state);
+    assert!(exhausted[0].owner_action_required);
+    assert_eq!(
+        exhausted[0].handling_summary,
+        "Automatic CI repair exhausted — manual intervention required"
+    );
 
     // Kill switch disables both build_current_conditions and EngineHealthReport.conditions.
     state.feature_flags.set(CURRENT_CONDITIONS_FEED_FLAG, false).unwrap();
@@ -657,47 +666,6 @@ fn old_ci_infra_classifications_do_not_prove_a_fleet_stall() {
         "old classifications do not establish that checks stopped moving after retries"
     );
     assert_eq!(cond.handling_summary, "No action needed — retrying");
-}
-
-#[test]
-fn recent_ci_infra_failures_stay_context_only_while_retrying() {
-    let tracker = ConditionSinceTracker::default();
-    let now = 1_796_590_000 + 3_600;
-    let rows: Vec<CiFailureClassification> = (0..3)
-        .map(|index| {
-            CiFailureClassification::builder()
-                .id(format!("cls_{index}"))
-                .work_item_id(format!("wi_{index}"))
-                .pr_url(format!("https://github.com/spinyfin/mono/pull/{}", 4500 + index))
-                .head_sha("sha_live")
-                .check_name("buildkite/mono/bazel-build-test")
-                .job_id(format!("job_{index}"))
-                .host("rascal")
-                .verdict("infra")
-                .decision("retried")
-                .matched_signature("disk_full")
-                .signal_label("disk full")
-                // Recent classifications still describe retry context, not a fleet stall.
-                .created_at((now - 44 * 60).to_string())
-                .build()
-        })
-        .collect();
-    let conditions = aggregate_conditions(
-        ConditionInputs {
-            cli_refusals: &BTreeMap::new(),
-            availability: None,
-            exhaustion_entries: &BTreeMap::new(),
-            quota_snapshot: &DriverQuotaSnapshot::default(),
-            spawn_streaks: &[],
-            active_ci_infra: &rows,
-            ci_stall: None,
-        },
-        &tracker,
-        now,
-    );
-    assert_eq!(conditions.len(), 1);
-    assert!(!conditions[0].owner_action_required);
-    assert_eq!(conditions[0].handling_summary, "No action needed — retrying");
 }
 
 #[test]
@@ -1164,6 +1132,12 @@ async fn ci_stalled_condition_honours_flag_priority_and_clears_when_signal_drops
     let conditions = build_current_conditions(&state);
     assert_eq!(conditions.len(), 2);
     assert_eq!(conditions[0].kind, ConditionKind::CiStalled);
+    assert!(conditions[0].owner_action_required);
+    assert!(
+        conditions[0]
+            .handling_summary
+            .contains("inspect provider and runner health")
+    );
     assert_eq!(conditions[0].scope, ConditionScope::Queue("ci".into()));
     assert_eq!(conditions[0].since_epoch_s, 1_796_590_000);
     assert_eq!(conditions[0].last_seen_epoch_s, 1_796_591_800);

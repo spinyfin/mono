@@ -54,8 +54,8 @@ struct SettingsView: View {
 /// `ANTHROPIC_API_KEY` presence bit so the user can confirm at a
 /// glance the engine sees the env var. Also surfaces the
 /// Keychain-backed override added in #735 so launching from
-/// Finder/Spotlight no longer requires a launchd plist or shell-
-/// inherited env.
+/// Finder/Spotlight no longer requires a launchd plist or inherited
+/// shell environment.
 private struct EngineConfigPane: View {
     @EnvironmentObject private var chatModel: ChatViewModel
 
@@ -193,8 +193,6 @@ private struct EngineConfigPane: View {
             }
 
             CodeReviewDriversSection()
-
-
         }
         .formStyle(.grouped)
         .padding()
