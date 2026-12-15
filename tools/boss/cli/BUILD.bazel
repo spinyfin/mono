@@ -855,3 +855,19 @@ rust_test(
         normal_dev = True,
     ),
 )
+
+rust_test(
+    name = "project_plan_render_test",
+    size = "small",
+    srcs = ["tests/project_plan_render.rs"],
+    compile_data = [
+        "tests/fixtures/project_plan.json",
+        "tests/fixtures/project_plan.md",
+    ],
+    data = [":boss"],
+    edition = "2024",
+    deps = [":common"] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
