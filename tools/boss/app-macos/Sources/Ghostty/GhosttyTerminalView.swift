@@ -166,6 +166,8 @@ final class GhosttyTerminalHostView: NSView {
     let launchSpec: TerminalLaunchSpec
     private(set) var isTornDown = false
     private(set) var surface: ghostty_surface_t?
+    private var reportedCoordinatorGeometry = false
+    private var reportedCoordinatorOutput = false
 
     /// What SwiftUI last asked for (`GhosttyTerminalView.isSurfaceVisible`).
     private var logicalSurfaceVisible: Bool
@@ -353,8 +355,13 @@ final class GhosttyTerminalHostView: NSView {
             return
         }
 
+        let creationStarted = ProcessInfo.processInfo.systemUptime
         switch makeSurface() {
         case .created(let surface):
+            if session.role == .boss {
+                CoordinatorStartupTrace.mark("surface_created", session: session.id,
+                                             duration: ProcessInfo.processInfo.systemUptime - creationStarted)
+            }
             self.surface = surface
             removeScreenObserver()
             // A surface came up: clear the failure latch so a later teardown
@@ -394,6 +401,10 @@ final class GhosttyTerminalHostView: NSView {
             reconcileVisibility(force: true)
 
         case .failed(let host, let diagnostic):
+            if session.role == .boss {
+                CoordinatorStartupTrace.mark("surface_failed", session: session.id,
+                                             duration: ProcessInfo.processInfo.systemUptime - creationStarted)
+            }
             if case .worker = session.role, session.id.hasPrefix("run-"),
                !reportedSurfaceCreationFailure
             {
@@ -810,6 +821,9 @@ final class GhosttyTerminalHostView: NSView {
         // queue is serial, so hide and show stay in order, and both teardown
         // paths drain it before freeing the surface.
         let box = SurfaceBox(surface: surface)
+        if session.role == .boss {
+            CoordinatorStartupTrace.mark(desired ? "surface_visible" : "surface_hidden", session: session.id)
+        }
         Self.focusQueue.async {
             ghostty_surface_set_occlusion(box.surface, desired)
         }
@@ -1151,6 +1165,12 @@ final class GhosttyTerminalHostView: NSView {
             let reflow = UISignpost.signposter.beginInterval(UISignpost.Name.geometryReflow)
             ghostty_surface_set_size(surface, UInt32(target.width), UInt32(target.height))
             UISignpost.signposter.endInterval(UISignpost.Name.geometryReflow, reflow)
+            if session.role == .boss, !reportedCoordinatorGeometry, window != nil,
+               target.width > 1, target.height > 1 {
+                reportedCoordinatorGeometry = true
+                CoordinatorStartupTrace.mark("first_geometry", session: session.id,
+                                             duration: ProcessInfo.processInfo.systemUptime - timestamp)
+            }
 
             // Attribute this reflow to an in-flight tab switch, if any, so
             // the tab-switch relayout cost is measurable (no-op otherwise).
@@ -1337,7 +1357,19 @@ final class GhosttyTerminalHostView: NSView {
 
     var hasVisibleOutput: Bool {
         guard let surface else { return false }
-        return !readVisibleContents(from: surface).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasOutput = !readVisibleContents(from: surface).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasOutput, session.role == .boss, !reportedCoordinatorOutput {
+            reportedCoordinatorOutput = true
+            CoordinatorStartupTrace.mark("viewport_output_observed", session: session.id)
+        }
+        return hasOutput
+    }
+
+    /// Capture probes can distinguish the attached tmux viewport from the
+    /// shell's initial command echo without writing anything into the pane.
+    func containsVisibleText(_ expected: String) -> Bool {
+        guard let surface else { return false }
+        return readVisibleContents(from: surface).contains(expected)
     }
 
     private func readVisibleContents(from surface: ghostty_surface_t) -> String {

@@ -202,6 +202,9 @@ pub struct ChatLaunchContext {
     /// Optional explicit generation store root (tests). When `None`, derived
     /// beside `tmux.sock`.
     pub generation_store_root_override: Option<PathBuf>,
+    /// Startup archival must finish before retention can remove old journals.
+    /// Adoption of an existing generation never acquires this barrier.
+    pub history_import_barrier: Option<Arc<tokio::sync::Mutex<()>>>,
     /// Optional preflight probe override (tests).
     pub preflight_override: Option<Arc<dyn ChatPreflightProbe>>,
     /// Currently attached live [`ChatService`], if the engine already owns one.
@@ -1490,6 +1493,22 @@ pub fn create_generation(store_root: PathBuf) -> Result<Generation> {
     Ok(generation)
 }
 
+/// Keep retention behind startup archival without serializing live adoption.
+pub async fn create_generation_after_history_import(
+    store_root: PathBuf,
+    barrier: Option<&Arc<tokio::sync::Mutex<()>>>,
+) -> Result<Generation> {
+    let mut timing = crate::startup_timing::StartupTimeline::begin("coordinator_generation_creation");
+    let _history = match barrier {
+        Some(barrier) => Some(barrier.lock().await),
+        None => None,
+    };
+    timing.mark("history_import_wait");
+    let generation = create_generation(store_root)?;
+    timing.mark("create_and_prune");
+    Ok(generation)
+}
+
 /// Outcome of a coordinator lifecycle operation that may start, adopt, or
 /// replace a chat backend service alongside the durable tmux record.
 pub struct CoordinatorLifecycleOutcome {
@@ -1578,7 +1597,11 @@ pub(super) async fn prepare_chat_launch(
     let host_socket = resolve_host_socket_path(tmux, chat_ctx)?;
     ensure_private_socket_dir(&host_socket)?;
     let store_root = resolve_generation_store_root(tmux, chat_ctx)?;
-    let generation = create_generation(store_root)?;
+    let generation = create_generation_after_history_import(
+        store_root,
+        chat_ctx.and_then(|ctx| ctx.history_import_barrier.as_ref()),
+    )
+    .await?;
     let runtime = match claude_preflight {
         Some(preflight) => PreparedRuntime::Claude(preflight),
         None => PreparedRuntime::Codex(codex_backend::prepare(working_directory, generation.dir(), chat_ctx).await?),

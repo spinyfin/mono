@@ -33,6 +33,7 @@ final class BossPaneModel: ObservableObject {
     private let reattachBaseBackoffSeconds: TimeInterval
 
     init(reattachBaseBackoffSeconds: TimeInterval = BossPaneModel.baseBackoffSeconds) {
+        CoordinatorStartupTrace.mark("pane_model_init")
         self.runtime = GhosttyRuntime.shared
         self.reattachBaseBackoffSeconds = reattachBaseBackoffSeconds
         // The engine creates only after the app has registered. Preparing the
@@ -48,6 +49,7 @@ final class BossPaneModel: ObservableObject {
     /// chat backend, no Ghostty terminal viewer is attached to the tmux pane
     /// (which hosts `boss-agent-host` stderr rather than interactive Claude).
     func attach(_ request: EngineCoordinatorAttachRequest) -> EngineCoordinatorAttachResult {
+        CoordinatorStartupTrace.mark("attach_received", session: request.spawnToken)
         guard !request.sessionName.isEmpty, !request.spawnToken.isEmpty else {
             return .failure(.internalFailure("engine supplied an incomplete coordinator tmux identity"))
         }
@@ -103,6 +105,7 @@ final class BossPaneModel: ObservableObject {
         session = viewer
         attachedSpawnToken = request.spawnToken
         viewerInstalledAt = Date()
+        CoordinatorStartupTrace.mark("viewer_installed", session: viewer.id)
     }
 
     /// Rebuild the local tmux client after it exits. Bounded with

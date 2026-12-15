@@ -920,10 +920,24 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
         codex_homes: Vec::new(),
     });
     let backfill = super::super::coordinator_history::spawn_startup_history_import(state.clone(), true).await;
-    // No live service represents a dead coordinator at startup. Recreation
-    // cannot acquire its lifecycle guard until the expired journal is saved.
-    assert!(state.coordinator.tmux_lock.try_lock().is_err());
+    // Adoption remains available, but retention cannot delete the unarchived
+    // generation. Exercise the same barrier passed to chat launch.
+    assert!(state.coordinator.tmux_lock.try_lock().is_ok());
+    assert!(state.coordinator.history_import_lock.try_lock().is_err());
+    let replacement_state = state.clone();
+    let replacement_root = root.clone();
+    let replacement = tokio::spawn(async move {
+        let lifecycle = replacement_state.coordinator.tmux_lock.lock().await;
+        let ctx = replacement_state.coordinator_chat_launch_context(&lifecycle);
+        boss_engine_runtime::coordinator_tmux::chat_backend::create_generation_after_history_import(
+            replacement_root,
+            ctx.history_import_barrier.as_ref(),
+        )
+        .await
+        .unwrap()
+    });
     backfill.await.unwrap();
+    replacement.await.unwrap();
     assert!(
         state
             .work_db
@@ -933,9 +947,6 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
             .iter()
             .any(|session| session.generation_id.as_deref() == Some(unarchived.id()))
     );
-    let _lifecycle = state.coordinator.tmux_lock.lock().await;
-    let policy = boss_engine_coordinator_chat::RetentionPolicy::default();
-    store.create_and_prune(&policy).unwrap();
     assert!(!generation.dir().exists());
     assert!(!unarchived.dir().exists());
     fs::rename(

@@ -75,6 +75,10 @@ enum BossRevealCapture {
             BossCoordinatorChatLiveCapture.start(path: path, updateModel: updateModel)
             return
         }
+        if state == "coordinator-startup" {
+            BossCoordinatorStartupCapture.start(path: path, updateModel: updateModel)
+            return
+        }
         if state == "board-load" {
             BossBoardLoadCapture.start(path: path, updateModel: updateModel)
             return

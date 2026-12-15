@@ -198,6 +198,7 @@ impl ServerState {
             )
             .maybe_adapter_cmd(self.coordinator.acp_adapter_cmd.clone())
             .maybe_live_service(live_service)
+            .history_import_barrier(self.coordinator.history_import_lock.clone())
             .replacement_observer(Arc::new(AppChatReplacementObserver(Arc::downgrade(self))))
             .is_authorization_pending(is_authorization_pending)
             .build();
