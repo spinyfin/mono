@@ -339,10 +339,69 @@ impl FakeGitHub {
         ok(&self.release_json(release).to_string())
     }
 
+    fn record(&self, line: String) -> bool {
+        self.calls.borrow_mut().push(line.clone());
+        {
+            let mut failing = self.failing.borrow_mut();
+            if let Some((_, times)) = failing
+                .iter_mut()
+                .find(|(start, times)| *times > 0 && line.starts_with(start))
+            {
+                *times -= 1;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn handle_upload(&self, request: &crate::http_upload::UploadRequest) -> Reply {
+        let upload_prefix = format!("https://uploads.github.com/repos/{}/releases/", self.repo);
+        let url = &request.url;
+        let file = &request.source;
+        assert!(url.starts_with(&upload_prefix));
+        let rest = &url[upload_prefix.len()..];
+        let Some((id, name)) = rest.split_once("/assets?name=") else {
+            return fails("Not Found (HTTP 404)");
+        };
+        let Ok(id) = id.parse::<u64>() else {
+            return fails("Not Found (HTTP 404)");
+        };
+        if self.release_by_id(id).is_none() {
+            return fails("Not Found (HTTP 404)");
+        }
+        if self
+            .release_by_id(id)
+            .is_some_and(|release| release.assets.iter().any(|asset| asset.name == name))
+        {
+            return fails("Validation Failed: already_exists (HTTP 422)");
+        }
+        let mut bytes = std::fs::read(file).expect("read the upload");
+        if self.corrupt_uploads.get() > 0 {
+            self.corrupt_uploads.set(self.corrupt_uploads.get() - 1);
+            bytes.push(0);
+        }
+        self.add_asset(id, name, &bytes);
+        // A zip takes time to upload; its sidecar is uploaded afterwards.
+        let mut releases = self.releases.borrow_mut();
+        let asset = releases
+            .iter_mut()
+            .find(|release| release.id == id)
+            .expect("release")
+            .assets
+            .last_mut()
+            .expect("uploaded asset");
+        if name.ends_with(".sha256") {
+            asset.created_at = "2026-12-11T02:12:08Z";
+            asset.updated_at = asset.created_at;
+        } else {
+            asset.updated_at = "2026-12-11T02:12:06Z";
+        }
+        ok("{}")
+    }
+
     fn handle(&self, args: &[&str]) -> Reply {
         let list = format!("repos/{}/releases", self.repo);
         let release_prefix = format!("repos/{}/releases/", self.repo);
-        let upload_prefix = format!("https://uploads.github.com/repos/{}/releases/", self.repo);
         match args {
             ["api", path, rest @ ..] if *path == list && !rest.contains(&"PATCH") => {
                 let releases = self.releases.borrow();
@@ -415,46 +474,6 @@ impl FakeGitHub {
                 self.releases.borrow_mut().retain(|release| release.id != id);
                 ok("")
             }
-            ["api", "-X", "POST", url, "-H", _, "--input", file] if url.starts_with(&upload_prefix) => {
-                let rest = &url[upload_prefix.len()..];
-                let Some((id, name)) = rest.split_once("/assets?name=") else {
-                    return fails("Not Found (HTTP 404)");
-                };
-                let Ok(id) = id.parse::<u64>() else {
-                    return fails("Not Found (HTTP 404)");
-                };
-                if self.release_by_id(id).is_none() {
-                    return fails("Not Found (HTTP 404)");
-                }
-                if self
-                    .release_by_id(id)
-                    .is_some_and(|release| release.assets.iter().any(|asset| asset.name == name))
-                {
-                    return fails("Validation Failed: already_exists (HTTP 422)");
-                }
-                let mut bytes = std::fs::read(file).expect("read the upload");
-                if self.corrupt_uploads.get() > 0 {
-                    self.corrupt_uploads.set(self.corrupt_uploads.get() - 1);
-                    bytes.push(0);
-                }
-                self.add_asset(id, name, &bytes);
-                // A zip takes time to upload; its sidecar is uploaded afterwards.
-                let mut releases = self.releases.borrow_mut();
-                let asset = releases
-                    .iter_mut()
-                    .find(|release| release.id == id)
-                    .expect("release")
-                    .assets
-                    .last_mut()
-                    .expect("uploaded asset");
-                if name.ends_with(".sha256") {
-                    asset.created_at = "2026-12-11T02:12:08Z";
-                    asset.updated_at = asset.created_at;
-                } else {
-                    asset.updated_at = "2026-12-11T02:12:06Z";
-                }
-                ok("{}")
-            }
             ["auth", "token"] => ok("fixture-token\n"),
             _ => panic!(
                 "the fake GitHub was asked something it has no answer for: gh {}",
@@ -486,20 +505,24 @@ impl CommandRunner for FakeGitHub {
             .chain(command.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        self.calls.borrow_mut().push(line.clone());
-        {
-            let mut failing = self.failing.borrow_mut();
-            if let Some((_, times)) = failing
-                .iter_mut()
-                .find(|(start, times)| *times > 0 && line.starts_with(start))
-            {
-                *times -= 1;
-                return fails("scripted failure (HTTP 502)");
-            }
+        if !self.record(line.clone()) {
+            return fails("scripted failure (HTTP 502)");
         }
         assert_eq!(command.program, "gh", "the fake GitHub only answers gh: {line}");
         let args = command.args.iter().map(String::as_str).collect::<Vec<_>>();
         self.handle(&args)
+    }
+
+    fn upload_file(&self, request: &crate::http_upload::UploadRequest) -> Result<(), RunnerError> {
+        if !self.record(format!("HTTP POST {}", request.url)) {
+            return Err(RunnerError::new("scripted upload failure (HTTP 502)"));
+        }
+        let output = self.handle_upload(request)?;
+        if output.success {
+            Ok(())
+        } else {
+            Err(RunnerError::new(output.stderr))
+        }
     }
 
     fn sleep(&self, duration: Duration) {

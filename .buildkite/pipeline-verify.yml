@@ -8,10 +8,12 @@
 #   BUILDKITE_ANY_QUEUE=agent-test
 #   BUILDKITE_MACOS_QUEUE=macos-test
 #
-# boss-release is 90 min: by the time it builds, the tag is pushed and the
+# boss-release is 120 min: a 377.7 MB verification at the observed 71 kB/s
+# needs 88 min, plus about 6 min building/signing/uploading. Allow 25% margin.
+# By the time it builds, the tag is pushed and the
 # draft exists, and a run that is killed there leaves the release waiting for
 # a manual one, but an unbounded hang against a frozen hub is worse. The warm
-# step uses the same bound: it is the opt build that the publish step reuses.
+# step keeps its 90 min bound: it only does the opt build the release reuses.
 
 steps:
   - label: ":bazel: bazel-build-test"
@@ -106,7 +108,7 @@ steps:
     # never releases.
     if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1"
     command: ".buildkite/steps/boss-release.sh"
-    timeout_in_minutes: 90
+    timeout_in_minutes: 120
     artifact_paths:
       - "bazel-execlogs/**/*"
     depends_on:
