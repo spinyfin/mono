@@ -1126,6 +1126,14 @@ async fn dispatch_live_worker_state_outcome(
                             &candidates,
                             finalization_armed,
                         );
+                        if let Some(pr_url) = candidates.first() {
+                            boss_engine_completion::recovery::record_discovery(
+                                &server_state.metrics,
+                                boss_engine_completion::recovery::RecoverySource::Hook,
+                                run_id,
+                                pr_url,
+                            );
+                        }
                         match outcome {
                             boss_engine_completion::pr_url_capture::RecordCommandObservationOutcome::Bound
                             | boss_engine_completion::pr_url_capture::RecordCommandObservationOutcome::Armed

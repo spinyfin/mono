@@ -119,6 +119,7 @@ pub mod postmortem_followups;
 pub mod pr_url_capture;
 pub mod proposal_channel_error;
 pub mod reconcile_audit;
+pub mod recovery;
 pub mod remote_host;
 pub mod review_admission;
 pub mod review_guide_capture;
@@ -1704,6 +1705,10 @@ pub struct WorkerCompletionHandler {
     /// Live worker activity used to distinguish a mid-turn finalization from
     /// one that occurs after the worker reached its Stop boundary.
     live_worker_states: Option<Arc<crate::live_worker_state::LiveWorkerStateRegistry>>,
+    /// Restart-robust liveness used only by the recovery-authority gate.
+    /// Defaults to `Unknown`, which can never authorize inferred completion.
+    /// Production wires the host's live-registry + durable-pid probe.
+    recovery_liveness: Arc<dyn crate::recovery::RecoveryLivenessProbe>,
     /// How long a staged revision PR URL may defer merge-poller finalization
     /// while the worker is observed mid-turn. The bound is measured from
     /// [`crate::pr_url_capture::StagedPrUrlEntry::staged_at`]; after it

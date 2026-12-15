@@ -405,6 +405,37 @@ The compatibility window lasts until legacy rollback is explicitly retired. Old 
 
 For reader-only rollback, run `bossctl flags set proposal_only_pr_reports false`. It immediately restores PR artifact/prose reads, remote PR collection, staged legacy candidates and the previous bound/staged/cold declared-delivery fallback, including revisions. It keeps proposal instructions and consumers enabled. Alternatively, `bossctl flags set worker_terminal_protocol false` disables the new restriction and restores the legacy instruction/consumer policy. The three legacy seams still default on; restoring their former all-off policy also requires setting `worker_proposals`, `pr_created_proposals_seam` and `run_done_proposals_seam` false. Neither rollback deletes accepted proposals or undoes terminal transitions. To re-enable reader retirement, drain or rebrief legacy workers, then enable both `worker_terminal_protocol` and `proposal_only_pr_reports`. No restart or database edit is needed.
 
+### PR inference is recovery-only
+
+`pr_inference_recovery_only` defaults on and is effective under
+`worker_terminal_protocol`. Hook capture, cold branch lookup, poller
+rechecks and repair sweeps may record PR evidence, but they do not by
+themselves complete a run. The final transition accepts either an applied
+`boss propose done` declaration or an attributed recovery: a confirmed
+dead worker, or the stable-idle unanswered-declaration backstop. Liveness
+comes from the live registry plus the durable `work_runs.shell_pid` probe;
+`Unknown` is never permission to complete. Active workers,
+liveness-unknown workers, declared waits, operator holds, tools in flight
+and live delegated descendants defer to the existing declaration ladder.
+The authority decision is rechecked after asynchronous PR reads,
+immediately before the terminal write, so a worker that appears while those
+reads are in flight is not reaped. Binding repair restores an association
+only; it never completes a run.
+
+Recovery outcomes are counted as
+`completion_recovery.<source>.<reason>.<outcome>` with `attempted`,
+`deferred` and `completed` outcomes. Sources are `hook`, `cold_lookup`,
+`poller`, `late_sweep`, `abandoned_branch`, `binding_repair` and
+`undeclared_backstop`; reasons include `worker_gone`, `worker_active`,
+`worker_liveness_unknown`, `worker_wait`, `operator_hold`, `tool_in_flight`,
+`live_descendants`, `unanswered_declaration`, `binding_repair` and
+`pr_discovered`.
+
+For rollback, `bossctl flags set pr_inference_recovery_only false` restores
+the previous PR-state inference decisions while retaining association,
+base, revision-contribution and teardown guards. Setting
+`worker_terminal_protocol` false also disables this switch.
+
 ## Idle workers after recording a PR
 
 Recording a PR is not a completion declaration: workers may continue checking

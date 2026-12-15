@@ -2514,7 +2514,8 @@ async fn recheck_for_pr_sha_delta_fires_after_stop_seen() {
     .with_pr_state_checker(open_pr_checker())
     .with_merge_probe(Arc::new(MergeableInFlightProbe))
     .with_branch_verifier(verifier)
-    .with_staged_pr_urls(staged_pr_urls);
+    .with_staged_pr_urls(staged_pr_urls)
+    .with_feature_flags(legacy_inference_flags(workspace.path()));
 
     let outcome = handler.recheck_for_pr(&execution_id).await;
 
@@ -2908,7 +2909,8 @@ async fn on_stop_revision_own_push_post_stop_finalizes_and_reaps() {
     .with_pr_state_checker(open_pr_checker())
     .with_merge_probe(Arc::new(MergeableInFlightProbe))
     .with_branch_verifier(verifier)
-    .with_staged_revision_pushes(staged_pushes);
+    .with_staged_revision_pushes(staged_pushes)
+    .with_feature_flags(legacy_inference_flags(workspace.path()));
 
     let outcome = handler.on_stop(&execution_id).await;
 

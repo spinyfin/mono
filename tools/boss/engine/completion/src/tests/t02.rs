@@ -135,6 +135,9 @@ async fn on_stop_calls_detector_when_feature_flag_defaults_on() {
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap(); // missing file → registry default (true)
+    // This case is about the detect_pr_cold_fallback default; keep the
+    // recovery-authority default out of its assertions.
+    flags.set("pr_inference_recovery_only", false).unwrap();
 
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
     let handler = handler.with_feature_flags(flags);

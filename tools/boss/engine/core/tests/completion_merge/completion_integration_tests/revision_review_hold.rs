@@ -153,6 +153,10 @@ impl Scene {
             self.dirs.0.path().join("flags.toml"),
         ));
         flags.load().unwrap();
+        // The Stop-boundary half of these cases pins legacy release
+        // mechanics; declaration authority is covered in the completion
+        // recovery suite.
+        flags.set("pr_inference_recovery_only", false).unwrap();
         let verifier = StubBranchVerifier::ok("boss/test");
         let head = (*self.head.lock().unwrap()).to_owned();
         *verifier.head_oid_result.try_lock().unwrap() = Ok(head.clone());

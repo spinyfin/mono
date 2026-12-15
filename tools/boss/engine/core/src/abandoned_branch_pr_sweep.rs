@@ -875,6 +875,13 @@ async fn bind_and_record(
                 action = action.as_str(),
                 "abandoned-branch-pr sweep: bound recovered PR to work item",
             );
+            crate::completion::recovery::record_binding_repair(
+                work_db.metrics_registry(),
+                crate::completion::recovery::RecoverySource::AbandonedBranch,
+                &candidate.execution_id,
+                &candidate.work_item_id,
+                pr_url,
+            );
             dispatch_events
                 .emit(
                     DispatchEvent::new(Stage::AbandonedBranchPrRecovery, Outcome::Ok, &candidate.execution_id)
@@ -1816,6 +1823,16 @@ mod tests {
         let (status, pr_url) = task_status_and_pr_url(&db, &chore_id);
         assert_eq!(status, "in_review");
         assert_eq!(pr_url.as_deref(), Some("https://github.com/foo/bar/pull/8"));
+        assert_eq!(
+            db.metrics_registry()
+                .counter_value("completion_recovery.abandoned_branch.binding_repair.attempted"),
+            Some(1)
+        );
+        assert_eq!(
+            db.metrics_registry()
+                .counter_value("completion_recovery.abandoned_branch.binding_repair.completed"),
+            Some(1)
+        );
     }
 
     #[tokio::test]

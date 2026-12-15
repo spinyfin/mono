@@ -4,6 +4,7 @@
 //! and free helpers this module reaches via `use super::*`.
 
 use super::*;
+use crate::recovery::RecoverySource;
 
 impl WorkerCompletionHandler {
     /// Periodic fallback for the merge poller. Re-runs PR detection
@@ -427,7 +428,7 @@ impl WorkerCompletionHandler {
                         .execution_metadata_fix_confirmed(execution_id)
                         .unwrap_or(false)
                     && let Some(outcome) = self
-                        .finalize_metadata_only_revision_if_ready(execution_id, &pr_url)
+                        .finalize_metadata_only_revision_if_ready(execution_id, &pr_url, "pr_recheck_metadata")
                         .await
                 {
                     return outcome;
@@ -774,6 +775,14 @@ impl WorkerCompletionHandler {
                 .map(|rows| !rows.is_empty())
                 .unwrap_or(false);
             self.record_pr_created_fallback_after_success(&execution, "pr_recheck_late", row_existed, &outcome);
+        }
+        if let StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } = &outcome {
+            self.record_binding_repair_transition(
+                RecoverySource::LateSweep,
+                &candidate.execution_id,
+                &candidate.work_item_id,
+                pr_url,
+            );
         }
         outcome
     }

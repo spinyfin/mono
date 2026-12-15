@@ -26,6 +26,22 @@ pub use boss_work_db::test_support::{
 /// with a running binary's, only with what the same database recorded.
 const FIXTURE_BUILD_IDENTITY: &str = "completion-test-build";
 
+/// Feature flags for suites that pin the pre-recovery-only inference paths.
+///
+/// `pr_inference_recovery_only` defaults on, so a suite about a legacy
+/// Stop/recheck finalization must opt out explicitly. The recovery-only
+/// default and its flag-off restoration are covered by the recovery tests.
+/// Keeping this explicit prevents an unrelated suite from silently turning
+/// into a test of the new authority gate.
+pub fn legacy_inference_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        path.join("feature-flags.toml"),
+    ));
+    flags.load().unwrap();
+    flags.set("pr_inference_recovery_only", false).unwrap();
+    flags
+}
+
 /// Open a fresh file-backed [`WorkDb`] under a throwaway [`TempDir`], stamped
 /// with [`FIXTURE_BUILD_IDENTITY`]. The returned `TempDir` must outlive the
 /// `WorkDb`: dropping it deletes the backing `state.db`.

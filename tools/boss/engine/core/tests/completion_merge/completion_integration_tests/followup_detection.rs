@@ -140,6 +140,7 @@ async fn followup_artifact_dedupes_the_proposal_covered_item_but_still_lands_a_n
     flags.load().unwrap();
     flags.set("worker_proposals", true).unwrap();
     flags.set("followup_proposals_seam", true).unwrap();
+    flags.set("pr_inference_recovery_only", false).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 
@@ -198,6 +199,7 @@ async fn followup_artifact_lands_when_no_proposal_exists_and_counts_the_hit() {
     flags.load().unwrap();
     flags.set("worker_proposals", true).unwrap();
     flags.set("followup_proposals_seam", true).unwrap();
+    flags.set("pr_inference_recovery_only", false).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 
@@ -244,6 +246,9 @@ async fn followup_artifact_lands_with_seam_off_without_counting_fallback_hit() {
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
+    // This suite exercises artifact reconciliation, not the new
+    // declaration-versus-recovery authority.
+    flags.set("pr_inference_recovery_only", false).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 

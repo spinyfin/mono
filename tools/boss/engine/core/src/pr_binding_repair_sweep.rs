@@ -520,6 +520,13 @@ async fn repair_candidate(
     ) {
         tracing::warn!(task_id = %candidate.task_id, ?err, "pr-binding-repair sweep: failed to resolve base-refusal attention");
     }
+    crate::completion::recovery::record_binding_repair(
+        work_db.metrics_registry(),
+        crate::completion::recovery::RecoverySource::BindingRepair,
+        &candidate.execution_id,
+        &candidate.task_id,
+        &own_pr_url,
+    );
     tracing::info!(
         task_id = %candidate.task_id,
         execution_id = %candidate.execution_id,
@@ -1015,6 +1022,16 @@ mod tests {
         .await;
         assert_eq!(outcome.rebound, 1, "{outcome:?}");
         assert_eq!(task(&db, &task_id).pr_url.as_deref(), Some(OWN));
+        assert_eq!(
+            db.metrics_registry()
+                .counter_value("completion_recovery.binding_repair.binding_repair.attempted"),
+            Some(1)
+        );
+        assert_eq!(
+            db.metrics_registry()
+                .counter_value("completion_recovery.binding_repair.binding_repair.completed"),
+            Some(1)
+        );
         assert!(db.list_attention_items(&exec_id).unwrap().iter().all(|item| item.kind
             != boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED
             || item.status != "open"));
