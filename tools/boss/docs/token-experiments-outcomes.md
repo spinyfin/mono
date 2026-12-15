@@ -52,6 +52,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `terse_worker_output_instructions` | Retired                         | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
 | `ci_as_build`                      | Adopted (all eligible families) | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
 | `ci_watch_guard`                   | `off` (dropped)                 | Dropped (`off`), 2026-12-15                                | Claude-only, 39/34 families: `filed_work` +$4.44 mean / +$0.25 median; next-CI −10 pp; expired waits 16.2% vs 2.7%.             |
+| `codex_reasoning_effort`           | Registered, not started (`off`) | None                                                       | Lowers Codex `model_reasoning_effort` one notch for `standard`-reasoning work; ships inert.                                     |
 | Never enrolled / not started       | `off` or open PR / proposed     | None                                                       | 10 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                |
 
 ## Registered experiments
@@ -526,6 +527,21 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 | Expired waits                 | 16.2%     | 2.7%    |                             |
 
 - **Decision:** **Dropped (`off`)**, 2026-12-15 (~00:15 CST), by the repo owner. Small sample, but worse on every axis.
+
+<a id="codex_reasoning_effort"></a>
+
+### `codex_reasoning_effort`
+
+- **Lane:** none; Codex-only, `standard`-reasoning only.
+- **Hypothesis:** based on the 2026-12-14 (~23:57 CST) data read across 1,153 PR families, Codex is both the highest-volume driver (462 families by first launch) and the most expensive per merged family ($23.21 mean / $15.58 median API list-price estimate, versus Claude $13.46/$6.23, Grok $16.70/$11.30, and agy $15.73/$8.97), while maintaining strong quality (87.9% first-CI pass, 1.29 revisions/family, 5h 4m median time to merge). Roughly 96% of tokens are cache reads and `filed_work` accounts for ~47% of tokens per merged family, so lowering Codex's `model_reasoning_effort` by one notch on `standard`-reasoning coding work should cut reasoning and turn volume (and therefore total cost per merged family) without materially degrading quality.
+- **Arms:** PR-family A/B split scoped to Codex families whose root work item uses `standard` reasoning (non-Codex families and `investigation`/unclassified families record `not_applicable` and are excluded from both arms).
+  - **Treatment:** every Codex coding execution in the family (`filed_work`, review-finding revisions, CI fixes, and conflict resolutions) whose row has `standard` reasoning launches with `model_reasoning_effort` one rung lower than control (`max` → `xhigh`, `xhigh` → `high`, `high` → `medium`, `medium` → `low`; `low` stays at `low` and unset effort stays at driver default), keeping the model, row `effort_level`, and prompt addendum unchanged. `investigation` rows, non-Codex drivers, reviewers, review guides, and progression runs are never treated.
+  - **Control:** current Codex effort mapping (`trivial` → `low`, `small` → `medium`, `medium` → `high`, `large` → `xhigh`, `max` → `max`).
+- **Metrics:** read with `boss cost experiment codex_reasoning_effort` (primary stage `filed_work`, whole-family tokens and estimated cost per merged family, per-stage costs across `filed_work`, `review_finding_revision`, `ci_fix_revision`, and `conflict_revision`, plus first-CI pass rate, merge rate, revisions/family, and median time to merge) and `boss cost rows --experiment codex_reasoning_effort --group-by experiment_arm,effort_value,pipeline_stage --filter driver=codex` (which attributes each run by recorded arm, actual `effort_value`, and stage).
+- **Guardrail:** 40 enrolled families per arm (`GuardrailSample::Families`). Stop immediately on any treated hard launch failure; after 40 enrolled families per arm, stop early if treatment first-CI pass rate is ≥ 5 percentage points below control, merge rate is ≥ 5 percentage points below control on comparable cohorts, or revisions per family exceeds control by ≥ 0.25 (or ≥ 20% relative). See [`token-experiments.md`](token-experiments.md#codex_reasoning_effort).
+- **Status:** registered, not started (`off`; ships inert). The repo owner switches `codex_reasoning_effort` on in Feature Flags (with `token_experiments` on) to start the 50/50 split (`codex_reasoning_effort_ab_split` defaults on).
+- **Outcome so far:** none.
+- **Decision:** none.
 
 <a id="never-enrolled-any-family"></a>
 

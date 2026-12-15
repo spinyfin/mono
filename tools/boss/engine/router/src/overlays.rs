@@ -19,6 +19,7 @@ pub enum RouteEffect {
     InvestigationRouting,
     CiFixEffortStepDown,
     PostMergeBalanced,
+    CodexReasoningEffortStepDown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +74,7 @@ impl DeclaredOverlay {
             {
                 input.model_override = Some(balanced_model);
             }
+            Some(RouteEffect::CodexReasoningEffortStepDown) => input.codex_reasoning_effort = true,
             _ => {}
         }
     }

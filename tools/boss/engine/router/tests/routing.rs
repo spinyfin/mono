@@ -426,6 +426,34 @@ fn investigation_and_post_merge_effects_respect_owner_models() {
 }
 
 #[test]
+fn codex_reasoning_effort_overlay_steps_down_standard_codex_only() {
+    let mut request = request();
+    request.work.execution_kind = ExecutionKind::TaskImplementation;
+    request.work.task_kind = TaskKind::Task;
+    request.signals.reasoning = Some(ReasoningMode::Standard);
+    request.signals.effort_level = Some(EffortLevel::Medium);
+    request.pins.push(pin("codex"));
+    let baseline = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&baseline).effort.as_deref(), Some("high"));
+
+    request.overlays = vec![DeclaredOverlay {
+        key: "codex_reasoning_effort".into(),
+        arm: Arm::Treatment,
+        effect: Some(RouteEffect::CodexReasoningEffortStepDown),
+        eligible_drivers: vec!["codex".into()],
+    }];
+    let treated = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&treated).model, chosen(&baseline).model);
+    assert_eq!(chosen(&treated).effort.as_deref(), Some("medium"));
+    assert_eq!(treated.overlays[0].effective, vec![chosen(&treated).clone()]);
+
+    request.signals.reasoning = Some(ReasoningMode::Investigation);
+    let investigation = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&investigation).effort.as_deref(), Some("high"));
+    assert!(investigation.overlays[0].effective.is_empty());
+}
+
+#[test]
 fn product_default_model_pins_yield_to_the_document_tier() {
     let mut request = request();
     request.work.execution_kind = ExecutionKind::InvestigationImplementation;

@@ -780,6 +780,8 @@ struct MainPoolSpawnParams<'a> {
 /// are identified identically.
 fn run_matches_experiment_predicate(
     predicate: crate::feature_flags::ExperimentRunPredicate,
+    driver: &str,
+    has_pool_override: bool,
     execution_kind: &ExecutionKind,
     created_via: Option<&str>,
     row_reasoning: Option<ReasoningMode>,
@@ -788,12 +790,20 @@ fn run_matches_experiment_predicate(
         crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning => {
             is_ci_fix_standard_reasoning(Some(execution_kind), created_via, row_reasoning)
         }
+        crate::feature_flags::ExperimentRunPredicate::CodexStandardReasoning => {
+            driver == boss_protocol::DRIVER_SLUG_CODEX
+                && !has_pool_override
+                && boss_engine_effort::is_codex_reasoning_effort_execution_kind(execution_kind)
+                && row_reasoning == Some(ReasoningMode::Standard)
+        }
     }
 }
 
 /// Sorted keys of registered experiments whose run-level predicate this launch
 /// matches, evaluated against the un-overridden launch inputs.
 fn matched_experiment_predicates(
+    driver: &str,
+    has_pool_override: bool,
     execution_kind: &ExecutionKind,
     created_via: Option<&str>,
     row_reasoning: Option<ReasoningMode>,
@@ -802,8 +812,15 @@ fn matched_experiment_predicates(
         .iter()
         .filter_map(|spec| {
             let predicate = spec.focus.run_predicate?;
-            run_matches_experiment_predicate(predicate, execution_kind, created_via, row_reasoning)
-                .then(|| spec.key.to_owned())
+            run_matches_experiment_predicate(
+                predicate,
+                driver,
+                has_pool_override,
+                execution_kind,
+                created_via,
+                row_reasoning,
+            )
+            .then(|| spec.key.to_owned())
         })
         .collect();
     matched.sort();
@@ -819,6 +836,7 @@ fn resolve_main_pool_spawn_config(
     params: &MainPoolSpawnParams<'_>,
     ci_fix_standard_tier_v2: bool,
     investigation_routing: bool,
+    codex_reasoning_effort: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
     let is_unpinned_triage = params.unpin_automation_triage && params.execution.kind == ExecutionKind::AutomationTriage;
@@ -836,6 +854,8 @@ fn resolve_main_pool_spawn_config(
     // across flag flips and kill-switch stops on retry.
     let ci_fix_v2_matches = run_matches_experiment_predicate(
         crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning,
+        "",
+        params.pool_policy.is_some(),
         &params.execution.kind,
         work_item_created_via(params.work_item),
         row_reasoning,
@@ -911,6 +931,7 @@ fn resolve_main_pool_spawn_config(
         .maybe_reasoning(model_inputs.reasoning)
         .design_reasoning_effort_xhigh(params.row_design_reasoning_effort_xhigh)
         .investigation_routing(investigation_routing)
+        .codex_reasoning_effort(codex_reasoning_effort)
         .build();
     let mut routing_reason = Some("not_evaluated");
     let config = boss_engine_effort::resolve_spawn_config_in_with_evidence(registry, &spawn_input, &mut routing_reason)
@@ -921,6 +942,28 @@ fn resolve_main_pool_spawn_config(
         routing_reason.is_none(),
         Some("model"),
         routing_reason.unwrap_or(""),
+    );
+    let codex_effort_applied =
+        codex_reasoning_effort && config.effort_source == EffortResolutionSource::CodexReasoningEffort;
+    let codex_effort_reason = if !boss_engine_effort::is_codex_reasoning_effort_execution_kind(&params.execution.kind) {
+        "worker_kind"
+    } else if config.driver != boss_protocol::DRIVER_SLUG_CODEX {
+        "driver"
+    } else if params.pool_policy.is_some() {
+        "pool_override"
+    } else if row_reasoning != Some(ReasoningMode::Standard) {
+        "not_standard_reasoning"
+    } else if effective_effort.is_none() {
+        "no_effort_level"
+    } else {
+        "effort_at_floor"
+    };
+    application::decision(
+        applications,
+        crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT,
+        codex_effort_applied,
+        Some("model"),
+        codex_effort_reason,
     );
     Ok(config)
 }
@@ -1281,24 +1324,31 @@ pub async fn compose_worker_spawn(
         .build();
     let mut applicability_driver: Option<String> = None;
     let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
-        super::experiment_arms::resolve_launch_experiment_arms_with_driver(flags, work_db, execution, || {
-            let driver = if execution.kind == ExecutionKind::PrReviewGuide {
-                REVIEW_GUIDE_DRIVER.to_owned()
-            } else if let Some(member) = batch_member.as_ref() {
-                member.requested_driver.clone()
-            } else {
-                let config = resolve_main_pool_spawn_config(
-                    &registry,
-                    &main_pool_params,
-                    false,
-                    false,
-                    &mut Default::default(),
-                )?;
-                config.driver
-            };
-            applicability_driver = Some(driver.clone());
-            Ok::<_, anyhow::Error>(driver)
-        })?
+        super::experiment_arms::resolve_launch_experiment_arms_with_driver_and_reasoning(
+            flags,
+            work_db,
+            execution,
+            row_reasoning.map(|mode| mode.as_str()),
+            || {
+                let driver = if execution.kind == ExecutionKind::PrReviewGuide {
+                    REVIEW_GUIDE_DRIVER.to_owned()
+                } else if let Some(member) = batch_member.as_ref() {
+                    member.requested_driver.clone()
+                } else {
+                    let config = resolve_main_pool_spawn_config(
+                        &registry,
+                        &main_pool_params,
+                        false,
+                        false,
+                        false,
+                        &mut Default::default(),
+                    )?;
+                    config.driver
+                };
+                applicability_driver = Some(driver.clone());
+                Ok::<_, anyhow::Error>(driver)
+            },
+        )?
     } else {
         experiment_arms
     };
@@ -1320,6 +1370,7 @@ pub async fn compose_worker_spawn(
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
+    let codex_reasoning_effort = experiment_arms.is_treated(crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     let post_merge_review_sonnet =
         experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SONNET_EXPERIMENT);
@@ -1977,6 +2028,7 @@ pub async fn compose_worker_spawn(
                 &main_pool_params,
                 ci_fix_standard_tier_v2,
                 investigation_routing,
+                codex_reasoning_effort,
                 &mut applications,
             )?,
         }
@@ -2001,6 +2053,8 @@ pub async fn compose_worker_spawn(
     // `pane_spawned` event, so what is recorded is what was just composed.
     spawn_config.experiment_arms = Some(experiment_arms.encode());
     spawn_config.matched_experiments = Some(matched_experiment_predicates(
+        &spawn_config.driver,
+        batch_member.is_some() || pool_policy.is_some(),
         &execution.kind,
         work_item_created_via(work_item),
         main_pool_params.row_reasoning,
