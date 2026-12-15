@@ -76,9 +76,19 @@ impl StuckAskLedger {
 impl WorkerCompletionHandler {
     /// How long the driver has been silent, once that reaches the stuck-run
     /// bound and the kill switch is on.
-    pub(super) fn stuck_run_silence_secs(&self, last_activity_epoch: Option<i64>, now_epoch_secs: i64) -> Option<i64> {
+    pub(super) fn stuck_run_silence_secs(
+        &self,
+        last_activity_epoch: Option<i64>,
+        now_epoch_secs: i64,
+        tool_in_flight: bool,
+    ) -> Option<i64> {
         if !self.feature_flags.is_enabled(STUCK_RUN_BACKSTOP_FLAG) {
             return None;
+        }
+        if !tool_in_flight {
+            let silent = now_epoch_secs.saturating_sub(last_activity_epoch?);
+            // Ask and settle delivery before the stale sweep's 30-minute reap.
+            return (silent >= crate::run_done_backstop::DEFAULT_DECLARATION_HORIZON_SECS).then_some(silent);
         }
         crate::run_done_backstop::stuck_silence_secs(last_activity_epoch, now_epoch_secs)
     }
@@ -96,15 +106,24 @@ impl WorkerCompletionHandler {
         // The same explicit suppressions every auto-nudge honours. A declared
         // wait was already handled by the caller.
         if let Some(record) = self.hold_registry.get(&execution.id) {
+            self.stuck_asks.forget(&execution.id);
+            self.probe_queuer
+                .clear_pending_declaration_probes(&execution.id, "worker held");
             return StopOutcome::Held { reason: record.reason };
         }
         if let Some(reason) = self.unresolved_worker_signal_reason(execution) {
+            self.stuck_asks.forget(&execution.id);
+            self.probe_queuer
+                .clear_pending_declaration_probes(&execution.id, "worker escalation pending");
             return StopOutcome::EscalationPending { reason };
         }
         let now = (self.now_fn)();
         if let Some(ask) = self.stuck_asks.current(&execution.id, activity_at) {
             let waited = now.saturating_duration_since(ask.asked_at);
-            if waited < NUDGE_DELIVERY_DEADLINE {
+            if waited < NUDGE_DELIVERY_DEADLINE && ask.queued {
+                self.probe_queuer.retry_probe_without_turn_boundary(&execution.id);
+            }
+            if waited < NUDGE_DELIVERY_DEADLINE && ask.queued {
                 return StopOutcome::AwaitingRunDoneDeclaration {
                     reason: format!(
                         "asked {}s ago without an observed turn boundary; waiting for the worker",
@@ -112,22 +131,29 @@ impl WorkerCompletionHandler {
                     ),
                 };
             }
-            let what = if ask.queued {
-                format!(
-                    "The engine asked it to run `boss propose done` without waiting for a Stop, and the \
+            if waited >= NUDGE_DELIVERY_DEADLINE {
+                let delivered =
+                    ask.queued && matches!(self.probe_queuer.nudge_delivery(&execution.id), NudgeDelivery::Settled);
+                if ask.queued && !delivered {
+                    self.nudge_breaker.revert_undelivered(&execution.id);
+                }
+                let what = if delivered {
+                    format!(
+                        "The engine asked it to run `boss propose done` without waiting for a Stop, and the \
                      driver sent nothing back in the {}s after the question.",
-                    waited.as_secs()
-                )
-            } else {
-                format!(
-                    "The engine could not deliver the completion question: another message to the worker \
-                     was still queued or awaiting its reply, and {}s later nothing had changed.",
-                    waited.as_secs()
-                )
-            };
-            return self
-                .park_stuck_undeclared_run(execution, bound_pr_url, silent_secs, &what)
-                .await;
+                        waited.as_secs()
+                    )
+                } else {
+                    format!(
+                        "The engine could not deliver the completion question: the question was refused or its pane write \
+                     was never confirmed, and {}s later nothing had changed.",
+                        waited.as_secs()
+                    )
+                };
+                return self
+                    .park_stuck_undeclared_run(execution, bound_pr_url, silent_secs, &what)
+                    .await;
+            }
         }
         let fingerprint = format!("run_done_undeclared:{}", execution.id);
         match self
@@ -138,15 +164,27 @@ impl WorkerCompletionHandler {
                 let queued = self
                     .probe_queuer
                     .queue_probe_without_turn_boundary(&execution.id, crate::run_done_backstop::PROBE_DECLARE_DONE);
+                if !queued {
+                    self.nudge_breaker.revert_undelivered(&execution.id);
+                }
+                let asked_at = if queued {
+                    now
+                } else {
+                    self.stuck_asks
+                        .current(&execution.id, activity_at)
+                        .map_or(now, |ask| ask.asked_at)
+                };
                 self.stuck_asks.record(
                     &execution.id,
                     StuckAsk {
                         activity_at,
-                        asked_at: now,
+                        asked_at,
                         queued,
                     },
                 );
-                RUN_DONE_BACKSTOP_ASKED_WITHOUT_STOP.inc(&self.metrics);
+                if queued {
+                    RUN_DONE_BACKSTOP_ASKED_WITHOUT_STOP.inc(&self.metrics);
+                }
                 tracing::warn!(
                     execution_id = %execution.id,
                     bound_pr_url,
@@ -158,7 +196,11 @@ impl WorkerCompletionHandler {
                      reported a turn boundary; asking for a declaration without waiting for a Stop",
                 );
                 StopOutcome::AwaitingRunDoneDeclaration {
-                    reason: format!("asked for a declaration after {silent_secs}s of driver silence with no Stop"),
+                    reason: if queued {
+                        format!("asked for a declaration after {silent_secs}s of driver silence with no Stop")
+                    } else {
+                        "completion queue busy; retrying within the delivery deadline".to_owned()
+                    },
                 }
             }
             NudgeDecision::TooSoon { .. } => StopOutcome::AwaitingRunDoneDeclaration {
@@ -186,6 +228,8 @@ impl WorkerCompletionHandler {
         what_happened: &str,
     ) -> StopOutcome {
         self.stuck_asks.forget(&execution.id);
+        self.probe_queuer
+            .clear_pending_declaration_probes(&execution.id, "undeclared run parked");
         let reason = format!(
             "Worker sent no hook for {silent_secs}s without declaring completion or reporting a turn boundary; \
              awaiting human direction"

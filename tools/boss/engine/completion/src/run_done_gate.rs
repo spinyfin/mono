@@ -66,11 +66,12 @@ impl WorkerCompletionHandler {
             // fresh silence window after it, with no unanswered-ask debt.
             // Only the declaration fingerprint's consecutive count resets:
             // `total_count` is the absolute cap and must survive a wait.
+            self.stuck_asks.forget(&execution.id);
             self.run_done_silence_tracker.forget(&execution.id);
             self.nudge_breaker
                 .reset_fingerprint_count(&execution.id, &format!("run_done_undeclared:{}", execution.id));
             self.probe_queuer
-                .clear_pending_turn_boundary_probes(&execution.id, "worker answered with a declared wait");
+                .clear_pending_declaration_probes(&execution.id, "worker answered with a declared wait");
             // Keep the bounded wait observable even if no further Stop or
             // PR observation arrives. Its expiry re-enters this same gate.
             self.background_children_tracker.record_intent(
@@ -147,7 +148,11 @@ impl WorkerCompletionHandler {
             crate::run_done_backstop::BackstopDecision::HoldingUntilStop
                 | crate::run_done_backstop::BackstopDecision::HoldingWorkerActive { .. }
         ) && let Some(activity_at) = last_activity_epoch
-            && let Some(silent_secs) = self.stuck_run_silence_secs(last_activity_epoch, now)
+            && let Some(silent_secs) = self.stuck_run_silence_secs(
+                last_activity_epoch,
+                now,
+                activity.as_ref().is_some_and(|activity| activity.tool_in_flight),
+            )
         {
             // A boundary-only question still queued cannot be delivered
             // without the boundary; hand its strike back before re-asking.
@@ -288,10 +293,7 @@ impl WorkerCompletionHandler {
     /// Drop a completion question that never reached the pane, and hand its
     /// strike back. A question already written stays in flight.
     fn drop_undelivered_declaration_ask(&self, execution_id: &str, reason: &str) {
-        if self
-            .probe_queuer
-            .clear_pending_turn_boundary_probes(execution_id, reason)
-        {
+        if self.probe_queuer.clear_pending_declaration_probes(execution_id, reason) {
             self.nudge_breaker.revert_undelivered(execution_id);
         }
     }

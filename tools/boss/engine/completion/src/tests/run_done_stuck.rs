@@ -270,3 +270,117 @@ async fn a_declared_wait_still_suppresses_the_ask_without_a_boundary() {
     assert_eq!(run.harness.probes.without_turn_boundary_asks(), 0);
     assert_eq!(run.harness.handler.nudge_breaker.counts(&run.execution_id), None);
 }
+
+#[tokio::test]
+async fn completed_tool_without_stop_is_asked_and_parked_before_the_stale_reap() {
+    let run = stuck_agy_run(true);
+    run.states().apply_event(
+        1,
+        &WorkerEvent::PostToolUse {
+            session_id: "parent".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({}),
+            tool_response: serde_json::json!({}),
+        },
+    );
+    let ask_after = crate::run_done_backstop::DEFAULT_DECLARATION_HORIZON_SECS;
+    run.silent_for(ask_after - 1);
+    run.sweep().await;
+    assert!(run.harness.probes.snapshot().is_empty());
+    run.silent_for(ask_after + 1);
+    run.sweep().await;
+    assert_eq!(run.harness.probes.without_turn_boundary_asks(), 1);
+    run.clock.advance(NUDGE_DELIVERY_DEADLINE);
+    assert!(matches!(run.sweep().await, StopOutcome::RunUndeclaredParked { .. }));
+    assert_eq!(run.status(), ExecutionStatus::WaitingHuman);
+    assert!(ask_after + (NUDGE_DELIVERY_DEADLINE.as_secs() as i64) < 1800);
+}
+
+#[tokio::test]
+async fn a_transient_queue_refusal_is_retried_without_spending_a_strike() {
+    let run = stuck_agy_run(true);
+    run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
+    run.harness.probes.refuse_without_turn_boundary(true);
+    run.sweep().await;
+    assert_eq!(
+        run.harness.handler.nudge_breaker.counts(&run.execution_id),
+        Some((0, 0))
+    );
+    run.harness.probes.refuse_without_turn_boundary(false);
+    run.clock.advance(crate::nudge_breaker::MIN_RENUDGE_INTERVAL);
+    run.sweep().await;
+    assert_eq!(run.harness.probes.snapshot().len(), 1);
+    assert_eq!(
+        run.harness.handler.nudge_breaker.counts(&run.execution_id),
+        Some((1, 1))
+    );
+    assert!(run.undeclared_attention().is_empty());
+}
+
+#[tokio::test]
+async fn a_hold_forgets_an_old_ask_and_starts_a_fresh_deadline_when_lifted() {
+    let run = stuck_agy_run(true);
+    run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
+    run.sweep().await;
+    run.harness
+        .handler
+        .hold_registry
+        .hold(&run.execution_id, Some("inspection".into()), 0);
+    run.clock.advance(NUDGE_DELIVERY_DEADLINE);
+    assert!(matches!(run.sweep().await, StopOutcome::Held { .. }));
+    run.harness.handler.hold_registry.release(&run.execution_id);
+    assert!(matches!(
+        run.sweep().await,
+        StopOutcome::AwaitingRunDoneDeclaration { .. }
+    ));
+    assert_eq!(run.harness.probes.snapshot().len(), 2);
+    assert!(run.undeclared_attention().is_empty());
+}
+
+#[tokio::test]
+async fn accepted_but_unconfirmed_ask_parks_as_undelivered_and_refunds_the_strike() {
+    let run = stuck_agy_run(true);
+    run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
+    run.sweep().await;
+    run.harness.probes.set_delivery(NudgeDelivery::Pending {
+        nudge_id: "unwritten-question".into(),
+    });
+    run.clock.advance(NUDGE_DELIVERY_DEADLINE);
+    assert!(matches!(run.sweep().await, StopOutcome::RunUndeclaredParked { .. }));
+    assert_eq!(
+        run.harness.handler.nudge_breaker.counts(&run.execution_id),
+        Some((0, 0))
+    );
+    let attention = run.undeclared_attention();
+    assert!(attention[0].body_markdown.contains("never confirmed"));
+    assert!(!attention[0].body_markdown.contains("driver sent nothing back"));
+}
+
+#[tokio::test]
+async fn an_escalation_forgets_the_old_stuck_ask() {
+    let run = stuck_agy_run(true);
+    run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
+    run.sweep().await;
+    run.db()
+        .create_attention_item(boss_protocol::CreateAttentionItemInput {
+            execution_id: Some(run.execution_id.clone()),
+            work_item_id: None,
+            kind: crate::worker_escalation::WORKER_BLOCKED_ATTENTION_KIND.into(),
+            status: None,
+            title: "External decision".into(),
+            body_markdown: "Needs attention".into(),
+            resolved_at: None,
+        })
+        .unwrap();
+    run.clock.advance(NUDGE_DELIVERY_DEADLINE);
+    assert!(matches!(run.sweep().await, StopOutcome::EscalationPending { .. }));
+    run.db()
+        .resolve_worker_signal_attentions_for_execution(&run.execution_id)
+        .unwrap();
+    assert!(matches!(
+        run.sweep().await,
+        StopOutcome::AwaitingRunDoneDeclaration { .. }
+    ));
+    assert_eq!(run.harness.probes.snapshot().len(), 2);
+    assert!(run.undeclared_attention().is_empty());
+}

@@ -1333,6 +1333,7 @@ impl WorkerCompletionHandler {
         // The worker contributed a PR — reset any accumulated nudge
         // count so a later unrelated nudge cycle starts clean.
         self.nudge_breaker.forget(execution_id);
+        self.stuck_asks.forget(execution_id);
         self.build_wait_tracker.forget(execution_id);
         self.background_children_tracker.forget(execution_id);
         self.hold_registry.release(execution_id);

@@ -1319,6 +1319,9 @@ pub trait ProbeQueuer: Send + Sync {
         false
     }
 
+    /// Retry the same no-boundary question through the non-interrupting dispatcher.
+    fn retry_probe_without_turn_boundary(&self, _run_id: &str) {}
+
     /// Do not spend further strikes while a prior question awaits delivery.
     /// Concrete adapters also verify the live Stop and preserve reply records
     /// when an already-delivered declaration ask remains unanswered.
@@ -1331,6 +1334,11 @@ pub trait ProbeQueuer: Send + Sync {
     /// least one queued completion question was dropped.
     fn clear_pending_turn_boundary_probes(&self, _run_id: &str, _reason: &str) -> bool {
         false
+    }
+
+    /// Withdraw all undelivered declaration questions, including no-boundary asks.
+    fn clear_pending_declaration_probes(&self, run_id: &str, reason: &str) -> bool {
+        self.clear_pending_turn_boundary_probes(run_id, reason)
     }
 
     /// True when a completion question is still queued for `run_id` and

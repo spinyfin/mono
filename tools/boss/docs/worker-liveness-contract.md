@@ -404,21 +404,21 @@ signal either.
 
 With `run_done_stuck_run_backstop` (default on), once the driver has sent no
 hook for 45 minutes (`STUCK_RUN_HORIZON_SECS`, the build-wait and
-background-child bound), an unobserved boundary or in-flight tool no longer
+background-child bound), or for 20 minutes with the last tool completed, an unobserved boundary or in-flight tool no longer
 holds the question. Tool completions, polls, model progress and subagent hooks
 all reset that clock. The engine queues `boss propose done` as a
 non-interrupting probe that the pane posture guard writes into a parked
 prompt or a buffering composer. Drivers that reject mid-turn input keep it
 queued for their next boundary. The ask is a normal strike on the declaration
-fingerprint.
+fingerprint only when queued; transient queue refusals are retried without a strike. The 20-minute idle-tool bound leaves time to ask and park before the stale sweep reaps at 30 minutes. Confirmed declaration asks can yield their reply slot to later questions without a Stop.
 If the driver sends nothing back within `NUDGE_DELIVERY_DEADLINE` (5 minutes),
-the question could not be queued at all, or the breaker trips, the run parks in
+the question could not be queued or confirmed within that bound, or the breaker trips, the run parks in
 `waiting_human` with `run_undeclared_at` and a "Worker went silent without
 declaring itself done" attention. Lease and pane stay attached, and a late
 declaration clears both records as usual. The run is never closed into review
 on this path, because closing requires the idle boundary that is missing.
 Declared waits, operator holds and unresolved blocker attentions still
-suppress the ask. Turning the flag off restores the unbounded Stop wait.
+suppress and withdraw queued declaration asks and clear old ask debt. Parking also withdraws undelivered questions so they cannot arrive later. Turning the flag off restores the unbounded Stop wait.
 
 ## Suspected hung drivers
 

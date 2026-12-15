@@ -12,7 +12,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          flight, so a driver that never reports that boundary (an agy parent left at \
          fullyIdle=false by a backgrounded command, an unbalanced PreToolUse, a child tool event \
          after the parent Stop) is held silently forever. With this on, once the driver has sent \
-         no hook for 45 minutes the engine asks without waiting for a Stop (a non-interrupting \
+         no hook for 45 minutes with a tool in flight, or 20 minutes after a tool completes, the engine asks without waiting for a Stop (a non-interrupting \
          write the pane posture guard admits), counts the ask on the normal breaker, and parks \
          the run with a run_undeclared attention when nothing comes back. Off restores the \
          unbounded Stop wait exactly.",
