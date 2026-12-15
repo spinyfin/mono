@@ -33,6 +33,7 @@ CI_REMOTE_EXECUTION_ALLOWED=1
 CI_BAZEL_VERIFY_ONLY=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
 
+echo "--- :mag: [verify-boss-tag-cache] running cache probe"
 evidence_dir=$(mktemp -d "${TMPDIR:-/tmp}/boss-tag-cache.XXXXXX")
 echo "Agent: ${BUILDKITE_AGENT_NAME}"
 echo "Host: ${host_name}"

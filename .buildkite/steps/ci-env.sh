@@ -505,5 +505,5 @@ binary_path() {
 # repobin's hardcoded --compilation_mode=opt.
 echo "+++ installing repobin tools into bin/"
 bazel build --remote_download_outputs=toplevel //tools/repobin:repobin
-./bazel-bin/tools/repobin/repobin install --bin-dir bin/ --no-defaults
+./bazel-bin/tools/repobin/repobin install --bin-dir bin/ --no-defaults --no-path-warning
 

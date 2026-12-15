@@ -35,6 +35,7 @@ stamp_build_version() {
 }
 
 phase_prepare() {
+  echo "--- :package: [checkleft-release] preparing"
   echo "[checkleft-release] agent: $(uname -a)"
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
@@ -51,6 +52,7 @@ phase_prepare() {
 }
 
 phase_linux() {
+  echo "--- :rust: [checkleft-release] building and uploading linux asset"
   [[ "$(uname -s)" == "Linux" ]] || die "linux phase must run on Linux (got $(uname -s))"
   local tag version path
   release_tag || return
@@ -64,6 +66,7 @@ phase_linux() {
 }
 
 phase_musl() {
+  echo "--- :rust: [checkleft-release] building and uploading linux musl asset"
   [[ "$(uname -s)" == "Linux" ]] || die "musl phase must run on Linux (got $(uname -s))"
   local tag version path raw reported
   release_tag || return
@@ -82,6 +85,7 @@ phase_musl() {
 }
 
 phase_darwin() {
+  echo "--- :apple: [checkleft-release] building and uploading darwin assets"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on macOS (got $(uname -s))"
   local tag version arm_path x86_path
   release_tag || return
@@ -105,6 +109,7 @@ phase_darwin() {
 }
 
 phase_publish() {
+  echo "--- :white_check_mark: [checkleft-release] publishing"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"

@@ -41,6 +41,7 @@ signing_key() {
 }
 
 phase_prepare() {
+  echo "--- :package: [spoke-release] preparing"
   echo "[spoke-release] agent: $(uname -a)"
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
@@ -57,6 +58,7 @@ phase_prepare() {
 }
 
 phase_build() {
+  echo "--- :hammer: [spoke-release] building spoke release"
   local tag version platform key work spoke installer out
   release_tag || return
   tag="${RELEASE_TAG}"
@@ -78,6 +80,7 @@ phase_build() {
   out="${work}/out"
   (umask 077 && printf '%s\n' "${key}" > "${work}/release.key")
 
+  echo "--- :key: [spoke-release] packaging, signing, and uploading"
   "${installer}" build \
     --spoke-bin "${spoke}" \
     --release-id "${version}" \
@@ -105,6 +108,7 @@ phase_build() {
 }
 
 phase_publish() {
+  echo "--- :white_check_mark: [spoke-release] publishing"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"

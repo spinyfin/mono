@@ -18,12 +18,14 @@ TARGET="//tools/release:release"
 # release step scripts don't carry byte-identical copies.
 
 phase_prepare() {
+  echo "--- :white_check_mark: [release-release] testing //tools/release:release_lib_test"
   echo "[release-release] agent: $(uname -a)"
   # Deliberately runs in opt (inherited from CI_BAZEL_STEP_FLAGS) so this
   # gate shares the analysis cache and compiled crates with tool-install's
   # bin/release build; release_lib_test does not rely on debug_assert!-only
   # checks.
   bazel test //tools/release:release_lib_test
+  echo "--- :package: [release-release] preparing"
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
   if [[ -z "${tag}" ]]; then
@@ -39,6 +41,7 @@ phase_prepare() {
 }
 
 phase_linux() {
+  echo "--- :rust: [release-release] building and uploading linux asset"
   [[ "$(uname -s)" == "Linux" ]] || die "linux phase must run on Linux (got $(uname -s))"
   local tag path
   release_tag || return
@@ -50,6 +53,7 @@ phase_linux() {
 }
 
 phase_darwin() {
+  echo "--- :apple: [release-release] building and uploading darwin asset"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on macOS (got $(uname -s))"
   local tag path
   release_tag || return
@@ -61,6 +65,7 @@ phase_darwin() {
 }
 
 phase_publish() {
+  echo "--- :white_check_mark: [release-release] publishing"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"

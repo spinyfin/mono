@@ -38,6 +38,7 @@ case "${1:-}" in
     CI_REMOTE_EXECUTION_ALLOWED=1
     source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
 
+    echo "--- :hammer: [capture-feasibility] building //tools/boss/app-macos:Boss"
     "${repo}/tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh"
 
     build_report="$(mktemp -d "${TMPDIR:-/tmp}/capture-feasibility-bep.XXXXXX")"
