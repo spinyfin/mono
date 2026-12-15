@@ -15,6 +15,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
     )];
     let answer_type = match &q.answer_type {
         OperatorAnswerType::YesNo => "yes_no",
+        OperatorAnswerType::YesNoWait { .. } => "yes_no_wait",
         OperatorAnswerType::CreatePrerequisiteTask { .. } => "create_prerequisite_task",
         OperatorAnswerType::LinkPrerequisiteTask { .. } => "link_prerequisite_task",
         OperatorAnswerType::MultipleChoice { .. } => "multiple_choice",
@@ -25,6 +26,11 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         q.asked_at, q.execution_id
     ));
     lines.push(format!("  Explanation: {}", q.explanation));
+    if let OperatorAnswerType::YesNoWait { name, brief } = &q.answer_type {
+        lines.push(format!("  Human prerequisite on No: {name}"));
+        lines.extend(brief.lines().map(|line| format!("    {line}")));
+        lines.push("  Yes proceeds now. No waits for human completion when human_prerequisite_answers is on (default); off restores restart on No.".into());
+    }
     if let OperatorAnswerType::CreatePrerequisiteTask { name, brief, .. } = &q.answer_type {
         lines.push(format!("  Proposed prerequisite task: {name}"));
         lines.push("  Proposed brief:".into());

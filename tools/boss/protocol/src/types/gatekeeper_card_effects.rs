@@ -551,11 +551,19 @@ fn wired_effects_for_button(
         .find(|bound| bound.applies_to(answer))
         .map(|bound| &bound.action);
 
-    let creates_single_prerequisite = matches!(
+    let human_wait = matches!(
         (&question.answer_type, answer),
-        (OperatorAnswerType::CreatePrerequisiteTask { name, .. }, OperatorAnswer::YesNo { value: true })
-            if !name.trim().is_empty()
+        (
+            OperatorAnswerType::YesNoWait { .. },
+            OperatorAnswer::YesNo { value: false }
+        )
     );
+    let creates_single_prerequisite = human_wait
+        || matches!(
+            (&question.answer_type, answer),
+            (OperatorAnswerType::CreatePrerequisiteTask { name, .. }, OperatorAnswer::YesNo { value: true })
+                if !name.trim().is_empty()
+        );
     let parks_behind_prerequisite = creates_single_prerequisite
         || matches!(
             (&question.answer_type, answer),

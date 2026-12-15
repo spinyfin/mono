@@ -3,6 +3,68 @@ use crate::gatekeeper_guard::GatekeeperBinding;
 use boss_protocol::{AddDependencyInput, ExecutionStatus, FrontendRequest, GatekeeperResolution};
 
 #[test]
+fn human_wait_coordinator_answers_preserve_authority_and_flag_rollback() {
+    for enabled in [true, false] {
+        let (_dir, db) = open_db();
+        db.set_human_prerequisite_answers(enabled).unwrap();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id, "Rollout decision");
+        let execution = start_chore_execution(&db, &chore.id);
+        let question = OperatorQuestion {
+            answer_type: OperatorAnswerType::YesNoWait {
+                name: "Confirm the maintenance window".into(),
+                brief: "A person confirms the maintenance window is open.".into(),
+            },
+            ..sample_question("Proceed with the rollout now?")
+        };
+        submit_run_done_question(&db, &execution, &chore.id, &question, true, "human-wait");
+        let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+            .unwrap()
+            .unwrap();
+        let binding = GatekeeperBinding {
+            event_id: event.id.clone(),
+            spawn_token: "session".into(),
+        };
+        let no = db.resolve_gatekeeper_event(
+            &binding,
+            "Wait for confirmation",
+            GatekeeperResolution::Answer {
+                answer: Some(OperatorAnswer::YesNo { value: false }),
+            },
+        );
+        if enabled {
+            assert!(no.unwrap_err().to_string().contains("require the human"));
+            db.resolve_gatekeeper_event(
+                &binding,
+                "The window is confirmed",
+                GatekeeperResolution::Answer {
+                    answer: Some(OperatorAnswer::YesNo { value: true }),
+                },
+            )
+            .unwrap();
+        } else {
+            no.unwrap();
+        }
+        assert_eq!(
+            db.get_gatekeeper_event(&event.id).unwrap().unwrap().disposition,
+            Some(GatekeeperDisposition::Answered)
+        );
+        let task = load_task(&db, &chore.id);
+        assert!(task.blocked_reason.is_none());
+        assert!(task.operator_question.is_none());
+        let gates: i64 = db
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tasks WHERE human_driven = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(gates, 0);
+    }
+}
+
+#[test]
 fn withdrawn_question_terminalizes_event_and_refuses_all_resolutions() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);

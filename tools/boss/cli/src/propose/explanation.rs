@@ -39,6 +39,8 @@ pub(super) fn validate(raw: &str) -> Result<String, String> {
 pub(super) enum Shape {
     /// `Yes:` / `No:` sections, for a genuine Yes/No question.
     YesNo,
+    /// A declared human prerequisite makes the waiting path executable.
+    YesNoWait,
     /// No option sections: the buttons are the options. Auto-applied
     /// over-limit splits use this shape.
     MultipleChoice,
@@ -70,6 +72,7 @@ pub(super) fn validate_for(raw: &str, shape: Shape) -> Result<String, String> {
             }
             Ok(text)
         }
+        Shape::YesNoWait => check(raw, &HEADINGS).map_err(|()| EXPECTED.to_owned()),
         Shape::YesNo => {
             let text = check(raw, &HEADINGS).map_err(|()| EXPECTED.to_owned())?;
             if no_section_names_remain_blocked(&text) {
@@ -161,6 +164,52 @@ pub(super) mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser;
+
+    #[test]
+    fn human_wait_accepts_waiting_explanation_and_requires_gate_flags() {
+        let explanation = "Context:\nThe window has not been confirmed.\nYes:\nProceed now.\nNo:\nWork stays blocked until a person confirms the window.\nRecommendation:\nNo, wait for confirmation.";
+        let base = [
+            "boss",
+            "propose",
+            "done",
+            "--outcome",
+            "blocked",
+            "--summary",
+            "Window not confirmed",
+            "--answer-type",
+            "yes-no-wait",
+            "--question",
+            "Proceed now?",
+            "--explanation",
+            explanation,
+        ];
+        let payload = |extra: &[&str]| {
+            let crate::Commands::Propose(parsed) =
+                Cli::try_parse_from(base.iter().copied().chain(extra.iter().copied()))
+                    .unwrap()
+                    .command
+            else {
+                panic!("propose expected")
+            };
+            super::super::payload_for(parsed.command.unwrap())
+        };
+        assert!(payload(&[]).is_err());
+        assert!(payload(&["--prerequisite-name", "Confirm the window"]).is_err());
+        let (_, value, _) = payload(&[
+            "--prerequisite-name",
+            "Confirm the window",
+            "--prerequisite-brief",
+            "A person confirms the maintenance window is open.",
+        ])
+        .unwrap();
+        let question: boss_protocol::OperatorQuestion = serde_json::from_value(value["question"].clone()).unwrap();
+        assert!(matches!(
+            question.answer_type,
+            boss_protocol::OperatorAnswerType::YesNoWait { .. }
+        ));
+        assert_eq!(question.explanation, explanation);
+        assert!(validate_for(explanation, Shape::YesNo).is_err());
+    }
 
     pub(crate) const VALID: &str = "Context:\nWork is blocked.\nYes:\nApprove a small fix.\nNo:\nShip the smaller change instead.\nRecommendation:\nYes, to finish the work.";
     pub(crate) const REMAIN_BLOCKED: &str = "Context:\nWork is blocked.\nYes:\nApprove a small fix.\nNo:\nWork stays blocked.\nRecommendation:\nYes, to finish the work.";

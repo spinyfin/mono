@@ -67,6 +67,10 @@ fn create_with_key(
     );
     let (question_type, choices) = match &question.answer_type {
         OperatorAnswerType::YesNo => ("yes_no", None),
+        OperatorAnswerType::YesNoWait { name, brief } => {
+            prompt.push_str(&format!("\n\nNo creates a human-driven prerequisite: {name}\n\n{brief}\n\nThe original waits until a person completes it. Yes proceeds now."));
+            ("yes_no_wait", None)
+        }
         OperatorAnswerType::MultipleChoice { choices, .. } => {
             ("multiple_choice", Some(serde_json::to_string(choices)?))
         }

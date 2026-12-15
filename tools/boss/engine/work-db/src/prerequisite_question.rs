@@ -93,6 +93,9 @@ pub(super) fn find_equivalent_open_task(conn: &Connection, task: &Task, name: &s
 pub(super) struct Approval<'a> {
     pub question: &'a OperatorQuestionView,
     pub proposed: (&'a str, &'a str),
+    /// Human confirmation gate: never dispatch or reuse worker-owned work.
+    #[builder(default)]
+    pub human_driven: bool,
     pub answered_at: DateTime<Utc>,
     pub now: &'a str,
     #[builder(default = SplitOrigin::OwnerApproved)]
@@ -131,6 +134,7 @@ pub(super) fn approve_in_tx(
     let Approval {
         question,
         proposed: (name, brief),
+        human_driven,
         answered_at,
         now,
         origin,
@@ -140,7 +144,7 @@ pub(super) fn approve_in_tx(
         chain_labels,
         remaining_description,
     } = approval;
-    if let Some(owner) = prerequisite_link::explicit_owner(conn, task, &question.answer_type)? {
+    if !human_driven && let Some(owner) = prerequisite_link::explicit_owner(conn, task, &question.answer_type)? {
         return approve_existing_in_tx_with_mode(
             pending,
             conn,
@@ -155,12 +159,26 @@ pub(super) fn approve_in_tx(
             attribution,
         );
     }
-    let (prerequisite, created) = match find_equivalent_open_task(conn, task, name)? {
+    if human_driven {
+        boss_protocol::OperatorAnswerType::validate_human_prerequisite(name, brief).map_err(anyhow::Error::msg)?;
+    }
+    // Only the canonical answer creates a human gate. Linked answers reuse its
+    // id, and the answered question is the transaction-level replay guard.
+    let existing = if human_driven {
+        None
+    } else {
+        find_equivalent_open_task(conn, task, name)?
+    };
+    let (prerequisite, created) = match existing {
         Some(existing) => (existing, false),
         None => {
-            let split_kind = match origin {
-                SplitOrigin::OverLimitAuto => "file_limit_split",
-                SplitOrigin::OwnerApproved => "prerequisite",
+            let split_kind = if human_driven {
+                "human_prerequisite"
+            } else {
+                match origin {
+                    SplitOrigin::OverLimitAuto => "file_limit_split",
+                    SplitOrigin::OwnerApproved => "prerequisite",
+                }
             };
             let creation_provenance = crate::work_provenance::CreationProvenance::builder()
                 .source_kind(split_kind)
@@ -174,6 +192,8 @@ pub(super) fn approve_in_tx(
                         .project_id(project_id)
                         .name(name)
                         .description(brief)
+                        .human_driven(human_driven)
+                        .autostart(!human_driven)
                         .maybe_repo_remote_url(task.repo_remote_url.clone())
                         .created_via(CREATED_VIA_ENGINE_AUTO)
                         .force_duplicate(true)
@@ -189,6 +209,8 @@ pub(super) fn approve_in_tx(
                         .product_id(task.product_id.clone())
                         .name(name)
                         .description(brief)
+                        .human_driven(human_driven)
+                        .autostart(!human_driven)
                         // Same repo as the task it unblocks, when the product
                         // leaves the repo to the task.
                         .maybe_repo_remote_url(task.repo_remote_url.clone())
@@ -367,8 +389,13 @@ fn park_behind(
             TaskStatus::Blocked => prerequisite.blocked_reason.as_deref() == Some("dependency"),
             _ => false,
         };
-    let needs_fresh_run =
-        !link_only_existing && eligible && !created && schedulable && !owns_pr && (!from_link || create_path_runnable);
+    let needs_fresh_run = !prerequisite.human_driven
+        && !link_only_existing
+        && eligible
+        && !created
+        && schedulable
+        && !owns_pr
+        && (!from_link || create_path_runnable);
     let enabled_dispatch = needs_fresh_run && !prerequisite.autostart;
     let actor = attribution.actor;
     let basis = attribution.basis("approve_in_tx");
@@ -905,6 +932,15 @@ fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
         chain_labels,
         timestamp,
     } = input;
+    if matches!(
+        question.answer_type,
+        boss_protocol::OperatorAnswerType::YesNoWait { .. }
+    ) {
+        return format!(
+            "\n\n---\n\n## Waiting for human confirmation ({timestamp})\n\nNo was recorded for: {}\n\nThis work waits for **{}**: {}\n\nThe prerequisite gets no worker. Completing it with a summary releases this work through its dependency.\n",
+            question.text, prerequisite.name, prerequisite.description
+        );
+    }
     // The canonical id, never the friendly short id: a worker that quotes the
     // note in a commit or PR body must not trip the work-item-id leakage check.
     let label = format!("{} (`{}`)", prerequisite.name, prerequisite.id);

@@ -1018,7 +1018,7 @@ impl<'a> PayloadReader<'a> {
         if let Some(kind) = value.pointer("/answer_type/kind").and_then(Value::as_str)
             && !matches!(
                 kind,
-                "yes_no" | "create_prerequisite_task" | "link_prerequisite_task" | "multiple_choice"
+                "yes_no" | "yes_no_wait" | "create_prerequisite_task" | "link_prerequisite_task" | "multiple_choice"
             )
         {
             self.error("question.answer_type.kind", format!("unsupported answer type: {kind}"));
@@ -1184,6 +1184,21 @@ impl<'a> PayloadReader<'a> {
         &mut self,
         mut question: boss_protocol::OperatorQuestion,
     ) -> Option<boss_protocol::OperatorQuestion> {
+        if let boss_protocol::OperatorAnswerType::YesNoWait { name, brief } = &mut question.answer_type {
+            *name = self.text_from(
+                "question.answer_type.name",
+                &Value::String(name.clone()),
+                MAX_PREREQUISITE_NAME_CHARS,
+            )?;
+            *brief = self.text_from(
+                "question.answer_type.brief",
+                &Value::String(brief.clone()),
+                MAX_LONG_FIELD_CHARS,
+            )?;
+            if name.contains(['\n', '\r']) {
+                self.error("question.answer_type.name", "must be a single line");
+            }
+        }
         self.normalize_multiple_choice(&mut question)?;
         question.text = self.text_from("question.text", &Value::String(question.text), 500)?;
         if question.text.contains(['\n', '\r']) {
@@ -1634,6 +1649,35 @@ mod tests;
 mod operator_question_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn human_wait_requires_explicit_valid_gate_and_rejects_bound_actions() {
+        let valid = json!({"outcome":"blocked", "summary":"Window not confirmed", "question":{
+            "text":"Proceed now?", "answer_type":{"kind":"yes_no_wait", "name":"Confirm the window", "brief":"A person confirms the maintenance window is open."},
+            "explanation":"Yes proceeds; No waits for the confirmation."
+        }});
+        assert!(validate_payload(ProposalKind::RunDone, &valid).is_ok());
+        for (field, value) in [
+            ("name", json!("")),
+            ("name", json!("two\nlines")),
+            ("brief", json!(" ")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["question"]["answer_type"][field] = value;
+            assert!(validate_payload(ProposalKind::RunDone, &invalid).is_err());
+        }
+        let mut missing = valid.clone();
+        missing["question"]["answer_type"]
+            .as_object_mut()
+            .unwrap()
+            .remove("brief");
+        assert!(validate_payload(ProposalKind::RunDone, &missing).is_err());
+        let mut bound = valid;
+        bound["answer_actions"] = json!([{"answer":"no", "action":{"kind":"start", "item":"task_example"}}]);
+        assert!(validate_payload(ProposalKind::RunDone, &bound).is_err());
+        let legacy: boss_protocol::OperatorAnswerType = serde_json::from_value(json!({"kind":"yes_no"})).unwrap();
+        assert_eq!(legacy, boss_protocol::OperatorAnswerType::YesNo);
+    }
 
     #[test]
     fn blocked_question_validation_and_canonicalization() {

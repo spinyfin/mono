@@ -1457,6 +1457,7 @@ impl OperatorQuestion {
                 }
             }
             OperatorAnswerType::YesNo
+            | OperatorAnswerType::YesNoWait { .. }
             | OperatorAnswerType::CreatePrerequisiteTask { .. }
             | OperatorAnswerType::LinkPrerequisiteTask { .. } => {}
         }
@@ -1790,6 +1791,14 @@ impl FileCountBypassSpec {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperatorAnswerType {
     YesNo,
+    /// Yes proceeds now; No creates a human-driven prerequisite in the same
+    /// project and waits for its completion. The condition is explicit data,
+    /// never inferred from the question or explanation. The runtime flag is
+    /// evaluated when answered, including questions opened before a toggle.
+    YesNoWait {
+        name: String,
+        brief: String,
+    },
     /// The blocked task cannot proceed until some other, unrelated piece of
     /// work lands. The answer is still Yes/No ([`OperatorAnswer::YesNo`]);
     /// Yes makes the engine create `name` as a chore with `brief` as its
@@ -2346,6 +2355,9 @@ impl OperatorAnswerType {
     /// per-item choice question must list at least one unique item and valid choices.
     pub fn validate_for_creation(&self) -> Result<(), String> {
         match self {
+            Self::YesNoWait { name, brief } => {
+                Self::validate_human_prerequisite(name, brief)?;
+            }
             Self::MultipleChoice { choices, options, .. } => {
                 if options.is_empty() {
                     return Err("every multiple-choice option must declare an explicit executable disposition".into());
@@ -2408,6 +2420,18 @@ impl OperatorAnswerType {
         Ok(())
     }
 
+    /// Shared by question validation and transactional gate creation, including
+    /// callers that do not originate from a worker proposal.
+    pub fn validate_human_prerequisite(name: &str, brief: &str) -> Result<(), String> {
+        if name.trim().is_empty() || name.contains(['\n', '\r']) || name.chars().count() > 200 {
+            return Err("human prerequisite requires a single-line name of at most 200 characters".into());
+        }
+        if brief.trim().is_empty() || brief.chars().count() > 64 * 1024 {
+            return Err("human prerequisite requires a nonempty brief of at most 65536 characters".into());
+        }
+        Ok(())
+    }
+
     /// Check a multiple-choice option list: [`Self::MIN_CHOICES`] to
     /// [`Self::MAX_CHOICES`] entries, each a non-empty single line of at most
     /// [`Self::MAX_CHOICE_CHARS`] characters with no surrounding whitespace,
@@ -2452,7 +2476,10 @@ impl OperatorAnswerType {
     pub fn check_answer(&self, answer: &OperatorAnswer) -> Result<(), String> {
         match (self, answer) {
             (
-                Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. },
+                Self::YesNo
+                | Self::YesNoWait { .. }
+                | Self::CreatePrerequisiteTask { .. }
+                | Self::LinkPrerequisiteTask { .. },
                 OperatorAnswer::YesNo { .. },
             ) => Ok(()),
             (Self::MultipleChoice { choices, .. }, OperatorAnswer::MultipleChoice { value }) => {
@@ -2498,7 +2525,10 @@ impl OperatorAnswerType {
                 ))
             }
             (
-                Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. },
+                Self::YesNo
+                | Self::YesNoWait { .. }
+                | Self::CreatePrerequisiteTask { .. }
+                | Self::LinkPrerequisiteTask { .. },
                 OperatorAnswer::MultipleChoice { .. },
             ) => Err("this question is answered Yes or No, not by choosing an option".into()),
         }
@@ -2594,6 +2624,7 @@ impl OperatorAnswerType {
         match self {
             Self::CreatePrerequisiteTask { file_count_bypass, .. } => file_count_bypass.as_ref(),
             Self::YesNo
+            | Self::YesNoWait { .. }
             | Self::LinkPrerequisiteTask { .. }
             | Self::MultipleChoice { .. }
             | Self::PerItemChoice { .. } => None,

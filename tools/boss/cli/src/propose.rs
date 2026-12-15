@@ -796,10 +796,12 @@ pub(crate) struct RunDoneArgs {
     #[arg(
         long,
         requires_all = ["answer_type", "explanation_source"],
-        required_if_eq_any([("answer_type", "yes-no"), ("answer_type", "multiple-choice")])
+        required_if_eq_any([("answer_type", "yes-no"), ("answer_type", "yes-no-wait"), ("answer_type", "multiple-choice")])
     )]
     question: Option<String>,
 
+    /// `yes-no-wait` when Yes proceeds and No waits for a person: supply
+    /// --prerequisite-name and --prerequisite-brief describing the condition.
     /// `yes-no` for a plain approval. `multiple-choice` when the decision is
     /// a pick among alternatives: also pass `--choices`. `create-prerequisite-task`
     /// when this task cannot proceed until some other, unrelated piece of work
@@ -814,7 +816,7 @@ pub(crate) struct RunDoneArgs {
     /// that id or PR, never by name.
     #[arg(
         long,
-        value_parser = ["yes-no", "multiple-choice", "create-prerequisite-task", "link-prerequisite-task"],
+        value_parser = ["yes-no", "yes-no-wait", "multiple-choice", "create-prerequisite-task", "link-prerequisite-task"],
         requires = "explanation_source"
     )]
     answer_type: Option<String>,
@@ -894,7 +896,7 @@ pub(crate) struct RunDoneArgs {
     #[command(flatten)]
     explanation_source: ExplanationSource,
 
-    /// Name of the proposed prerequisite task (`create-prerequisite-task`).
+    /// Name of the proposed prerequisite (`create-prerequisite-task` or `yes-no-wait`).
     /// Omit together with `--prerequisite-brief` when `--file-count` is set
     /// and no coherent split exists.
     #[arg(long, requires = "answer_type")]
@@ -912,7 +914,8 @@ pub(crate) struct RunDoneArgs {
     prerequisite_pr: Option<String>,
 
     /// Self-contained brief for the proposed prerequisite task: the card
-    /// shows it and the task's worker sees nothing else.
+    /// shows it and the task's worker sees nothing else. For `yes-no-wait`,
+    /// describe the condition a person must confirm before completing the gate.
     #[arg(long, requires = "answer_type")]
     prerequisite_brief: Option<String>,
 
@@ -1740,6 +1743,7 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
                 }
                 "create-prerequisite-task" if no_split => explanation::Shape::NoCoherentSplit,
                 "create-prerequisite-task" if file_count_bypass.is_some() => explanation::Shape::MultipleChoice,
+                "yes-no-wait" => explanation::Shape::YesNoWait,
                 _ => explanation::Shape::YesNo,
             };
             explanation::validate_for(&explanation.unwrap_or_default(), shape).map_err(CliError::usage)?
@@ -1783,6 +1787,23 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
                 text,
                 answer_type: boss_protocol::OperatorAnswerType::multiple_choice(options),
                 explanation,
+            }))
+        }
+        Some("yes-no-wait") => {
+            if existing_id.is_some() || existing_pr.is_some() {
+                return Err(CliError::usage(
+                    "yes-no-wait creates a human prerequisite; existing prerequisite references do not apply",
+                ));
+            }
+            let name = nonempty_flag(prerequisite_name)
+                .ok_or_else(|| CliError::usage("yes-no-wait requires --prerequisite-name"))?;
+            let brief = nonempty_flag(prerequisite_brief)
+                .ok_or_else(|| CliError::usage("yes-no-wait requires --prerequisite-brief"))?;
+            let text = question.ok_or_else(|| CliError::usage("yes-no-wait requires --question"))?;
+            Ok(Some(boss_protocol::OperatorQuestion {
+                text,
+                explanation,
+                answer_type: boss_protocol::OperatorAnswerType::YesNoWait { name, brief },
             }))
         }
         Some("yes-no") => Ok(question.map(|text| boss_protocol::OperatorQuestion {

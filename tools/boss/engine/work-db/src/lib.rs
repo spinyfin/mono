@@ -872,6 +872,7 @@ mod host_load_db;
 mod host_reconcile_queries;
 mod host_storage;
 mod host_timing;
+mod human_prerequisite;
 mod ideas;
 mod ingress_writer;
 mod insert_helpers;
