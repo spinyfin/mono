@@ -81,27 +81,114 @@ func workMainPresentation(
 struct ProductListLoadingView: View {
     let isConnected: Bool
     let since: Date?
+    var supervisionState: EngineSupervisionState = .running
+    var isRestarting: Bool = false
+    var onRestart: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.large)
-            Text(isConnected ? "Loading products…" : "Connecting…")
-                .font(.title3.weight(.semibold))
-            if let since {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(BoardLoadingView.detailText(
-                        elapsed: context.date.timeIntervalSince(since), progress: nil))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+            if !isConnected, isRestarting || supervisionState != .running {
+                disconnectedStatusContent
+            } else {
+                ProgressView()
+                    .controlSize(.large)
+                Text(isConnected ? "Loading products…" : "Connecting…")
+                    .font(.title3.weight(.semibold))
+                if let since {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(BoardLoadingView.detailText(
+                            elapsed: context.date.timeIntervalSince(since), progress: nil))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
             }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("products-loading")
+    }
+
+    @ViewBuilder
+    private var disconnectedStatusContent: some View {
+        if isRestarting {
+            ProgressView()
+                .controlSize(.large)
+            Text("Restarting Boss engine…")
+                .font(.title3.weight(.semibold))
+            Text("Terminating any unresponsive engine process and starting a fresh instance.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+        } else {
+            switch supervisionState {
+            case .restarting(let attempt, let retryAfter):
+                ProgressView()
+                    .controlSize(.large)
+                Text("Retrying Boss engine connection…")
+                    .font(.title3.weight(.semibold))
+                Text("Retry attempt \(attempt) in \(Int(retryAfter))s. Waiting for the engine socket to become reachable.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+                if let onRestart {
+                    Button("Restart engine", action: onRestart)
+                        .buttonStyle(.bordered)
+                }
+            case .restartFailed(let attempt, let message, let willRetry):
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.orange)
+                Text(attempt.map { "Engine launch attempt \($0) failed" } ?? "Boss engine failed to start")
+                    .font(.title3.weight(.semibold))
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: 520)
+                Text(
+                    willRetry
+                        ? "Retrying automatically with backoff. You can also restart the engine now."
+                        : "Click Restart engine to try again."
+                )
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                if let onRestart {
+                    Button("Restart engine", action: onRestart)
+                        .buttonStyle(.borderedProminent)
+                }
+            case .gaveUp(let attempts, let lastError):
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.red)
+                Text("Could not connect to Boss engine")
+                    .font(.title3.weight(.semibold))
+                if let lastError, !lastError.isEmpty {
+                    Text(lastError)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: 520)
+                }
+                Text("Automatic retries stopped after \(attempts) attempts. Click Restart engine to try again.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                if let onRestart {
+                    Button("Restart engine", action: onRestart)
+                        .buttonStyle(.borderedProminent)
+                }
+            case .running:
+                EmptyView()
+            }
+        }
     }
 }
 

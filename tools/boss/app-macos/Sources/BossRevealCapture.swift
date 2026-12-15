@@ -127,6 +127,14 @@ enum BossRevealCapture {
             BossBoardLoadingCapture.start(path: path, updateModel: updateModel)
             return
         }
+        if state == "engine-launch-failure" || state == "engine-launch-gave-up" {
+            BossEngineLaunchFailureCapture.start(
+                path: path,
+                gaveUp: state == "engine-launch-gave-up",
+                updateModel: updateModel
+            )
+            return
+        }
         if state == "exited-worker" {
             BossExitedWorkerCapture.start(path: path)
             return

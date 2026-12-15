@@ -4,6 +4,7 @@ use boss_feature_flags::{ExperimentState, FeatureFlagsStore, ab_split_flag_name}
 use boss_protocol::{CreateChoreInput, EffortLevel, ReasoningMode};
 
 const APP_STALL_FLAG: &str = "boss.uiStalls.monitoring";
+const APP_LOCK_RECOVERY_FLAG: &str = "boss.engine.lockRecovery";
 
 struct Target {
     name: String,
@@ -19,6 +20,14 @@ impl Target {
                 name: name.into(),
                 description: "App-local main-thread hang watchdog; records stalls with backtraces.".into(),
                 registration: "tools/boss/app-macos/Sources/Diagnostics/MainThreadStallMonitor.swift (enabledKey), and AppFeatureFlagsSection in FeatureFlagsViewer.swift".into(),
+                experiment: None,
+            });
+        }
+        if name == APP_LOCK_RECOVERY_FLAG {
+            return Ok(Self {
+                name: name.into(),
+                description: "App-local kill switch for adopting a healthy compatible engine lock holder or retrying launch failures with backoff.".into(),
+                registration: "tools/boss/app-macos/Sources/EngineProcessController.swift (lockRecoveryEnabledKey), and AppFeatureFlagsSection in FeatureFlagsViewer.swift".into(),
                 experiment: None,
             });
         }
@@ -44,8 +53,8 @@ impl Target {
     }
 
     fn state(&self, flags: &FeatureFlagsStore, local: Option<bool>) -> anyhow::Result<(String, Option<bool>)> {
-        let enabled = if self.name == APP_STALL_FLAG {
-            local.ok_or_else(|| anyhow::anyhow!("The app must report the current watchdog setting"))?
+        let enabled = if self.name == APP_STALL_FLAG || self.name == APP_LOCK_RECOVERY_FLAG {
+            local.ok_or_else(|| anyhow::anyhow!("The app must report the current setting for {}", self.name))?
         } else {
             flags.is_enabled(&self.name)
         };

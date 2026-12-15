@@ -674,6 +674,30 @@ async fn flag_cleanup_app_local_value_is_required_and_used_only_for_the_watchdog
             ..
         }
     ));
+
+    // App-local engine lock recovery flag is also recognized and requires the
+    // app-reported local setting.
+    assert!(matches!(
+        flag_cleanup(&state, "boss.engine.lockRecovery", None).await,
+        FrontendEvent::WorkError { .. }
+    ));
+    crate::app::engine_meta::flag_cleanup::handle(
+        dispatch(&state, &sink, "cleanup-lock-recovery"),
+        FrontendRequest::FeatureFlagCleanup {
+            name: "boss.engine.lockRecovery".into(),
+            keep_enabled: None,
+            app_local_enabled: Some(false),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "cleanup-lock-recovery").await,
+        FrontendEvent::FeatureFlagCleanup {
+            suggested_enabled: Some(false),
+            task_id: None,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

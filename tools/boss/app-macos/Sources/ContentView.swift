@@ -745,7 +745,13 @@ private struct WindowContentView: View, @MainActor Equatable {
                 selectedProductID: model.selectedProduct?.id
             ) {
             case .loadingProducts(let since):
-                ProductListLoadingView(isConnected: model.isConnected, since: since)
+                ProductListLoadingView(
+                    isConnected: model.isConnected,
+                    since: since,
+                    supervisionState: model.engineSupervisionState,
+                    isRestarting: model.isRestartingEngine,
+                    onRestart: { model.restartEngine() }
+                )
             case .productsFailed(let message):
                 ProductListFailedView(message: message, isConnected: model.isConnected) {
                     model.requestProductList()

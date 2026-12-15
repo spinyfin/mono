@@ -1072,6 +1072,8 @@ final class ChatViewModel: ObservableObject {
     let showSystemMessages: Bool
     private var didStart = false
     private var didStartEngine = false
+    private var didRecordEngineHandoff = false
+    private let allowStartupInTestContext: Bool
     /// Becomes `true` the first time the socket reaches `.ready`, so the
     /// Disconnected banner stays hidden during the initial-connect window.
     @Published private(set) var hasConnectedOnce = false
@@ -1119,11 +1121,17 @@ final class ChatViewModel: ObservableObject {
     let bossPanelCollapsedDefaultsKey = "boss.work.bossPanelCollapsed"
     let bossPanelWidthDefaultsKey = "boss.work.bossPanelWidth"
 
-    init(paths: BossEnginePaths, defaults: UserDefaults = BossDefaults.store) {
+    init(
+        paths: BossEnginePaths,
+        defaults: UserDefaults = BossDefaults.store,
+        processController: EngineProcessController? = nil,
+        allowStartupInTestContext: Bool = false
+    ) {
         self.defaults = defaults
         self.paths = paths
         self.socketPath = paths.socketPath
-        self.processController = EngineProcessController(paths: paths)
+        self.allowStartupInTestContext = allowStartupInTestContext
+        self.processController = processController ?? EngineProcessController(paths: paths, defaults: defaults)
         let showSystem = ProcessInfo.processInfo.environment["BOSS_SHOW_SYSTEM_MESSAGES"] ?? ""
         showSystemMessages = showSystem == "1" || showSystem.lowercased() == "true"
         engine = EngineClient(socketPaths: paths.socketPaths)
@@ -1131,7 +1139,7 @@ final class ChatViewModel: ObservableObject {
         // Reuse the app's existing long-lived connection as the supervision
         // liveness signal instead of opening a fresh probe socket to the
         // engine every poll tick (see EngineProcessController.livenessProbe).
-        processController.livenessProbe = { [weak engine] in engine?.isReachable ?? false }
+        self.processController.livenessProbe = { [weak engine] in engine?.isReachable ?? false }
 
         commonInit()
     }
@@ -1208,6 +1216,9 @@ final class ChatViewModel: ObservableObject {
             guard let self, self.engineSupervisionState != state else { return }
             self.engineSupervisionState = state
         }
+        processController.onEngineReady = { [weak self] in
+            self?.handleEngineReady()
+        }
 
         bindEngineEventStream()
 
@@ -1278,7 +1289,7 @@ final class ChatViewModel: ObservableObject {
         // version. If no swap applies, this returns false and we continue normally.
         // Placed here because this is the single chokepoint guaranteed to run before
         // `processController.start()`. See [[UpdateLifecycle]].
-        if UpdateLifecycle.applyStartupSwapIfNeeded() {
+        if !allowStartupInTestContext, UpdateLifecycle.applyStartupSwapIfNeeded() {
             exit(0)
         }
 
@@ -1287,19 +1298,19 @@ final class ChatViewModel: ObservableObject {
 
         // UI tests drive explicit fixture clients and events directly. The
         // `commonInit` fallback schedules this method automatically, so do not
-        // start either a real process or a reconnecting client from XCTest.
-        // Controller startup has dedicated injected tests.
-        guard !BossEnginePaths.isRunningInTestContext else { return }
+        // start either a real process or a reconnecting client from XCTest
+        // unless a test explicitly opts in via `allowStartupInTestContext`.
+        guard allowStartupInTestContext || !BossEnginePaths.isRunningInTestContext else { return }
 
-        let autostart = ProcessInfo.processInfo.environment["BOSS_ENGINE_AUTOSTART"] != "0"
+        let autostart = allowStartupInTestContext
+            || ProcessInfo.processInfo.environment["BOSS_ENGINE_AUTOSTART"] != "0"
         if autostart {
             let processController = self.processController
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 do {
                     try processController.start()
                     DispatchQueue.main.async {
-                        UpdateLifecycle.recordStartup("engine-handoff-complete")
-                        self?.startEngineIfNeeded()
+                        self?.handleEngineReady()
                     }
                 } catch {
                     DispatchQueue.main.async {
@@ -1364,11 +1375,9 @@ final class ChatViewModel: ObservableObject {
                         "Failed to restart engine: \(restartError.localizedDescription)",
                         alwaysShow: true
                     )
+                } else {
+                    self.handleEngineReady()
                 }
-                // Make sure the EngineClient is started even if the
-                // very first `startIfNeeded()` failed before launching
-                // it (autostart=0 paths also flow through here).
-                self.startEngineIfNeeded()
             }
         }
     }
@@ -1450,6 +1459,18 @@ final class ChatViewModel: ObservableObject {
     /// Reset on disconnect (see [[ChatViewModel+EventHandling.swift]]); set when
     /// `appSessionRegistered` is received.
     var isAppSessionRegistered = false
+
+    private func handleEngineReady() {
+        if !didRecordEngineHandoff {
+            didRecordEngineHandoff = true
+            UpdateLifecycle.recordStartup("engine-handoff-complete")
+        }
+        didStartEngine = true
+        // Calling `engine.start()` when already disconnected resets any
+        // accumulated reconnect backoff and connects immediately; when
+        // already connected (`connection != nil`), it is a no-op.
+        engine.start()
+    }
 
     private func startEngineIfNeeded() {
         guard !didStartEngine else { return }
