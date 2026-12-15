@@ -441,6 +441,7 @@ fn compose_execution_prompt_body(
                     .ci_as_checkleft(ci_as_checkleft)
                     .ci_fix_detailed_brief(ci_fix_detailed_brief)
                     .slim_worker_brief(slim_worker_brief)
+                    .worker_terminal_protocol(worker_terminal_protocol)
                     .build(),
                 applications,
             ));
@@ -1444,6 +1445,7 @@ struct RevisionDirectiveOpts {
     ci_as_checkleft: bool,
     ci_fix_detailed_brief: bool,
     slim_worker_brief: bool,
+    worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
 }
 
 fn compose_revision_directive(
@@ -1466,6 +1468,7 @@ fn compose_revision_directive(
         ci_as_checkleft,
         ci_fix_detailed_brief,
         slim_worker_brief,
+        worker_terminal_protocol,
     } = opts;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let parent_pr_url = execution.pr_url.as_deref().unwrap_or("(unknown)");
@@ -1664,7 +1667,9 @@ fn compose_revision_directive(
         "7. Confirm the new commit is on the PR: `gh pr view {pr_number} -R {repo_slug}`\n"
     ));
     out.push_str(revision_rebase::VERIFY_MERGEABLE);
-    out.push_str(&format!("Final-response PR URL: {parent_pr_url}\n"));
+    if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
+        out.push_str(&format!("Final-response PR URL: {parent_pr_url}\n"));
+    }
     out.push('\n');
     out.push_str("Preserve revision history — each revision adds a new commit on the PR branch; never amend, squash, drop, or reword existing commits. Rebasing and resolving its conflicts may change existing commit ids and trees, but must retain every commit and its description.\n");
     out.push('\n');
@@ -1730,7 +1735,14 @@ fn compose_revision_directive(
     out.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
     out.push_str(&deferred_scope_directive());
     out.push_str(&revision_no_op_completion_directive(slim_worker_brief));
-    out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
+    if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
+        out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
+    } else {
+        let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+        out.push_str(&format!(
+            "The revision's post-push steps remain your responsibility: verify that the published PR head matches your commit, submit an accepted `{boss} propose pr-created` for the bound PR, finish any remaining post-push artifacts, and then declare `{boss} propose done` as your last tool call; a push alone does not mean the revision is done.\n"
+        ));
+    }
     if let Some(attempt) = conflict_attempt {
         out.push_str(&compose_conflict_resolution_fragment(
             attempt,

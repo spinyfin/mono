@@ -8,18 +8,21 @@ fn registered_driver_prompts_and_rules_share_the_terminal_protocol() {
     let registry = DriverRegistry::default();
     for slug in registry.slugs() {
         let driver = registry.require(slug).unwrap();
-        for (kind, item) in [
-            (ExecutionKind::TaskImplementation, chore_without_pr()),
+        let mut task_execution = base_execution();
+        task_execution.kind = ExecutionKind::TaskImplementation;
+        let mut design_execution = base_execution();
+        design_execution.kind = ExecutionKind::ProjectDesign;
+        for (execution, item) in [
+            (task_execution, chore_without_pr()),
             (
-                ExecutionKind::RevisionImplementation,
+                revision_execution("https://github.com/org/repo/pull/42"),
                 chore_with_pr("https://github.com/org/repo/pull/42"),
             ),
-            (ExecutionKind::ProjectDesign, design_task()),
+            (design_execution, design_task()),
         ] {
+            let kind = execution.kind.clone();
             for slim in [false, true] {
                 for protocol in [WorkerTerminalProtocol::Legacy, WorkerTerminalProtocol::Normal] {
-                    let mut execution = base_execution();
-                    execution.kind = kind.clone();
                     let input = WorkerSetupInput::builder()
                         .run_id(&execution.id)
                         .lease_id("lease-terminal")
@@ -44,6 +47,24 @@ fn registered_driver_prompts_and_rules_share_the_terminal_protocol() {
                             .build(),
                     );
                     assert!(rules.contains(&preamble), "{slug}");
+                    if kind == ExecutionKind::RevisionImplementation {
+                        assert!(
+                            prompt.contains("The parent PR is #42 at https://github.com/org/repo/pull/42."),
+                            "{slug} slim={slim} protocol={protocol:?}"
+                        );
+                        if protocol == WorkerTerminalProtocol::Legacy {
+                            assert!(
+                                prompt.contains("Final-response PR URL: https://github.com/org/repo/pull/42"),
+                                "{slug} slim={slim}"
+                            );
+                            assert!(
+                                prompt.contains(
+                                    "The driver-resolved boundary after that response is the completion handshake."
+                                ),
+                                "{slug} slim={slim}"
+                            );
+                        }
+                    }
                     for text in [&rules, &prompt] {
                         if protocol == WorkerTerminalProtocol::Normal {
                             let fragment = protocol.directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
@@ -51,6 +72,8 @@ fn registered_driver_prompts_and_rules_share_the_terminal_protocol() {
                             assert!(!text.contains("PR creation is your terminal act"));
                             assert!(!text.contains("$BOSS_PR_URL_OUTPUT"));
                             assert!(!text.contains("Print the PR URL on its own line"));
+                            assert!(!text.contains("Final-response PR URL:"));
+                            assert!(!text.contains("The driver-resolved boundary"));
                             let verify = text.find("Verify with `gh pr view <PR URL> --json headRefOid").unwrap();
                             let report = text.find("propose pr-created --url <PR URL>").unwrap();
                             assert!(verify < report);

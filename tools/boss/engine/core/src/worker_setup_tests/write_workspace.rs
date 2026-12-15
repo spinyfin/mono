@@ -419,8 +419,16 @@ fn registered_drivers_write_selected_terminal_rules_to_their_actual_destination(
         }
         let driver = registry.require(slug).unwrap();
         let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let _codex_homes = (slug == "codex")
+            .then(|| crate::driver::test_support::codex_homes_override(&dir.path().join("codex-homes")));
+        let _grok_homes =
+            (slug == "grok").then(|| crate::driver::test_support::grok_homes_override(&dir.path().join("grok-homes")));
+        let _agy_homes =
+            (slug == "agy").then(|| crate::driver::test_support::agy_homes_override(&dir.path().join("agy-homes")));
         let mut input = sample_input();
-        input.workspace_path = dir.path().to_path_buf();
+        input.workspace_path = workspace;
         input.run_id = format!("terminal-{}", dir.path().file_name().unwrap().to_string_lossy());
         for input in terminal_matrix(&input) {
             let written = write_workspace_files(&input, driver.as_ref()).unwrap();
