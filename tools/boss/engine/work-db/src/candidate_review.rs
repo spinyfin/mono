@@ -519,12 +519,26 @@ pub(crate) fn retire_candidate_review_in_transaction(
         .query_row(
             "SELECT r.event_id, r.verdict, q.id
              FROM candidate_reviews r
+             LEFT JOIN gatekeeper_events e ON e.id = r.event_id
              LEFT JOIN operator_questions q
                ON q.gatekeeper_event_id = r.event_id
               AND q.status IN ('open', 'pending_gatekeeper')
               AND COALESCE(q.question_kind, 'worker') = 'candidate_review'
-             WHERE r.candidate_id = ?1",
-            [candidate_id],
+             WHERE r.candidate_id = ?1
+               AND (?2 = 0 OR (r.owner_decision IS NULL AND e.work_item_id IN (
+                   SELECT value FROM json_each(?3)
+               )))",
+            params![
+                candidate_id,
+                shared,
+                serde_json::to_string(
+                    &origins
+                        .iter()
+                        .filter(|origin| origin.chain_root_id == root)
+                        .map(|origin| &origin.work_item_id)
+                        .collect::<Vec<_>>()
+                )?
+            ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -554,17 +568,20 @@ pub(crate) fn retire_candidate_review_in_transaction(
                 params![event_id, reason, now],
             )?;
         }
-    }
-    if shared {
-        tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [candidate_id])?;
+        if shared {
+            tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [candidate_id])?;
+        }
     }
     for origin in origins {
+        if !shared || origin.chain_root_id == root {
+            crate::dispatch_helpers::resolve_attention_kind_in_tx(
+                tx,
+                &origin.work_item_id,
+                CANDIDATE_REVIEW_STALLED_ATTENTION_KIND,
+            )?;
+        }
         crate::deferred_scope_tracking::refresh_notice(tx, &origin.work_item_id)?;
         stage_task_board_change(pending, tx, &origin.work_item_id)?;
-    }
-    if let Some(origin) = live_origin(tx, candidate_id)? {
-        crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin.id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
-        stage_task_board_change(pending, tx, &origin.id)?;
     }
     Ok(true)
 }

@@ -8,13 +8,17 @@ final class NavigatorAttentionTests: XCTestCase {
     func testDeferredCandidateNoticesRemainVisibleWithoutAnAcceptanceSurface() throws {
         let root = makeRoot(section: "working", actions: [])
         func fixture(_ count: Int) -> ChatViewModel {
-            let result = model([root])
+            var revision = NavigatorTestFixture.task("revision", rootID: root.id)
+            revision.parentTaskId = root.id
+            revision.status = "done"
+            revision.boardFoldedRevision = true
+            let result = model([root, revision])
             if count > 0 {
                 let remainders = ["Importer backpressure tests", "Parser recovery checks"].prefix(count)
                 let body = "The following work was left out of this PR. It is saved for consideration, but no task is scheduled. Decide whether to request this work separately or accept the gap.\n\n"
                     + remainders.map { "- \($0): Needs a separate verification pass." }.joined(separator: "\n")
                 result.attentionItemsByWorkItemID[root.productID] = [WorkAttentionItem(
-                    id: "notice", workItemID: root.id, kind: "deferred_scope_candidate_notice",
+                    id: "notice", workItemID: "revision", kind: "deferred_scope_candidate_notice",
                     status: "open", title: "Deferred work has no scheduled task",
                     bodyMarkdown: body, createdAt: "1790000000"
                 )]
@@ -32,6 +36,10 @@ final class NavigatorAttentionTests: XCTestCase {
             }
             .padding(16)
         }
+        let empty = try render(WorkCardPopoverView(model: fixture(0), task: root), size: CGSize(width: 380, height: 1100))
+        let revisionNotice = try render(WorkCardPopoverView(model: fixture(1), task: root), size: CGSize(width: 380, height: 1100))
+        XCTAssertGreaterThan(inkedPixels(revisionNotice), inkedPixels(empty) + 100,
+                             "The root popover must render the folded revision's notice")
         try capture(states(after: false), size: CGSize(width: 1180, height: 1100), name: "deferred-candidate-notices-before")
         try capture(states(after: true), size: CGSize(width: 1180, height: 1100), name: "deferred-candidate-notices-after")
     }

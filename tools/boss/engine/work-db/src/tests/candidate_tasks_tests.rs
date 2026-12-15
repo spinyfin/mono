@@ -1463,58 +1463,188 @@ fn classified_routing_off_preserves_the_major_deferral_owner_gate() {
 
 #[test]
 fn fixing_one_origin_preserves_a_shared_candidate_for_the_other_origin() {
-    let db = WorkDb::open(temp_db_path("shared-scope-retirement")).unwrap();
-    let product = create_test_product(&db);
-    let first = create_test_chore_manual(&db, product.id.clone(), "First importer");
-    let second = create_test_chore_manual(&db, product.id.clone(), "Second importer");
-    let id = created(db.intake_candidate(&input(&first, "deferred-scope:first")).unwrap());
-    assert_eq!(
-        db.intake_candidate(&input(&second, "deferred-scope:second")).unwrap(),
-        CandidateIntakeOutcome::Merged(id.clone())
-    );
-    db.set_deferred_scope_classified_routing(true).unwrap();
-    let notices = db.get_work_tree(&product.id).unwrap().attention_items;
-    assert!(
-        notices
-            .iter()
-            .any(|notice| notice.work_item_id.as_deref() == Some(&first.id))
-    );
-    assert!(
-        notices
-            .iter()
-            .any(|notice| notice.work_item_id.as_deref() == Some(&second.id))
-    );
-    {
-        let mut conn = db.connect().unwrap();
-        let tx = conn.transaction().unwrap();
-        crate::deferred_scope_tracking::refresh_notice(&tx, &first.id).unwrap();
-        crate::deferred_scope_tracking::refresh_notice(&tx, &second.id).unwrap();
-        assert!(
-            crate::candidate_review::retire_candidate_review_in_transaction(
-                &mut PendingEvents::new(),
-                &tx,
-                &id,
-                &first.id,
-                "Fix in the first PR",
-            )
-            .unwrap()
+    for review_state in ["stalled", "queued", "raise", "dismissed", "detached"] {
+        let db = WorkDb::open(temp_db_path("shared-scope-retirement")).unwrap();
+        let product = create_test_product(&db);
+        let first = create_test_chore_manual(&db, product.id.clone(), "First importer");
+        let second = create_test_chore_manual(&db, product.id.clone(), "Second importer");
+        let id = created(db.intake_candidate(&input(&first, "deferred-scope:first")).unwrap());
+        assert_eq!(
+            db.intake_candidate(&input(&second, "deferred-scope:second")).unwrap(),
+            CandidateIntakeOutcome::Merged(id.clone())
         );
-        let notice_open = |origin: &str| {
-            tx.query_row(
+        db.set_deferred_scope_classified_routing(true).unwrap();
+        let notices = db.get_work_tree(&product.id).unwrap().attention_items;
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.work_item_id.as_deref() == Some(&first.id))
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.work_item_id.as_deref() == Some(&second.id))
+        );
+        {
+            let mut conn = db.connect().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO candidate_reviews(candidate_id, attempts, stalled_at) VALUES (?1, 8, '1')",
+                [&id],
+            )
+            .unwrap();
+            if review_state != "stalled" {
+                let anchor = if matches!(review_state, "dismissed" | "detached") {
+                    &first
+                } else {
+                    &second
+                };
+                let event = boss_protocol::GatekeeperEvent::builder()
+                    .id("shared-review")
+                    .work_item_id(&anchor.id)
+                    .product_id(&product.id)
+                    .execution_id("")
+                    .trigger_kind(boss_protocol::GatekeeperTriggerKind::CandidateReview)
+                    .original_payload_json("{}")
+                    .task_snapshot_updated_at(&anchor.updated_at)
+                    .task_description_sha256(crate::gatekeeper::task_description_sha256(&anchor.description))
+                    .state(boss_protocol::GatekeeperEventState::Queued)
+                    .created_at("1")
+                    .build();
+                crate::gatekeeper::insert_gatekeeper_event_row(&tx, &event).unwrap();
+                tx.execute(
+                    "UPDATE candidate_reviews SET event_id = ?2 WHERE candidate_id = ?1",
+                    params![id, event.id],
+                )
+                .unwrap();
+            }
+            for origin in [&first.id, &second.id] {
+                tx.execute(
+                    "INSERT INTO work_attention_items(id, work_item_id, kind, status, title, body_markdown, created_at)
+                VALUES (?1, ?1, 'candidate_review_stalled', 'open', 'Review stalled', 'Retry review', '1')",
+                    [origin],
+                )
+                .unwrap();
+            }
+            if matches!(review_state, "raise" | "dismissed" | "detached") {
+                let anchor = if review_state == "raise" { &second } else { &first };
+                tx.execute("INSERT INTO operator_questions(id, work_item_id, gatekeeper_event_id, question_json, status, created_at, question_kind)
+                VALUES ('shared-question', ?1, 'shared-review', ?2, 'open', '1', 'candidate_review')", params![anchor.id, serde_json::to_string(&boss_protocol::OperatorQuestion {
+                    text: "Keep this later work?".into(), explanation: "Choose whether to keep it".into(),
+                    answer_type: boss_protocol::OperatorAnswerType::YesNo,
+                }).unwrap()]).unwrap();
+                tx.execute(
+                    "UPDATE candidate_reviews SET verdict = 'RAISE', owner_decision = ?2 WHERE candidate_id = ?1",
+                    params![
+                        id,
+                        if review_state == "dismissed" {
+                            Some("DISMISSED")
+                        } else {
+                            None
+                        }
+                    ],
+                )
+                .unwrap();
+            }
+            if review_state == "dismissed" {
+                tx.execute("UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'dismissed' WHERE id = 'shared-question'", []).unwrap();
+            }
+            crate::deferred_scope_tracking::refresh_notice(&tx, &first.id).unwrap();
+            crate::deferred_scope_tracking::refresh_notice(&tx, &second.id).unwrap();
+            assert!(
+                crate::candidate_review::retire_candidate_review_in_transaction(
+                    &mut PendingEvents::new(),
+                    &tx,
+                    &id,
+                    &first.id,
+                    "Fix in the first PR",
+                )
+                .unwrap()
+            );
+            let notice_open = |origin: &str| {
+                tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM work_attention_items WHERE work_item_id = ?1 AND kind = 'deferred_scope_candidate_notice' AND status = 'open')",
             [origin], |row| row.get::<_, bool>(0),
         ).unwrap()
-        };
-        assert!(!notice_open(&first.id));
-        assert!(notice_open(&second.id));
-        tx.commit().unwrap();
+            };
+            assert!(!notice_open(&first.id));
+            assert!(notice_open(&second.id));
+            let attempts: Option<i64> = tx
+                .query_row(
+                    "SELECT attempts FROM candidate_reviews WHERE candidate_id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(attempts, if review_state == "detached" { None } else { Some(8) });
+            if matches!(review_state, "raise" | "dismissed" | "detached") {
+                let status: String = tx
+                    .query_row(
+                        "SELECT status FROM operator_questions WHERE id = 'shared-question'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    status,
+                    if matches!(review_state, "detached" | "dismissed") {
+                        "withdrawn"
+                    } else {
+                        "open"
+                    }
+                );
+            }
+            if review_state == "dismissed" {
+                let decision: String = tx
+                    .query_row(
+                        "SELECT owner_decision FROM candidate_reviews WHERE candidate_id = ?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(decision, "DISMISSED");
+            }
+            if review_state == "queued" {
+                let state: String = tx
+                    .query_row(
+                        "SELECT state FROM gatekeeper_events WHERE id = 'shared-review'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(state, "queued");
+            }
+            for (origin, expected) in [(&first.id, "resolved"), (&second.id, "open")] {
+                let status: String = tx
+                    .query_row(
+                        "SELECT status FROM work_attention_items WHERE id = ?1",
+                        [origin],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(status, expected);
+            }
+            tx.commit().unwrap();
+        }
+        let product_notices = db.get_work_tree(&product.id).map(|tree| tree.attention_items).unwrap();
+        assert!(
+            !product_notices
+                .iter()
+                .any(|notice| notice.work_item_id.as_deref() == Some(&first.id))
+        );
+        assert!(
+            product_notices
+                .iter()
+                .any(|notice| notice.work_item_id.as_deref() == Some(&second.id))
+        );
+        assert_eq!(db.get_candidate(&id).unwrap().unwrap().state, "unreviewed");
+        let origins = db.candidate_origins(&id).unwrap();
+        assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].work_item_id, second.id);
+        assert_eq!(
+            db.intake_candidate(&input(&second, "deferred-scope:again")).unwrap(),
+            CandidateIntakeOutcome::Merged(id)
+        );
     }
-    assert_eq!(db.get_candidate(&id).unwrap().unwrap().state, "unreviewed");
-    let origins = db.candidate_origins(&id).unwrap();
-    assert_eq!(origins.len(), 1);
-    assert_eq!(origins[0].work_item_id, second.id);
-    assert_eq!(
-        db.intake_candidate(&input(&second, "deferred-scope:again")).unwrap(),
-        CandidateIntakeOutcome::Merged(id)
-    );
 }
