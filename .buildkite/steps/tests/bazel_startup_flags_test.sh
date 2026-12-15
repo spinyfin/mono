@@ -213,6 +213,7 @@ nl_start = worker_src.index("nativelink_startup=()")
 fn_start = worker_src.index("nativelink_bazel() {", nl_start)
 fn_end = worker_src.index("\n}\n", fn_start) + 3
 with open(nl_out, "w", encoding="utf-8") as fh:
+    fh.write("verify_only=0\n")  # Exercise the release build path.
     fh.write(worker_src[nl_start:fn_end])
 
 ci_env_src = open(ci_env_path, encoding="utf-8").read()
