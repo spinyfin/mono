@@ -109,8 +109,18 @@ pub(crate) fn migrate_window_model_scope(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Independent upgrade: old readings retain unknown credit state.
+pub(crate) const CREDITS_MIGRATION_ID: &str = "20261215_1827_driver_quota_credit_state";
+
+pub(crate) fn migrate_credits(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshots", "credit_state")? {
+        conn.execute_batch("ALTER TABLE driver_quota_snapshots ADD COLUMN credit_state TEXT")?;
+    }
+    Ok(())
+}
+
 const COLUMNS: &str = "driver, observed_at_epoch_s, state, used_percent, window_kind, \
-     window_minutes, resets_at_epoch_s, resets_at_text, source, failure_kind, failure_reason";
+     window_minutes, resets_at_epoch_s, resets_at_text, source, failure_kind, failure_reason, credit_state";
 
 fn window_columns(window: DriverQuotaWindow) -> (Option<&'static str>, Option<i64>) {
     match window {
@@ -144,11 +154,20 @@ fn map_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRow> {
     let source: Option<String> = row.get(9)?;
     let failure_kind: Option<String> = row.get(10)?;
     let failure_reason: Option<String> = row.get(11)?;
+    let credit_json: Option<String> = row.get(12)?;
+    let credits = credit_json.and_then(|json| match serde_json::from_str(&json) {
+        Ok(credits) => Some(credits),
+        Err(_) => {
+            tracing::warn!("stored driver credit observation malformed; retaining unknown state");
+            None
+        }
+    });
     let outcome = if state == "reading" {
         match used_percent {
             Some(used_percent) => DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
                 display_only_reason: None,
+                credits,
                 used_percent,
                 window: window_from_row(window_kind.as_deref(), window_minutes),
                 resets_at_epoch_s,
@@ -229,10 +248,14 @@ impl WorkDb {
                 Some(reason.as_str()),
             ),
         };
+        let credits = match &entry.outcome {
+            DriverQuotaOutcome::Reading(reading) => reading.credits.as_ref().map(serde_json::to_string).transpose()?,
+            DriverQuotaOutcome::Unavailable { .. } => None,
+        };
         conn.execute(
             &format!(
                 "INSERT INTO driver_quota_snapshots ({COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
             ),
             params![
                 entry.driver,
@@ -246,6 +269,7 @@ impl WorkDb {
                 source,
                 failure_kind,
                 failure_reason,
+                credits,
             ],
         )?;
         let sample_id = conn.last_insert_rowid();
@@ -402,6 +426,7 @@ mod tests {
             outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
                 display_only_reason: None,
+                credits: None,
                 used_percent: percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: Some(at + 3_600),
@@ -462,6 +487,58 @@ mod tests {
     }
 
     #[test]
+    fn credit_upgrade_preserves_old_readings_and_roundtrips_unknowns_and_zero() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch("INSERT INTO driver_quota_snapshots (driver, observed_at_epoch_s, state, used_percent) VALUES ('agy', 1, 'reading', 12)").unwrap();
+        migrate_credits(&conn).unwrap();
+        migrate_credits(&conn).unwrap();
+        let legacy = conn
+            .query_row(
+                &format!("SELECT id, {COLUMNS} FROM driver_quota_snapshots"),
+                [],
+                map_sample_row,
+            )
+            .unwrap();
+        let DriverQuotaOutcome::Reading(legacy) = legacy.entry.outcome else {
+            panic!("reading")
+        };
+        assert_eq!(legacy.credits, None);
+        assert_eq!(legacy.used_percent, 12.0);
+
+        let db = WorkDb::open_in_memory().unwrap();
+        for driver in ["agy", "agy-3p"] {
+            for enabled in [None, Some(false), Some(true)] {
+                for remaining_credits in [None, Some(0), Some(20_000), Some(u64::MAX)] {
+                    let mut entry = reading(driver, 1_000, 12.0);
+                    let DriverQuotaOutcome::Reading(reading) = &mut entry.outcome else {
+                        unreachable!()
+                    };
+                    reading.credits = Some(boss_protocol::DriverCreditState {
+                        enabled,
+                        remaining_credits,
+                    });
+                    db.driver_quota_insert(&entry).unwrap();
+                    assert_eq!(
+                        db.driver_quota_samples_in_range(1_000, 1_000).unwrap().last(),
+                        Some(&entry)
+                    );
+                }
+            }
+        }
+        db.connect()
+            .unwrap()
+            .execute_batch("UPDATE driver_quota_snapshots SET credit_state = '{bad'")
+            .unwrap();
+        for entry in db.driver_quota_samples_in_range(1_000, 1_000).unwrap() {
+            let DriverQuotaOutcome::Reading(reading) = entry.outcome else {
+                panic!("reading")
+            };
+            assert_eq!(reading.credits, None);
+        }
+    }
+
+    #[test]
     fn round_trips_a_reading_and_a_failure() {
         let db = WorkDb::open_in_memory().unwrap();
         let ok = reading("claude", 1_000, 3.5);
@@ -481,6 +558,7 @@ mod tests {
             outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
                 display_only_reason: None,
+                credits: None,
                 used_percent: 40.0,
                 window: DriverQuotaWindow::Other { minutes: 300 },
                 resets_at_epoch_s: None,

@@ -177,6 +177,10 @@ fn quota_forwards_model_and_retains_evidence_after_scoped_home_cleanup() {
         assert!(response.contains(model));
         assert_eq!(fs::read_to_string(evidence.join("quota-stdout.txt")).unwrap(), response);
         assert!(evidence.join("quota.log").is_file());
+        let credits: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(evidence.join("credits-stdout.txt")).unwrap()).unwrap();
+        assert_eq!(credits["num_turns"], 0);
+        assert_eq!(credits["command"]["data"]["remaining_credits"], 20000);
         assert!(!home::agy_homes_root().join("quota-probe").exists());
         assert!(
             !test_environment::transcript_store_for(&home::agy_homes_root())

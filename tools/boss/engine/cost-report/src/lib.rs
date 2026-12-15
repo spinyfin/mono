@@ -2009,6 +2009,7 @@ mod tests {
                 outcome: DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading {
                     windows: Vec::new(),
                     display_only_reason: None,
+                    credits: None,
                     used_percent: percent,
                     window,
                     resets_at_epoch_s: None,

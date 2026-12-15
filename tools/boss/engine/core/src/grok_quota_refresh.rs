@@ -62,10 +62,10 @@ impl GrokCredentialRefresher for GrokCliCredentialRefresher {
 /// The production probe set: every driver, with the Grok probe reading the
 /// same `auth.json` the Grok driver reads and refreshing it through the same
 /// CLI pass the Grok worker preflight uses.
-pub fn production_probes() -> QuotaProbeSet {
+pub fn production_probes(flags: Arc<boss_feature_flags::FeatureFlagsStore>) -> QuotaProbeSet {
     let auth_path = resolve_grok_auth_source();
     boss_engine_driver_quota::default_probes(
-        Arc::new(crate::agy_quota_probe::AgyQuotaProbe),
+        Arc::new(crate::agy_quota_probe::AgyQuotaProbe { flags }),
         Arc::new(boss_engine_driver::kiro::quota::KiroQuotaProbe),
         auth_path.clone(),
         Arc::new(GrokCliCredentialRefresher::new(auth_path)),

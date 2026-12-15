@@ -1,6 +1,6 @@
 //! agy 1.5.10 local `/usage` JSON: provider fractions, not token accounting.
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DriverCreditState, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit,
     DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
 };
 
@@ -91,6 +91,35 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
     DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, summary))
 }
 
+/// Read only a successful zero-turn credits command's nonnegative whole balance.
+/// Missing or malformed credits never invalidate the independent quota reading.
+pub fn with_credits(
+    mut outcome: DriverQuotaOutcome,
+    stdout: Option<&str>,
+    enabled: Option<bool>,
+) -> DriverQuotaOutcome {
+    let remaining_credits = stdout.and_then(|text| {
+        let payload: serde_json::Value = serde_json::from_str(text).ok()?;
+        if payload.get("status")?.as_str()? != "SUCCESS"
+            || payload.get("num_turns")?.as_u64()? != 0
+            || payload.pointer("/command/name")?.as_str()? != "credits"
+        {
+            return None;
+        }
+        payload.pointer("/command/data/remaining_credits")?.as_u64()
+    });
+    if remaining_credits.is_none() {
+        tracing::warn!("agy credit balance unknown: missing or malformed credits response");
+    }
+    if let DriverQuotaOutcome::Reading(reading) = &mut outcome {
+        reading.credits = Some(DriverCreditState {
+            enabled,
+            remaining_credits,
+        });
+    }
+    outcome
+}
+
 /// Split one Antigravity `/usage` outcome into `agy` and `agy-3p` entries.
 ///
 /// A failed or malformed read is copied to both slugs. An absent bucket is
@@ -160,19 +189,25 @@ fn fanout_outcome(outcome: DriverQuotaOutcome) -> (DriverQuotaOutcome, DriverQuo
                 }
             }
             (
-                reading_from_windows(gemini, "gemini-weekly"),
-                reading_from_windows(third_party, "3p-weekly"),
+                reading_from_windows(gemini, "gemini-weekly", reading.credits),
+                reading_from_windows(third_party, "3p-weekly", reading.credits),
             )
         }
     }
 }
 
-fn reading_from_windows(windows: Vec<DriverQuotaLimit>, summary_id: &str) -> DriverQuotaOutcome {
+fn reading_from_windows(
+    windows: Vec<DriverQuotaLimit>,
+    summary_id: &str,
+    credits: Option<DriverCreditState>,
+) -> DriverQuotaOutcome {
     if windows.is_empty() {
         return unavailable(DriverQuotaFailureKind::NotReported, "Quota not reported by agy");
     }
     let summary = windows.iter().position(|w| w.id == summary_id).unwrap_or(0);
-    DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, summary))
+    let mut reading = DriverQuotaReading::from_windows(windows, summary);
+    reading.credits = credits;
+    DriverQuotaOutcome::Reading(reading)
 }
 
 #[cfg(test)]
@@ -181,6 +216,69 @@ mod tests {
 
     fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!("agy_usage_fixture.json")).unwrap()
+    }
+
+    #[test]
+    fn credits_preserve_positive_zero_disabled_and_unknown_state_on_both_slugs() {
+        for enabled in [None, Some(false), Some(true)] {
+            for balance in [
+                serde_json::json!(20000),
+                serde_json::json!(0),
+                serde_json::json!(-1),
+                serde_json::json!(0.5),
+                serde_json::json!("20000"),
+                serde_json::Value::Null,
+            ] {
+                let payload = serde_json::json!({"status":"SUCCESS","num_turns":0,"command":{"name":"credits","data":{"remaining_credits":balance}}});
+                let outcome = with_credits(
+                    parse_usage_json(&fixture().to_string()),
+                    Some(&payload.to_string()),
+                    enabled,
+                );
+                let entries = fanout_entry(DriverQuotaEntry {
+                    driver: "agy".into(),
+                    observed_at_epoch_s: 12,
+                    outcome,
+                });
+                assert_eq!(
+                    entries.iter().map(|entry| entry.driver.as_str()).collect::<Vec<_>>(),
+                    ["agy", "agy-3p"]
+                );
+                for entry in entries {
+                    let DriverQuotaOutcome::Reading(reading) = entry.outcome else {
+                        panic!("reading")
+                    };
+                    assert_eq!(
+                        reading.credits,
+                        Some(DriverCreditState {
+                            enabled,
+                            remaining_credits: balance.as_u64()
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn credit_errors_or_model_turns_never_imply_a_balance() {
+        for stdout in [
+            None,
+            Some("bad"),
+            Some("{}"),
+            Some(r#"{"status":"ERROR","num_turns":0,"command":{"name":"credits","data":{"remaining_credits":20000}}}"#),
+            Some(
+                r#"{"status":"SUCCESS","num_turns":1,"command":{"name":"credits","data":{"remaining_credits":20000}}}"#,
+            ),
+            Some(r#"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"remaining_credits":20000}}}"#),
+        ] {
+            let outcome = with_credits(parse_usage_json(&fixture().to_string()), stdout, Some(true));
+            let DriverQuotaOutcome::Reading(reading) = outcome else {
+                panic!("quota survives")
+            };
+            assert_eq!(reading.credits.unwrap().remaining_credits, None);
+            assert!(!reading.windows.is_empty());
+        }
     }
 
     #[test]

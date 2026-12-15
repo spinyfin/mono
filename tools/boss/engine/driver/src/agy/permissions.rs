@@ -161,7 +161,8 @@ fn claude_allowlist(worker_kind: WorkerKind) -> Vec<String> {
 /// The `--settings` document. `deny_unknown_fields` on both levels is the
 /// same strictness the CLI applies through `--settings`, so a typo cannot
 /// survive a round trip through [`parse_rendered`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionSettings {
     agent_mode: String,
@@ -169,6 +170,8 @@ pub struct SessionSettings {
     queued_messages: String,
     trusted_workspaces: Vec<String>,
     permissions: Permissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    use_g1_credits: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,13 +288,14 @@ pub fn render_settings(plan: &SettingsPlan<'_>) -> anyhow::Result<SessionSetting
         VerdictPosture::GuardedAllowlist => Some(allow_rules(plan.worker_kind, plan.workspace)?),
     };
     reject_self_fencing(plan, &deny)?;
-    let settings = SessionSettings {
-        agent_mode: AGENT_MODE.to_owned(),
-        tool_permission: TOOL_PERMISSION.to_owned(),
-        queued_messages: QUEUED_MESSAGES.to_owned(),
-        trusted_workspaces: trust_path_variants(plan.workspace),
-        permissions: Permissions { allow, deny },
-    };
+    let settings = SessionSettings::builder()
+        .agent_mode(AGENT_MODE)
+        .tool_permission(TOOL_PERMISSION)
+        .queued_messages(QUEUED_MESSAGES)
+        .trusted_workspaces(trust_path_variants(plan.workspace))
+        .permissions(Permissions { allow, deny })
+        .maybe_use_g1_credits(super::credit_preference::read_session(plan.control_dir))
+        .build();
     settings.validate()?;
     Ok(settings)
 }

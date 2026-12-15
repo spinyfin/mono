@@ -402,6 +402,7 @@ mod tests {
             outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
                 display_only_reason: None,
+                credits: None,
                 used_percent: percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,

@@ -28,6 +28,22 @@ For a manual authenticated check, build `//tools/boss/engine/driver:agy_quota_pr
 
 The quiet app fixture `--capture-reveal-state=driver-quota` renders the production section with the incident scenario: Gemini weekly is 26.3% used while its five-hour window is exhausted and resets in 1h51m2s, on the `agy` row. All limits reveals additional windows on that row; Details reveals calculations and run-history rates. The `agy-3p` row shows the separate Claude/GPT weekly and five-hour windows. The other drivers demonstrate paced, overridden, and uncapped summaries without repeating refresh indicators. It demonstrates presentation, not a live engine connection.
 
+## AI-credit observations and private spending preferences
+
+`agy_credit_aware` is a default-on runtime engine flag. Each quota refresh reads `/usage` and `/credits` through the same isolated home, credential seed, cross-process lock, deny-all hooks, and bounded CLI transport. `/credits` must report `SUCCESS`, command name `credits`, `num_turns: 0`, and a nonnegative whole `remaining_credits`. It is independent of subscription fractions; `/usage` in agy 1.5.31 does not contain credit fields. A failed credit request or malformed balance logs a sanitized warning and preserves the quota windows, with an unknown balance rather than zero or available credits.
+
+Boss reads only the explicit `useG1Credits` boolean from the owner's `.gemini/antigravity-cli/settings.json`. True and false are copied into private worker settings and the pinned session document. Missing, unreadable, or invalid values warn and remain unknown, leaving the CLI's existing default behavior intact. No other owner setting is copied or logged, and the owner's file is never shared or modified. The per-run snapshot survives the CLI's sparse rewrite of default values and is used for probes and subsequent settings checks. Changes to the owner's preference apply to newly provisioned homes.
+
+Successful readings carry optional typed `credits` with independently optional `enabled` and `remaining_credits` fields. Both `agy` and `agy-3p` retain the same observation; quota history stores it on each snapshot. The independent `20261215_1827_driver_quota_credit_state` migration leaves older rows unknown. A positive balance with an unknown or false preference does not authorize spending.
+
+Turning `agy_credit_aware` off takes effect without restarting: the next command decision skips `/credits`, and an in-flight result is stripped of credit state before publication if the switch is off. Subsequent readings are quota-only; existing historical observations remain intact. Preference preservation remains active independently of polling, so the owner's explicit CLI choice continues to govern isolated workers. Existing admission probes still read only `/usage`.
+
+Acquisition, preference propagation, and history retention are live on deploy. **Credit-aware quota holds and app presentation remain inert until the dependent dispatch integration is merged and deployed.** This acquisition layer does not change quota holds, runtime 429 classification, pacing, or app rendering, and adds no new polling schedule. The existing quota refresh/sampler is the only trigger.
+
+The manual quota diagnostic retains its existing quota output and adds redacted `credits-stdout.txt`, `credits-stderr.txt`, `credits-exit.txt`, `credits.log`, and boolean-only `credit-preference.json` evidence. Its temporary runtime cleanup restores write permission only on its own copied CLI directory: the installer protects `homes/bin` with mode `0555`, which otherwise prevents deleting the copied binary even after the provider command exits successfully. It never changes the installed host binary or follows a delegated homes/bin symlink.
+
+Live qualification on December 15, 2026 with agy 1.5.31: the isolated diagnostic and both provider commands exited 0. `/usage` and `/credits` each returned `SUCCESS` and `num_turns: 0`; the credit response was `{"status":"SUCCESS","num_turns":0,"command":{"name":"credits","data":{"remaining_credits":20000}}}`. The explicit owner preference was `true`, accepted by the strict `--settings` CLI path. Cleanup left no `runtime-*` directory. This verifies acquisition and settings acceptance without intentionally spending credits or exhausting quota; enabled/disabled/missing/invalid preferences and CLI sparse rewrites are also covered by isolated-home behavioral tests.
+
 ## Observing and operating `agy` and `agy-3p` quota
 
 The Driver Traffic row and Driver Quota heading use **Antigravity (Claude)**

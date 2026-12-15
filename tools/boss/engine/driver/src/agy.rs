@@ -37,6 +37,7 @@ use super::{
 
 mod classify_error;
 mod credentials;
+mod credit_preference;
 mod environment;
 mod home;
 mod hooks;

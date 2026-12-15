@@ -804,12 +804,6 @@ struct ServerState {
     /// lazy; a kill-switched 15-minute background sampler probes token-free
     /// drivers. Probes are short-lived child processes or HTTPS requests owned
     /// by the cache and never allocate worker slots or execution rows.
-    #[builder(default = Arc::new(
-        boss_engine_driver_quota::QuotaCache::new(
-            boss_engine_runtime::grok_quota_refresh::production_probes(),
-        )
-        .with_credential_probes(boss_engine_runtime::grok_quota_refresh::production_credential_probes()),
-    ))]
     driver_quota: Arc<boss_engine_driver_quota::QuotaCache>,
     /// Progression's launch backoff, published by the progression sweep.
     #[builder(default = boss_engine_runtime::progression_sweep::launch_backoff_signal())]
@@ -1998,6 +1992,12 @@ impl ServerState {
                 .app_session(Arc::new(Mutex::new(None)))
                 .ipc_logger(ipc_logger)
                 .self_weak(weak_self.clone())
+                .driver_quota(Arc::new(
+                    boss_engine_driver_quota::QuotaCache::new(
+                        boss_engine_runtime::grok_quota_refresh::production_probes(feature_flags_for_state.clone()),
+                    )
+                    .with_credential_probes(boss_engine_runtime::grok_quota_refresh::production_credential_probes()),
+                ))
                 .feature_flags(feature_flags_for_state)
                 .capability_registry(Arc::new(boss_feature_flags::CapabilityRegistry::new()))
                 .pr_state_checker(pr_state_checker_override.unwrap_or_else(|| Arc::new(GhPrStateChecker)))
