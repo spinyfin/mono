@@ -206,6 +206,10 @@ extension ChatViewModel {
                 itemIDs: itemIDs,
                 invalidationClass: invalidationClass
             )
+            // Conditions are derived from open PR/CI state, so any work
+            // invalidation can change them. Re-read the engine's authoritative
+            // snapshot rather than inferring condition lifetimes in the app.
+            scheduleEngineHealthRefresh()
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
             if liveWorkerStates.finishPRCheck(requestID: requestID) {
                 handleDirectRuntimePatch(productID: productId, cards: cards, absent: absent, isComplete: isComplete, revision: revision)
@@ -827,6 +831,7 @@ extension ChatViewModel {
             }
         case .ciRemediationStarted(_, _, _, let prURL, _, let attempt):
             if let attempt { applyRemediationPush(attempt); break }
+            scheduleEngineHealthRefresh()
             // A fresh CI attempt was created (detect path or `retry`).
             // The card stays in `blocked: ci_failure` — the in-flight
             // chip lives until the next probe either reports clean or
@@ -851,6 +856,7 @@ extension ChatViewModel {
             // chip for the next 24h (per design Q11).
             ciFailureBadges.removeValue(forKey: prURL)
             recentlyClearedCIPRs[prURL] = Date()
+            scheduleEngineHealthRefresh()
         case .ciFailureCleared(_, _, let prURL, let attempt):
             // Engine cleared the CI failure without an auto-fix succeeding.
             // Take its row for the PR's newest attempt first: a board
@@ -860,6 +866,7 @@ extension ChatViewModel {
             // because the clearance was not driven by an auto-fix.
             if let attempt { storeRemediationRow(attempt) }
             ciFailureBadges.removeValue(forKey: prURL)
+            scheduleEngineHealthRefresh()
         case .ciRemediationFailed(_, _, _, _, _, let attempt),
              .ciRemediationAbandoned(_, _, _, _, _, let attempt):
             if let attempt { applyRemediationPush(attempt) }
@@ -874,6 +881,7 @@ extension ChatViewModel {
                 exhausted.grantError = prior.grantError
             }
             ciFailureBadges[prURL] = exhausted
+            scheduleEngineHealthRefresh()
         case .attentionItemsForWorkItemList(let workItemID, let items):
             attentionItemsByWorkItemID[workItemID] = items
         case .attentionItemCreated, .attentionItemUpdated, .attentionItemConverted, .deferredScopeAttentionsList:

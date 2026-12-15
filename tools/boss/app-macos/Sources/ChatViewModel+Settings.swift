@@ -16,6 +16,14 @@ extension ChatViewModel {
         engineHealthIssues.filter { $0.kind != EngineHealthIssue.automationPausedKind }
     }
 
+    /// Engine conditions that meet the owner-attention bar. The engine decides
+    /// this (`owner_action_required`); the app only renders the filtered set.
+    /// Context-only conditions stay on cards and in the deliberately opened
+    /// CI & Host Health window.
+    var bannerConditions: [EngineCondition] {
+        engineConditions.filter(\.ownerActionRequired)
+    }
+
     /// Ask the engine for the current per-installation settings
     /// snapshot. Called by the Settings window on appear, and on every
     /// (re)connect (see the `.connected` arm of `handle`) so the pane
@@ -36,6 +44,19 @@ extension ChatViewModel {
     /// without exposing the private `engine` field.
     func refreshEngineHealth() {
         engine.sendGetEngineHealth()
+    }
+
+    /// Re-read engine health after work/CI changes so conditions appear and
+    /// clear with the engine. Debounced because one CI transition can produce
+    /// several invalidations; the engine remains authoritative.
+    func scheduleEngineHealthRefresh() {
+        engineHealthRefreshTask?.cancel()
+        engineHealthRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self, !Task.isCancelled else { return }
+            self.engineHealthRefreshTask = nil
+            self.refreshEngineHealth()
+        }
     }
 
     /// Ask the engine for the current driver traffic split. Called by the
