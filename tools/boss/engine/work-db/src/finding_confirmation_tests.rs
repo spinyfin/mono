@@ -1,7 +1,5 @@
 use super::super::finding_dispositions::tests::{fixture_for_review, fixture_with_revision};
-use super::regression_tests::{
-    dispose_citing, drop_scope_followups, file_scope_record, followups, resume_execution, scope_review_for_pr,
-};
+use super::regression_tests::{dispose_citing, file_scope_record, followups, resume_execution, scope_review_for_pr};
 use super::*;
 use boss_pr_review::{
     RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution,
@@ -765,55 +763,68 @@ fn stall_timeout_review() -> ReviewResult {
 }
 
 #[test]
-fn scope_disposition_files_a_gated_followup_before_any_answer() {
-    let (db, revision, execution, _) = fixture_for_review("eager-followup", &stall_timeout_review());
+fn scope_disposition_does_not_auto_create_an_unclassified_task() {
+    let (db, revision, execution, _) = fixture_for_review("no-eager-followup", &stall_timeout_review());
     dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
 
-    let filed = followups(&db, &revision);
-    assert_eq!(filed.len(), 1);
     assert!(
-        is_tracked_followup(&db.connect().unwrap(), &filed[0]).unwrap(),
-        "{filed:?}"
+        followups(&db, &revision).is_empty(),
+        "scope_disposition without an explicit classified deferral must never auto-create a task"
     );
-    assert!(filed[0].name.contains("Missing stall timeout"), "{}", filed[0].name);
-    assert!(filed[0].description.contains("Track the remaining 159 procedures"));
+    let product_id = query_task(&db.connect().unwrap(), &revision)
+        .unwrap()
+        .unwrap()
+        .product_id;
+    assert!(db.list_candidates(&product_id).unwrap().is_empty());
     assert!(
-        db.list_open_deferred_scope_attentions_for_product(&filed[0].product_id)
+        db.list_open_deferred_scope_attentions_for_product(&product_id)
             .unwrap()
             .is_empty()
     );
 }
 
 #[test]
-fn followup_naming_its_finding_is_linked_whatever_its_wording() {
+fn deferral_naming_its_finding_is_linked_as_a_candidate_without_creating_a_task() {
     let (db, revision, execution, _) = fixture_for_review("marker-link", &stall_timeout_review());
     let declared = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
     dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
 
-    let filed = followups(&db, &revision);
-    assert_eq!(filed.len(), 1, "the declared follow-up is not duplicated: {filed:?}");
-    assert_eq!(filed[0].id, declared);
+    assert!(followups(&db, &revision).is_empty());
+    assert!(declared.starts_with("cand_"), "{declared}");
+    let (records, _, untracked) =
+        resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
+    assert!(untracked.is_empty());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, declared);
 }
 
 #[test]
-fn declaring_a_finding_after_its_disposition_reuses_the_engine_followup() {
+fn declaring_a_finding_after_its_disposition_links_the_classified_record() {
     let (db, revision, execution, _) = fixture_for_review("declare-after", &stall_timeout_review());
     dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-    let engine_filed = followups(&db, &revision).remove(0);
+    assert!(followups(&db, &revision).is_empty());
 
     let declared = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
 
-    assert_eq!(declared, engine_filed.id);
-    assert_eq!(followups(&db, &revision).len(), 1);
+    assert!(declared.starts_with("cand_"), "{declared}");
+    assert!(followups(&db, &revision).is_empty());
+    let (records, _, untracked) =
+        resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
+    assert!(untracked.is_empty());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, declared);
 }
 
-/// `boss propose deferred-scope`, returning the follow-up it applied to.
+/// `boss propose deferred-scope --category later`, returning the candidate id it applied to.
 fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>, summary: &str) -> String {
-    let payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
-        finding: finding.map(str::to_owned),
-        summary: summary.into(),
-        reason: "Split review".into(),
-    })
+    let payload = serde_json::to_string(
+        &boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .maybe_finding(finding)
+            .summary(summary)
+            .reason("Split review")
+            .build(),
+    )
     .unwrap();
     db.submit_worker_proposal(SubmitWorkerProposalInput {
         execution_id: execution,
@@ -826,7 +837,47 @@ fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>
     .expect("deferred_scope proposal must apply")
     .proposal
     .applied_ref
-    .expect("deferred_scope proposal produces a follow-up")
+    .expect("deferred_scope proposal produces a candidate id")
+}
+
+#[test]
+fn classified_routing_off_covers_a_named_finding_without_creating_a_record() {
+    let (db, revision, execution, _) = fixture_for_review("audit-only-cover", &stall_timeout_review());
+    let payload = serde_json::to_string(
+        &boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .finding("C1")
+            .summary("remaining groups")
+            .reason("Split review")
+            .build(),
+    )
+    .unwrap();
+    let applied = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &revision,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &payload,
+                idempotency_key: "audit-only-cover",
+            },
+            crate::ProposalApplyFlags::default().with_deferred_scope_classified_routing(false),
+        )
+        .unwrap()
+        .expect("deferred_scope proposal must apply")
+        .proposal
+        .applied_ref
+        .expect("audit-only apply records the origin");
+    assert_eq!(applied, revision);
+    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    assert!(followups(&db, &revision).is_empty());
+    let (records, _, untracked) =
+        resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
+    assert!(
+        untracked.is_empty(),
+        "audit-only declaration must cover the named finding"
+    );
+    assert!(records.is_empty(), "kill switch off must not invent a candidate or gap");
 }
 
 #[test]
@@ -846,10 +897,10 @@ fn per_finding_scope_card_goes_to_the_coordinator_through_propose_done() {
     for tracked in [true, false] {
         let (db, revision, execution, _) = fixture_for_review("per-item-routing", &stall_timeout_review());
         db.set_bg_coordinator_available(true).unwrap();
-        dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-        if !tracked {
-            drop_scope_followups(&db);
+        if tracked {
+            declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
         }
+        dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
         let question = OperatorQuestion {
             text: "Leave finding C1 (high) out of this PR?".into(),
             answer_type: OperatorAnswerType::multiple_choice(vec![

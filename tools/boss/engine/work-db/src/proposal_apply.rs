@@ -61,10 +61,10 @@ use boss_engine_storage_values::attention_kinds::{
 };
 use boss_protocol::{
     Attention, AttentionGroup, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
-    CreateAttentionInput, CreateAttentionItemInput, DeferredScopeProposalPayload, EffortEscalationProposalPayload,
-    FollowupTaskProposalPayload, PrCreatedProposalPayload, ProposalKind, ReviewBatchMemberRole,
-    ReviewBatchMemberStatus, ReviewBatchStatus, ReviewReportProposalPayload, ReviewVerdictProposalPayload,
-    RunDoneProposalPayload, WaitProposalPayload,
+    CreateAttentionInput, CreateAttentionItemInput, DeferredScopeCategory, DeferredScopeProposalPayload,
+    EffortEscalationProposalPayload, FollowupTaskProposalPayload, PrCreatedProposalPayload, ProposalKind,
+    ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchStatus, ReviewReportProposalPayload,
+    ReviewVerdictProposalPayload, RunDoneProposalPayload, WaitProposalPayload,
 };
 
 /// `work_attention_items.kind` for an `attention` proposal that did not
@@ -248,7 +248,7 @@ pub(super) fn apply_in_transaction(
             execution_id,
             proposal_id,
             payload_json,
-            ctx.flags.major_deferred_scope_owner_gate,
+            ctx.flags,
             ctx.preserved_attentions,
         ),
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
@@ -271,19 +271,7 @@ pub(super) fn apply_in_transaction(
         ProposalKind::ReviewOutcomes => anyhow::bail!("review outcomes require verified submission"),
         ProposalKind::ReviewReport => apply_review_report(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FindingDisposition => {
-            let mut decision =
-                super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)?;
-            // A scope disposition files its follow-up now, so the work is
-            // tracked whether or not anyone answers the decision.
-            if let ApplyDecision::Applied(outcome) = &mut decision {
-                let execution = query_execution(tx, execution_id)?.context("execution missing")?;
-                super::finding_confirmation::ensure_scope_followups_in_tx(
-                    tx,
-                    Some(&mut outcome.pending_events),
-                    &execution.work_item_id,
-                )?;
-            }
-            Ok(decision)
+            super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
         }
         ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx),
         ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
@@ -1072,14 +1060,20 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
     Ok(ApplyOutcome::default())
 }
 
-/// `deferred_scope` proposals auto-apply a gated follow-up work item
-/// (in-transaction, atomic with the proposal row) plus a durable
-/// `[deferred-scope] epoch …: summary="…" reason="…"` audit line appended to
-/// the work item's description (best-effort, after commit — see the module
-/// doc). A proposal naming a review `finding` that already has a follow-up
-/// applies to that one instead of filing a second.
+/// Route a classified `deferred_scope` proposal without creating a work item:
+/// - `later`: stores a candidate in `candidate_tasks` (preserving origin and
+///   review-finding provenance via `deferred-scope:` source keys) and enqueues
+///   background-reviewer `CandidateReview` triage when enabled.
+/// - `blocked`: records a durable `origin_gaps` row (and opens one compact
+///   decision request on the origin when `blocker_kind == OwnerDecision`).
 ///
-/// The payload's fields cannot contain `"` or a newline —
+/// When classified routing is off, the declaration is still recorded as an
+/// audit line on the origin. The independent major-deferral owner gate still
+/// raises qualifying owner questions; otherwise no task, candidate, or gap is created.
+///
+/// A durable `[deferred-scope] epoch …: summary="…" reason="…"` audit line is
+/// appended to the work item's description (best-effort, after commit — see
+/// the module doc). The payload's fields cannot contain `"` or a newline —
 /// `boss_engine_proposal_validation::validate_payload` rejects those for
 /// `deferred_scope` because they would corrupt the quoted, single-line marker.
 fn apply_deferred_scope(
@@ -1087,16 +1081,16 @@ fn apply_deferred_scope(
     execution_id: &str,
     proposal_id: &str,
     payload_json: &str,
-    major_owner_gate_enabled: bool,
+    flags: super::proposals::ProposalApplyFlags,
     preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 ) -> Result<ApplyDecision> {
+    let execution =
+        crate::query_execution(tx, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
+    let mut pending_events = PendingEvents::new();
+
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
-    let marker_line = match payload.finding.as_deref() {
-        Some(finding) => crate::deferred_scope::finding_marker_line(&payload.summary, &payload.reason, finding),
-        None => crate::deferred_scope::marker_line(&payload.summary, &payload.reason),
-    };
-    let mut pending_events = PendingEvents::new();
+    let marker_line = payload.marker_line();
     let item = crate::deferred_scope::DeferredScopeItem {
         marker_line: marker_line.clone(),
         parse_warning: None,
@@ -1104,7 +1098,8 @@ fn apply_deferred_scope(
     let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     let audit_line = crate::deferred_scope::render_audit_line(epoch, &item);
 
-    if major_owner_gate_enabled
+    if flags.major_deferred_scope_owner_gate
+        && payload.category != Some(DeferredScopeCategory::Blocked)
         && payload.finding.is_none()
         && let Some(detection) =
             crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
@@ -1150,23 +1145,142 @@ fn apply_deferred_scope(
         }
     }
 
-    let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
-        Some(existing) => existing,
+    if !flags.deferred_scope_classified_routing {
+        return Ok(ApplyDecision::Applied(
+            ApplyOutcome::builder()
+                .applied_ref(execution.work_item_id)
+                .decision_reason(
+                    "Recorded deferred-scope declaration; classified routing is off so no task, candidate, or origin gap was created",
+                )
+                .post_commit_audit_line(audit_line)
+                .pending_events(pending_events)
+                .build(),
+        ));
+    }
+
+    let (applied_ref, decision_reason) = match payload.category {
         None => {
-            crate::deferred_scope::create_followup_in_tx(
-                tx,
-                Some(&mut pending_events),
-                execution_id,
-                proposal_id,
-                &marker_line,
-            )?
-            .id
+            let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
+                Some(existing) => existing,
+                None => {
+                    crate::deferred_scope::create_followup_in_tx(
+                        tx,
+                        Some(&mut pending_events),
+                        execution_id,
+                        proposal_id,
+                        &marker_line,
+                    )?
+                    .id
+                }
+            };
+            (
+                followup_id,
+                "Recorded as an engine-owned follow-up on the originating item".to_owned(),
+            )
+        }
+        Some(DeferredScopeCategory::Later) => {
+            let trimmed_summary = payload.summary.trim();
+            let name = if trimmed_summary.starts_with("Deferred: ") {
+                crate::workitems::truncate_chars(trimmed_summary, 110)
+            } else {
+                format!("Deferred: {}", crate::workitems::truncate_chars(trimmed_summary, 100))
+            };
+            let finding_line = payload
+                .finding
+                .as_deref()
+                .map(|id| {
+                    format!(
+                        "**Review finding:** `{id}`
+
+"
+                    )
+                })
+                .unwrap_or_default();
+            let description = format!(
+                "{finding_line}**Deferred:** {}
+
+**Reason:** {}
+
+---
+Recorded by execution `{execution_id}` (`{proposal_id}`).
+
+Marker (verbatim):
+
+```
+{marker_line}
+```",
+                payload.summary.trim(),
+                payload.reason.trim(),
+            );
+            let intake = crate::candidate_tasks::CandidateIntake::builder()
+                .source_key(crate::deferred_scope::deferral_candidate_source_key(
+                    proposal_id,
+                    payload.finding.as_deref(),
+                ))
+                .work_item_id(&execution.work_item_id)
+                .name(name)
+                .description(description)
+                .rationale(payload.reason.trim())
+                .build();
+            match crate::candidate_tasks::intake_candidate_in_transaction(tx, &intake)? {
+                crate::candidate_tasks::CandidateIntakeOutcome::Created(id)
+                | crate::candidate_tasks::CandidateIntakeOutcome::Merged(id) => {
+                    if flags.background_coordinator {
+                        crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
+                    }
+                    (
+                        id,
+                        "Stored as an unreviewed candidate for later-work review; no task created".to_owned(),
+                    )
+                }
+                crate::candidate_tasks::CandidateIntakeOutcome::DuplicateTask(id) => (
+                    id.clone(),
+                    format!("Already covered by open task {id}; no new task created"),
+                ),
+                crate::candidate_tasks::CandidateIntakeOutcome::PreviouslyRejected(id) => (
+                    id.clone(),
+                    format!("Matches previously declined candidate {id}; no new task or candidate created"),
+                ),
+            }
+        }
+        Some(DeferredScopeCategory::Blocked) => {
+            let blocker_kind = payload
+                .blocker_kind
+                .context("blocked deferred_scope proposal requires blocker_kind")?;
+            let unblock_condition = payload
+                .unblock_condition
+                .as_deref()
+                .context("blocked deferred_scope proposal requires unblock_condition")?;
+            let intake = crate::origin_gaps::OriginGapIntake::builder()
+                .source_key(format!("deferred-scope:{proposal_id}"))
+                .origin_task_id(&execution.work_item_id)
+                .blocker_kind(blocker_kind)
+                .summary(payload.summary.trim())
+                .reason(payload.reason.trim())
+                .unblock_condition(unblock_condition.trim())
+                .execution_id(execution_id)
+                .proposal_id(proposal_id)
+                .maybe_review_finding_id(payload.finding.clone())
+                .maybe_question(payload.question.clone())
+                .build();
+            let gap = match crate::origin_gaps::record_origin_gap_in_transaction(tx, &intake)? {
+                crate::origin_gaps::OriginGapIntakeOutcome::Recorded(gap)
+                | crate::origin_gaps::OriginGapIntakeOutcome::Existing(gap) => gap,
+            };
+            crate::stage_task_board_change(&mut pending_events, tx, &gap.origin_task_id)?;
+            let reason = if blocker_kind == crate::origin_gaps::BlockerKind::OwnerDecision {
+                "Recorded blocked gap with an owner decision request on the origin; no task created"
+            } else {
+                "Recorded blocked capability gap on the origin; no task created"
+            };
+            (gap.id, reason.to_owned())
         }
     };
 
     Ok(ApplyDecision::Applied(
         ApplyOutcome::builder()
-            .applied_ref(followup_id)
+            .applied_ref(applied_ref)
+            .decision_reason(decision_reason)
             .post_commit_audit_line(audit_line)
             .pending_events(pending_events)
             .build(),

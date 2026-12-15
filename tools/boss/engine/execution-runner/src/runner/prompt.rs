@@ -1143,28 +1143,32 @@ Inspect every proposal's exit code and printed result. Correct malformed argumen
 
 /// Record deliberately undelivered scope through the proposal API.
 pub(crate) fn deferred_scope_directive() -> String {
-    "\n## If you deliver less than the task asks: declare the gap\n\n\
+    "\n## If you deliver less than the task asks: classify and declare the gap\n\n\
      If you consciously decide to narrow scope — implement part of what was asked and \
-     deliberately leave a piece undone (it needs plumbing/data/access this run doesn't have, \
-     it's a genuinely separate concern, etc.) rather than doing it — call `\"$BOSS_BIN\" propose \
-     deferred-scope` once per deferred item, during the run:\n\n\
+     deliberately leave a piece undone rather than doing it — call `\"$BOSS_BIN\" propose \
+     deferred-scope` once per deferred item during the run, with an explicit `--category`:\n\n\
+     - `--category later`: a coherent, worker-executable unit that can run in a later PR. Stored \
+       as a candidate for reviewer triage before any task is created (and gated on this PR's \
+       chain if kept).\n\
+     - `--category blocked`: work this run could not perform because of missing access, \
+       credentials, hardware/environment, an owner-only decision, or another external constraint. \
+       Never creates a task or candidate; requires `--blocker-kind \
+       <access|credentials|hardware-environment|owner-decision|other>` and `--unblock \
+       \"<what unblocks it>\"`. When `--blocker-kind owner-decision`, also attach one compact \
+       structured question (`--question`, `--answer-type <yes-no|multiple-choice>`, and \
+       `--explanation-file`).\n\n\
+     Examples:\n\n\
      ```\n\
-     \"$BOSS_BIN\" propose deferred-scope --summary \"<what you did not deliver>\" --reason \"<why you deferred it>\"\n\
+     \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\"\n\
+     \"$BOSS_BIN\" propose deferred-scope --category blocked --blocker-kind access --unblock \"grant read access to the staging cluster\" --summary \"live staging latency measurement\" --reason \"worker sandbox has no staging cluster access\"\n\
      ```\n\n\
-     Both flags are required. Example:\n\n\
-     ```\n\
-     \"$BOSS_BIN\" propose deferred-scope --summary \"wiring for the third data source\" --reason \"needs a new ingestion pipeline; out of scope for this wiring-only change\"\n\
-     ```\n\n\
-     Submission is synchronous and validated immediately — a malformed call fails right away with \
-     a typed error you can fix and retry, unlike a marker line the engine only reads long after \
-     you've moved on. Do NOT write \"filed as a followup\", \"tracked separately\", or similar in \
-     your PR body or summary as a substitute for calling this — you have no other way to file or \
-     track anything, that sentence would simply be false. `\"$BOSS_BIN\" propose deferred-scope` is the \
-     channel that actually creates a durable record: it is recorded against this task and \
-     surfaced to a human, who decides whether to spin up a followup or accept the gap. This is \
-     distinct from the followups mechanism above, which proposes brand-new out-of-scope work you \
-     noticed — use `\"$BOSS_BIN\" propose deferred-scope` specifically for work the task asked for that \
-     you did not deliver.\n\n\
+     Submission is synchronous and validated immediately — missing `--category` or incomplete \
+     `blocked` fields fail right away with a typed error you can fix and retry. Do NOT write \
+     \"filed as a followup\", \"tracked separately\", or similar in your PR body or summary as a \
+     substitute for calling this — you have no other way to file or track anything, and that \
+     sentence would be false. Use `\"$BOSS_BIN\" propose deferred-scope` specifically for work \
+     the task asked for that you did not deliver (as distinct from `followup-task`, which \
+     proposes brand-new out-of-scope work you noticed).\n\n\
      **The verb is the only sanctioned channel for declaring deferred scope — prose is not \
      enough.** If your PR body, a summary section, or your final response says anything that \
      states or implies narrowed scope — \"deferred\", \"not included in this PR\", \"left for a \

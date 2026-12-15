@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use boss_feature_flags::{FeatureFlagsStore, GATEKEEPER_PICKUP_DEADLINES_FLAG};
-use boss_protocol::{GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS, GatekeeperTriggerKind};
+use boss_protocol::{GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS, GatekeeperEvent, GatekeeperTriggerKind};
 
 use crate::work::{
     FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS, FollowupBacklogProgress, GATEKEEPER_EVALUATION_DEADLINE_SECS,
@@ -183,6 +183,11 @@ pub fn spawn_loop_with_interval(
 
 impl GatekeeperTimeoutSweep {
     /// Whether the feature flag governing `trigger_kind` is enabled.
+    ///
+    /// Ordinary follow-up `candidate_review` events require `candidate_tasks`.
+    /// Use [`Self::is_feature_enabled_for_event`] for a specific event so
+    /// `deferred-scope:` origin reviews stay active on `background_coordinator`
+    /// alone.
     pub fn is_feature_enabled(&self, trigger_kind: boss_protocol::GatekeeperTriggerKind) -> bool {
         match trigger_kind {
             GatekeeperTriggerKind::CandidateReview => {
@@ -196,8 +201,21 @@ impl GatekeeperTimeoutSweep {
         }
     }
 
-    fn is_candidate_review_active(&self) -> bool {
+    /// Per-event flag check. Deferral-origin candidate reviews stay active
+    /// whenever `background_coordinator` is on.
+    pub fn is_feature_enabled_for_event(&self, event: &GatekeeperEvent) -> bool {
+        if crate::work::candidate_review::event_reviews_deferral_origin_candidate(event) {
+            return self.feature_flags.is_enabled("background_coordinator");
+        }
+        self.is_feature_enabled(event.trigger_kind)
+    }
+
+    fn is_ordinary_candidate_review_active(&self) -> bool {
         self.is_feature_enabled(GatekeeperTriggerKind::CandidateReview)
+    }
+
+    fn is_deferral_candidate_review_active(&self) -> bool {
+        self.feature_flags.is_enabled("background_coordinator")
     }
 
     /// Deadline basis, queue bound and evaluation deadline for this pass.
@@ -273,7 +291,21 @@ impl GatekeeperTimeoutSweep {
         } else {
             self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
         }
-        if !self.is_candidate_review_active()
+        if self.is_deferral_candidate_review_active() && !self.is_ordinary_candidate_review_active() {
+            if let Ok(candidate_promoted) = self.work_db.fail_open_ordinary_candidate_review_events()
+                && !candidate_promoted.is_empty()
+            {
+                let promoted_ids: std::collections::HashSet<&str> =
+                    candidate_promoted.iter().map(|s| s.event_id.as_str()).collect();
+                reconciliation
+                    .surviving_queued
+                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
+                reconciliation
+                    .surviving_evaluating
+                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
+                reconciliation.promoted.extend(candidate_promoted);
+            }
+        } else if !self.is_ordinary_candidate_review_active()
             && let Ok(candidate_promoted) = self.work_db.promote_active_candidate_review_events_unavailable()
             && !candidate_promoted.is_empty()
         {
@@ -329,10 +361,14 @@ impl GatekeeperTimeoutSweep {
             {
                 tracing::warn!(%error, "Could not enqueue held deferred scope reviews");
             }
-            if self.is_candidate_review_active()
-                && let Err(error) = self.work_db.enqueue_candidate_reviews()
+            if self.is_ordinary_candidate_review_active() {
+                if let Err(error) = self.work_db.enqueue_candidate_reviews() {
+                    tracing::warn!(%error, "Could not enqueue stored candidate reviews");
+                }
+            } else if self.is_deferral_candidate_review_active()
+                && let Err(error) = self.work_db.enqueue_deferral_origin_candidate_reviews()
             {
-                tracing::warn!(%error, "Could not enqueue stored candidate reviews");
+                tracing::warn!(%error, "Could not enqueue deferred-scope candidate reviews");
             }
             if self.is_feature_enabled(GatekeeperTriggerKind::ProjectPlanReview)
                 && let Err(error) = self.work_db.enqueue_project_plan_reviews()
@@ -370,7 +406,17 @@ impl GatekeeperTimeoutSweep {
                 // open free their slots for the next batch.
                 self.enqueue_followup_backlog(now_epoch, &promoted);
             }
-            if !self.is_candidate_review_active() {
+            if self.is_deferral_candidate_review_active() && !self.is_ordinary_candidate_review_active() {
+                match self.work_db.fail_open_ordinary_candidate_review_events() {
+                    Ok(candidate_promoted) => promoted.extend(candidate_promoted),
+                    Err(err) => {
+                        tracing::error!(
+                            ?err,
+                            "gatekeeper timeout sweep: ordinary candidate-review disabled promotion failed"
+                        );
+                    }
+                }
+            } else if !self.is_ordinary_candidate_review_active() {
                 match self.work_db.promote_active_candidate_review_events_unavailable() {
                     Ok(candidate_promoted) => promoted.extend(candidate_promoted),
                     Err(err) => {
@@ -818,27 +864,19 @@ mod tests {
                 [&origin],
             )
             .unwrap();
-        let outcome = db
-            .submit_worker_proposal_with_apply_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &exec.id,
-                    work_item_id: &origin,
-                    kind: ProposalKind::DeferredScope,
-                    payload_json: r#"{"summary":"parser recovery","reason":"Separate parser change"}"#,
-                    idempotency_key: "deferred-1",
-                },
-                ProposalApplyFlags {
-                    background_coordinator: false,
-                    ..ProposalApplyFlags::default()
-                },
-            )
-            .unwrap()
+        let attention = db
+            .create_attention_item(boss_work_db::CreateAttentionItemInput {
+                execution_id: Some(exec.id.clone()),
+                work_item_id: None,
+                kind: "deferred_scope".into(),
+                status: None,
+                title: "parser recovery".into(),
+                body_markdown: "[deferred-scope] summary=\"parser recovery\" reason=\"Separate parser change\"".into(),
+                resolved_at: None,
+            })
             .unwrap();
-        let followup_id = outcome
-            .proposal
-            .applied_ref
-            .clone()
-            .expect("deferred-scope follow-up id");
+        let (_, followup) = db.create_task_from_deferred_scope_attention(&attention.id).unwrap();
+        let followup_id = followup.id;
 
         let sweep = GatekeeperTimeoutSweep::builder()
             .work_db(db.clone())
@@ -1146,6 +1184,203 @@ mod tests {
         assert_eq!(
             db.get_gatekeeper_event(&q_event).unwrap().unwrap().state,
             GatekeeperEventState::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn deferral_origin_candidate_reviews_stay_active_when_candidate_tasks_is_off() {
+        let (dir, db) = open_db();
+        let db = Arc::new(db);
+        db.set_bg_coordinator_available(true).unwrap();
+        let flags = flags_with_gatekeeper(&dir);
+        flags.set("candidate_tasks", true).unwrap();
+
+        let (q_chore, _q_exec, q_event) = seed_pending_question(&db);
+        let product = load_task(&db, &q_chore).product_id;
+
+        let ordinary_origin = create_active_chore(&db, &product, "Ordinary candidate origin");
+        let ordinary_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(ordinary_origin.clone())
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+        db.start_execution_run(&ordinary_exec.id, "w", "s", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/96' WHERE id = ?1",
+                [&ordinary_origin],
+            )
+            .unwrap();
+        let followup_payload = serde_json::json!({
+            "proposed_name": "Repair widget parser",
+            "proposed_description": "Widget parser drops the final record",
+            "rationale": "Reproduced a dropped record"
+        })
+        .to_string();
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &ordinary_exec.id,
+                work_item_id: &ordinary_origin,
+                kind: ProposalKind::FollowupTask,
+                payload_json: &followup_payload,
+                idempotency_key: "ordinary-cand-1",
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                candidate_tasks: true,
+                ..ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let ordinary_event = db
+            .get_active_gatekeeper_event_for_item(&ordinary_origin)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary_event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
+
+        let deferral_origin = create_active_chore(&db, &product, "Deferral candidate origin");
+        let deferral_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(deferral_origin.clone())
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+        db.start_execution_run(&deferral_exec.id, "w", "s", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/97' WHERE id = ?1",
+                [&deferral_origin],
+            )
+            .unwrap();
+        let later_payload = serde_json::json!({
+            "category": "later",
+            "summary": "Add chunked backpressure tests",
+            "reason": "Separate pass after streaming lands",
+        })
+        .to_string();
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &deferral_exec.id,
+                work_item_id: &deferral_origin,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &later_payload,
+                idempotency_key: "deferral-cand-1",
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                ..ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let deferral_event = db
+            .get_active_gatekeeper_event_for_item(&deferral_origin)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deferral_event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
+
+        let retry_origin = create_active_chore(&db, &product, "Retry deferral origin");
+        let retry_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(retry_origin.clone())
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+        db.start_execution_run(&retry_exec.id, "w", "s", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/98' WHERE id = ?1",
+                [&retry_origin],
+            )
+            .unwrap();
+        let retry_payload = serde_json::json!({
+            "category": "later",
+            "summary": "Split screenshot capture from the merge popover",
+            "reason": "Needs a dedicated visual pass",
+        })
+        .to_string();
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &retry_exec.id,
+                work_item_id: &retry_origin,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &retry_payload,
+                idempotency_key: "deferral-cand-retry",
+            },
+            ProposalApplyFlags::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            db.get_active_gatekeeper_event_for_item(&retry_origin)
+                .unwrap()
+                .is_none()
+        );
+
+        flags.set("candidate_tasks", false).unwrap();
+        let sweep = GatekeeperTimeoutSweep::builder()
+            .work_db(db.clone())
+            .feature_flags(flags)
+            .is_available(Arc::new(|| true))
+            .build();
+        assert!(!sweep.is_feature_enabled(GatekeeperTriggerKind::CandidateReview));
+        assert!(sweep.is_feature_enabled_for_event(&deferral_event));
+        assert!(!sweep.is_feature_enabled_for_event(&ordinary_event));
+        assert_eq!(sweep.run_pass(0).await, 1);
+
+        let ordinary_after = db.get_gatekeeper_event(&ordinary_event.id).unwrap().unwrap();
+        assert_eq!(ordinary_after.state, GatekeeperEventState::Passthrough);
+        assert_eq!(
+            ordinary_after.disposition,
+            Some(GatekeeperDisposition::PassthroughUnavailable)
+        );
+        let deferral_after = db.get_gatekeeper_event(&deferral_event.id).unwrap().unwrap();
+        assert_eq!(deferral_after.state, GatekeeperEventState::Queued);
+        let retry_event = db
+            .get_active_gatekeeper_event_for_item(&retry_origin)
+            .unwrap()
+            .expect("sweep must retry deferred-scope candidate reviews while candidate_tasks is off");
+        assert_eq!(retry_event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
+        assert_eq!(retry_event.state, GatekeeperEventState::Queued);
+        assert_eq!(
+            db.get_gatekeeper_event(&q_event).unwrap().unwrap().state,
+            GatekeeperEventState::Queued
+        );
+
+        let startup = sweep.run_startup_reconciliation(0).await;
+        assert!(
+            startup
+                .surviving_queued
+                .iter()
+                .any(|event| event.id == deferral_event.id),
+            "startup reconciliation must keep deferred-scope reviews queued: {startup:?}"
+        );
+        assert!(
+            !startup
+                .surviving_queued
+                .iter()
+                .any(|event| event.id == ordinary_event.id),
+            "startup reconciliation must not revive ordinary candidate reviews: {startup:?}"
         );
     }
 }

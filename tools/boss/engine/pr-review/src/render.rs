@@ -202,12 +202,14 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          a real disagreement is a rejection. This is the resolution the finding asked for, not a rejection:\n\
          the repo owner must confirm the scope before you finish (the refusal gives the decision command).\n\
          It is accepted only for a finding that lists that resolution;\n\
-         a finding you dispute is still a rejection. The engine files the follow-up for the deferred\n\
-         work itself, so do not file another. To describe that work in your own words, run this\n\
-         BEFORE recording the disposition, naming the finding so the two are linked:\n\
+         a finding you dispute is still a rejection. Recording `scope_disposition` does not\n\
+         auto-create a follow-up task. Declare the deferred work explicitly BEFORE recording the\n\
+         disposition, naming the finding and classifying it as `later` (candidate for reviewer\n\
+         triage) or `blocked` (recorded origin gap or compact decision, no task created):\n\
          \n\
          ```sh\n\
-         \"$BOSS_BIN\" propose deferred-scope --finding <id> --summary \"<what is left>\" --reason \"<why>\"\n\
+         \"$BOSS_BIN\" propose deferred-scope --finding <id> --category later --summary \"<what is left>\" --reason \"<why>\"\n\
+         \"$BOSS_BIN\" propose deferred-scope --finding <id> --category blocked --blocker-kind <access|credentials|hardware-environment|owner-decision|other> --unblock \"<what unblocks it>\" --summary \"<what is blocked>\" --reason \"<why>\"\n\
          ```\n\
          \n",
         origin.describe(),
@@ -1178,7 +1180,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                use separate gates.\n\
              - **Deferred-scope hygiene** *(first-class, explicit check)* — use the Brief conformance comparison against **Task description**, or \
                **Chain-root brief** + **Revision ask**. Check (1) **Undeclared deferral**: requested scope absent from \
-               the diff without an engine-recorded deferred-scope declaration. Authors record deferrals with `propose deferred-scope --summary ... --reason ...`; do not file one yourself; (2) **Misdeclared \
+               the diff without an engine-recorded deferred-scope declaration. Authors record deferrals with `propose deferred-scope --category <later|blocked> ...`; do not file one yourself; (2) **Misdeclared \
                deferral**: PR body, summary or commit prose (\"## Deferred\", \"left for a followup\", \"out of scope \
                for this PR\", \"will address later\") without a matching recorded declaration; prose creates no tracked \
                record; (3) **Rejected declarations**: a refused `propose deferred-scope` call does not record scope. \

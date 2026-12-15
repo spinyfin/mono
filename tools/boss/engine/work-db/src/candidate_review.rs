@@ -269,6 +269,29 @@ fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> 
     Ok(())
 }
 
+/// True when this `candidate_review` event is for a `deferred-scope:` origin
+/// candidate. Ordinary follow-up candidates stay gated on `candidate_tasks`;
+/// deferral-origin reviews stay active on `background_coordinator` alone.
+pub fn event_reviews_deferral_origin_candidate(event: &GatekeeperEvent) -> bool {
+    if event.trigger_kind != GatekeeperTriggerKind::CandidateReview {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&event.original_payload_json) else {
+        return false;
+    };
+    payload
+        .get("origins")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|origins| {
+            origins.iter().any(|origin| {
+                origin
+                    .get("source_key")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(crate::deferred_scope::is_deferral_candidate_source_key)
+            })
+        })
+}
+
 /// Enqueue authenticated review for an unreviewed candidate. Creates no task.
 /// Callers that later classify deferred scope into candidates reuse this path.
 pub fn enqueue_candidate_review_in_transaction(
@@ -366,6 +389,16 @@ impl WorkDb {
     /// Bounded retry of unreviewed candidates whose prior review timed out or
     /// found the coordinator unavailable. Does not park or dispatch origins.
     pub fn enqueue_candidate_reviews(&self) -> Result<()> {
+        self.enqueue_candidate_reviews_filtered(false)
+    }
+
+    /// Retry only `deferred-scope:` origin candidates. Used when
+    /// `background_coordinator` is on and `candidate_tasks` is off.
+    pub fn enqueue_deferral_origin_candidate_reviews(&self) -> Result<()> {
+        self.enqueue_candidate_reviews_filtered(true)
+    }
+
+    fn enqueue_candidate_reviews_filtered(&self, deferral_origin_only: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         file_stalled_review_attentions(&tx)?;
@@ -384,6 +417,16 @@ impl WorkDb {
             tx.commit()?;
             return Ok(());
         }
+        let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);
+        let origin_filter = if deferral_origin_only {
+            "AND EXISTS (
+                 SELECT 1 FROM candidate_origins deferral
+                 WHERE deferral.candidate_id = c.id
+                   AND deferral.source_key LIKE ?3
+             )"
+        } else {
+            ""
+        };
         let ids = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT c.id FROM candidate_tasks c
@@ -399,12 +442,20 @@ impl WorkDb {
                    )
                    AND (e.id IS NULL OR (e.state IN ('passthrough', 'resolved')
                         AND {REVIEW_RETRY_BACKOFF_ELAPSED_SQL}))
+                   {origin_filter}
                  ORDER BY c.created_at, c.id LIMIT ?1"
             ))?;
-            stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+            if deferral_origin_only {
+                stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS, deferral_prefix], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            }
         };
         for id in ids {
             enqueue_candidate_review_in_transaction(&tx, &id, None)?;
@@ -413,6 +464,81 @@ impl WorkDb {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Retire a stored candidate from a scope-disposition "Fix in this PR" answer.
+///
+/// Unreviewed and kept candidates are rejected, their open RAISE card is
+/// withdrawn, and an active review event is resolved. Accepted candidates are
+/// left in place: the card promised a retirement that cannot unwind a task
+/// that already exists.
+pub(crate) fn retire_candidate_review_in_transaction(
+    pending: &mut PendingEvents,
+    tx: &Connection,
+    candidate_id: &str,
+    reason: &str,
+) -> Result<bool> {
+    let Some(candidate) = crate::candidate_tasks::get_candidate_in_tx(tx, candidate_id)? else {
+        return Ok(false);
+    };
+    if candidate.state == "accepted" {
+        return Ok(false);
+    }
+    if !matches!(candidate.state.as_str(), "unreviewed" | "kept") || candidate.closure_reason.is_some() {
+        return Ok(false);
+    }
+    let now = now_string();
+    tx.execute(
+        "UPDATE candidate_tasks
+         SET state = 'rejected', rejection_reason = ?2, rejected_at = ?3, updated_at = ?3
+         WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
+        params![candidate_id, reason, now],
+    )?;
+    let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT r.event_id, r.verdict, q.id
+             FROM candidate_reviews r
+             LEFT JOIN operator_questions q
+               ON q.gatekeeper_event_id = r.event_id
+              AND q.status IN ('open', 'pending_gatekeeper')
+              AND COALESCE(q.question_kind, 'worker') = 'candidate_review'
+             WHERE r.candidate_id = ?1",
+            [candidate_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((event_id, verdict, question_id)) = review {
+        if let Some(qid) = question_id {
+            tx.execute(
+                "UPDATE operator_questions
+                 SET status = 'withdrawn', withdrawn_reason = 'scope_disposition_rejected'
+                 WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+                [qid],
+            )?;
+        }
+        if verdict.as_deref() == Some("RAISE") {
+            tx.execute(
+                "UPDATE candidate_reviews
+                 SET owner_decision = COALESCE(owner_decision, 'DISMISSED'), stalled_at = NULL
+                 WHERE candidate_id = ?1",
+                [candidate_id],
+            )?;
+        }
+        if let Some(event_id) = event_id {
+            tx.execute(
+                "UPDATE gatekeeper_events
+                 SET state = 'resolved', disposition = 'superseded_by_operator',
+                     decision_summary = ?2, resolved_at = ?3
+                 WHERE id = ?1 AND state IN ('queued', 'evaluating')",
+                params![event_id, reason, now],
+            )?;
+        }
+    }
+    if let Some(origin) = live_origin(tx, candidate_id)? {
+        crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin.id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
+        stage_task_board_change(pending, tx, &origin.id)?;
+    }
+    Ok(true)
 }
 
 /// Apply the owner's answer to a RAISE question on the origin. Returns false

@@ -10,13 +10,21 @@
 //! scope against brief scope, so the remainder silently died until an
 //! operator happened to notice weeks later.
 //!
-//! Deferred scope is declared through `boss propose deferred-scope` (applied
-//! by `proposal_apply::apply_deferred_scope`) or recorded as a review finding's
-//! scope disposition. Each declaration is recorded as an engine-owned follow-up
-//! work item, gated on the originating PR merging (see `create_followup_in_tx`),
-//! and held for a recorded background-coordinator verdict before it can run.
-//! A `[deferred-scope]` audit line that defers a review finding names it with
-//! `finding="<id>"`.
+//! Live deferred scope is declared through `boss propose deferred-scope`
+//! (applied by `proposal_apply::apply_deferred_scope`) with a required
+//! explicit classification:
+//! - `later`: coherent, worker-executable later work, stored in
+//!   [`crate::candidate_tasks`] and triaged by [`crate::candidate_review`]
+//!   before any task can be created (retaining unfinished origin-chain gating
+//!   when kept and accepted).
+//! - `blocked`: work prevented here by missing access, credentials,
+//!   hardware/environment, an owner decision, or another external constraint,
+//!   recorded in [`crate::origin_gaps`] (opening one compact decision request
+//!   on the origin for `owner_decision` blockers) without ever creating a work
+//!   item, candidate, or execution.
+//!
+//! Historical deferred-scope follow-ups and `work_attention_items` conversions
+//! (`convert_attention_in_tx`, `migrate_open_attentions`) remain untouched.
 //!
 //! [`detect_deferred_scope_items`] parses those engine-written
 //! `[deferred-scope]` lines back out of stored text (such as work item
@@ -29,8 +37,8 @@
 use anyhow::{Context, Result, bail};
 use boss_engine_utils::quoted_field::extract_quoted;
 use boss_protocol::{
-    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, DeferredScopeProposalPayload, Task, TaskKind,
-    WorkAttentionItem,
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, DeferredScopeBlockerKind, DeferredScopeCategory, Task,
+    TaskKind, WorkAttentionItem,
 };
 use rusqlite::{Connection, params};
 
@@ -39,22 +47,46 @@ pub use boss_engine_storage_values::audit_text::DEFERRED_SCOPE_MARKER;
 
 pub use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND;
 
-/// Collapse whitespace and replace double quotes with single quotes so a
-/// `[deferred-scope]` marker stays a single well-formed line.
-pub(crate) fn sanitize_marker_field(raw: &str) -> String {
-    DeferredScopeProposalPayload::sanitize_marker_field(raw)
+/// Source-key prefix written to `candidate_origins.source_key` for `later`
+/// deferred-scope declarations so candidate acceptance and review-finding
+/// provenance can distinguish deferral candidates from optional follow-ups.
+pub const DEFERRAL_CANDIDATE_SOURCE_PREFIX: &str = "deferred-scope:";
+const DEFERRAL_CANDIDATE_FINDING_SEP: &str = ":finding:";
+
+pub(crate) fn deferral_candidate_source_key(proposal_id: &str, finding_id: Option<&str>) -> String {
+    match finding_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(finding) => {
+            format!("{DEFERRAL_CANDIDATE_SOURCE_PREFIX}{proposal_id}{DEFERRAL_CANDIDATE_FINDING_SEP}{finding}")
+        }
+        None => format!("{DEFERRAL_CANDIDATE_SOURCE_PREFIX}{proposal_id}"),
+    }
 }
 
-/// `[deferred-scope] summary="…" reason="…"` line shared by proposal apply
-/// and scope-disposition follow-ups.
-pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
-    DeferredScopeProposalPayload::format_marker_line(summary, reason, None)
+pub(crate) fn is_deferral_candidate_source_key(source_key: &str) -> bool {
+    source_key.starts_with(DEFERRAL_CANDIDATE_SOURCE_PREFIX)
 }
 
-/// [`marker_line`] for the deferral of one review finding. The `finding`
-/// field is what binds the follow-up to that finding.
+pub(crate) fn deferral_source_proposal_and_finding(source_key: &str) -> Option<(&str, Option<&str>)> {
+    let rest = source_key.strip_prefix(DEFERRAL_CANDIDATE_SOURCE_PREFIX)?;
+    match rest.split_once(DEFERRAL_CANDIDATE_FINDING_SEP) {
+        Some((proposal_id, finding_id)) => Some((proposal_id, Some(finding_id))),
+        None => Some((rest, None)),
+    }
+}
+
+/// Collapse whitespace and strip double quotes so a `[deferred-scope]` marker
+/// stays a single well-formed line.
+pub(crate) use boss_protocol::sanitize_marker_field;
+
+/// Historical marker naming one review finding in legacy test fixtures.
+#[cfg(test)]
 pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
-    DeferredScopeProposalPayload::format_marker_line(summary, reason, Some(finding_id))
+    boss_protocol::DeferredScopeProposalPayload::builder()
+        .summary(summary)
+        .reason(reason)
+        .finding(finding_id)
+        .build()
+        .marker_line()
 }
 
 /// The review finding named by the first `[deferred-scope]` marker in `text`.
@@ -115,23 +147,126 @@ pub fn detect_deferred_scope_items(text: &str) -> Vec<DeferredScopeItem> {
         .collect()
 }
 
-/// `[deferred-scope]` is well-formed when the line carries both a
-/// double-quoted `summary="…"` (what was not delivered) and `reason="…"`
-/// (why it was deferred).
-fn validate_deferred_scope_fields(rest: &str) -> Option<String> {
-    let summary_ok = extract_quoted(rest, "summary").is_some();
-    let reason_ok = extract_quoted(rest, "reason").is_some();
-    if summary_ok && reason_ok {
-        return None;
-    }
+/// Parsed fields of a classified `[deferred-scope]` marker line.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ClassifiedDeferredScopeMarker {
+    pub category: DeferredScopeCategory,
+    pub blocker_kind: Option<DeferredScopeBlockerKind>,
+    pub unblock_condition: Option<String>,
+    pub summary: String,
+    pub reason: String,
+    pub finding: Option<String>,
+}
+
+/// Parse and validate a classified `[deferred-scope]` marker line.
+///
+/// Rejects markers missing `category="later"|"blocked"`, `blocked` markers
+/// missing `blocker_kind="…"` or `unblock="…"`, `later` markers carrying
+/// `blocked`-only fields, or markers missing `summary="…"` / `reason="…"`.
+/// Never guesses a category from `reason`.
+pub fn parse_classified_marker(marker_line: &str) -> std::result::Result<ClassifiedDeferredScopeMarker, String> {
+    let trimmed = marker_line.trim();
+    let rest = trimmed
+        .strip_prefix(DEFERRED_SCOPE_MARKER)
+        .ok_or_else(|| format!("marker must start with `{DEFERRED_SCOPE_MARKER}`"))?;
     let mut problems = Vec::new();
-    if !summary_ok {
-        problems.push("summary= missing or not a double-quoted string");
+    let category = match extract_quoted(rest, "category") {
+        Some(raw) => match raw.parse::<DeferredScopeCategory>() {
+            Ok(cat) => Some(cat),
+            Err(err) => {
+                problems.push(err);
+                None
+            }
+        },
+        None => {
+            problems.push("category= missing (expected `later` or `blocked`)".to_owned());
+            None
+        }
+    };
+    let raw_blocker_kind = extract_quoted(rest, "blocker_kind");
+    let raw_unblock = extract_quoted(rest, "unblock").map(str::trim).filter(|s| !s.is_empty());
+    let (blocker_kind, unblock_condition) = match category {
+        Some(DeferredScopeCategory::Later) => {
+            if raw_blocker_kind.is_some() {
+                problems.push("blocker_kind= is only valid when category=\"blocked\"".to_owned());
+            }
+            if extract_quoted(rest, "unblock").is_some() {
+                problems.push("unblock= is only valid when category=\"blocked\"".to_owned());
+            }
+            (None, None)
+        }
+        Some(DeferredScopeCategory::Blocked) => {
+            let kind = match raw_blocker_kind {
+                Some(raw) => match raw.parse::<DeferredScopeBlockerKind>() {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        problems.push(err);
+                        None
+                    }
+                },
+                None => {
+                    problems.push(
+                        "blocker_kind= missing for category=\"blocked\" (expected access, credentials, hardware_environment, owner_decision, or other)"
+                            .to_owned(),
+                    );
+                    None
+                }
+            };
+            let unblock = match raw_unblock {
+                Some(val) => Some(val.to_owned()),
+                None => {
+                    problems.push("unblock= missing or empty for category=\"blocked\"".to_owned());
+                    None
+                }
+            };
+            (kind, unblock)
+        }
+        None => (None, None),
+    };
+    let summary = match extract_quoted(rest, "summary").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(s.to_owned()),
+        None => {
+            problems.push("summary= missing or not a non-empty double-quoted string".to_owned());
+            None
+        }
+    };
+    let reason = match extract_quoted(rest, "reason").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(r.to_owned()),
+        None => {
+            problems.push("reason= missing or not a non-empty double-quoted string".to_owned());
+            None
+        }
+    };
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
     }
-    if !reason_ok {
-        problems.push("reason= missing or not a double-quoted string");
+    Ok(ClassifiedDeferredScopeMarker {
+        category: category.expect("checked above"),
+        blocker_kind,
+        unblock_condition,
+        summary: summary.expect("checked above"),
+        reason: reason.expect("checked above"),
+        finding: extract_quoted(rest, "finding")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// Historical markers require summary and reason. Markers with a category
+/// additionally satisfy the classified contract, including blocker kind and
+/// unblock condition for blocked declarations.
+fn validate_deferred_scope_fields(rest: &str) -> Option<String> {
+    if !rest.contains("category=") {
+        let missing: Vec<_> = ["summary", "reason"]
+            .into_iter()
+            .filter(|key| extract_quoted(rest, key).is_none_or(|value| value.trim().is_empty()))
+            .map(|key| format!("{key}= missing or empty"))
+            .collect();
+        return (!missing.is_empty()).then(|| missing.join("; "));
     }
-    Some(problems.join("; "))
+    parse_classified_marker(&format!("{DEFERRED_SCOPE_MARKER} {}", rest.trim())).err()
 }
 
 /// Extract `(summary, reason)` from a `[deferred-scope]` marker line's
@@ -165,11 +300,7 @@ pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
     format!("\n{DEFERRED_SCOPE_MARKER} epoch {epoch}: {fields}")
 }
 
-/// Immediately create an engine-owned follow-up work item in the same product
-/// for declared deferred scope: held for triage, gated on the unfinished
-/// originating chain-root item via [`crate::work_dependencies::RELATION_BLOCKS`]
-/// so START preserves the originating PR merge gate, and stamped with
-/// `deferred-scope:<origin_root_id>:<source_id>:<execution_id>:<provenance_id>` provenance.
+/// Create an engine-owned follow-up for an unclassified (legacy) deferral.
 pub(crate) fn create_followup_in_tx(
     conn: &Connection,
     pending: Option<&mut crate::event_publish::PendingEvents>,
@@ -185,6 +316,27 @@ pub(crate) fn create_followup_in_tx(
         marker_line,
         FollowupStart::Live,
     )
+}
+
+pub(crate) fn finding_followup_id(conn: &Connection, execution_id: &str, marker_line: &str) -> Result<Option<String>> {
+    let Some(finding_id) = marker_finding_id(marker_line) else {
+        return Ok(None);
+    };
+    let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
+    let source_id = &execution.work_item_id;
+    let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
+    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:%");
+    let mut stmt = conn.prepare(
+        "SELECT id, description FROM tasks
+         WHERE deleted_at IS NULL AND status != 'archived' AND created_via LIKE ?1",
+    )?;
+    let followups = stmt
+        .query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(followups
+        .into_iter()
+        .find(|(_, description)| marker_finding_id(description).as_deref() == Some(finding_id.as_str()))
+        .map(|(id, _)| id))
 }
 
 /// Create a follow-up with an explicit [`FollowupStart`]. Data migrations pass
@@ -319,29 +471,6 @@ fn create_followup_in_tx_with_start(
     crate::query_task(conn, &new_task.id)?.with_context(|| format!("missing follow-up after insert: {}", new_task.id))
 }
 
-/// The live follow-up the execution's work item already has for the review
-/// finding `marker_line` names, if it names one.
-pub(crate) fn finding_followup_id(conn: &Connection, execution_id: &str, marker_line: &str) -> Result<Option<String>> {
-    let Some(finding_id) = marker_finding_id(marker_line) else {
-        return Ok(None);
-    };
-    let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
-    let source_id = &execution.work_item_id;
-    let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
-    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:%");
-    let mut stmt = conn.prepare(
-        "SELECT id, description FROM tasks
-         WHERE deleted_at IS NULL AND status != 'archived' AND created_via LIKE ?1",
-    )?;
-    let followups = stmt
-        .query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(followups
-        .into_iter()
-        .find(|(_, description)| marker_finding_id(description).as_deref() == Some(finding_id.as_str()))
-        .map(|(id, _)| id))
-}
-
 /// Convert an open `deferred_scope` row in `work_attention_items` into an
 /// engine-owned follow-up work item inside `conn`.
 pub(crate) fn convert_attention_in_tx(
@@ -445,14 +574,41 @@ mod tests {
     #[test]
     fn detects_well_formed_deferred_scope() {
         let text = "Some prose.\n\n\
-                    [deferred-scope] summary=\"wiring for the third data source\" reason=\"needs a new ingestion pipeline\"\n";
+                    [deferred-scope] category=\"later\" summary=\"wiring for the third data source\" reason=\"needs a new ingestion pipeline\"\n";
         let items = detect_deferred_scope_items(text);
         assert_eq!(items.len(), 1);
         assert!(items[0].is_well_formed(), "warning: {:?}", items[0].parse_warning);
         assert_eq!(
             items[0].marker_line,
-            "[deferred-scope] summary=\"wiring for the third data source\" reason=\"needs a new ingestion pipeline\""
+            "[deferred-scope] category=\"later\" summary=\"wiring for the third data source\" reason=\"needs a new ingestion pipeline\""
         );
+    }
+
+    #[test]
+    fn historical_marker_is_well_formed_but_not_classified() {
+        let legacy = "[deferred-scope] summary=\"wiring for the third data source\" reason=\"needs Buildkite access\"";
+        let err = parse_classified_marker(legacy).expect_err("category-less marker must be rejected");
+        assert!(err.contains("category= missing"), "error: {err}");
+
+        let items = detect_deferred_scope_items(legacy);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_well_formed());
+        assert!(items[0].parse_warning.is_none());
+    }
+
+    #[test]
+    fn blocked_marker_requires_blocker_kind_and_unblock_condition() {
+        let missing = "[deferred-scope] category=\"blocked\" summary=\"live check\" reason=\"no credentials\"";
+        let err = parse_classified_marker(missing).expect_err("blocked marker without kind/unblock must fail");
+        assert!(err.contains("blocker_kind="), "error: {err}");
+        assert!(err.contains("unblock="), "error: {err}");
+
+        let valid = "[deferred-scope] category=\"blocked\" blocker_kind=\"credentials\" unblock=\"Provide staging API key\" summary=\"live check\" reason=\"no credentials\" finding=\"C2\"";
+        let parsed = parse_classified_marker(valid).expect("valid blocked marker");
+        assert_eq!(parsed.category, DeferredScopeCategory::Blocked);
+        assert_eq!(parsed.blocker_kind, Some(DeferredScopeBlockerKind::Credentials));
+        assert_eq!(parsed.unblock_condition.as_deref(), Some("Provide staging API key"));
+        assert_eq!(parsed.finding.as_deref(), Some("C2"));
     }
 
     #[test]
@@ -468,13 +624,14 @@ mod tests {
 
     #[test]
     fn missing_reason_only_flags_reason() {
-        let text = "[deferred-scope] summary=\"foo\"\n";
+        let text = "[deferred-scope] category=\"later\" summary=\"foo\"\n";
         let items = detect_deferred_scope_items(text);
         assert_eq!(items.len(), 1);
         assert!(!items[0].is_well_formed());
         let warning = items[0].parse_warning.as_deref().unwrap();
         assert!(warning.contains("reason"));
         assert!(!warning.contains("summary= missing"));
+        assert!(!warning.contains("category= missing"));
     }
 
     #[test]
@@ -538,38 +695,24 @@ mod tests {
     }
 
     #[test]
-    fn legacy_marker_helpers_delegate_to_protocol_formatter_and_roundtrip() {
-        let summary = "  wire \"third\"\n\tdata   source ";
-        let reason = "needs\n\"new\"  pipeline";
-        let finding = "  F-9 \"scope\"\tcheck ";
-
-        let plain = marker_line(summary, reason);
-        let expected_plain = DeferredScopeProposalPayload {
-            finding: None,
-            summary: summary.to_owned(),
-            reason: reason.to_owned(),
+    fn legacy_markers_roundtrip_sanitized_fields_without_warnings() {
+        for finding in [None, Some("  F-9 \"scope\"\tcheck ")] {
+            let marker = boss_protocol::DeferredScopeProposalPayload::builder()
+                .summary("  wire \"third\"\n\tdata   source ")
+                .reason("needs\n\"new\"  pipeline")
+                .maybe_finding(finding)
+                .build()
+                .marker_line();
+            let parsed = detect_deferred_scope_items(&marker);
+            assert_eq!(parsed.len(), 1);
+            assert!(parsed[0].is_well_formed(), "warning: {:?}", parsed[0].parse_warning);
+            let (summary, reason) = summary_and_reason(&parsed[0].marker_line);
+            assert_eq!(summary.as_deref(), Some("wire 'third' data source"));
+            assert_eq!(reason.as_deref(), Some("needs 'new' pipeline"));
+            assert_eq!(
+                marker_finding_id(&parsed[0].marker_line).as_deref(),
+                finding.map(|_| "F-9 'scope' check")
+            );
         }
-        .marker_line();
-        assert_eq!(plain, expected_plain);
-
-        let with_finding = finding_marker_line(summary, reason, finding);
-        let expected_with_finding = DeferredScopeProposalPayload {
-            finding: Some(finding.to_owned()),
-            summary: summary.to_owned(),
-            reason: reason.to_owned(),
-        }
-        .marker_line();
-        assert_eq!(with_finding, expected_with_finding);
-
-        let parsed = detect_deferred_scope_items(&with_finding);
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed[0].is_well_formed(), "warning: {:?}", parsed[0].parse_warning);
-        let (parsed_summary, parsed_reason) = summary_and_reason(&parsed[0].marker_line);
-        assert_eq!(parsed_summary.as_deref(), Some("wire 'third' data source"));
-        assert_eq!(parsed_reason.as_deref(), Some("needs 'new' pipeline"));
-        assert_eq!(
-            marker_finding_id(&parsed[0].marker_line).as_deref(),
-            Some("F-9 'scope' check")
-        );
     }
 }

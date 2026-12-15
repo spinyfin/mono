@@ -18,6 +18,11 @@ pub struct ProposalApplyFlags {
     pub major_deferred_scope_owner_gate: bool,
     #[builder(default = true)]
     pub design_plan_completion_gate: bool,
+    /// Kill switch for classified deferred-scope admission and routing.
+    /// Defaults on to match the registry; off retains the declaration without
+    /// creating a task, candidate, or origin gap.
+    #[builder(default = true)]
+    pub deferred_scope_classified_routing: bool,
 }
 
 impl Default for ProposalApplyFlags {
@@ -54,6 +59,12 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_major_deferred_scope_owner_gate(mut self, enabled: bool) -> Self {
         self.major_deferred_scope_owner_gate = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_deferred_scope_classified_routing(mut self, enabled: bool) -> Self {
+        self.deferred_scope_classified_routing = enabled;
         self
     }
 }

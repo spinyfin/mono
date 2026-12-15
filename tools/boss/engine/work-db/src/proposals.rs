@@ -1652,7 +1652,9 @@ mod tests {
             ProposalKind::Attention => format!(r#"{{"title":"T{i}","body_markdown":"B{i}"}}"#),
             ProposalKind::EffortEscalation => format!(r#"{{"requested_level":"large","reason":"n{i}"}}"#),
             ProposalKind::Blocked => format!(r#"{{"reason":"n{i}"}}"#),
-            ProposalKind::DeferredScope => format!(r#"{{"summary":"S{i}","reason":"n{i}"}}"#),
+            ProposalKind::DeferredScope => {
+                format!(r#"{{"category":"later","summary":"Deferred item {i}","reason":"n{i}"}}"#)
+            }
             ProposalKind::FollowupTask => {
                 format!(r#"{{"proposed_name":"N{i}","proposed_description":"D{i}","rationale":"R{i}"}}"#)
             }
@@ -1840,39 +1842,57 @@ mod tests {
         assert!(item.body_markdown.contains("bazel E0583"));
     }
 
-    /// `deferred_scope` auto-applies both legacy-path effects: an attention
-    /// item (atomic with the proposal row, in the same transaction) plus a
-    /// durable audit line on the work item's description (best-effort,
-    /// appended just after commit — see the module doc on
-    /// `crate::proposal_apply` for why that half can't be atomic too).
+    /// Historical follow-ups do not require a classified marker.
     #[test]
-    fn auto_apply_deferred_scope_files_an_attention_and_appends_the_audit_line() {
+    fn historical_followup_has_no_classification_parse_warning() {
+        let (_dir, db) = open_db();
+        let (execution_id, _) = execution_for_new_chore(&db, "Verify historical followup");
+        let conn = db.connect().unwrap();
+        let task = crate::deferred_scope::create_followup_in_tx(
+            &conn,
+            None,
+            &execution_id,
+            "historical-proposal",
+            "[deferred-scope] summary=\"Additional verification\" reason=\"Needs access\"",
+        )
+        .unwrap();
+        assert!(task.description.contains("Additional verification"));
+        assert!(!task.description.contains("Parse warning"), "{}", task.description);
+    }
+
+    #[test]
+    fn auto_apply_deferred_scope_later_creates_candidate_and_appends_audit_line_without_creating_task() {
         let (_dir, db) = open_db();
         let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");
+        let product_id = match db.get_work_item(&chore_id).unwrap() {
+            boss_protocol::WorkItem::Chore(t) | boss_protocol::WorkItem::Task(t) => t.product_id,
+            other => panic!("expected chore/task, got {other:?}"),
+        };
 
         let outcome = submit(
             &db,
             &execution_id,
             &chore_id,
             ProposalKind::DeferredScope,
-            r#"{"summary":"third data source wiring","reason":"needs a new ingestion pipeline"}"#,
+            r#"{"category":"later","summary":"third data source wiring","reason":"needs a new ingestion pipeline"}"#,
             "key-1",
         )
         .unwrap();
 
         assert_eq!(outcome.proposal.state, ProposalState::Applied);
         let applied_ref = outcome.proposal.applied_ref.unwrap();
-
-        let (boss_protocol::WorkItem::Task(followup) | boss_protocol::WorkItem::Chore(followup)) =
-            db.get_work_item(&applied_ref).unwrap()
-        else {
-            panic!("expected deferred_scope proposal to create a follow-up work item");
-        };
-        assert!(!followup.autostart);
-        assert_eq!(followup.status, boss_protocol::TaskStatus::Todo);
-        assert_eq!(followup.blocked_reason, None);
-        assert!(followup.name.contains("third data source wiring"));
-        assert!(followup.description.contains("needs a new ingestion pipeline"));
+        let candidate = db
+            .get_candidate(&applied_ref)
+            .unwrap()
+            .expect("later deferred_scope must create a stored candidate");
+        assert_eq!(candidate.state, "unreviewed");
+        assert!(candidate.name.contains("third data source wiring"));
+        assert!(candidate.rationale.contains("needs a new ingestion pipeline"));
+        assert_eq!(
+            db.list_tasks(&product_id, None, None, false).unwrap().len(),
+            1,
+            "deferred_scope must never auto-create a task"
+        );
 
         let work_item = db.get_work_item(&chore_id).unwrap();
         let description = match &work_item {
@@ -1880,21 +1900,13 @@ mod tests {
             other => panic!("expected a task/chore work item, got {other:?}"),
         };
         assert!(description.contains("[deferred-scope] epoch"), "{description}");
+        assert!(description.contains(r#"category="later""#), "{description}");
         assert!(
             description.contains(r#"summary="third data source wiring""#),
             "{description}"
         );
-        assert!(
-            description.contains(r#"reason="needs a new ingestion pipeline""#),
-            "{description}"
-        );
     }
 
-    /// The audit line is appended after the transaction commits, and a failure
-    /// to append it is not a failure of the submission: the proposal row and
-    /// its follow-up work item are already durable, so the worker's acknowledgement
-    /// must stand. Here the proposal names a work item that does not exist, so
-    /// the post-commit append cannot succeed.
     #[test]
     fn a_failed_post_commit_audit_append_leaves_the_committed_proposal_standing() {
         let (_dir, db) = open_db();
@@ -1905,7 +1917,7 @@ mod tests {
             &execution_id,
             "task_that_does_not_exist",
             ProposalKind::DeferredScope,
-            r#"{"summary":"third data source wiring","reason":"needs a new ingestion pipeline"}"#,
+            r#"{"category":"later","summary":"third data source wiring","reason":"needs a new ingestion pipeline"}"#,
             "key-1",
         )
         .unwrap();
@@ -1913,8 +1925,8 @@ mod tests {
         assert_eq!(outcome.proposal.state, ProposalState::Applied);
         let applied_ref = outcome.proposal.applied_ref.unwrap();
         assert!(
-            db.get_work_item(&applied_ref).is_ok(),
-            "the follow-up work item committed with the proposal row"
+            db.get_candidate(&applied_ref).unwrap().is_some(),
+            "the candidate committed with the proposal row"
         );
         assert!(
             db.find_worker_proposal_by_idempotency_key(&execution_id, "key-1")
@@ -1981,51 +1993,30 @@ mod tests {
         }
     }
 
-    /// The attention item the applier writes must carry the real,
-    /// verbatim `[deferred-scope] summary="…" reason="…"` marker line — not
-    /// just prose mentioning the summary/reason — because
-    /// `create_task_from_deferred_scope_attention` (the "Create task" UI
-    /// gesture) re-parses `body_markdown` for exactly that marker. Before
-    /// this fix the applier wrote prose only, so this conversion fell back
-    /// to "(summary not parseable — see marker below)" for every
-    /// proposal-filed deferred_scope item.
     #[test]
-    fn deferred_scope_applied_attention_is_convertible_to_a_task_with_the_real_summary_and_reason() {
+    fn auto_apply_deferred_scope_blocked_records_origin_gap_without_creating_task_or_candidate() {
         let (_dir, db) = open_db();
         let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");
+        let product_id = match db.get_work_item(&chore_id).unwrap() {
+            boss_protocol::WorkItem::Chore(t) | boss_protocol::WorkItem::Task(t) => t.product_id,
+            other => panic!("expected chore/task, got {other:?}"),
+        };
 
         let outcome = submit(
             &db,
             &execution_id,
             &chore_id,
             ProposalKind::DeferredScope,
-            r#"{"summary":"third data source wiring","reason":"needs a new ingestion pipeline"}"#,
-            "key-1",
+            r#"{"category":"blocked","blocker_kind":"access","unblock_condition":"Grant Buildkite read access","summary":"live pipeline verification","reason":"worker has no Buildkite credentials"}"#,
+            "key-blocked-1",
         )
         .unwrap();
-        let applied_ref = outcome.proposal.applied_ref.unwrap();
-
-        let (boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) =
-            db.get_work_item(&applied_ref).unwrap()
-        else {
-            panic!("expected applied_ref to be the created follow-up work item");
-        };
-
-        assert!(
-            task.description.contains("third data source wiring"),
-            "{}",
-            task.description
-        );
-        assert!(
-            task.description.contains("needs a new ingestion pipeline"),
-            "{}",
-            task.description
-        );
-        assert!(
-            !task.description.contains("not parseable"),
-            "summary/reason must parse from the applier's marker line: {}",
-            task.description
-        );
+        let gap_id = outcome.proposal.applied_ref.unwrap();
+        let gap = db.origin_gap(&gap_id).unwrap().expect("origin gap recorded");
+        assert_eq!(gap.blocker_kind, crate::origin_gaps::BlockerKind::Access);
+        assert_eq!(gap.unblock_condition, "Grant Buildkite read access");
+        assert!(db.list_candidates(&product_id).unwrap().is_empty());
+        assert_eq!(db.list_tasks(&product_id, None, None, false).unwrap().len(), 1);
     }
 
     /// The returned row must be what a later read sees, not an optimistic
@@ -2154,7 +2145,7 @@ mod tests {
             &execution_id,
             &chore_id,
             ProposalKind::DeferredScope,
-            r#"{"summary":"s","reason":"r"}"#,
+            r#"{"category":"later","summary":"s","reason":"r"}"#,
             "key-other-kind",
         )
         .expect("a different kind has its own budget");
@@ -2321,7 +2312,7 @@ mod tests {
             &execution_id,
             &chore_id,
             ProposalKind::DeferredScope,
-            r#"{"summary":"s","reason":"r"}"#,
+            r#"{"category":"later","summary":"s","reason":"r"}"#,
             "key-d",
         )
         .unwrap();

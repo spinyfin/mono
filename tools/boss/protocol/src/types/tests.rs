@@ -2165,19 +2165,60 @@ fn deferred_scope_blocker_kind_roundtrips_display_and_serde() {
 
 #[test]
 fn deferred_scope_payload_roundtrips() {
-    let payload = DeferredScopeProposalPayload {
-        finding: Some("C1".into()),
-        summary: "wiring for the third data source".into(),
-        reason: "needs a new ingestion pipeline; out of scope for this task".into(),
-    };
-    let raw = serde_json::to_value(&payload).unwrap();
+    let later = DeferredScopeProposalPayload::builder()
+        .category(DeferredScopeCategory::Later)
+        .finding("C1")
+        .summary("wiring for the third data source")
+        .reason("needs a new ingestion pipeline; out of scope for this task")
+        .build();
+    let raw = serde_json::to_value(&later).unwrap();
     let back: DeferredScopeProposalPayload = serde_json::from_value(raw).unwrap();
-    assert_eq!(payload, back);
+    assert_eq!(later, back);
+    assert_eq!(
+        later.marker_line(),
+        "[deferred-scope] category=\"later\" summary=\"wiring for the third data source\" reason=\"needs a new ingestion pipeline; out of scope for this task\" finding=\"C1\""
+    );
+
+    let blocked = DeferredScopeProposalPayload::builder()
+        .category(DeferredScopeCategory::Blocked)
+        .blocker_kind(DeferredScopeBlockerKind::OwnerDecision)
+        .unblock_condition("Repo owner approves using the staging bucket")
+        .summary("live staging bucket verification")
+        .reason("policy choice needed before touching shared bucket")
+        .question(OperatorQuestion {
+            text: "Allow the migration check to write to the shared staging bucket?".into(),
+            answer_type: OperatorAnswerType::YesNo,
+            explanation: "Context:\nStaging verification needs write permission.\nYes:\nUse the shared staging bucket.\nNo:\nSkip live bucket writes.\nRecommendation:\nI recommend Yes because the bucket is isolated.".into(),
+        })
+        .build();
+    let raw = serde_json::to_value(&blocked).unwrap();
+    let back: DeferredScopeProposalPayload = serde_json::from_value(raw).unwrap();
+    assert_eq!(blocked, back);
+    assert!(
+        blocked
+            .marker_line()
+            .contains("category=\"blocked\" blocker_kind=\"owner_decision\"")
+    );
+
+    let missing_category = serde_json::json!({
+        "summary": "s",
+        "reason": "r"
+    });
+    let unclassified: DeferredScopeProposalPayload = serde_json::from_value(missing_category).unwrap();
+    assert_eq!(unclassified.category, None);
+    assert_eq!(
+        unclassified.marker_line(),
+        "[deferred-scope] summary=\"s\" reason=\"r\""
+    );
 }
 
 #[test]
 fn deferred_scope_marker_line_sanitizes_whitespace_and_quotes_and_preserves_finding() {
     let without_finding = DeferredScopeProposalPayload {
+        category: None,
+        blocker_kind: None,
+        question: None,
+        unblock_condition: None,
         finding: None,
         summary: "  wire\t\"third\"\n\ndata   source ".into(),
         reason: "needs \"new\"\ningestion\tpipeline".into(),

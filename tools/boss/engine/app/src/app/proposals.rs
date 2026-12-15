@@ -41,7 +41,8 @@
 use super::*;
 
 use boss_engine_proposal_validation::{
-    ValidatedPayload, select_idempotency_key, validate_payload, validate_project_plan_payload,
+    PayloadValidationOptions, ValidatedPayload, select_idempotency_key, validate_payload_with_options,
+    validate_project_plan_payload,
 };
 use boss_protocol::{
     ProposalErrorCode, ProposalFieldError, ProposalKind, ProposalSubmissionError, WaitProposalPayload,
@@ -460,20 +461,24 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
     // counts therefore costs two round trips — acceptable, since an
     // attribution failure means the session itself is misconfigured, which
     // is both rarer and more urgent than a typo'd field.
-    let validated = match validate_submission_for_execution(&work_db, &caller.execution_id, kind, &payload) {
-        Ok(validated) => validated,
-        Err(field_errors) => {
-            let error = ProposalSubmissionError::validation(field_errors);
-            PROPOSAL_VALIDATION_FAILED.inc(&server_state.metrics);
-            tracing::debug!(
-                execution_id = %caller.execution_id,
-                kind = %kind,
-                fields = ?error.field_errors.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
-                "submit_proposal rejected: payload validation failed",
-            );
-            return send_rejection(&sink, &request_id, error);
-        }
-    };
+    let classified_routing = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG);
+    let validated =
+        match validate_submission_for_execution(&work_db, &caller.execution_id, kind, &payload, classified_routing) {
+            Ok(validated) => validated,
+            Err(field_errors) => {
+                let error = ProposalSubmissionError::validation(field_errors);
+                PROPOSAL_VALIDATION_FAILED.inc(&server_state.metrics);
+                tracing::debug!(
+                    execution_id = %caller.execution_id,
+                    kind = %kind,
+                    fields = ?error.field_errors.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
+                    "submit_proposal rejected: payload validation failed",
+                );
+                return send_rejection(&sink, &request_id, error);
+            }
+        };
 
     // Key policy (blank-as-absent, fresh identity for a keyless wait so
     // re-running renews, content-derived otherwise) is shared with the
@@ -542,9 +547,16 @@ pub(super) fn validate_submission_for_execution(
     execution_id: &str,
     kind: ProposalKind,
     payload: &serde_json::Value,
+    deferred_scope_classified_routing: bool,
 ) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
     if kind != ProposalKind::ProjectPlan {
-        return validate_payload(kind, payload);
+        return validate_payload_with_options(
+            kind,
+            payload,
+            PayloadValidationOptions {
+                deferred_scope_classified_routing,
+            },
+        );
     }
     let context = work_db
         .project_plan_validation_context(execution_id)
@@ -837,6 +849,9 @@ pub(super) async fn submit_for_caller(
                 file_count_small_overage_allowance: file_count_small_overage_allowance_enabled,
                 major_deferred_scope_owner_gate: major_deferred_scope_owner_gate_enabled,
                 design_plan_completion_gate: server_state.feature_flags.is_enabled("design_plan_completion_gate"),
+                deferred_scope_classified_routing: server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
             },
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),

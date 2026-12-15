@@ -219,7 +219,7 @@ impl BgCoordinatorDispatcher {
             .iter()
             .filter(|event| event.state == GatekeeperEventState::Evaluating)
         {
-            if !self.sweep.is_feature_enabled(event.trigger_kind) {
+            if !self.sweep.is_feature_enabled_for_event(event) {
                 self.observer.bind(None);
                 self.promote(&event.id).await?;
                 continue;
@@ -281,7 +281,7 @@ impl BgCoordinatorDispatcher {
             .iter()
             .filter(|event| claim_queued && event.state == GatekeeperEventState::Queued)
         {
-            if !self.sweep.is_feature_enabled(event.trigger_kind) {
+            if !self.sweep.is_feature_enabled_for_event(event) {
                 self.promote(&event.id).await?;
                 continue;
             }

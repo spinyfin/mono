@@ -96,12 +96,18 @@ pub(crate) enum ProposeCommand {
     /// --rationale "observed transient 5xx during this task"`
     FollowupTask(FollowupTaskArgs),
     /// Record scope you consciously decided not to deliver from this run's
-    /// task. Applied synchronously at submission: writes a durable audit
-    /// line on the work item plus an attention.
+    /// task, classified explicitly as `later` work (routed to candidates and
+    /// reviewer triage) or `blocked` here (recorded as an origin gap or one
+    /// compact decision request, never creating a task).
     ///
-    /// Example: `boss propose deferred-scope --summary "wiring for the
-    /// third data source" --reason "needs a new ingestion pipeline"`
-    DeferredScope(DeferredScopeArgs),
+    /// Examples:
+    /// `boss propose deferred-scope --category later --summary "wiring for the
+    /// third data source" --reason "needs a separate ingestion pipeline PR"`
+    /// `boss propose deferred-scope --category blocked --blocker-kind access
+    /// --unblock "Grant Buildkite read access" --summary "live pipeline check"
+    /// --reason "worker sandbox has no Buildkite credentials"`
+    /// Boxed: owner-decision question flags make this variant larger than its siblings.
+    DeferredScope(Box<DeferredScopeArgs>),
     /// File an ad-hoc attention (question or info notice) for the human.
     /// Applied synchronously at submission: writes to the same attention
     /// rows the engine's own detectors write.
@@ -464,10 +470,79 @@ pub(crate) struct BlockedArgs {
     common: IdempotencyArgs,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub(crate) enum DeferredScopeCategoryArg {
+    Later,
+    Blocked,
+}
+
+impl From<DeferredScopeCategoryArg> for boss_protocol::DeferredScopeCategory {
+    fn from(value: DeferredScopeCategoryArg) -> Self {
+        match value {
+            DeferredScopeCategoryArg::Later => Self::Later,
+            DeferredScopeCategoryArg::Blocked => Self::Blocked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub(crate) enum DeferredScopeBlockerKindArg {
+    Access,
+    Credentials,
+    #[value(alias = "hardware_environment", alias = "hardware/environment")]
+    HardwareEnvironment,
+    #[value(alias = "owner_decision")]
+    OwnerDecision,
+    Other,
+}
+
+impl From<DeferredScopeBlockerKindArg> for boss_protocol::DeferredScopeBlockerKind {
+    fn from(value: DeferredScopeBlockerKindArg) -> Self {
+        match value {
+            DeferredScopeBlockerKindArg::Access => Self::Access,
+            DeferredScopeBlockerKindArg::Credentials => Self::Credentials,
+            DeferredScopeBlockerKindArg::HardwareEnvironment => Self::HardwareEnvironment,
+            DeferredScopeBlockerKindArg::OwnerDecision => Self::OwnerDecision,
+            DeferredScopeBlockerKindArg::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+#[group(id = "deferred_scope_explanation_source", multiple = false)]
+struct DeferredScopeExplanationSource {
+    /// Labelled explanation for an `owner-decision` blocker (`Context:`, one
+    /// consequence section per choice button — `Yes:` / `No:` or each
+    /// `--choices` label — `Recommendation:`, and optional `Details:`).
+    #[arg(long, num_args = 1.., value_name = "LINE")]
+    explanation: Vec<String>,
+
+    /// Path to a file containing the labelled explanation, or `-` to read stdin.
+    #[arg(long = "explanation-file", value_name = "PATH")]
+    explanation_file: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Args)]
 pub(crate) struct DeferredScopeArgs {
+    /// Required classification: `later` (coherent, worker-executable later work,
+    /// stored as a candidate for reviewer triage) or `blocked` (prevented here
+    /// by missing access, credentials, hardware/environment, an owner decision,
+    /// or another external constraint; never creates a work item).
+    #[arg(long, value_enum)]
+    category: DeferredScopeCategoryArg,
+
+    /// Structured blocker kind, required when `--category blocked`:
+    /// `access`, `credentials`, `hardware-environment`, `owner-decision`, or `other`.
+    #[arg(long = "blocker-kind", value_enum)]
+    blocker_kind: Option<DeferredScopeBlockerKindArg>,
+
+    /// What external change or action would unblock this work, required when
+    /// `--category blocked`.
+    #[arg(long, alias = "unblock-condition")]
+    unblock: Option<String>,
+
     /// Id of the review finding this deferral answers (for example `C1`), so
-    /// the follow-up is linked to that finding's scope disposition.
+    /// the candidate or origin gap is linked to that finding's scope disposition.
     #[arg(long)]
     finding: Option<String>,
 
@@ -475,10 +550,31 @@ pub(crate) struct DeferredScopeArgs {
     #[arg(long)]
     summary: String,
 
-    /// Why you deferred it (needs plumbing this run doesn't have, it's a
-    /// separate concern, etc.).
+    /// Why you deferred it.
     #[arg(long)]
     reason: String,
+
+    /// Compact one-line decision question for the repo owner, required when
+    /// `--blocker-kind owner-decision` and forbidden otherwise.
+    #[arg(long)]
+    question: Option<String>,
+
+    /// Decision shape for `--blocker-kind owner-decision`: `yes-no` (default
+    /// when `--choices` is omitted) or `multiple-choice`.
+    #[arg(long = "answer-type", value_parser = ["yes-no", "multiple-choice"])]
+    answer_type: Option<String>,
+
+    /// Two to six distinct option labels for a `multiple-choice` owner decision.
+    #[arg(long, num_args = 1.., value_name = "CHOICE")]
+    choices: Vec<String>,
+
+    /// Optional executable dispositions matching `--choices` in order (defaults
+    /// to `resume` per option for origin-gap decisions).
+    #[arg(long, num_args = 1.., value_name = "DISPOSITION")]
+    dispositions: Vec<String>,
+
+    #[command(flatten)]
+    explanation_source: DeferredScopeExplanationSource,
 
     #[command(flatten)]
     common: IdempotencyArgs,
@@ -1140,8 +1236,8 @@ fn render_project_plan(args: &ProjectPlanArgs) -> Result<(), CliError> {
 fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Value, Option<String>), CliError> {
     use boss_protocol::{
         AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
-        DeferredScopeProposalPayload, EffortEscalationProposalPayload, EffortLevel, FollowupTaskProposalPayload,
-        PrCreatedProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload, RunDoneProposalPayload,
+        EffortEscalationProposalPayload, EffortLevel, FollowupTaskProposalPayload, PrCreatedProposalPayload,
+        ReviewReportProposalPayload, ReviewVerdictProposalPayload, RunDoneProposalPayload,
     };
 
     Ok(match command {
@@ -1159,16 +1255,15 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             serde_json::to_value(BlockedProposalPayload { reason: args.reason }).map_err(CliError::internal)?,
             args.common.idempotency_key,
         ),
-        ProposeCommand::DeferredScope(args) => (
-            ProposalKind::DeferredScope,
-            serde_json::to_value(DeferredScopeProposalPayload {
-                finding: args.finding,
-                reason: args.reason,
-                summary: args.summary,
-            })
-            .map_err(CliError::internal)?,
-            args.common.idempotency_key,
-        ),
+        ProposeCommand::DeferredScope(args) => {
+            let idempotency_key = args.common.idempotency_key.clone();
+            let payload = deferred_scope_payload_from_args(*args)?;
+            (
+                ProposalKind::DeferredScope,
+                serde_json::to_value(payload).map_err(CliError::internal)?,
+                idempotency_key,
+            )
+        }
         ProposeCommand::Attention(args) => {
             let body_markdown = resolve_text_or_file("body", args.body, args.body_file)?;
             (
@@ -1411,6 +1506,128 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
     })
 }
 
+fn deferred_scope_payload_from_args(
+    args: DeferredScopeArgs,
+) -> Result<boss_protocol::DeferredScopeProposalPayload, CliError> {
+    use boss_protocol::{
+        DeferredScopeBlockerKind, DeferredScopeCategory, DeferredScopeProposalPayload, OperatorAnswerType,
+        OperatorQuestion,
+    };
+
+    let category = DeferredScopeCategory::from(args.category);
+    let raw_explanation = match (
+        args.explanation_source.explanation.as_slice(),
+        args.explanation_source.explanation_file.as_ref(),
+    ) {
+        ([], None) => None,
+        (lines, None) if lines.len() == 1 && lines[0] == "-" => Some(read_text_path("explanation", Path::new("-"))?),
+        (lines, None) => Some(lines.join("\n")),
+        ([], Some(path)) => Some(read_text_path("explanation", path)?),
+        (_, Some(_)) => unreachable!("clap group multiple = false rules out both explanation flags"),
+    };
+    let has_question_flags = args.question.is_some()
+        || args.answer_type.is_some()
+        || !args.choices.is_empty()
+        || !args.dispositions.is_empty()
+        || raw_explanation.is_some();
+
+    match category {
+        DeferredScopeCategory::Later => {
+            if args.blocker_kind.is_some() || args.unblock.is_some() || has_question_flags {
+                return Err(CliError::usage(
+                    "--blocker-kind, --unblock, and decision-question flags only apply when --category is blocked",
+                ));
+            }
+            Ok(DeferredScopeProposalPayload {
+                category: Some(category),
+                blocker_kind: None,
+                finding: args.finding,
+                question: None,
+                reason: args.reason,
+                summary: args.summary,
+                unblock_condition: None,
+            })
+        }
+        DeferredScopeCategory::Blocked => {
+            let blocker_kind = args.blocker_kind.map(DeferredScopeBlockerKind::from).ok_or_else(|| {
+                CliError::usage(
+                    "--category blocked requires --blocker-kind <access|credentials|hardware-environment|owner-decision|other>",
+                )
+            })?;
+            let unblock = args
+                .unblock
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::usage("--category blocked requires --unblock \"<what would unblock it>\""))?;
+
+            let question = if blocker_kind == DeferredScopeBlockerKind::OwnerDecision {
+                let text = args
+                    .question
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CliError::usage(
+                            "--blocker-kind owner-decision requires --question and --explanation (or --explanation-file)",
+                        )
+                    })?;
+                let explanation = raw_explanation.ok_or_else(|| {
+                    CliError::usage("--blocker-kind owner-decision requires --explanation or --explanation-file")
+                })?;
+                let effective_kind = match (args.answer_type.as_deref(), args.choices.is_empty()) {
+                    (Some(kind), _) => kind,
+                    (None, true) => "yes-no",
+                    (None, false) => "multiple-choice",
+                };
+                let answer_type = match effective_kind {
+                    "yes-no" => {
+                        if !args.choices.is_empty() || !args.dispositions.is_empty() {
+                            return Err(CliError::usage(
+                                "--choices and --dispositions only apply to --answer-type multiple-choice",
+                            ));
+                        }
+                        OperatorAnswerType::YesNo
+                    }
+                    "multiple-choice" => {
+                        let dispositions = if args.dispositions.is_empty() {
+                            vec!["resume".to_owned(); args.choices.len()]
+                        } else {
+                            args.dispositions.clone()
+                        };
+                        let options = worker_choice_options(&args.choices, &dispositions, &[], &[])?;
+                        OperatorAnswerType::multiple_choice(options)
+                    }
+                    other => return Err(CliError::usage(format!("unsupported --answer-type `{other}`"))),
+                };
+                let built = OperatorQuestion {
+                    text,
+                    answer_type,
+                    explanation,
+                };
+                boss_protocol::validate_gatekeeper_card(&built).map_err(CliError::usage)?;
+                built.validate_no_cli_instructions().map_err(CliError::usage)?;
+                Some(built)
+            } else {
+                if has_question_flags {
+                    return Err(CliError::usage(
+                        "decision-question flags (--question, --answer-type, --choices, --explanation) only apply when --blocker-kind is owner-decision",
+                    ));
+                }
+                None
+            };
+
+            Ok(DeferredScopeProposalPayload {
+                category: Some(category),
+                blocker_kind: Some(blocker_kind),
+                finding: args.finding,
+                question,
+                reason: args.reason,
+                summary: args.summary,
+                unblock_condition: Some(unblock),
+            })
+        }
+    }
+}
+
 pub(crate) fn read_queue_ci_evidence(
     path: Option<PathBuf>,
 ) -> Result<Option<boss_protocol::QueueCiEvidence>, CliError> {
@@ -1424,6 +1641,61 @@ pub(crate) fn read_queue_ci_evidence(
 /// Assemble the blocked declaration's question from its flags. clap has
 /// already enforced which flags must travel together; what it cannot express
 /// is that the two question shapes exclude each other's flags.
+fn worker_choice_options(
+    choices: &[String],
+    dispositions: &[String],
+    choice_addendums: &[String],
+    choice_targets: &[String],
+) -> Result<Vec<boss_protocol::OperatorChoiceOption>, CliError> {
+    if dispositions.len() != choices.len() {
+        return Err(CliError::usage(format!(
+            "--dispositions count ({}) must match --choices count ({})",
+            dispositions.len(),
+            choices.len()
+        )));
+    }
+    if !choice_addendums.is_empty() && choice_addendums.len() != choices.len() {
+        return Err(CliError::usage(format!(
+            "--choice-addendums count ({}) must match --choices count ({})",
+            choice_addendums.len(),
+            choices.len()
+        )));
+    }
+    if !choice_targets.is_empty() && choice_targets.len() != choices.len() {
+        return Err(CliError::usage(format!(
+            "--choice-targets count ({}) must match --choices count ({})",
+            choice_targets.len(),
+            choices.len()
+        )));
+    }
+    let mut options = Vec::with_capacity(choices.len());
+    for (idx, (raw_label, raw_disposition)) in choices.iter().zip(dispositions).enumerate() {
+        let disposition = raw_disposition
+            .trim()
+            .parse::<boss_protocol::ChoiceDisposition>()
+            .map_err(|message| CliError::usage(format!("--dispositions: {message}")))?;
+        let addendum = choice_addendums
+            .get(idx)
+            .map(|raw| raw.trim())
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(str::to_owned);
+        let target = choice_targets
+            .get(idx)
+            .map(|raw| raw.trim())
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(str::to_owned);
+        options.push(boss_protocol::OperatorChoiceOption {
+            disposition,
+            label: raw_label.trim().to_owned(),
+            addendum,
+            target,
+        });
+    }
+    boss_protocol::OperatorAnswerType::validate_worker_options(&options)
+        .map_err(|message| CliError::usage(format!("--choices: {message}")))?;
+    Ok(options)
+}
+
 fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protocol::OperatorQuestion>, CliError> {
     let question = args.question.clone();
     let answer_type = args.answer_type.as_deref();
@@ -1506,52 +1778,7 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
             ))
         }
         Some("multiple-choice") => {
-            if dispositions.len() != choices.len() {
-                return Err(CliError::usage(format!(
-                    "--dispositions count ({}) must match --choices count ({})",
-                    dispositions.len(),
-                    choices.len()
-                )));
-            }
-            if !choice_addendums.is_empty() && choice_addendums.len() != choices.len() {
-                return Err(CliError::usage(format!(
-                    "--choice-addendums count ({}) must match --choices count ({})",
-                    choice_addendums.len(),
-                    choices.len()
-                )));
-            }
-            if !choice_targets.is_empty() && choice_targets.len() != choices.len() {
-                return Err(CliError::usage(format!(
-                    "--choice-targets count ({}) must match --choices count ({})",
-                    choice_targets.len(),
-                    choices.len()
-                )));
-            }
-            let mut options = Vec::with_capacity(choices.len());
-            for (idx, (raw_label, raw_disposition)) in choices.into_iter().zip(dispositions).enumerate() {
-                let disposition = raw_disposition
-                    .trim()
-                    .parse::<boss_protocol::ChoiceDisposition>()
-                    .map_err(|message| CliError::usage(format!("--dispositions: {message}")))?;
-                let addendum = choice_addendums
-                    .get(idx)
-                    .map(|raw| raw.trim())
-                    .filter(|trimmed| !trimmed.is_empty())
-                    .map(str::to_owned);
-                let target = choice_targets
-                    .get(idx)
-                    .map(|raw| raw.trim())
-                    .filter(|trimmed| !trimmed.is_empty())
-                    .map(str::to_owned);
-                options.push(boss_protocol::OperatorChoiceOption {
-                    disposition,
-                    label: raw_label.trim().to_owned(),
-                    addendum,
-                    target,
-                });
-            }
-            boss_protocol::OperatorAnswerType::validate_worker_options(&options)
-                .map_err(|message| CliError::usage(format!("--choices: {message}")))?;
+            let options = worker_choice_options(&choices, &dispositions, &choice_addendums, &choice_targets)?;
             Ok(question.map(|text| boss_protocol::OperatorQuestion {
                 text,
                 answer_type: boss_protocol::OperatorAnswerType::multiple_choice(options),
@@ -1897,9 +2124,18 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::EffortEscalation, "requested_level") => Some("--level"),
         (ProposalKind::EffortEscalation, "reason") => Some("--reason"),
         (ProposalKind::Blocked, "reason") => Some("--reason"),
+        (ProposalKind::DeferredScope, "category") => Some("--category"),
+        (ProposalKind::DeferredScope, "blocker_kind") => Some("--blocker-kind"),
+        (ProposalKind::DeferredScope, "unblock_condition") => Some("--unblock"),
         (ProposalKind::DeferredScope, "finding") => Some("--finding"),
         (ProposalKind::DeferredScope, "summary") => Some("--summary"),
         (ProposalKind::DeferredScope, "reason") => Some("--reason"),
+        (ProposalKind::DeferredScope, "question" | "question.text") => Some("--question"),
+        (ProposalKind::DeferredScope, "question.answer_type.kind") => Some("--answer-type"),
+        (ProposalKind::DeferredScope, "question.answer_type.choices" | "question.answer_type.options") => {
+            Some("--choices")
+        }
+        (ProposalKind::DeferredScope, "question.explanation") => Some("--explanation / --explanation-file"),
         (ProposalKind::FollowupTask, "proposed_name") => Some("--name"),
         (ProposalKind::FollowupTask, "proposed_description") => Some("--description / --description-file"),
         (ProposalKind::FollowupTask, "rationale") => Some("--rationale"),

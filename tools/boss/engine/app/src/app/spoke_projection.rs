@@ -340,10 +340,14 @@ impl ObservationApplier for ServerApplier {
         };
         // Re-validate with the hub's own validators. The spoke validated too,
         // but a spoke's word is not what the hub applies.
-        let validated = match validate_submission_for_execution(&state.work_db, execution_id, kind, payload) {
-            Ok(validated) => validated,
-            Err(fields) => return Proposed::Decided(rejected(&ProposalSubmissionError::validation(fields))),
-        };
+        let classified_routing = state
+            .feature_flags
+            .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG);
+        let validated =
+            match validate_submission_for_execution(&state.work_db, execution_id, kind, payload, classified_routing) {
+                Ok(validated) => validated,
+                Err(fields) => return Proposed::Decided(rejected(&ProposalSubmissionError::validation(fields))),
+            };
         if !key_is_acceptable(execution_id, kind, &validated.canonical_json, key) {
             return Proposed::Decided(Decision::refused("the idempotency key is not one a worker may use"));
         }

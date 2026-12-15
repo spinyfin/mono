@@ -8,12 +8,12 @@ use super::*;
 #[tokio::test]
 async fn deferred_scope_proposal_records_once_even_when_transcript_repeats_the_marker() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
         kind: ProposalKind::DeferredScope,
-        payload_json: r#"{"summary":"notifications wiring","reason":"needs new data plumbing, not just wiring"}"#,
+        payload_json: r#"{"category":"later","summary":"notifications wiring","reason":"needs new data plumbing, not just wiring"}"#,
         idempotency_key: "key-1",
     })
     .unwrap()
@@ -22,7 +22,7 @@ async fn deferred_scope_proposal_records_once_even_when_transcript_repeats_the_m
         &db,
         workspace.path(),
         &execution_id,
-        "[deferred-scope] summary=\"notifications wiring\" reason=\"needs new data plumbing, not just wiring\"\n",
+        "[deferred-scope] category=\"later\" summary=\"notifications wiring\" reason=\"needs new data plumbing, not just wiring\"\n",
     );
 
     let detector = StubPrDetector::ok(None);
@@ -39,10 +39,12 @@ async fn deferred_scope_proposal_records_once_even_when_transcript_repeats_the_m
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
+    assert_eq!(followups, 0, "later deferred-scope proposals never auto-create tasks");
+    let candidates = db.list_candidates(&product_id).unwrap();
     assert_eq!(
-        followups, 1,
-        "the proposal's synchronous apply already created the follow-up; a leftover \
-         transcript marker must not create another",
+        candidates.len(),
+        1,
+        "the proposal's synchronous apply created one candidate; a leftover transcript marker must not create another"
     );
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(

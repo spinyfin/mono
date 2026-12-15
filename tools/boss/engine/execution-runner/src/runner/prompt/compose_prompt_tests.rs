@@ -1930,8 +1930,12 @@ fn deferred_scope_directive_present_for_chore_implementation() {
             .build(),
     );
     assert!(
-        prompt.contains("propose deferred-scope --summary \"<what you did not deliver>\""),
-        "chore_implementation prompt must teach the deferred-scope proposal:\n{prompt}",
+        prompt.contains("propose deferred-scope --category later --summary"),
+        "chore_implementation prompt must teach the classified deferred-scope proposal:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("propose deferred-scope --category blocked --blocker-kind"),
+        "chore_implementation prompt must teach blocked deferred-scope classification:\n{prompt}",
     );
     assert!(
         prompt.contains("filed as a followup"),
@@ -1962,8 +1966,8 @@ fn deferred_scope_directive_teaches_boss_propose_verb_with_proposal_guidance() {
             .build(),
     );
     assert!(
-        prompt.contains("\"$BOSS_BIN\" propose deferred-scope --summary"),
-        "proposal guidance: the prompt must teach the deferred-scope verb with a worked example:\n{prompt}",
+        prompt.contains("\"$BOSS_BIN\" propose deferred-scope --category later --summary"),
+        "proposal guidance: the prompt must teach the classified deferred-scope verb with a worked example:\n{prompt}",
     );
     assert!(
         !prompt.contains("[deferred-scope] summary="),
@@ -1984,8 +1988,8 @@ fn deferred_scope_directive_present_for_revision_implementation() {
             .build(),
     );
     assert!(
-        prompt.contains("propose deferred-scope --summary \"<what you did not deliver>\""),
-        "revision_implementation prompt must teach the deferred-scope proposal:\n{prompt}",
+        prompt.contains("propose deferred-scope --category later --summary"),
+        "revision_implementation prompt must teach the classified deferred-scope proposal:\n{prompt}",
     );
 }
 
@@ -2005,8 +2009,8 @@ fn deferred_scope_directive_teaches_boss_propose_verb_with_proposal_guidance_for
             .build(),
     );
     assert!(
-        prompt.contains("\"$BOSS_BIN\" propose deferred-scope --summary"),
-        "revision prompt, proposal guidance: must teach the deferred-scope verb with a worked example:\n{prompt}",
+        prompt.contains("\"$BOSS_BIN\" propose deferred-scope --category later --summary"),
+        "revision prompt, proposal guidance: must teach the classified deferred-scope verb with a worked example:\n{prompt}",
     );
     assert!(
         !prompt.contains("[deferred-scope] summary="),

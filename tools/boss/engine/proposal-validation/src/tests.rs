@@ -47,7 +47,9 @@ fn valid_payload_for(kind: ProposalKind) -> Value {
         ProposalKind::Attention => json!({"title": "Check this", "body_markdown": "Body."}),
         ProposalKind::EffortEscalation => json!({"requested_level": "large", "reason": "multi-subsystem"}),
         ProposalKind::Blocked => json!({"reason": "bazel E0583 survives clean --expunge"}),
-        ProposalKind::DeferredScope => json!({"summary": "third data source", "reason": "needs a pipeline"}),
+        ProposalKind::DeferredScope => {
+            json!({"category": "later", "summary": "third data source", "reason": "needs a pipeline"})
+        }
         ProposalKind::FollowupTask => json!({
             "proposed_name": "Add retry to the X client",
             "proposed_description": "Bounded retry with jitter.",
@@ -488,13 +490,13 @@ fn attention_accepts_a_non_reserved_attention_kind() {
 fn deferred_scope_rejects_a_double_quote_in_summary_or_reason() {
     let errors = errs(
         ProposalKind::DeferredScope,
-        json!({"summary": "has \"quotes\" in it", "reason": "r"}),
+        json!({"category": "later", "summary": "has \"quotes\" in it", "reason": "r"}),
     );
     assert!(message_for(&errors, "summary").contains("double-quote"), "{errors:?}");
 
     let errors = errs(
         ProposalKind::DeferredScope,
-        json!({"summary": "s", "reason": "has \"quotes\" in it"}),
+        json!({"category": "later", "summary": "s", "reason": "has \"quotes\" in it"}),
     );
     assert!(message_for(&errors, "reason").contains("double-quote"), "{errors:?}");
 }
@@ -503,9 +505,128 @@ fn deferred_scope_rejects_a_double_quote_in_summary_or_reason() {
 fn deferred_scope_rejects_an_embedded_newline_in_summary_or_reason() {
     let errors = errs(
         ProposalKind::DeferredScope,
-        json!({"summary": "line one\nline two", "reason": "r"}),
+        json!({"category": "later", "summary": "line one\nline two", "reason": "r"}),
     );
     assert!(message_for(&errors, "summary").contains("newline"), "{errors:?}");
+}
+
+#[test]
+fn deferred_scope_requires_explicit_category_and_validates_blocked_fields() {
+    let missing_category = errs(
+        ProposalKind::DeferredScope,
+        json!({"summary": "s", "reason": "needs access"}),
+    );
+    assert!(message_for(&missing_category, "category").contains("missing"));
+
+    let unknown_category = errs(
+        ProposalKind::DeferredScope,
+        json!({"category": "maybe", "summary": "s", "reason": "r"}),
+    );
+    assert!(
+        message_for(&unknown_category, "category").contains("expected one of: later, blocked"),
+        "{unknown_category:?}"
+    );
+
+    let later_with_blocker = errs(
+        ProposalKind::DeferredScope,
+        json!({
+            "category": "later",
+            "blocker_kind": "access",
+            "unblock_condition": "grant host access",
+            "summary": "s",
+            "reason": "r"
+        }),
+    );
+    assert!(message_for(&later_with_blocker, "blocker_kind").contains("blocked"));
+    assert!(message_for(&later_with_blocker, "unblock_condition").contains("blocked"));
+
+    let blocked_missing_details = errs(
+        ProposalKind::DeferredScope,
+        json!({"category": "blocked", "summary": "s", "reason": "r"}),
+    );
+    assert!(message_for(&blocked_missing_details, "blocker_kind").contains("missing"));
+    assert!(message_for(&blocked_missing_details, "unblock_condition").contains("missing"));
+
+    let capability_canonical = ok(
+        ProposalKind::DeferredScope,
+        json!({
+            "category": "blocked",
+            "blocker_kind": "hardware/environment",
+            "unblock_condition": "Run on a physical macOS GUI session",
+            "summary": "verify live restart window interrupt",
+            "reason": "headless worker has no GUI session"
+        }),
+    );
+    let parsed: DeferredScopeProposalPayload = serde_json::from_str(&capability_canonical).unwrap();
+    assert_eq!(parsed.category, Some(DeferredScopeCategory::Blocked));
+    assert_eq!(parsed.blocker_kind, Some(DeferredScopeBlockerKind::HardwareEnvironment));
+
+    let capability_with_question = errs(
+        ProposalKind::DeferredScope,
+        json!({
+            "category": "blocked",
+            "blocker_kind": "access",
+            "unblock_condition": "Grant Buildkite read access",
+            "summary": "s",
+            "reason": "r",
+            "question": {
+                "text": "Grant access?",
+                "answer_type": {"kind": "yes_no"},
+                "explanation": "Context:\nNeeds access.\nYes:\nGrant.\nNo:\nSkip.\nRecommendation:\nYes."
+            }
+        }),
+    );
+    assert!(message_for(&capability_with_question, "question").contains("owner_decision"));
+
+    let owner_decision_missing_question = errs(
+        ProposalKind::DeferredScope,
+        json!({
+            "category": "blocked",
+            "blocker_kind": "owner_decision",
+            "unblock_condition": "Repo owner selects the retention policy",
+            "summary": "s",
+            "reason": "r"
+        }),
+    );
+    assert!(message_for(&owner_decision_missing_question, "question").contains("missing"));
+
+    let owner_decision_valid = ok(
+        ProposalKind::DeferredScope,
+        json!({
+            "category": "blocked",
+            "blocker_kind": "owner_decision",
+            "unblock_condition": "Repo owner selects whether staging writes are permitted",
+            "summary": "staging bucket verification",
+            "reason": "requires policy choice",
+            "question": {
+                "text": "Allow staging bucket verification to write sample objects?",
+                "answer_type": {"kind": "yes_no"},
+                "explanation": "Context:\nVerification needs permission to write sample objects.\nYes:\nWrite to staging.\nNo:\nKeep read-only checks only.\nRecommendation:\nI recommend Yes because staging is isolated."
+            }
+        }),
+    );
+    let parsed_decision: DeferredScopeProposalPayload = serde_json::from_str(&owner_decision_valid).unwrap();
+    assert!(parsed_decision.question.is_some());
+}
+
+#[test]
+fn deferred_scope_without_category_is_accepted_when_classified_routing_is_off() {
+    let canonical = validate_payload_with_options(
+        ProposalKind::DeferredScope,
+        &json!({"summary": "historical remainder", "reason": "legacy marker", "finding": "C1"}),
+        PayloadValidationOptions {
+            deferred_scope_classified_routing: false,
+        },
+    )
+    .expect("unclassified payload must be accepted when the kill switch is off")
+    .canonical_json;
+    let parsed: DeferredScopeProposalPayload = serde_json::from_str(&canonical).unwrap();
+    assert_eq!(parsed.summary, "historical remainder");
+    assert_eq!(parsed.reason, "legacy marker");
+    assert_eq!(parsed.finding.as_deref(), Some("C1"));
+
+    let errors = errs(ProposalKind::DeferredScope, json!({"summary": "s", "reason": "r"}));
+    assert!(message_for(&errors, "category").contains("missing"));
 }
 
 // ── Rate caps ───────────────────────────────────────────────────────────────
