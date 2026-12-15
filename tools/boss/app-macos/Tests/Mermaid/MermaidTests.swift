@@ -32,7 +32,33 @@ final class MermaidTests: XCTestCase {
         try await assertDiagramFits(web)
     }
 
+    func testDiagramFitsWithVerticalScrollbar() async throws {
+        let renderer = MermaidRenderer()
+        let web = renderer.makeWebView()
+        web.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "diagram") }
+        renderer.render(source: Self.designFlow, dark: false)
+        try await wait { renderer.ready || renderer.error != nil }
+        XCTAssertNil(renderer.error)
+        _ = try await web.evaluateJavaScript("""
+            document.head.insertAdjacentHTML('beforeend',
+                '<style>#viewport::-webkit-scrollbar { width: 17px; height: 17px; }</style>');
+            document.getElementById('viewport').style.overflowY = 'scroll';
+            window.zoomDiagram(1);
+            """)
+        try await assertDiagramFits(web)
+    }
+
     private func assertDiagramFits(_ web: WKWebView) async throws {
+        // Wait for the host width and its scrollbar gutter to reach the web content.
+        try await wait {
+            try await web.evaluateJavaScript("""
+                (() => {
+                    const v = document.getElementById('viewport');
+                    return v.scrollWidth <= v.clientWidth + 1;
+                })()
+                """) as? Bool == true
+        }
         let metrics = try await web.evaluateJavaScript("""
             (() => {
                 const s = document.querySelector('#diagram svg');
@@ -223,7 +249,7 @@ final class MermaidTests: XCTestCase {
         XCTAssertEqual(renderer.error, "The bundled diagram renderer is unavailable.")
     }
 
-    func testResizeUsesOffsetWidthAndIgnoresSameWidthCallbacks() async throws {
+    func testResizeUsesClientWidthAndIgnoresSameWidthCallbacks() async throws {
         let renderer = MermaidRenderer()
         let web = renderer.makeWebView()
         web.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
@@ -234,14 +260,14 @@ final class MermaidTests: XCTestCase {
 
         let rawInitialWidth = try await web.evaluateJavaScript("document.querySelector('svg').getBoundingClientRect().width") as? Double
         let initialWidth = try XCTUnwrap(rawInitialWidth)
-        // Changing height alone keeps offsetWidth unchanged and should not alter SVG width.
+        // Changing height alone keeps clientWidth unchanged and should not alter SVG width.
         web.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
         try await Task.sleep(for: .milliseconds(100))
         let rawSameWidth = try await web.evaluateJavaScript("document.querySelector('svg').getBoundingClientRect().width") as? Double
         let sameWidthAfterHeightChange = try XCTUnwrap(rawSameWidth)
         XCTAssertEqual(sameWidthAfterHeightChange, initialWidth, accuracy: 0.5)
 
-        // Changing width updates the SVG width via offsetWidth.
+        // Changing width updates the SVG width via clientWidth.
         web.frame = NSRect(x: 0, y: 0, width: 320, height: 300)
         try await wait {
             let width = try await web.evaluateJavaScript(

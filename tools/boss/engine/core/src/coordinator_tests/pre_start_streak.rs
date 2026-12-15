@@ -403,6 +403,38 @@ fn spawn_driver_resolution_covers_guides_pools_and_ordinary_workers() {
 }
 
 #[test]
+fn requeued_execution_on_ordinary_worker_ignores_stale_launched_driver() {
+    let (_dir, db, product) = review_guide_db();
+    let coordinator = coordinator_failing_first(&db, 0);
+    let chore = create_test_chore(&db, product, "requeued ci remediation");
+    db.reconcile_product_executions(&chore.product_id).unwrap();
+    let execution = db.list_executions(Some(&chore.id)).unwrap().remove(0);
+
+    // Simulate a previously launched execution re-queued in place (whose frozen
+    // launch driver/model remain on the row) after the live pin changed.
+    db.record_execution_launch_config(&execution.id, "claude", "claude-sonnet-4-6", None)
+        .unwrap();
+    db.set_product_default_driver(&chore.product_id, Some("codex")).unwrap();
+
+    assert_eq!(
+        coordinator
+            .resolve_spawn_driver_for_test(&execution, "worker-1")
+            .unwrap()
+            .as_deref(),
+        Some("codex"),
+        "ordinary worker slots must resolve the live driver rather than a stale launched driver"
+    );
+    assert_eq!(
+        coordinator
+            .resolve_spawn_driver_for_test(&execution, "auto-worker-1")
+            .unwrap()
+            .as_deref(),
+        Some("claude"),
+        "automation-pool slots continue to honour a frozen launched driver"
+    );
+}
+
+#[test]
 fn batch_requested_driver_takes_precedence_over_pool_driver() {
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());

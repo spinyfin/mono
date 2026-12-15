@@ -20,7 +20,7 @@ function report(error = "") {
 function resize() {
   const svg = diagram.querySelector("svg");
   if (!svg || !naturalWidth) return;
-  const viewportWidth = viewport.offsetWidth;
+  const viewportWidth = viewport.clientWidth;
   lastViewportWidth = viewportWidth;
   const width =
     Math.min(naturalWidth, Math.max(1, viewportWidth - 16), (584 * naturalWidth) / naturalHeight) *
@@ -36,7 +36,7 @@ window.zoomDiagram = (value) => {
   viewport.scrollTo(0, 0);
 };
 new ResizeObserver(() => {
-  if (viewport.offsetWidth === lastViewportWidth) return;
+  if (viewport.clientWidth === lastViewportWidth) return;
   resize();
 }).observe(viewport);
 

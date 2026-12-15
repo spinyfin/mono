@@ -2745,3 +2745,50 @@ fn automation_triage_spawn_resolves_the_cheap_tier_on_each_allocated_driver() {
         assert_eq!(cfg.reasoning, Some(ReasoningMode::Standard), "{slug}");
     }
 }
+
+#[test]
+fn automation_triage_spawn_restores_pinned_pool_and_omits_effort_when_kill_switch_off() {
+    let registry = crate::driver::DriverRegistry::default();
+    let product = boss_protocol::Product::builder()
+        .id("prod_1")
+        .name("P")
+        .slug("p")
+        .description("")
+        .status("active")
+        .created_at("1")
+        .updated_at("1")
+        .build();
+    let work_item = WorkItem::Product(product);
+    let execution = WorkExecution::builder()
+        .id("exec_1")
+        .work_item_id("auto_1")
+        .kind(ExecutionKind::AutomationTriage)
+        .status(boss_protocol::ExecutionStatus::Ready)
+        .repo_remote_url("https://github.com/org/repo.git")
+        .created_at("1")
+        .build();
+    let pool_policy = pool_dispatch_policy_for_worker_id_with("auto-worker-1", false);
+    assert!(
+        pool_policy.is_some(),
+        "kill switch off must restore the automation pool pin"
+    );
+    let params = MainPoolSpawnParams::builder()
+        .execution(&execution)
+        .work_item(&work_item)
+        .maybe_pool_policy(pool_policy)
+        .maybe_allocated_driver(Some("codex"))
+        .unpin_automation_triage(false)
+        .build();
+    let cfg = resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap();
+    assert_eq!(cfg.driver, boss_protocol::DRIVER_SLUG_CLAUDE);
+    let claude_strong = (registry
+        .get(boss_protocol::DRIVER_SLUG_CLAUDE)
+        .unwrap()
+        .descriptor()
+        .model_menu
+        .model_for_reasoning)(ReasoningMode::Investigation);
+    assert_eq!(cfg.model, claude_strong);
+    assert_eq!(cfg.effort_level, None);
+    assert_eq!(cfg.effort_value, None);
+    assert_eq!(cfg.reasoning, None);
+}
