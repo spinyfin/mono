@@ -1,8 +1,8 @@
 use super::stored_plan_tests::{plan_entry, store_project_plan_with_review};
 use super::*;
 use boss_protocol::{
-    AddDependencyInput, DependencyDirection, GatekeeperOutcome, GatekeeperResolution, ListDependenciesInput,
-    ProjectPlan, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, WorkItem,
+    AddDependencyInput, CreateInvestigationInput, DependencyDirection, GatekeeperOutcome, GatekeeperResolution,
+    ListDependenciesInput, ProjectPlan, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, WorkItem,
 };
 
 struct OfflineSteps {
@@ -80,12 +80,11 @@ async fn approved_plan_materialises_five_rows_beside_existing_prerequisites_and_
         let db = open();
         let (product, project, design) = seed(&db);
         let investigation = db
-            .create_task(
-                CreateTaskInput::builder()
+            .create_investigation(
+                CreateInvestigationInput::builder()
                     .product_id(product.clone())
                     .project_id(project.clone())
                     .name("Diagnose worker completion")
-                    .kind(TaskKind::Investigation)
                     .build(),
             )
             .unwrap();
