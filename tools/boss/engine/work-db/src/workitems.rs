@@ -120,7 +120,7 @@ pub fn insert_attention_item_row(conn: &Connection, input: &CreateAttentionItemI
 /// create the open `kind` item for `work_item_id` or re-raise and refresh the
 /// existing one's title and body.
 pub(crate) fn upsert_refreshing_work_item_attention_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     work_item_id: &str,
     kind: &str,
     title: &str,

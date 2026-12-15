@@ -200,6 +200,11 @@ declare_attention_kinds! {
          decision (spin up a followup, or accept the gap) with its own verb, \
          `resolve_deferred_scope_attention`.";
 
+    /// Later work stays visible on its origin while candidate acceptance is unavailable.
+    DEFERRED_SCOPE_CANDIDATE_NOTICE = "deferred_scope_candidate_notice",
+        ClearedBy::ProducerReconciles,
+        "Candidate transitions refresh the origin notice; it clears when no pending deferral remains.";
+
     /// `work_attention_items.kind` filed once when a held deferred-scope item
     /// cannot be reviewed: retries are exhausted, the origin finished without
     /// a pull request, the originating PR stayed unreadable, or no review

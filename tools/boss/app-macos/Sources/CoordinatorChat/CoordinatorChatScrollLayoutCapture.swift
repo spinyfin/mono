@@ -143,12 +143,12 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func recordRestingGeometry() {
-            guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            guard !follow.isUserScrollInProgress, !isLiveScrolling, let geometry = currentGeometry else { return }
             follow.geometryChanged(geometry)
         }
 
         private func recordClipBounds() {
-            guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            guard !follow.isUserScrollInProgress, !isLiveScrolling, let geometry = currentGeometry else { return }
             follow.clipBoundsChanged(geometry)
         }
 

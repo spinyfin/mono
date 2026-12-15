@@ -78,8 +78,7 @@ pub(crate) fn deferral_source_proposal_and_finding(source_key: &str) -> Option<(
 /// stays a single well-formed line.
 pub(crate) use boss_protocol::sanitize_marker_field;
 
-/// Historical marker naming one review finding in legacy test fixtures.
-#[cfg(test)]
+/// Audit marker naming one owner-accepted review finding.
 pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
     boss_protocol::DeferredScopeProposalPayload::builder()
         .summary(summary)

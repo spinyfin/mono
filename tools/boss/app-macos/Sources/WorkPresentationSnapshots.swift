@@ -91,7 +91,7 @@ struct WorkSidebarSnapshot: Equatable {
         counts = model.sidebarCounts
         selectedProjectIDs = model.selectedProjectFilterIDs
         archivingProjectIDs = model.archivingProjectIDs
-        attentionItems = model.selectedProductOpenAttentionItems
+        attentionItems = model.selectedProductOpenAttentionItems.filter { $0.kind != "deferred_scope_candidate_notice" }
         isConnected = model.isConnected
         editorialControlsEnabled = model.isEditorialControlsEnabled
         choresOnly = model.filterToChoresOnly

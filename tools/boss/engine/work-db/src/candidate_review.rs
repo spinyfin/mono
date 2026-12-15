@@ -474,19 +474,95 @@ impl WorkDb {
 /// Retire a stored candidate from a scope-disposition "Fix in this PR" answer.
 ///
 /// Unreviewed and kept candidates are rejected, their open RAISE card is
-/// withdrawn, and an active review event is resolved. Accepted candidates are
+/// withdrawn, and an active review event is resolved. A shared candidate loses
+/// only the rejecting chain's origins and remains live for its other origins.
+/// Accepted candidates are
 /// left in place: the card promised a retirement that cannot unwind a task
 /// that already exists.
 pub(crate) fn retire_candidate_review_in_transaction(
     pending: &mut PendingEvents,
     tx: &Connection,
     candidate_id: &str,
+    work_item_id: &str,
     reason: &str,
 ) -> Result<bool> {
-    reject_candidate_in_transaction(pending, tx, candidate_id, reason, "scope_disposition_rejected")
+    let Some(candidate) = crate::candidate_tasks::get_candidate_in_tx(tx, candidate_id)? else {
+        return Ok(false);
+    };
+    if candidate.state == "accepted" {
+        return Ok(false);
+    }
+    if !matches!(candidate.state.as_str(), "unreviewed" | "kept") || candidate.closure_reason.is_some() {
+        return Ok(false);
+    }
+    let root = crate::chain_helpers::chain_root(tx, work_item_id)?;
+    let origins = crate::candidate_tasks::candidate_origins_in_tx(tx, candidate_id)?;
+    if !origins.iter().any(|origin| origin.chain_root_id == root) {
+        return Ok(false);
+    }
+    let shared = origins.iter().any(|origin| origin.chain_root_id != root);
+    let now = now_string();
+    if shared {
+        tx.execute(
+            "DELETE FROM candidate_origins WHERE candidate_id = ?1 AND chain_root_id = ?2",
+            params![candidate_id, root],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE candidate_tasks
+             SET state = 'rejected', rejection_reason = ?2, rejected_at = ?3, updated_at = ?3
+             WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
+            params![candidate_id, reason, now],
+        )?;
+    }
+    let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT r.event_id, r.verdict, q.id
+             FROM candidate_reviews r
+             LEFT JOIN gatekeeper_events e ON e.id = r.event_id
+             LEFT JOIN operator_questions q
+               ON q.gatekeeper_event_id = r.event_id
+              AND q.status IN ('open', 'pending_gatekeeper')
+              AND COALESCE(q.question_kind, 'worker') = 'candidate_review'
+             WHERE r.candidate_id = ?1
+               AND (?2 = 0 OR (r.owner_decision IS NULL AND e.work_item_id IN (
+                   SELECT value FROM json_each(?3)
+               )))",
+            params![
+                candidate_id,
+                shared,
+                serde_json::to_string(
+                    &origins
+                        .iter()
+                        .filter(|origin| origin.chain_root_id == root)
+                        .map(|origin| &origin.work_item_id)
+                        .collect::<Vec<_>>()
+                )?
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some(review) = review {
+        finish_review_event_in_transaction(tx, candidate_id, review, reason, "scope_disposition_rejected")?;
+        if shared {
+            tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [candidate_id])?;
+        }
+    }
+    for origin in origins {
+        if !shared || origin.chain_root_id == root {
+            crate::dispatch_helpers::resolve_attention_kind_in_tx(
+                tx,
+                &origin.work_item_id,
+                CANDIDATE_REVIEW_STALLED_ATTENTION_KIND,
+            )?;
+        }
+        crate::deferred_scope_tracking::refresh_notice(tx, &origin.work_item_id)?;
+        stage_task_board_change(pending, tx, &origin.work_item_id)?;
+    }
+    Ok(true)
 }
 
-/// Shared rejection path for scope retirement and an owner's direct decision.
+/// Reject a candidate globally after an owner's direct decision.
 pub(crate) fn reject_candidate_in_transaction(
     pending: &mut PendingEvents,
     tx: &Connection,
@@ -511,6 +587,7 @@ pub(crate) fn reject_candidate_in_transaction(
         params![candidate_id, reason, now],
     )?;
     finish_candidate_review_in_transaction(pending, tx, candidate_id, reason, withdrawn_reason)?;
+    crate::deferred_scope_tracking::refresh_candidate_notices(tx, candidate_id)?;
     Ok(true)
 }
 
@@ -522,7 +599,6 @@ pub(crate) fn finish_candidate_review_in_transaction(
     reason: &str,
     withdrawn_reason: &str,
 ) -> Result<()> {
-    let now = now_string();
     let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT r.event_id, r.verdict, q.id
@@ -536,36 +612,48 @@ pub(crate) fn finish_candidate_review_in_transaction(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((event_id, verdict, question_id)) = review {
-        if let Some(qid) = question_id {
-            tx.execute(
-                "UPDATE operator_questions
-                 SET status = 'withdrawn', withdrawn_reason = ?2
-                 WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
-                params![qid, withdrawn_reason],
-            )?;
-        }
-        if verdict.as_deref() == Some("RAISE") {
-            tx.execute(
-                "UPDATE candidate_reviews
-                 SET owner_decision = COALESCE(owner_decision, 'DISMISSED'), stalled_at = NULL
-                 WHERE candidate_id = ?1",
-                [candidate_id],
-            )?;
-        }
-        if let Some(event_id) = event_id {
-            tx.execute(
-                "UPDATE gatekeeper_events
-                 SET state = 'resolved', disposition = 'superseded_by_operator',
-                     decision_summary = ?2, resolved_at = ?3
-                 WHERE id = ?1 AND state IN ('queued', 'evaluating')",
-                params![event_id, reason, now],
-            )?;
-        }
+    if let Some(review) = review {
+        finish_review_event_in_transaction(tx, candidate_id, review, reason, withdrawn_reason)?;
     }
     if let Some(origin) = live_origin(tx, candidate_id)? {
         crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin.id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
         stage_task_board_change(pending, tx, &origin.id)?;
+    }
+    Ok(())
+}
+
+fn finish_review_event_in_transaction(
+    tx: &Connection,
+    candidate_id: &str,
+    (event_id, verdict, question_id): (Option<String>, Option<String>, Option<String>),
+    reason: &str,
+    withdrawn_reason: &str,
+) -> Result<()> {
+    let now = now_string();
+    if let Some(qid) = question_id {
+        tx.execute(
+            "UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = ?2
+             WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+            params![qid, withdrawn_reason],
+        )?;
+    }
+    if verdict.as_deref() == Some("RAISE") {
+        tx.execute(
+            "UPDATE candidate_reviews
+             SET owner_decision = COALESCE(owner_decision, 'DISMISSED'), stalled_at = NULL
+             WHERE candidate_id = ?1",
+            [candidate_id],
+        )?;
+    }
+    if let Some(event_id) = event_id {
+        tx.execute(
+            "UPDATE gatekeeper_events
+             SET state = 'resolved', disposition = 'superseded_by_operator',
+                 decision_summary = ?2, resolved_at = ?3
+             WHERE id = ?1 AND state IN ('queued', 'evaluating')",
+            params![event_id, reason, now],
+        )?;
     }
     Ok(())
 }
@@ -648,6 +736,7 @@ pub(crate) fn answer_raise_in_tx(
         )?;
         None
     };
+    crate::deferred_scope_tracking::refresh_candidate_notices(tx, &candidate_id)?;
     stage_task_board_change(pending, tx, &origin_id)?;
     Ok(RaiseAnswerOutcome::Handled { created_task_id })
 }
@@ -823,6 +912,7 @@ pub(crate) fn resolve_in_tx(
             now
         ],
     )?;
+    crate::deferred_scope_tracking::refresh_candidate_notices(tx, &candidate.id)?;
     stage_task_board_change(pending, tx, &event.work_item_id)?;
     Ok((
         if question_id.is_some() {

@@ -14,8 +14,21 @@ import SwiftUI
 final class CoordinatorChatFollowState {
     private(set) var pinVersion = 0
     private(set) var isFollowing = true
+    /// Observed, coalesced user-scroll state for rendering.
+    ///
+    /// AppKit delivers a mouse-wheel burst as one live-scroll session, but
+    /// SwiftUI can commit an interacting/idle phase pair for every wheel
+    /// event once the events arrive far enough apart (for example on a loaded
+    /// CI worker). Views must not invalidate on that phase jitter, so the
+    /// observed flag changes once at the start of a burst and once after the
+    /// burst has been quiet for `userScrollEndGrace`.
     private(set) var isUserScrolling = false
     @ObservationIgnored private(set) var repinnedFromUnpinned = false
+    /// Synchronous user-scroll state used by the intent state machine.
+    ///
+    /// This stays independent of the coalesced observation state above so
+    /// geometry and phase callbacks always reason about the current gesture.
+    @ObservationIgnored private(set) var isUserScrollInProgress = false
     // Pixel offsets and estimated row heights only feed the intent state
     // machine. They are not observed, so a layout pass does not invalidate
     // views that read isFollowing or isUserScrolling.
@@ -26,12 +39,20 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored private var liveScrollGeometry: CoordinatorChatScrollGeometry?
     @ObservationIgnored private var isNativeLiveScrolling = false
     @ObservationIgnored private var sawPrePhaseClipJump = false
+    @ObservationIgnored private var userScrollEndWork: DispatchWorkItem?
+
+    /// Quiet interval after the last non-idle phase before the observed
+    /// user-scroll state returns to false. Long enough to span a complete
+    /// mouse-wheel burst delivered as separate interacting/idle pairs on a
+    /// loaded main thread, short enough that a genuinely new gesture starts
+    /// its own session.
+    private static let userScrollEndGrace: TimeInterval = 1.0
 
     @ObservationIgnored private var catchUpScheduled = false
     @ObservationIgnored private var pendingScroll: (@MainActor () -> Void)?
 
     var shouldFollowLayout: Bool {
-        isFollowing && !isUserScrolling && !isNativeLiveScrolling
+        isFollowing && !isUserScrollInProgress && !isNativeLiveScrolling
     }
 
     func trace(_ event: @autoclosure () -> String) {
@@ -57,7 +78,7 @@ final class CoordinatorChatFollowState {
     func setNativeLiveScrolling(_ active: Bool) {
         let wasActive = isNativeLiveScrolling
         isNativeLiveScrolling = active
-        if wasActive, !active, !isUserScrolling {
+        if wasActive, !active, !isUserScrollInProgress {
             nonUserBaseline = geometry
             liveScrollGeometry = nil
             sawPrePhaseClipJump = false
@@ -82,7 +103,7 @@ final class CoordinatorChatFollowState {
         isNativeLiveScrolling = false
         sawPrePhaseClipJump = false
         let userScrolling = phase == .interacting || phase == .decelerating
-        if userScrolling, !isUserScrolling {
+        if userScrolling, !isUserScrollInProgress {
             if let nonUserBaseline {
                 geometry = nonUserBaseline
             }
@@ -105,7 +126,7 @@ final class CoordinatorChatFollowState {
     func clipBoundsChanged(_ next: CoordinatorChatScrollGeometry) {
         trace("clip next=\(next.offsetY) bottom=\(next.bottomOffset)")
         defer { geometry = next }
-        guard !isUserScrolling else { return }
+        guard !isUserScrollInProgress else { return }
         guard let baseline = nonUserBaseline else {
             nonUserBaseline = next
             return
@@ -132,7 +153,7 @@ final class CoordinatorChatFollowState {
 
     func geometryChanged(_ next: CoordinatorChatScrollGeometry) {
         trace("geometry next=\(next) previous=\(String(describing: geometry))")
-        guard isUserScrolling else {
+        guard isUserScrollInProgress else {
             defer { geometry = next }
             // Preserve the resting baseline if a user scroll moves the clip
             // view upward before SwiftUI delivers its phase transition.
@@ -200,9 +221,9 @@ final class CoordinatorChatFollowState {
 
     func nativeLiveScrolled(_ next: CoordinatorChatScrollGeometry) {
         trace("native next=\(next)")
-        let reference = isUserScrolling ? geometry : (liveScrollGeometry ?? nonUserBaseline ?? geometry)
+        let reference = isUserScrollInProgress ? geometry : (liveScrollGeometry ?? nonUserBaseline ?? geometry)
         geometry = next
-        if !isUserScrolling { liveScrollGeometry = next }
+        if !isUserScrollInProgress { liveScrollGeometry = next }
         guard let previous = reference,
               previous.hasSameViewport(as: next),
               previous.offsetY != next.offsetY else { return }
@@ -217,7 +238,31 @@ final class CoordinatorChatFollowState {
     }
 
     private func setUserScrolling(_ value: Bool) {
+        guard isUserScrollInProgress != value else { return }
+        isUserScrollInProgress = value
+        userScrollEndWork?.cancel()
+        userScrollEndWork = nil
+        if value {
+            updateObservedUserScrolling(true)
+            return
+        }
+        // Coalesce the observed end of the gesture. A discrete wheel burst can
+        // arrive as many interacting/idle pairs; only the burst's start and
+        // its quiet end should invalidate views.
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.userScrollEndWork = nil
+                self.updateObservedUserScrolling(false)
+            }
+        }
+        userScrollEndWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.userScrollEndGrace, execute: work)
+    }
+
+    private func updateObservedUserScrolling(_ value: Bool) {
         guard isUserScrolling != value else { return }
+        trace("userScrolling -> \(value)")
         renderProbe?.followStateUpdates += 1
         isUserScrolling = value
     }
