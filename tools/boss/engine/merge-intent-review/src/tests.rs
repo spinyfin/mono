@@ -1566,3 +1566,67 @@ async fn remediation_loader_ignores_patchless_generated_lockfiles_only() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn remediation_loader_fetches_current_main_for_move_only_shifted_base() {
+    struct MoveFetcher {
+        requests: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl source::SourceFetcher for MoveFetcher {
+        async fn metadata(&self, _: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
+            Ok(metadata())
+        }
+
+        async fn compare(&self, _: &str, base: &str, head: &str) -> Result<serde_json::Value, SourceError> {
+            self.requests.lock().unwrap().push((base.into(), head.into()));
+            let value = match head {
+                "approved" => diff(
+                    "base_old",
+                    "@@ -10,5 +10,6 @@\n if cond {\n+    guard();\n     a();\n } else {\n     b();\n }",
+                ),
+                "repaired" => diff(
+                    "pinned-main",
+                    "@@ -30,5 +30,6 @@\n if cond {\n     a();\n } else {\n+    guard();\n     b();\n }",
+                ),
+                "pinned-main" => {
+                    let main_patch = format!(
+                        "@@ -1,2 +1,22 @@\n top\n{}\n bottom",
+                        (1..=20)
+                            .map(|i| format!("+main_line_{i}();"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    diff("base_old", &main_patch)
+                }
+                other => panic!("unexpected head {other}"),
+            };
+            Ok(value)
+        }
+    }
+
+    let fetcher = MoveFetcher {
+        requests: Mutex::new(vec![]),
+    };
+    let result = remediation_diff::load_remediation_diff_with(&fetcher, "url", "approved", "repaired")
+        .await
+        .unwrap();
+    assert!(
+        fetcher
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(b, h)| b == "base_old" && h == "pinned-main"),
+        "load_remediation_diff_with must fetch current_main whenever merge bases differ"
+    );
+    assert_eq!(result.changed_files, vec!["src/feature.rs".to_owned()]);
+    assert!(
+        result.files.iter().any(|f| f.path == "src/feature.rs" && !f.whole_file),
+        "with current_main loaded, move-only shifted-base diff must have precise spans: {result:?}"
+    );
+    assert!(result.contains_finding("src/feature.rs", Some("L34")));
+    assert!(result.contains_finding("src/feature.rs", Some("L31")));
+    assert!(!result.contains_finding("src/feature.rs", Some("L80")));
+}
