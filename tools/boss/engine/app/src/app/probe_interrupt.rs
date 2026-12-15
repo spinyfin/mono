@@ -423,6 +423,10 @@ async fn interrupt_and_confirm(
 ) -> Result<(ProbeInterruptOutcome, u8), InterruptFailure> {
     if let Some(control) = server_state.boundary_control_for_run(run_id) {
         refuse_if_write_transport_not_ready(server_state, run_id)?;
+        let probe_delivery_fix = server_state.kiro_probe_delivery_enabled();
+        if probe_delivery_fix && control.input_ready().unwrap_or(false) {
+            return Ok((ProbeInterruptOutcome::NotNeeded, 0));
+        }
         let min_window = server_state
             .pane_input_driver(run_id)
             .ok()
@@ -430,7 +434,11 @@ async fn interrupt_and_confirm(
             .map_or(budget.minimum_window, |p| {
                 p.worst_case_duration() + Duration::from_secs(1)
             });
-        let settled = control.interrupt_settled().unwrap_or(false);
+        let settled = if probe_delivery_fix {
+            control.input_ready().unwrap_or(false)
+        } else {
+            control.interrupt_settled().unwrap_or(false)
+        };
         if !settled && budget.deadline.saturating_duration_since(tokio::time::Instant::now()) < min_window {
             return Err(InterruptFailure {
                 outcome: ProbeInterruptOutcome::DeadlineExceeded,
@@ -441,7 +449,7 @@ async fn interrupt_and_confirm(
             });
         }
         return server_state
-            .interrupt_at_native_boundary_with_budget(run_id, control.as_ref(), Some(budget))
+            .interrupt_at_native_boundary_for_probe(run_id, control.as_ref(), budget)
             .await
             .map(|(_, attempts)| {
                 (
@@ -453,16 +461,19 @@ async fn interrupt_and_confirm(
                     attempts,
                 )
             })
-            .map_err(|error| InterruptFailure {
-                outcome: ProbeInterruptOutcome::Failed,
-                attempts: server_state
-                    .pane_input_driver(run_id)
-                    .ok()
-                    .and_then(|d| d.interrupt_plan())
-                    .map_or(0, |p| p.max_attempts),
-                detail: error.to_string(),
-                worker_gone: false,
-                deadline_exceeded: matches!(error, super::pane_ops::InterruptPaneError::DeadlineExceeded),
+            .map_err(|(attempts, error)| {
+                let worker_gone = matches!(error, super::pane_ops::InterruptPaneError::UnknownRun);
+                InterruptFailure {
+                    outcome: if worker_gone {
+                        ProbeInterruptOutcome::WorkerGone
+                    } else {
+                        ProbeInterruptOutcome::Failed
+                    },
+                    attempts,
+                    detail: error.to_string(),
+                    worker_gone,
+                    deadline_exceeded: matches!(error, super::pane_ops::InterruptPaneError::DeadlineExceeded),
+                }
             });
     }
     match server_state.pane_typed_input_activity(slot_id) {

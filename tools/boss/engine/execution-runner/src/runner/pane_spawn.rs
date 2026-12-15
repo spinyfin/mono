@@ -1603,7 +1603,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
         let is_standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
         let ci_wait_brief = ci_build || runs_ci_remediation_brief(&execution.kind, work_item_created_via(work_item));
-        let launch_options = resolve_tool_guard_experiments(
+        let mut launch_options = resolve_tool_guard_experiments(
             launch_options,
             &spawn_config.driver,
             &experiment_arms,
@@ -1638,6 +1638,12 @@ impl ExecutionRunner for PaneSpawnRunner {
                 },
             );
         }
+        launch_options.boundary_control = Some(crate::driver::BoundaryControlOptions {
+            attribute_native_turns: self.feature_flags.is_enabled("kiro_native_turn_attribution"),
+            kiro_probe_delivery: self
+                .feature_flags
+                .is_enabled(crate::feature_flags::KIRO_PROBE_DELIVERY_FLAG),
+        });
         let mut spawn_plan = driver.spawn_invocation_with_options(
             crate::driver::SpawnRequest {
                 model: &spawn_config.model,

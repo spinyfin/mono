@@ -2048,7 +2048,14 @@ async fn run_resume_post_handshake(
     })
     .unwrap();
 
-    let manifest = seal_manifest_for_spawn(&control_dir, KIRO_SONNET_MODEL, Some("high"), Some(&session_id)).unwrap();
+    let manifest = seal_manifest_for_spawn(
+        &control_dir,
+        KIRO_SONNET_MODEL,
+        Some("high"),
+        Some(&session_id),
+        crate::BoundaryControlOptions::default(),
+    )
+    .unwrap();
     fs::write(
         control_dir.join("kiro-handshake-attestation.json"),
         serde_json::to_vec_pretty(&json!({

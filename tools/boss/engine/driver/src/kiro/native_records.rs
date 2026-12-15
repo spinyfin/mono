@@ -131,10 +131,15 @@ impl NativeRecords {
                 if !self.seen.contains(&key) {
                     let payload = &raw["payload"];
                     self.ledger.apply_refused_turns(&refused);
+                    let active_before = self.ledger.active.is_some();
                     self.approvals.observe(&raw, self.ledger.active.as_deref())?;
                     let boundary = self.ledger.observe(payload)?;
-                    self.admission
-                        .observe(payload, boundary && payload["type"] == "turn_start");
+                    self.admission.observe_at(
+                        payload,
+                        boundary && payload["type"] == "turn_start",
+                        active_before,
+                        self.offset,
+                    );
                     match payload["type"].as_str() {
                         Some("user") => {
                             let orphaned_by_error = self.ledger.active.is_none()

@@ -136,6 +136,7 @@ async fn throttled_turn_placeholder_prompt_no_longer_wedges_input_after_acknowle
             &fx.run,
             crate::BoundaryControlOptions {
                 attribute_native_turns: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -177,6 +178,7 @@ async fn refused(name: &str, rows: Vec<Value>, admitted: u64) -> bool {
             &fx.run,
             crate::BoundaryControlOptions {
                 attribute_native_turns: false,
+                ..Default::default()
             },
         )
         .unwrap();

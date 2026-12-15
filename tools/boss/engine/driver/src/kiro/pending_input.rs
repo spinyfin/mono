@@ -26,6 +26,14 @@ pub(super) struct InputAdmission {
     pub deadline_ms: Option<i64>,
     #[serde(default)]
     pub reserved_digest: Option<String>,
+    /// Admission count that this reservation must reach before confirming delivery.
+    #[serde(default)]
+    pub reserved_admission: Option<u64>,
+    /// Pre-admission `messages.jsonl` byte offsets recorded by `kiro-hook.py`
+    /// for each prompt admission, in admission order.
+    #[serde(default)]
+    #[builder(default)]
+    pub admitted_at_bytes: Vec<u64>,
 }
 
 pub(super) fn update<T>(control: &Path, f: impl FnOnce(&mut InputAdmission) -> anyhow::Result<T>) -> anyhow::Result<T> {
@@ -82,10 +90,20 @@ pub(super) fn prompt_digest(text: &str) -> String {
     sha256_hex_prefixed(text.trim().as_bytes())
 }
 
+pub(super) fn prompt_digest_with_composer(text: &str, normalize_composer: bool) -> String {
+    if normalize_composer {
+        let normalized = super::composer_text::composer_stable(text);
+        sha256_hex_prefixed(normalized.trim().as_bytes())
+    } else {
+        prompt_digest(text)
+    }
+}
+
 /// Deadlines survive engine restarts; native turn_start completes admission.
-pub(super) fn reserve(state: &mut InputAdmission, text: &str) {
-    let digest = prompt_digest(text);
+pub(super) fn reserve_with_composer(state: &mut InputAdmission, text: &str, normalize_composer: bool) {
+    let digest = prompt_digest_with_composer(text, normalize_composer);
     state.permitted = Some(digest.clone());
     state.reserved_digest = Some(digest);
+    state.reserved_admission = Some(state.admitted.saturating_add(1));
     state.deadline_ms = Some(boss_engine_utils::epoch_time::now_epoch_ms() as i64 + 45_000);
 }

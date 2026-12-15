@@ -808,18 +808,30 @@ impl ServerState {
         // verbatim here. The settle is the driver's own: a composer that
         // reads a Return landing right behind typed text as part of a paste
         // would keep the text and never submit it.
-        let submit_settle = driver.pane_submit_settle();
         let control_options = self.boundary_control_options();
-        if let Some(control) = driver.boundary_control_with_options(run_id, control_options) {
-            control.authorize_input(text).map_err(PaneSendFailure::Tmux)?;
+        let control = driver.boundary_control_with_options(run_id, control_options);
+        let prepared_text = match control.as_ref() {
+            Some(control) => control.prepare_input(text),
+            None => std::borrow::Cow::Borrowed(text),
+        };
+        let submit_settle = control
+            .as_ref()
+            .and_then(|control| control.pane_submit_settle())
+            .unwrap_or_else(|| driver.pane_submit_settle());
+        if let Some(control) = control.as_ref() {
+            control
+                .authorize_input(prepared_text.as_ref())
+                .map_err(PaneSendFailure::Tmux)?;
         }
         let result = tmux
-            .send_keys_with_submit_settle(&session_name, text, submit_settle)
+            .send_keys_with_submit_settle(&session_name, prepared_text.as_ref(), submit_settle)
             .await;
         if result.is_err()
-            && let Some(control) = driver.boundary_control_with_options(run_id, control_options)
+            && let Some(control) = control.as_ref()
         {
-            control.revoke_input(text).map_err(PaneSendFailure::Tmux)?;
+            control
+                .revoke_input(prepared_text.as_ref())
+                .map_err(PaneSendFailure::Tmux)?;
         }
         self.settle_pane_input_failure(run_id, &result).await;
         result.map_err(PaneSendFailure::Tmux)
@@ -944,10 +956,16 @@ impl ServerState {
         }
 
         // Strip trailing newlines for confirmation matching the way
-        // `tmux send-keys` submits with a separate Return.
-        let normalized_text = text.trim_end_matches(['\r', '\n']);
+        // `tmux send-keys` submits with a separate Return, after applying any
+        // driver-specific composer normalization so hook/transcript matching
+        // sees the exact bytes written to the pane.
+        let prepared = self
+            .boundary_control_for_run(run_id)
+            .map(|control| control.prepare_input(&text).into_owned())
+            .unwrap_or(text);
+        let normalized_text = prepared.trim_end_matches(['\r', '\n']);
         let (token, waiter) = self.register_delivery_waiter(run_id, normalized_text);
-        let send_result = self.send_pane_text_checked(run_id, slot_id, &text).await;
+        let send_result = self.send_pane_text_checked(run_id, slot_id, &prepared).await;
         if let Err(err) = send_result {
             self.take_delivery_waiter(run_id, token);
             tracing::warn!(?err, run_id, slot_id, "pane injection transport failed");

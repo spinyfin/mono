@@ -74,9 +74,13 @@ fn confirm_turn_start(
                 fail_parked_write(&server, &write, returns_pressed, &diagnostics).await;
                 return;
             }
+            let confirm_timeout = server.parked_confirm_timeout_for_run(&write.run_id);
             let pressed = server
                 .resubmit_prompt_if(&write.run_id, || {
                     server.parked_probe_needs_return(&write.run_id, &write.probe_id, write.slot_id)
+                        && !server
+                            .boundary_control_for_run(&write.run_id)
+                            .is_some_and(|control| control.reserved_input_awaiting_turn_start().unwrap_or(false))
                 })
                 .await;
             if let Ok(false) = &pressed {
@@ -89,7 +93,7 @@ fn confirm_turn_start(
                 probe_id = %write.probe_id,
                 attempt = returns_pressed,
                 of = RETURN_RETRIES,
-                waited = ?TURN_START_CONFIRM_TIMEOUT,
+                waited = ?confirm_timeout,
                 error = ?pressed.err().map(|err| format!("{err:#}")),
                 pane = %diagnostics.summary(),
                 pane_tail = diagnostics.pane_tail.as_deref().unwrap_or(""),
@@ -112,7 +116,8 @@ fn confirm_turn_start(
 /// nobody meant to answer. The window therefore only runs while the pane is
 /// parked.
 async fn wait_for_turn_start(server: &Arc<ServerState>, write: &ParkedWrite) -> bool {
-    let mut deadline = tokio::time::Instant::now() + TURN_START_CONFIRM_TIMEOUT;
+    let confirm_timeout = server.parked_confirm_timeout_for_run(&write.run_id);
+    let mut deadline = tokio::time::Instant::now() + confirm_timeout;
     loop {
         // Anything but the two states a watched write can be in means another
         // path already settled it: the reply arrived, or teardown did.
@@ -135,10 +140,22 @@ async fn wait_for_turn_start(server: &Arc<ServerState>, write: &ParkedWrite) -> 
             // The ingress saw the turn start and has recorded it.
             return true;
         }
+        if server
+            .boundary_control_for_run(&write.run_id)
+            .is_some_and(|control| control.reserved_input_started().unwrap_or(false))
+        {
+            server
+                .settle_parked_write_delivered(
+                    write,
+                    "the native prompt-admission hook consumed the reservation and started a turn",
+                )
+                .await;
+            return true;
+        }
         let busy = server.pane_typed_input_activity(write.slot_id) == Some(WorkerActivity::Working);
         let now = tokio::time::Instant::now();
         if busy {
-            deadline = now + TURN_START_CONFIRM_TIMEOUT;
+            deadline = now + confirm_timeout;
         } else if now >= deadline {
             break;
         }
@@ -148,8 +165,12 @@ async fn wait_for_turn_start(server: &Arc<ServerState>, write: &ParkedWrite) -> 
     // Last, for a driver whose turn start did not reach the ingress: the
     // transcript recording the text is the driver having taken it.
     let (transcript_path, offset_bytes) = server.in_flight_probe_snapshot(&write.run_id, &write.probe_id);
+    let prepared_text = server
+        .boundary_control_for_run(&write.run_id)
+        .map(|control| control.prepare_input(&write.text).into_owned())
+        .unwrap_or_else(|| write.text.clone());
     if let Some(path) = transcript_path
-        && transcript_shows_text(&path, offset_bytes, &write.text).await
+        && transcript_shows_text(&path, offset_bytes, &prepared_text).await
     {
         server
             .settle_parked_write_delivered(write, "the transcript recorded the text")
@@ -187,7 +208,7 @@ async fn fail_parked_write(
     returns_pressed: u32,
     diagnostics: &PaneDeliveryDiagnostics,
 ) {
-    let waited_secs = TURN_START_CONFIRM_TIMEOUT.as_secs() * u64::from(returns_pressed + 1);
+    let waited_secs = server.parked_confirm_timeout_for_run(&write.run_id).as_secs() * u64::from(returns_pressed + 1);
     let detail = format!(
         "written into the parked pane and Return pressed again {returns_pressed} times over \
          {waited_secs}s, but the driver never started a turn ({})",
@@ -268,6 +289,51 @@ fn unconfirmed_attention_body(write: &ParkedWrite, detail: &str, diagnostics: &P
 }
 
 impl ServerState {
+    /// Record the structured submission evidence for an interrupting delivery
+    /// on `probe_id`'s status record (see [`ProbeRecord::submitted`]).
+    pub(super) fn set_probe_submission(&self, probe_id: &str, submitted: bool, resumed: Option<ProbeResumeEvidence>) {
+        if let Some(record) = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .get_mut(probe_id)
+        {
+            if record.state == ProbeDeliveryState::Undeliverable {
+                return;
+            }
+            // A delayed transport result cannot undo positive turn evidence.
+            if record.resumed == Some(ProbeResumeEvidence::Confirmed)
+                && resumed == Some(ProbeResumeEvidence::Unconfirmed)
+            {
+                return;
+            }
+            record.submitted = Some(submitted);
+            record.resumed = resumed;
+        }
+    }
+
+    /// Record that `probe_id`'s text was written into the pane, leaving any
+    /// evidence of what followed as it is: the turn the write starts can be
+    /// seen before the write is recorded.
+    pub(super) fn mark_probe_written(&self, probe_id: &str) {
+        if let Some(record) = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .get_mut(probe_id)
+        {
+            record.submitted = Some(true);
+        }
+    }
+
+    pub(super) fn parked_confirm_timeout_for_run(&self, run_id: &str) -> Duration {
+        self.boundary_control_for_run(run_id)
+            .and_then(|control| control.parked_confirm_timeout())
+            .unwrap_or(TURN_START_CONFIRM_TIMEOUT)
+    }
+
     /// A main-session turn confirms only the text carried by this probe.
     /// Empty prompts and tool-only events need transcript evidence.
     pub(super) async fn confirm_parked_write_turn_started(
@@ -280,14 +346,18 @@ impl ServerState {
             let Some(text) = claim.awaiting_turn_text.as_deref() else {
                 continue;
             };
-            let needle = super::pane_delivery::normalize_ws(text);
+            let prepared = self
+                .boundary_control_for_run(run_id)
+                .map(|control| control.prepare_input(text).into_owned())
+                .unwrap_or_else(|| text.to_owned());
+            let needle = super::pane_delivery::normalize_ws(&prepared);
             let matches_prompt = !needle.is_empty()
                 && prompt.is_some_and(|prompt| super::pane_delivery::normalize_ws(prompt).contains(&needle));
             let needs_transcript = prompt.is_none_or(|prompt| prompt.trim().is_empty());
             let matches_transcript = needs_transcript
                 && !matches_prompt
                 && if let Some(path) = claim.transcript_path.as_deref() {
-                    transcript_shows_text(path, claim.offset_bytes, text).await
+                    transcript_shows_text(path, claim.offset_bytes, &prepared).await
                 } else {
                     false
                 };

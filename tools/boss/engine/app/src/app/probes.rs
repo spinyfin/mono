@@ -806,45 +806,6 @@ fn awaits_reply_after_submission(state: ProbeDeliveryState) -> bool {
 }
 
 impl ServerState {
-    /// Record the structured submission evidence for an interrupting delivery
-    /// on `probe_id`'s status record (see [`ProbeRecord::submitted`]).
-    pub(super) fn set_probe_submission(&self, probe_id: &str, submitted: bool, resumed: Option<ProbeResumeEvidence>) {
-        if let Some(record) = self
-            .pane
-            .probe_lifecycle
-            .lock()
-            .expect("probe_lifecycle mutex poisoned")
-            .get_mut(probe_id)
-        {
-            if record.state == ProbeDeliveryState::Undeliverable {
-                return;
-            }
-            // A delayed transport result cannot undo positive turn evidence.
-            if record.resumed == Some(ProbeResumeEvidence::Confirmed)
-                && resumed == Some(ProbeResumeEvidence::Unconfirmed)
-            {
-                return;
-            }
-            record.submitted = Some(submitted);
-            record.resumed = resumed;
-        }
-    }
-
-    /// Record that `probe_id`'s text was written into the pane, leaving any
-    /// evidence of what followed as it is: the turn the write starts can be
-    /// seen before the write is recorded.
-    pub(super) fn mark_probe_written(&self, probe_id: &str) {
-        if let Some(record) = self
-            .pane
-            .probe_lifecycle
-            .lock()
-            .expect("probe_lifecycle mutex poisoned")
-            .get_mut(probe_id)
-        {
-            record.submitted = Some(true);
-        }
-    }
-
     /// Mark `run_id`'s claim on `probe_id` as a parked write that still owes
     /// evidence of a turn. Set before the write goes out, so a turn that
     /// starts while the keys are still being sent is not missed.
@@ -1528,6 +1489,41 @@ impl ServerState {
         }
         drop(guard);
         self.watch_probe_deadline(&run_id, &probe_id, deadline);
+        if self.kiro_probe_delivery_enabled() && self.boundary_control_for_run(&run_id).is_some() {
+            self.start_native_control_watch(&run_id);
+        }
+        probe_id
+    }
+
+    /// Record a probe that failed terminally before entering `pending_probes`,
+    /// so `probe-status` and undelivered-probe attention carry a durable record
+    /// without exposing the probe to a concurrent queue dispatcher.
+    pub(super) async fn record_failed_probe_before_queue(
+        &self,
+        run_id: &str,
+        state: ProbeDeliveryState,
+        detail: String,
+    ) -> String {
+        debug_assert!(!state.is_in_progress() && !state.is_delivered());
+        let now = tokio::time::Instant::now();
+        let probe_id = self.allocate_probe_id();
+        self.pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .insert(
+                probe_id.clone(),
+                ProbeRecord::builder()
+                    .run_id(run_id)
+                    .urgent(false)
+                    .state(state)
+                    .detail(detail.clone())
+                    .deadline(now)
+                    .max_deadline(now)
+                    .deadline_budget(Duration::ZERO)
+                    .build(),
+            );
+        self.surface_undelivered_probe(run_id, &probe_id, state, &detail).await;
         probe_id
     }
 

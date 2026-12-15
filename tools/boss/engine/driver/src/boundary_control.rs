@@ -7,12 +7,18 @@ pub struct BoundaryControlOptions {
     /// `user` records that carry no prompt, when deciding whether the pane is
     /// settled. Off restores the raw turn-count comparison.
     pub attribute_native_turns: bool,
+    /// Reconcile prompt admissions by native transcript offsets and completed
+    /// hook records, normalize composer paste text before digest authorization,
+    /// skip Escape when no native turn is active, and fail unrecoverable sends
+    /// terminally instead of leaving them queued.
+    pub kiro_probe_delivery: bool,
 }
 
 impl Default for BoundaryControlOptions {
     fn default() -> Self {
         Self {
             attribute_native_turns: true,
+            kiro_probe_delivery: true,
         }
     }
 }
@@ -23,6 +29,46 @@ impl Default for BoundaryControlOptions {
 pub trait BoundaryControl: Send + Sync {
     fn verify_boundary(&self) -> anyhow::Result<()>;
     fn input_ready(&self) -> anyhow::Result<bool>;
+    /// Whether the driver's native delivery fence has been permanently closed
+    /// for teardown or an expired admission deadline.
+    fn delivery_stopped(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Whether an outstanding reservation is still waiting within its admission deadline.
+    fn input_admission_pending(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Transform outbound pane text into the exact bytes the driver's composer
+    /// forwards to its prompt-admission hook.
+    fn prepare_input<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        std::borrow::Cow::Borrowed(text)
+    }
+    /// Optional settle pause between pasting text and pressing Return so the
+    /// driver's composer commits the paste rather than treating Return as a
+    /// newline inside it.
+    fn pane_submit_settle(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Optional per-attempt confirmation window for parked-write Return
+    /// retries, keeping all retries within any native admission deadline.
+    fn parked_confirm_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Whether an explicit native interrupt sequence currently holds the
+    /// admission fence closed.
+    fn interrupt_active(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Whether the native prompt-admission hook consumed the most recent input
+    /// reservation and its native `turn_start` has been recorded.
+    fn reserved_input_started(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Whether the native prompt-admission hook already accepted the reserved
+    /// prompt and is waiting only for its `turn_start` row to flush.
+    fn reserved_input_awaiting_turn_start(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// A narrowly corroborated turn failure can end a native turn without
     /// a Stop. Drivers must retain their ordinary admission fences.
     fn prepare_failed_turn_retry(&self, _pane: &str) -> anyhow::Result<()> {
@@ -53,7 +99,8 @@ pub trait BoundaryControl: Send + Sync {
     fn completion_ready(&self) -> anyhow::Result<bool> {
         self.input_ready()
     }
-    fn begin_interrupt(&self) -> anyhow::Result<()>;
+    /// Close admission and report whether an unadmitted reservation was revoked.
+    fn begin_interrupt(&self) -> anyhow::Result<bool>;
     /// Reopen the admission fence after an unconfirmed cancellation. This does
     /// not settle a generation or authorize input without boundary evidence.
     fn abort_interrupt(&self) -> anyhow::Result<()>;
