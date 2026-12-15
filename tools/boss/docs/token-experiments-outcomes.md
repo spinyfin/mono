@@ -52,7 +52,8 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `terse_worker_output_instructions` | Retired                         | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                                                                                                            |
 | `ci_as_build`                      | Adopted (all eligible families) | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                                                                                                       |
 | `ci_watch_guard`                   | Retired (dropped)               | Dropped (`off`), 2026-12-15                                | Claude-only, 39/34 families: `filed_work` +$4.44 mean / +$0.25 median; next-CI −10 pp; expired waits 16.2% vs 2.7%.                                                                                                 |
-| Never enrolled / not started       | `off` or open PR / proposed     | None                                                       | 10 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                    |
+| `codex_reasoning_effort`           | Registered, not started (`off`) | None                                                       | Codex-only, standard-reasoning effort step-down (−1 notch); ships inert, never enrolled any family.                                                                                                                 |
+| Never enrolled / not started       | `off` or open PR / proposed     | None                                                       | 11 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                    |
 
 ## Registered experiments
 
@@ -527,12 +528,28 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 - **Decision:** **Dropped (`off`)**, 2026-12-15 (~00:15 CST), by the repo owner. Small sample, but worse on every axis.
 
+<a id="codex_reasoning_effort"></a>
+
+### `codex_reasoning_effort`
+
+- **Lane:** none; Codex-only, `standard` reasoning only.
+- **Hypothesis:** based on the 2026-12-14 ~23:57 CST readout across 1,153 PR families, Codex was both the highest-volume driver (462 families by first launch) and the most expensive per merged family ($23.21 mean / $15.58 median API list-price estimate vs Claude $13.46/$6.23, Grok $16.70/$11.30, Agy $15.73/$8.97), with strong quality (first-CI pass 87.9%, revisions/family 1.29, median time to merge 5h 4m). Because ~96% of tokens are cache reads and `filed_work` accounts for ~47% of tokens per merged family, lowering Codex's reasoning effort by one notch on `standard`-reasoning coding work should cut reasoning/turn volume and cache-read spend materially without degrading merge rate, first-CI pass rate, or revision volume.
+- **Arms:**
+  - **Treatment:** for Codex-first PR families whose root work item uses `standard` reasoning, every Codex `standard`-reasoning coding execution in the family (filed work, review-finding revisions, CI fixes, conflict resolutions) launches with `model_reasoning_effort` one notch lower than control (`max`→`xhigh`, `xhigh`→`high`, `high`→`medium`, `medium`→`low`, `low` floored at `low`, unset unchanged), keeping the selected model (`gpt-6-astra` / `gpt-6.1-sol`) and prompt addendum unchanged. `investigation` rows, non-Codex drivers, reviewers, and review guides are never treated; non-Codex and non-`standard`-root families record `not_applicable`.
+  - **Control:** current Codex effort mapping (`trivial`→`low`, `small`→`medium`, `medium`→`high`, `large`→`xhigh`, `max`→`max`).
+- **Metrics:** primary readout via `boss cost experiment codex_reasoning_effort` (primary stage `filed_work` tokens/cost per finished family, whole-family tokens/cost per merged family, per-stage breakdown across `review_finding_revision`, `ci_fix_revision`, and `conflict_revision`, plus quality metrics) and per-run effort verification via `boss cost rows --experiment codex_reasoning_effort --group-by experiment_arm,effort_value,pipeline_stage`.
+- **Guardrail:** 40 enrolled families per arm (`GuardrailSample::Families`). Hard stop immediately on any treated launch failure, hook loss, or rejected `model_reasoning_effort` flag. Once both arms reach 40 enrolled families, stop if treatment first-attempt CI pass rate drops >10 pp below control, merge rate drops >10 pp below control (accounting for still-open families), or revisions per family exceed 1.5× control. See [`token-experiments.md`](token-experiments.md#codex_reasoning_effort).
+- **Status:** registered, not started (`off`; ships inert). The repo owner flips `codex_reasoning_effort` on (with `codex_reasoning_effort_ab_split` default on) to start the split.
+- **Outcome so far:** none.
+- **Decision:** none.
+
 <a id="never-enrolled-any-family"></a>
 
 ## Never enrolled any family (no data)
 
-As of the 2026-12-14 ~23:57 CST readout, these ten experiments had never enrolled any family (no data):
+These eleven experiments have never enrolled any family (no data):
 
+- `codex_reasoning_effort` (registered, not started; see [above](#codex_reasoning_effort))
 - `review_guide_single_call` (registered, `off`; see [`token-experiments.md`](token-experiments.md#review_guide_single_call))
 - `ci_fix_standard_tier_v2` (registered, `off`; see [above](#ci_fix_standard_tier_v2))
 - `post_merge_size_eligibility` (designed, not started)

@@ -12,180 +12,12 @@ use boss_engine_driver::DriverRegistry;
 
 pub mod launch_rules;
 pub use launch_rules::{
-    ReviewRoleDefaults, ReviewSpawnRole, is_ci_fix_standard_reasoning, lower_effort_floored_at_small,
+    ReviewRoleDefaults, ReviewSpawnRole, SpawnExperimentEvidence, is_ci_fix_standard_reasoning,
+    is_codex_standard_reasoning_work, lower_codex_reasoning_effort, lower_effort_floored_at_small,
     review_role_defaults,
 };
 
-pub mod sol {
-    //! Codex's automatic Sol selection: the standard model for eligible work. Explicit model and pool policies remain separate.
-
-    use boss_protocol::{
-        DRIVER_SLUG_CODEX, EffortLevel, ExecutionKind, ReasoningMode, ReviewBatchPhase, ReviewProfile, TaskKind,
-    };
-
-    pub use boss_engine_driver::codex::{ASTRA_MODEL, SOL_MODEL};
-    pub const DEFAULT_SOL_PERCENTAGE: u8 = 100;
-
-    /// Investigation and design always win over revision provenance.
-    pub fn eligible(
-        effort: Option<EffortLevel>,
-        reasoning: Option<ReasoningMode>,
-        kind: Option<TaskKind>,
-        execution_kind: &ExecutionKind,
-        created_via: &str,
-    ) -> bool {
-        if reasoning != Some(ReasoningMode::Standard)
-            || matches!(
-                kind,
-                Some(TaskKind::Design | TaskKind::DesignPostmortem | TaskKind::Investigation)
-            )
-            || !matches!(
-                execution_kind,
-                ExecutionKind::TaskImplementation
-                    | ExecutionKind::ChoreImplementation
-                    | ExecutionKind::RevisionImplementation
-                    | ExecutionKind::CiRemediation
-                    | ExecutionKind::ConflictResolution
-                    | ExecutionKind::AutomationTriage
-            )
-        {
-            return false;
-        }
-        let engine_revision = kind == Some(TaskKind::Revision)
-            && [
-                boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
-                boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
-                boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
-            ]
-            .iter()
-            .any(|prefix| created_via.starts_with(prefix));
-        engine_revision || matches!(effort, Some(EffortLevel::Trivial | EffortLevel::Small))
-    }
-
-    pub fn use_sol(eligible: bool, prior_sol_failure: bool, bucket: u8, percentage: u8) -> bool {
-        eligible && !prior_sol_failure && bucket < percentage
-    }
-
-    /// Codex Light/Standard pre-merge review members route to Sol; post-merge
-    /// and Deep reviews, and non-Codex drivers, keep their tier model.
-    pub fn review_member_model(driver: &str, phase: ReviewBatchPhase, profile: ReviewProfile) -> Option<&'static str> {
-        (driver == DRIVER_SLUG_CODEX
-            && phase == ReviewBatchPhase::PreMerge
-            && matches!(profile, ReviewProfile::Light | ReviewProfile::Standard))
-        .then_some(SOL_MODEL)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn routing_table_covers_every_effort_reasoning_and_kind() {
-            for effort in [
-                EffortLevel::Trivial,
-                EffortLevel::Small,
-                EffortLevel::Medium,
-                EffortLevel::Large,
-                EffortLevel::Max,
-            ] {
-                for reasoning in [ReasoningMode::Standard, ReasoningMode::Investigation] {
-                    for kind in TaskKind::ALL {
-                        let expected = reasoning == ReasoningMode::Standard
-                            && matches!(effort, EffortLevel::Trivial | EffortLevel::Small)
-                            && !matches!(
-                                kind,
-                                TaskKind::Design | TaskKind::DesignPostmortem | TaskKind::Investigation
-                            );
-                        assert_eq!(
-                            eligible(
-                                Some(effort),
-                                Some(reasoning),
-                                Some(kind.clone()),
-                                &ExecutionKind::TaskImplementation,
-                                "human"
-                            ),
-                            expected,
-                            "{effort:?}/{reasoning:?}/{kind:?}"
-                        );
-                        for provenance in ["ci-fix:check", "merge-conflict:head", "pr_review:verdict"] {
-                            assert_eq!(
-                                eligible(
-                                    Some(effort),
-                                    Some(reasoning),
-                                    Some(TaskKind::Revision),
-                                    &ExecutionKind::RevisionImplementation,
-                                    provenance
-                                ),
-                                reasoning == ReasoningMode::Standard
-                            );
-                        }
-                    }
-                }
-            }
-            assert!(!eligible(None, None, None, &ExecutionKind::TaskImplementation, "human"));
-            for kind in [
-                ExecutionKind::PrReview,
-                ExecutionKind::PrReviewGuide,
-                ExecutionKind::ProductDesign,
-                ExecutionKind::ProjectDesign,
-                ExecutionKind::InvestigationImplementation,
-                ExecutionKind::AnswerAgent,
-            ] {
-                assert!(!eligible(
-                    Some(EffortLevel::Small),
-                    Some(ReasoningMode::Standard),
-                    Some(TaskKind::Task),
-                    &kind,
-                    "human"
-                ));
-            }
-            let (effort, reasoning) = crate::automation_triage_model_defaults();
-            assert!(eligible(
-                Some(effort),
-                Some(reasoning),
-                None,
-                &ExecutionKind::AutomationTriage,
-                "human"
-            ));
-        }
-
-        #[test]
-        fn percentage_endpoints_and_failure_override() {
-            for bucket in 0..100 {
-                assert!(!use_sol(true, false, bucket, 0));
-                assert!(use_sol(true, false, bucket, 100));
-                assert!(!use_sol(true, true, bucket, 100));
-                assert!(!use_sol(false, false, bucket, 100));
-                assert_eq!(use_sol(true, false, bucket, 50), bucket < 50);
-                assert!(use_sol(true, false, bucket, DEFAULT_SOL_PERCENTAGE));
-            }
-        }
-
-        #[test]
-        fn review_member_sol_applies_only_to_codex_pre_merge_light_and_standard() {
-            assert_eq!(
-                review_member_model("codex", ReviewBatchPhase::PreMerge, ReviewProfile::Light),
-                Some(SOL_MODEL)
-            );
-            assert_eq!(
-                review_member_model("codex", ReviewBatchPhase::PreMerge, ReviewProfile::Standard),
-                Some(SOL_MODEL)
-            );
-            assert_eq!(
-                review_member_model("codex", ReviewBatchPhase::PreMerge, ReviewProfile::Deep),
-                None
-            );
-            assert_eq!(
-                review_member_model("codex", ReviewBatchPhase::PostMerge, ReviewProfile::Light),
-                None
-            );
-            assert_eq!(
-                review_member_model("claude", ReviewBatchPhase::PreMerge, ReviewProfile::Light),
-                None
-            );
-        }
-    }
-}
+pub mod sol;
 
 /// Engine default driver used when neither `tasks.driver` nor
 /// `products.default_driver` is set (agent-driver design §Mix-and-match).
@@ -306,6 +138,8 @@ pub enum EffortResolutionSource {
     DesignXhighOverride,
     /// Step-down applied by the `investigation_routing` experiment.
     InvestigationRouting,
+    /// Step-down applied by the `codex_reasoning_effort` experiment.
+    CodexReasoningEffort,
     /// Pre-merge review batch member profile.
     ReviewProfile,
     /// Post-merge review batch member profile (fixed `medium` effort).
@@ -332,6 +166,7 @@ impl EffortResolutionSource {
             Self::EffortLevel => "effort_level",
             Self::DesignXhighOverride => "design_xhigh_override",
             Self::InvestigationRouting => "investigation_routing",
+            Self::CodexReasoningEffort => "codex_reasoning_effort",
             Self::ReviewProfile => "review_profile",
             Self::PostMergeReviewProfile => "post_merge_review_profile",
             Self::ReviewSupervisorProfile => "review_supervisor_profile",
@@ -768,25 +603,41 @@ pub struct SpawnResolutionInput<'a> {
     /// the effort step.
     #[builder(default)]
     pub investigation_routing: bool,
+    /// The `codex_reasoning_effort` treatment: lowers Codex's resolved
+    /// `model_reasoning_effort` by one notch (floored at `low`) for
+    /// standard-reasoning coding work without changing the model.
+    #[builder(default)]
+    pub codex_reasoning_effort: bool,
 }
 
-/// [`resolve_spawn_config`], resolved against a caller-supplied registry
-/// instead of always constructing [`DriverRegistry::default`]. Lets a
-/// caller that also needs the registry for its own purposes (e.g.
-/// `compose_worker_spawn`'s capability gate) build it once and reuse it.
+/// [`resolve_spawn_config`], resolved against a caller-supplied registry.
 pub fn resolve_spawn_config_in(
     registry: &DriverRegistry,
     input: &SpawnResolutionInput,
 ) -> Result<SpawnConfig, SpawnResolutionError> {
-    resolve_spawn_config_in_with_evidence(registry, input, &mut Some("not_evaluated"))
+    resolve_spawn_config_in_with_experiment_evidence(registry, input, &mut SpawnExperimentEvidence::default())
 }
 
 /// Resolve policy and report the investigation-routing decision at its gate.
-/// `None` means a model or effort treatment was applied.
 pub fn resolve_spawn_config_in_with_evidence(
     registry: &DriverRegistry,
     input: &SpawnResolutionInput,
     routing_reason: &mut Option<&'static str>,
+) -> Result<SpawnConfig, SpawnResolutionError> {
+    let mut evidence = SpawnExperimentEvidence {
+        investigation_routing_reason: *routing_reason,
+        ..Default::default()
+    };
+    let result = resolve_spawn_config_in_with_experiment_evidence(registry, input, &mut evidence);
+    *routing_reason = evidence.investigation_routing_reason;
+    result
+}
+
+/// Resolve policy and report experiment-routing decisions at their gates.
+pub fn resolve_spawn_config_in_with_experiment_evidence(
+    registry: &DriverRegistry,
+    input: &SpawnResolutionInput,
+    evidence: &mut SpawnExperimentEvidence,
 ) -> Result<SpawnConfig, SpawnResolutionError> {
     let (mut driver, mut driver_source) =
         if let Some(driver) = input.pool_policy_driver.map(str::trim).filter(|s| !s.is_empty()) {
@@ -899,7 +750,7 @@ pub fn resolve_spawn_config_in_with_evidence(
                     .is_some_and(|routed| Some(routed) != effort_level.and_then(|l| (menu.effort_value_for_level)(l))))
     });
     let routing = potential_routing.filter(|_| input.investigation_routing);
-    *routing_reason = if !input.investigation_routing {
+    evidence.investigation_routing_reason = if !input.investigation_routing {
         Some("not_treated")
     } else if is_ci_fix {
         Some("ci_fix")
@@ -967,6 +818,9 @@ pub fn resolve_spawn_config_in_with_evidence(
     } else {
         (None, EffortResolutionSource::DriverDefault)
     };
+    let (raw_effort_value, raw_effort_source, codex_reason) =
+        launch_rules::apply_codex_reasoning_effort(&driver, input, explicit_xhigh, raw_effort_value, raw_effort_source);
+    evidence.codex_reasoning_effort_reason = codex_reason;
     let (model, effort_value) = match menu.resolve_model_effort {
         Some(resolve) => resolve(&model, raw_effort_value),
         None => (model, raw_effort_value),

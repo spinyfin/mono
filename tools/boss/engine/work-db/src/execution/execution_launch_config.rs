@@ -387,6 +387,21 @@ impl WorkDb {
         Ok(fallback)
     }
 
+    /// The [`ReasoningMode`] of `family_root_id` when it names a task/chore
+    /// row with a valid reasoning mode, or `None` when the root is unclassified
+    /// or is not a `tasks` row (for example a product, project, automation, or
+    /// comment).
+    pub fn experiment_family_root_reasoning(&self, family_root_id: &str) -> Result<Option<ReasoningMode>> {
+        let conn = self.connect()?;
+        let raw: Option<String> = conn
+            .query_row("SELECT reasoning FROM tasks WHERE id = ?1", [family_root_id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(raw.as_deref().and_then(|s| s.parse::<ReasoningMode>().ok()))
+    }
+
     /// Persist the sorted keys of registered experiments whose run-level
     /// predicate this run matched at launch (an empty list when none matched),
     /// plus the arm-independent routing qualification. Recorded per run so treatment and control runs that

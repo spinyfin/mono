@@ -738,7 +738,9 @@ struct MainPoolSpawnParams<'a> {
 /// are identified identically.
 fn run_matches_experiment_predicate(
     predicate: crate::feature_flags::ExperimentRunPredicate,
+    driver: &str,
     execution_kind: &ExecutionKind,
+    work_item_kind: Option<&TaskKind>,
     created_via: Option<&str>,
     row_reasoning: Option<ReasoningMode>,
 ) -> bool {
@@ -746,13 +748,23 @@ fn run_matches_experiment_predicate(
         crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning => {
             is_ci_fix_standard_reasoning(Some(execution_kind), created_via, row_reasoning)
         }
+        crate::feature_flags::ExperimentRunPredicate::CodexStandardReasoning => {
+            driver == boss_protocol::DRIVER_SLUG_CODEX
+                && boss_engine_effort::is_codex_standard_reasoning_work(
+                    Some(execution_kind),
+                    work_item_kind,
+                    row_reasoning,
+                )
+        }
     }
 }
 
 /// Sorted keys of registered experiments whose run-level predicate this launch
 /// matches, evaluated against the un-overridden launch inputs.
 fn matched_experiment_predicates(
+    driver: &str,
     execution_kind: &ExecutionKind,
+    work_item_kind: Option<&TaskKind>,
     created_via: Option<&str>,
     row_reasoning: Option<ReasoningMode>,
 ) -> Vec<String> {
@@ -760,8 +772,15 @@ fn matched_experiment_predicates(
         .iter()
         .filter_map(|spec| {
             let predicate = spec.focus.run_predicate?;
-            run_matches_experiment_predicate(predicate, execution_kind, created_via, row_reasoning)
-                .then(|| spec.key.to_owned())
+            run_matches_experiment_predicate(
+                predicate,
+                driver,
+                execution_kind,
+                work_item_kind,
+                created_via,
+                row_reasoning,
+            )
+            .then(|| spec.key.to_owned())
         })
         .collect();
     matched.sort();
@@ -777,6 +796,7 @@ fn resolve_main_pool_spawn_config(
     params: &MainPoolSpawnParams<'_>,
     ci_fix_standard_tier_v2: bool,
     investigation_routing: bool,
+    codex_reasoning_effort: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
     let is_unpinned_triage = params.unpin_automation_triage && params.execution.kind == ExecutionKind::AutomationTriage;
@@ -792,9 +812,8 @@ fn resolve_main_pool_spawn_config(
     // tier and reasoning. Applying the step-down here, from the arm this same
     // launch records, keeps the launch record and executed effort in lockstep
     // across flag flips and kill-switch stops on retry.
-    let ci_fix_v2_matches = run_matches_experiment_predicate(
-        crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning,
-        &params.execution.kind,
+    let ci_fix_v2_matches = is_ci_fix_standard_reasoning(
+        Some(&params.execution.kind),
         work_item_created_via(params.work_item),
         row_reasoning,
     );
@@ -869,16 +888,25 @@ fn resolve_main_pool_spawn_config(
         .maybe_reasoning(model_inputs.reasoning)
         .design_reasoning_effort_xhigh(params.row_design_reasoning_effort_xhigh)
         .investigation_routing(investigation_routing)
+        .codex_reasoning_effort(codex_reasoning_effort)
         .build();
-    let mut routing_reason = Some("not_evaluated");
-    let config = boss_engine_effort::resolve_spawn_config_in_with_evidence(registry, &spawn_input, &mut routing_reason)
-        .map_err(|error| anyhow::anyhow!("effort/model resolution: {error}"))?;
+    let mut evidence = boss_engine_effort::SpawnExperimentEvidence::default();
+    let config =
+        boss_engine_effort::resolve_spawn_config_in_with_experiment_evidence(registry, &spawn_input, &mut evidence)
+            .map_err(|error| anyhow::anyhow!("effort/model resolution: {error}"))?;
     application::decision(
         applications,
         crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT,
-        routing_reason.is_none(),
+        evidence.investigation_routing_reason.is_none(),
         Some("model"),
-        routing_reason.unwrap_or(""),
+        evidence.investigation_routing_reason.unwrap_or(""),
+    );
+    application::decision(
+        applications,
+        crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT,
+        evidence.codex_reasoning_effort_reason.is_none(),
+        Some("model"),
+        evidence.codex_reasoning_effort_reason.unwrap_or(""),
     );
     Ok(config)
 }
@@ -1250,6 +1278,7 @@ pub async fn compose_worker_spawn(
                     &main_pool_params,
                     false,
                     false,
+                    false,
                     &mut Default::default(),
                 )?;
                 config.driver
@@ -1278,6 +1307,7 @@ pub async fn compose_worker_spawn(
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
+    let codex_reasoning_effort = experiment_arms.is_treated(crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
     // Load the PR template for editorial-rules prompt injection. Uses
@@ -1931,6 +1961,7 @@ pub async fn compose_worker_spawn(
                 &main_pool_params,
                 ci_fix_standard_tier_v2,
                 investigation_routing,
+                codex_reasoning_effort,
                 &mut applications,
             )?,
         }
@@ -1955,7 +1986,9 @@ pub async fn compose_worker_spawn(
     // `pane_spawned` event, so what is recorded is what was just composed.
     spawn_config.experiment_arms = Some(experiment_arms.encode());
     spawn_config.matched_experiments = Some(matched_experiment_predicates(
+        &spawn_config.driver,
         &execution.kind,
+        work_item_kind,
         work_item_created_via(work_item),
         main_pool_params.row_reasoning,
     ));

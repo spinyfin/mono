@@ -440,6 +440,43 @@ fn post_merge_policy_keeps_strong_models_for_other_drivers() {
 }
 
 #[test]
+fn codex_reasoning_effort_overlay_steps_down_standard_codex_effort_without_changing_model() {
+    let mut request = request();
+    request.signals.effort_level = Some(EffortLevel::Medium);
+    request.signals.reasoning = Some(ReasoningMode::Standard);
+    request.pins.push(pin("codex"));
+    let baseline = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&baseline).driver, "codex");
+    assert_eq!(chosen(&baseline).effort.as_deref(), Some("high"));
+
+    let mut codex_overlay = DeclaredOverlay {
+        key: "codex_reasoning_effort".into(),
+        arm: Arm::Treatment,
+        effect: Some(RouteEffect::CodexReasoningEffortStepDown),
+        eligible_drivers: vec!["codex".into()],
+    };
+    request.overlays = vec![codex_overlay.clone()];
+    let treated = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&treated).model, chosen(&baseline).model);
+    assert_eq!(chosen(&treated).effort.as_deref(), Some("medium"));
+    assert_eq!(treated.overlays[0].effective, vec![chosen(&treated).clone()]);
+
+    // Investigation reasoning is never lowered by the Codex reasoning effort overlay.
+    request.signals.reasoning = Some(ReasoningMode::Investigation);
+    let inv_treated = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&inv_treated).effort.as_deref(), Some("high"));
+    assert!(inv_treated.overlays[0].effective.is_empty());
+
+    // Control arm leaves effort unchanged.
+    request.signals.reasoning = Some(ReasoningMode::Standard);
+    codex_overlay.arm = Arm::Control;
+    request.overlays = vec![codex_overlay];
+    let control = route(&request, &fleet(), &Policy::default());
+    assert_eq!(control.outcome, baseline.outcome);
+    assert!(control.overlays[0].effective.is_empty());
+}
+
+#[test]
 fn product_default_model_pins_yield_to_the_document_tier() {
     let mut request = request();
     request.work.execution_kind = ExecutionKind::InvestigationImplementation;
