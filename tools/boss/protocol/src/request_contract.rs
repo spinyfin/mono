@@ -496,6 +496,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::GetAttentionItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+        // Attention health report is an operator/coordinator diagnostic read,
+        // matching GetStuckReport and GetGatekeeperDigest.
+        R::GetAttentionReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Coordinator diagnostics/control reads are outside the exposed model:
         // planner, editorial, CI/conflict operator state, auth and merge state.
         // Automation state is coordinator configuration. Triage gets its id in

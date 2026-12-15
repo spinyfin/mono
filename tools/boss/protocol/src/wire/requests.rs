@@ -668,6 +668,17 @@ remaining_requests! {
         id: String,
     },
 
+    /// Read-only attention health report across card questions, attention
+    /// groups, engine signals, automation-created tasks, and the background
+    /// reviewer filter. When `since_epoch_s` is set, flow and outcome counts
+    /// are scoped to events at or after that Unix timestamp (seconds), while
+    /// open-backlog measurements reflect current state. Replies with
+    /// [`FrontendEvent::AttentionReport`].
+    GetAttentionReport {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_epoch_s: Option<i64>,
+    },
+
     /// Fetch a single automation by its canonical `auto_…` id.
     /// Replies with [`FrontendEvent::AutomationResult`] or
     /// [`FrontendEvent::WorkError`] when not found.

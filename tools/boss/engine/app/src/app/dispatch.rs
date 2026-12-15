@@ -157,6 +157,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         }
         r @ FrontendRequest::GetAttentionGroup { .. } => on_heap(|| attentions::handle_get_attention_group(ctx, r)),
         r @ FrontendRequest::GetAttentionItem { .. } => on_heap(|| attentions::handle_get_attention_item(ctx, r)),
+        r @ FrontendRequest::GetAttentionReport { .. } => {
+            on_heap(|| attention_report::handle_get_attention_report(ctx, r))
+        }
         r @ FrontendRequest::GetAutomation { .. } => on_heap(|| automations::handle_get_automation(ctx, r)),
         r @ FrontendRequest::GetAutomationOpenTaskCount { .. } => {
             on_heap(|| automations::handle_get_automation_open_task_count(ctx, r))

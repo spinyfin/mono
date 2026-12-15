@@ -78,6 +78,7 @@ mod agent_launch_guard;
 mod app_session;
 mod approval_prompt;
 pub(crate) mod attachments;
+mod attention_report;
 mod attentions;
 mod automations;
 mod background_confinement;

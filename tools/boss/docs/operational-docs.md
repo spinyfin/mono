@@ -17,6 +17,10 @@
 - Failure-signal lifecycle (what raises an attention item / the card's
   "Failed to start" banner, and what specifically lowers it again):
   [`tools/boss/docs/attention-lifecycle.md`](attention-lifecycle.md)
+- Attention health report (`boss report attention [--since <window>] [--json]`:
+  card questions by derived producer, attention groups, engine signals and stale
+  kinds, unstarted automation-created tasks, and the background reviewer filter):
+  [`tools/boss/docs/attention-report.md`](attention-report.md)
 - Post-crash orphan recovery:
   [`tools/boss/docs/post-crash-recovery.md`](post-crash-recovery.md)
 - Revision review hold (why a finished revision stays `active`, the head its

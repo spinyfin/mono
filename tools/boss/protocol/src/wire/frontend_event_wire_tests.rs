@@ -565,6 +565,17 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "attention_merges_list",
         },
+        TagCase {
+            label: "AttentionReport",
+            event: FrontendEvent::AttentionReport {
+                report: crate::AttentionReport {
+                    generated_at_epoch_s: 1_790_000_000,
+                    sections: vec![],
+                    since_epoch_s: None,
+                },
+            },
+            expected_tag: "attention_report",
+        },
         // --- Work-item deletion / errors ---
         TagCase {
             label: "WorkItemDeleted",
@@ -2419,6 +2430,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::AttentionGroupUpdated { .. }
         | FrontendEvent::AttentionGroupActioned { .. }
         | FrontendEvent::AttentionMergesList { .. }
+        | FrontendEvent::AttentionReport { .. }
         | FrontendEvent::WorkItemDeleted { .. }
         | FrontendEvent::WorkItemRestored { .. }
         | FrontendEvent::WorkError { .. }

@@ -137,6 +137,9 @@ pub enum FrontendEvent {
         attention_id: String,
         merges: Vec<AttentionMerge>,
     },
+    /// Response to [`FrontendRequest::GetAttentionReport`].
+    #[worker(passthrough)]
+    AttentionReport { report: crate::AttentionReport },
     /// Response to [`FrontendRequest::CreateAutomation`].
     #[worker(passthrough)]
     AutomationCreated {
