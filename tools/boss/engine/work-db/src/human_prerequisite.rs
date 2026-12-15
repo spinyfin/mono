@@ -286,6 +286,8 @@ mod tests {
             let (_dir, db, _source, attention, group) = fallback_fixture(timeout);
             db.answer_attention(&attention.id, Some("no".into()), false, false)
                 .unwrap();
+            db.answer_attention(&attention.id, Some("no".into()), false, false)
+                .unwrap();
             let checker = crate::pr_state::FakePrStateChecker::always(crate::pr_state::PrOpenState::Open);
             let result = db
                 .action_attention_group(&group.id, false, &Default::default(), &checker)
@@ -306,8 +308,10 @@ mod tests {
                 ExecutionStatus::WaitingDependency
             );
             db.set_human_prerequisite_answers(false).unwrap();
-            db.answer_attention(&attention.id, Some("no".into()), false, false)
-                .unwrap();
+            let error = db
+                .answer_attention(&attention.id, Some("no".into()), false, false)
+                .unwrap_err();
+            assert!(error.to_string().contains("its members can no longer be changed"));
             let replay = db
                 .action_attention_group(&group.id, false, &Default::default(), &checker)
                 .unwrap();
