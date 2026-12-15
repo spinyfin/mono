@@ -227,7 +227,7 @@ pub(super) fn compose_execution_prompt_with_evidence(
     let mut prompt = with_bazel_caching_rule(compose_execution_prompt_body(params, applications));
     prompt.push_str(&protocol.directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION));
     let directive = crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
-    if !prompt.contains(&directive) {
+    if !prompt.contains("## If the work is bigger than estimated") {
         prompt.push_str(&directive);
     }
     prompt
@@ -480,22 +480,22 @@ fn compose_execution_prompt_body(
                 "Expected outcome for this run:\n- read the source you need from your pinned read-only workspace using Read/Grep/Glob or read-only git commands,\n- submit the finished Markdown via `\"$BOSS_BIN\" propose review-guide --body '<literal>'`,\n- guide submission and effort-escalation proposals are the permitted state-changing operations; read-only source exploration is permitted.\n",
             );
         }
-        ExecutionKind::AutomationTriage
-        | ExecutionKind::CiRemediation
-        | ExecutionKind::ConflictResolution
-        | ExecutionKind::PrReview
-        | ExecutionKind::ProductDesign => {
+        ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation => {
             prompt.push_str(
                 "Expected outcome for this run:\n- make concrete progress on the assigned work,\n- leave the workspace in a reviewable state,\n- stop with a concise review summary.\n",
             );
-            if matches!(
-                execution.kind,
-                ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation
-            ) {
-                prompt.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
-            }
+            prompt.push_str(&proposal_mechanism_preamble());
+            prompt.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
             if execution.kind == ExecutionKind::ConflictResolution {
                 prompt.push_str(check_bypass_prohibition(slim_worker_brief));
+            }
+        }
+        ExecutionKind::AutomationTriage | ExecutionKind::PrReview | ExecutionKind::ProductDesign => {
+            prompt.push_str(
+                "Expected outcome for this run:\n- make concrete progress on the assigned work,\n- leave the workspace in a reviewable state,\n- stop with a concise review summary.\n",
+            );
+            if run_done_proposals_seam_enabled {
+                prompt.push_str(&proposal_mechanism_preamble());
             }
         }
     }
@@ -623,6 +623,8 @@ fn compose_execution_prompt_body(
         // so it stops once CI is effectively green rather than polling
         // forever on human-gated checks (e.g. LinkedIn's `Owner Approval`).
         prompt.push_str(&ci_monitoring_directive(execution, review_signal_checks));
+        // Teach the proposal mechanism once, then the per-seam directives.
+        prompt.push_str(&proposal_mechanism_preamble());
         // Teach the structured blocker channel before workers encounter a refusal.
         prompt.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
         prompt.push_str(&worker_wait_protocol_directive());
@@ -1120,10 +1122,25 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
     )
 }
 
+/// Shared preamble documenting the `boss propose` mechanism once so per-seam
+/// directives do not repeat submission, idempotency, validation-retry, or
+/// transport-failure rules.
+pub(crate) fn proposal_mechanism_preamble() -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    format!(
+        "\n## Proposals (`{boss} propose`)\n\n\
+         Report escalations, blockers, deferred scope, follow-ups, waits, and completion through `{boss} propose <kind>` (run `{boss} propose <kind> --help` for flags; `{boss} propose --list` to inspect prior proposals on this task).\n\
+         - Submission is synchronous, validated immediately, and idempotent (safe to retry).\n\
+         - Inspect every call's exit code and output; on a validation error or refusal, fix the arguments and retry in-run.\n\
+         - If the CLI or socket is unavailable, report the exact transport failure and restore the connection before retrying — never substitute prose (and never claim \"filed as a followup\" or \"tracked separately\" in prose).\n"
+    )
+}
+
 /// Worker escalation guidance always uses the validated proposal API. Only
 /// with `run_done_proposals_seam` on does a blocked declaration end the run,
 /// so that decides which command a worker that cannot proceed is given.
 pub(crate) fn worker_escalation_protocol_directive(run_done_seam_enabled: bool) -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let (exit, refused) = if run_done_seam_enabled {
         (
             r#"- If you cannot proceed, end the run with `"$BOSS_BIN" propose done --outcome blocked --summary "<blocker and evidence>"`. The summary must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output. When a human decision is needed, add `--question`, `--answer-type`, and `--explanation-file` as described in the question-writing instructions. A declaration carrying a question is its own blocker record; do not also file `propose blocked` for it.
@@ -1141,57 +1158,40 @@ An accepted `propose done --outcome blocked` ends the run and releases its slot 
         )
     };
     format!(
-        r#"{effort}
+        r#"
+## If the work is bigger than estimated
+
+Call `{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason "<why>"` when the assigned work needs a higher effort tier than classified (see `## Proposals` above and the worker rules for outcome handling).
+
 ## If you are blocked
 
 Report blockers through the CLI, never through a text marker in your reply.
 
 {exit}
 
-If another `propose` call is refused, including `propose done --outcome delivered`, read the refusal and fix recoverable errors. {refused} Never substitute printed text for a proposal.
-
-Inspect every proposal's exit code and printed result. Correct malformed arguments and retry. If the CLI or socket is unavailable, report the exact transport failure and restore the connection before retrying; prose is not a successful submission. The run's duration, context usage, or a decision to stop is not an external blocker.
+If another `propose` call is refused, including `propose done --outcome delivered`, read the refusal and fix recoverable errors. {refused} The run's duration, context usage, or a decision to stop is not an external blocker.
 "#,
-        effort = crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION),
     )
 }
 
 /// Record deliberately undelivered scope through the proposal API.
 pub(crate) fn deferred_scope_directive() -> String {
     "\n## If you deliver less than the task asks: classify and declare the gap\n\n\
-     If you consciously decide to narrow scope — implement part of what was asked and \
-     deliberately leave a piece undone rather than doing it — call `\"$BOSS_BIN\" propose \
-     deferred-scope` once per deferred item during the run, with an explicit `--category`:\n\n\
-     - `--category later`: a coherent, worker-executable unit that can run in a later PR. Stored \
-       as a candidate for reviewer triage before any task is created (and gated on this PR's \
-       chain if kept).\n\
-     - `--category blocked`: work this run could not perform because of missing access, \
-       credentials, hardware/environment, an owner-only decision, or another external constraint. \
-       Never creates a task or candidate; requires `--blocker-kind \
-       <access|credentials|hardware-environment|owner-decision|other>` and `--unblock \
-       \"<what unblocks it>\"`. When `--blocker-kind owner-decision`, also attach one compact \
-       structured question (`--question`, `--answer-type <yes-no|multiple-choice>`, and \
-       `--explanation-file`).\n\n\
-     Examples:\n\n\
+     If you consciously narrow scope and leave an asked-for item undone, call `\"$BOSS_BIN\" propose \
+     deferred-scope` once per item during the run (see `--help` for all flags):\n\n\
+     - `--category later`: a coherent, worker-executable unit for a later PR (triaged before task creation).\n\
+     - `--category blocked`: work blocked by missing access, credentials, environment, or an owner-only \
+       decision (`--blocker-kind`, `--unblock`, and for `owner-decision` a compact structured question).\n\n\
      ```\n\
      \"$BOSS_BIN\" propose deferred-scope --category later --summary \"wiring for the third data source\" --reason \"separate ingestion pipeline; kept out of this wiring-only PR\"\n\
      \"$BOSS_BIN\" propose deferred-scope --category blocked --blocker-kind access --unblock \"grant read access to the staging cluster\" --summary \"live staging latency measurement\" --reason \"worker sandbox has no staging cluster access\"\n\
      ```\n\n\
-     Submission is synchronous and validated immediately — missing `--category` or incomplete \
-     `blocked` fields fail right away with a typed error you can fix and retry. Do NOT write \
-     \"filed as a followup\", \"tracked separately\", or similar in your PR body or summary as a \
-     substitute for calling this — you have no other way to file or track anything, and that \
-     sentence would be false. Use `\"$BOSS_BIN\" propose deferred-scope` specifically for work \
-     the task asked for that you did not deliver (as distinct from `followup-task`, which \
-     proposes brand-new out-of-scope work you noticed).\n\n\
-     **The verb is the only sanctioned channel for declaring deferred scope — prose is not \
-     enough.** If your PR body, a summary section, or your final response says anything that \
-     states or implies narrowed scope — \"deferred\", \"not included in this PR\", \"left for a \
-     future task\", \"out of scope for now\", a \"## Deferred\" heading, or similar — every item \
-     it names MUST also have a matching `\"$BOSS_BIN\" propose deferred-scope` call. A prose deferral \
-     section with no matching proposal is a protocol violation: reviewers are instructed to flag \
-     it, and it will be flagged. A \"## Deferred\" section in the PR body is fine as human-\
-     readable prose, but only in addition to the proposal calls, never instead of them.\n"
+     **The verb is the only sanctioned channel for declaring deferred scope — prose is not enough.** \
+     Do NOT write \"filed as a followup\" or \"tracked separately\" as a substitute for calling this \
+     (as distinct from `followup-task`, which proposes new out-of-scope work). If your PR body or final \
+     response implies narrowed scope (\"deferred\", \"not included in this PR\", \"left for a future task\", \
+     \"## Deferred\"), every named item MUST have a matching `propose deferred-scope` call — otherwise it is \
+     a protocol violation reviewers are instructed to flag.\n"
         .to_string()
 }
 
@@ -1361,34 +1361,17 @@ fn postmortem_followups_emission_block(output_path: &str) -> String {
 ///
 /// Submit optional follow-on work through the proposal API.
 fn followups_emission_block(output_path: &str) -> String {
-    let mut out = String::new();
-    out.push_str("\n## Optional: surface follow-on work as followups\n\n");
-    out.push_str(
-        "If, while completing this task, you noticed concrete follow-on work worth filing — a separate bug, a needed refactor, a missing test, a docs gap — that is OUT OF SCOPE for this PR, you may surface it for the human. This is OPTIONAL: only include genuine, actionable proposals, never invent work to fill it, and never list the change you just made.\n\n",
-    );
-    out.push_str(
-        "If (and only if) you have followups, call `\"$BOSS_BIN\" propose followup-task` once per follow-up, during the run:\n\n\
+    format!(
+        "\n## Optional: surface follow-on work as followups\n\n\
+         If you notice concrete, out-of-scope follow-on work (a separate bug, refactor, missing test, or docs gap), \
+         submit it with `\"$BOSS_BIN\" propose followup-task` (run `--help` for all flags); omit this if none:\n\n\
          ```\n\
-         \"$BOSS_BIN\" propose followup-task --name \"<short task title>\" --description \"<one paragraph of scope>\" --rationale \"<why it is worth doing>\"\n\
-         ```\n\n",
-    );
-    out.push_str("- `--name` (required): a short task title.\n");
-    out.push_str("- `--description` / `--description-file` (required, exactly one): one paragraph of scope. Prefer `--description-file` for anything with backticks, quotes, or multiple lines.\n");
-    out.push_str("- `--rationale` (required): why it is worth doing.\n");
-    out.push_str("- `--effort` (optional): one of `trivial` | `small` | `medium` | `large` | `max`.\n");
-    out.push_str("- `--work-kind` (optional): one of `task` | `chore` | `project` (defaults to `chore`).\n\n");
-    out.push_str("Example:\n\n```\n\"$BOSS_BIN\" propose followup-task --name \"Add retry/backoff to the X client\" --description \"The X client fails hard on transient 5xx; add bounded retry with jitter.\" --effort small --work-kind task --rationale \"Observed flakes during this task.\"\n```\n\n");
-    out.push_str(
-        "Do NOT call this at all if you have no followups — never calling it means \"no followups\", which is the normal case. Calling it does not block this PR — it upserts into the originating task's followup group for the human to review; task creation still requires the human's own batch-accept gesture.\n\n",
-    );
-    // Remote composition relocates this embedded path even for proposal-only guidance.
-    out.push_str(&format!(
-        "The legacy artifact location `{output_path}` (`$BOSS_STRUCTURED_OUTPUT`) is reserved for compatibility. Submit every new follow-up with `propose followup-task`.\n\n",
-    ));
-    out.push_str(
-        "**Phrasing matters:** a `followup-task` proposal is submitted, not filed — task creation still needs a human's batch-accept gesture. If your PR body or summary references one, say \"proposed follow-up `prp_…`\" (the id the command prints on success), never \"filed as a followup\" or \"tracked separately\" — you have no ability to file or track anything directly, and that phrasing would be false.\n",
-    );
-    out
+         \"$BOSS_BIN\" propose followup-task --name \"Add retry/backoff to the X client\" --description \"The X client fails hard on transient 5xx; add bounded retry with jitter.\" --effort small --work-kind task --rationale \"Observed flakes during this task.\"\n\
+         ```\n\n\
+         Calling it does not block this PR — it upserts into the originating task's followup group for human review. \
+         The legacy artifact `{output_path}` (`$BOSS_STRUCTURED_OUTPUT`) is reserved for compatibility. Submit every new follow-up with `propose followup-task`.\n\n\
+         **Phrasing matters:** a `followup-task` proposal is submitted, not filed — task creation still needs a human's batch-accept gesture. If your PR body or summary references one, say \"proposed follow-up `prp_…`\" (the id the command prints on success), never \"filed as a followup\" or \"tracked separately\" — you have no ability to file or track anything directly, and that phrasing would be false.\n"
+    )
 }
 
 /// Directive block for `kind = 'investigation'` tasks. States the
@@ -1732,6 +1715,7 @@ fn compose_revision_directive(
     // Include the escalation section so every revision gate (Bazel, non-Bazel
     // or unresolved) has the blocker syntax, --level sibling verb, and
     // proposal guidance it references.
+    out.push_str(&proposal_mechanism_preamble());
     out.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
     out.push_str(&deferred_scope_directive());
     out.push_str(&revision_no_op_completion_directive(slim_worker_brief));
@@ -2636,6 +2620,7 @@ fn compose_ci_remediation_prompt(
     prompt.push_str(project_terms_directive().trim_start());
 
     // This bespoke composer returns before the shared worker guidance is appended.
+    prompt.push_str(&proposal_mechanism_preamble());
     prompt.push_str(&worker_escalation_protocol_directive(run_done_seam_enabled));
 
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {

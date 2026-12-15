@@ -806,3 +806,24 @@ fn worker_rules_teach_effort_escalation_command_for_every_kind_and_driver() {
         }
     }
 }
+
+#[test]
+fn claude_md_teaches_boss_context_and_drops_ask_coordinator_instruction() {
+    for slim in [false, true] {
+        let mut input = sample_input();
+        input.slim_worker_brief = slim;
+        let rendered = claude_md_for(&input);
+        assert!(
+            rendered.contains("## Reading task and product context"),
+            "slim={slim}: missing context section"
+        );
+        assert!(
+            rendered.contains("\"$BOSS_BIN\" context"),
+            "slim={slim}: missing boss context guidance"
+        );
+        assert!(
+            !rendered.contains("ask for any task or product context you need"),
+            "slim={slim}: still tells workers to ask coordinator for context"
+        );
+    }
+}

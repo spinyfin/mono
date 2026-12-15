@@ -283,6 +283,13 @@ PR description with the reason — a justified, visible
 exception is the only way to avoid a "revision required"
 reuse/duplication finding from the automated reviewer.
 
+## Reading task and product context
+
+Use `"$BOSS_BIN" context` (or `"$BOSS_BIN" context --json`) for a sanitized bundle of your
+task, project, product, sibling tasks, dependency edges, and open proposals/attentions.
+Use `"$BOSS_BIN"` read verbs (`task list/show`, `project show`) for further read-only
+lookups, and `"$BOSS_BIN" propose` to propose changes.
+
 ## Boundaries
 
 - Do not modify files outside this workspace. Sibling workspaces
@@ -290,7 +297,8 @@ belong to other workers.
 - Do not modify cube's database, lease state, or workspace registry.
 - `~/Library/Application Support/Boss/` is engine-only.
 Never read, write, or touch it. Do not query the database
-yourself; ask for any task or product context you need.
+yourself — use `"$BOSS_BIN" context` / read verbs for context, and
+`"$BOSS_BIN" propose` to propose changes.
 `bossctl` is not available to workers.
 
 ## Capturing a screenshot for your own verification
