@@ -18,8 +18,8 @@ pub struct CachedProjection {
     model: Projection,
     validity: HashMap<String, (bool, Option<i64>)>,
     /// Retained per-card provenance, kept beside `model` so unchanged cards
-    /// never re-run provenance SQL on incremental refresh while `model.tree()`
-    /// stays within `MAX_RETAINED_BYTES`.
+    /// only re-run provenance SQL when a card or one of its sources changes.
+    /// Both the model and this map count toward `MAX_RETAINED_BYTES`.
     provenance: HashMap<String, Option<Box<boss_protocol::WorkProvenance>>>,
     selection: Option<boss_protocol::DoneSectionSelection>,
     selective_index: Option<super::done_sections::SelectiveIndex>,
@@ -28,6 +28,11 @@ pub struct CachedProjection {
 }
 
 impl CachedProjection {
+    #[cfg(test)]
+    pub(crate) fn encoded_bytes(&self) -> usize {
+        serde_json::to_vec(self.tree()).unwrap().len() + serde_json::to_vec(&self.provenance).unwrap().len()
+    }
+
     /// Retained facts, without merge popover prose. Public responses rebuild
     /// that presentation from these same facts on their response copy.
     pub fn tree(&self) -> &WorkTree {
@@ -179,7 +184,12 @@ impl WorkDb {
             card.review_guide_skip_reason = None;
             provenance.insert(card.id.clone(), card.provenance.take());
         }
-        let retained_bytes = serde_json::to_vec(&retained)?.len() + 3;
+        let retained_bytes = serde_json::to_vec(&retained)?.len()
+            + 3
+            + 2
+            + provenance.iter().try_fold(0, |bytes, (id, value)| {
+                provenance_entry_bytes(id, value).map(|size| bytes + size)
+            })?;
         *projection = if retainable(&retained, retained_bytes, max_retained_bytes) {
             Some(CachedProjection {
                 model: Projection::snapshot(revision, retained),
@@ -205,6 +215,34 @@ fn record_bytes(record: &impl serde::Serialize) -> Result<usize> {
     Ok(serde_json::to_vec(record)?.len() + 1)
 }
 
+fn provenance_entry_bytes(id: &str, value: &Option<Box<boss_protocol::WorkProvenance>>) -> Result<usize> {
+    // Encoded map key, colon, value and a conservative trailing comma.
+    Ok(serde_json::to_vec(id)?.len() + 1 + record_bytes(value)?)
+}
+
+fn references_changed_item(source: &boss_protocol::WorkProvenanceSource, changed: &BTreeSet<String>) -> bool {
+    use boss_protocol::WorkProvenanceSource::*;
+    match source {
+        WorkItem { id, .. } => changed.contains(id),
+        DigestEvent {
+            event_id,
+            handled_work_item_id,
+            ..
+        } => changed.contains(event_id) || handled_work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
+        SplitFollowup {
+            origin_work_item_id, ..
+        } => origin_work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
+        WorkerExecution { work_item_id, .. } => work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
+        PullRequest { .. }
+        | PrComment { .. }
+        | Automation { .. }
+        | ReviewBatch { .. }
+        | CoordinatorChat { .. }
+        | ExternalTracker { .. }
+        | Thread { .. } => false,
+    }
+}
+
 fn incremental(
     conn: &Connection,
     cached: &mut CachedProjection,
@@ -227,6 +265,20 @@ fn incremental(
     // Union the old and new graphs to a fixed point, with a hard bound on
     // both recursive SQL output and in-memory expansion (cycles included).
     let affected = loop {
+        let previous = seeds.clone();
+        // Retained sources also form dependency edges, including references
+        // outside this product and sources that have since been deleted.
+        let dependents: Vec<_> = cached
+            .provenance
+            .iter()
+            .filter_map(|(id, provenance)| {
+                provenance
+                    .as_ref()
+                    .filter(|p| p.sources.iter().any(|source| references_changed_item(source, &seeds)))
+                    .map(|_| id.clone())
+            })
+            .collect();
+        seeds.extend(dependents);
         let Ok(old) = model.affected(seeds.clone()) else {
             return Ok(Err("affected_limit"));
         };
@@ -247,7 +299,7 @@ fn incremental(
         if current.len() > MAX_AFFECTED {
             return Ok(Err("affected_limit"));
         }
-        if current == seeds {
+        if current == previous {
             break current;
         }
         seeds = current;
@@ -321,6 +373,9 @@ fn incremental(
     for task in model.tree().tasks.iter().chain(&model.tree().chores) {
         if affected.contains(&task.id) {
             removed_bytes += record_bytes(task)?;
+            if let Some(value) = cached.provenance.get(&task.id) {
+                removed_bytes += provenance_entry_bytes(&task.id, value)?;
+            }
         }
     }
     for runtime in &model.tree().task_runtimes {
@@ -337,6 +392,9 @@ fn incremental(
             _ => unreachable!("board patch contains only cards"),
         };
         added_bytes += record_bytes(task)? + record_bytes(&entry.runtime)?;
+    }
+    for (id, value) in &patch_provenance {
+        added_bytes += provenance_entry_bytes(id, value)?;
     }
     let count = patch.items.len();
     let (tasks, runtimes) = patch

@@ -1675,3 +1675,192 @@ fn incremental_board_refresh_retains_provenance_and_only_recomputes_invalidated_
     );
     assert_eq!(find_tree_task(&inc_tree, &stable.id).provenance, stable.provenance);
 }
+
+#[test]
+fn incremental_provenance_tracks_non_parent_sources_and_gatekeeper_events() {
+    use crate::board_caches::BoardCaches;
+    use crate::board_projection::Refresh;
+    use boss_metrics::population_timing::PopulationTrace;
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Source invalidation");
+    let origin = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Origin")
+                .build(),
+        )
+        .unwrap();
+    let (event, _) = setup_gatekeeper_event(&db, &product.id, &origin);
+    let mut dependents = Vec::new();
+    for context in [
+        CreationProvenance::builder()
+            .source_kind("file_limit_split")
+            .source_work_item_id(&origin.id)
+            .build(),
+        CreationProvenance::builder()
+            .source_kind("boss_bug")
+            .gatekeeper_event_id(&event)
+            .build(),
+    ] {
+        let task = db
+            .create_chore_with_creation_provenance(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Dependent {}", context.source_kind.as_deref().unwrap()))
+                    .created_via(if context.gatekeeper_event_id.is_some() {
+                        boss_protocol::CREATED_VIA_BG_COORDINATOR_BOSS_BUG
+                    } else {
+                        CREATED_VIA_ENGINE_AUTO
+                    })
+                    .build(),
+                "bg_coordinator",
+                None,
+                Some(&context),
+            )
+            .unwrap();
+        assert!(task.parent_task_id.is_none());
+        assert!(
+            task.provenance
+                .as_ref()
+                .unwrap()
+                .sources
+                .iter()
+                .any(|source| matches!(source,
+                    WorkProvenanceSource::SplitFollowup { origin_work_item_id: Some(id), .. } if id == &origin.id
+                ) || matches!(source, WorkProvenanceSource::DigestEvent { event_id, .. } if event_id == &event))
+        );
+        dependents.push(task.id);
+    }
+    // Reopen an existing database whose gatekeeper journal migration has not
+    // run, so the mutations below also verify upgrade installation.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER board_changes_gatekeeper_events_provenance_INSERT;
+         DROP TRIGGER board_changes_gatekeeper_events_provenance_UPDATE;
+         DROP TRIGGER board_changes_gatekeeper_events_provenance_DELETE;
+         DELETE FROM schema_migrations WHERE id = '20261215_0439_gatekeeper_provenance_journal';",
+        )
+        .unwrap();
+    drop(db);
+    let db = WorkDb::open(_dir.path().join("state.db")).unwrap();
+    let mut model = None;
+    for sql in [
+        "UPDATE tasks SET name = name WHERE id = ?1",
+        "UPDATE tasks SET name = 'Renamed origin', pr_url = 'https://github.com/example/repo/pull/8' WHERE id = ?1",
+        "UPDATE tasks SET deleted_at = '200' WHERE id = ?1",
+        "UPDATE gatekeeper_events SET trigger_kind = 'test_changed', decision_summary = 'New decision', work_item_id = (SELECT work_item_id FROM work_item_creation_provenance WHERE source_kind = 'file_limit_split' LIMIT 1) WHERE id = ?2",
+        "DELETE FROM gatekeeper_events WHERE id = ?2",
+    ] {
+        let conn = db.connect().unwrap();
+        // Positional parameters permit each mutation to use only the relevant ID.
+        let mut stmt = conn.prepare(sql).unwrap();
+        if stmt.parameter_count() > 0 {
+            stmt.raw_bind_parameter(1, &origin.id).unwrap();
+        }
+        if stmt.parameter_count() > 1 {
+            stmt.raw_bind_parameter(2, &event).unwrap();
+        }
+        stmt.raw_execute().unwrap();
+        drop(stmt);
+        drop(conn);
+        let (tree, refresh) = db
+            .refresh_board_projection(
+                &product.id,
+                &mut model,
+                &mut PopulationTrace::disabled(),
+                &BoardCaches::default(),
+                100,
+            )
+            .unwrap();
+        assert!(model.is_some());
+        if sql != "UPDATE tasks SET name = name WHERE id = ?1" {
+            assert!(
+                matches!(refresh, Refresh::Incremental(count) if count > 0),
+                "{sql}: {refresh:?}"
+            );
+        }
+        let fresh = db.get_work_tree_at(&product.id, 100).unwrap();
+        assert_eq!(
+            serde_json::to_value(&tree).unwrap(),
+            serde_json::to_value(&fresh).unwrap(),
+            "{sql}"
+        );
+        for id in &dependents {
+            assert_eq!(
+                find_tree_task(&tree, id).provenance,
+                find_tree_task(&fresh, id).provenance,
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn provenance_reason_counts_toward_cold_and_incremental_retention_limits() {
+    use crate::board_caches::BoardCaches;
+    use crate::board_projection::{Refresh, RefreshLimits};
+    use boss_metrics::population_timing::PopulationTrace;
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Provenance size");
+    let card = db
+        .create_chore_as_actor(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Small card")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+        )
+        .unwrap();
+    let mut model = None;
+    db.refresh_board_projection(
+        &product.id,
+        &mut model,
+        &mut PopulationTrace::disabled(),
+        &BoardCaches::default(),
+        100,
+    )
+    .unwrap();
+    let limit = model.as_ref().unwrap().retained_bytes + 128;
+    let reason = "r".repeat(limit);
+    assert!(serde_json::to_vec(model.as_ref().unwrap().tree()).unwrap().len() < limit);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_item_creation_provenance SET reason = ?2 WHERE work_item_id = ?1",
+            params![card.id, reason],
+        )
+        .unwrap();
+    for expected in [Refresh::Incremental(1), Refresh::Snapshot("cold")] {
+        let (tree, refresh) = db
+            .refresh_board_projection_limited(
+                &product.id,
+                &mut model,
+                &mut PopulationTrace::disabled(),
+                &BoardCaches::default(),
+                100,
+                RefreshLimits {
+                    done_sections: None,
+                    max_retained_bytes: limit,
+                },
+            )
+            .unwrap();
+        assert_eq!(refresh, expected);
+        assert!(model.is_none());
+        assert_eq!(
+            find_tree_task(&tree, &card.id)
+                .provenance
+                .as_ref()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some(reason.as_str())
+        );
+        assert_eq!(
+            serde_json::to_value(&tree).unwrap(),
+            serde_json::to_value(db.get_work_tree_at(&product.id, 100).unwrap()).unwrap()
+        );
+    }
+}

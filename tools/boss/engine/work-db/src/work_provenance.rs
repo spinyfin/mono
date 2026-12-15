@@ -184,6 +184,23 @@ pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
              END;",
         )?;
     }
+    if table_exists(conn, "gatekeeper_events")? {
+        // Event IDs are provenance dependencies just like work-item IDs.
+        // Retained DigestEvent sources let updates and deletes invalidate only
+        // the cards that read this event, without a broad board rebuild.
+        for (operation, ids) in [
+            ("INSERT", "SELECT NEW.id AS id"),
+            ("UPDATE", "SELECT OLD.id AS id UNION SELECT NEW.id"),
+            ("DELETE", "SELECT OLD.id AS id"),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS board_changes_gatekeeper_events_provenance_{operation}
+                 AFTER {operation} ON gatekeeper_events BEGIN
+                 INSERT INTO board_changes(item_id, source) SELECT id, 'gatekeeper_events' FROM ({ids});
+                 END;"
+            ))?;
+        }
+    }
     if table_exists(conn, "automations")? {
         conn.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS board_changes_automations_provenance_UPDATE
