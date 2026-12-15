@@ -125,6 +125,7 @@ pub(crate) mod frontend_metrics;
 mod gatekeeper;
 mod github_auth;
 pub(crate) mod handler_helpers;
+mod handoff;
 mod history;
 mod hook_derived_events;
 mod hosts;
@@ -253,7 +254,6 @@ use pane_delivery::{PaneInjectOutcome, PaneInjectRequest, PaneInputPosture, Pane
 // keep their public `boss_engine::app::` paths.
 pub use app_session::SendToAppError;
 use app_session::{APP_CHANNEL_UNHEALTHY_STREAK, AppChannelHealth, AppSessionHandle};
-use pid_file::PidFileGuard;
 use probes::{ProbeDispatchOutcome, ServerStateProbeQueuer};
 pub use trust::{PeerClass, RpcTier};
 

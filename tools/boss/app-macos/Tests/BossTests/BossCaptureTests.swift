@@ -583,6 +583,177 @@ final class EngineProcessControllerTests: XCTestCase {
             )
         )
     }
+
+    func testUpgradeHoldsLockedHandoffMarkerAcrossShutdownAndLaunchAndCleansUp() throws {
+        let fixture = try Fixture(reachableSocket: .primary, runningFingerprint: "stale-engine")
+        let observedDuringShutdown = LockBox<EngineHandoffPayload?>(nil)
+        let lockedDuringShutdown = LockBox<Bool>(false)
+        let observedDuringLaunch = LockBox<String?>(nil)
+        fixture.socketControl.onShutdown = {
+            let markerPath = fixture.paths.handoffMarkerPath
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: markerPath)) {
+                observedDuringShutdown.set(try? JSONDecoder().decode(EngineHandoffPayload.self, from: data))
+            }
+            let probeFD = Darwin.open(markerPath, O_RDONLY | O_CLOEXEC)
+            if probeFD >= 0 {
+                defer { _ = Darwin.close(probeFD) }
+                if flock(probeFD, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK {
+                    lockedDuringShutdown.set(true)
+                } else {
+                    _ = flock(probeFD, LOCK_UN)
+                }
+            }
+        }
+
+        let controllerBox = LockBox<EngineProcessController?>(nil)
+        let controller = fixture.makeController { _, _, _ in
+            observedDuringLaunch.set(controllerBox.get()?.activeHandoffToken)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath))
+            return 4242
+        }
+        controllerBox.set(controller)
+        defer {
+            controller.stop()
+            controllerBox.set(nil)
+        }
+
+        try controller.start()
+
+        let payload = try XCTUnwrap(
+            observedDuringShutdown.get(),
+            "handoff marker must be published before sending Shutdown RPC"
+        )
+        XCTAssertTrue(lockedDuringShutdown.get(), "handoff marker must hold LOCK_EX during Shutdown RPC")
+        XCTAssertEqual(payload.appPID, UInt32(getpid()))
+        XCTAssertEqual(payload.replacingPID, UInt32(fixture.runningPid))
+        XCTAssertEqual(payload.socketPath, fixture.paths.socketPath)
+        XCTAssertFalse(payload.handoffToken.isEmpty)
+        XCTAssertEqual(observedDuringLaunch.get(), payload.handoffToken)
+        XCTAssertNil(controller.activeHandoffToken)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath),
+            "handoff marker must be removed once replacement launch completes"
+        )
+    }
+
+    func testMatchingVersionCheckDoesNotPublishHandoffMarker() throws {
+        let fixture = try Fixture(reachableSocket: .primary)
+        let controller = fixture.makeController()
+        defer { controller.stop() }
+
+        try controller.start()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath))
+    }
+
+    func testKillSwitchInFeatureFlagsTomlSuppressesHandoffMarker() throws {
+        let fixture = try Fixture(reachableSocket: .primary, runningFingerprint: "stale-engine")
+        try "engine_upgrade_handoff_gate = false\n".write(
+            toFile: fixture.paths.featureFlagsPath,
+            atomically: true,
+            encoding: .utf8
+        )
+        let markerSeenOnShutdown = LockBox<Bool>(false)
+        let markerSeenOnLaunch = LockBox<Bool>(false)
+        fixture.socketControl.onShutdown = {
+            markerSeenOnShutdown.set(FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath))
+        }
+        let controller = fixture.makeController { _, _, _ in
+            markerSeenOnLaunch.set(FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath))
+            return 4242
+        }
+        defer { controller.stop() }
+
+        try controller.start()
+
+        XCTAssertFalse(markerSeenOnShutdown.get())
+        XCTAssertFalse(markerSeenOnLaunch.get())
+    }
+
+    func testHandoffPublicationFailureAbortsUpgradeAndRestartBeforeShutdown() throws {
+        // Blocking `<pidPath>.handoff` with a directory forces `rename` to fail with EISDIR.
+        let upgradeFixture = try Fixture(reachableSocket: .primary, runningFingerprint: "stale-engine")
+        try FileManager.default.createDirectory(
+            atPath: upgradeFixture.paths.handoffMarkerPath,
+            withIntermediateDirectories: true
+        )
+        let upgradeLaunches = LaunchRecorder()
+        let upgradeController = upgradeFixture.makeController { _, _, socketPath in
+            upgradeLaunches.record(socketPath)
+            return 4242
+        }
+        defer { upgradeController.stop() }
+
+        XCTAssertThrowsError(try upgradeController.start())
+        XCTAssertTrue(
+            upgradeFixture.socketControl.shutdownRequests.isEmpty,
+            "upgrade must not send Shutdown RPC when handoff marker publication fails"
+        )
+        XCTAssertTrue(
+            upgradeLaunches.socketPaths.isEmpty,
+            "upgrade must not launch a replacement when handoff marker publication fails"
+        )
+        XCTAssertNotNil(
+            upgradeController.lastLaunchError,
+            "handoff publication failure must surface through the non-modal launch-error path"
+        )
+
+        let restartFixture = try Fixture(reachableSocket: .primary)
+        try FileManager.default.createDirectory(
+            atPath: restartFixture.paths.handoffMarkerPath,
+            withIntermediateDirectories: true
+        )
+        let restartLaunches = LaunchRecorder()
+        let restartController = restartFixture.makeController { _, _, socketPath in
+            restartLaunches.record(socketPath)
+            return 4242
+        }
+        defer { restartController.stop() }
+
+        XCTAssertThrowsError(try restartController.restart())
+        XCTAssertTrue(
+            restartFixture.socketControl.shutdownRequests.isEmpty,
+            "restart must not send Shutdown RPC when handoff marker publication fails"
+        )
+        XCTAssertTrue(
+            restartLaunches.socketPaths.isEmpty,
+            "restart must not launch a replacement when handoff marker publication fails"
+        )
+        XCTAssertNotNil(
+            restartController.lastLaunchError,
+            "restart handoff publication failure must surface through lastLaunchError"
+        )
+    }
+
+    func testForceRestartUnderBazelRunUsesBazelRunHandoffTTL() throws {
+        // Under XCTest, Bundle.main has no bundled engine binary, so
+        // resolveEngineCommand falls back to `bazel run //tools/boss/engine/core:engine`.
+        let fixture = try Fixture(reachableSocket: .primary)
+        let observedPayload = LockBox<EngineHandoffPayload?>(nil)
+        let beforeMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        fixture.socketControl.onShutdown = {
+            if let data = FileManager.default.contents(atPath: fixture.paths.handoffMarkerPath),
+               let payload = try? JSONDecoder().decode(EngineHandoffPayload.self, from: data)
+            {
+                observedPayload.set(payload)
+            }
+        }
+        let controller = fixture.makeController(forceRestart: true) { _, _, _ in 4242 }
+        defer { controller.stop() }
+
+        try controller.start()
+
+        let payload = try XCTUnwrap(
+            observedPayload.get(),
+            "forceRestart must publish a handoff marker before Shutdown RPC"
+        )
+        let ttlMs = payload.expiresAtEpochMs - beforeMs
+        XCTAssertGreaterThan(
+            ttlMs,
+            Int64((EngineHandoffGuard.defaultTTL + 30) * 1000.0),
+            "forceRestart under bazel run must use bazelRunTTL (150s), not defaultTTL (60s); got \(ttlMs)ms"
+        )
+    }
 }
 
 private extension EngineProcessControllerTests {
@@ -604,6 +775,7 @@ private extension EngineProcessControllerTests {
         private let runningPid: pid_t?
         private var requests: [String] = []
         private var shutdowns: [String] = []
+        var onShutdown: (@Sendable () -> Void)?
 
         init(reachableSocket: String, expectedFingerprint: String?, runningPid: pid_t?) {
             self.reachableSocket = reachableSocket
@@ -633,6 +805,7 @@ private extension EngineProcessControllerTests {
         }
 
         func shutdown(socketPath: String, tokenPath _: String, timeoutSeconds _: Double) throws -> pid_t? {
+            onShutdown?()
             lock.withLock { shutdowns.append(socketPath) }
             return runningPid
         }
@@ -704,6 +877,23 @@ private extension EngineProcessControllerTests {
         }
     }
 
+    final class LockBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ value: Value) {
+            self.value = value
+        }
+
+        func set(_ newValue: Value) {
+            lock.withLock { value = newValue }
+        }
+
+        func get() -> Value {
+            lock.withLock { value }
+        }
+    }
+
     struct Fixture {
         static let runningPid: pid_t = 4321
         static let fastStopPolicy = EngineStopPolicy(
@@ -764,13 +954,14 @@ private extension EngineProcessControllerTests {
         }
 
         func makeController(
+            forceRestart: Bool = false,
             stopPolicy: EngineStopPolicy = .default,
             launchHandler: (@Sendable (String, String?, String) throws -> pid_t)? = nil
         ) -> EngineProcessController {
             EngineProcessController(
                 paths: paths,
                 launchDirectory: temp.path,
-                forceRestart: false,
+                forceRestart: forceRestart,
                 stopOnExit: false,
                 restartPolicy: .default,
                 socketControl: socketControl,

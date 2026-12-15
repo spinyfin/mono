@@ -10,6 +10,7 @@
 use boss_engine_utils::process_args;
 pub mod execution_lines;
 pub mod finding_disposition_report;
+pub use boss_engine_handoff as handoff;
 mod replay;
 mod retry;
 #[cfg(test)]
@@ -33,6 +34,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{sleep, timeout};
 
+pub use handoff::{
+    ENGINE_HANDOFF_TOKEN_ENV, ENGINE_UPGRADE_HANDOFF_GATE_FLAG, EngineHandoffMarker, HandoffMarkerGuard,
+    handoff_marker_path, is_handoff_gate_enabled,
+};
 pub use replay::{DUPLICATE_GUARD_WINDOW, ReplaySafety, replay_safety, replay_safety_with, request_name};
 pub use retry::{DEFAULT_MAX_WAIT, EngineUnreachable, MAX_WAIT_ENV, NoticeSink, OutcomeUnknown, RetryPolicy};
 use retry::{RetryState, is_unreachable_kind};
@@ -83,6 +88,7 @@ pub struct Discovery {
     pub legacy_socket_path: Option<String>,
     pub legacy_pid_file_path: Option<String>,
     pub control_token_path: PathBuf,
+    pub feature_flags_path: PathBuf,
     pub autostart: bool,
     pub engine: EngineCommand,
     pub launch_directory: PathBuf,
@@ -130,6 +136,7 @@ impl Discovery {
             None => default_control_token_path()
                 .context("HOME must be set to derive the default engine-control token path")?,
         };
+        let feature_flags_path = handoff::resolve_feature_flags_path(&socket_path);
         let launch_directory = resolve_launch_directory()?;
         let engine = resolve_engine_command(&socket_path)?;
         let worker_environment = non_empty_env(WORKER_RUN_ENV).is_some();
@@ -140,6 +147,7 @@ impl Discovery {
             legacy_socket_path,
             legacy_pid_file_path,
             control_token_path,
+            feature_flags_path,
             autostart: !worker_environment,
             engine,
             launch_directory,
@@ -534,11 +542,39 @@ async fn connect_any_endpoint(discovery: &Discovery, deadline: Instant) -> io::R
             break;
         }
         match connect_until(socket_path, deadline).await {
-            Ok(stream) => return Ok((stream, socket_path.to_owned())),
-            Err(err) => primary_error.get_or_insert(err),
-        };
+            Ok(stream) => {
+                if let Some(replacing_pid) = shutting_down_handoff_peer(discovery, &stream) {
+                    drop(stream);
+                    primary_error.get_or_insert_with(|| {
+                        io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            format!("engine pid {replacing_pid} is shutting down for app upgrade handoff"),
+                        )
+                    });
+                    continue;
+                }
+                return Ok((stream, socket_path.to_owned()));
+            }
+            Err(err) => {
+                primary_error.get_or_insert(err);
+            }
+        }
     }
     Err(primary_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no engine endpoint configured")))
+}
+
+fn stream_peer_pid(stream: &UnixStream) -> Option<u32> {
+    stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid())
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+fn shutting_down_handoff_peer(discovery: &Discovery, stream: &UnixStream) -> Option<u32> {
+    let handoff = handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path)?;
+    let replacing_pid = handoff.replacing_pid?;
+    (stream_peer_pid(stream) == Some(replacing_pid)).then_some(replacing_pid)
 }
 
 /// `UnixStream::connect` that cannot outlive `deadline` or the per-attempt
@@ -607,15 +643,26 @@ pub async fn discover_running_engine(discovery: &Discovery) -> Option<RunningEng
 }
 
 async fn discover_running_engine_until(discovery: &Discovery, deadline: Instant) -> Option<RunningEngine> {
+    discover_engine_until_filtered(discovery, deadline, false).await
+}
+
+async fn discover_usable_engine_until(discovery: &Discovery, deadline: Instant) -> Option<RunningEngine> {
+    discover_engine_until_filtered(discovery, deadline, true).await
+}
+
+async fn discover_engine_until_filtered(
+    discovery: &Discovery,
+    deadline: Instant,
+    skip_handoff_replacing_pid: bool,
+) -> Option<RunningEngine> {
     for (socket_path, pid_file_path) in discovery.endpoint_candidates() {
         let Ok(stream) = connect_until(socket_path, deadline).await else {
             continue;
         };
-        let peer_pid = stream
-            .peer_cred()
-            .ok()
-            .and_then(|credentials| credentials.pid())
-            .and_then(|pid| u32::try_from(pid).ok());
+        if skip_handoff_replacing_pid && shutting_down_handoff_peer(discovery, &stream).is_some() {
+            continue;
+        }
+        let peer_pid = stream_peer_pid(&stream);
         // Peer credentials are direct, unforgeable proof of which process
         // owns the socket we just connected to; the pid file is the
         // deletable, potentially stale artefact this discovery step
@@ -665,7 +712,17 @@ pub fn read_pid_file(pid_file_path: &str) -> Option<u32> {
 }
 
 pub async fn ensure_engine_running(discovery: &Discovery) -> Result<()> {
-    ensure_engine_running_with(discovery, true, discovery.start_timeout, &mut None).await
+    let wait = if let Some(marker) = handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path)
+        && discovery.retry.is_enabled()
+    {
+        let remaining_ms =
+            u64::try_from((marker.expires_at_epoch_ms - handoff::current_epoch_ms()).max(0)).unwrap_or(0);
+        let handoff_wait = Duration::from_millis(remaining_ms).saturating_add(discovery.start_timeout);
+        discovery.start_timeout.max(handoff_wait.min(discovery.retry.max_wait))
+    } else {
+        discovery.start_timeout
+    };
+    ensure_engine_running_with(discovery, true, wait, &mut None).await
 }
 
 /// [`ensure_engine_running`] with the pieces `BossClient::connect` needs to
@@ -680,9 +737,57 @@ async fn ensure_engine_running_with(
     spawned: &mut Option<Child>,
 ) -> Result<()> {
     let deadline = Instant::now() + wait;
-    if discover_running_engine_until(discovery, deadline).await.is_some() {
+    if discover_usable_engine_until(discovery, deadline).await.is_some() {
         return Ok(());
     }
+
+    // Defer auto-start while the macOS app holds an active upgrade/restart
+    // handoff marker: poll for the replacement socket rather than spawning a
+    // competing standalone engine. If the marker disappears (app finished,
+    // crashed, expired, or the kill switch was turned off) without leaving a
+    // reachable socket, fall through immediately to normal auto-start.
+    let mut waited_on_handoff = false;
+    if handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path).is_some() {
+        waited_on_handoff = true;
+        loop {
+            if discover_usable_engine_until(discovery, deadline).await.is_some() {
+                return Ok(());
+            }
+            let Some(current_handoff) =
+                handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path)
+            else {
+                if discover_usable_engine_until(discovery, Instant::now() + CONNECT_ATTEMPT_TIMEOUT)
+                    .await
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                break;
+            };
+            if Instant::now() >= deadline {
+                bail!(
+                    "app engine handoff in progress (app pid {}); replacement engine socket {} is not yet ready",
+                    current_handoff.app_pid,
+                    discovery.socket_path
+                );
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let post_handoff_wait = if waited_on_handoff {
+        discovery
+            .start_timeout
+            .min(wait)
+            .max(deadline.saturating_duration_since(Instant::now()))
+    } else {
+        wait
+    };
+    let post_handoff_deadline = if waited_on_handoff {
+        Instant::now() + post_handoff_wait
+    } else {
+        deadline
+    };
 
     // A pid file naming a live, recognizably-engine process is worth
     // waiting on rather than starting a competitor. But `running_engine_pid`
@@ -698,7 +803,7 @@ async fn ensure_engine_running_with(
         .find_map(|(_, pid_path)| running_engine_pid(pid_path).map(|pid| (pid, pid_path)))
         .filter(|(pid, _)| is_likely_engine_process(*pid))
     {
-        if wait_for_discovered_engine_until(discovery, deadline, spawned).await? {
+        if wait_for_discovered_engine_until(discovery, post_handoff_deadline, spawned).await? {
             return Ok(());
         }
         bail!(
@@ -710,7 +815,7 @@ async fn ensure_engine_running_with(
     if !allow_spawn {
         // We already started an engine for this call and it has not
         // published its socket yet: keep waiting, do not start another.
-        if wait_for_discovered_engine_until(discovery, deadline, spawned).await? {
+        if wait_for_discovered_engine_until(discovery, post_handoff_deadline, spawned).await? {
             return Ok(());
         }
         bail!(
@@ -721,14 +826,14 @@ async fn ensure_engine_running_with(
 
     let child = start_engine_process(discovery).map_err(|err| AutostartFailed(format!("{err:#}")))?;
     *spawned = Some(child);
-    if wait_for_discovered_engine_until(discovery, Instant::now() + wait, spawned).await? {
+    if wait_for_discovered_engine_until(discovery, Instant::now() + post_handoff_wait, spawned).await? {
         return Ok(());
     }
 
     bail!(
         "boss engine did not become ready at {} within {} seconds",
         discovery.socket_path,
-        wait.as_secs()
+        post_handoff_wait.as_secs()
     )
 }
 
@@ -754,19 +859,29 @@ async fn wait_for_discovered_engine_until(
     child: &mut Option<Child>,
 ) -> Result<bool> {
     while Instant::now() < deadline {
-        if discover_running_engine_until(discovery, deadline).await.is_some() {
+        if discover_usable_engine_until(discovery, deadline).await.is_some() {
             return Ok(true);
         }
-        if let Some(child) = child
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            // A concurrent autostart may have won ownership while our child
-            // exited. Check again before reporting a startup failure.
-            if discover_running_engine_until(discovery, deadline).await.is_some() {
+        let exited = match child.as_mut() {
+            Some(child_proc) => match child_proc.try_wait() {
+                Ok(Some(status)) => Some((child_proc.id(), status)),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some((child_id, status)) = exited {
+            // A concurrent autostart or app handoff may have won ownership
+            // while our child exited. Check again before reporting failure.
+            if discover_usable_engine_until(discovery, deadline).await.is_some() {
                 return Ok(true);
             }
+            if handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path).is_some() {
+                *child = None;
+                sleep(Duration::from_millis(50)).await;
+                continue;
+            }
             let another_engine = discovery.endpoint_candidates().into_iter().any(|(_, path)| {
-                running_engine_pid(path).is_some_and(|pid| pid != child.id() && is_likely_engine_process(pid))
+                running_engine_pid(path).is_some_and(|pid| pid != child_id && is_likely_engine_process(pid))
             });
             if another_engine {
                 sleep(Duration::from_millis(100)).await;
@@ -1033,6 +1148,8 @@ fn start_engine_process(discovery: &Discovery) -> Result<Child> {
         .current_dir(&discovery.launch_directory)
         .env("BOSS_ENGINE_PID_PATH", &discovery.pid_file_path)
         .env("BOSS_SOCKET_PATH", &discovery.socket_path)
+        .env_remove("BOSS_APP_PID")
+        .env_remove(handoff::ENGINE_HANDOFF_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1414,6 +1531,7 @@ mod tests {
             legacy_socket_path: Some(legacy_socket.to_string_lossy().into_owned()),
             legacy_pid_file_path: Some(tmp.path().join("missing-legacy.pid").to_string_lossy().into_owned()),
             control_token_path: tmp.path().join("engine-control.token"),
+            feature_flags_path: tmp.path().join("feature-flags.toml"),
             autostart: false,
             engine: EngineCommand {
                 program: "unused".into(),
@@ -1448,6 +1566,7 @@ mod tests {
             legacy_socket_path: None,
             legacy_pid_file_path: None,
             control_token_path: tmp.path().join("missing.token"),
+            feature_flags_path: tmp.path().join("feature-flags.toml"),
             autostart: false,
             engine: EngineCommand {
                 program: "unused".into(),

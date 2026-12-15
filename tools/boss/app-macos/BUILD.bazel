@@ -493,6 +493,30 @@ swift_library(
 )
 
 macos_unit_test(
+    name = "EngineUpgradeHandoffIntegrationTests",
+    size = "medium",
+    data = [
+        "//tools/boss/cli:boss",
+        "//tools/boss/engine/core:engine_fixture_test",
+    ],
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":engine_upgrade_handoff_integration_tests_lib"],
+)
+
+swift_library(
+    name = "engine_upgrade_handoff_integration_tests_lib",
+    testonly = True,
+    srcs = [
+        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
+        "Tests/EngineIntegration/EngineUpgradeHandoffIntegrationTests.swift",
+    ],
+    module_name = "EngineUpgradeHandoffIntegrationTests",
+    deps = [":boss_mac_app_lib"],
+)
+
+macos_unit_test(
     name = "BossTestsCommentsTranscript",
     size = "small",
     env = XCODE_TEST_ENV,

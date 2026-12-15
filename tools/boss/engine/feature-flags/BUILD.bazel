@@ -117,6 +117,7 @@ rust_library(
         "BOSS_FEATURE_FLAGS_GENERATED_RS": "$(execpath :generated_flags)",
     },
     visibility = [
+        "//tools/boss/engine-handoff:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",

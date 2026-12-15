@@ -26,6 +26,7 @@ rust_library(
     ],
     deps = [
         "//tools/boss/backoff",
+        "//tools/boss/engine-handoff",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
@@ -43,6 +44,7 @@ rust_test(
     ),
     deps = [
         "//tools/boss/backoff",
+        "//tools/boss/engine-handoff",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
         "//tools/boss/protocol",

@@ -31,6 +31,7 @@ fn discovery(dir: &Path, retry: RetryPolicy) -> Discovery {
         legacy_socket_path: None,
         legacy_pid_file_path: None,
         control_token_path: dir.join("engine.token"),
+        feature_flags_path: dir.join("feature-flags.toml"),
         autostart: false,
         engine: EngineCommand {
             program: "unused".into(),
@@ -666,4 +667,233 @@ async fn autostart_loser_waits_for_the_winners_socket() {
     let result = BossClient::connect(&discovery).await;
     let _listener = engine.await.unwrap();
     assert!(result.is_ok(), "winner becomes reachable: {result:?}");
+}
+
+#[tokio::test]
+async fn autostart_waits_out_active_app_handoff_without_spawning_competitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let counter = dir.path().join("spawns");
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let mut discovery = discovery(dir.path(), fast_policy(Duration::from_secs(10), &notices));
+    discovery.autostart = true;
+    discovery.start_timeout = Duration::from_secs(5);
+    discovery.engine = EngineCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("echo x >> '{}'; exit 0", counter.display())],
+        source: "test".into(),
+        attempted: Vec::new(),
+    };
+
+    let guard = HandoffMarkerGuard::acquire(
+        &discovery.pid_file_path,
+        42_000,
+        Some(41_999),
+        "handoff-tok-1",
+        &discovery.socket_path,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+
+    let socket = discovery.socket_path.clone();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let app_accepted = Arc::clone(&accepted);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let app_handoff = tokio::spawn(async move {
+        sleep(Duration::from_millis(200)).await;
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = spawn_engine(listener, 0, app_accepted, version_event());
+        sleep(Duration::from_millis(50)).await;
+        drop(guard);
+        let _ = done_rx.await;
+        server.abort();
+    });
+
+    let mut client = BossClient::connect(&discovery)
+        .await
+        .expect("CLI connects once app replacement binds");
+    let (_, _, _, fp) = client
+        .get_engine_version()
+        .await
+        .expect("request succeeds against app replacement");
+    assert_eq!(fp, "fp");
+    assert!(
+        !counter.exists(),
+        "CLI autostart must not spawn a competing engine while an app handoff marker is active"
+    );
+
+    let _ = done_tx.send(());
+    app_handoff.await.unwrap();
+}
+
+#[tokio::test]
+async fn autostart_skips_dying_replacing_pid_listener_until_replacement_binds() {
+    let dir = tempfile::tempdir().unwrap();
+    let counter = dir.path().join("spawns");
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let mut discovery = discovery(dir.path(), fast_policy(Duration::from_secs(10), &notices));
+    discovery.autostart = true;
+    discovery.start_timeout = Duration::from_secs(5);
+    discovery.engine = EngineCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("echo x >> '{}'; exit 0", counter.display())],
+        source: "test".into(),
+        attempted: Vec::new(),
+    };
+
+    // Old listener owned by this process's PID (simulating the old engine's
+    // bound socket while its shutdown drain is still completing). Any request
+    // delivered to it would record here; none may arrive.
+    let old_listener = UnixListener::bind(&discovery.socket_path).unwrap();
+    let old_requests = Arc::new(AtomicUsize::new(0));
+    let old_requests_bg = Arc::clone(&old_requests);
+    let (stop_old_tx, mut stop_old_rx) = tokio::sync::oneshot::channel();
+    let old_drain = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_old_rx => break,
+                accepted = old_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let count = Arc::clone(&old_requests_bg);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stream);
+                        if read_request(&mut reader).await.is_some() {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let this_pid = std::process::id();
+    let guard = HandoffMarkerGuard::acquire(
+        &discovery.pid_file_path,
+        this_pid,
+        Some(this_pid),
+        "handoff-tok-drain",
+        &discovery.socket_path,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+
+    let socket = discovery.socket_path.clone();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let replacement_accepted = Arc::clone(&accepted);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let swap = tokio::spawn(async move {
+        sleep(Duration::from_millis(180)).await;
+        let _ = stop_old_tx.send(());
+        old_drain.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+        sleep(Duration::from_millis(80)).await;
+        let new_listener = UnixListener::bind(&socket).unwrap();
+        let server = spawn_engine(new_listener, 0, replacement_accepted, version_event());
+        drop(guard);
+        let _ = done_rx.await;
+        server.abort();
+    });
+
+    let mut client = BossClient::connect(&discovery)
+        .await
+        .expect("connect waits past replacing_pid drain and reaches replacement");
+    let (_, _, _, fp) = client.get_engine_version().await.unwrap();
+    assert_eq!(fp, "fp");
+    assert_eq!(
+        old_requests.load(Ordering::SeqCst),
+        0,
+        "no request may be sent to the dying replacing_pid socket"
+    );
+    assert!(accepted.load(Ordering::SeqCst) >= 1);
+    assert!(!counter.exists(), "no competing engine spawned during drain+gap");
+
+    let _ = done_tx.send(());
+    swap.await.unwrap();
+}
+
+#[tokio::test]
+async fn autostart_recovers_after_handoff_marker_expires_or_kill_switch_turns_off() {
+    // 1. Expired marker (wedged-but-alive app) must fall back to CLI autostart.
+    let dir = tempfile::tempdir().unwrap();
+    let counter = dir.path().join("spawns");
+    let release = dir.path().join("release");
+    let _cleanup = FixtureShell::new(release.clone());
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let mut expired_discovery = discovery(dir.path(), fast_policy(Duration::from_millis(500), &notices));
+    expired_discovery.autostart = true;
+    expired_discovery.start_timeout = Duration::from_millis(250);
+    expired_discovery.engine = EngineCommand {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "echo x >> '{}'; while [ ! -f '{}' ]; do sleep 0.02; done",
+                counter.display(),
+                release.display()
+            ),
+        ],
+        source: "test".into(),
+        attempted: Vec::new(),
+    };
+
+    let _expired_guard = HandoffMarkerGuard::acquire(
+        &expired_discovery.pid_file_path,
+        55_000,
+        None,
+        "handoff-tok-expiring",
+        &expired_discovery.socket_path,
+        Duration::from_millis(120),
+    )
+    .unwrap();
+
+    let _ = BossClient::connect(&expired_discovery).await;
+    let launches = std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
+    assert_eq!(
+        launches, 1,
+        "once the handoff marker TTL expires, CLI autostart must proceed"
+    );
+
+    // 2. Runtime kill switch `engine_upgrade_handoff_gate = false` bypasses a live marker immediately.
+    let dir_off = tempfile::tempdir().unwrap();
+    let counter_off = dir_off.path().join("spawns");
+    let release_off = dir_off.path().join("release");
+    let _cleanup_off = FixtureShell::new(release_off.clone());
+    let mut discovery_off = discovery(dir_off.path(), fast_policy(Duration::from_millis(300), &notices));
+    discovery_off.autostart = true;
+    discovery_off.engine = EngineCommand {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "echo x >> '{}'; while [ ! -f '{}' ]; do sleep 0.02; done",
+                counter_off.display(),
+                release_off.display()
+            ),
+        ],
+        source: "test".into(),
+        attempted: Vec::new(),
+    };
+    std::fs::write(
+        &discovery_off.feature_flags_path,
+        "engine_upgrade_handoff_gate = false\n",
+    )
+    .unwrap();
+    let _live_guard = HandoffMarkerGuard::acquire(
+        &discovery_off.pid_file_path,
+        55_001,
+        None,
+        "handoff-tok-disabled",
+        &discovery_off.socket_path,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+
+    let _ = BossClient::connect(&discovery_off).await;
+    let off_launches = std::fs::read_to_string(&counter_off)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        off_launches, 1,
+        "disabling engine_upgrade_handoff_gate must restore pre-handoff CLI autostart immediately"
+    );
 }
