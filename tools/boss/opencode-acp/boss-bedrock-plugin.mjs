@@ -185,6 +185,8 @@ export default async function BossBedrockPlugin({ client, directory }) {
       for (const key of secretKeys) output.env[key] = "";
     },
     "tool.execute.before": async (input, output) => {
+      // The internal repair tool only returns argument errors to the model.
+      if (input.tool === "invalid") return;
       ready();
       const name = toolNames[input.tool];
       if (!name) throw new Error("Boss PreToolUse denied unsupported tool");
@@ -322,6 +324,7 @@ export default async function BossBedrockPlugin({ client, directory }) {
           message_id: part.messageID,
           part_id: part.id,
           model: message.modelID,
+          finish_reason: part.reason,
           is_subagent: Boolean(session.parentID),
           is_compaction: message.agent === "compaction",
           input_tokens: t.input,

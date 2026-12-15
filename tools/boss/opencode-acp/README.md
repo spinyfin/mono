@@ -52,7 +52,8 @@ The plugin imports only built-in modules; no npm packages are needed.
   malformed decisions, `block`/`deny`/`ask` decisions, and per-guard timeouts
   deny tools, forwarding any guard `reason` / `permissionDecisionReason`
   (with secrets redacted) in the error. Unknown tools are denied until an
-  explicit canonical mapping is added.
+  explicit canonical mapping is added. The side-effect-free internal `invalid`
+  repair tool is exempt so argument validation errors reach the model.
 
 ## Measured wire and telemetry contract
 
@@ -64,10 +65,21 @@ The contract uses the actual signed release through `boss-agent-host` and
 credential. The standard test sandbox denies external networking. It tests
 initialize, multi-turn execution, root/task-subagent guard denials, shell
 secret scrubbing, 429 retry and request-id telemetry, root/subagent/compaction
-usage, cancellation during an outstanding request, and session close.
+usage, output-token truncation, expired credentials, cancellation during an
+outstanding request, and session close.
 
 These details differ from assuming a generic ACP implementation:
 
+- Bedrock `max_tokens` returns ACP `stopReason: "end_turn"` in 1.19.6.
+  `usage.jsonl` preserves the step-finish `finish_reason: "length"`; downstream
+  continuation must use this signal rather than trust ACP completion. Correlate
+  new records with the active root session/turn, excluding subagent and compaction
+  records and already consumed parts. A later normal turn must not inherit a
+  previous turn's truncation.
+- HTTP `403 ExpiredTokenException` produces JSON-RPC error `-32603`,
+  `data.errorName: "APIError"`, and `Internal error: undefined: <message>`.
+  ACP does not preserve the status, AWS error type, or request ID in this fixture;
+  credential classification cannot assume those fields exist in the ACP error.
 - `session/new` does **not** forward a title. The plugin disables the built-in
   title agent in its config hook; the mock asserts the expected request
   sequence without a title/model side request.
@@ -84,7 +96,8 @@ These details differ from assuming a generic ACP implementation:
   of that upstream race without relaxing its output assertions.
 
 `usage.jsonl` records are mode 0600, keyed by `(session_id, message_id, part_id)`.
-They carry model, subagent/compaction classification, timestamps, and **net**
+They carry model, step-finish `finish_reason` (`stop`, `tool-calls`, or `length`),
+subagent/compaction classification, timestamps, and **net**
 `input_tokens`, `cache_write_tokens`, `cache_read_tokens`, `output_tokens`.
 The plugin reserves each key before asynchronous lookups to deduplicate
 concurrent event deliveries. Consumers should also fold by this key across

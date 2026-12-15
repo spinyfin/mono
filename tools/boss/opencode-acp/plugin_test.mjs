@@ -30,6 +30,10 @@ function guard(source, extra = {}) {
   writeFileSync(guards, JSON.stringify([{ argv: [process.execPath, script], ...extra }]));
 }
 
+// Internal repair errors must reach the model even without a guard file.
+await before("invalid", { tool: "unknown", error: "invalid arguments" });
+await assert.rejects(() => before("unknown"), /unsupported tool/);
+
 // Guard file and schema validation.
 await assert.rejects(before, /ENOENT/);
 writeFileSync(guards, "[]");
@@ -217,6 +221,7 @@ const event = {
     time: 2,
     part: {
       type: "step-finish",
+      reason: "length",
       id: "part",
       messageID: "message",
       sessionID: "child",
@@ -227,6 +232,7 @@ const event = {
 await Promise.all([hooks.event({ event }), hooks.event({ event })]);
 const usage = readFileSync(join(home, "usage.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
 assert.equal(usage.length, 1);
+assert.equal(usage[0].finish_reason, "length");
 assert.equal(usage[0].is_subagent, true);
 assert.equal(usage[0].is_compaction, true);
 assert.equal(statSync(join(home, "usage.jsonl")).mode & 0o777, 0o600);
