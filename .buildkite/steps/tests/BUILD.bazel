@@ -11,6 +11,7 @@ sh_test(
         "//.buildkite/steps:nativelink-release.sh",
         "//.buildkite/steps:nativelink_pipeline.py",
         "//.buildkite/steps:nativelink_verify_source.py",
+        "//tools/remote-execution:nativelink/build-worker.sh",
     ],
 )
 

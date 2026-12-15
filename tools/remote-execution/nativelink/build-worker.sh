@@ -375,7 +375,14 @@ nativelink_bazel() {
   if [[ -z "$bazel_bin" ]]; then
     bazel_bin="$(command -v bazel)"
   fi
-  "$bazel_bin" ${nativelink_startup[@]+"${nativelink_startup[@]}"} "$@"
+  if [[ "$verify_only" == 1 && -n "${NATIVELINK_VERIFY_LOCKED:-}" ]]; then
+    # Keep the source lock in the supervisor and build script, but never in
+    # Bazel clients or their idle servers. subprocess closes inherited fds.
+    python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], close_fds=True))' \
+      "$bazel_bin" ${nativelink_startup[@]+"${nativelink_startup[@]}"} "$@"
+  else
+    "$bazel_bin" ${nativelink_startup[@]+"${nativelink_startup[@]}"} "$@"
+  fi
 }
 
 echo "--- [build-worker] building and running the tests that cover the patches"

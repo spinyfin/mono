@@ -153,6 +153,54 @@ class PipelineTest(unittest.TestCase):
         for job in jobs:
             self.assertEqual(job.wait(timeout=10), 0)
 
+    def test_source_bazel_daemons_do_not_retain_job_lock(self):
+        # Exercise the actual Bazel launch function without fetching upstream
+        # sources or running NativeLink's build. The fake server outlives its
+        # client, just as a real Bazel server does.
+        worker = (ROOT / 'tools/remote-execution/nativelink/build-worker.sh').read_text()
+        launch = worker[worker.index('nativelink_bazel() {'):]
+        launch = launch[:launch.index('\n}\n') + 3]
+        bazel = self.root / 'bazel'
+        bazel.write_text('#!/bin/bash\n'
+                         'sleep 60 </dev/null >/dev/null 2>&1 &\n'
+                         'echo "$!" >> "$DAEMON_PIDS"\n'
+                         'printf "%s\\n" "$@" >> "$BAZEL_ARGS"\n'
+                         'exit "$BAZEL_EXIT"\n')
+        bazel.chmod(0o755)
+        job = self.root / 'job.sh'
+        job.write_text('set -eu\nverify_only=1\n'
+                       'nativelink_startup=(--output_user_root=/shared/cache --max_idle_secs=300)\n'
+                       + launch + '\nnativelink_bazel test //:nativelink\n')
+        pids = self.root / 'pids'
+        args = self.root / 'args'
+        helper = ROOT / '.buildkite/steps/nativelink_verify_source.py'
+        for tree in ('source', 'source-hub'):
+            for status in (0, 42):
+                with self.subTest(tree=tree, status=status):
+                    source = self.root / tree
+                    pids.write_text('')
+                    args.write_text('')
+                    try:
+                        result = subprocess.run(
+                            [sys.executable, str(helper), str(source), 'recipe',
+                             'bash', str(job)], capture_output=True,
+                            env={**os.environ, 'CI_REAL_BAZEL': str(bazel),
+                                 'DAEMON_PIDS': str(pids), 'BAZEL_ARGS': str(args),
+                                 'BAZEL_EXIT': str(status)})
+                        self.assertEqual(result.returncode, status, result.stderr)
+                        self.assertEqual(args.read_text().splitlines(), [
+                            '--output_user_root=/shared/cache', '--max_idle_secs=300',
+                            'test', '//:nativelink'])
+                        daemon_pids = [int(pid) for pid in pids.read_text().splitlines()]
+                        self.assertTrue(daemon_pids)
+                        for pid in daemon_pids:
+                            os.kill(pid, 0)  # The idle server is still alive.
+                        with source.with_suffix('.lock').open('w') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        for pid in pids.read_text().splitlines():
+                            os.kill(int(pid), signal.SIGTERM)
+
     def _setup_verify_fixture(self):
         steps = self.root / '.buildkite/steps'
         steps.mkdir()
