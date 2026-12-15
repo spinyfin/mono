@@ -17,6 +17,9 @@ fn flags_in(dir: &Path) -> Arc<FeatureFlagsStore> {
     .unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
     flags.load().unwrap();
+    // These fixtures isolate review policy from the legacy completion gate.
+    flags.set("worker_terminal_protocol", false).unwrap();
+    flags.set("run_done_proposals_seam", false).unwrap();
     flags
 }
 

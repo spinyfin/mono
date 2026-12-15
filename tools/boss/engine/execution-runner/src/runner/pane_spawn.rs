@@ -1208,14 +1208,13 @@ impl ExecutionRunner for PaneSpawnRunner {
         // Automation outcomes and completion declarations retain their migration gates.
         let automation_outcome_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("automation_outcome_proposals_seam");
-        // Completion is
-        // the seam where the two halves moving together matters most: gating
-        // the engine's completion path on a declaration the worker was never
-        // taught to make would hold every run to the run-done backstop.
-        // Preparation only: activation must select this alongside consumer policy.
-        let worker_terminal_protocol = crate::worker_setup::WorkerTerminalProtocol::Legacy;
-        let run_done_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("run_done_proposals_seam");
+        let terminal_policy = self.feature_flags.worker_terminal_policy();
+        let worker_terminal_protocol = if terminal_policy.normal_instructions {
+            crate::worker_setup::WorkerTerminalProtocol::Normal
+        } else {
+            crate::worker_setup::WorkerTerminalProtocol::Legacy
+        };
+        let run_done_proposals_seam_enabled = terminal_policy.run_done;
         // Experiment arms are resolved inside `compose_worker_spawn` once the
         // launch driver is known, so driver-scoped experiments record
         // `not_applicable` for inapplicable launches and the brief, launch

@@ -1396,6 +1396,15 @@ async fn on_stop_chore_pr_opened_advances_to_in_review_slot_freed() {
     // visible without a second execution.
     .with_max_review_cycles(0);
 
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::RunDone,
+        payload_json: r#"{"outcome":"delivered","summary":"Published and verified the PR"}"#,
+        idempotency_key: "done",
+    })
+    .unwrap()
+    .unwrap();
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::PrDetected { ref pr_url }

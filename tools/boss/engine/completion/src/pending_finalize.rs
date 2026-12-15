@@ -197,8 +197,7 @@ impl WorkerCompletionHandler {
     /// per-execution boundary lock and is idempotent.
     pub async fn sweep_pending_finalizes(&self, declared_at_or_before: i64) -> PendingFinalizeSweepOutcome {
         let mut outcome = PendingFinalizeSweepOutcome::default();
-        if self.feature_flags.is_enabled("worker_proposals") && self.feature_flags.is_enabled("run_done_proposals_seam")
-        {
+        if self.feature_flags.worker_terminal_policy().run_done {
             match self
                 .work_db
                 .live_executions_with_pending_run_done(declared_at_or_before)

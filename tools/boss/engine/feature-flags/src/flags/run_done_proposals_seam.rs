@@ -19,10 +19,9 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          the worker's hands. (2) The no-op terminal reads the `run_done --outcome \
          no_changes_needed` declaration (the only no-op channel; the legacy NO_CHANGES_NEEDED text \
          marker is retired and not consulted, with or without this flag), so the declaration also \
-         covers the kinds that never open a PR. DEFAULT OFF: enable per operator once the proposal \
-         path is validated in staging. Kill switch: set false to restore today's inference exactly — the gate stops asking for a \
+         covers the kinds that never open a PR. Default on. When worker_terminal_protocol is off, set this flag false to restore legacy inference — the gate stops asking for a \
          declaration and the backstop never runs.",
     category: "completion",
-    default_enabled: false,
+    default_enabled: true,
     capability_id: None,
 };

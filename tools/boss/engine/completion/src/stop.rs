@@ -764,8 +764,7 @@ impl WorkerCompletionHandler {
         // gate, so a declaration can never launder a conflict GitHub still reports.
         if !defer_finalization
             && execution.kind != ExecutionKind::RevisionImplementation
-            && self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("run_done_proposals_seam")
+            && self.feature_flags.worker_terminal_policy().run_done
             && self.worker_signalled_no_op(execution_id)
         {
             on_heap(|| self.detect_and_file_unobserved_command_signal(&execution)).await;
@@ -902,8 +901,7 @@ impl WorkerCompletionHandler {
             return StopOutcome::DeferredForProbeTurn;
         }
 
-        let pr_created_proposals_first = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("pr_created_proposals_seam");
+        let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
         let (proposed_pr_url, pr_created_proposal_row_existed) = if pr_created_proposals_first {
             on_heap(|| self.pr_created_from_proposal(&execution)).await
         } else {

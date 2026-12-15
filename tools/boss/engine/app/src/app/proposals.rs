@@ -814,11 +814,10 @@ pub(super) async fn submit_for_caller(
     };
     // Only `apply_pr_created` reads this; every other kind ignores it.
     // Composed the same way the prompt-composition call site does
-    // (`worker_proposals` master flag AND the per-seam flag) — see
+    // (the shared terminal policy, or the legacy master AND seam on rollback) — see
     // `work::proposal_apply::apply_pr_created`'s doc for why gating this
     // unconditionally-hardened behaviour on the flag matters.
-    let pr_created_proposals_seam_enabled = server_state.feature_flags.is_enabled("worker_proposals")
-        && server_state.feature_flags.is_enabled("pr_created_proposals_seam");
+    let pr_created_proposals_seam_enabled = server_state.feature_flags.worker_terminal_policy().pr_created;
     let background_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
     let bg_coordinator_followup_triage_enabled = server_state
         .feature_flags
@@ -1218,8 +1217,7 @@ fn run_done_declaration_accepted(
 ) -> bool {
     if kind != ProposalKind::RunDone
         || state != boss_protocol::ProposalState::Applied
-        || !server_state.feature_flags.is_enabled("worker_proposals")
-        || !server_state.feature_flags.is_enabled("run_done_proposals_seam")
+        || !server_state.feature_flags.worker_terminal_policy().run_done
     {
         return false;
     }

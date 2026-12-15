@@ -38,6 +38,10 @@ impl SpawnComposer for Composer {
             .hosts
             .get(&input.assignment.host_id)
             .with_context(|| format!("host {} spawn paths are not configured", input.assignment.host_id))?;
+        let terminal_policy = self.feature_flags.as_deref().map_or_else(
+            || boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()).worker_terminal_policy(),
+            boss_feature_flags::FeatureFlagsStore::worker_terminal_policy,
+        );
         let composed = boss_engine_runtime::hub_spawn::compose_remote_spawn_with_config(
             boss_engine_runtime::hub_spawn::ComposeRemoteSpawn::builder()
                 .db(&self.db)
@@ -59,6 +63,12 @@ impl SpawnComposer for Composer {
                 )
                 .opts(
                     boss_execution_runner::WorkerSpawnOpts::builder()
+                        .worker_terminal_protocol(if terminal_policy.normal_instructions {
+                            boss_execution_runner::worker_setup::WorkerTerminalProtocol::Normal
+                        } else {
+                            boss_execution_runner::worker_setup::WorkerTerminalProtocol::Legacy
+                        })
+                        .run_done_proposals_seam_enabled(terminal_policy.run_done)
                         .review_signal_checks(boss_engine_runtime::merge_poller::review_signal_checks_for_owner)
                         .bazel_workspace(paths.bazel_workspace)
                         .build(),
@@ -240,6 +250,22 @@ pub(super) fn progression_network_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_terminal_instructions(spawn: &boss_protocol_spoke::v1::Spawn, normal: bool) {
+        let prompt = std::str::from_utf8(&spawn.prompt_utf8).unwrap();
+        for text in [prompt, spawn.agent_rules.as_deref().expect("written agent rules")] {
+            assert_eq!(text.contains("## Worker completion protocol"), normal);
+            if normal {
+                assert!(text.contains("propose pr-created --url <PR URL>"));
+                assert!(text.contains("propose done --outcome delivered"));
+                assert!(!text.contains("$BOSS_PR_URL_OUTPUT"));
+                assert!(!text.contains("PR creation is your terminal act"));
+            }
+        }
+        assert_eq!(prompt.contains("PR creation is your terminal act"), !normal);
+        assert_eq!(prompt.contains("$BOSS_PR_URL_OUTPUT"), !normal);
+    }
+
     #[tokio::test]
     async fn composer_defers_paused_review_without_spawn_or_launch_config() {
         let workspace = tempfile::tempdir().unwrap();
@@ -470,7 +496,8 @@ mod tests {
         )
         .await
         .expect("production composer should compose when host paths are present");
-        assert!(!composed.spawn.as_ref().expect("ready spawn").prompt_utf8.is_empty());
+        let spawn = composed.spawn.as_ref().expect("ready spawn");
+        assert_terminal_instructions(spawn, true);
         assert_eq!(composed.outcome.wait_state, RunWaitState::WorkerPaneAlive);
         let spawn_config = composed
             .outcome
@@ -518,7 +545,7 @@ mod tests {
         feature_flags
             .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
             .unwrap();
-        let mut hosts = BTreeMap::new();
+        let mut hosts = BTreeMap::<String, HostPaths>::new();
         hosts.insert(
             "spoke".into(),
             HostPaths {
@@ -526,44 +553,65 @@ mod tests {
                 bazel_workspace: true,
             },
         );
-        let composed = Composer {
-            db,
-            hosts,
-            feature_flags: Some(feature_flags),
+        for flag in [
+            "worker_proposals",
+            "pr_created_proposals_seam",
+            "run_done_proposals_seam",
+        ] {
+            feature_flags.set(flag, false).unwrap();
         }
-        .compose(
-            SpawnInput::builder()
-                .worker_id("worker")
-                .execution(&execution)
-                .work_item(&item)
-                .assignment(&assignment)
-                .workspace(workspace.path())
-                .build(),
-        )
-        .await
-        .expect("production composer should compose with a feature-flags store");
-        let spawn_config = composed
-            .outcome
-            .spawn_config
-            .expect("spoke composer must return SpawnConfig");
-        assert_eq!(
-            spawn_config.experiment_arms.as_deref(),
-            Some("{}"),
-            "spoke workers must not enrol in running experiments"
-        );
-        assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
-        let replica_toml = composed
-            .spawn
-            .as_ref()
-            .expect("ready spawn")
-            .env
-            .iter()
-            .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV)
-            .map(|env| env.value.as_str())
-            .expect("replica TOML must still be shipped to the spoke");
-        assert!(
-            replica_toml.contains("github_repo_admin_guard = false"),
-            "persisted guard override must still propagate: {replica_toml:?}"
-        );
+        for setting in [None, Some(false), Some(true)] {
+            // Leave the protocol switch unset initially to exercise its default.
+            if let Some(enabled) = setting {
+                feature_flags.set("worker_terminal_protocol", enabled).unwrap();
+            }
+            let normal = setting.unwrap_or(true);
+            let composed = Composer {
+                db: db.clone(),
+                hosts: BTreeMap::from([(
+                    "spoke".into(),
+                    HostPaths {
+                        events_socket: hosts["spoke"].events_socket.clone(),
+                        bazel_workspace: hosts["spoke"].bazel_workspace,
+                    },
+                )]),
+                feature_flags: Some(Arc::clone(&feature_flags)),
+            }
+            .compose(
+                SpawnInput::builder()
+                    .worker_id("worker")
+                    .execution(&execution)
+                    .work_item(&item)
+                    .assignment(&assignment)
+                    .workspace(workspace.path())
+                    .build(),
+            )
+            .await
+            .expect("production composer should compose with a feature-flags store");
+            assert_terminal_instructions(composed.spawn.as_ref().expect("ready spawn"), normal);
+            let spawn_config = composed
+                .outcome
+                .spawn_config
+                .expect("spoke composer must return SpawnConfig");
+            assert_eq!(
+                spawn_config.experiment_arms.as_deref(),
+                Some("{}"),
+                "spoke workers must not enrol in running experiments"
+            );
+            assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
+            let replica_toml = composed
+                .spawn
+                .as_ref()
+                .expect("ready spawn")
+                .env
+                .iter()
+                .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV)
+                .map(|env| env.value.as_str())
+                .expect("replica TOML must still be shipped to the spoke");
+            assert!(
+                replica_toml.contains("github_repo_admin_guard = false"),
+                "persisted guard override must still propagate: {replica_toml:?}"
+            );
+        }
     }
 }
